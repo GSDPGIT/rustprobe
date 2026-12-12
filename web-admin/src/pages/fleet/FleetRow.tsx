@@ -4,10 +4,17 @@ import { copy } from "@/components/common"
 import { DragHandle } from "@/components/drag"
 import { CountryBadge } from "@/components/Flag"
 import { nameText, QuickFlagPicker } from "@/components/pickers"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { TableCell, TableRow } from "@/components/ui/table"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import {
+  Badge,
+  Button,
+  Row,
+  Stack,
+  TableCell,
+  TableRow,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui"
 import { type Node, shortAddress, type Source, type UserRole } from "@/lib/api"
 import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/format"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
@@ -169,10 +176,10 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
       )}
       {isAdmin && (
         <TableCell className="w-[86px] pr-1 whitespace-nowrap">
-          <div className="flex items-center gap-1">
+          <Row gap={1}>
             <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
-          </div>
+          </Row>
         </TableCell>
       )}
       <TableCell className="whitespace-normal">
@@ -182,10 +189,10 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
             {isAdmin ? <QuickFlagPicker code={row.country} pinned={row.countryPinned} auto={row.countryAuto} onPick={(pin) => row.handlers.pinCountry(row.id, pin)} /> : row.country && <CountryBadge code={row.country} pinned={row.countryPinned} />}
           </div>
           {(row.group || row.notifyOn) && (
-            <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Row gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}
               {row.notifyOn && <span title="已开启离线与资源告警" className="inline-flex items-center"><Bell className="size-3 opacity-70" /></span>}
-            </div>
+            </Row>
           )}
         </div>
       </TableCell>
@@ -199,22 +206,22 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
       </TableCell>
       <TableCell className="tnum">
         {row.online && row.hasMetrics ? (
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+          <Stack space={1}>
+            <Row wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
               <span title={row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率"}><span className="text-muted-foreground">C </span><span className={levelTextClass(row.cpuPct, 75, 90, true)}>{row.cpuPct}%</span>{row.stealWarn && <span className="ml-0.5 text-near">*</span>}</span>
               <span title="内存使用率"><span className="text-muted-foreground">M </span><span className={levelTextClass(row.memPct, 80, 92, true)}>{row.memPct}%</span></span>
               <span title="磁盘最高使用率"><span className="text-muted-foreground">D </span><span className={levelTextClass(row.diskPct, 80, 92, true)}>{row.diskPct}%</span></span>
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
+            </Row>
+            <Row wrap gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
               <span>↑ {row.txRate}</span><span>↓ {row.rxRate}</span>
               {row.gpuTag && <span className="rounded bg-violet-500/10 px-1 text-[10px] text-violet-700 dark:text-violet-300">{row.gpuTag}</span>}
               {row.containerTag && <span className={`rounded px-1 text-[10px] ${row.containerWarn ? "bg-near/15 font-medium text-near" : "bg-muted text-muted-foreground"}`} title="运行中容器 / 总容器数">🐳 {row.containerTag}</span>}
               {row.warnings.map((w) => <span key={w.text} className={`rounded px-1 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}
-            </div>
-          </div>
+            </Row>
+          </Stack>
         ) : offWarn.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1">{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</div>
+          <Row wrap gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Row>
         ) : <span className="text-sm text-muted-foreground">—</span>}
       </TableCell>
       <TableCell className="tnum text-sm whitespace-normal"><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></TableCell>

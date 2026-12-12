@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments } from "@/components/common"
+import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, TextField } from "@/components/common"
 import { CountryBadge } from "@/components/Flag"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
+import { Badge, Button, Choice, Input, Row, SelectItem, Stack, Switch } from "@/components/ui"
 import { createPushMonitor, deletePushMonitor, listPushMonitors, pushMonitorCurl, pushMonitorE2EScript, updatePushMonitor, type Node, type PushMonitor } from "@/lib/api"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
@@ -37,28 +33,28 @@ function SnippetPanel({ origin, monitor, defaultMode = "curl" }: { origin: strin
   const tokenOrUrl = monitor.token?.trim() || monitor.push_url?.trim() || monitor.url?.trim() || ""
   const snippet = tab === "curl" ? pushMonitorCurl(origin, monitor) : pushMonitorE2EScript(origin, tokenOrUrl, probeUrl)
   return (
-    <div className="space-y-2.5 rounded-lg border bg-background/80 p-3 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Stack space={2.5} className="rounded-lg border bg-background/80 p-3 text-xs">
+      <Row wrap split>
         <Segments label="上报脚本模式" value={tab} onPick={setTab} options={[{ key: "curl", label: "一行 curl 心跳" }, { key: "e2e", label: "家庭→中转→落地 E2E 探测脚本" }]} />
         <Button size="xs" variant="outline" onClick={() => copy(snippet, tab === "curl" ? "已复制打卡 curl 命令" : "已复制 E2E 探测脚本")}><Copy className="size-3" /> {tab === "curl" ? "一键复制 curl" : "一键复制 E2E 脚本"}</Button>
-      </div>
+      </Row>
       {tab === "e2e" && (
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
+        <Stack space={2}>
+          <Row wrap>
             <span className="shrink-0 text-muted-foreground">探测目标 URL：</span>
             <Input value={probeUrl} onChange={(e) => setProbeUrl(e.target.value)} spellCheck={false} className="h-7 min-w-48 flex-1 font-mono text-xs" placeholder="https://cp.cloudflare.com/generate_204" />
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          </Row>
+          <Row wrap gap={1.5}>
             <span className="text-[11px] text-muted-foreground">常用预设：</span>
             {HTTP_PROBE_PRESETS.map((p) => (
               <button key={p.url} type="button" onClick={() => setProbeUrl(p.url)}
                 className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${probeUrl.trim() === p.url ? "border-primary bg-primary/10 font-medium text-primary" : "border-border bg-muted/35 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{p.label}</button>
             ))}
-          </div>
-        </div>
+          </Row>
+        </Stack>
       )}
       <Command className="max-h-64 bg-muted/35 font-mono">{snippet}</Command>
-    </div>
+    </Stack>
   )
 }
 
@@ -98,35 +94,80 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
   return (
     <DialogFormShell title={editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控"} description="生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。"
       maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitLabel={busy ? "保存中…" : editing ? "保存修改" : "创建并生成打卡地址"} submitDisabled={busy}>
-      <Field label="任务名称"><Input autoFocus={!editing} maxLength={64} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron" /></Field>
+      <TextField
+        label="任务名称"
+        autoFocus={!editing}
+        maxLength={64}
+        value={name}
+        onValue={setName}
+        placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron"
+      />
       <div className="grid grid-cols-2 gap-4">
-        <Field label="期望周期（秒）" hint="如 60 = 每分钟，300 = 每 5 分钟"><Input type="number" min={15} max={604800} className="tnum" value={intervalStr} onChange={(e) => setIntervalStr(e.target.value)} /></Field>
-        <Field label="宽限缓冲（秒）" hint="超出周期+缓冲判为失联"><Input type="number" min={5} max={86400} className="tnum" value={graceStr} onChange={(e) => setGraceStr(e.target.value)} /></Field>
+        <TextField
+          label="期望周期（秒）"
+          hint="如 60 = 每分钟，300 = 每 5 分钟"
+          type="number"
+          min={15}
+          max={604800}
+          className="tnum"
+          value={intervalStr}
+          onValue={setIntervalStr}
+        />
+        <TextField
+          label="宽限缓冲（秒）"
+          hint="超出周期+缓冲判为失联"
+          type="number"
+          min={5}
+          max={86400}
+          className="tnum"
+          value={graceStr}
+          onValue={setGraceStr}
+        />
       </div>
-      <Field label="连续失败告警阈值（次）" hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"><Input type="number" min={1} max={20} className="tnum" value={thresholdStr} onChange={(e) => setThresholdStr(e.target.value)} /></Field>
+      <TextField
+        label="连续失败告警阈值（次）"
+        hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"
+        type="number"
+        min={1}
+        max={20}
+        className="tnum"
+        value={thresholdStr}
+        onValue={setThresholdStr}
+      />
       <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" toggle><Switch checked={visiblePublic} onCheckedChange={setVisiblePublic} /></OptionRow>
       <Field label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重">
-        <Select value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
-          <SelectTrigger className="w-full" aria-label="展示位置与模式"><SelectValue /></SelectTrigger>
-          <SelectContent position="popper">
-            <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
-            <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
-            <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
-            <SelectItem value="exit">顶部备用出口（主出口切到同标签时自动隐身）</SelectItem>
-          </SelectContent>
-        </Select>
+        <Choice label="展示位置与模式" value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
+          <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
+          <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
+          <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
+          <SelectItem value="exit">顶部备用出口（主出口切到同标签时自动隐身）</SelectItem>
+        </Choice>
       </Field>
-      {placement === "exit" && <Field label="备用出口匹配标签" hint="需与动态主出口标题括号内文字一致，例如 PO0-HK、KFC-JP、PO0-US、DMIT-MALIBU"><Input maxLength={48} value={exitTag} onChange={(e) => setExitTag(e.target.value)} placeholder="例如：PO0-HK 或 DMIT-MALIBU" /></Field>}
+      {placement === "exit" && <TextField
+        label="备用出口匹配标签"
+        hint="需与动态主出口标题括号内文字一致，例如 PO0-HK、KFC-JP、PO0-US、DMIT-MALIBU"
+        maxLength={48}
+        value={exitTag}
+        onValue={setExitTag}
+        placeholder="例如：PO0-HK 或 DMIT-MALIBU"
+      />}
       <Field label="关联节点（可选）" hint="绑定到特定节点后，微柱与 E2E 详情曲线将呈现在该节点卡片上">
-        <Select value={boundNodeId === null ? "none" : String(boundNodeId)} onValueChange={(v) => setBoundNodeId(v === "none" ? null : Number(v))}>
-          <SelectTrigger className="w-full" aria-label="关联节点"><SelectValue /></SelectTrigger>
-          <SelectContent position="popper">
-            <SelectItem value="none">不关联节点（仅顶部全局状态灯）</SelectItem>
-            {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
-          </SelectContent>
-        </Select>
+        <Choice
+          label="关联节点"
+          value={boundNodeId === null ? "none" : String(boundNodeId)}
+          onValueChange={(v) => setBoundNodeId(v === "none" ? null : Number(v))}
+        >
+          <SelectItem value="none">不关联节点（仅顶部全局状态灯）</SelectItem>
+          {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
+        </Choice>
       </Field>
-      <Field label="多跳链路路径（可选）"><Input maxLength={200} value={chain} onChange={(e) => setChain(e.target.value)} placeholder="家中 Debian → 品川 HTTPS → WireGuard → 落地服务" /></Field>
+      <TextField
+        label="多跳链路路径（可选）"
+        maxLength={200}
+        value={chain}
+        onValue={setChain}
+        placeholder="家中 Debian → 品川 HTTPS → WireGuard → 落地服务"
+      />
     </DialogFormShell>
   )
 }
@@ -154,37 +195,37 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
   return (
     <AdvancedFold title="被动心跳看门狗 · 端到端链路监控 (Push Monitor / E2E)" summary="反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警" onOpen={refresh}
-      badge={<div className="flex items-center gap-1.5">{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></div>}>
+      badge={<Row gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Row>}>
       <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
-        <div className="mb-2 flex items-center gap-1.5 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></div>
+        <Row gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Row>
         <div className="grid gap-2.5 md:grid-cols-2">
-          <div className="space-y-1 rounded-lg border bg-background/70 p-2.5">
+          <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
             <div className="font-medium text-foreground">① 添加首页顶部「关键链路监控」</div>
             <p className="text-muted-foreground">点击右上角「新建心跳看门狗」→ 开启<strong>公开展示到首页</strong> → 展示位置选<strong>常驻顶部关键链路栏</strong>（不绑节点）。复制生成的 Webhook 地址，在软路由/本机用 Cron 每分钟执行：</p>
             <code className="block overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-[11px] text-foreground">curl -fsS &quot;{origin}/api/push/&lt;TOKEN&gt;?status=ok&amp;ping=85&amp;msg=OK&quot;</code>
             <p className="text-[11px] text-muted-foreground">进阶去重：将第 1 条设为<strong>顶部动态主出口</strong>并在请求附加 <code>&amp;title=家庭→当前出口(PO0-HK)</code>，其余出口设为<strong>顶部备用出口</strong>并填相同标签 <code>PO0-HK</code>，切换出口时顶栏自动去重不重复显示。</p>
-          </div>
-          <div className="space-y-1 rounded-lg border bg-background/70 p-2.5">
+          </Stack>
+          <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
             <div className="font-medium text-foreground">② 添加「节点卡片专属监控」（不占顶部栏）</div>
             <p className="text-muted-foreground">新建看门狗 → 开启<strong>公开展示到首页</strong> → 展示位置选<strong>仅显示在关联节点卡片</strong> → 在「关联节点」选择目标 VPS（如 <code>PO0-HK</code>）。</p>
             <p className="text-muted-foreground"><strong>免脚本节点互测玩法（如中转机 → 落地机）</strong>：建好卡片监控后记住左侧编号（如 <code>#12</code>），回到上方「新建探测任务」选择 ICMP/TCP、目标填落地机 IP、勾选来源中转机、在「链路路径」填 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">push:12</code>，主控端会自动把实测延迟同步到目标卡片且不污染三网矩阵。</p>
-          </div>
+          </Stack>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <Row wrap split>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
-        <div className="flex items-center gap-2">
+        <Row>
           <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
           {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", interval_secs: 60, grace_secs: 60, alert_after: 3, public: false, node_id: null, chain: "" })}><Plus className="size-4" /> 新建心跳看门狗</Button>}
-        </div>
-      </div>
+        </Row>
+      </Row>
 
       {freshIssued && (
-        <div className="space-y-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
+        <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
           <div className="font-medium text-emerald-700 dark:text-emerald-300">「{freshIssued.name}」专属上报凭证已生成，可直接复制一行 curl 或端到端探测脚本：</div>
           <SnippetPanel origin={origin} monitor={freshIssued} />
-        </div>
+        </Stack>
       )}
 
       {rows.length > 0 ? (
@@ -195,10 +236,10 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
             const linked = item.node_id != null ? nodeMap.get(item.node_id) : undefined, open = openSnippetId === item.id
             const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
             return (
-              <div key={item.id} className="space-y-2.5 py-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
+              <Stack key={item.id} space={2.5} className="py-3 text-xs">
+                <Row wrap split gap={3}>
+                  <Stack space={1} className="min-w-0 flex-1">
+                    <Row wrap gap={1.5}>
                       <span className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">#{item.id}</span>
                       <span className="text-sm font-medium">{item.name}</span>
                       <StatusPill tone={ok ? "ok" : down ? "crit" : "neutral"} className="px-2 py-0.5 text-xs">{ok ? "正常在线" : down ? "超时/失败" : "等待首次打卡"}</StatusPill>
@@ -207,25 +248,25 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
                       <Badge variant="outline" className="tnum font-normal text-muted-foreground">失败阈值 {typeof item.alert_after === "number" && item.alert_after > 0 ? item.alert_after : 3} 次</Badge>
                       {typeof item.fail_streak === "number" && item.fail_streak > 0 && <StatusPill tone="warn" className="tnum px-2 py-0.5 text-xs">连败 {item.fail_streak} 次</StatusPill>}
                       <span className="tnum text-muted-foreground">周期 {item.interval_secs}s（宽限 +{item.grace_secs}s）</span>
-                    </div>
+                    </Row>
                     {item.chain && <div className="truncate text-xs text-muted-foreground" title={item.chain}>链路: {item.chain}</div>}
-                    <div className="tnum flex flex-wrap items-center gap-2 text-muted-foreground">
+                    <Row wrap className="tnum text-muted-foreground">
                       <span>{item.last_push_at > 0 ? `最近打卡 ${new Date(item.last_push_at * 1000).toLocaleString("zh-CN")}` : "尚未收到打卡请求"}</span>
                       {typeof item.last_ping_ms === "number" && <span>· 耗时 {item.last_ping_ms} ms</span>}
                       {item.last_msg && <span>· 备注: {item.last_msg}</span>}
-                    </div>
-                  </div>
+                    </Row>
+                  </Stack>
                   {isAdmin && (
-                    <div className="flex shrink-0 items-center gap-1">
+                    <Row gap={1} className="shrink-0">
                       {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushMonitorCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
                       <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
                       <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
                       <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                    </div>
+                    </Row>
                   )}
-                </div>
+                </Row>
                 {isAdmin && open && <SnippetPanel origin={origin} monitor={item} defaultMode="e2e" />}
-              </div>
+              </Stack>
             )
           })}
         </div>

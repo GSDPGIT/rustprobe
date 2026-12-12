@@ -1,11 +1,8 @@
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, Segments } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { AdvancedFold, Field, Segments, TextField } from "@/components/common"
+import { Badge, Button, Choice, Columns, Row, SelectItem, Stack } from "@/components/ui"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/api"
 import { StatusPill } from "./fleetUi"
 
@@ -78,8 +75,8 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
   return (
     <AdvancedFold variant="inline" title="安全审计、宿主机深采与原生 DDNS" summary="按需启用回程路由、解锁检测、SSH 爆破审计、Proxmox/ZFS/UPS 遥测、RBL 黑名单检测与动态域名绑定"
       onOpen={() => { if (!ddnsLoaded) loadDdns() }}
-      badge={<div className="flex items-center gap-1.5">{rblHits.length > 0 && <StatusPill tone="crit" className="tnum text-xs">RBL {rblHits.length}</StatusPill>}<Badge variant={activeCount > 0 || ddnsList.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{activeCount > 0 ? `已开 ${activeCount} 项` : "默认关闭"}</Badge></div>}>
-      <div className="space-y-2.5">
+      badge={<Row gap={1.5}>{rblHits.length > 0 && <StatusPill tone="crit" className="tnum text-xs">RBL {rblHits.length}</StatusPill>}<Badge variant={activeCount > 0 || ddnsList.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{activeCount > 0 ? `已开 ${activeCount} 项` : "默认关闭"}</Badge></Row>}>
+      <Stack space={2.5}>
         <div className="text-xs font-medium text-muted-foreground">扩展网络、安全审计与宿主机遥测 (probe_extra)</div>
         <div className="grid gap-2">
           {EXTRA_FLAGS.map(({ bit, title, hint }) => (
@@ -89,79 +86,98 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
             </label>
           ))}
         </div>
-      </div>
+      </Stack>
 
-      <div className="space-y-2 border-t pt-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5"><div className="text-xs font-medium">IP 信誉与邮件/反欺诈黑名单 (DNSBL / RBL)</div><div className="text-[11px] text-muted-foreground">即时查询 Spamhaus / Barracuda / SpamCop 等主流 DNSBL，排查节点 IP 是否被污染拉黑</div></div>
+      <Stack space={2} className="border-t pt-3.5">
+        <Row wrap split>
+          <Stack space={0.5}><div className="text-xs font-medium">IP 信誉与邮件/反欺诈黑名单 (DNSBL / RBL)</div><div className="text-[11px] text-muted-foreground">即时查询 Spamhaus / Barracuda / SpamCop 等主流 DNSBL，排查节点 IP 是否被污染拉黑</div></Stack>
           <Button type="button" size="xs" variant="outline" disabled={rblBusy} onClick={runRbl}><RefreshCw className={`size-3 ${rblBusy ? "animate-spin" : ""}`} />{rblBusy ? "检测中…" : "检测 IP 黑名单 (RBL)"}</Button>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        </Row>
+        <Row wrap gap={1.5}>
           {rblHits.length > 0 ? rblHits.map((hit) => <StatusPill key={hit} tone="crit" mono className="px-2 py-0.5 text-[11px]"><ShieldAlert className="mr-1 size-3" /> {hit}</StatusPill>)
             : rblChecked ? <StatusPill tone="ok" className="px-2 py-0.5 text-[11px]">未命中黑名单 (Clean)</StatusPill>
             : <span className="text-[11px] text-muted-foreground">尚未检测，点击右侧按钮立即校验</span>}
-        </div>
-      </div>
+        </Row>
+      </Stack>
 
-      <div className="space-y-2.5 border-t pt-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5"><div className="text-xs font-medium">DDNS 动态域名规则</div><div className="text-[11px] text-muted-foreground">节点出口 IPv4 / IPv6 变化时由 Hub 自动同步至 DNS 服务商，无需在机器上额外部署 ddns 脚本</div></div>
+      <Stack space={2.5} className="border-t pt-3.5">
+        <Row wrap split>
+          <Stack space={0.5}><div className="text-xs font-medium">DDNS 动态域名规则</div><div className="text-[11px] text-muted-foreground">节点出口 IPv4 / IPv6 变化时由 Hub 自动同步至 DNS 服务商，无需在机器上额外部署 ddns 脚本</div></Stack>
           {!draft && <Button type="button" size="xs" variant="outline" onClick={() => setDraft({ ...BLANK_DDNS })}><Plus className="size-3" /> 添加 DDNS 规则</Button>}
-        </div>
+        </Row>
         {draft && meta && (
-          <div className="space-y-3 rounded-lg border bg-background p-3 text-xs">
-            <div className="grid gap-3 sm:grid-cols-2">
+          <Stack space={3} className="rounded-lg border bg-background p-3 text-xs">
+            <Columns gap={3}>
               <Field label="服务商">
-                <Select value={draft.provider} onValueChange={(v) => patch("provider", v as DdnsProvider)}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent position="popper">{(Object.keys(DDNS_META) as DdnsProvider[]).map((k) => <SelectItem key={k} value={k}>{DDNS_META[k].label}</SelectItem>)}</SelectContent>
-                </Select>
+                <Choice value={draft.provider} onValueChange={(v) => patch("provider", v as DdnsProvider)}>
+                  {(Object.keys(DDNS_META) as DdnsProvider[]).map((k) => <SelectItem key={k} value={k}>{DDNS_META[k].label}</SelectItem>)}
+                </Choice>
               </Field>
               <Field label="地址协议"><Segments label="DDNS 地址栈" value={draft.ip_mode} onPick={(m) => patch("ip_mode", m)} options={IP_MODES} /></Field>
-              <Field label="完整解析域名 (record_name)"><Input spellCheck={false} className="font-mono text-xs" value={draft.record_name} onChange={(e) => patch("record_name", e.target.value)} placeholder="hk1.example.com" /></Field>
-              <Field label={meta.zoneLbl}><Input spellCheck={false} className="font-mono text-xs" value={draft.zone_id} onChange={(e) => patch("zone_id", e.target.value)} placeholder={meta.zonePh} /></Field>
-            </div>
-            <Field label={meta.tokenLbl} hint={draft.id ? "留空保持原加密凭证不变" : "加密存储于 Hub 数据库"}>
-              <Input type="password" autoComplete="off" value={draft.token} onChange={(e) => patch("token", e.target.value)} placeholder={draft.id ? "••••••••" : meta.tokenPh} />
-            </Field>
-            <div className="flex items-center justify-between pt-1">
+              <TextField
+                label="完整解析域名 (record_name)"
+                spellCheck={false}
+                className="font-mono text-xs"
+                value={draft.record_name}
+                onValue={(value) => patch("record_name", value)}
+                placeholder="hk1.example.com"
+              />
+              <TextField
+                label={meta.zoneLbl}
+                spellCheck={false}
+                className="font-mono text-xs"
+                value={draft.zone_id}
+                onValue={(value) => patch("zone_id", value)}
+                placeholder={meta.zonePh}
+              />
+            </Columns>
+            <TextField
+              label={meta.tokenLbl}
+              hint={draft.id ? "留空保持原加密凭证不变" : "加密存储于 Hub 数据库"}
+              type="password"
+              autoComplete="off"
+              value={draft.token}
+              onValue={(value) => patch("token", value)}
+              placeholder={draft.id ? "••••••••" : meta.tokenPh}
+            />
+            <Row split gap={0} className="pt-1">
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs"><input type="checkbox" checked={draft.enabled} onChange={(e) => patch("enabled", e.target.checked)} className="rounded accent-primary" /><span>启用自动同步</span></label>
-              <div className="flex items-center gap-1.5">
+              <Row gap={1.5}>
                 <Button type="button" size="xs" variant="ghost" onClick={() => setDraft(null)}>取消</Button>
                 <Button type="button" size="xs" disabled={savingDdns} onClick={saveDdns}>{savingDdns ? "保存中…" : "保存规则"}</Button>
-              </div>
-            </div>
-          </div>
+              </Row>
+            </Row>
+          </Stack>
         )}
         {ddnsList.length > 0 ? (
           <div className="divide-y rounded-lg border bg-background/80 px-3">
             {ddnsList.map((rule) => {
               const active = rule.enabled === true || rule.enabled === 1
               return (
-                <div key={rule.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                <Row key={rule.id} wrap split className="py-2.5 text-xs">
+                  <Stack space={0.5} className="min-w-0">
+                    <Row wrap gap={1.5}>
                       <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{DDNS_META[rule.provider]?.label ?? rule.provider}</Badge>
                       <code className="font-mono font-medium">{rule.record_name}</code>
                       <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{rule.ip_mode}</Badge>
                       {!active && <StatusPill>已暂停</StatusPill>}
-                    </div>
+                    </Row>
                     <div className="tnum text-[11px] text-muted-foreground">
                       {rule.last_ip ? `最近同步 ${rule.last_ip}` : "尚未同步"}{rule.last_sync_at > 0 ? ` · ${new Date(rule.last_sync_at * 1000).toLocaleString("zh-CN")}` : ""}
                       {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1">
+                  </Stack>
+                  <Row gap={1}>
                     <Button type="button" size="xs" variant="outline" disabled={syncingId === rule.id} onClick={() => syncRule(rule)}>{syncingId === rule.id ? "同步中…" : "立即同步"}</Button>
                     <Button type="button" size="icon" variant="ghost" title="编辑 DDNS" onClick={() => setDraft({ id: rule.id, provider: rule.provider, zone_id: rule.zone_id, record_name: rule.record_name, token: "", ip_mode: rule.ip_mode, enabled: active })}><Pencil className="size-3.5" /></Button>
                     <Button type="button" size="icon" variant="ghost" disabled={removingId === rule.id} title="删除 DDNS" onClick={() => removeRule(rule)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                  </div>
-                </div>
+                  </Row>
+                </Row>
               )
             })}
           </div>
         ) : !draft && <div className="rounded-lg border border-dashed py-4 text-center text-[11px] text-muted-foreground">当前节点暂未绑定 DDNS 动态域名规则。</div>}
-      </div>
+      </Stack>
     </AdvancedFold>
   )
 }

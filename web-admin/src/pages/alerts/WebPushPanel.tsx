@@ -2,8 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { BellRing, Send } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { Badge, Button, Row } from "@/components/ui"
 import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/api"
 import { fromBase64Url } from "@/lib/webauthn"
 
@@ -56,14 +55,14 @@ export function WebPushFold() {
     <AdvancedFold title="浏览器原生 Web Push 锁屏推送" summary="基于标准 VAPID 协议与 PWA Service Worker，无需安装第三方 App 即可在桌面及 iOS 主屏幕锁屏接收告警" onOpen={syncStatus}
       badge={<Badge variant={active ? "secondary" : "outline"} className="font-normal">{active ? "本机已订阅" : "本机未订阅"}</Badge>}>
       {supported ? (
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <Row wrap split gap={3}>
           <p className="flex items-center gap-1.5 text-xs leading-relaxed text-muted-foreground"><BellRing className="size-3.5 shrink-0" /><span>iOS Safari 请先「添加到主屏幕」后打开订阅；macOS / Windows / Android 现代浏览器可直接一键开启。</span></p>
-          <div className="flex flex-wrap items-center gap-2">
+          <Row wrap>
             <Button size="sm" disabled={subBusy} onClick={enablePush}><BellRing className="size-3.5" />{subBusy ? "正在请求浏览器授权…" : active ? "重新同步本机订阅" : "一键开启此设备锁屏推送"}</Button>
             {active && <Button size="sm" variant="ghost" disabled={subBusy} onClick={cancelPush}>取消管理告警订阅</Button>}
             <Button size="sm" variant="secondary" disabled={testBusy} onClick={sendTest}><Send className="size-3.5" /> {testBusy ? "推送中…" : "发送测试锁屏通知"}</Button>
-          </div>
-        </div>
+          </Row>
+        </Row>
       ) : <p className="text-xs text-muted-foreground">当前环境不支持 Web Push API，请通过 HTTPS 域名或 localhost 访问后台（iOS 需添加到主屏幕以 PWA 运行）。</p>}
     </AdvancedFold>
   )

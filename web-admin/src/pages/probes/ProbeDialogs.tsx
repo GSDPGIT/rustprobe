@@ -1,15 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Pencil } from "lucide-react"
 import { toast } from "sonner"
-import { Field, OptionRow, Segments } from "@/components/common"
+import { Field, OptionRow, Segments, TextField } from "@/components/common"
 import { CountryBadge } from "@/components/Flag"
 import { GroupFilter, nameText, NodePicker, NodeSearch, ProbePicker, searchNodes, useGroupFilter } from "@/components/pickers"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import {
+  Badge,
+  Button,
+  Card,
+  Row,
+  Stack,
+  Switch,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui"
 import { api, inGroup, isDomesticOrHkNode, type Node, type PingKind, type PingTask } from "@/lib/api"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
@@ -122,22 +130,42 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
 
   return (
     <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
-      <div className="space-y-5">
+      <Stack space={5}>
         <Field label="探测协议"><Segments label="探测协议类型" value={kind} onPick={(next) => setDraft((prev) => ({ ...prev, kind: next }))} options={PROTOCOL_MODES} /></Field>
         <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
-          <Field label="名称" className="col-span-full sm:col-span-1">
-            <Input autoFocus={!task.id} maxLength={64} value={draft.name ?? ""} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信"} />
-          </Field>
-          <Field label={kind === "http" ? "请求 URL" : kind === "icmp" ? "目标主机 (IP / 域名)" : "目标地址"}
-            hint={kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速"}>
-            <Input maxLength={260} spellCheck={false} value={draft.target ?? ""} onChange={(e) => setDraft({ ...draft, target: e.target.value })} placeholder={kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443"} />
-          </Field>
-          <Field label="间隔（秒）" hint="5–3600"><Input type="number" min="5" max="3600" className="tnum" value={intervalStr} onChange={(e) => setIntervalStr(e.target.value)} /></Field>
+          <TextField
+            label="名称"
+            fieldClassName="col-span-full sm:col-span-1"
+            autoFocus={!task.id}
+            maxLength={64}
+            value={draft.name ?? ""}
+            onValue={(value) => setDraft({ ...draft, name: value })}
+            placeholder={kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信"}
+          />
+          <TextField
+            label={kind === "http" ? "请求 URL" : kind === "icmp" ? "目标主机 (IP / 域名)" : "目标地址"}
+            hint={kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速"}
+            maxLength={260}
+            spellCheck={false}
+            value={draft.target ?? ""}
+            onValue={(value) => setDraft({ ...draft, target: value })}
+            placeholder={kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443"}
+          />
+          <TextField
+            label="间隔（秒）"
+            hint="5–3600"
+            type="number"
+            min="5"
+            max="3600"
+            className="tnum"
+            value={intervalStr}
+            onValue={setIntervalStr}
+          />
         </section>
 
-        <div className="space-y-1.5">
+        <Stack space={1.5}>
           <div className="text-[11px] font-medium text-muted-foreground">常见探测地址一键填入（也可在上方输入框自由自定义）：</div>
-          <div className="flex flex-wrap gap-1.5">
+          <Row wrap align="stretch" gap={1.5}>
             {kind === "http" ? HTTP_PROBE_PRESETS.map((p) => (
               <button key={p.url} type="button" onClick={() => { setDraft((prev) => ({ ...prev, target: p.url, name: prev.name?.trim() ? prev.name : p.name, chain: prev.chain?.trim() ? prev.chain : p.chain })); setCodeStr(String(p.expectCode)) }}
                 className={chipCls((draft.target ?? "").trim() === p.url)}>{p.label}</button>
@@ -145,42 +173,62 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
               const dest = kind === "icmp" ? p.icmp : p.tcp
               return <button key={p.tcp} type="button" onClick={() => setDraft((prev) => ({ ...prev, target: dest, name: prev.name?.trim() ? prev.name : p.name }))} className={chipCls((draft.target ?? "").trim() === dest)}>{p.label}</button>
             })}
-          </div>
-        </div>
+          </Row>
+        </Stack>
 
         {kind === "http" && (
           <section className="grid gap-4 rounded-xl border bg-muted/25 p-4 sm:grid-cols-2">
-            <Field label="期望状态码" hint="留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配">
-              <Input type="number" min="0" max="599" className="tnum bg-background" value={codeStr} onChange={(e) => setCodeStr(e.target.value)} placeholder="0（2xx / 3xx 均通过）" />
-            </Field>
-            <Field label="响应关键词断言" hint="非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败">
-              <Input maxLength={128} spellCheck={false} className="bg-background" value={draft.expect_keyword ?? ""} onChange={(e) => setDraft({ ...draft, expect_keyword: e.target.value })} placeholder="可选，例如 ok 或 healthy" />
-            </Field>
+            <TextField
+              label="期望状态码"
+              hint="留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配"
+              type="number"
+              min="0"
+              max="599"
+              className="tnum bg-background"
+              value={codeStr}
+              onValue={setCodeStr}
+              placeholder="0（2xx / 3xx 均通过）"
+            />
+            <TextField
+              label="响应关键词断言"
+              hint="非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败"
+              maxLength={128}
+              spellCheck={false}
+              className="bg-background"
+              value={draft.expect_keyword ?? ""}
+              onValue={(value) => setDraft({ ...draft, expect_keyword: value })}
+              placeholder="可选，例如 ok 或 healthy"
+            />
           </section>
         )}
 
-        <Field label="链路说明（可选）" hint="可选，用于首页卡片悬停说明与详情页 Ping 顶部链路注解">
-          <Input maxLength={200} value={draft.chain ?? ""} onChange={(e) => setDraft({ ...draft, chain: e.target.value })} placeholder="OVH → PROWEE → ATT5 → OpenAI API" />
-        </Field>
+        <TextField
+          label="链路说明（可选）"
+          hint="可选，用于首页卡片悬停说明与详情页 Ping 顶部链路注解"
+          maxLength={200}
+          value={draft.chain ?? ""}
+          onValue={(value) => setDraft({ ...draft, chain: value })}
+          placeholder="OVH → PROWEE → ATT5 → OpenAI API"
+        />
 
         <section className="space-y-3 border-t pt-4">
-          <div className="flex items-baseline justify-between gap-2"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></div>
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
+          <Row split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Row>
+          <Stack space={1.5}>
+            <Row wrap gap={1.5}>
               <span className="text-[11px] font-medium text-muted-foreground">按区域快选：</span>
               <button type="button" disabled={!overseasIds.length} title="排除中国大陆 / 香港 / 澳门及尚未识别地区的节点" onClick={() => setDraft((p) => ({ ...p, nodes: overseasIds }))} className={chipCls(overseasIds.length > 0 && samePick(overseasIds))}>仅海外节点 ({overseasIds.length})</button>
               <button type="button" disabled={!domesticIds.length} onClick={() => setDraft((p) => ({ ...p, nodes: domesticIds }))} className={chipCls(domesticIds.length > 0 && samePick(domesticIds))}>仅国内/港澳 ({domesticIds.length})</button>
               <button type="button" disabled={!nodes.length} onClick={() => setDraft((p) => ({ ...p, nodes: nodes.map((n) => n.id) }))} className={chipCls(nodes.length > 0 && selectedIds.length === nodes.length)}>全选</button>
               <button type="button" disabled={!selectedIds.length} onClick={() => setDraft((p) => ({ ...p, nodes: [] }))} className={chipCls(false)}>清空</button>
-            </div>
+            </Row>
             {unknownCount > 0 && <p className="text-[11px] text-near">另有 {unknownCount} 台尚未识别地区的节点未自动勾选，请手动确认</p>}
             <p className="text-[11px] text-muted-foreground">未勾选探测的节点在前台卡片将自动显示主题中配置的占位微条（如「OpenAI 响应 · 关闭」），可在「外观 → 主题设置」自定义文案与颜色。</p>
-          </div>
+          </Stack>
           <NodePicker nodes={nodes} chosen={selectedSet} onPick={toggleGroup} />
           <OptionRow title="新节点自动加入" hint="以后添加的节点自动运行此探测任务" toggle><Switch checked={Boolean(draft.auto_join)} onCheckedChange={(v) => setDraft({ ...draft, auto_join: v })} /></OptionRow>
           <OptionRow title="置顶到首页卡片" hint="开启后，在对应节点首页卡片底部直接展示该任务的近期响应微柱（如 OpenAI 响应、三网主线路）" toggle><Switch checked={Boolean(draft.card_pin)} onCheckedChange={(v) => setDraft({ ...draft, card_pin: v })} /></OptionRow>
         </section>
-      </div>
+      </Stack>
     </DialogFormShell>
   )
 }
@@ -208,7 +256,7 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
   return (
     <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} maxWidth="sm:max-w-xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
       <section className="min-w-0 space-y-3">
-        <div className="flex items-baseline justify-between gap-2"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {tasks.length}</span></div>
+        <Row split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {tasks.length}</span></Row>
         <ProbePicker tasks={tasks} chosen={pickedSet} onPick={toggleTasks} />
       </section>
     </DialogFormShell>
@@ -227,7 +275,7 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
         <NodeSearch className="min-w-0 flex-1 sm:w-64 sm:flex-none" value={keyword} onChange={setKeyword} />
         <GroupFilter nodes={nodes} value={group} onChange={setGroup} className="w-32" />
       </div>
-      <Card className="overflow-x-auto p-0">
+      <Card variant="table">
         <Table>
           <TableHeader><TableRow><TableHead className="w-[32%]">节点</TableHead><TableHead>探测任务</TableHead>{isAdmin && <TableHead className="w-13 text-right">操作</TableHead>}</TableRow></TableHeader>
           <TableBody>

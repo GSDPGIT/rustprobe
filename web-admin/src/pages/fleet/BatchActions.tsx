@@ -1,10 +1,7 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Field, Segments } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Field, Segments, TextField } from "@/components/common"
+import { Badge, Button, Choice, Columns, Row, SelectItem, Stack } from "@/components/ui"
 import { api, batchNodes, type Node, type PingTask } from "@/lib/api"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
@@ -43,15 +40,23 @@ export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onC
   }
   return (
     <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={`应用到 ${ids.length} 台`}>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <Columns>
         <Field label="计费周期">
-          <Select value={cycle} onValueChange={setCycle}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">{CYCLES.map(([val, lbl]) => <SelectItem key={val} value={val}>{lbl}</SelectItem>)}</SelectContent>
-          </Select>
+          <Choice value={cycle} onValueChange={setCycle}>
+            {CYCLES.map(([val, lbl]) => <SelectItem key={val} value={val}>{lbl}</SelectItem>)}
+          </Choice>
         </Field>
-        <Field label="结算币种" hint="如 CNY、USD、EUR、HKD、JPY"><Input maxLength={3} spellCheck={false} className="uppercase" value={currency} onChange={(e) => setCurrency(e.target.value)} placeholder="CNY" /></Field>
-      </div>
+        <TextField
+          label="结算币种"
+          hint="如 CNY、USD、EUR、HKD、JPY"
+          maxLength={3}
+          spellCheck={false}
+          className="uppercase"
+          value={currency}
+          onValue={setCurrency}
+          placeholder="CNY"
+        />
+      </Columns>
     </DialogFormShell>
   )
 }
@@ -86,16 +91,16 @@ export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; on
     <DialogFormShell title="批量绑定 / 解绑探测任务" description={`为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`}
       maxWidth="sm:max-w-lg" locked={busy} onClose={onClose} onSubmit={submit} submitDisabled={busy || picked.size === 0}
       submitLabel={busy ? "处理中…" : mode === "bind_ping_tasks" ? `绑定 ${picked.size} 项到 ${ids.length} 台` : `解绑 ${picked.size} 项（${ids.length} 台）`}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <Row wrap split>
         <Segments label="绑定模式" value={mode} onPick={setMode} options={[{ key: "bind_ping_tasks", label: "批量追加绑定" }, { key: "unbind_ping_tasks", label: "批量解除绑定" }]} />
         {tasks && tasks.length > 0 && (
-          <div className="flex items-center gap-1.5 text-xs">
+          <Row gap={1.5} className="text-xs">
             <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set(tasks.map((t) => t.id)))}>全选</Button>
             <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set())}>清空</Button>
-          </div>
+          </Row>
         )}
-      </div>
-      <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-lg border p-2">
+      </Row>
+      <Stack space={1.5} className="max-h-64 overflow-y-auto rounded-lg border p-2">
         {tasks === null ? <p className="py-6 text-center text-xs text-muted-foreground">正在加载探测任务列表…</p>
           : !tasks.length ? <p className="py-6 text-center text-xs text-muted-foreground">暂无可用探测任务，请先在「网络拨测」中添加</p>
           : tasks.map((t) => {
@@ -111,7 +116,7 @@ export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; on
               </label>
             )
           })}
-      </div>
+      </Stack>
     </DialogFormShell>
   )
 }

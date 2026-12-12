@@ -1,12 +1,9 @@
 import { useRef, useState } from "react"
 import { Upload } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, SwitchRow } from "@/components/common"
+import { AdvancedFold, Field, SwitchRow, TextField } from "@/components/common"
 import { ZoneInput } from "@/components/suggest"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
+import { Badge, Button, Card, Columns, Row, Stack } from "@/components/ui"
 import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 import { OpsPubkeyCard, ReadonlyApiKeysCard, ScriptableWidgetFold } from "@/pages/settings/IntegrationsCards"
@@ -66,27 +63,45 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
     }).then((ok) => ok && onSaved())
 
   return (
-    <div className="space-y-4">
-      <Card className="gap-4 p-5">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="站点名称"><Input value={str("site_name")} onChange={(e) => set("site_name", e.target.value)} placeholder="RustProbe" /></Field>
-          <Field label="站点主域名 (site_url)" hint="例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接">
-            <Input spellCheck={false} value={str("site_url")} onChange={(e) => set("site_url", e.target.value)} placeholder="https://probe.example.com" />
-          </Field>
-          <Field label="历史数据保留天数" hint="1–365 天，超出的自动清理，累计流量不受影响" helpWidth="max-w-66 min-[408px]:max-w-94" help={<><p>默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。</p><p>最近 <span className="whitespace-nowrap">7 天</span>按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。</p><p>上限 <span className="whitespace-nowrap">365 天</span>。</p></>}>
-            <Input type="number" className="tnum" value={str("retention_days")} onChange={(e) => set("retention_days", e.target.value)} placeholder="30" />
-          </Field>
+    <Stack>
+      <Card variant="panel">
+        <Columns>
+          <TextField
+            label="站点名称"
+            value={str("site_name")}
+            onValue={(value) => set("site_name", value)}
+            placeholder="RustProbe"
+          />
+          <TextField
+            label="站点主域名 (site_url)"
+            hint="例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接"
+            spellCheck={false}
+            value={str("site_url")}
+            onValue={(value) => set("site_url", value)}
+            placeholder="https://probe.example.com"
+          />
+          <TextField
+            label="历史数据保留天数"
+            hint="1–365 天，超出的自动清理，累计流量不受影响"
+            helpWidth="max-w-66 min-[408px]:max-w-94"
+            help={<><p>默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。</p><p>最近 <span className="whitespace-nowrap">7 天</span>按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。</p><p>上限 <span className="whitespace-nowrap">365 天</span>。</p></>}
+            type="number"
+            className="tnum"
+            value={str("retention_days")}
+            onValue={(value) => set("retention_days", value)}
+            placeholder="30"
+          />
           <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
-            <div className="flex items-center gap-2">
+            <Row>
               {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></div>
+              <Row gap={0} className="size-9 shrink-0 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Row>
               <Button size="sm" variant="outline" onClick={() => iconInput.current?.click()}><Upload /> 选择图标</Button>
               {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
               <input ref={iconInput} type="file" accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico" className="hidden" onChange={(e) => {
                 const picked = e.target.files?.[0]; e.target.value = ""
                 if (picked) void buildIconPair(picked).then((p) => applyIcons(p, "站点图标已更新"), (err: Error) => toast.error(err.message))
               }} />
-            </div>
+            </Row>
           </Field>
           <Field label="时区" hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}>
             <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
@@ -98,11 +113,17 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
               </p>
             )}
           </Field>
-          <Field label="GitHub 代理" hint="留空直连，只在 hub 拉不到 GitHub Release 时填" helpWidth="max-w-58 min-[376px]:max-w-86" help={<p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>}>
-            <Input value={str("github_proxy")} onChange={(e) => set("github_proxy", e.target.value)} placeholder="https://ghfast.top" />
-          </Field>
-        </div>
-        <div className="space-y-4">
+          <TextField
+            label="GitHub 代理"
+            hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
+            helpWidth="max-w-58 min-[376px]:max-w-86"
+            help={<p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>}
+            value={str("github_proxy")}
+            onValue={(value) => set("github_proxy", value)}
+            placeholder="https://ghfast.top"
+          />
+        </Columns>
+        <Stack>
           <SwitchRow label="开放公开状态页" hint="关闭后所有页面需登录" checked={s.public_page !== "off"} onChange={(v) => set("public_page", v ? "on" : "off")} />
           <SwitchRow
             label="信任已签名的代理客户端地址"
@@ -113,7 +134,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             checked={s.origin_cdn_only === "on"}
             onChange={(v) => set("origin_cdn_only", v ? "on" : "off")}
           />
-        </div>
+        </Stack>
         <div><Button size="sm" onClick={saveGeneral}>保存站点设置</Button></div>
       </Card>
       <OpsPubkeyCard pubkey={str("ops_pubkey")} onChangePubkey={(v) => set("ops_pubkey", v)} onSavePubkey={(hex) => save({ ops_pubkey: hex }, hex ? "零信任运维公钥已保存" : "已清除零信任运维公钥")} />
@@ -122,6 +143,6 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
         <SwitchRow label="启用全站节点 IP 定期 RBL 信誉巡检 (rbl_enable)" hint="开启后定期对公网节点执行 DNSBL 查询，命中黑名单时在节点详情展示并触发 RBL 告警通知" checked={s.rbl_enable === "on"} onChange={(v) => { const flag = v ? "on" : "off"; set("rbl_enable", flag); void save({ rbl_enable: flag }, v ? "已开启全局 RBL 自动巡检" : "已关闭全局 RBL 自动巡检") }} />
       </AdvancedFold>
       <ScriptableWidgetFold key={issuedKey || "default"} site={siteBase} initialKey={issuedKey} />
-    </div>
+    </Stack>
   )
 }

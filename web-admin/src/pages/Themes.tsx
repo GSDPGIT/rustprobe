@@ -2,11 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Help } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import {
+  Badge,
+  Button,
+  Card,
+  Columns,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Modal,
+  Row,
+  Stack,
+} from "@/components/ui"
 import { api, configFields, upload } from "@/lib/api"
 import { type ThemeItem, ThemeSettingsDialog } from "@/pages/themes/ThemeSettingsDialog"
 
@@ -64,10 +72,10 @@ export function Themes() {
   if (!items) return null
 
   return (
-    <div className="space-y-4">
-      <Card className="gap-4 p-5">
+    <Stack>
+      <Card variant="panel">
         <div>
-          <div className="flex items-center gap-1.5">
+          <Row gap={1.5}>
             <h3 className="text-sm font-medium">安装主题</h3>
             <Help width="max-w-64 min-[480px]:max-w-112">
               <p>填主题的 GitHub 仓库地址，例如 <span className="whitespace-nowrap">https://github.com/GSDPGIT/rustprobe</span> 或第三方主题仓库。</p>
@@ -79,7 +87,7 @@ export function Themes() {
             <Button size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7" asChild>
               <a href="https://rustprobe.com/themes" target="_blank" rel="noreferrer"><Palette /> 浏览主题</a>
             </Button>
-          </div>
+          </Row>
           <p className="mt-1 text-xs text-muted-foreground">主题代码在访客浏览器中执行，请只安装可信来源。</p>
         </div>
         <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); installFrom("github", () => api("/theme-install", { method: "POST", body: JSON.stringify({ url: repoUrl.trim() }) })) }}>
@@ -90,7 +98,7 @@ export function Themes() {
         </form>
       </Card>
 
-      <div className="grid items-start gap-3 sm:grid-cols-2">
+      <Columns gap={3} className="items-start">
         {items.map((it) => {
           const httpSrc = it.url && /^https?:\/\//i.test(it.url.trim())
           return (
@@ -100,16 +108,16 @@ export function Themes() {
                   <img src={`/api/themes/${it.short}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
                 </button>
               )}
-              <div className="flex items-start gap-3">
+              <Row align="start" gap={3}>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline gap-2">
+                  <Row align="baseline">
                     <h3 className="font-medium">{it.name}</h3>
                     {it.selected && <Badge>当前</Badge>}
                     {it.builtin && <Badge variant="secondary" className="font-normal">内置</Badge>}
-                  </div>
+                  </Row>
                   <p className="mt-1 text-sm text-muted-foreground">{it.description}</p>
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
+                <Row gap={1} className="shrink-0">
                   <Button size="sm" variant={it.selected ? "secondary" : "default"} disabled={it.selected} onClick={() => void pickTheme(it.short)}>{it.selected ? "使用中" : "使用"}</Button>
                   {configFields(it.config).length > 0 && <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => void loadSettings(it)}><SlidersHorizontal /></Button>}
                   {!it.builtin && it.url.startsWith("https://github.com/") && (
@@ -118,8 +126,8 @@ export function Themes() {
                     </Button>
                   )}
                   {!it.builtin && <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={Boolean(job)} onClick={() => setRemoving(it)}><Trash2 /></Button>}
-                </div>
-              </div>
+                </Row>
+              </Row>
               <p className="tnum text-xs text-muted-foreground">
                 {it.author} · {it.version}
                 {httpSrc && <>{" · "}<a className="hover:underline" href={it.url.trim()} target="_blank" rel="noreferrer">源码</a></>}
@@ -127,15 +135,13 @@ export function Themes() {
             </Card>
           )
         })}
-      </div>
+      </Columns>
 
       {zoomed && (
-        <Dialog open onOpenChange={(o) => !o && setZoomed(null)}>
-          <DialogContent className="sm:max-w-4xl">
-            <DialogHeader><DialogTitle>{zoomed.name} 预览图</DialogTitle><DialogDescription>{zoomed.author} · {zoomed.version}</DialogDescription></DialogHeader>
-            <img src={`/api/themes/${zoomed.short}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
-          </DialogContent>
-        </Dialog>
+        <Modal onClose={() => setZoomed(null)} className="sm:max-w-4xl">
+          <DialogHeader><DialogTitle>{zoomed.name} 预览图</DialogTitle><DialogDescription>{zoomed.author} · {zoomed.version}</DialogDescription></DialogHeader>
+          <img src={`/api/themes/${zoomed.short}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
+        </Modal>
       )}
       {editing && <ThemeSettingsDialog theme={editing.theme} saved={editing.saved} onClose={() => setEditing(null)} />}
       {removing && (
@@ -145,6 +151,6 @@ export function Themes() {
           confirmLabel="删除" busy={Boolean(job)} onClose={() => setRemoving(null)} onConfirm={() => deleteTheme(removing)}
         />
       )}
-    </div>
+    </Stack>
   )
 }

@@ -1,11 +1,19 @@
 import { useId, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { ALL_COUNTRY_CODES, CountryBadge, CountryFlag, regionName } from "@/components/Flag"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import {
+  Badge,
+  Button,
+  Choice,
+  Input,
+  Popover,
+  PopoverAnchor,
+  PopoverContent,
+  PopoverTrigger,
+  Row,
+  SelectItem,
+  Stack,
+} from "@/components/ui"
 import { groupsOf, inGroup, type Node, type PingTask } from "@/lib/api"
 
 const TOP_ISO = ["CN", "HK", "TW", "MO", "JP", "SG", "KR", "US", "DE", "GB", "NL", "FR", "CA", "AU", "RU"]
@@ -28,14 +36,11 @@ export function GroupFilter({ nodes, value, onChange, className = "" }: { nodes:
   const groups = groupsOf(nodes)
   if (!groups.length) return null
   return (
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className={className} aria-label="按分组筛选"><SelectValue /></SelectTrigger>
-      <SelectContent position="popper">
-        <SelectItem value="all">全部分组</SelectItem>
-        {groups.map((g) => <SelectItem key={g} value={`=${g}`}>{g}</SelectItem>)}
-        <SelectItem value="none">未分组</SelectItem>
-      </SelectContent>
-    </Select>
+    <Choice label="按分组筛选" triggerClass={className} value={value} onValueChange={onChange}>
+      <SelectItem value="all">全部分组</SelectItem>
+      {groups.map((g) => <SelectItem key={g} value={`=${g}`}>{g}</SelectItem>)}
+      <SelectItem value="none">未分组</SelectItem>
+    </Choice>
   )
 }
 
@@ -53,11 +58,11 @@ function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set
   const hitCount = p.visible.filter((it) => p.chosen.has(it.id)).length
   return (
     <div className="rounded-lg border">
-      <div className="flex flex-wrap items-center gap-1 border-b p-2">
+      <Row wrap gap={1} className="border-b p-2">
         {p.toolbar}
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === p.visible.length} onClick={() => p.onPick(p.visible, true)}>全选</Button>
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === 0} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
-      </div>
+      </Row>
       <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${p.listClass}`}>
         {p.visible.map((it) => (
           <label key={it.id} title={p.title(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
@@ -173,14 +178,14 @@ export function QuickFlagPicker({ code, pinned, auto, onPick }: { code: string; 
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-60 p-2">
-        <div className="space-y-2">
+        <Stack space={2}>
           <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜中文名或代码，如 香港 / JP" className="h-7 pl-7 text-xs" />
           </div>
           <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={pick} />
-        </div>
+        </Stack>
       </PopoverContent>
     </Popover>
   )

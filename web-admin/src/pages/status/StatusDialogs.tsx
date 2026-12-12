@@ -1,13 +1,9 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react"
 import { BellRing, Clock, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA } from "@/components/common"
+import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/common"
 import { NodePicker } from "@/components/pickers"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
+import { Badge, Button, Choice, Columns, Row, SelectItem, Stack, Switch } from "@/components/ui"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/api"
 import { EmptyBox, FormModal, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
@@ -61,26 +57,49 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   return (
     <FormModal title={editing ? "编辑分身状态页" : "新建分身状态页"} description={<>为不同客户群、业务线或公开状态展示创建独立访问路径 <code>/s/&lt;slug&gt;</code> 与专属 RSS 订阅源。</>}
       submitLabel="保存状态页" saving={saving} maxWidth="sm:max-w-2xl" scrollable onClose={onClose} onSubmit={handleSubmit}>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="路径标识 (slug)" hint={`公开访问地址：/s/${slug.trim().toLowerCase() || "example"}`}>
-          <Input autoFocus={!editing} maxLength={48} spellCheck={false} className="font-mono text-xs lowercase" value={slug} onChange={(e) => setSlug(e.target.value.toLowerCase())} placeholder="vip-asia" />
-        </Field>
-        <Field label="状态页标题"><Input maxLength={64} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="亚太专线服务状态" /></Field>
-        <Field label="副标题说明（可选）"><Input maxLength={120} value={subtitle} onChange={(e) => setSubtitle(e.target.value)} placeholder="7×24 小时实时可用率与核心链路监控" /></Field>
-        <Field label="自定义 Logo URL（可选）"><Input maxLength={256} spellCheck={false} value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)} placeholder="https://example.com/logo.svg" /></Field>
-        <Field label="自定义绑定域名 CNAME（可选）" hint="将该域名 CNAME 解析至 Hub 并配置反代后，根路径直接渲染此分身状态页" className="sm:col-span-2">
-          <Input maxLength={190} spellCheck={false} className="font-mono text-xs lowercase" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="status.example.com" />
-        </Field>
-      </div>
+      <Columns>
+        <TextField
+          label="路径标识 (slug)"
+          hint={`公开访问地址：/s/${slug.trim().toLowerCase() || "example"}`}
+          autoFocus={!editing}
+          maxLength={48}
+          spellCheck={false}
+          className="font-mono text-xs lowercase"
+          value={slug}
+          onValue={(value) => setSlug(value.toLowerCase())}
+          placeholder="vip-asia"
+        />
+        <TextField label="状态页标题" maxLength={64} value={title} onValue={setTitle} placeholder="亚太专线服务状态" />
+        <TextField label="副标题说明（可选）" maxLength={120} value={subtitle} onValue={setSubtitle} placeholder="7×24 小时实时可用率与核心链路监控" />
+        <TextField
+          label="自定义 Logo URL（可选）"
+          maxLength={256}
+          spellCheck={false}
+          value={logoUrl}
+          onValue={setLogoUrl}
+          placeholder="https://example.com/logo.svg"
+        />
+        <TextField
+          label="自定义绑定域名 CNAME（可选）"
+          hint="将该域名 CNAME 解析至 Hub 并配置反代后，根路径直接渲染此分身状态页"
+          fieldClassName="sm:col-span-2"
+          maxLength={190}
+          spellCheck={false}
+          className="font-mono text-xs lowercase"
+          value={domain}
+          onValue={setDomain}
+          placeholder="status.example.com"
+        />
+      </Columns>
       <section className="space-y-2.5">
-        <div className="flex items-baseline justify-between gap-2"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></div>
+        <Row split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Row>
         <NodePicker nodes={nodes} chosen={pickedSet} onPick={toggleNodes} />
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
       </section>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <Columns gap={3}>
         <OptionRow title="隐藏账单与硬件配置（纯客户视图）" hint="开启后在接口层彻底剥离价格、到期日、CPU 型号、系统内核、磁盘分区与容器明细" toggle><Switch checked={!showHardware} onCheckedChange={(hide) => setShowHardware(!hide)} /></OptionRow>
         <OptionRow title="展示三网与服务拨测矩阵" hint="在该分身状态页展示关联节点的延迟与丢包矩阵" toggle><Switch checked={showMatrix} onCheckedChange={setShowMatrix} /></OptionRow>
-      </div>
+      </Columns>
     </FormModal>
   )
 }
@@ -112,30 +131,32 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
   return (
     <FormModal title={editing ? "更新故障与维护公告" : "发布故障与维护公告"} description="公告将实时同步到对应的公开状态页横幅与时间轴，并写入状态页的 RSS 2.0 订阅源。"
       submitLabel={editing ? "保存进展" : "立即发布"} saving={saving} maxWidth="sm:max-w-xl" scrollable onClose={onClose} onSubmit={handleSubmit}>
-      <Field label="标题"><Input autoFocus={!editing} maxLength={100} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：香港核心机房上游国际海缆计划割接" /></Field>
-      <div className="grid gap-4 sm:grid-cols-3">
+      <TextField
+        label="标题"
+        autoFocus={!editing}
+        maxLength={100}
+        value={title}
+        onValue={setTitle}
+        placeholder="例如：香港核心机房上游国际海缆计划割接"
+      />
+      <Columns columns={3}>
         <Field label="展示范围">
-          <Select value={scope} onValueChange={setScope}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">
-              <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
-              {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
-            </SelectContent>
-          </Select>
+          <Choice value={scope} onValueChange={setScope}>
+            <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
+            {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
+          </Choice>
         </Field>
         <Field label="影响等级">
-          <Select value={severity} onValueChange={(v) => setSeverity(v as IncidentSeverity)}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">{(Object.keys(SEVERITY_INFO) as IncidentSeverity[]).map((k) => <SelectItem key={k} value={k}>{SEVERITY_INFO[k].label}</SelectItem>)}</SelectContent>
-          </Select>
+          <Choice value={severity} onValueChange={(v) => setSeverity(v as IncidentSeverity)}>
+            {(Object.keys(SEVERITY_INFO) as IncidentSeverity[]).map((k) => <SelectItem key={k} value={k}>{SEVERITY_INFO[k].label}</SelectItem>)}
+          </Choice>
         </Field>
         <Field label="当前进展状态">
-          <Select value={status} onValueChange={(v) => setStatus(v as IncidentStatus)}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">{(Object.keys(STATUS_INFO) as IncidentStatus[]).map((k) => <SelectItem key={k} value={k}>{STATUS_INFO[k].label}</SelectItem>)}</SelectContent>
-          </Select>
+          <Choice value={status} onValueChange={(v) => setStatus(v as IncidentStatus)}>
+            {(Object.keys(STATUS_INFO) as IncidentStatus[]).map((k) => <SelectItem key={k} value={k}>{STATUS_INFO[k].label}</SelectItem>)}
+          </Choice>
         </Field>
-      </div>
+      </Columns>
       <Field label="时间轴进展记录" hint="建议每行一条带时间点的处理记录，清晰呈现排查与恢复过程"
         action={<button type="button" onClick={insertStamp} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><Clock className="size-3" /> 插入当前时间</button>}>
         <textarea rows={5} className={`${TEXTAREA} text-xs`} placeholder="[12-01 21:00] 监控发现部分跨境链路延迟升高，正在切换备用路由…" value={body} onChange={(e) => setBody(e.target.value)} />
@@ -162,18 +183,18 @@ export function StatusSubscribersFold() {
       {items.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {items.map((sub) => (
-            <div key={sub.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs">
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-2">
+            <Row key={sub.id} wrap split gap={3} className="py-2.5 text-xs">
+              <Stack space={0.5} className="min-w-0">
+                <Row wrap>
                   <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
                   <Badge variant="secondary" className="font-mono text-[10px] font-normal">{sub.page_slug ? `/s/${sub.page_slug}` : "全局状态页"}</Badge>
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
                   <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
-                </div>
+                </Row>
                 <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
-              </div>
+              </Stack>
               <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
-            </div>
+            </Row>
           ))}
         </div>
       ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}

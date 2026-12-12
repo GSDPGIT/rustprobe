@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { Check, ChevronDown } from "lucide-react"
-import { Input } from "@/components/ui/input"
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
+import { Input, Popover, PopoverAnchor, PopoverContent } from "@/components/ui"
 import { zoneNames, zoneOffset } from "@/lib/format"
 
 interface Candidate { value: string; note?: string }

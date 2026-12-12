@@ -1,13 +1,8 @@
 import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, Field, OptionRow, TEXTAREA } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
+import { ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/common"
+import { Badge, Button, Card, Choice, Columns, Input, Row, SelectItem, Stack, Switch } from "@/components/ui"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/api"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
@@ -67,16 +62,30 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
   return (
     <DialogFormShell title={editing ? "编辑通知通道" : "添加命名通知通道"} description="支持按节点分组与告警类别精准分流，例如将「亚太主力」的硬件/离线告警推至运维飞书群，账单提醒推至个人 Bark。"
       maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={save} submitLabel={busy ? "保存中…" : "保存通道"} submitDisabled={busy}>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="通道名称" hint="便于识别用途，例如：运维主力飞书群"><Input autoFocus={!editing} maxLength={48} value={name} onChange={(e) => setName(e.target.value)} placeholder="运维主力飞书群" /></Field>
+      <Columns>
+        <TextField
+          label="通道名称"
+          hint="便于识别用途，例如：运维主力飞书群"
+          autoFocus={!editing}
+          maxLength={48}
+          value={name}
+          onValue={setName}
+          placeholder="运维主力飞书群"
+        />
         <Field label="推送平台">
-          <Select value={kind} onValueChange={(v) => { setKind(v as NotifyChannelKind); setDropSecret(false) }}>
-            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-            <SelectContent position="popper">{(Object.keys(PLATFORMS) as NotifyChannelKind[]).map((k) => <SelectItem key={k} value={k}>{PLATFORMS[k].label}</SelectItem>)}</SelectContent>
-          </Select>
+          <Choice value={kind} onValueChange={(v) => { setKind(v as NotifyChannelKind); setDropSecret(false) }}>
+            {(Object.keys(PLATFORMS) as NotifyChannelKind[]).map((k) => <SelectItem key={k} value={k}>{PLATFORMS[k].label}</SelectItem>)}
+          </Choice>
         </Field>
-      </div>
-      <Field label={spec.targetLbl} hint={spec.targetHint}><Input spellCheck={false} value={target} onChange={(e) => setTarget(e.target.value)} placeholder={spec.targetPh} /></Field>
+      </Columns>
+      <TextField
+        label={spec.targetLbl}
+        hint={spec.targetHint}
+        spellCheck={false}
+        value={target}
+        onValue={setTarget}
+        placeholder={spec.targetPh}
+      />
       {spec.secretKind !== "none" && (
         <Field label={spec.secretLbl || "密钥"} hint={editing && initial.secret_set ? (dropSecret ? "保存后将清除已存密钥" : "已设置，留空保持不变") : spec.secretHint}
           action={editing && initial.secret_set && !spec.secretReq ? <button type="button" onClick={() => setDropSecret((v) => !v)} className="text-xs text-muted-foreground hover:text-foreground hover:underline">{dropSecret ? "取消清除" : "清除已存密钥"}</button> : undefined}>
@@ -86,22 +95,22 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
         </Field>
       )}
       <Field label="绑定节点分组" hint={groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警`}>
-        <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
-          <div className="flex flex-wrap gap-1.5">
+        <Stack space={2} className="rounded-xl border bg-muted/20 p-3">
+          <Row wrap align="stretch" gap={1.5}>
             <button type="button" onClick={() => setGroups([])} className={pillCls(groups.length === 0)}>全站所有节点</button>
             {groupPool.map((g) => <button key={g} type="button" onClick={() => toggleGroup(g)} className={pillCls(groups.includes(g))}>{g}</button>)}
-          </div>
-          <div className="flex items-center gap-2 pt-1">
+          </Row>
+          <Row className="pt-1">
             <Input maxLength={13} value={extraGroup} onChange={(e) => setExtraGroup(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addGroup() } }} placeholder="输入新分组名按回车预绑定…" className="h-7 bg-background text-xs" />
             <Button type="button" size="xs" variant="outline" disabled={!extraGroup.trim()} onClick={addGroup}>添加分组</Button>
-          </div>
-        </div>
+          </Row>
+        </Stack>
       </Field>
       <Field label="订阅事件类别" hint={events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`}>
-        <div className="flex flex-wrap gap-1.5 rounded-xl border bg-muted/20 p-3">
+        <Row wrap align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
           <button type="button" onClick={() => setEvents([])} className={pillCls(events.length === 0)}>全部事件</button>
           {EVENTS.map(([k, lbl]) => <button key={k} type="button" onClick={() => toggleEvent(k)} className={pillCls(events.includes(k))}>{lbl}</button>)}
-        </div>
+        </Row>
       </Field>
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" toggle><Switch checked={enabled} onCheckedChange={setEnabled} /></OptionRow>
     </DialogFormShell>
@@ -138,46 +147,46 @@ export function MultiChannelMatrix() {
   }
 
   return (
-    <Card className="gap-4 p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <Card variant="panel">
+      <Row wrap split align="start" gap={3}>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <Row>
             <Route className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">多通道分组告警路由</h3>
             {channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>}
-          </div>
+          </Row>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。</p>
         </div>
         <Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>
-      </div>
+      </Row>
 
       {channels && channels.length > 0 ? (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <Columns gap={3}>
           {channels.map((ch) => {
             const spec = PLATFORMS[ch.kind] ?? PLATFORMS.webhook, grps = splitCsvList(ch.groups), evLabels = splitCsvList(ch.events).map((k) => EVENT_NAMES.get(k) ?? k)
             return (
               <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
-                <div className="space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5"><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></div>
+                <Stack space={2.5}>
+                  <Row split align="start">
+                    <Stack space={1} className="min-w-0">
+                      <Row wrap gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Row>
                       <p className="tnum truncate font-mono text-[11px] text-muted-foreground" title={ch.target}>{ch.target}</p>
-                    </div>
+                    </Stack>
                     <Switch checked={ch.enabled} disabled={busyId === ch.id} aria-label={`启用 ${ch.name}`} onCheckedChange={(v) => toggleChannel(ch, v)} />
-                  </div>
-                  <div className="flex flex-wrap gap-1 text-[11px]">
+                  </Row>
+                  <Row wrap align="stretch" gap={1} className="text-[11px]">
                     {grps.length ? grps.map((g) => <Badge key={g} variant="secondary" className="font-normal">分组: {g}</Badge>) : <Badge variant="secondary" className="font-normal">全站节点</Badge>}
                     {evLabels.length ? evLabels.map((lbl) => <Badge key={lbl} variant="outline" className="font-normal text-muted-foreground">{lbl}</Badge>) : <Badge variant="outline" className="font-normal text-muted-foreground">全部事件</Badge>}
-                  </div>
-                </div>
-                <div className="flex items-center justify-end gap-1 border-t pt-2.5">
+                  </Row>
+                </Stack>
+                <Row gap={1} className="justify-end border-t pt-2.5">
                   <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>
                   <Button size="xs" variant="ghost" onClick={() => setDraft(ch)}><Pencil className="size-3" /> 编辑</Button>
                   <Button size="xs" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setToDelete(ch)}><Trash2 className="size-3" /> 删除</Button>
-                </div>
+                </Row>
               </div>
             )
           })}
-        </div>
+        </Columns>
       ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null}
       {draft && <ChannelEditorDialog initial={draft} knownGroups={knownGroups} onClose={() => setDraft(null)} onSaved={refresh} />}
       {toDelete && <ConfirmDialog title={`删除通知通道「${toDelete.name}」？`} description="删除后该通道将不再接收任何告警通知。" confirmLabel="确认删除" busy={busyId === toDelete.id} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}

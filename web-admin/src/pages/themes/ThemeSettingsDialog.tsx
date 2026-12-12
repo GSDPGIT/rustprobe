@@ -2,11 +2,7 @@ import { type FormEvent, useRef, useState } from "react"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/common"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
+import { Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/api"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -106,10 +102,13 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       <textarea rows={isCss ? 8 : 4} spellCheck={isCss ? false : undefined} className={`${TEXT_BOX} ${isCss ? "font-mono text-xs" : "text-sm"}`}
         placeholder={isCss ? "/* 例如：自定义卡片圆角或字体\n.surface { border-radius: 14px; } */" : undefined} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
     ) : f.type === "select" ? (
-      <Select value={String(draft[f.key] ?? "")} onValueChange={(v) => patch(f.key, v)}>
-        <SelectTrigger className="w-full">{activeSw ? <SelectValue><PaletteSwatch spec={activeSw} /></SelectValue> : <SelectValue />}</SelectTrigger>
-        <SelectContent position="popper">{(f.options ?? []).map((opt) => { const sw = swMap?.get(opt.value); return <SelectItem key={opt.value} value={opt.value}>{sw ? <PaletteSwatch spec={sw} /> : opt.label || opt.value}</SelectItem> })}</SelectContent>
-      </Select>
+      <Choice
+        display={activeSw ? <PaletteSwatch spec={activeSw} /> : undefined}
+        value={String(draft[f.key] ?? "")}
+        onValueChange={(v) => patch(f.key, v)}
+      >
+        {(f.options ?? []).map((opt) => { const sw = swMap?.get(opt.value); return <SelectItem key={opt.value} value={opt.value}>{sw ? <PaletteSwatch spec={sw} /> : opt.label || opt.value}</SelectItem> })}
+      </Choice>
     ) : f.type === "number" ? (
       <Input type="number" required step={typeof f.step === "number" && f.step > 0 ? f.step : "any"} min={f.min} max={f.max} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
     ) : <Input spellCheck={f.key === "wallpaper_url" ? false : undefined} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
@@ -117,41 +116,43 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
   }
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className={wide ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}>
-        <DialogHeader><DialogTitle>{theme.name} 设置</DialogTitle></DialogHeader>
-        <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
-          <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
-            {tabbed && (
-              <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
-                {sections.map((sec, idx) => (
-                  <button key={idx} type="button" aria-current={idx === sectionIdx} onClick={() => setSectionIdx(idx)}
-                    className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${idx === sectionIdx ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"}`}>
-                    <span className="whitespace-nowrap sm:whitespace-normal">{sec.label}</span>
-                    {sec.fields.some(dirty) && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />}
-                  </button>
-                ))}
-              </nav>
-            )}
-            <div className={`min-h-0 flex-1 ${wide ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
-              <div className={`grid items-start gap-4 ${wide ? "sm:grid-cols-2" : ""}`}>
-                {tabbed ? sections[sectionIdx].fields.map(renderField)
-                  : entries.map((entry, idx) => entry.type === "title"
-                    ? <h3 key={`heading-${idx}`} className={`pt-2 text-sm font-semibold first:pt-0 ${wide ? "sm:col-span-2" : ""}`}>{entry.label}</h3>
-                    : renderField(entry))}
-              </div>
+    <Modal
+      onClose={onClose}
+      preventAutoFocus
+      className={wide ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
+    >
+      <DialogHeader><DialogTitle>{theme.name} 设置</DialogTitle></DialogHeader>
+      <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
+        <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
+          {tabbed && (
+            <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
+              {sections.map((sec, idx) => (
+                <button key={idx} type="button" aria-current={idx === sectionIdx} onClick={() => setSectionIdx(idx)}
+                  className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${idx === sectionIdx ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"}`}>
+                  <span className="whitespace-nowrap sm:whitespace-normal">{sec.label}</span>
+                  {sec.fields.some(dirty) && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />}
+                </button>
+              ))}
+            </nav>
+          )}
+          <div className={`min-h-0 flex-1 ${wide ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
+            <div className={`grid items-start gap-4 ${wide ? "sm:grid-cols-2" : ""}`}>
+              {tabbed ? sections[sectionIdx].fields.map(renderField)
+                : entries.map((entry, idx) => entry.type === "title"
+                  ? <h3 key={`heading-${idx}`} className={`pt-2 text-sm font-semibold first:pt-0 ${wide ? "sm:col-span-2" : ""}`}>{entry.label}</h3>
+                  : renderField(entry))}
             </div>
           </div>
-          <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
-            <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
-            <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
-            <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={() => importRef.current?.click()} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
-            <input ref={importRef} type="file" accept=".json,application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleImport(f) }} />
-            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={saving}>保存</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+        </div>
+        <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
+          <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
+          <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
+          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={() => importRef.current?.click()} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
+          <input ref={importRef} type="file" accept=".json,application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleImport(f) }} />
+          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+          <Button type="submit" disabled={saving}>保存</Button>
+        </DialogFooter>
+      </form>
+    </Modal>
   )
 }

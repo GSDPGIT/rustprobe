@@ -1,14 +1,28 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
-import { Field, Segments, TEXTAREA } from "@/components/common"
+import { Field, Segments, TEXTAREA, TextField } from "@/components/common"
 import { nameText } from "@/components/pickers"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import {
+  Badge,
+  Button,
+  Choice,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Modal,
+  Row,
+  SelectItem,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/api"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
 import { bytes } from "@/lib/format"
@@ -74,121 +88,137 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
   const canRun = !busy && Boolean(identity) && Boolean(envelopeText.trim()) && node.online
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2"><Terminal className="size-4 text-primary" /><span>零信任安全轻运维 · {nameText(node.name)}</span></DialogTitle>
-          <DialogDescription>在管理员电脑本地签名，再提交签名请求。Agent 会校验节点、部署和运维动作。</DialogDescription>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1 [scrollbar-gutter:stable]">
-          {identity && (
-            <div className="space-y-2 rounded-xl border p-3 text-xs">
-              <p>通过可信渠道从节点导出 <code>/opt/monitor/monitor-agent ops-identity --env-file /opt/monitor/agent.env</code>（Windows 节点路径为 <code>C:\ProgramData\Monitor\monitor-agent.exe ops-identity --env-file C:\ProgramData\Monitor\agent.env</code>）生成的 JSON。核对节点值后，在管理员电脑签名。</p>
-              <p className="break-all">节点标识 <code>{identity.node}</code></p>
-              <p className="break-all">部署标识 <code>{identity.deployment}</code></p>
-              <code className="block break-all select-all">monitor-agent ops-sign ops-key.pem trusted-node-identity.json {signPreview}</code>
-              <label className="block" htmlFor="signed-ops-envelope">本地签名产生的 JSON</label>
-              <textarea id="signed-ops-envelope" rows={3} className={TEXTAREA} placeholder="粘贴包含 payload_b64、sig_b64 和 pubkey_b64 的 JSON" value={envelopeText} onChange={(e) => setEnvelopeText(e.target.value)} />
-            </div>
-          )}
-          {idError && <p role="alert" className="text-xs text-destructive">{idError}</p>}
+    <Modal
+      onClose={onClose}
+      preventAutoFocus
+      className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-3xl"
+    >
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2"><Terminal className="size-4 text-primary" /><span>零信任安全轻运维 · {nameText(node.name)}</span></DialogTitle>
+        <DialogDescription>在管理员电脑本地签名，再提交签名请求。Agent 会校验节点、部署和运维动作。</DialogDescription>
+      </DialogHeader>
+      <Stack className="min-h-0 flex-1 overflow-y-auto pr-1 [scrollbar-gutter:stable]">
+        {identity && (
+          <Stack space={2} className="rounded-xl border p-3 text-xs">
+            <p>通过可信渠道从节点导出 <code>/opt/monitor/monitor-agent ops-identity --env-file /opt/monitor/agent.env</code>（Windows 节点路径为 <code>C:\ProgramData\Monitor\monitor-agent.exe ops-identity --env-file C:\ProgramData\Monitor\agent.env</code>）生成的 JSON。核对节点值后，在管理员电脑签名。</p>
+            <p className="break-all">节点标识 <code>{identity.node}</code></p>
+            <p className="break-all">部署标识 <code>{identity.deployment}</code></p>
+            <code className="block break-all select-all">monitor-agent ops-sign ops-key.pem trusted-node-identity.json {signPreview}</code>
+            <label className="block" htmlFor="signed-ops-envelope">本地签名产生的 JSON</label>
+            <textarea id="signed-ops-envelope" rows={3} className={TEXTAREA} placeholder="粘贴包含 payload_b64、sig_b64 和 pubkey_b64 的 JSON" value={envelopeText} onChange={(e) => setEnvelopeText(e.target.value)} />
+          </Stack>
+        )}
+        {idError && <p role="alert" className="text-xs text-destructive">{idError}</p>}
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <Segments label="轻运维动作" value={tab} onPick={(next) => { setTab(next); setErrMsg(""); setOkMsg("") }} options={[{ key: "inspect", label: "Top 15 进程 & 端口" }, { key: "restart", label: "重启容器 / 服务" }, { key: "upgrade", label: "升级 Agent" }]} />
-            {tab === "inspect" && <Button size="sm" disabled={!canRun} onClick={() => runSigned("inspect_top")}><RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{procs ? "刷新实时快照" : "签名抓取快照"}</Button>}
-          </div>
+        <Row wrap split>
+          <Segments label="轻运维动作" value={tab} onPick={(next) => { setTab(next); setErrMsg(""); setOkMsg("") }} options={[{ key: "inspect", label: "Top 15 进程 & 端口" }, { key: "restart", label: "重启容器 / 服务" }, { key: "upgrade", label: "升级 Agent" }]} />
+          {tab === "inspect" && <Button size="sm" disabled={!canRun} onClick={() => runSigned("inspect_top")}><RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{procs ? "刷新实时快照" : "签名抓取快照"}</Button>}
+        </Row>
 
-          {!node.online && <p className="rounded-md bg-near/15 px-3 py-2 text-xs text-near">该节点当前处于离线状态，需等节点重新连接 Hub 后才能下发实时轻运维指令。</p>}
-          {errMsg && <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2.5 text-xs leading-relaxed text-destructive">{errMsg}</div>}
-          {okMsg && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">{okMsg}</div>}
+        {!node.online && <p className="rounded-md bg-near/15 px-3 py-2 text-xs text-near">该节点当前处于离线状态，需等节点重新连接 Hub 后才能下发实时轻运维指令。</p>}
+        {errMsg && <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2.5 text-xs leading-relaxed text-destructive">{errMsg}</div>}
+        {okMsg && <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">{okMsg}</div>}
 
-          {tab === "inspect" && (
-            <div className="space-y-4">
-              {!procs ? <div className="rounded-xl border border-dashed py-10 text-center text-xs text-muted-foreground">点击右上角「签名抓取快照」，实时拉取该节点的 Top 15 高占用进程与 TCP / UDP 监听端口表。</div> : (
-                <>
-                  <div className="space-y-2">
-                    <h4 className="text-xs font-medium">Top {orderedProcs.length} 活跃进程（点击表头排序）</h4>
-                    <div className="overflow-x-auto rounded-xl border">
-                      <Table>
-                        <TableHeader><TableRow>{PROC_COLS.map(([col, lbl, cls]) => <TableHead key={col} className={cls}><button type="button" onClick={() => setSortBy(col)} className="inline-flex items-center gap-1 hover:text-foreground"><span>{lbl}</span>{sortBy === col && <ArrowDownUp className="size-3" />}</button></TableHead>)}</TableRow></TableHeader>
-                        <TableBody>
-                          {orderedProcs.map((p) => <TableRow key={`${p.pid}-${p.name}`}><TableCell className="tnum font-mono text-xs text-muted-foreground">{p.pid}</TableCell><TableCell className="font-mono text-xs font-medium">{p.name}</TableCell><TableCell className="tnum text-right text-xs">{p.cpu.toFixed(1)}%</TableCell><TableCell className="tnum text-right text-xs">{bytes(p.mem)}</TableCell></TableRow>)}
-                          {!orderedProcs.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">无进程数据</TableCell></TableRow>}
-                        </TableBody>
-                      </Table>
-                    </div>
+        {tab === "inspect" && (
+          <Stack>
+            {!procs ? <div className="rounded-xl border border-dashed py-10 text-center text-xs text-muted-foreground">点击右上角「签名抓取快照」，实时拉取该节点的 Top 15 高占用进程与 TCP / UDP 监听端口表。</div> : (
+              <>
+                <Stack space={2}>
+                  <h4 className="text-xs font-medium">Top {orderedProcs.length} 活跃进程（点击表头排序）</h4>
+                  <div className="overflow-x-auto rounded-xl border">
+                    <Table>
+                      <TableHeader><TableRow>{PROC_COLS.map(([col, lbl, cls]) => <TableHead key={col} className={cls}><button type="button" onClick={() => setSortBy(col)} className="inline-flex items-center gap-1 hover:text-foreground"><span>{lbl}</span>{sortBy === col && <ArrowDownUp className="size-3" />}</button></TableHead>)}</TableRow></TableHeader>
+                      <TableBody>
+                        {orderedProcs.map((p) => <TableRow key={`${p.pid}-${p.name}`}><TableCell className="tnum font-mono text-xs text-muted-foreground">{p.pid}</TableCell><TableCell className="font-mono text-xs font-medium">{p.name}</TableCell><TableCell className="tnum text-right text-xs">{p.cpu.toFixed(1)}%</TableCell><TableCell className="tnum text-right text-xs">{bytes(p.mem)}</TableCell></TableRow>)}
+                        {!orderedProcs.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">无进程数据</TableCell></TableRow>}
+                      </TableBody>
+                    </Table>
                   </div>
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h4 className="text-xs font-medium">监听端口列表 ({visiblePorts.length})</h4>
-                      <Input value={portQuery} onChange={(e) => setPortQuery(e.target.value)} placeholder="按端口号或进程名过滤…" className="h-7 w-48 text-xs" />
-                    </div>
-                    <div className="max-h-60 overflow-y-auto rounded-xl border [scrollbar-gutter:stable]">
-                      <Table>
-                        <TableHeader><TableRow><TableHead className="w-20">协议</TableHead><TableHead>监听地址</TableHead><TableHead className="w-24">PID</TableHead><TableHead>所属进程</TableHead></TableRow></TableHeader>
-                        <TableBody>
-                          {visiblePorts.map((pt, idx) => <TableRow key={`${pt.proto}-${pt.local}-${idx}`}><TableCell><Badge variant="outline" className="px-1.5 py-0 text-[10px] uppercase">{pt.proto}</Badge></TableCell><TableCell className="tnum font-mono text-xs">{pt.local}</TableCell><TableCell className="tnum font-mono text-xs text-muted-foreground">{pt.pid || "—"}</TableCell><TableCell className="font-mono text-xs">{pt.name || "—"}</TableCell></TableRow>)}
-                          {!visiblePorts.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">没有匹配的监听端口</TableCell></TableRow>}
-                        </TableBody>
-                      </Table>
-                    </div>
+                </Stack>
+                <Stack space={2}>
+                  <Row wrap split>
+                    <h4 className="text-xs font-medium">监听端口列表 ({visiblePorts.length})</h4>
+                    <Input value={portQuery} onChange={(e) => setPortQuery(e.target.value)} placeholder="按端口号或进程名过滤…" className="h-7 w-48 text-xs" />
+                  </Row>
+                  <div className="max-h-60 overflow-y-auto rounded-xl border [scrollbar-gutter:stable]">
+                    <Table>
+                      <TableHeader><TableRow><TableHead className="w-20">协议</TableHead><TableHead>监听地址</TableHead><TableHead className="w-24">PID</TableHead><TableHead>所属进程</TableHead></TableRow></TableHeader>
+                      <TableBody>
+                        {visiblePorts.map((pt, idx) => <TableRow key={`${pt.proto}-${pt.local}-${idx}`}><TableCell><Badge variant="outline" className="px-1.5 py-0 text-[10px] uppercase">{pt.proto}</Badge></TableCell><TableCell className="tnum font-mono text-xs">{pt.local}</TableCell><TableCell className="tnum font-mono text-xs text-muted-foreground">{pt.pid || "—"}</TableCell><TableCell className="font-mono text-xs">{pt.name || "—"}</TableCell></TableRow>)}
+                        {!visiblePorts.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">没有匹配的监听端口</TableCell></TableRow>}
+                      </TableBody>
+                    </Table>
                   </div>
-                </>
-              )}
-            </div>
-          )}
+                </Stack>
+              </>
+            )}
+          </Stack>
+        )}
 
-          {tab === "restart" && (
-            <div className="space-y-4 rounded-xl border bg-muted/20 p-4">
-              {discoveredUnits.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-xs text-muted-foreground">点击自动填充节点上已发现的容器或守护服务：</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {discoveredUnits.map((u) => <button key={u.label} type="button" onClick={() => { setSvcKind(u.kind); setSvcName(u.name) }} className="rounded-md border bg-background px-2 py-1 font-mono text-xs hover:bg-accent">{u.label}</button>)}
-                  </div>
-                </div>
-              )}
-              <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
-                <Field label="服务类型">
-                  <Select value={svcKind} onValueChange={(v) => setSvcKind(v as ServiceKind)}>
-                    <SelectTrigger className="w-full bg-background"><SelectValue /></SelectTrigger>
-                    <SelectContent position="popper"><SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem></SelectContent>
-                  </Select>
-                </Field>
-                <Field label="容器或服务名称" hint={svcKind === "docker" ? "例如 nginx-proxy（发送 docker:nginx-proxy）" : svcKind === "systemd" ? "例如 nginx 或 xray（发送 systemd:nginx）" : "例如 Spooler（发送 win_svc:Spooler）"}>
-                  <Input value={svcName} onChange={(e) => setSvcName(e.target.value)} spellCheck={false} placeholder={svcKind === "docker" ? "nginx-proxy" : svcKind === "systemd" ? "nginx" : "Spooler"} className="bg-background font-mono text-xs" />
-                </Field>
-              </div>
-              <div>
-                <Button size="sm" disabled={!canRun || !svcName.trim()} onClick={() => {
-                  const clean = svcName.trim()
-                  if (!UNIT_RE.test(clean)) return void toast.error("名称只能包含字母、数字、点、下划线、@ 或连字符")
-                  void runSigned("restart_unit", `${svcKind}:${clean}`)
-                }}><RotateCcw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在签名并重启…" : `Ed25519 签名重启 ${svcKind}:${svcName.trim() || "..."}`}</Button>
-              </div>
-            </div>
-          )}
-
-          {tab === "upgrade" && (
-            <div className="space-y-3 rounded-xl border bg-muted/20 p-4">
-              <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
-                <p>当前运行版本：<strong className="tnum text-foreground">{node.agent_version ? `v${node.agent_version}` : "未知"}</strong></p>
-                <p>双重零信任校验：Agent 先校验您的管理员 Ed25519 签名指令，再直接从 Hub 拉取对应架构的发布二进制，并强制校验内置 Release 公钥签名、SHA-256 与版本号防降级后原子替换重启。</p>
-              </div>
-              <Field label="期望目标版本（可选）" hint="留空表示升级到 Hub 当前中继的最新签名版，填写如 5.7.0 可锁定版本">
-                <Input value={targetVer} onChange={(e) => setTargetVer(e.target.value)} placeholder="留空默认最新签名版（如 5.7.0）" className="bg-background font-mono text-xs" />
+        {tab === "restart" && (
+          <Stack className="rounded-xl border bg-muted/20 p-4">
+            {discoveredUnits.length > 0 && (
+              <Stack space={1.5}>
+                <div className="text-xs text-muted-foreground">点击自动填充节点上已发现的容器或守护服务：</div>
+                <Row wrap align="stretch" gap={1.5}>
+                  {discoveredUnits.map((u) => <button key={u.label} type="button" onClick={() => { setSvcKind(u.kind); setSvcName(u.name) }} className="rounded-md border bg-background px-2 py-1 font-mono text-xs hover:bg-accent">{u.label}</button>)}
+                </Row>
+              </Stack>
+            )}
+            <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
+              <Field label="服务类型">
+                <Choice
+                  triggerClass="w-full bg-background"
+                  value={svcKind}
+                  onValueChange={(v) => setSvcKind(v as ServiceKind)}
+                >
+                  <SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem>
+                </Choice>
               </Field>
-              <div>
-                <Button size="sm" disabled={!canRun} onClick={() => runSigned("upgrade_agent", cleanVer(targetVer))}>
-                  <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在下发并校验签名升级…" : "Ed25519 签名远程自升级"}
-                </Button>
-              </div>
+              <TextField
+                label="容器或服务名称"
+                hint={svcKind === "docker" ? "例如 nginx-proxy（发送 docker:nginx-proxy）" : svcKind === "systemd" ? "例如 nginx 或 xray（发送 systemd:nginx）" : "例如 Spooler（发送 win_svc:Spooler）"}
+                value={svcName}
+                onValue={setSvcName}
+                spellCheck={false}
+                placeholder={svcKind === "docker" ? "nginx-proxy" : svcKind === "systemd" ? "nginx" : "Spooler"}
+                className="bg-background font-mono text-xs"
+              />
             </div>
-          )}
-        </div>
-        <DialogFooter className="border-t pt-3"><Button type="button" variant="ghost" onClick={onClose}>关闭</Button></DialogFooter>
-      </DialogContent>
-    </Dialog>
+            <div>
+              <Button size="sm" disabled={!canRun || !svcName.trim()} onClick={() => {
+                const clean = svcName.trim()
+                if (!UNIT_RE.test(clean)) return void toast.error("名称只能包含字母、数字、点、下划线、@ 或连字符")
+                void runSigned("restart_unit", `${svcKind}:${clean}`)
+              }}><RotateCcw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在签名并重启…" : `Ed25519 签名重启 ${svcKind}:${svcName.trim() || "..."}`}</Button>
+            </div>
+          </Stack>
+        )}
+
+        {tab === "upgrade" && (
+          <Stack space={3} className="rounded-xl border bg-muted/20 p-4">
+            <Stack space={1} className="text-xs leading-relaxed text-muted-foreground">
+              <p>当前运行版本：<strong className="tnum text-foreground">{node.agent_version ? `v${node.agent_version}` : "未知"}</strong></p>
+              <p>双重零信任校验：Agent 先校验您的管理员 Ed25519 签名指令，再直接从 Hub 拉取对应架构的发布二进制，并强制校验内置 Release 公钥签名、SHA-256 与版本号防降级后原子替换重启。</p>
+            </Stack>
+            <TextField
+              label="期望目标版本（可选）"
+              hint="留空表示升级到 Hub 当前中继的最新签名版，填写如 5.7.0 可锁定版本"
+              value={targetVer}
+              onValue={setTargetVer}
+              placeholder="留空默认最新签名版（如 5.7.0）"
+              className="bg-background font-mono text-xs"
+            />
+            <div>
+              <Button size="sm" disabled={!canRun} onClick={() => runSigned("upgrade_agent", cleanVer(targetVer))}>
+                <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在下发并校验签名升级…" : "Ed25519 签名远程自升级"}
+              </Button>
+            </div>
+          </Stack>
+        )}
+      </Stack>
+      <DialogFooter className="border-t pt-3"><Button type="button" variant="ghost" onClick={onClose}>关闭</Button></DialogFooter>
+    </Modal>
   )
 }
 
@@ -243,41 +273,43 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
   }
 
   return (
-    <Dialog open onOpenChange={(o) => !o && !executing && onClose()}>
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>灰度滚动升级 Agent（Ed25519 零信任双重校验）</DialogTitle>
-          <DialogDescription>已选中 {nodes.length} 台节点，每次并发 2 台滚动升级。每台 Agent 会独立校验管理员签名与内置 Release 公钥后原子替换重启。</DialogDescription>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
-          <div className="divide-y rounded-lg border">
-            {nodes.map((node) => {
-              const id = identities[node.id], st = rowStates[node.id]
-              return (
-                <div key={node.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2"><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></div>
-                    {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
-                  </div>
-                  <div className="shrink-0">
-                    {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
-                      : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
-                      : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
-                      : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
-                  </div>
+    <Modal
+      onClose={onClose}
+      locked={executing}
+      className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-2xl"
+    >
+      <DialogHeader>
+        <DialogTitle>灰度滚动升级 Agent（Ed25519 零信任双重校验）</DialogTitle>
+        <DialogDescription>已选中 {nodes.length} 台节点，每次并发 2 台滚动升级。每台 Agent 会独立校验管理员签名与内置 Release 公钥后原子替换重启。</DialogDescription>
+      </DialogHeader>
+      <Stack space={3} className="min-h-0 flex-1 overflow-y-auto pr-1 text-xs">
+        <div className="divide-y rounded-lg border">
+          {nodes.map((node) => {
+            const id = identities[node.id], st = rowStates[node.id]
+            return (
+              <Row key={node.id} wrap split className="px-3 py-2">
+                <div className="min-w-0">
+                  <Row><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Row>
+                  {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
                 </div>
-              )
-            })}
-          </div>
-          <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 monitor-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
-            <textarea rows={5} className={TEXTAREA} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onChange={(e) => setBatchText(e.target.value)} />
-          </Field>
+                <div className="shrink-0">
+                  {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
+                    : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
+                    : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
+                    : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
+                </div>
+              </Row>
+            )
+          })}
         </div>
-        <DialogFooter className="border-t pt-3">
-          <Button type="button" variant="ghost" disabled={executing} onClick={onClose}>关闭</Button>
-          <Button type="button" disabled={executing || probing || !readyNodes.length || !batchText.trim()} onClick={executeBatch}><RefreshCw className={`size-3.5 ${executing ? "animate-spin" : ""}`} />{executing ? "灰度升级执行中…" : "开始并发灰度升级 (×2)"}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 monitor-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
+          <textarea rows={5} className={TEXTAREA} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onChange={(e) => setBatchText(e.target.value)} />
+        </Field>
+      </Stack>
+      <DialogFooter className="border-t pt-3">
+        <Button type="button" variant="ghost" disabled={executing} onClick={onClose}>关闭</Button>
+        <Button type="button" disabled={executing || probing || !readyNodes.length || !batchText.trim()} onClick={executeBatch}><RefreshCw className={`size-3.5 ${executing ? "animate-spin" : ""}`} />{executing ? "灰度升级执行中…" : "开始并发灰度升级 (×2)"}</Button>
+      </DialogFooter>
+    </Modal>
   )
 }

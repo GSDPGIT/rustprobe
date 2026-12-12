@@ -1,3 +1,4 @@
+import { Row } from "@/components/ui"
 import { useId, useMemo, useState, type ReactNode } from "react"
 
 export interface SeriesSpec { label: string; color: string; fill?: boolean; values: (number | null)[] }
@@ -61,18 +62,18 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
 
   return (
     <div className="rounded-xl border bg-muted/20 p-3.5">
-      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-        <div className="flex items-baseline gap-2"><h4 className="text-xs font-medium">{title}</h4>{subtitle && <span className="tnum text-[11px] text-muted-foreground">{subtitle}</span>}</div>
+      <Row wrap split align="baseline" className="mb-2">
+        <Row align="baseline"><h4 className="text-xs font-medium">{title}</h4>{subtitle && <span className="tnum text-[11px] text-muted-foreground">{subtitle}</span>}</Row>
         {chart && shownIdx >= 0 && (
-          <div className="tnum flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
+          <Row wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-xs">
             {cursorIdx !== null && <span className="text-muted-foreground">{fmtStamp(timestamps[shownIdx], hours)}</span>}
             {series.map((s) => {
               const v = s.values[shownIdx]
               return <span key={s.label} className="inline-flex items-center gap-1"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} /><span className="text-muted-foreground">{s.label}</span><span className="font-medium">{v !== null && v >= 0 ? formatValue(v) : "—"}</span></span>
             })}
-          </div>
+          </Row>
         )}
-      </div>
+      </Row>
       {!chart ? <div className="grid h-32 place-items-center text-xs text-muted-foreground">{emptyText}</div> : (
         <div className="relative select-none">
           <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-32 w-full overflow-visible"
@@ -105,9 +106,9 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
               )
             })()}
           </svg>
-          <div className="tnum mt-1 flex justify-between text-[10px] text-muted-foreground">
+          <Row split align="stretch" gap={0} className="tnum mt-1 text-[10px] text-muted-foreground">
             <span>{fmtStamp(timestamps[0], hours)}</span><span>峰值 {formatValue(rawPeak)}</span><span>{fmtStamp(timestamps[timestamps.length - 1], hours)}</span>
-          </div>
+          </Row>
         </div>
       )}
     </div>

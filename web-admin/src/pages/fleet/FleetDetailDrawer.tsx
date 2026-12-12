@@ -6,8 +6,7 @@ import { Segments } from "@/components/common"
 import { CountryBadge } from "@/components/Flag"
 import { nameText } from "@/components/pickers"
 import { TrendChart } from "@/components/TrendChart"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { Badge, Button, Columns, Row, Stack } from "@/components/ui"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/api"
 import { bytes, rate, uptime } from "@/lib/format"
 import { ContainersSection, DiskList, GpuSection, HomelabSection, NodeBadgeSection, RoutesAndUnlocksSection, SecurityPostureSection, ServicesSection, SmartSection, UptimeStrip } from "./DrawerSections"
@@ -97,77 +96,77 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <DialogPrimitive.Content onOpenAutoFocus={(e) => e.preventDefault()} className="fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-2xl flex-col border-l bg-background shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right">
-          <div className="flex items-start justify-between gap-4 border-b px-6 py-4">
-            <div className="min-w-0 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
+          <Row split align="start" gap={4} className="border-b px-6 py-4">
+            <Stack space={1.5} className="min-w-0">
+              <Row wrap>
                 <DialogPrimitive.Title className="text-base font-semibold">{nameText(node.name)}</DialogPrimitive.Title>
                 {node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}
                 <Badge variant={node.online ? "default" : "secondary"} className="font-normal">{node.online ? "在线" : "离线"}</Badge>
                 {muteLeft > 0 && <StatusPill tone="info" className="tnum text-xs">维护中 · 剩 {uptime(muteLeft)}</StatusPill>}
                 {!node.public && <Badge variant="outline" className="font-normal">私有节点</Badge>}
                 {node.group && <Badge variant="secondary" className="font-normal">{node.group}</Badge>}
-              </div>
+              </Row>
               <DialogPrimitive.Description className="tnum text-xs text-muted-foreground">{hostLine}</DialogPrimitive.Description>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
+            </Stack>
+            <Row gap={1} className="shrink-0">
               {p.onOpenOps && <Button size="xs" variant="outline" disabled={probing} onClick={doReprobe} title="立即重测该节点的原生 IP 归属与流媒体/AI 解锁状态"><Sparkles className={`size-3.5 ${probing ? "animate-pulse" : ""}`} />{probing ? "重测中…" : "重测 IP/解锁"}</Button>}
               {p.onOpenOps && node.online && <Button size="xs" variant="outline" onClick={() => p.onOpenOps!(node)} title="打开零信任安全轻运维"><Terminal className="size-3.5" /> 轻运维</Button>}
               <DialogPrimitive.Close aria-label="关闭监控抽屉" className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><XIcon className="size-4" /></DialogPrimitive.Close>
-            </div>
-          </div>
+            </Row>
+          </Row>
 
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
+          <Stack space={5} className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
             <UptimeStrip sla={node.sla_30d} bars={node.uptime_bars} />
             <section className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-2 rounded-xl border bg-muted/20 p-3.5">
-                <div className="flex items-center justify-between text-xs">
+              <Stack space={2} className="rounded-xl border bg-muted/20 p-3.5">
+                <Row split gap={0} className="text-xs">
                   <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Cpu className="size-3.5" /> CPU 处理器</span>
-                  <div className="tnum flex items-center gap-2">
+                  <Row className="tnum">
                     {m?.temp !== undefined && m.temp > 0 && <span className={`inline-flex items-center gap-0.5 font-medium ${levelTextClass(m.temp, 72, 85)}`}><Thermometer className="size-3" />{m.temp.toFixed(1)}°C</span>}
                     <span className={`text-sm font-semibold ${m ? levelTextClass(m.cpu, 75, 90) : ""}`}>{m ? `${m.cpu.toFixed(1)}%` : "—"}</span>
-                  </div>
-                </div>
+                  </Row>
+                </Row>
                 {m && <UsageBar percent={m.cpu} warn={75} crit={90} />}
                 <div className="truncate text-xs text-muted-foreground" title={node.cpu_name}>{node.cpu_name || "未知型号"}{node.cpu_cores > 0 && <span className="tnum"> · {node.cpu_cores} 核</span>}</div>
                 {m && (
-                  <div className="tnum flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                  <Row wrap align="stretch" gap={0} className="tnum gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                     <span>负载 {m.load.map((v) => v.toFixed(2)).join(" / ")}</span>
                     {m.cpu_steal !== undefined && <span className={levelTextClass(m.cpu_steal, 10, 25)}>超售 Steal {m.cpu_steal.toFixed(1)}%</span>}
                     {m.cpu_iowait !== undefined && <span>IOWait {m.cpu_iowait.toFixed(1)}%</span>}
-                  </div>
+                  </Row>
                 )}
-              </div>
+              </Stack>
 
-              <div className="space-y-2 rounded-xl border bg-muted/20 p-3.5">
-                <div className="flex items-center justify-between text-xs">
+              <Stack space={2} className="rounded-xl border bg-muted/20 p-3.5">
+                <Row split gap={0} className="text-xs">
                   <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><MemoryStick className="size-3.5" /> 内存与交换分区</span>
                   <span className={`tnum text-sm font-semibold ${m ? levelTextClass(memPct, 80, 92) : ""}`}>{m && memCap > 0 ? `${memPct.toFixed(1)}%` : "—"}</span>
-                </div>
+                </Row>
                 {m && memCap > 0 && <UsageBar percent={memPct} warn={80} crit={92} />}
                 <div className="tnum text-xs text-muted-foreground">{m ? `${bytes(m.mem_used)} / ${bytes(memCap)}` : bytes(memCap)}{m?.mem_cached !== undefined && m.mem_cached > 0 && `（缓存 ${bytes(m.mem_cached)}）`}</div>
-                <div className="tnum flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <Row wrap split className="tnum text-[11px] text-muted-foreground">
                   <span>Swap：{swapCap > 0 ? `${m ? bytes(m.swap_used) : "0 B"} / ${bytes(swapCap)} (${swapPct.toFixed(0)}%)` : "未启用"}</span>
                   {(m?.oom_kills ?? 0) > 0 && <span className="inline-flex items-center gap-0.5 font-medium text-over"><ShieldAlert className="size-3" /> OOM {m!.oom_kills} 次</span>}
-                </div>
-              </div>
+                </Row>
+              </Stack>
 
-              <div className="space-y-1.5 rounded-xl border bg-muted/20 p-3.5">
-                <div className="flex items-center justify-between text-xs">
+              <Stack space={1.5} className="rounded-xl border bg-muted/20 p-3.5">
+                <Row split gap={0} className="text-xs">
                   <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Network className="size-3.5" /> 实时网络与流量</span>
                   {m && <span className="tnum text-xs font-medium">↑ {rate(m.net_tx)} · ↓ {rate(m.net_rx)}</span>}
-                </div>
+                </Row>
                 <div className="tnum text-xs text-muted-foreground">本期：↑ {bytes(node.month_tx, undefined, node.traffic_base)} · ↓ {bytes(node.month_rx, undefined, node.traffic_base)}</div>
                 <div className="tnum text-[11px] text-muted-foreground">累计：↑ {bytes(node.total_tx, undefined, node.traffic_base)} · ↓ {bytes(node.total_rx, undefined, node.traffic_base)}</div>
-              </div>
+              </Stack>
 
-              <div className="space-y-1.5 rounded-xl border bg-muted/20 p-3.5">
-                <div className="flex items-center justify-between text-xs">
+              <Stack space={1.5} className="rounded-xl border bg-muted/20 p-3.5">
+                <Row split gap={0} className="text-xs">
                   <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Activity className="size-3.5" /> 连接数与磁盘吞吐</span>
                   {m && <span className="tnum text-xs font-medium">进程 {m.procs}</span>}
-                </div>
+                </Row>
                 <div className="tnum text-xs text-muted-foreground">{m ? `活跃连接：TCP ${m.tcp} · UDP ${m.udp}` : "节点当前离线"}</div>
                 <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${rate(m.disk_read ?? 0)} · 写 ${rate(m.disk_write ?? 0)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
-              </div>
+              </Stack>
             </section>
 
             <ServicesSection services={m?.services} />
@@ -181,15 +180,15 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
             <NodeBadgeSection node={node} site={p.site} />
 
             <section className="space-y-3 border-t pt-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <Row wrap split>
                 <h3 className="text-sm font-medium">历史趋势曲线</h3>
-                <div className="flex items-center gap-2">
+                <Row>
                   <Segments label="时间范围" value={spanKey} onPick={pickSpan} options={SPAN_OPTS} />
                   <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
-                </div>
-              </div>
+                </Row>
+              </Row>
               {err && <p className="text-xs text-destructive">读取历史数据失败：{err}</p>}
-              <div className="space-y-3">
+              <Stack space={3}>
                 <TrendChart title="CPU 使用率" subtitle={peakTemp > 0 ? `最高温度 ${peakTemp.toFixed(1)}°C` : undefined} timestamps={tsList} hours={span.hours} fixedMax={100} formatValue={(v) => `${v.toFixed(1)}%`} series={[{ label: "CPU", color: "#3b82f6", fill: true, values: rows.map((r) => r.cpu) }, ...(hasSteal ? [{ label: "Steal", color: "#f59e0b", values: rows.map((r) => r.cpu_steal ?? 0) }] : [])]} />
                 <TrendChart title="内存占用" subtitle={memCap > 0 ? `总量 ${bytes(memCap)}` : undefined} timestamps={tsList} hours={span.hours} fixedMax={memCap > 0 ? 100 : undefined} formatValue={(v) => (memCap > 0 ? `${v.toFixed(1)}%` : bytes(v))} series={[{ label: "内存", color: "#8b5cf6", fill: true, values: rows.map((r) => (memCap > 0 ? Math.min(100, (r.mem_used / memCap) * 100) : r.mem_used)) }, ...(swapCap > 0 ? [{ label: "Swap", color: "#64748b", values: rows.map((r) => Math.min(100, (r.swap_used / swapCap) * 100)) }] : [])]} />
                 <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
@@ -197,35 +196,35 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
                 {matTasks.length > 0 && (
                   <div className="rounded-xl border bg-muted/20 p-3.5">
                     <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
-                    <div className="grid gap-2 sm:grid-cols-2">
+                    <Columns gap={2}>
                       {matTasks.map((t) => {
                         const c = matRow!.cells[String(t.id)]
                         const jit = c.jitter ?? t.last_jitter ?? null
                         const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
                         return (
-                          <div key={t.id} className="flex items-center justify-between gap-2 rounded-lg border bg-background/60 px-3 py-2 text-xs">
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex items-center gap-1.5"><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></div>
+                          <Row key={t.id} split className="rounded-lg border bg-background/60 px-3 py-2 text-xs">
+                            <Stack space={0.5} className="min-w-0">
+                              <Row gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Row>
                               {(t.last_status !== null || t.cert_days !== null) && (
-                                <div className="tnum flex items-center gap-2 text-[11px] text-muted-foreground">
+                                <Row className="tnum text-[11px] text-muted-foreground">
                                   {t.last_status !== null && <span>HTTP {t.last_status}</span>}
                                   {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
-                                </div>
+                                </Row>
                               )}
-                            </div>
+                            </Stack>
                             <div className="tnum shrink-0 text-right">
                               <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
                               <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
                             </div>
-                          </div>
+                          </Row>
                         )
                       })}
-                    </div>
+                    </Columns>
                   </div>
                 )}
-              </div>
+              </Stack>
             </section>
-          </div>
+          </Stack>
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

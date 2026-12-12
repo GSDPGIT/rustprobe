@@ -1,12 +1,20 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { Copy } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, copy, Field, OptionRow } from "@/components/common"
+import { ConfirmDialog, copy, Field, OptionRow, TextField } from "@/components/common"
 import { nameText } from "@/components/pickers"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
+import {
+  Button,
+  Columns,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Modal,
+  Stack,
+  Switch,
+} from "@/components/ui"
 import { api, badIfaceName, currentIface, type IfaceChoice, ifaceChoice, ifaceSpec, type Node } from "@/lib/api"
 import { type CommandPlatform, installCommand, registerCommand } from "@/lib/commands"
 import { type Settings, useSettings } from "@/lib/settings"
@@ -109,14 +117,14 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
         hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
         toggle
         below={iface.on && (
-          <div className="space-y-2.5">
-            <div className="grid gap-3 sm:grid-cols-2">
+          <Stack space={2.5}>
+            <Columns gap={3}>
               {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
                 <Field key={k} label={lbl}><Input value={iface.value[k]} onChange={(e) => iface.setValue({ ...iface.value, [k]: e.target.value })} placeholder={ph} spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs" /></Field>
               ))}
-            </div>
+            </Columns>
             <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
-          </div>
+          </Stack>
         )}
       >
         <Switch checked={iface.on} onCheckedChange={iface.setOn} />
@@ -126,10 +134,10 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
         hint={pubkey.on ? (pubkey.configured ? "已自动带入「设置」页配置的 Ed25519 公钥，装好即可使用进程巡检与服务重启" : "填入 64 位十六进制或 Base64URL 公钥") : "手动关闭会清除 Agent 上的运维公钥；未设置时沿用原有公钥"}
         toggle
         below={pubkey.on && (
-          <div className="space-y-1.5">
+          <Stack space={1.5}>
             <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
             {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
-          </div>
+          </Stack>
         )}
       >
         <Switch checked={pubkey.on} onCheckedChange={pubkey.setOn} />
@@ -147,35 +155,39 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Retu
   const remainText = `${Math.floor(reg.left / 60)}:${String(reg.left % 60).padStart(2, "0")}`
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
-        <DialogHeader><DialogTitle>批量添加</DialogTitle></DialogHeader>
-        <div className="space-y-5">
-          <p className="text-sm text-muted-foreground">开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。</p>
-          <DeployOptionList opts={opts} batch extra={
-            <Field label="自定义节点名（可选）" hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数">
-              <Input maxLength={64} value={nodeName} onChange={(e) => setNodeName(e.target.value)} placeholder="例如：HK-CMI-01（留空按默认编号）" className="bg-background" />
-            </Field>
-          } />
-          {reg.left > 0 ? (
-            <section className="space-y-2.5 border-t pt-5">
-              <CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={placeholder} commandClass="max-h-40 min-h-24" />
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
-                <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
-              </p>
-              <OptionRow title={<span className="tnum">窗口 {remainText} 后自动关闭</span>} hint="到点自动失效，装完了也可以现在就关">
-                <Button variant="outline" size="sm" onClick={reg.close}>立即关闭</Button>
-              </OptionRow>
-            </section>
-          ) : <Button onClick={reg.open}>开启一小时窗口</Button>}
-        </div>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>关闭</Button>
-          <Button onClick={() => copy(cmd)} disabled={!cmd}><Copy className="size-4" /> 复制</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <Modal onClose={onClose} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
+      <DialogHeader><DialogTitle>批量添加</DialogTitle></DialogHeader>
+      <Stack space={5}>
+        <p className="text-sm text-muted-foreground">开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。</p>
+        <DeployOptionList opts={opts} batch extra={
+          <TextField
+            label="自定义节点名（可选）"
+            hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数"
+            maxLength={64}
+            value={nodeName}
+            onValue={setNodeName}
+            placeholder="例如：HK-CMI-01（留空按默认编号）"
+            className="bg-background"
+          />
+        } />
+        {reg.left > 0 ? (
+          <section className="space-y-2.5 border-t pt-5">
+            <CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={placeholder} commandClass="max-h-40 min-h-24" />
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
+              <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
+            </p>
+            <OptionRow title={<span className="tnum">窗口 {remainText} 后自动关闭</span>} hint="到点自动失效，装完了也可以现在就关">
+              <Button variant="outline" size="sm" onClick={reg.close}>立即关闭</Button>
+            </OptionRow>
+          </section>
+        ) : <Button onClick={reg.open}>开启一小时窗口</Button>}
+      </Stack>
+      <DialogFooter>
+        <Button variant="ghost" onClick={onClose}>关闭</Button>
+        <Button onClick={() => copy(cmd)} disabled={!cmd}><Copy className="size-4" /> 复制</Button>
+      </DialogFooter>
+    </Modal>
   )
 }
 
@@ -208,23 +220,25 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
   }
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{nameText(node.name)}</DialogTitle>
-          {node.agent_version && <DialogDescription className="tnum">当前 agent v{node.agent_version}</DialogDescription>}
-        </DialogHeader>
-        <div className="space-y-5">
-          <DeployOptionList opts={opts} />
-          <section className="border-t pt-5"><CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={fallback} commandClass="max-h-40 min-h-24" /></section>
-          <OptionRow title="换发凭证" hint="旧凭证立即作废，agent 掉线，需用新命令重装"><Button variant="outline" size="sm" disabled={busy} onClick={() => setAskRot(true)}>换发</Button></OptionRow>
-        </div>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>关闭</Button>
-          <Button onClick={() => copy(cmd)} disabled={!cmd}><Copy className="size-4" /> 复制</Button>
-        </DialogFooter>
-      </DialogContent>
-      {askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />}
-    </Dialog>
+    <Modal
+      onClose={onClose}
+      preventAutoFocus
+      className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+      nestedDialog={askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />}
+    >
+      <DialogHeader>
+        <DialogTitle>{nameText(node.name)}</DialogTitle>
+        {node.agent_version && <DialogDescription className="tnum">当前 agent v{node.agent_version}</DialogDescription>}
+      </DialogHeader>
+      <Stack space={5}>
+        <DeployOptionList opts={opts} />
+        <section className="border-t pt-5"><CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={fallback} commandClass="max-h-40 min-h-24" /></section>
+        <OptionRow title="换发凭证" hint="旧凭证立即作废，agent 掉线，需用新命令重装"><Button variant="outline" size="sm" disabled={busy} onClick={() => setAskRot(true)}>换发</Button></OptionRow>
+      </Stack>
+      <DialogFooter>
+        <Button variant="ghost" onClick={onClose}>关闭</Button>
+        <Button onClick={() => copy(cmd)} disabled={!cmd}><Copy className="size-4" /> 复制</Button>
+      </DialogFooter>
+    </Modal>
   )
 }

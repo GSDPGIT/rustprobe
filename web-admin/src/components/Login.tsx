@@ -1,11 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
 import type { Me } from "@/App"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { Separator } from "@/components/ui/separator"
+import { Button, Card, Input, Label, Row, Separator, Stack } from "@/components/ui"
 import { ApiError, login } from "@/lib/api"
 import { loginWithPasskey } from "@/lib/webauthn"
 
@@ -65,44 +61,44 @@ export function Login({ me, onDone }: { me: Me; onDone: () => void }) {
   return (
     <div className="grid min-h-svh place-items-center p-6">
       <Card className="w-full max-w-sm gap-5 p-6">
-        <div className="space-y-1">
+        <Stack space={1}>
           <h1 className="text-lg font-semibold">登录后台</h1>
           {me.site_name && <p className="text-xs text-muted-foreground">{me.site_name}</p>}
-        </div>
+        </Stack>
         {err && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>}
         {ssoOn && (
           <>
-            <div className="space-y-2.5">
+            <Stack space={2.5}>
               {pkOn && <Button type="button" className="w-full" disabled={pkLoading || busy} onClick={runPasskey}><Fingerprint className="size-4" />{pkLoading ? "正在验证 Passkey…" : "🔑 使用 Passkey 面容 / 指纹登录"}</Button>}
               {oidcOn && <Button asChild variant={pkOn ? "outline" : "default"} className="w-full"><a href="/api/auth/oidc"><ShieldCheck className="size-4" /> 使用 {me.oidc_name?.trim() || "SSO"} 单点登录</a></Button>}
               {ghOn && <Button asChild variant="outline" className="w-full"><a href="/api/auth/github"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden className="size-4"><path d={GH_MARK} /></svg>使用 GitHub 登录</a></Button>}
-            </div>
+            </Stack>
             <div className="relative"><Separator /><span className="absolute inset-0 -top-2 mx-auto w-fit bg-card px-2 text-xs text-muted-foreground">或使用应急密码</span></div>
           </>
         )}
         <form onSubmit={submit} className="space-y-3">
           {subMode && (
-            <div className="space-y-1.5 animate-in fade-in slide-in-from-top-1 duration-150">
-              <div className="flex items-center justify-between">
+            <Stack space={1.5} className="animate-in fade-in slide-in-from-top-1 duration-150">
+              <Row split gap={0}>
                 <Label htmlFor="username" className="flex items-center gap-1 text-xs"><UserRound className="size-3 text-muted-foreground" /> 用户名</Label>
                 <button type="button" onClick={() => { setSubMode(false); setUser(""); setErr("") }} className={linkCls}>返回主控密码登录</button>
-              </div>
+              </Row>
               <Input id="username" type="text" autoComplete="username" spellCheck={false} autoFocus placeholder="输入子账号用户名" value={user} onChange={(e) => setUser(e.target.value)} />
-            </div>
+            </Stack>
           )}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
+          <Stack space={1.5}>
+            <Row split gap={0}>
               <Label htmlFor="password" className="text-xs">{subMode ? "登录密码" : "应急密码"}</Label>
               {!subMode && <button type="button" onClick={() => { setSubMode(true); setTotpAsked(false); setErr("") }} className={linkCls}>切换子账号登录</button>}
-            </div>
+            </Row>
             <Input id="password" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" autoFocus={!ssoOn && !subMode} />
-          </div>
+          </Stack>
           {showTotp && (
-            <div className="space-y-1.5 animate-in fade-in slide-in-from-top-1 duration-150">
+            <Stack space={1.5} className="animate-in fade-in slide-in-from-top-1 duration-150">
               <Label htmlFor="totp-code" className="flex items-center gap-1 text-xs"><KeyRound className="size-3 text-muted-foreground" /> 两步验证口令 / 恢复码</Label>
               <Input ref={totpInput} id="totp-code" type="text" inputMode="text" autoComplete="one-time-code" spellCheck={false} maxLength={16} placeholder="6 位数字动态码 或 XXXX-XXXX 恢复码" className="tnum tracking-wider" value={totp} onChange={(e) => setTotp(e.target.value)} />
               {totpNote && <p className="text-xs text-muted-foreground">{totpNote}</p>}
-            </div>
+            </Stack>
           )}
           <Button type="submit" variant={pkOn ? "secondary" : "default"} className="w-full" disabled={busy || pkLoading || !pass || (subMode && !user.trim()) || (totpAsked && !totp.trim())}>
             {busy ? "验证中…" : showTotp ? "验证并登录" : "登录"}
