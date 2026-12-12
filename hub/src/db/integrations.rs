@@ -25,6 +25,12 @@ const DOMAIN_WATCH_SELECT: &str = "id, name, domain, port, expect_dns, interval_
 const DDNS_RULE_SELECT: &str = "id, node_id, provider, zone_id, record_name, token_enc, ip_mode, \
     last_ip, last_sync_at, last_error, enabled, created_at";
 
+impl PushMonitorRow {
+    pub(crate) fn changed_state(&self, previous_down: i64) -> bool {
+        (self.down_since > 0) != (previous_down > 0)
+    }
+}
+
 impl Db {
     pub const MAX_DOMAIN_WATCHES: i64 = 128;
     pub const MAX_PUSH_MONITORS: i64 = 128;
@@ -106,8 +112,16 @@ impl Db {
     }
 
     pub fn push_monitor(&self, id: i64, reveal_token: bool) -> Result<Option<PushMonitorRow>> {
-        Ok(self
-            .reader()
+        self.push_monitor_in(&self.reader(), id, reveal_token)
+    }
+
+    pub(super) fn push_monitor_in(
+        &self,
+        conn: &Connection,
+        id: i64,
+        reveal_token: bool,
+    ) -> Result<Option<PushMonitorRow>> {
+        Ok(conn
             .prepare_cached(&format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE id = ?1"))?
             .query_row([id], |r| map_push_monitor_row(r, &self.keyring, reveal_token))
             .optional()?)
@@ -216,7 +230,7 @@ impl Db {
             return Ok(None);
         }
 
-        let next_node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
+        row.node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(n) if n.eq_ignore_ascii_case("none") || n == "-" => None,
             Some(n) => tx
                 .prepare_cached("SELECT id FROM node WHERE lower(name) = lower(?1) ORDER BY id ASC LIMIT 1")?
@@ -225,10 +239,22 @@ impl Db {
                 .or(row.node_id),
             None => row.node_id,
         };
-        let next_name = match title.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(t) => reported_text(t, 80),
-            None => row.name.clone(),
-        };
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            row.name = reported_text(t, 80);
+        }
+        let update = Self::record_push_sample(&tx, row, status, latency, msg, now)?;
+        tx.commit()?;
+        Ok(Some(update))
+    }
+
+    pub(super) fn record_push_sample(
+        tx: &Connection,
+        mut row: PushMonitorRow,
+        status: &str,
+        latency: Option<i64>,
+        msg: &str,
+        now: i64,
+    ) -> Result<(PushMonitorRow, i64, bool)> {
         let prev_down = row.down_since;
         let clean_msg = reported_text(msg, 240);
         let (next_streak, next_down, should_alert) = if status == "fail" {
@@ -258,8 +284,8 @@ impl Db {
                 &clean_msg,
                 next_down,
                 next_streak,
-                next_node_id,
-                &next_name,
+                row.node_id,
+                &row.name,
             ],
         )?;
         tx.execute(
@@ -270,17 +296,13 @@ impl Db {
             "DELETE FROM push_sample WHERE monitor_id = ?1 AND ts < ?2",
             params![row.id, now.saturating_sub(7 * 86_400)],
         )?;
-        tx.commit()?;
-
         row.last_push_at = now;
         row.last_status = status.to_owned();
         row.last_ping_ms = latency;
         row.last_msg = clean_msg;
         row.down_since = next_down;
         row.fail_streak = next_streak;
-        row.node_id = next_node_id;
-        row.name = next_name;
-        Ok(Some((row, prev_down, should_alert)))
+        Ok((row, prev_down, should_alert))
     }
 
     pub fn public_push_monitors(

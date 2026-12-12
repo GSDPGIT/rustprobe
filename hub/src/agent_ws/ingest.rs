@@ -195,7 +195,10 @@ impl ConnState {
             }
             seen_later.insert(*task, *ts);
         }
-        app.db.insert_pings(node_id, &batch)
+        for change in app.db.insert_pings(node_id, &batch)? {
+            crate::notify::push_transition(app, &change);
+        }
+        Ok(())
     }
 }
 

@@ -849,7 +849,9 @@ fn sweep_metrics_and_health(
 
         if on_oom {
             if let Some(kills) = rep.figure("oom_kills").and_then(serde_json::Number::as_u64) {
-                let boot = rep.boot_id_str().unwrap_or("").to_owned();
+                // The interface digest following '/' is a traffic epoch, not a kernel reboot.
+                let epoch = rep.boot_id_str().unwrap_or_default();
+                let boot = epoch.split_once('/').map_or(epoch, |(boot, _)| boot).to_owned();
                 if let Some((prev_boot, prev_k)) = st.oom_baseline.get(&node.id) {
                     if *prev_boot == boot && kills > *prev_k {
                         oom_bad.push((
@@ -929,7 +931,7 @@ fn sweep_metrics_and_health(
             })
             .collect();
         let ids: Vec<i64> = eligible.iter().map(|n| n.id).collect();
-        if let Ok(losses) = app.db.recent_ping_loss_window(&ids, now, 180) {
+        if let Ok(losses) = app.db.recent_ping_loss(&ids, now) {
             for node in eligible {
                 if let Some((probe, pct)) = losses.get(&node.id) {
                     match st.latches.entry((node.id, Gauge::Loss)).or_default().feed(*pct, loss_lim, loss_req) {
@@ -1012,6 +1014,34 @@ fn sweep_metrics_and_health(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn regression_oom_baseline_tracks_boot_not_interface_membership() {
+        for (second, expected_count) in [
+            ("bootA/1111111111111111", 1),
+            ("bootA/2222222222222222", 1),
+            ("bootB/1111111111111111", 0),
+        ] {
+            let app = test_app();
+            arm(&app);
+            let now = 1_850_000_000;
+            let id = mk_node(&app, "fixture", true, now);
+            online(&app, id);
+            let mut watch = WatchState::default();
+            for (dt, kills) in [(0, 3), (30, 5)] {
+                let boot = if dt > 0 { second } else { "bootA/1111111111111111" };
+                let rep: crate::agent_ws::Report = serde_json::from_value(json!({
+                    "boot_id": boot, "cpu": 5.0, "oom_kills": kills
+                })).unwrap();
+                app.agents.write().unwrap().get_mut(&id).unwrap().metrics = Some(rep);
+                let notices = run_sweep(&app, &mut watch, now + dt, dt).unwrap();
+                if dt > 0 {
+                    let count = notices.iter().filter(|n| n.event == "oom").count();
+                    assert_eq!(count, expected_count);
+                }
+            }
+        }
+    }
+
     use chrono::Local;
     use serde_json::json;
     use tokio::sync::mpsc;

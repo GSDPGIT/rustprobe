@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::guard::{bad, decode_ed25519_pubkey, fail, Admin};
 use super::nodes::{register_left, unresolved_zones, zone_missing_or};
 use crate::auth::{
-    client_ip, current_session, hash_password, issue_password_session, issued_at, with_cookies,
+    client_ip, current_session, hash_password, save_panel_settings, issued_at, with_cookies,
 };
 use crate::db;
 use crate::zone::Zone;
@@ -287,33 +287,29 @@ pub async fn save_settings(
         }
     }
 
-    let mut replacement_cookie = String::new();
+    let mut edits = Vec::with_capacity(entries.len());
+    let mut digest = None;
     for (key, value) in entries {
         let text = value.as_str().unwrap_or_default();
-        if key == "admin_password" {
-            let owned_pw = text.to_owned();
-            let hashed = tokio::task::spawn_blocking(move || hash_password(&owned_pw))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
-            match hashed.and_then(|digest| {
-                app.db.replace_password(&digest)?;
-                issue_password_session(&app, &headers, &digest)
-            }) {
-                Ok(cookie) => replacement_cookie = cookie,
-                Err(err) => return fail(err),
+        let normalized = match key.as_str() {
+            "admin_password" => {
+                let password = text.to_owned();
+                match tokio::task::spawn_blocking(move || hash_password(&password)).await {
+                    Ok(Ok(hash)) => digest = Some(hash),
+                    Ok(Err(err)) => return fail(err),
+                    Err(err) => return fail(err),
+                }
+                continue;
             }
-            continue;
-        }
-        let outcome = match key.as_str() {
-            "github_allowed_users" => app.db.set_github_allowed(text),
-            "site_url" => app.db.set(key, text.trim().trim_end_matches('/')),
-            "ops_pubkey" => app.db.set(key, text.trim()),
-            _ => app.db.set(key, crate::notify::stored(key, text)),
+            "site_url" => text.trim().trim_end_matches('/'),
+            "ops_pubkey" => text.trim(),
+            _ => crate::notify::stored(key, text),
         };
-        if let Err(err) = outcome {
-            return fail(err);
-        }
+        edits.push((key.as_str(), normalized));
     }
+    let replacement_cookie = match save_panel_settings(&app, &headers, &edits, digest.as_deref()) {
+        Ok(cookie) => cookie,
+        Err(err) => return fail(err),
+    };
     with_cookies(Json(json!({ "ok": true })), [replacement_cookie])
 }

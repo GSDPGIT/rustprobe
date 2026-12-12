@@ -84,6 +84,104 @@ mod tests {
         Arc::new(App::for_test(Db::open(":memory:").unwrap()))
     }
 
+    #[tokio::test]
+    async fn regression_page_metadata_keeps_scope_until_explicit_clear() {
+        let app = test_app();
+        for (name, group, public) in [("A", "one", true), ("B", "two", true), ("C", "one", false)] {
+            app.db.create_node(&Node { name: name.into(), group: group.into(), public, ..Default::default() },
+                &format!("fixture-{name}")).unwrap();
+        }
+        let input: StatusPageBody = serde_json::from_value(json!({
+            "slug": "demo", "title": "Before", "groups": "one", "node_ids": []
+        })).unwrap();
+        let res = admin_create_status_page(Admin, State(app.clone()), Ok(Json(input))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page = app.db.status_page_by_slug("demo").unwrap().unwrap();
+        let count = |app: Shared| async move {
+            let res = public_status_page(State(app), Path("demo".into())).await;
+            let data: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+            data["nodes"].as_array().unwrap().len()
+        };
+        let before = count(app.clone()).await;
+        let body: StatusPageBody = serde_json::from_value(json!({
+            "slug": "demo", "title": "After", "subtitle": "", "logo_url": "", "custom_domain": "",
+            "node_ids": [], "nodes": [], "show_hardware": false, "show_matrix": true
+        })).unwrap();
+        let save = admin_update_status_page(Admin, State(app.clone()), Path(page.id), Ok(Json(body))).await;
+        assert_eq!(save.status(), StatusCode::OK);
+        let after = count(app.clone()).await;
+        let updated = app.db.status_page_by_slug("demo").unwrap().unwrap();
+        assert_eq!((before, after), (1, 1));
+        assert_eq!(updated.groups, "one");
+        let clear = serde_json::from_value(json!({
+            "slug": "demo", "title": "All public", "groups": [], "node_ids": []
+        })).unwrap();
+        let save = admin_update_status_page(Admin, State(app.clone()), Path(page.id), Ok(Json(clear))).await;
+        assert_eq!(save.status(), StatusCode::OK);
+        assert_eq!(count(app).await, 2);
+    }
+
+    #[tokio::test]
+    async fn incident_node_scope_distinguishes_omission_and_clear() {
+        let app = test_app();
+        let input = serde_json::from_value(json!({
+            "title": "Investigate", "node_ids": [3, 7]
+        })).unwrap();
+        let res = admin_create_incident(Admin, State(app.clone()), Ok(Json(input))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let id = app.db.incidents().unwrap()[0].id;
+        for (payload, expected) in [
+            (json!({"title":"Edited"}), vec![3, 7]),
+            (json!({"title":"Retargeted", "node_ids":[5]}), vec![5]),
+            (json!({"title":"Cleared", "node_ids":[]}), vec![]),
+        ] {
+            let body = serde_json::from_value(payload).unwrap();
+            let res = admin_update_incident(Admin, State(app.clone()), Path(id), Ok(Json(body))).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(app.db.incidents().unwrap()[0].node_ids, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_failed_settings_rollback_cache_and_database() {
+        let app = test_app();
+        app.db.set("public_page", "on").unwrap();
+        app.db.replace_password("before").unwrap();
+        app.db.create_session("existing", chrono::Utc::now().timestamp() + 300).unwrap();
+        app.db.set("retention_days", "30").unwrap();
+        app.db.execute_for_test("CREATE TEMP TRIGGER stop_test BEFORE INSERT ON setting
+          WHEN NEW.key='retention_days' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
+        let res = save_settings(Admin, State(app.clone()), HeaderMap::new(),
+            Json(json!({"admin_password": "test-settings-rollback", "public_page": "off", "retention_days": "7"}))).await;
+        let cached = app.db.get("public_page").unwrap();
+        app.db.execute_for_test("DROP TRIGGER stop_test");
+        let reloaded = app.db.auth_setting("public_page").unwrap().unwrap();
+        let days = app.db.get("retention_days").unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(app.db.get("admin_password_hash").as_deref(), Some("before"));
+        assert_eq!(app.db.sessions().unwrap()[0].0, "existing");
+        assert_eq!((cached.as_str(), reloaded.as_str(), days.as_str()), ("on", "on", "30"));
+
+        // Even the last write (issuing the replacement session) must roll back all earlier edits.
+        app.db.execute_for_test(
+            "CREATE TEMP TRIGGER stop_session BEFORE INSERT ON session
+             BEGIN SELECT RAISE(ABORT, 'fixture session failure'); END;",
+        );
+        let change = || Json(json!({"admin_password": "replacement-fixture", "retention_days": "7"}));
+        let failed = save_settings(Admin, State(app.clone()), HeaderMap::new(), change()).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(app.db.auth_setting("retention_days").unwrap().as_deref(), Some("30"));
+        assert_eq!(app.db.sessions().unwrap()[0].0, "existing");
+        app.db.execute_for_test("DROP TRIGGER stop_session");
+        let success = save_settings(Admin, State(app.clone()), HeaderMap::new(), change()).await;
+        assert_eq!(success.status(), StatusCode::OK);
+        assert!(success.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(app.db.get("retention_days").as_deref(), Some("7"));
+        let sessions = app.db.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_ne!(sessions[0].0, "existing");
+    }
+
     fn site_app(site: &str) -> Arc<App> {
         let mut app = App::for_test(Db::open(":memory:").unwrap());
         app.site = site.to_owned();

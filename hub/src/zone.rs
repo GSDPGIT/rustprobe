@@ -53,6 +53,27 @@ fn is_valid_iana_name(candidate: &str) -> bool {
     })
 }
 
+fn read_zone_file(name: &str) -> Option<Vec<u8>> {
+    let root = tzdata_root();
+    // Windows normally ignores case. Match the actual IANA spelling on
+    // cache misses, including aliases not listed in zone.tab.
+    #[cfg(windows)]
+    {
+        let mut path = root.clone();
+        for part in name.split('/') {
+            if !std::fs::read_dir(&path)
+                .ok()?
+                .flatten()
+                .any(|entry| entry.file_name() == std::ffi::OsStr::new(part))
+            {
+                return None;
+            }
+            path.push(part);
+        }
+    }
+    std::fs::read(root.join(name)).ok()
+}
+
 impl Zone {
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.is_empty() {
@@ -65,7 +86,7 @@ impl Zone {
         if let Some(hit) = cache.get(raw) {
             return Some(Self::Named(Arc::clone(hit)));
         }
-        let payload = std::fs::read(tzdata_root().join(raw)).ok()?;
+        let payload = read_zone_file(raw)?;
         let tz_rules = tz::TimeZone::from_tz_data(&payload).ok()?;
         let entry = Arc::new(Named {
             name: raw.to_owned(),

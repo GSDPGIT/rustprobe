@@ -681,7 +681,7 @@ mod tests {
         let app = std::sync::Arc::new(App::for_test(crate::db::Db::open(":memory:").unwrap()));
         let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
 
-        app.db.set_github_allowed("Alice,bob,id:2121").unwrap();
+        app.db.set("github_allowed_users", "Alice,bob,id:2121").unwrap();
         app.db.set(GITHUB_IDS, "alice:1001").unwrap();
         assert!(admit_gh_account(&app, "renamed", "2121").is_ok());
         assert!(admit_gh_account(&app, "ALICE", "1001").is_ok());

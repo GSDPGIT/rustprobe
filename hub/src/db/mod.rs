@@ -19,7 +19,7 @@ pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
     NotifyChannelRow, PanelUserInput, PasskeyRecord, PingTask, ProbeDiagSummary, PushMonitorInput,
-    Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
+    PushMonitorRow, Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
 };
 
 /// Maximum duration agent report writes stay buffered in the open batch transaction.
@@ -171,8 +171,17 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
 /// Handle to the SQLite writer connection while an agent-report batch transaction is active.
 pub(crate) struct Batch<'a> {
     conn: MutexGuard<'a, Connection>,
-    lost: &'a AtomicBool,
-    rollback_gen: &'a AtomicU64,
+    db: &'a Db,
+    finalized: bool,
+}
+
+impl Batch<'_> {
+    // A notification must not escape an uncommitted batch. The explicit
+    // commit path handles its own rollback accounting, exactly once.
+    fn commit(mut self) -> Result<()> {
+        self.finalized = true;
+        self.db.try_commit(&self.conn)
+    }
 }
 
 impl std::ops::Deref for Batch<'_> {
@@ -184,11 +193,16 @@ impl std::ops::Deref for Batch<'_> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if self.conn.is_autocommit() {
-            self.lost.store(true, Ordering::SeqCst);
-            self.rollback_gen.fetch_add(1, Ordering::SeqCst);
+        if !self.finalized && self.conn.is_autocommit() {
+            self.db.note_rollback();
         }
     }
+}
+
+/// Optional replacement session is issued by the interactive password change only.
+pub(crate) struct PasswordChange<'a> {
+    pub digest: &'a str,
+    pub replacement: Option<(&'a str, i64)>,
 }
 
 /// Main database handle.
@@ -269,7 +283,7 @@ impl Db {
         if guard.is_autocommit() {
             guard.execute_batch("BEGIN IMMEDIATE")?;
         }
-        Ok(Batch { conn: guard, lost: &self.lost, rollback_gen: &self.rollback_gen })
+        Ok(Batch { conn: guard, db: self, finalized: false })
     }
 
     pub fn commit_batch(&self) {
@@ -277,18 +291,27 @@ impl Db {
     }
 
     pub(crate) fn settle(&self, conn: &Connection) {
-        if conn.is_autocommit() {
-            return;
+        if !conn.is_autocommit() {
+            let _ = self.try_commit(conn);
         }
+    }
+
+    fn note_rollback(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+        self.rollback_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn try_commit(&self, conn: &Connection) -> Result<()> {
         match conn.execute_batch("COMMIT") {
             Ok(()) => {
                 self.failing.succeeded();
+                Ok(())
             }
             Err(err) => {
                 self.failing.failed(err.sqlite_error_code(), &err);
                 let _ = conn.execute_batch("ROLLBACK");
-                self.lost.store(true, Ordering::SeqCst);
-                self.rollback_gen.fetch_add(1, Ordering::SeqCst);
+                self.note_rollback();
+                Err(err.into())
             }
         }
     }
@@ -365,30 +388,63 @@ impl Db {
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.apply_settings(&[(key, value)], None)
+    }
+
+    /// Publish the cache all at once after durable commit, still inside the writer lock.
+    pub(crate) fn apply_settings(
+        &self,
+        edits: &[(&str, &str)],
+        password: Option<PasswordChange<'_>>,
+    ) -> Result<()> {
         let mut conn = self.conn();
-        let encrypted = schema::is_encrypted_setting(key);
-        let stored = if encrypted { self.keyring.seal(value)? } else { value.to_owned() };
-        let sso_provider = match key {
-            "github_client_id" | "github_client_secret" | "github_redirect_uri" => Some("github"),
-            "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
-            | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
-            _ => None,
-        };
-        if let Some(provider) = sso_provider {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let prev = schema::setting(&tx, key)?.map(|old| if encrypted { self.keyring.open(&old) } else { old });
-            if prev.as_deref() != Some(value) {
-                Self::rotate_sso_epoch(&tx, provider)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut updates = Vec::with_capacity(edits.len() + 2);
+        for &(key, value) in edits {
+            let provider = match key {
+                "github_client_id" | "github_client_secret" | "github_redirect_uri"
+                | "github_allowed_users" => Some("github"),
+                "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
+                | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
+                _ => None,
+            };
+            let encrypted = schema::is_encrypted_setting(key);
+            if let Some(provider) = provider {
+                let previous = schema::setting(&tx, key)?
+                    .map(|old| if encrypted { self.keyring.open(&old) } else { old });
+                if previous.as_deref() != Some(value) {
+                    Self::rotate_sso_epoch(&tx, provider)?;
+                }
             }
-            schema::put_setting(&tx, key, &stored)?;
-            tx.commit()?;
-        } else {
-            schema::put_setting(&conn, key, &stored)?;
+            if key == "github_allowed_users" {
+                let ids = crate::auth::GITHUB_IDS;
+                let previous = schema::setting(&tx, ids)?.unwrap_or_default();
+                let retained = crate::auth::keep_listed(&previous, value);
+                schema::put_setting(&tx, ids, &retained)?;
+                updates.push((ids.to_owned(), retained));
+            }
+            let sealed;
+            let stored = if encrypted {
+                sealed = self.keyring.seal(value)?;
+                sealed.as_str()
+            } else {
+                value
+            };
+            schema::put_setting(&tx, key, stored)?;
+            updates.push((key.to_owned(), value.to_owned()));
         }
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_owned(), value.to_owned());
+
+        if let Some(change) = password {
+            let key = "admin_password_hash";
+            schema::put_setting(&tx, key, change.digest)?;
+            tx.execute("DELETE FROM session", [])?;
+            if let Some((token, expires)) = change.replacement {
+                anyhow::ensure!(Self::insert_password_session(&tx, token, expires, change.digest)?);
+            }
+            updates.push((key.to_owned(), change.digest.to_owned()));
+        }
+        tx.commit()?;
+        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updates);
         Ok(())
     }
 
@@ -419,23 +475,6 @@ impl Db {
     fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {
         schema::put_setting(conn, &format!("{provider}_session_epoch"), &crate::auth::random_token())?;
         conn.execute("DELETE FROM session WHERE source = ?1", [provider])?;
-        Ok(())
-    }
-
-    pub fn set_github_allowed(&self, list: &str) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing_ids = schema::setting(&tx, crate::auth::GITHUB_IDS)?.unwrap_or_default();
-        let pruned_ids = crate::auth::keep_listed(&existing_ids, list);
-        if schema::setting(&tx, "github_allowed_users")?.as_deref() != Some(list) {
-            Self::rotate_sso_epoch(&tx, "github")?;
-        }
-        schema::put_setting(&tx, "github_allowed_users", list)?;
-        schema::put_setting(&tx, crate::auth::GITHUB_IDS, &pruned_ids)?;
-        tx.commit()?;
-        let mut cache = self.settings.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert("github_allowed_users".to_owned(), list.to_owned());
-        cache.insert(crate::auth::GITHUB_IDS.to_owned(), pruned_ids);
         Ok(())
     }
 

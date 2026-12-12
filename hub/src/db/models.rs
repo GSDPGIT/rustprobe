@@ -232,7 +232,7 @@ pub struct StatusPageRow {
 #[derive(Debug, Clone, Default)]
 pub struct StatusPageInput {
     pub slug: String, pub title: String, pub subtitle: String, pub logo_url: String,
-    pub groups: String, pub node_ids: Vec<i64>, pub show_hardware: bool, pub show_matrix: bool,
+    pub groups: Option<String>, pub node_ids: Option<Vec<i64>>, pub show_hardware: bool, pub show_matrix: bool,
     pub custom_domain: String,
 }
 
@@ -247,7 +247,7 @@ pub struct IncidentRow {
 #[derive(Debug, Clone, Default)]
 pub struct IncidentInput {
     pub title: String, pub body: String, pub severity: String, pub status: String,
-    pub page_slug: String, pub node_ids: Vec<i64>,
+    pub page_slug: String, pub node_ids: Option<Vec<i64>>,
 }
 
 #[derive(Serialize, Debug, Clone)]

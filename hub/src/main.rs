@@ -299,6 +299,7 @@ async fn boot(opts: CliOpts) -> Result<()> {
     }
 
     tokio::spawn(runtime::housekeeping(app.clone()));
+    tokio::spawn(netdiag::watch_domains(app.clone()));
     tokio::spawn(ddns::reconcile(app.clone()));
     tokio::spawn(backup_remote::schedule_backups(app.clone()));
     tokio::spawn(runtime::commit_batches(app.clone()));

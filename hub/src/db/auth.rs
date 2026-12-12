@@ -51,7 +51,16 @@ impl Db {
     }
 
     pub fn create_password_session(&self, token_hash: &str, expires_at: i64, expected_hash: &str) -> Result<bool> {
-        let inserted = self.conn().execute(
+        Self::insert_password_session(&self.conn(), token_hash, expires_at, expected_hash)
+    }
+
+    pub(super) fn insert_password_session(
+        conn: &rusqlite::Connection,
+        token_hash: &str,
+        expires_at: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        let inserted = conn.execute(
             "INSERT INTO session (token_hash, expires_at, user_id, username, role, source)
              SELECT ?1, ?2, 0, 'admin', 'admin', 'password'
              WHERE EXISTS (SELECT 1 FROM setting WHERE key = 'admin_password_hash' AND value = ?3)",
@@ -166,20 +175,7 @@ impl Db {
     }
 
     pub fn replace_password(&self, hash: &str) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO setting (key, value) VALUES ('admin_password_hash', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [hash],
-        )?;
-        tx.execute("DELETE FROM session", [])?;
-        tx.commit()?;
-        drop(conn);
-        if let Ok(mut cache) = self.settings.write() {
-            cache.insert("admin_password_hash".to_owned(), hash.to_owned());
-        }
-        Ok(())
+        self.apply_settings(&[], Some(super::PasswordChange { digest: hash, replacement: None }))
     }
 
     pub fn expire_sessions(&self) -> Result<()> {

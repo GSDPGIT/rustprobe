@@ -291,6 +291,29 @@ pub fn send(app: &App, mut note: Note) {
     }
 }
 
+pub(crate) fn push_transition(app: &App, mon: &crate::db::PushMonitorRow) {
+    if !mon.notify || app.db.get("notify_push").as_deref() == Some("off") {
+        return;
+    }
+    let name = &mon.name;
+    let (event, title, body) = if mon.down_since == 0 {
+        (
+            "push_ok",
+            format!("🟢 被动心跳已恢复：{name}"),
+            format!("监控项「{name}」已重新上报正常心跳。"),
+        )
+    } else {
+        let streak = mon.fail_streak;
+        let body = if mon.last_msg.is_empty() {
+            format!("监控项「{name}」连续 {streak} 次报告执行失败。")
+        } else {
+            format!("监控项「{name}」连续 {streak} 次报告异常：{}", mon.last_msg)
+        };
+        ("push", format!("🔴 被动心跳上报异常：{name}"), body)
+    };
+    emit(app, event, name, &mon.group_name, title, body);
+}
+
 pub fn emit(
     app: &App,
     event: &'static str,

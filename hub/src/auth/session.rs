@@ -222,7 +222,24 @@ pub(super) fn make_session_cookie(app: &App, headers: &HeaderMap, token: &str) -
     format_cookie(COOKIE, token, SESSION_LIFETIME_DAYS * 86_400, app.secure_cookies(headers))
 }
 
-pub fn issue_password_session(
+pub(crate) fn save_panel_settings(
+    app: &App,
+    headers: &HeaderMap,
+    edits: &[(&str, &str)],
+    password_digest: Option<&str>,
+) -> Result<String> {
+    let Some(digest) = password_digest else {
+        app.db.apply_settings(edits, None)?;
+        return Ok(String::new());
+    };
+    let (token, expires) = fresh_session_pair();
+    let token_hash = sha256(&token);
+    let change = crate::db::PasswordChange { digest, replacement: Some((&token_hash, expires)) };
+    app.db.apply_settings(edits, Some(change))?;
+    Ok(make_session_cookie(app, headers, &token))
+}
+
+fn issue_password_session(
     app: &App,
     headers: &HeaderMap,
     expected_hash: &str,

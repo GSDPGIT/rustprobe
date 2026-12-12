@@ -75,7 +75,7 @@ impl Db {
     }
 
     pub(crate) fn create_status_page_in(tx: &Transaction<'_>, input: &StatusPageInput) -> Result<i64> {
-        let node_csv = format_id_csv(&input.node_ids);
+        let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         let domain = input.custom_domain.trim().to_ascii_lowercase();
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM status_page", [], |r| r.get(0))?;
         if count >= Self::MAX_STATUS_PAGES {
@@ -95,7 +95,7 @@ impl Db {
         tx.execute(
             "INSERT INTO status_page (id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix, custom_domain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups, node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, Utc::now().timestamp()],
+            params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, Utc::now().timestamp()],
         )
         .map_err(|err| match err.sqlite_error_code() {
             Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown("该状态页路径 slug 已被占用".to_owned())),
@@ -113,7 +113,7 @@ impl Db {
     }
 
     pub(crate) fn update_status_page_in(tx: &Connection, id: i64, input: &StatusPageInput) -> Result<bool> {
-        let node_csv = format_id_csv(&input.node_ids);
+        let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let domain = input.custom_domain.trim().to_ascii_lowercase();
         let Some(prev_slug): Option<String> =
             tx.query_row("SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0)).optional()?
@@ -132,8 +132,8 @@ impl Db {
         }
         let changed = tx
             .execute(
-                "UPDATE status_page SET slug = ?2, title = ?3, subtitle = ?4, logo_url = ?5, groups = ?6, \
-                 node_ids = ?7, show_hardware = ?8, show_matrix = ?9, custom_domain = ?10 WHERE id = ?1",
+                "UPDATE status_page SET slug = ?2, title = ?3, subtitle = ?4, logo_url = ?5, groups = COALESCE(?6, groups), \
+                 node_ids = COALESCE(?7, node_ids), show_hardware = ?8, show_matrix = ?9, custom_domain = ?10 WHERE id = ?1",
                 params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups, node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain],
             )
             .map_err(|err| match err.sqlite_error_code() {
@@ -202,7 +202,7 @@ impl Db {
     pub fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
         let now = Utc::now().timestamp();
         let resolved_at = if input.status == "resolved" { now } else { 0 };
-        let node_csv = format_id_csv(&input.node_ids);
+        let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM incident", [], |r| r.get(0))?;
@@ -225,12 +225,12 @@ impl Db {
 
     pub fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
         let now = Utc::now().timestamp();
-        let node_csv = format_id_csv(&input.node_ids);
+        let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let resolved = input.status == "resolved";
         let changed = self.conn().execute(
             "UPDATE incident
              SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
-                 node_ids = ?7, updated_at = ?8,
+                 node_ids = COALESCE(?7, node_ids), updated_at = ?8,
                  resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
              WHERE id = ?1",
             params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, resolved],

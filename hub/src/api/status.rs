@@ -62,9 +62,15 @@ pub(crate) fn deser_string_or_csv<'de, D: serde::Deserializer<'de>>(d: D) -> Res
     }
 }
 
-fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::Error> {
+// Missing fields mean "leave targeting unchanged" on update. A supplied
+// empty list (or null from older clients) still explicitly clears it.
+fn provided_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    deser_string_or_csv(d).map(Some)
+}
+
+fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<i64>>, D::Error> {
     let mut ids = match Option::<Value>::deserialize(d)? {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None | Some(Value::Null) => return Ok(Some(Vec::new())),
         Some(Value::Array(items)) => items
             .into_iter()
             .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
@@ -79,7 +85,7 @@ fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::
     };
     ids.sort_unstable();
     ids.dedup();
-    Ok(ids)
+    Ok(Some(ids))
 }
 
 fn default_show_matrix() -> bool {
@@ -340,10 +346,10 @@ pub struct StatusPageBody {
     pub(crate) logo_url: String,
     #[serde(default)]
     pub(crate) custom_domain: String,
-    #[serde(default, deserialize_with = "deser_string_or_csv")]
-    pub(crate) groups: String,
+    #[serde(default, deserialize_with = "provided_groups")]
+    pub(crate) groups: Option<String>,
     #[serde(default, deserialize_with = "deser_id_list")]
-    pub(crate) node_ids: Vec<i64>,
+    pub(crate) node_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub(crate) show_hardware: bool,
     #[serde(default = "default_show_matrix")]
@@ -398,6 +404,8 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
     }
     let groups = raw
         .groups
+        .as_deref()
+        .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -406,7 +414,7 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
     if groups.len() > 512 || groups.chars().any(char::is_control) {
         return Err("状态页分组列表过长或包含控制字符");
     }
-    if raw.node_ids.len() > 500 {
+    if raw.node_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
         return Err("单个状态页最多关联 500 个指定节点");
     }
     Ok(StatusPageInput {
@@ -414,7 +422,7 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
         title,
         subtitle,
         logo_url,
-        groups,
+        groups: raw.groups.map(|_| groups),
         node_ids: raw.node_ids,
         show_hardware: raw.show_hardware,
         show_matrix: raw.show_matrix,
@@ -493,7 +501,7 @@ pub struct IncidentBody {
     #[serde(default)]
     page_slug: String,
     #[serde(default, deserialize_with = "deser_id_list")]
-    node_ids: Vec<i64>,
+    node_ids: Option<Vec<i64>>,
 }
 
 fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
@@ -529,7 +537,7 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
     if !page_slug.is_empty() && !is_valid_slug(&page_slug) {
         return Err("关联状态页 slug 格式不合法");
     }
-    if raw.node_ids.len() > 500 {
+    if raw.node_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
         return Err("关联节点过多");
     }
     Ok(IncidentInput {
