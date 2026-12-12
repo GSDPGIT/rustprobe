@@ -1,11 +1,21 @@
 import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, Search, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import {
+  Badge,
+  Button,
+  Card,
+  Columns,
+  Input,
+  Row,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui"
 import type { UserRole } from "@/lib/api"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
 
@@ -30,12 +40,12 @@ function CodeBlock({ title, lang, code, site }: { title?: string; lang?: string;
   }
   return (
     <div className="overflow-hidden rounded-lg border bg-muted/40">
-      <div className="flex items-center justify-between gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs">
+      <Row split className="border-b bg-muted/60 px-3 py-1.5 text-xs">
         <span className="font-medium text-foreground/85">{title || lang || "命令"}</span>
         <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copy}>
           {copied ? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3.5" />}{copied ? "已复制" : "复制"}
         </Button>
-      </div>
+      </Row>
       <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-foreground"><code>{rendered}</code></pre>
     </div>
   )
@@ -46,7 +56,7 @@ function CalloutBlock({ tone, title, text }: { tone: "tip" | "warning" | "info";
   return (
     <div className={`flex gap-3 rounded-lg border border-l-4 px-3.5 py-3 text-sm ${box}`}>
       <Icon className={`mt-0.5 size-4 shrink-0 ${ico}`} />
-      <div className="min-w-0 space-y-1"><div className="font-medium leading-snug">{title}</div><p className="text-xs leading-relaxed opacity-90">{text}</p></div>
+      <Stack space={1} className="min-w-0"><div className="font-medium leading-snug">{title}</div><p className="text-xs leading-relaxed opacity-90">{text}</p></Stack>
     </div>
   )
 }
@@ -70,7 +80,7 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
   const runAction = (a: GuideAction) => a.path.startsWith("/admin/guide#") ? (setQuery(""), openSec(a.path.slice("/admin/guide#".length))) : go(a.path)
 
   const renderBlock = (b: GuideBlock, idx: number) => {
-    if (b.type === "heading") return <div key={idx} className="space-y-1 pt-2"><h3 className="text-base font-semibold tracking-tight">{b.title}</h3>{b.subtitle && <p className="text-xs text-muted-foreground">{b.subtitle}</p>}</div>
+    if (b.type === "heading") return <Stack key={idx} space={1} className="pt-2"><h3 className="text-base font-semibold tracking-tight">{b.title}</h3>{b.subtitle && <p className="text-xs text-muted-foreground">{b.subtitle}</p>}</Stack>
     if (b.type === "paragraph") return <p key={idx} className="text-sm leading-relaxed text-foreground/90">{b.text}</p>
     if (b.type === "callout") return <CalloutBlock key={idx} tone={b.tone} title={b.title} text={b.text} />
     if (b.type === "code") return <CodeBlock key={idx} title={b.title} lang={b.lang} code={b.code} site={site} />
@@ -83,30 +93,30 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
       </div>
     )
     if (b.type === "steps") return (
-      <div key={idx} className="space-y-2.5">
+      <Stack key={idx} space={2.5}>
         {b.items.map((item, s) => (
           <div key={s} className="flex gap-3 rounded-lg border bg-card/60 p-3.5">
             <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">{s + 1}</span>
-            <div className="min-w-0 flex-1 space-y-1.5">
+            <Stack space={1.5} className="min-w-0 flex-1">
               <div className="text-sm font-medium leading-snug">{item.title}</div>
               <p className="text-xs leading-relaxed text-muted-foreground">{item.detail}</p>
               {item.action && (!item.action.adminOnly || isAdmin) && (
                 <div className="pt-0.5"><Button variant="outline" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => runAction(item.action!)}>{item.action.label}<ChevronRight className="size-3.5" /></Button></div>
               )}
-            </div>
+            </Stack>
           </div>
         ))}
-      </div>
+      </Stack>
     )
     return (
       <div key={idx} className="grid gap-2.5">
         {b.items.map((item, i) => (
           <div key={i} className="flex flex-col justify-between gap-2.5 rounded-lg border bg-card/70 p-3.5 transition-colors hover:bg-muted/30 sm:flex-row sm:items-center">
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</div>
+            <Stack space={1} className="min-w-0">
+              <Row wrap><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</Row>
               <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">入口：</span>{item.location}</div>
               <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">要点：</span>{item.keySetting}</div>
-            </div>
+            </Stack>
             {(!item.adminOnly || isAdmin) && <Button variant="secondary" size="sm" className="h-8 shrink-0 gap-1 self-start sm:self-center" onClick={() => go(item.path)}>直达设置<ArrowRight className="size-3.5" /></Button>}
           </div>
         ))}
@@ -115,14 +125,14 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2"><BookOpen className="size-5 text-primary" /><h1 className="text-xl font-semibold tracking-tight">使用指南与功能地图</h1><Badge variant="secondary" className="font-normal">离线内置 · 与 GitHub 同步</Badge></div>
+    <Stack space={5}>
+      <Row wrap split gap={3}>
+        <Stack space={1}>
+          <Row><BookOpen className="size-5 text-primary" /><h1 className="text-xl font-semibold tracking-tight">使用指南与功能地图</h1><Badge variant="secondary" className="font-normal">离线内置 · 与 GitHub 同步</Badge></Row>
           <p className="text-sm text-muted-foreground">按场景分章整理的完整中文操作手册，支持关键词秒搜、一键复制命令与直达对应后台配置页。</p>
-        </div>
+        </Stack>
         <Button variant="outline" size="sm" asChild><a href={`${GITHUB_GUIDE_BASE}/${section.githubFile}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" />在 GitHub 查看本章</a></Button>
-      </div>
+      </Row>
 
       <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
         <aside className="space-y-3 lg:sticky lg:top-20 lg:w-64 lg:shrink-0">
@@ -131,23 +141,23 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
             <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜功能：回程、解锁、卡片…" className="h-9 pr-8 pl-8 text-sm" aria-label="搜索使用指南" />
             {query && <button type="button" onClick={() => setQuery("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索"><X className="size-3.5" /></button>}
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <Row wrap align="stretch" gap={1.5}>
             {HOT_TERMS.map((kw) => (
               <button key={kw} type="button" onClick={() => setQuery(query === kw ? "" : kw)}
                 className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${query === kw ? "border-primary bg-primary/10 font-medium text-primary" : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{kw}</button>
             ))}
-          </div>
+          </Row>
           <Card className="gap-0 py-3">
-            <div className="space-y-4 px-2.5">
+            <Stack className="px-2.5">
               {!filtered.length ? (
-                <div className="space-y-2 px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></div>
+                <Stack space={2} className="px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></Stack>
               ) : GUIDE_GROUPS.map((group) => {
                 const items = filtered.filter((s) => s.group === group)
                 if (!items.length) return null
                 return (
-                  <div key={group} className="space-y-1">
+                  <Stack key={group} space={1}>
                     <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
-                    <div className="space-y-0.5">
+                    <Stack space={0.5}>
                       {items.map((sec) => {
                         const cur = sec.id === section.id
                         return (
@@ -157,32 +167,32 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
                           </button>
                         )
                       })}
-                    </div>
-                  </div>
+                    </Stack>
+                  </Stack>
                 )
               })}
-            </div>
+            </Stack>
           </Card>
         </aside>
 
-        <div className="min-w-0 flex-1 space-y-4">
+        <Stack className="min-w-0 flex-1">
           <Card className="gap-0 py-0">
-            <div className="space-y-3 border-b px-6 py-5">
-              <div className="flex flex-wrap items-center gap-2">
+            <Stack space={3} className="border-b px-6 py-5">
+              <Row wrap>
                 <Badge variant="outline" className="font-normal">{section.group}</Badge>
                 {section.entryBreadcrumbs?.map((crumb) => <span key={crumb} className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"><Compass className="size-3 text-primary" />{crumb}</span>)}
-              </div>
-              <div className="space-y-1"><h2 className="text-lg font-semibold leading-tight tracking-tight">{section.title}</h2><p className="text-sm leading-relaxed text-muted-foreground">{section.summary}</p></div>
+              </Row>
+              <Stack space={1}><h2 className="text-lg font-semibold leading-tight tracking-tight">{section.title}</h2><p className="text-sm leading-relaxed text-muted-foreground">{section.summary}</p></Stack>
               {section.primaryActions && section.primaryActions.length > 0 && (
-                <div className="flex flex-wrap gap-2 pt-1">
+                <Row wrap align="stretch" className="pt-1">
                   {section.primaryActions.filter((a) => !a.adminOnly || isAdmin).map((a) => <Button key={a.path} size="sm" className="h-8 gap-1.5" onClick={() => runAction(a)}>{a.label}<ArrowRight className="size-3.5" /></Button>)}
-                </div>
+                </Row>
               )}
-            </div>
-            <div className="space-y-4 px-6 py-5">{section.blocks.map(renderBlock)}</div>
+            </Stack>
+            <Stack className="px-6 py-5">{section.blocks.map(renderBlock)}</Stack>
           </Card>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <Columns gap={3}>
             {prevSec ? (
               <button type="button" onClick={() => openSec(prevSec.id)} className="flex items-center gap-3 rounded-lg border bg-card px-4 py-3 text-left transition-colors hover:bg-muted/50">
                 <ArrowLeft className="size-4 shrink-0 text-muted-foreground" />
@@ -195,9 +205,9 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
                 <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
               </button>
             )}
-          </div>
-        </div>
+          </Columns>
+        </Stack>
       </div>
-    </div>
+    </Stack>
   )
 }

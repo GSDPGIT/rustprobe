@@ -2,10 +2,19 @@ import { useCallback, useEffect, useState } from "react"
 import { RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import {
+  Badge,
+  Button,
+  Card,
+  Row,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui"
 import { api, type AlertLogItem } from "@/lib/api"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 
@@ -37,15 +46,15 @@ export function AlertLogsPanel() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Stack>
+      <Row wrap split>
         <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
-        <div className="flex items-center gap-2">
+        <Row>
           <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh() }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
           <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
-        </div>
-      </div>
-      <Card className="overflow-x-auto p-0">
+        </Row>
+      </Row>
+      <Card variant="table">
         <Table>
           <TableHeader><TableRow><TableHead className="w-40">时间</TableHead><TableHead className="w-28">状态 / HTTP</TableHead><TableHead className="w-40">目标通道</TableHead><TableHead className="w-36">事件 / 节点</TableHead><TableHead>通知摘要与错误详情</TableHead><TableHead className="w-24 text-right">操作</TableHead></TableRow></TableHeader>
           <TableBody>
@@ -54,7 +63,7 @@ export function AlertLogsPanel() {
               return (
                 <TableRow key={entry.id}>
                   <TableCell className="tnum text-xs whitespace-nowrap text-muted-foreground">{new Date(entry.created_at * 1000).toLocaleString("zh-CN")}</TableCell>
-                  <TableCell className="whitespace-nowrap"><div className="flex items-center gap-1.5"><StatusPill tone={ok ? "ok" : "crit"}>{ok ? "成功" : "失败"}</StatusPill>{entry.http_code !== null && entry.http_code > 0 && <span className="tnum text-xs text-muted-foreground">{entry.http_code}</span>}</div></TableCell>
+                  <TableCell className="whitespace-nowrap"><Row gap={1.5}><StatusPill tone={ok ? "ok" : "crit"}>{ok ? "成功" : "失败"}</StatusPill>{entry.http_code !== null && entry.http_code > 0 && <span className="tnum text-xs text-muted-foreground">{entry.http_code}</span>}</Row></TableCell>
                   <TableCell className="text-xs whitespace-normal"><div className="font-medium">{entry.channel_name || "默认渠道"}</div>{entry.channel_kind && <div className="text-[11px] uppercase text-muted-foreground">{entry.channel_kind}</div>}</TableCell>
                   <TableCell className="text-xs whitespace-normal"><Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{entry.event}</Badge>{entry.node_name && <div className="mt-0.5 truncate text-muted-foreground">{entry.node_name}</div>}</TableCell>
                   <TableCell className="max-w-md whitespace-normal text-xs">
@@ -73,6 +82,6 @@ export function AlertLogsPanel() {
         </Table>
       </Card>
       {confirmPurge && <ConfirmDialog title="清空全部告警投递审计日志？" description="历史投递记录将被清空，不影响已配置的通知通道与告警规则。" confirmLabel="确认清空" busy={purging} onClose={() => setConfirmPurge(false)} onConfirm={purgeLogs} />}
-    </div>
+    </Stack>
   )
 }

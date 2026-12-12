@@ -1,11 +1,21 @@
 import type { ReactNode } from "react"
 import { Copy, Wrench } from "lucide-react"
 import { Command, copy, Segments } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import {
+  Badge,
+  Button,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Label,
+  Modal,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Row,
+  Stack,
+} from "@/components/ui"
 import type { CommandPlatform } from "@/lib/commands"
 
 export type PillTone = "ok" | "warn" | "crit" | "info" | "neutral"
@@ -40,7 +50,7 @@ export const UsageBar = ({ percent, warn = 80, crit = 92, barColor }: { percent:
 }
 
 export const SectionHeader = ({ icon, title, right }: { icon?: ReactNode; title: ReactNode; right?: ReactNode }) => (
-  <div className="flex items-center justify-between gap-2"><h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</h3>{right}</div>
+  <Row split><h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</h3>{right}</Row>
 )
 
 export const InfoCard = ({ className = "", title, children }: { className?: string; title?: string; children: ReactNode }) => (
@@ -54,18 +64,16 @@ export const DialogFormShell = ({
   title: ReactNode; description?: ReactNode; maxWidth?: string; locked?: boolean; noValidate?: boolean; preventAutoFocus?: boolean
   onClose: () => void; onSubmit: (e: React.FormEvent) => void; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode; children: ReactNode
 }) => (
-  <Dialog open onOpenChange={(open) => !open && !locked && onClose()}>
-    <DialogContent onOpenAutoFocus={preventAutoFocus ? (e) => e.preventDefault() : undefined} className={maxWidth}>
-      <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className="tnum leading-relaxed">{description}</DialogDescription>}</DialogHeader>
-      <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
-        {children}
-        <DialogFooter className="border-t pt-4">
-          <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
-          <Button type="submit" disabled={submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{submitContent ?? submitLabel}</Button>
-        </DialogFooter>
-      </form>
-    </DialogContent>
-  </Dialog>
+  <Modal onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}>
+    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className="tnum leading-relaxed">{description}</DialogDescription>}</DialogHeader>
+    <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
+      {children}
+      <DialogFooter className="border-t pt-4">
+        <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+        <Button type="submit" disabled={submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{submitContent ?? submitLabel}</Button>
+      </DialogFooter>
+    </form>
+  </Modal>
 )
 
 export const MuteMenuPopover = ({ open, onOpenChange, includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {
@@ -93,16 +101,16 @@ export function UninstallSnippet({ heading, command, platform, onPlatformChange,
 }) {
   if (!command) return null
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Stack space={2}>
+      <Row wrap split>
         <Label className="text-sm font-medium">{heading}</Label>
-        <div className="flex items-center gap-1.5">
+        <Row gap={1.5}>
           <Segments label="卸载平台" value={platform} onPick={onPlatformChange} options={[{ key: "unix", label: "Linux/BSD" }, { key: "windows", label: "Windows" }]} />
           <Button variant="ghost" size="sm" onClick={() => copy(command)}><Copy className="size-4" /> 复制</Button>
-        </div>
-      </div>
+        </Row>
+      </Row>
       <Command>{command}</Command>
       {showHint && <p className="text-xs text-muted-foreground">{platform === "windows" ? "在管理员 PowerShell 执行，停止并移除 Windows 服务与二进制文件。" : "在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。"}</p>}
-    </div>
+    </Stack>
   )
 }

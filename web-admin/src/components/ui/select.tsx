@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils"
 const TRIGGER_CLS = [
   "flex w-fit items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 py-2 text-sm whitespace-nowrap",
   "shadow-xs transition-[color,box-shadow] outline-none dark:bg-input/30 dark:hover:bg-input/50",
-  "data-[placeholder]:text-muted-foreground data-[size=default]:h-9 data-[size=sm]:h-8",
+  "data-[placeholder]:text-muted-foreground data-[size=default]:h-9",
   "*:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2",
   "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
   "disabled:cursor-not-allowed disabled:opacity-50",
@@ -32,52 +32,49 @@ const ITEM_CLS = [
   "*:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
 ]
 
-export function Select(props: ComponentProps<typeof RadixSelect.Root>) {
-  return <RadixSelect.Root data-slot="select" {...props} />
+type ChoiceProps = ComponentProps<typeof RadixSelect.Root> & {
+  label?: string
+  triggerClass?: string
+  placeholder?: string
+  display?: ComponentProps<typeof RadixSelect.Value>["children"]
+  align?: ComponentProps<typeof RadixSelect.Content>["align"]
 }
 
-export function SelectValue(props: ComponentProps<typeof RadixSelect.Value>) {
-  return <RadixSelect.Value data-slot="select-value" {...props} />
-}
-
-export function SelectTrigger({
-  className,
-  size = "default",
-  children,
-  ...rest
-}: ComponentProps<typeof RadixSelect.Trigger> & { size?: "sm" | "default" }) {
+export function Choice({
+  label, triggerClass = "w-full", placeholder, display, align, children, ...props
+}: ChoiceProps) {
   return (
-    <RadixSelect.Trigger data-slot="select-trigger" data-size={size} className={cn(TRIGGER_CLS, className)} {...rest}>
-      {children}
-      <RadixSelect.Icon asChild>
-        <ChevronDownIcon className="size-4 opacity-50" />
-      </RadixSelect.Icon>
-    </RadixSelect.Trigger>
+    <RadixSelect.Root data-slot="select" {...props}>
+      <RadixSelect.Trigger
+        data-slot="select-trigger"
+        data-size="default"
+        aria-label={label}
+        className={cn(TRIGGER_CLS, triggerClass)}
+      >
+        <RadixSelect.Value data-slot="select-value" placeholder={placeholder}>{display}</RadixSelect.Value>
+        <RadixSelect.Icon asChild>
+          <ChevronDownIcon className="size-4 opacity-50" />
+        </RadixSelect.Icon>
+      </RadixSelect.Trigger>
+      <SelectContent align={align}>{children}</SelectContent>
+    </RadixSelect.Root>
   )
 }
 
-export function SelectContent({
-  className,
-  children,
-  position = "item-aligned",
-  align = "center",
-  ...rest
-}: ComponentProps<typeof RadixSelect.Content>) {
-  const isPopper = position === "popper"
+function SelectContent({ children, align = "center" }: Pick<ChoiceProps, "children" | "align">) {
   return (
     <RadixSelect.Portal>
       <RadixSelect.Content
         data-slot="select-content"
-        position={position}
+        position="popper"
         align={align}
-        className={cn(CONTENT_CLS, isPopper && POPPER_SHIFT, className)}
-        {...rest}
+        className={cn(CONTENT_CLS, POPPER_SHIFT)}
       >
         <RadixSelect.ScrollUpButton data-slot="select-scroll-up-button" className="flex cursor-default items-center justify-center py-1">
           <ChevronUpIcon className="size-4" />
         </RadixSelect.ScrollUpButton>
         <RadixSelect.Viewport
-          className={cn("p-1", isPopper && "h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1")}
+          className="p-1 h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1"
         >
           {children}
         </RadixSelect.Viewport>

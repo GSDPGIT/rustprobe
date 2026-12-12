@@ -7,6 +7,14 @@ const CARD_BASE = [
   "dark:border-white/[0.08] dark:bg-card/95 dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05),0_2px_8px_rgba(0,0,0,0.24)]",
 ]
 
-export function Card({ className, ...rest }: ComponentProps<"div">) {
-  return <div data-slot="card" className={cn(CARD_BASE, className)} {...rest} />
+const variants = {
+  default: "",
+  panel: "gap-4 p-5",
+  table: "overflow-x-auto p-0",
+}
+
+type CardProps = ComponentProps<"div"> & { variant?: keyof typeof variants }
+
+export function Card({ variant = "default", className, ...rest }: CardProps) {
+  return <div data-slot="card" className={cn(CARD_BASE, variants[variant], className)} {...rest} />
 }

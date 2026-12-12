@@ -1,13 +1,9 @@
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA } from "@/components/common"
+import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/common"
 import { NodePicker } from "@/components/pickers"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
+import { Badge, Button, Card, Columns, Input, Row, Stack, Switch } from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes, type Node } from "@/lib/api"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, useSettings } from "@/lib/settings"
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
@@ -51,10 +47,10 @@ function PreviewBox({ tpl, site, isJson = false }: { tpl: string; site: string; 
     catch { return <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">代入后不是合法 JSON，保存会被拒绝。占位符要写在引号里，例如 "text": "{"{{title}}"}"</p> }
   }
   return (
-    <div className="space-y-1">
+    <Stack space={1}>
       <div className="text-xs text-muted-foreground">预览（以一条离线通知为例）</div>
       <pre className="overflow-x-auto rounded-md bg-muted/50 px-3 py-2 font-mono text-xs whitespace-pre-wrap break-all">{out}</pre>
-    </div>
+    </Stack>
   )
 }
 
@@ -65,7 +61,7 @@ const LegacyFold = ({ title, active, children }: { title: string; active: boolea
         <span className="flex items-center gap-2 text-sm font-medium"><ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />{title}</span>
         <Badge variant={active ? "secondary" : "outline"}>{active ? "已配置" : "未配置"}</Badge>
       </summary>
-      <div className="mt-4 space-y-4">{children}</div>
+      <Stack className="mt-4">{children}</Stack>
     </details>
   </Card>
 )
@@ -93,7 +89,7 @@ function NodeNotifyMatrix() {
   const diffNotes = [onIds.length && `打开 ${onIds.length} 台`, offIds.length && `关闭 ${offIds.length} 台`].filter(Boolean)
 
   return (
-    <Card className="gap-4 p-5">
+    <Card variant="panel">
       <div>
         <h3 className="text-sm font-medium">启用告警的节点</h3>
         <p className="tnum mt-1 text-xs text-muted-foreground">
@@ -154,65 +150,112 @@ export function Notify() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Stack>
+      <Row wrap split>
         <Segments label="通知中心视图" value={view} onPick={setView} options={[{ key: "config", label: "通知路由与告警规则" }, { key: "logs", label: <span className="inline-flex items-center gap-1"><FileText className="size-3.5" /> 告警投递审计日志</span> }]} />
-      </div>
+      </Row>
       {view === "logs" ? <AlertLogsPanel /> : (
         <>
           <MultiChannelMatrix />
           <WebPushFold />
-          <Card className="gap-4 p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          <Card variant="panel">
+            <Row wrap split align="start" gap={3}>
               <div>
-                <div className="flex items-center gap-2"><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></div>
+                <Row><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></Row>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。</p>
               </div>
               <Button size="sm" variant="secondary" disabled={digestTesting} onClick={() => void runTest("/notify/digest-test", setDigestTesting, () => toast.success("测试简报已触发投递，可在「投递审计日志」查看详情"), "{}")}>
                 <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
               </Button>
-            </div>
+            </Row>
             <div className="grid items-end gap-4 sm:grid-cols-[auto_10rem_1fr]">
               <Field label="简报推送频率"><Segments label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} /></Field>
-              <Field label="推送整点（0–23 时）"><Input type="number" min={0} max={23} className="tnum" value={get("digest_hour", "9")} onChange={(e) => set("digest_hour", e.target.value)} placeholder="9" /></Field>
+              <TextField
+                label="推送整点（0–23 时）"
+                type="number"
+                min={0}
+                max={23}
+                className="tnum"
+                value={get("digest_hour", "9")}
+                onValue={(value) => set("digest_hour", value)}
+                placeholder="9"
+              />
               <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
             </div>
           </Card>
 
           <NodeNotifyMatrix />
 
-          <Card className="gap-4 p-5">
+          <Card variant="panel">
             <div>
               <h3 className="text-sm font-medium">节点离线、流量与账单提醒</h3>
               <p className="mt-1 text-xs text-muted-foreground">控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</p>
             </div>
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="离线宽限期（分钟）" hint="断开超过这么久才算离线，1–30"><Input type="number" min={1} max={30} className="tnum" value={get("notify_grace")} onChange={(e) => set("notify_grace", e.target.value)} /></Field>
-              <Field label="流量提醒（%）" hint="本期用量达到该比例和 100% 时各提醒一次，填 0 关闭"><Input type="number" min={0} max={100} className="tnum" value={get("notify_traffic")} onChange={(e) => set("notify_traffic", e.target.value)} /></Field>
-              <Field label="到期提醒（天）" hint="每天 9 点汇总这么多天内到期的节点，自动续期时也提醒，填 0 关闭"><Input type="number" min={0} max={365} className="tnum" value={get("notify_expiry")} onChange={(e) => set("notify_expiry", e.target.value)} /></Field>
-            </div>
-            <div className="flex items-center gap-2 text-sm">
+            <Columns columns={3}>
+              <TextField
+                label="离线宽限期（分钟）"
+                hint="断开超过这么久才算离线，1–30"
+                type="number"
+                min={1}
+                max={30}
+                className="tnum"
+                value={get("notify_grace")}
+                onValue={(value) => set("notify_grace", value)}
+              />
+              <TextField
+                label="流量提醒（%）"
+                hint="本期用量达到该比例和 100% 时各提醒一次，填 0 关闭"
+                type="number"
+                min={0}
+                max={100}
+                className="tnum"
+                value={get("notify_traffic")}
+                onValue={(value) => set("notify_traffic", value)}
+              />
+              <TextField
+                label="到期提醒（天）"
+                hint="每天 9 点汇总这么多天内到期的节点，自动续期时也提醒，填 0 关闭"
+                type="number"
+                min={0}
+                max={365}
+                className="tnum"
+                value={get("notify_expiry")}
+                onValue={(value) => set("notify_expiry", value)}
+              />
+            </Columns>
+            <Row className="text-sm">
               <Switch aria-labelledby="notify-login-label" checked={s.notify_login !== "off"} onCheckedChange={(v) => set("notify_login", v ? "on" : "off")} />
               <span id="notify-login-label">登录管理后台时发送安全提醒</span>
-            </div>
+            </Row>
             <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
           </Card>
 
-          <Card className="gap-4 p-5">
+          <Card variant="panel">
             <div>
               <h3 className="text-sm font-medium">系统负载、网络质量与容器 / 硬盘健康告警</h3>
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</p>
             </div>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Columns className="lg:grid-cols-3">
               {THRESHOLD_SPECS.map(([key, label, hint, max, def]) => (
-                <Field key={key} label={label} hint={hint}><Input type="number" min={0} max={max} className="tnum" value={get(key, def)} onChange={(e) => set(key, e.target.value)} placeholder={def} /></Field>
+                <TextField
+                  key={key}
+                  label={label}
+                  hint={hint}
+                  type="number"
+                  min={0}
+                  max={max}
+                  className="tnum"
+                  value={get(key, def)}
+                  onValue={(value) => set(key, value)}
+                  placeholder={def}
+                />
               ))}
-            </div>
+            </Columns>
             <Field label="全局告警生效节点分组（留空表示全部节点分组）" hint="逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）">
-              <div className="space-y-2">
+              <Stack space={2}>
                 <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
                 {allGroups.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
+                  <Row wrap align="stretch" gap={1.5}>
                     {allGroups.map((g) => {
                       const on = pickedGroups.some((x) => x.toLowerCase() === g.toLowerCase())
                       return (
@@ -222,37 +265,51 @@ export function Notify() {
                       )
                     })}
                     {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
-                  </div>
+                  </Row>
                 )}
-              </div>
+              </Stack>
             </Field>
-            <div className="grid gap-3 pt-1 sm:grid-cols-2">
+            <Columns gap={3} className="pt-1">
               {MAIN_TOGGLES.map(([key, title, hint, defOn]) => (
                 <OptionRow key={key} title={title} hint={hint} toggle><Switch checked={defOn ? s[key] !== "off" : s[key] === "on"} onCheckedChange={(v) => set(key, v ? "on" : "off")} /></OptionRow>
               ))}
-            </div>
+            </Columns>
             <AdvancedFold variant="inline" title="安全审计、域名看门狗与宿主机深采事件开关" summary="控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <Columns gap={3}>
                 {EXTRA_TOGGLES.map(([key, title, hint]) => (
                   <OptionRow key={key} title={title} hint={hint} toggle><Switch checked={s[key] !== "off"} onCheckedChange={(v) => set(key, v ? "on" : "off")} /></OptionRow>
                 ))}
-              </div>
+              </Columns>
             </AdvancedFold>
             <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>
           </Card>
 
-          <div className="space-y-3 pt-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <Stack space={3} className="pt-2">
+            <Row wrap split className="px-1">
               <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
               <Button size="xs" variant="outline" disabled={testing} onClick={() => void runTest("/notify/test", setTesting, (r) => toast.success(`全站测试通知已发送：${(r as { sent: string[] }).sent.join("、")}`))}>
                 <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
               </Button>
-            </div>
+            </Row>
             <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Bot Token" hint={secretHint("notify_telegram_token")}><Input type="password" autoComplete="off" placeholder={s.notify_telegram_token_set ? "••••••••" : "123456:ABC-DEF…"} value={get("notify_telegram_token")} onChange={(e) => set("notify_telegram_token", e.target.value)} /></Field>
-                <Field label="Chat ID" hint="数字 ID，群组是负数；公开频道可填 @频道名"><Input value={get("notify_telegram_chat")} onChange={(e) => set("notify_telegram_chat", e.target.value)} placeholder="-1001234567890" /></Field>
-              </div>
+              <Columns>
+                <TextField
+                  label="Bot Token"
+                  hint={secretHint("notify_telegram_token")}
+                  type="password"
+                  autoComplete="off"
+                  placeholder={s.notify_telegram_token_set ? "••••••••" : "123456:ABC-DEF…"}
+                  value={get("notify_telegram_token")}
+                  onValue={(value) => set("notify_telegram_token", value)}
+                />
+                <TextField
+                  label="Chat ID"
+                  hint="数字 ID，群组是负数；公开频道可填 @频道名"
+                  value={get("notify_telegram_chat")}
+                  onValue={(value) => set("notify_telegram_chat", value)}
+                  placeholder="-1001234567890"
+                />
+              </Columns>
               <Field label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`}><textarea rows={3} className={TEXTAREA} value={get("notify_telegram_text")} onChange={(e) => set("notify_telegram_text", e.target.value)} /></Field>
               <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />
               <div className="flex gap-2">
@@ -261,7 +318,15 @@ export function Notify() {
               </div>
             </LegacyFold>
             <LegacyFold title="默认 Webhook（JSON 模板自定义）" active={Boolean(s.notify_webhook_url_set)}>
-              <Field label="URL" hint={secretHint("notify_webhook_url")}><Input type="password" autoComplete="off" placeholder={s.notify_webhook_url_set ? "••••••••" : "https://…"} value={get("notify_webhook_url")} onChange={(e) => set("notify_webhook_url", e.target.value)} /></Field>
+              <TextField
+                label="URL"
+                hint={secretHint("notify_webhook_url")}
+                type="password"
+                autoComplete="off"
+                placeholder={s.notify_webhook_url_set ? "••••••••" : "https://…"}
+                value={get("notify_webhook_url")}
+                onValue={(value) => set("notify_webhook_url", value)}
+              />
               <Field label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`}><textarea rows={2} className={TEXTAREA} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} value={get("notify_webhook_headers")} onChange={(e) => set("notify_webhook_headers", e.target.value)} /></Field>
               <Field label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`}><textarea rows={4} className={TEXTAREA} value={get("notify_webhook_body")} onChange={(e) => set("notify_webhook_body", e.target.value)} /></Field>
               <PreviewBox tpl={get("notify_webhook_body")} site={get("site_name") || "RustProbe"} isJson />
@@ -271,9 +336,9 @@ export function Notify() {
                 {s.notify_webhook_url_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_url: "", notify_webhook_headers: "" }, "已清除默认 Webhook")}>清除</Button>}
               </div>
             </LegacyFold>
-          </div>
+          </Stack>
         </>
       )}
-    </div>
+    </Stack>
   )
 }

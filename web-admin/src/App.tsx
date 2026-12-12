@@ -3,10 +3,7 @@ import { BookOpen, ExternalLink, LogOut, Monitor, Moon, Sun } from "lucide-react
 import { Toaster } from "sonner"
 import { Admin } from "@/components/Admin"
 import { Login } from "@/components/Login"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Skeleton } from "@/components/ui/skeleton"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { Badge, Button, Row, Skeleton, Stack, TooltipProvider } from "@/components/ui"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/api"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
 
@@ -96,7 +93,7 @@ export default function App() {
   if (!me) {
     return (
       <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {err ? <div className="space-y-3 text-center"><p role="alert">加载失败：{err}</p><Button onClick={reloadMe}>重试</Button></div> : "加载中…"}
+        {err ? <Stack space={3} className="text-center"><p role="alert">加载失败：{err}</p><Button onClick={reloadMe}>重试</Button></Stack> : "加载中…"}
       </div>
     )
   }
@@ -120,7 +117,7 @@ export default function App() {
     <TooltipProvider delayDuration={300}>
       <div className="min-h-svh">
         <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur-md">
-          <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3">
+          <Row gap={3} className="mx-auto max-w-7xl px-4 py-3">
             <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
             <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
             {isSub && <Badge variant="outline" title={scopeTitle} className="font-normal">{ROLE_LABELS[role]}{me.username && me.username !== "admin" ? ` · ${me.username}` : ""}</Badge>}
@@ -129,7 +126,7 @@ export default function App() {
             <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
             <Button variant="ghost" size="icon" onClick={step} title={THEME_TOOLTIPS[choice]} aria-label={THEME_TOOLTIPS[choice]}>{choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <Monitor />}</Button>
             <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
-          </div>
+          </Row>
         </header>
         <ShellBody path={path} go={go} me={me} reloadMe={reloadMe} />
         <Toaster position="top-center" theme={isDark ? "dark" : "light"} />

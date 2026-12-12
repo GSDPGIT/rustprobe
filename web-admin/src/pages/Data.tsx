@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
+import { AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA, TextField } from "@/components/common"
+import { Badge, Button, Card, Columns, Row, Stack } from "@/components/ui"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/api"
 import { bytes } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
@@ -74,21 +71,45 @@ function OffsiteBackupSection() {
 
   return (
     <AdvancedFold title="定时加密异地灾备 (S3 / Cloudflare R2 / WebDAV / Telegram)" summary="自动执行 VACUUM INTO 热快照 → Gzip 压缩 → ChaCha20-Poly1305 加密并上传至远端对象存储或私密频道" badge={<Badge variant={sched !== "off" ? "secondary" : "outline"} className="font-normal">{SCHED_BADGE[sched]}</Badge>} onOpen={reload}>
-      <div className="grid items-end gap-4 sm:grid-cols-3">
+      <Columns columns={3} className="items-end">
         <Field label="自动备份计划"><Segments label="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} /></Field>
-        <Field label="执行整点（0–23 时）"><Input type="number" min={0} max={23} className="tnum" value={get("backup_hour", "3")} onChange={(e) => set("backup_hour", e.target.value)} placeholder="3" /></Field>
+        <TextField
+          label="执行整点（0–23 时）"
+          type="number"
+          min={0}
+          max={23}
+          className="tnum"
+          value={get("backup_hour", "3")}
+          onValue={(value) => set("backup_hour", value)}
+          placeholder="3"
+        />
         <Field label="异地存储目标"><Segments label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} /></Field>
-      </div>
-      <div className="grid gap-4 rounded-xl border bg-muted/20 p-4 sm:grid-cols-2">
+      </Columns>
+      <Columns className="rounded-xl border bg-muted/20 p-4">
         {DEST_FIELDS[dest].map((f) => (
-          <Field key={f.key} label={f.label} hint={f.secret ? secHint(f.key) : f.hint} className={f.wide ? "sm:col-span-2" : ""}>
-            <Input type={f.secret ? "password" : "text"} autoComplete={f.secret ? "off" : undefined} spellCheck={f.secret ? undefined : false} placeholder={f.secret && hasSec(f.key) ? "••••••••" : (f.ph ?? "")} value={get(f.key)} onChange={(e) => set(f.key, e.target.value)} />
-          </Field>
+          <TextField
+            key={f.key}
+            label={f.label}
+            hint={f.secret ? secHint(f.key) : f.hint}
+            fieldClassName={f.wide ? "sm:col-span-2" : ""}
+            type={f.secret ? "password" : "text"}
+            autoComplete={f.secret ? "off" : undefined}
+            spellCheck={f.secret ? undefined : false}
+            placeholder={f.secret && hasSec(f.key) ? "••••••••" : (f.ph ?? "")}
+            value={get(f.key)}
+            onValue={(value) => set(f.key, value)}
+          />
         ))}
-      </div>
-      <Field label="异地灾备恢复口令（至少 16 个字符）" hint={`${secHint("backup_passphrase")}；异地备份需要此口令。请在独立密码管理器中保管，恢复时需要此口令`}>
-        <Input type="password" autoComplete="new-password" placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"} value={get("backup_passphrase")} onChange={(e) => set("backup_passphrase", e.target.value)} />
-      </Field>
+      </Columns>
+      <TextField
+        label="异地灾备恢复口令（至少 16 个字符）"
+        hint={`${secHint("backup_passphrase")}；异地备份需要此口令。请在独立密码管理器中保管，恢复时需要此口令`}
+        type="password"
+        autoComplete="new-password"
+        placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"}
+        value={get("backup_passphrase")}
+        onValue={(value) => set("backup_passphrase", value)}
+      />
       {(lastAt > 0 || lastMsg || lastOk > 0) && (
         <div className="tnum rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
           最近异地灾备状态：{lastAt > 0 && <span className="ml-1 text-foreground">{formatTs(lastAt)}</span>}{lastMsg && <span className="ml-2">· {lastMsg}</span>}
@@ -97,10 +118,10 @@ function OffsiteBackupSection() {
           {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
+      <Row wrap>
         <Button size="sm" onClick={saveAll}>保存灾备设置</Button>
         <Button size="sm" variant="secondary" disabled={busy} onClick={runNow}><CloudUpload className="size-4" />{busy ? "正在加密并上传…" : "立即加密上传备份"}</Button>
-      </div>
+      </Row>
     </AdvancedFold>
   )
 }
@@ -136,35 +157,35 @@ function GitopsSection() {
 
   return (
     <AdvancedFold title="声明式配置 GitOps (YAML / JSON 导入导出)" summary="将外观主题配置、拨测任务、域名巡检、心跳看门狗、分身状态页与节点分组元数据脱敏导出（零密钥），支持一键幂等同步" badge={<Badge variant="outline" className="font-mono text-[10px] font-normal">YAML / JSON</Badge>}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <Row wrap split>
+        <Row wrap>
           {(["yaml", "json"] as const).map((f) => (
             <Button key={f} size="sm" variant="outline" disabled={Boolean(expFmt)} onClick={() => void doExport(f)}><Download className="size-3.5" />{expFmt === f ? "导出中…" : `下载 ${f.toUpperCase()} 配置`}</Button>
           ))}
           <Button size="sm" variant="ghost" disabled={Boolean(expFmt)} onClick={() => void doExport(fmt, true)}><FileCode2 className="size-3.5" /> 读取当前配置至编辑框</Button>
-        </div>
-        <div className="flex items-center gap-2">
+        </Row>
+        <Row>
           <Button size="xs" variant="outline" onClick={() => fileEl.current?.click()}><Upload className="size-3" /> 从文件载入</Button>
           <input ref={fileEl} type="file" accept=".yaml,.yml,.json,text/yaml,application/json,text/plain" className="hidden" onChange={(e) => {
             const f = e.target.files?.[0]; e.target.value = ""
             if (!f) return
             f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) })
           }} />
-        </div>
-      </div>
+        </Row>
+      </Row>
       <Field label="声明式配置内容（幂等 Upsert，不会清空历史监控数据）" action={
-        <div className="flex items-center gap-2">
+        <Row>
           <Segments label="GitOps 配置格式" value={fmt} onPick={setFmt} options={[{ key: "yaml", label: "YAML" }, { key: "json", label: "JSON" }]} />
           {text.trim() && <Button size="xs" variant="ghost" onClick={() => copy(text, "已复制配置内容")}><Copy className="size-3" /> 复制</Button>}
-        </div>
+        </Row>
       }>
         <textarea rows={8} spellCheck={false} className={TEXTAREA} placeholder={"# 粘贴导出的 YAML 或 JSON 声明式配置，例如：\nping_tasks:\n  - name: 上海电信\n    kind: tcp\n    target: 203.0.113.1:443\n    interval: 60"} value={text} onChange={(e) => { const v = e.target.value; setText(v); if (v.trimStart().startsWith("{")) setFmt("json") }} />
       </Field>
       {stats && (
-        <div className="tnum flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+        <Row wrap className="tnum rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
           <span>上次同步结果：</span>
           {Object.entries(stats).map(([k, v]) => <Badge key={k} variant="secondary" className="font-mono text-[10px] font-normal">{k}: {v}</Badge>)}
-        </div>
+        </Row>
       )}
       <div><Button size="sm" disabled={busy || !text.trim()} onClick={doApply}><Play className="size-3.5" />{busy ? "校验并同步中…" : "导入并幂等应用 (GitOps Apply)"}</Button></div>
     </AdvancedFold>
@@ -210,34 +231,34 @@ export function Data() {
   ]
 
   return (
-    <div className="space-y-4">
-      <Card className="gap-4 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+    <Stack>
+      <Card variant="panel">
+        <Row wrap split>
           <h3 className="text-sm font-medium">数据库</h3>
           {info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>}
-        </div>
+        </Row>
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
           {metrics.map((c) => <div key={c.label} className={c.cls}><div className="text-xs text-muted-foreground">{c.label}</div><div className="tnum mt-0.5 text-sm">{c.val}</div></div>)}
         </div>
         <p className="truncate text-xs text-muted-foreground" title={info.path}><code>{info.path}</code></p>
       </Card>
-      <Card className="gap-4 p-5">
+      <Card variant="panel">
         <div>
           <h3 className="text-sm font-medium">回收空间</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。</p>
         </div>
         <div><Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => setConfirmVac(true)}>{op === "vacuum" ? "回收中…" : "立即回收"}</Button></div>
       </Card>
-      <Card className="gap-4 p-5">
+      <Card variant="panel">
         <div>
           <h3 className="text-sm font-medium">备份</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>monitor.db</code> 会丢掉预写日志里还没落盘的那部分。</p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <Row wrap align="stretch">
           <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
           <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => pickRef.current?.click()}><Upload /> 导入备份</Button>
           <input ref={pickRef} type="file" accept=".db,application/octet-stream" className="hidden" onChange={(e) => { setPendingDb(e.target.files?.[0] ?? null); e.target.value = "" }} />
-        </div>
+        </Row>
       </Card>
       <OffsiteBackupSection />
       <GitopsSection />
@@ -250,6 +271,6 @@ export function Data() {
           busy={Boolean(op)} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
         />
       )}
-    </div>
+    </Stack>
   )
 }

@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowUp, Download, Network, Play, RefreshCw, X } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Skeleton } from "@/components/ui/skeleton"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import {
+  Button,
+  Card,
+  Choice,
+  Row,
+  SelectItem,
+  Skeleton,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/api"
 import {
   addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, MAX_PATH_NODES, measurementError, movePathNode,
@@ -99,11 +109,11 @@ export function PathProbes() {
 
   const locked = busy || loading || !!loadError
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <Stack space={5}>
+      <Row wrap split align="start" gap={3}>
         <header className="space-y-1.5"><h1 className="text-xl font-semibold tracking-tight">链路测速</h1><p className="text-sm text-muted-foreground">按顺序选择 1–4 个在线测速节点，由最后一个节点访问测试目标。</p></header>
         <Button type="button" variant="outline" size="sm" disabled={busy || loading} onClick={() => { setLoading(true); setRefresh((n) => n + 1) }}><RefreshCw /> 刷新节点</Button>
-      </div>
+      </Row>
 
       {loading ? <Skeleton className="h-48" aria-label="加载测速节点" /> : loadError ? <p role="alert" className="rounded-xl border px-4 py-5 text-sm text-destructive">{loadError}</p>
         : !nodes.length ? <Card className="gap-2 px-4 sm:px-6"><h2 className="font-medium">没有可用测速节点</h2><p className="text-sm text-muted-foreground">请确认 Agent 在线，并在节点本机配置测速别名和相邻节点。</p></Card> : (
@@ -118,40 +128,50 @@ export function PathProbes() {
                       <li key={node.id} className="flex min-w-0 items-center gap-2 rounded-lg border px-2 py-1.5 sm:gap-3 sm:px-3">
                         <span className="tnum w-5 shrink-0 text-center text-xs text-muted-foreground" aria-hidden="true">{i + 1}</span>
                         <span className="min-w-0 flex-1 break-words text-sm font-medium">{nodeLabel(node)}{node.alias && node.name !== node.alias && <span className="ml-2 text-xs font-normal text-muted-foreground">{node.alias}</span>}</span>
-                        <div className="flex shrink-0 items-center">
+                        <Row gap={0} className="shrink-0">
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked || i === 0} aria-label={`上移 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => movePathNode(c, i, -1))}><ArrowUp /></Button>
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked || i === route.length - 1} aria-label={`下移 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => movePathNode(c, i, 1))}><ArrowDown /></Button>
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked} aria-label={`移除 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => c.filter((id) => id !== node.id))}><X /></Button>
-                        </div>
+                        </Row>
                       </li>
                     ))}
                   </ol>
                 )}
                 {route.length < MAX_PATH_NODES && selectable.length > 0 && (
-                  <Select value="" disabled={locked} onValueChange={(v) => { const id = Number(v); if (nodesById.has(id)) setRouteIds((c) => addPathNode(c, id)) }}>
-                    <SelectTrigger aria-label="按别名添加节点" className="w-full"><SelectValue placeholder="按别名添加节点" /></SelectTrigger>
-                    <SelectContent position="popper" align="start">{selectable.map((n) => <SelectItem key={n.id} value={String(n.id)} textValue={n.alias || n.name}>{nodeLabel(n)}{n.alias && n.name !== n.alias ? ` · ${n.alias}` : ""}</SelectItem>)}</SelectContent>
-                  </Select>
+                  <Choice
+                    align="start"
+                    label="按别名添加节点"
+                    placeholder="按别名添加节点"
+                    value="" disabled={locked}
+                    onValueChange={(v) => { const id = Number(v); if (nodesById.has(id)) setRouteIds((c) => addPathNode(c, id)) }}
+                  >
+                    {selectable.map((n) => <SelectItem key={n.id} value={String(n.id)} textValue={n.alias || n.name}>{nodeLabel(n)}{n.alias && n.name !== n.alias ? ` · ${n.alias}` : ""}</SelectItem>)}
+                  </Choice>
                 )}
               </fieldset>
               <fieldset disabled={locked} className="min-w-0 space-y-2.5">
                 <legend className="mb-2 text-sm font-semibold">测试目标</legend>
-                <Select value={target} disabled={locked || !targets.size} onValueChange={setTargetId}>
-                  <SelectTrigger aria-label="测试目标" className="w-full"><SelectValue placeholder={route.length ? "所选节点暂无可用目标" : "先添加测速节点"} /></SelectTrigger>
-                  <SelectContent position="popper" align="start">{[...targets].map((id) => <SelectItem key={id} value={id}>{targetLabel(id)}</SelectItem>)}</SelectContent>
-                </Select>
+                <Choice
+                  align="start"
+                  label="测试目标"
+                  placeholder={route.length ? "所选节点暂无可用目标" : "先添加测速节点"}
+                  value={target} disabled={locked || !targets.size}
+                  onValueChange={setTargetId}
+                >
+                  {[...targets].map((id) => <SelectItem key={id} value={id}>{targetLabel(id)}</SelectItem>)}
+                </Choice>
                 <p className="text-xs leading-relaxed text-muted-foreground">DNS 预设向公开解析器的任播 IP 发 ICMP。自定义目标由各节点本机配置。</p>
                 {target && (latencyPlan[0]?.unsupported || downloadPlan[0]?.unsupported) && <p className="text-xs leading-relaxed text-muted-foreground">{latencyPlan[0]?.unsupported ?? downloadPlan[0]?.unsupported}。</p>}
               </fieldset>
             </div>
-            <div className="space-y-3 border-t pt-4">
-              <div className="flex flex-wrap gap-2">
+            <Stack space={3} className="border-t pt-4">
+              <Row wrap align="stretch">
                 <Button type="button" disabled={!canRun(latencyPlan)} onClick={() => void launch("latency", latencyPlan)}><Play /> 测试所选链路</Button>
                 <Button type="button" variant="outline" disabled={route.length < 3 || !canRun(comparePlan)} onClick={() => void launch("compare", comparePlan)}><Network /> 逐段对比</Button>
                 <Button type="button" variant="outline" disabled={!canRun(downloadPlan)} onClick={() => void launch("download", downloadPlan)}><Download /> 测试下载</Button>
-              </div>
+              </Row>
               <p className="text-xs leading-relaxed text-muted-foreground">选 3–4 个节点可逐段对比。从前两个节点开始，每次加一个节点，按顺序单独测试。每次下载样本最多 2 MiB，下载测速间隔至少 30 秒。</p>
-            </div>
+            </Stack>
           </Card>
         )}
 
@@ -162,6 +182,6 @@ export function PathProbes() {
         <div><dt className="font-medium text-foreground">出口 ICMP RTT</dt><dd>最后一个节点实测到目标的 ICMP 往返时间。</dd></div>
         <div><dt className="font-medium text-foreground">下载速率</dt><dd>从首节点收到链路返回的下载响应头开始，按收到的样本大小与耗时计算。</dd></div>
       </dl>
-    </div>
+    </Stack>
   )
 }

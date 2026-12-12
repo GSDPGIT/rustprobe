@@ -1,13 +1,22 @@
 import { useState } from "react"
 import { toast } from "sonner"
-import { Field, OptionRow, Segments } from "@/components/common"
+import { Field, OptionRow, Segments, TextField } from "@/components/common"
 import { CountryPicker, nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
+import {
+  Button,
+  Choice,
+  Columns,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Modal,
+  Row,
+  SelectItem,
+  Stack,
+  Switch,
+} from "@/components/ui"
 import { api, batchNodes, changes, gbOf, trafficCorrection, type Node } from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, uptime, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
@@ -108,7 +117,7 @@ export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved:
 
   return (
     <DialogFormShell title="添加节点" onClose={onClose} onSubmit={submit} submitLabel="添加" submitDisabled={busy}>
-      <Field label="名称"><Input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} placeholder="香港 · 甲商家" /></Field>
+      <TextField label="名称" autoFocus maxLength={64} value={name} onValue={setName} placeholder="香港 · 甲商家" />
     </DialogFormShell>
   )
 }
@@ -223,127 +232,134 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const muteLeft = (form.mute_until ?? 0) > now ? (form.mute_until ?? 0) - now : 0
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="flex flex-col gap-0 overflow-hidden p-0 sm:h-[min(42rem,calc(100dvh-2rem))] sm:max-w-2xl">
-        <DialogHeader className="gap-3 border-b px-6 pt-6 pb-4">
-          <DialogTitle className="pr-6">{nameText(node.name)}</DialogTitle>
-          <div className="flex justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></div>
-        </DialogHeader>
-        <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
-            {tab === "basic" && (
-              <div className="space-y-4">
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label="名称"><Input maxLength={64} {...input("name")} /></Field>
-                  <Field label="分组" hint="公开页可见，留空为未分组"><GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => setField("group", v)} /></Field>
-                  <Field label="公开备注"><Input {...input("public_remark")} placeholder="公开页可见，最多 100 字" /></Field>
-                  <Field label="私有备注"><Input {...input("remark")} placeholder="仅管理员可见" /></Field>
-                </div>
-                <section className="space-y-3">
-                  <div className="grid gap-4 sm:grid-cols-[1fr_1fr_11rem]">
-                    <Field label="IPv4"><Input {...input("ipv4_pin")} placeholder={`自动：${node.ipv4_auto || "无"}`} /></Field>
-                    <Field label="IPv6"><Input {...input("ipv6_pin")} placeholder={`自动：${node.ipv6_auto || "无"}`} /></Field>
-                    <Field label="国旗 / 国家地区" className="w-44 sm:w-auto" helpWidth="max-w-72" help={<><p>用于手动指定首页卡片显示的国旗与归属地区；适合广播 IP、中转机或 GeoIP 识别不准的机器。留空则按 IP 自动识别。</p><ExampleLine list={ISO_HINTS} /></>}>
-                      <CountryPicker value={form.country_pin ?? ""} auto={node.country_auto} onChange={(v) => setField("country_pin", v)} />
-                    </Field>
-                  </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">留空按 IP 自动识别；若服务器实际地区与 IP 识别不符，点开「国旗 / 国家地区」即可搜索中文或代码强制修改国旗。</p>
-                </section>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle><Switch checked={form.public} onCheckedChange={(v) => setField("public", v)} /></OptionRow>
-                  <OptionRow title="离线与负载告警" hint="掉线、高负载或硬件异常时推送通知" toggle><Switch checked={Boolean(form.notify)} onCheckedChange={(v) => setField("notify", v)} /></OptionRow>
-                </div>
-                <div className="space-y-2 rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
-                  <div>
-                    <div className="font-medium">计划维护静默窗口</div>
-                    <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {MUTE_WINDOWS.filter(({ hours }) => hours > 0 || muteLeft > 0).map(({ hours, label }) => (
-                      <Button key={hours} type="button" size="xs" variant={hours ? "outline" : "ghost"} onClick={() => setField("mute_until", hours ? Math.floor(Date.now() / 1000) + hours * 3600 : 0)}>{label}</Button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-            {tab === "guard" && (
-              <div className="space-y-5">
-                <Field label="服务 / 进程 / 端口守护 (watch_targets)" hint="逗号分隔多个守护目标。Agent 每 10 秒本地巡检一次，异常或恢复时自动触发关键服务告警。">
-                  <Input {...input("watchStr")} spellCheck={false} className="font-mono text-xs" placeholder="systemd:nginx, proc:xray, port:443, win_svc:Spooler" />
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span className="text-[11px] text-muted-foreground">快捷添加示例：</span>
-                    {WATCH_EXAMPLES.map((ex) => (
-                      <button key={ex} type="button" onClick={() => addWatch(ex)} className="rounded border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">+ {ex}</button>
-                    ))}
-                  </div>
-                </Field>
-                <NodeAdvancedSecurityAndDdns node={node} probeExtra={probeExtra} setProbeExtra={setProbeExtra} onRblChanged={() => onSaved()} />
-              </div>
-            )}
-            {tab === "traffic" && (
-              <div className="space-y-6">
-                <div className="grid grid-cols-2 gap-4">
-                  <Field label="每月额度 (GB)"><Input type="number" {...input("limitStr")} placeholder="不限" /></Field>
-                  <Field label="计算方式">
-                    <Select value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
-                      <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                      <SelectContent position="popper">{TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
-                    </Select>
-                  </Field>
-                  <Field label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2">
-                    <Segments label="商家计量" options={[{ key: "1024", label: "1 GB = 1024 MB" }, { key: "1000", label: "1 GB = 1000 MB" }]} value={form.traffic_base === 1000 ? "1000" : "1024"} onPick={(v) => changeBase(Number(v))} />
-                  </Field>
-                  <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
-                    <div className="flex items-center gap-2">
-                      <Input type="number" min={1} max={31} aria-label="重置日" className="w-16 shrink-0" {...input("dayStr")} />
-                      <span className="shrink-0 text-sm text-muted-foreground">号</span>
-                      <Input type="time" step={1} aria-label="重置时刻" className="min-w-0 flex-1" {...input("timeStr")} />
-                    </div>
-                  </Field>
-                  <Field label="商家时区" hint={badTz ? undefined : `hub 现为 ${hubZone.label}`} className="col-span-2 sm:col-span-1">
-                    <ZoneInput zones={hubZone.zones} empty="跟随 hub" value={form.billing_timezone ?? ""} onChange={(v) => setField("billing_timezone", v)} />
-                    {badTz && <p className="text-xs text-amber-600 dark:text-amber-400">hub 所在机器上找不到这个时区，现跟随 hub；装上 tzdata 即恢复</p>}
+    <Modal
+      onClose={onClose}
+      preventAutoFocus
+      className="flex flex-col gap-0 overflow-hidden p-0 sm:h-[min(42rem,calc(100dvh-2rem))] sm:max-w-2xl"
+    >
+      <DialogHeader className="gap-3 border-b px-6 pt-6 pb-4">
+        <DialogTitle className="pr-6">{nameText(node.name)}</DialogTitle>
+        <div className="flex justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></div>
+      </DialogHeader>
+      <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
+          {tab === "basic" && (
+            <Stack>
+              <Columns>
+                <Field label="名称"><Input maxLength={64} {...input("name")} /></Field>
+                <Field label="分组" hint="公开页可见，留空为未分组"><GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => setField("group", v)} /></Field>
+                <Field label="公开备注"><Input {...input("public_remark")} placeholder="公开页可见，最多 100 字" /></Field>
+                <Field label="私有备注"><Input {...input("remark")} placeholder="仅管理员可见" /></Field>
+              </Columns>
+              <section className="space-y-3">
+                <div className="grid gap-4 sm:grid-cols-[1fr_1fr_11rem]">
+                  <Field label="IPv4"><Input {...input("ipv4_pin")} placeholder={`自动：${node.ipv4_auto || "无"}`} /></Field>
+                  <Field label="IPv6"><Input {...input("ipv6_pin")} placeholder={`自动：${node.ipv6_auto || "无"}`} /></Field>
+                  <Field label="国旗 / 国家地区" className="w-44 sm:w-auto" helpWidth="max-w-72" help={<><p>用于手动指定首页卡片显示的国旗与归属地区；适合广播 IP、中转机或 GeoIP 识别不准的机器。留空则按 IP 自动识别。</p><ExampleLine list={ISO_HINTS} /></>}>
+                    <CountryPicker value={form.country_pin ?? ""} auto={node.country_auto} onChange={(v) => setField("country_pin", v)} />
                   </Field>
                 </div>
-                <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
-                  <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
-                  <p className="mt-2 text-xs leading-relaxed text-muted-foreground">按 GB 填入需要校正的值，未修改的计数器继续正常累计。</p>
-                  <div className="mt-3 grid grid-cols-2 gap-4">
-                    {COUNTER_FIELDS.map(([k, lbl]) => <Field key={k} label={`${lbl} (GB)`}><Input type="number" step="0.001" value={counters[k]} onChange={(e) => setCounter(k, e.target.value)} /></Field>)}
-                  </div>
-                </details>
-              </div>
-            )}
-            {tab === "billing" && (
+                <p className="text-xs leading-relaxed text-muted-foreground">留空按 IP 自动识别；若服务器实际地区与 IP 识别不符，点开「国旗 / 国家地区」即可搜索中文或代码强制修改国旗。</p>
+              </section>
+              <Columns gap={3}>
+                <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle><Switch checked={form.public} onCheckedChange={(v) => setField("public", v)} /></OptionRow>
+                <OptionRow title="离线与负载告警" hint="掉线、高负载或硬件异常时推送通知" toggle><Switch checked={Boolean(form.notify)} onCheckedChange={(v) => setField("notify", v)} /></OptionRow>
+              </Columns>
+              <Stack space={2} className="rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
+                <div>
+                  <div className="font-medium">计划维护静默窗口</div>
+                  <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div>
+                </div>
+                <Row wrap align="stretch" gap={1.5} className="pt-1">
+                  {MUTE_WINDOWS.filter(({ hours }) => hours > 0 || muteLeft > 0).map(({ hours, label }) => (
+                    <Button key={hours} type="button" size="xs" variant={hours ? "outline" : "ghost"} onClick={() => setField("mute_until", hours ? Math.floor(Date.now() / 1000) + hours * 3600 : 0)}>{label}</Button>
+                  ))}
+                </Row>
+              </Stack>
+            </Stack>
+          )}
+          {tab === "guard" && (
+            <Stack space={5}>
+              <Field label="服务 / 进程 / 端口守护 (watch_targets)" hint="逗号分隔多个守护目标。Agent 每 10 秒本地巡检一次，异常或恢复时自动触发关键服务告警。">
+                <Input {...input("watchStr")} spellCheck={false} className="font-mono text-xs" placeholder="systemd:nginx, proc:xray, port:443, win_svc:Spooler" />
+                <Row wrap gap={1.5} className="pt-1">
+                  <span className="text-[11px] text-muted-foreground">快捷添加示例：</span>
+                  {WATCH_EXAMPLES.map((ex) => (
+                    <button key={ex} type="button" onClick={() => addWatch(ex)} className="rounded border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">+ {ex}</button>
+                  ))}
+                </Row>
+              </Field>
+              <NodeAdvancedSecurityAndDdns node={node} probeExtra={probeExtra} setProbeExtra={setProbeExtra} onRblChanged={() => onSaved()} />
+            </Stack>
+          )}
+          {tab === "traffic" && (
+            <Stack space={6}>
               <div className="grid grid-cols-2 gap-4">
-                <Field label="价格"><Input type="number" min="0" step="0.01" {...input("priceStr")} placeholder="免费" /></Field>
-                <Field label="货币" hint={currencyNote(form.currency.toUpperCase())} helpWidth="max-w-72" help={<><p>填三个字母的货币代码，大小写都行。</p><ExampleLine list={FX_HINTS} /></>}>
-                  <Input maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...input("currency")} placeholder="USD" />
+                <Field label="每月额度 (GB)"><Input type="number" {...input("limitStr")} placeholder="不限" /></Field>
+                <Field label="计算方式">
+                  <Choice value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
+                    {TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
+                  </Choice>
                 </Field>
-                <Field label="付款周期" className="col-span-2 sm:col-span-1">
-                  <div className="flex gap-2">
-                    {unitKind !== "once" && <Input type="number" min="1" step="1" aria-label="周期长度" className="w-16 shrink-0" {...input("unitQty")} />}
-                    <Select value={unitKind} onValueChange={(v) => setField("unitKind", v)}>
-                      <SelectTrigger className="min-w-0 flex-1"><SelectValue /></SelectTrigger>
-                      <SelectContent position="popper"><SelectItem value="months">月</SelectItem><SelectItem value="years">年</SelectItem><SelectItem value="once">一次性</SelectItem></SelectContent>
-                    </Select>
-                  </div>
+                <Field label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2">
+                  <Segments label="商家计量" options={[{ key: "1024", label: "1 GB = 1024 MB" }, { key: "1000", label: "1 GB = 1000 MB" }]} value={form.traffic_base === 1000 ? "1000" : "1024"} onPick={(v) => changeBase(Number(v))} />
                 </Field>
-                <Field label="到期时间" hint="按商家时区跨日" className="col-span-2 sm:col-span-1" action={canRenew && <Button type="button" variant="outline" size="xs" className="-my-1" title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效" onClick={() => { setField("expires_at", addMonths(form.expires_at!, periodMo)); setBumpCount((n) => n + 1) }}>续期</Button>}>
-                  <div className="relative">
-                    <Input type="date" {...input("expires_at")} />
-                    {bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>}
-                  </div>
+                <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
+                  <Row>
+                    <Input type="number" min={1} max={31} aria-label="重置日" className="w-16 shrink-0" {...input("dayStr")} />
+                    <span className="shrink-0 text-sm text-muted-foreground">号</span>
+                    <Input type="time" step={1} aria-label="重置时刻" className="min-w-0 flex-1" {...input("timeStr")} />
+                  </Row>
+                </Field>
+                <Field label="商家时区" hint={badTz ? undefined : `hub 现为 ${hubZone.label}`} className="col-span-2 sm:col-span-1">
+                  <ZoneInput zones={hubZone.zones} empty="跟随 hub" value={form.billing_timezone ?? ""} onChange={(v) => setField("billing_timezone", v)} />
+                  {badTz && <p className="text-xs text-amber-600 dark:text-amber-400">hub 所在机器上找不到这个时区，现跟随 hub；装上 tzdata 即恢复</p>}
                 </Field>
               </div>
-            )}
-          </div>
-          <DialogFooter className="border-t px-6 py-4">
-            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={busy}>保存</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+              <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
+                <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">按 GB 填入需要校正的值，未修改的计数器继续正常累计。</p>
+                <div className="mt-3 grid grid-cols-2 gap-4">
+                  {COUNTER_FIELDS.map(([k, lbl]) => <TextField
+                    key={k}
+                    label={`${lbl} (GB)`}
+                    type="number"
+                    step="0.001"
+                    value={counters[k]}
+                    onValue={(value) => setCounter(k, value)}
+                  />)}
+                </div>
+              </details>
+            </Stack>
+          )}
+          {tab === "billing" && (
+            <div className="grid grid-cols-2 gap-4">
+              <Field label="价格"><Input type="number" min="0" step="0.01" {...input("priceStr")} placeholder="免费" /></Field>
+              <Field label="货币" hint={currencyNote(form.currency.toUpperCase())} helpWidth="max-w-72" help={<><p>填三个字母的货币代码，大小写都行。</p><ExampleLine list={FX_HINTS} /></>}>
+                <Input maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...input("currency")} placeholder="USD" />
+              </Field>
+              <Field label="付款周期" className="col-span-2 sm:col-span-1">
+                <div className="flex gap-2">
+                  {unitKind !== "once" && <Input type="number" min="1" step="1" aria-label="周期长度" className="w-16 shrink-0" {...input("unitQty")} />}
+                  <Choice triggerClass="min-w-0 flex-1" value={unitKind} onValueChange={(v) => setField("unitKind", v)}>
+                    <SelectItem value="months">月</SelectItem><SelectItem value="years">年</SelectItem><SelectItem value="once">一次性</SelectItem>
+                  </Choice>
+                </div>
+              </Field>
+              <Field label="到期时间" hint="按商家时区跨日" className="col-span-2 sm:col-span-1" action={canRenew && <Button type="button" variant="outline" size="xs" className="-my-1" title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效" onClick={() => { setField("expires_at", addMonths(form.expires_at!, periodMo)); setBumpCount((n) => n + 1) }}>续期</Button>}>
+                <div className="relative">
+                  <Input type="date" {...input("expires_at")} />
+                  {bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>}
+                </div>
+              </Field>
+            </div>
+          )}
+        </div>
+        <DialogFooter className="border-t px-6 py-4">
+          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+          <Button type="submit" disabled={busy}>保存</Button>
+        </DialogFooter>
+      </form>
+    </Modal>
   )
 }

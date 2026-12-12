@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useState } from "react"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, Field } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { AdvancedFold, ConfirmDialog, TextField } from "@/components/common"
+import { Badge, Button, Columns, Row, Stack } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/api"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
@@ -47,18 +45,40 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
   return (
     <DialogFormShell title={editing ? "编辑域名与证书链监控" : "添加域名与证书链监控"} description="自动查询 RDAP 注册到期日、TLS 证书有效期与中间证书链完整性，并校验权威 DNS 解析防止劫持。"
       maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitLabel={busy ? "保存中…" : "保存"} submitDisabled={busy}>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="监控名称"><Input autoFocus={!editing} maxLength={64} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：主站核心域名" /></Field>
-        <Field label="域名 (Domain)" hint="不含协议头，如 example.com"><Input maxLength={190} spellCheck={false} value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="example.com" /></Field>
-      </div>
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Field label="TLS 端口"><Input type="number" min={1} max={65535} className="tnum" value={portStr} onChange={(e) => setPortStr(e.target.value)} /></Field>
-        <Field label="巡检间隔（秒）"><Input type="number" min={60} max={86400} className="tnum" value={everyStr} onChange={(e) => setEveryStr(e.target.value)} /></Field>
-        <Field label="预警阈值（天）"><Input type="number" min={1} max={365} className="tnum" value={warnDaysStr} onChange={(e) => setWarnDaysStr(e.target.value)} /></Field>
-      </div>
-      <Field label="期望 DNS 解析 IP（可选，防劫持断言）" hint="逗号分隔期望的 A / AAAA 解析结果；非空时若实际解析偏离将立即触发 DNS 劫持告警">
-        <Input spellCheck={false} className="font-mono text-xs" value={dnsTarget} onChange={(e) => setDnsTarget(e.target.value)} placeholder="例如：203.0.113.10, 2001:db8::1（留空则不校验固定 IP）" />
-      </Field>
+      <Columns>
+        <TextField label="监控名称" autoFocus={!editing} maxLength={64} value={name} onValue={setName} placeholder="例如：主站核心域名" />
+        <TextField
+          label="域名 (Domain)"
+          hint="不含协议头，如 example.com"
+          maxLength={190}
+          spellCheck={false}
+          value={domain}
+          onValue={setDomain}
+          placeholder="example.com"
+        />
+      </Columns>
+      <Columns columns={3}>
+        <TextField label="TLS 端口" type="number" min={1} max={65535} className="tnum" value={portStr} onValue={setPortStr} />
+        <TextField label="巡检间隔（秒）" type="number" min={60} max={86400} className="tnum" value={everyStr} onValue={setEveryStr} />
+        <TextField
+          label="预警阈值（天）"
+          type="number"
+          min={1}
+          max={365}
+          className="tnum"
+          value={warnDaysStr}
+          onValue={setWarnDaysStr}
+        />
+      </Columns>
+      <TextField
+        label="期望 DNS 解析 IP（可选，防劫持断言）"
+        hint="逗号分隔期望的 A / AAAA 解析结果；非空时若实际解析偏离将立即触发 DNS 劫持告警"
+        spellCheck={false}
+        className="font-mono text-xs"
+        value={dnsTarget}
+        onValue={setDnsTarget}
+        placeholder="例如：203.0.113.10, 2001:db8::1（留空则不校验固定 IP）"
+      />
     </DialogFormShell>
   )
 }
@@ -84,45 +104,45 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
   const warnCnt = rows.filter((w) => w.chain_ok === false || w.chain_ok === 0 || w.dns_ok === false || w.dns_ok === 0 || (typeof w.domain_days === "number" && w.domain_days <= w.alert_days) || (typeof w.cert_days === "number" && w.cert_days <= w.alert_days)).length
   return (
     <AdvancedFold title="域名到期 (RDAP) · DNS 防劫持 · 证书链监控" summary="由 Hub 定期巡检域名注册到期天数、SSL 证书及中间证书链完整性与权威 DNS 解析一致性" onOpen={refresh}
-      badge={<div className="flex items-center gap-1.5">{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></div>}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      badge={<Row gap={1.5}>{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></Row>}>
+      <Row wrap split>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><GlobeLock className="size-3.5 shrink-0" /><span>防止因忘记续费域名、缺少中间证书导致移动端报错或上游 DNS 污染劫持。</span></span>
         {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", domain: "", port: 443, expect_dns: "", interval_secs: 3600, alert_days: 14 })}><Plus className="size-4" /> 添加域名监控</Button>}
-      </div>
+      </Row>
       {rows.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {rows.map((item) => {
             const hasDom = typeof item.domain_days === "number", hasCert = typeof item.cert_days === "number"
             return (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
+              <Row key={item.id} wrap split gap={3} className="py-3 text-xs">
+                <Stack space={1.5} className="min-w-0 flex-1">
+                  <Row wrap>
                     <span className="text-sm font-medium">{item.name}</span>
                     <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.domain}:{item.port}</code>
                     {item.expect_dns && <span className="tnum text-muted-foreground">期望 IP: {item.expect_dns}</span>}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  </Row>
+                  <Row wrap gap={1.5}>
                     {hasDom && <DomainDaysTag days={item.domain_days!} alertDays={item.alert_days} />}
                     {hasCert && <CertDaysBadge days={item.cert_days!} />}
                     <FlagCheckTag value={item.chain_ok} okText="证书链完整" failText="证书链缺失/异常" />
                     <FlagCheckTag value={item.dns_ok} okText="DNS 正常" failText="DNS 偏离/劫持" />
                     {!hasDom && !hasCert && item.chain_ok == null && item.dns_ok == null && <span className="text-muted-foreground">等待首次检测</span>}
-                  </div>
+                  </Row>
                   {(item.resolved_ips || item.last_error) && (
-                    <div className="tnum flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                    <Row wrap className="tnum text-[11px] text-muted-foreground">
                       {item.resolved_ips && <span>解析结果: {item.resolved_ips}</span>}
                       {item.last_error && <span className="text-over">异常: {item.last_error}</span>}
-                    </div>
+                    </Row>
                   )}
-                </div>
+                </Stack>
                 {isAdmin && (
-                  <div className="flex shrink-0 items-center gap-1">
+                  <Row gap={1} className="shrink-0">
                     <Button size="xs" variant="outline" disabled={probingId === item.id} onClick={() => probe(item)}><Play className="size-3" /> {probingId === item.id ? "检测中…" : "立即检测"}</Button>
                     <Button size="icon" variant="ghost" title="编辑" aria-label="编辑域名监控" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
                     <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                  </div>
+                  </Row>
                 )}
-              </div>
+              </Row>
             )
           })}
         </div>

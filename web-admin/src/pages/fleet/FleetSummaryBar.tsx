@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
 import { copy } from "@/components/common"
-import { Card } from "@/components/ui/card"
+import { Card, Row } from "@/components/ui"
 import type { FxRates, Node } from "@/lib/api"
 import { bytes, estimateMonthlySpend, rate } from "@/lib/format"
 import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
@@ -109,11 +109,11 @@ export function FleetSummaryBar({
       label: "实时总速率",
       right: <Activity className="size-3.5 opacity-70" />,
       main: (
-        <div className="tnum flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-sm font-semibold">
+        <Row wrap align="baseline" gap={0} className="tnum gap-x-2.5 gap-y-0.5 text-sm font-semibold">
           <span>↑ {rate(stats.txRate)}</span>
           <span className="text-muted-foreground">·</span>
           <span>↓ {rate(stats.rxRate)}</span>
-        </div>
+        </Row>
       ),
       sub: (
         <div className="tnum truncate text-xs text-muted-foreground">
@@ -126,11 +126,11 @@ export function FleetSummaryBar({
       label: "异常与到期预警",
       right: <AlertTriangle className={`size-3.5 ${hasIssue ? "text-near" : "opacity-60"}`} />,
       main: (
-        <div className="tnum flex items-baseline gap-3 text-lg font-semibold tracking-tight">
+        <Row align="baseline" gap={3} className="tnum text-lg font-semibold tracking-tight">
           <span className={stats.alerts > 0 ? "text-over" : ""}>{stats.alerts} 异常</span>
           <span className="text-sm font-normal text-muted-foreground">·</span>
           <span className={stats.expiring > 0 ? "text-near" : ""}>{stats.expiring} 到期</span>
-        </div>
+        </Row>
       ),
       sub: (
         <div className="tnum text-xs text-muted-foreground">
@@ -163,10 +163,10 @@ export function FleetSummaryBar({
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
       {cards.map((c) => (
         <Card key={c.id} className="gap-1.5 px-4 py-3.5" title={c.cardTitle}>
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <Row split gap={0} className="text-xs text-muted-foreground">
             <span>{c.label}</span>
             {c.right}
-          </div>
+          </Row>
           {c.main}
           {c.sub}
         </Card>

@@ -1,8 +1,16 @@
 import type { FormEvent, ReactNode } from "react"
 import { Command, Segments } from "@/components/common"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import {
+  Badge,
+  Button,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Modal,
+  Row,
+  Stack,
+} from "@/components/ui"
 import type { CommandPlatform } from "@/lib/commands"
 
 export type StatusTone = "ok" | "warn" | "err" | "info" | "cyan" | "violet" | "muted"
@@ -21,13 +29,13 @@ export const StatusTag = ({ tone, children, title, className = "" }: { tone: Sta
 )
 
 export const SectionHeader = ({ icon, title, badge, description, action }: { icon?: ReactNode; title: ReactNode; badge?: ReactNode; description?: ReactNode; action?: ReactNode }) => (
-  <div className="flex flex-wrap items-start justify-between gap-3">
+  <Row wrap split align="start" gap={3}>
     <div className="min-w-0 flex-1">
-      <div className="flex flex-wrap items-center gap-2">{icon}<h3 className="text-sm font-medium">{title}</h3>{badge}</div>
+      <Row wrap>{icon}<h3 className="text-sm font-medium">{title}</h3>{badge}</Row>
       {description && <div className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</div>}
     </div>
     {action && <div className="shrink-0">{action}</div>}
-  </div>
+  </Row>
 )
 
 export const EmptyBox = ({ children, className = "" }: { children: ReactNode; className?: string }) => (
@@ -38,33 +46,35 @@ export const FormModal = ({ title, description, submitLabel, saving = false, max
   title: ReactNode; description?: ReactNode; submitLabel: string; saving?: boolean; maxWidth?: string; scrollable?: boolean
   onClose: () => void; onSubmit: (e: FormEvent) => void; children: ReactNode
 }) => (
-  <Dialog open onOpenChange={(open) => !open && onClose()}>
-    <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className={`${scrollable ? "max-h-[calc(100dvh-2rem)] overflow-y-auto" : ""} ${maxWidth}`}>
-      <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription>{description}</DialogDescription>}</DialogHeader>
-      <form noValidate onSubmit={onSubmit} className="space-y-4">
-        {children}
-        <DialogFooter className="border-t pt-4">
-          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-          <Button type="submit" disabled={saving}>{saving ? "保存中…" : submitLabel}</Button>
-        </DialogFooter>
-      </form>
-    </DialogContent>
-  </Dialog>
+  <Modal
+    onClose={onClose}
+    preventAutoFocus
+    className={`${scrollable ? "max-h-[calc(100dvh-2rem)] overflow-y-auto" : ""} ${maxWidth}`}
+  >
+    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription>{description}</DialogDescription>}</DialogHeader>
+    <form noValidate onSubmit={onSubmit} className="space-y-4">
+      {children}
+      <DialogFooter className="border-t pt-4">
+        <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+        <Button type="submit" disabled={saving}>{saving ? "保存中…" : submitLabel}</Button>
+      </DialogFooter>
+    </form>
+  </Modal>
 )
 
 export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", platformOptions, hint, command, placeholder, commandClass = "", actions }: {
   title?: ReactNode; platform: CommandPlatform; onPlatformChange: (next: CommandPlatform) => void; platformLabel?: string
   platformOptions: { key: CommandPlatform; label: string }[]; hint?: ReactNode; command: string; placeholder?: string; commandClass?: string; actions?: ReactNode
 }) => (
-  <div className="space-y-2.5">
-    <div className="flex flex-wrap items-center justify-between gap-2">
+  <Stack space={2.5}>
+    <Row wrap split>
       {title ? <h3 className="text-sm font-medium">{title}</h3> : hint && <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p>}
       <Segments label={platformLabel} options={platformOptions} value={platform} onPick={onPlatformChange} />
-    </div>
+    </Row>
     {title && hint && <p className="text-xs text-muted-foreground">{hint}</p>}
     <Command className={`${commandClass} ${command ? "" : "text-muted-foreground"}`}>{command || placeholder}</Command>
     {actions}
-  </div>
+  </Stack>
 )
 
 export function downloadBlobFile(filename: string, content: string, mime: string) {

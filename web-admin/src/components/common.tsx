@@ -1,12 +1,23 @@
-import { useId, useState, type ReactNode } from "react"
+import { useId, useState, type ComponentProps, type ReactNode } from "react"
+import {
+  Button,
+  Card,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Label,
+  Modal,
+  Row,
+  Stack,
+  Switch,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui"
 import { ChevronRight, CircleQuestionMark } from "lucide-react"
 import { toast } from "sonner"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
-import { Switch } from "@/components/ui/switch"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
 export const TEXT_BOX = "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30"
 export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
@@ -25,7 +36,7 @@ export function copy(text: string, done = "已复制") {
 
 export function Segments<K extends string>({ label, options, value, onPick }: { label: string; options: { key: K; label: ReactNode }[]; value: K; onPick: (key: K) => void }) {
   return (
-    <div role="group" aria-label={label} className="flex w-fit max-w-full flex-wrap gap-0.5 rounded-lg bg-muted p-0.5">
+    <Row role="group" aria-label={label} wrap align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
       {options.map(({ key, label: caption }) => {
         const selected = value === key
         return (
@@ -34,7 +45,7 @@ export function Segments<K extends string>({ label, options, value, onPick }: { 
           </button>
         )
       })}
-    </div>
+    </Row>
   )
 }
 
@@ -56,31 +67,56 @@ export function Help({ children, width = "max-w-64" }: { children: ReactNode; wi
   )
 }
 
-export function Field({ label, hint, help, helpWidth, action, className = "", children }: { label: string; hint?: string; help?: ReactNode; helpWidth?: string; action?: ReactNode; className?: string; children: ReactNode }) {
-  const titleNode = <div className="flex items-center gap-1.5"><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</div>
+type FieldProps = {
+  label: string
+  hint?: string
+  help?: ReactNode
+  helpWidth?: string
+  action?: ReactNode
+  className?: string
+  children: ReactNode
+}
+
+export function Field({ label, hint, help, helpWidth, action, className = "", children }: FieldProps) {
+  const titleNode = <Row gap={1.5}><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</Row>
   return (
     <div className={`space-y-2 ${className}`}>
-      {action ? <div className="flex items-center justify-between">{titleNode}{action}</div> : titleNode}
+      {action ? <Row split gap={0}>{titleNode}{action}</Row> : titleNode}
       {children}
       {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
     </div>
   )
 }
 
+type TextFieldProps = Omit<FieldProps, "children" | "className"> &
+  Omit<ComponentProps<typeof Input>, "children" | "onChange" | "value"> & {
+    fieldClassName?: string
+    value: string | number
+    onValue: (value: string) => void
+  }
+
+export function TextField({ label, hint, help, helpWidth, action, fieldClassName, onValue, ...input }: TextFieldProps) {
+  return (
+    <Field label={label} hint={hint} help={help} helpWidth={helpWidth} action={action} className={fieldClassName}>
+      <Input {...input} onChange={(event) => onValue(event.target.value)} />
+    </Field>
+  )
+}
+
 export function SwitchRow({ label, hint, extra, help, helpWidth, checked, onChange }: { label: string; hint?: string; extra?: ReactNode; help?: ReactNode; helpWidth?: string; checked: boolean; onChange: (on: boolean) => void }) {
   const id = useId()
   return (
-    <div className="flex items-start gap-2">
+    <Row align="start">
       <Switch aria-labelledby={id} checked={checked} onCheckedChange={onChange} className="mt-0.5" />
-      <div className="space-y-1">
+      <Stack space={1}>
         <div className="text-sm leading-snug text-balance">
           <span id={id}>{label}</span>
           {help && <span className="ml-1.5 inline-flex align-middle"><Help width={helpWidth}>{help}</Help></span>}
         </div>
         {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
         {extra}
-      </div>
-    </div>
+      </Stack>
+    </Row>
   )
 }
 
@@ -99,16 +135,14 @@ export function OptionRow({ title, hint, toggle = false, below, children }: { ti
 
 export function ConfirmDialog({ title, description, confirmLabel, busy = false, locked = false, onClose, onConfirm, children }: { title: string; description: string; confirmLabel: string; busy?: boolean; locked?: boolean; onClose: () => void; onConfirm: () => void; children?: ReactNode }) {
   return (
-    <Dialog open onOpenChange={(next) => !next && !locked && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription className="leading-relaxed">{description}</DialogDescription></DialogHeader>
-        {children}
-        <DialogFooter className="border-t pt-4">
-          <Button variant="ghost" onClick={onClose} disabled={locked}>取消</Button>
-          <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <Modal onClose={onClose} locked={locked} className="sm:max-w-md">
+      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription className="leading-relaxed">{description}</DialogDescription></DialogHeader>
+      {children}
+      <DialogFooter className="border-t pt-4">
+        <Button variant="ghost" onClick={onClose} disabled={locked}>取消</Button>
+        <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
+      </DialogFooter>
+    </Modal>
   )
 }
 
@@ -117,15 +151,15 @@ export function AdvancedFold({ title, summary, badge, defaultOpen = false, varia
     <details open={defaultOpen} onToggle={(ev) => (ev.currentTarget as HTMLDetailsElement).open && onOpen?.()} className="group">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md select-none outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-sm font-medium">
+          <Row className="text-sm font-medium">
             <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-90" />
             <span className="truncate">{title}</span>
-          </div>
+          </Row>
           {summary && <p className="mt-1 pl-6 text-xs leading-relaxed text-muted-foreground">{summary}</p>}
         </div>
         {badge && <div className="shrink-0">{badge}</div>}
       </summary>
-      <div className="mt-4 space-y-4 border-t pt-4">{children}</div>
+      <Stack className="mt-4 border-t pt-4">{children}</Stack>
     </details>
   )
   return variant === "inline" ? <div className={`rounded-xl border bg-muted/25 px-4 py-3 ${className}`}>{inner}</div> : <Card className={`p-5 ${className}`}>{inner}</Card>

@@ -1,7 +1,6 @@
 import type { ComponentProps } from "react"
 import { XIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
-import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 const OVERLAY_CLS = [
@@ -25,29 +24,37 @@ const CLOSE_BTN_CLS = [
   "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
 ]
 
-export function Dialog(props: ComponentProps<typeof RadixDialog.Root>) {
-  return <RadixDialog.Root data-slot="dialog" {...props} />
+type ModalProps = {
+  className: string
+  children: ComponentProps<typeof RadixDialog.Content>["children"]
+  nestedDialog?: ComponentProps<typeof RadixDialog.Root>["children"]
+  onClose: () => void
+  locked?: boolean
+  preventAutoFocus?: boolean
 }
 
-export function DialogContent({
-  className,
-  children,
-  showCloseButton = true,
-  ...rest
-}: ComponentProps<typeof RadixDialog.Content> & { showCloseButton?: boolean }) {
+export function Modal({ className, children, nestedDialog, onClose, locked, preventAutoFocus }: ModalProps) {
+  const changeOpen = (open: boolean) => {
+    if (!open && !locked) onClose()
+  }
   return (
-    <RadixDialog.Portal data-slot="dialog-portal">
-      <RadixDialog.Overlay data-slot="dialog-overlay" className={cn(OVERLAY_CLS)} />
-      <RadixDialog.Content data-slot="dialog-content" className={cn(CONTENT_CLS, className)} {...rest}>
-        {children}
-        {showCloseButton && (
+    <RadixDialog.Root data-slot="dialog" open onOpenChange={changeOpen}>
+      <RadixDialog.Portal data-slot="dialog-portal">
+        <RadixDialog.Overlay data-slot="dialog-overlay" className={cn(OVERLAY_CLS)} />
+        <RadixDialog.Content
+          data-slot="dialog-content"
+          className={cn(CONTENT_CLS, className)}
+          onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
+        >
+          {children}
           <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
             <XIcon />
             <span className="sr-only">关闭</span>
           </RadixDialog.Close>
-        )}
-      </RadixDialog.Content>
-    </RadixDialog.Portal>
+        </RadixDialog.Content>
+      </RadixDialog.Portal>
+      {nestedDialog}
+    </RadixDialog.Root>
   )
 }
 
@@ -55,21 +62,13 @@ export function DialogHeader({ className, ...rest }: ComponentProps<"div">) {
   return <div data-slot="dialog-header" className={cn("flex flex-col gap-2 text-center sm:text-left", className)} {...rest} />
 }
 
-export function DialogFooter({
-  className,
-  showCloseButton = false,
-  children,
-  ...rest
-}: ComponentProps<"div"> & { showCloseButton?: boolean }) {
+export function DialogFooter({ className, ...props }: ComponentProps<"div">) {
   return (
-    <div data-slot="dialog-footer" className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)} {...rest}>
-      {children}
-      {showCloseButton && (
-        <RadixDialog.Close asChild>
-          <Button variant="outline">关闭</Button>
-        </RadixDialog.Close>
-      )}
-    </div>
+    <div
+      data-slot="dialog-footer"
+      className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
+      {...props}
+    />
   )
 }
 
