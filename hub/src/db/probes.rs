@@ -105,6 +105,60 @@ impl MatrixCellAcc {
     }
 }
 
+const DEFAULT_LOSS_WINDOW: i64 = 180;
+
+struct ProbeWindow {
+    task: i64,
+    name: String,
+    icmp: bool,
+    since: i64,
+    samples: i64,
+    losses: i64,
+}
+
+impl ProbeWindow {
+    fn count(conn: &Transaction<'_>, node: i64, tasks: &mut [Self]) -> Result<()> {
+        // The record key is (node_id, ts, task_id). SQLite counts sparse
+        // assignments without sending every sample across the FFI boundary.
+        // Dense nodes instead scan their shared time range just once.
+        const SPARSE_LIMIT: usize = 24;
+        if tasks.len() <= SPARSE_LIMIT {
+            let mut count = conn.prepare_cached(
+                "SELECT count(*), count(*) FILTER (WHERE latency < 0) FROM ping_record
+                 WHERE node_id = ?1 AND ts >= ?2 AND task_id = ?3",
+            )?;
+            for task in tasks {
+                (task.samples, task.losses) = count.query_row(
+                    params![node, task.since, task.task],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+            }
+            return Ok(());
+        }
+
+        let mut oldest = i64::MAX;
+        let mut assigned = HashMap::with_capacity(tasks.len());
+        for task in tasks {
+            oldest = oldest.min(task.since);
+            assigned.insert(task.task, task);
+        }
+        let mut select = conn.prepare_cached(
+            "SELECT task_id, ts, latency FROM ping_record WHERE node_id = ?1 AND ts >= ?2",
+        )?;
+        let mut records = select.query([node, oldest])?;
+        while let Some(row) = records.next()? {
+            let id = row.get::<_, i64>(0)?;
+            if let Some(task) = assigned.get_mut(&id) {
+                if row.get::<_, i64>(1)? >= task.since {
+                    task.samples += 1;
+                    task.losses += i64::from(row.get::<_, i64>(2)? < 0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Db {
     pub const MAX_PROBES_PER_NODE: i64 = 64;
     pub const MIN_PROBE_INTERVAL: i64 = 5;
@@ -793,8 +847,59 @@ impl Db {
         Ok(json!({ "hours": clamped_hours, "nodes": nodes_json, "tasks": tasks_json, "cells": cells_json }))
     }
 
-    pub fn recent_ping_loss(&self, node_ids: &[i64], now: i64) -> Result<HashMap<i64, (String, f64)>> {
-        self.recent_ping_loss_window(node_ids, now, 180)
+    fn visit_probe_windows(
+        &self,
+        selection: Option<&[i64]>,
+        now: i64,
+        minimum: i64,
+        mut visit: impl FnMut(i64, ProbeWindow),
+    ) -> Result<()> {
+        let low = minimum.clamp(60, 1_800);
+        let high = low.max(900);
+        let mut reader = self.reader();
+        let snapshot = reader.transaction()?;
+        let all;
+        let nodes = match selection {
+            Some(ids) => ids,
+            None => {
+                all = snapshot
+                    .prepare_cached("SELECT DISTINCT node_id FROM ping_node")?
+                    .query_map([], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                &all
+            }
+        };
+        let mut query = snapshot.prepare_cached(
+            "SELECT t.id, t.name, t.kind = 'icmp', t.interval FROM ping_node pn
+             JOIN ping_task t ON t.id = pn.task_id WHERE pn.node_id = ?1 ORDER BY pn.task_id",
+        )?;
+        let mut tasks = Vec::new();
+        for &node in nodes {
+            let mut assignments = query.query([node])?;
+            while let Some(row) = assignments.next()? {
+                let interval = row.get::<_, i64>(3)?;
+                let window = interval.saturating_mul(3).clamp(low, high);
+                tasks.push(ProbeWindow {
+                    task: row.get(0)?,
+                    name: row.get(1)?,
+                    icmp: row.get(2)?,
+                    since: now.saturating_sub(window),
+                    samples: 0,
+                    losses: 0,
+                });
+            }
+            if !tasks.is_empty() {
+                ProbeWindow::count(&snapshot, node, &mut tasks)?;
+                for task in tasks.drain(..) {
+                    visit(node, task);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn recent_ping_loss(&self, ids: &[i64], now: i64) -> Result<HashMap<i64, (String, f64)>> {
+        self.recent_ping_loss_window(ids, now, DEFAULT_LOSS_WINDOW)
     }
 
     pub fn recent_ping_loss_window(
@@ -803,99 +908,40 @@ impl Db {
         now: i64,
         min_window_secs: i64,
     ) -> Result<HashMap<i64, (String, f64)>> {
+        let mut worst = HashMap::new();
         if node_ids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(worst);
         }
-        let lo_win = min_window_secs.clamp(60, 1_800);
-        let hi_win = lo_win.max(900);
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let mut tasks_q = conn.prepare_cached(
-            "SELECT t.id, t.name, t.interval FROM ping_task t
-             JOIN ping_node pn ON pn.task_id = t.id WHERE pn.node_id = ?1",
-        )?;
-        let mut rec_q = conn.prepare_cached(
-            "SELECT latency FROM ping_record WHERE node_id = ?1 AND ts >= ?2 AND task_id = ?3",
-        )?;
-
-        let mut worst_map = HashMap::new();
-        for &nid in node_ids {
-            let tasks: Vec<(i64, String, i64)> = tasks_q
-                .query_map([nid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut worst: Option<(String, f64)> = None;
-            for (tid, name, interval) in tasks {
-                let since = now.saturating_sub(interval.saturating_mul(3).clamp(lo_win, hi_win));
-                let mut rows = rec_q.query(params![nid, since, tid])?;
-                let (mut total, mut lost) = (0u64, 0u64);
-                while let Some(r) = rows.next()? {
-                    total += 1;
-                    if r.get::<_, i64>(0)? < 0 {
-                        lost += 1;
-                    }
-                }
-                if total == 0 {
-                    continue;
-                }
-                let pct = 100.0 * lost as f64 / total as f64;
-                if worst.as_ref().is_none_or(|(_, cur)| pct > *cur) {
-                    worst = Some((name, pct));
+        self.visit_probe_windows(Some(node_ids), now, min_window_secs, |node, task| {
+            if task.samples > 0 {
+                let pct = 100.0 * task.losses as f64 / task.samples as f64;
+                if worst.get(&node).is_none_or(|(_, cur)| pct > *cur) {
+                    worst.insert(node, (task.name, pct));
                 }
             }
-            if let Some(hit) = worst {
-                worst_map.insert(nid, hit);
-            }
-        }
-        Ok(worst_map)
+        })?;
+        Ok(worst)
     }
 
     pub fn probe_diag_summary(&self, now: i64) -> Result<HashMap<i64, ProbeDiagSummary>> {
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let pairs: Vec<(i64, i64, String, i64)> = conn
-            .prepare_cached(
-                "SELECT pn.node_id, t.id, t.kind, t.interval
-                 FROM ping_node pn JOIN ping_task t ON t.id = pn.task_id",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<_, _>>()?;
-        if pairs.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut rec_q = conn.prepare_cached(
-            "SELECT latency FROM ping_record WHERE node_id = ?1 AND ts >= ?2 AND task_id = ?3",
-        )?;
-        let mut out: HashMap<i64, ProbeDiagSummary> = HashMap::new();
-        for (nid, tid, kind, interval) in pairs {
-            let since = now.saturating_sub(interval.saturating_mul(3).clamp(180, 900));
-            let mut rows = rec_q.query(params![nid, since, tid])?;
-            let (mut total, mut ok) = (0u32, 0u32);
-            while let Some(r) = rows.next()? {
-                total += 1;
-                if r.get::<_, i64>(0)? >= 0 {
-                    ok += 1;
-                }
+        let mut output = HashMap::<_, ProbeDiagSummary>::new();
+        self.visit_probe_windows(None, now, DEFAULT_LOSS_WINDOW, |node, task| {
+            // Unlike the loss alert, diagnosis requires at least two samples.
+            if task.samples < 2 {
+                return;
             }
-            if total < 2 {
-                continue;
-            }
-            let entry = out.entry(nid).or_default();
-            entry.total += 1;
-            if ok == 0 {
-                entry.dead += 1;
-            }
-            if kind == "icmp" {
-                if ok > 0 {
-                    entry.icmp_ok += 1;
-                }
+            let dead = task.samples == task.losses;
+            let diag = output.entry(node).or_default();
+            diag.total += 1;
+            diag.dead += u32::from(dead);
+            if task.icmp {
+                diag.icmp_ok += u32::from(!dead);
             } else {
-                entry.tcp_http_total += 1;
-                if ok == 0 {
-                    entry.tcp_http_dead += 1;
-                }
+                diag.tcp_http_total += 1;
+                diag.tcp_http_dead += u32::from(dead);
             }
-        }
-        Ok(out)
+        })?;
+        Ok(output)
     }
 }
 
@@ -903,6 +949,54 @@ impl Db {
 mod tests {
     use super::*;
     use crate::db::{Node, PushMonitorInput};
+
+    #[test]
+    fn loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows() {
+        for tasks in [4, 25, 64] {
+            let db = Db::open(":memory:").unwrap();
+            let src = db.create_node(&Node::default(), "test-node").unwrap();
+            let add_task = |index: usize, kind: &str, interval| {
+                db.save_ping_task(&PingTask {
+                    name: format!("task-{index}"),
+                    target: "example.test".into(),
+                    nodes: vec![src],
+                    kind: kind.into(),
+                    interval,
+                    ..Default::default()
+                }).unwrap()
+            };
+            let quick = add_task(0, "icmp", 5);
+            let slow = add_task(1, "tcp", 300);
+            let single = add_task(2, "http", 60);
+            for index in 3..tasks {
+                add_task(index, "tcp", 60);
+            }
+            let now = 1_770_000_000;
+            assert!(db.probe_diag_summary(now).unwrap().is_empty());
+            assert!(db.recent_ping_loss(&[src], now).unwrap().is_empty());
+            db.insert_pings(src, &[
+                (quick, now - 181, -1),
+                (quick, now - 180, 1),
+                (quick, now, -1),
+                (slow, now - 901, 12),
+                (slow, now - 900, -1),
+                (slow, now - 100, -1),
+                (single, now - 1, -1),
+            ]).unwrap();
+            db.commit_batch();
+            let diag = db.probe_diag_summary(now).unwrap()[&src];
+            assert_eq!((diag.total, diag.dead, diag.icmp_ok), (2, 1, 1));
+            assert_eq!((diag.tcp_http_total, diag.tcp_http_dead), (1, 1));
+            let losses = db.recent_ping_loss(&[src, src, 999], now).unwrap();
+            assert_eq!(losses.len(), 1);
+            assert_eq!(losses[&src], ("task-1".into(), 100.0));
+            db.insert_pings(src, &[(slow, now, 1)]).unwrap();
+            db.commit_batch();
+            assert_eq!(db.recent_ping_loss(&[src], now).unwrap()[&src], ("task-2".into(), 100.0));
+            let short = db.recent_ping_loss_window(&[src], now, 60).unwrap();
+            assert_eq!(short[&src], ("task-0".into(), 100.0));
+        }
+    }
 
     #[test]
     fn ping_relay_feeds_push_monitor_and_stays_hidden_from_matrix() {

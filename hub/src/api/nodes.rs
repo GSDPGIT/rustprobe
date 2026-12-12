@@ -1,6 +1,5 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
-use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -383,12 +382,7 @@ pub async fn update_node_as(
         if !is_mute_only(&patch) {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态");
         }
-        match app.db.node(id) {
-            Ok(Some(existing)) if actor.0.allows_group(&existing.group) => {}
-            Ok(Some(_)) => return answer(StatusCode::FORBIDDEN, "无权操作未授权分组的节点"),
-            Ok(None) => return no_such_node(),
-            Err(err) => return fail(err),
-        }
+        return operator_mute(&app, &actor, &[id], patch.mute_until, false);
     }
     if let Some(msg) = patch_error(&mut patch) {
         return bad(msg);
@@ -403,6 +397,64 @@ pub async fn update_node_as(
             Json(json!({ "ok": true })).into_response()
         }
         Ok(false) => no_such_node(),
+        Err(err) => fail(err),
+    }
+}
+
+const MISSING_BATCH_NODE: &str = "有节点已被删除，没有做任何修改；刷新后重新选择";
+
+fn operator_mute(
+    app: &Shared,
+    actor: &OperatorUser,
+    ids: &[i64],
+    until: Option<i64>,
+    batch: bool,
+) -> Response {
+    use db::MuteResult::*;
+    match app.db.mute_as_operator(&actor.0, ids, until) {
+        Ok(Updated) => {
+            invalidate_snapshot(app);
+            let mut reply = json!({ "ok": true });
+            if batch {
+                reply["affected"] = ids.len().into();
+            }
+            Json(reply).into_response()
+        }
+        Ok(NotFound) if batch => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
+        Ok(NotFound) => no_such_node(),
+        Ok(OutsideScope) => {
+            let msg = if batch {
+                "包含未授权分组的节点，拒绝批量操作"
+            } else {
+                "无权操作未授权分组的节点"
+            };
+            answer(StatusCode::FORBIDDEN, msg)
+        }
+        Ok(MissingTime) => bad("请指定维护截止时间"),
+        Ok(NegativeTime) => bad("维护截止时间不能是负数"),
+        Err(err) => fail(err),
+    }
+}
+
+fn normalize_selection(ids: &mut Vec<i64>) -> bool {
+    ids.sort_unstable();
+    ids.dedup();
+    !ids.is_empty()
+}
+
+fn save_batch_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, reply: serde_json::Value) -> Response {
+    if let Some(msg) = patch_error(&mut patch) {
+        return bad(msg);
+    }
+    match app.db.update_nodes(ids, &patch) {
+        Ok(true) => {
+            if patch.watch_targets.is_some() || patch.probe_extra.is_some() {
+                agent_ws::push_node_config(app, ids);
+            }
+            invalidate_snapshot(app);
+            Json(reply).into_response()
+        }
+        Ok(false) => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
         Err(err) => fail(err),
     }
 }
@@ -429,27 +481,15 @@ pub async fn update_nodes(
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
         return bad("批量修改只支持分组和通知");
     };
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
+    if !normalize_selection(&mut ids) {
         return bad("没有选中节点");
     }
-    let mut node_patch = NodePatch {
+    let changes = NodePatch {
         group: patch.group,
         notify: patch.notify,
         ..Default::default()
     };
-    if let Some(msg) = patch_error(&mut node_patch) {
-        return bad(msg);
-    }
-    match app.db.update_nodes(&ids, &node_patch) {
-        Ok(true) => {
-            invalidate_snapshot(&app);
-            Json(json!({ "updated": ids.len() })).into_response()
-        }
-        Ok(false) => answer(StatusCode::NOT_FOUND, "有节点已被删除，没有做任何修改；刷新后重新选择"),
-        Err(err) => fail(err),
-    }
+    save_batch_patch(&app, &ids, changes, json!({ "updated": ids.len() }))
 }
 
 #[derive(Deserialize, Default)]
@@ -479,26 +519,31 @@ pub struct BatchActionRequest {
     f: BatchFields,
 }
 
+fn forget_nodes(app: &Shared, ids: &[i64]) {
+    {
+        let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            agents.remove(id);
+        }
+    }
+    {
+        let mut readings = db::lock(&app.readings);
+        for id in ids {
+            readings.remove(id);
+            agent_ws::forget_locate(*id);
+        }
+    }
+    invalidate_snapshot(app);
+}
+
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
-    let db_ids = ids.clone();
     let hub = app.clone();
-    let res = tokio::task::spawn_blocking(move || hub.db.delete_nodes(&db_ids)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        hub.db.delete_nodes(&ids).map(|count| (ids, count))
+    }).await;
     match res.map_err(anyhow::Error::from).and_then(|r| r) {
-        Ok(affected) => {
-            {
-                let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
-                for id in &ids {
-                    agents.remove(id);
-                }
-            }
-            {
-                let mut readings = db::lock(&app.readings);
-                for id in &ids {
-                    readings.remove(id);
-                    agent_ws::forget_locate(*id);
-                }
-            }
-            invalidate_snapshot(&app);
+        Ok((ids, affected)) => {
+            forget_nodes(&app, &ids);
             Json(json!({ "ok": true, "affected": affected })).into_response()
         }
         Err(err) => fail(err),
@@ -510,11 +555,7 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
         return bad("单次最多同时重测 64 台节点");
     }
     let hub_check = app.clone();
-    let check_ids = ids.clone();
-    let present_ids = match tokio::task::spawn_blocking(move || {
-        let existing: HashSet<i64> = hub_check.db.nodes()?.into_iter().map(|n| n.id).collect();
-        anyhow::Ok(check_ids.into_iter().filter(|id| existing.contains(id)).collect::<Vec<_>>())
-    })
+    let present_ids = match tokio::task::spawn_blocking(move || hub_check.db.present_nodes(&ids))
     .await
     .map_err(anyhow::Error::from)
     .and_then(|r| r)
@@ -562,28 +603,14 @@ pub async fn batch_nodes_as(
     let Ok(Json(mut req)) = body else {
         return bad("批量操作请求格式不对");
     };
-    req.ids.sort_unstable();
-    req.ids.dedup();
-    if req.ids.is_empty() {
+    if !normalize_selection(&mut req.ids) {
         return bad("没有选中节点");
     }
     if actor.0.role != "admin" {
         if req.action != "set_mute" {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态");
         }
-        let nodes = match app.db.nodes() {
-            Ok(list) => list,
-            Err(err) => return fail(err),
-        };
-        let by_id: HashMap<i64, String> = nodes.into_iter().map(|n| (n.id, n.group)).collect();
-        for id in &req.ids {
-            let Some(group) = by_id.get(id) else {
-                return answer(StatusCode::NOT_FOUND, "有节点已被删除，没有做任何修改；刷新后重新选择");
-            };
-            if !actor.0.allows_group(group) {
-                return answer(StatusCode::FORBIDDEN, "包含未授权分组的节点，拒绝批量操作");
-            }
-        }
+        return operator_mute(&app, &actor, &req.ids, req.f.mute_until, true);
     }
 
     match req.action.as_str() {
@@ -594,12 +621,10 @@ pub async fn batch_nodes_as(
                 return bad("单次批量绑定最多选择 256 台节点");
             }
             let mut task_ids = req.f.task_ids;
-            task_ids.sort_unstable();
-            task_ids.dedup();
-            if task_ids.is_empty() || task_ids.len() > 256 {
+            if !normalize_selection(&mut task_ids) || task_ids.len() > 256 {
                 return bad("请选择 1 到 256 个探测任务");
             }
-            let (db_ids, hub) = (req.ids.clone(), app.clone());
+            let (db_ids, hub) = (req.ids, app.clone());
             let res = tokio::task::spawn_blocking(move || hub.db.batch_bind_ping_tasks(&db_ids, &task_ids, bind)).await;
             return match res.map_err(anyhow::Error::from).and_then(|r| r) {
                 Ok(affected) => {
@@ -615,7 +640,7 @@ pub async fn batch_nodes_as(
     }
 
     let f = req.f;
-    let mut patch = match req.action.as_str() {
+    let patch = match req.action.as_str() {
         "set_public" => match f.public {
             Some(v) => NodePatch { public: Some(v), ..Default::default() },
             None => return bad("请指定公开状态"),
@@ -652,21 +677,7 @@ pub async fn batch_nodes_as(
         _ => return bad("不支持的批量操作"),
     };
 
-    if let Some(msg) = patch_error(&mut patch) {
-        return bad(msg);
-    }
-    let notify_agent = patch.watch_targets.is_some() || patch.probe_extra.is_some();
-    match app.db.update_nodes(&req.ids, &patch) {
-        Ok(true) => {
-            if notify_agent {
-                agent_ws::push_node_config(&app, &req.ids);
-            }
-            invalidate_snapshot(&app);
-            Json(json!({ "ok": true, "affected": req.ids.len() })).into_response()
-        }
-        Ok(false) => answer(StatusCode::NOT_FOUND, "有节点已被删除，没有做任何修改；刷新后重新选择"),
-        Err(err) => fail(err),
-    }
+    save_batch_patch(&app, &req.ids, patch, json!({ "ok": true, "affected": req.ids.len() }))
 }
 
 #[derive(Deserialize)]
@@ -690,10 +701,7 @@ pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64
         Ok(false) => return no_such_node(),
         Err(err) => return fail(err),
     }
-    app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    db::lock(&app.readings).remove(&id);
-    agent_ws::forget_locate(id);
-    invalidate_snapshot(&app);
+    forget_nodes(&app, &[id]);
     Json(json!({ "ok": true })).into_response()
 }
 
