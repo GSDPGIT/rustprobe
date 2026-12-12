@@ -9,7 +9,7 @@ pub(crate) use channels::{
     unpin_default_text, update_channel,
 };
 pub(crate) use dispatch::{
-    clear_logs, deliver, digest_test, emit, fanout_incident, list_logs, retry_log, send,
+    clear_logs, deliver, digest_test, emit, fanout_incident, list_logs, push_transition, retry_log, send,
     signed_in, test, test_channel, Note, QUEUE,
 };
 pub(crate) use sweep::{expiry_digest, fleet_digest, group_allowed, renewed, watch};

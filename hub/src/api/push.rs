@@ -264,43 +264,20 @@ pub async fn push_heartbeat(
 
     let hub = app.clone();
     let tok = token.trim().to_owned();
-    let msg_arg = clean_msg.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let node_opt = if clean_node.is_empty() { None } else { Some(clean_node.as_str()) };
         let title_opt = if clean_title.is_empty() { None } else { Some(clean_title.as_str()) };
         hub.db
-            .record_push_ping_with_options(&tok, status, ping_ms, &msg_arg, node_opt, title_opt, now_ts)
+            .record_push_ping_with_options(&tok, status, ping_ms, &clean_msg, node_opt, title_opt, now_ts)
     })
     .await
     .map_err(|e| anyhow::anyhow!(e))
     .and_then(|r| r);
 
     match outcome {
-        Ok(Some((mon, prev_down, alert_fail))) => {
-            let alerts_on = mon.notify && app.db.get("notify_push").as_deref() != Some("off");
-            if alerts_on && prev_down > 0 && status == "ok" {
-                crate::notify::emit(
-                    &app,
-                    "push_ok",
-                    &mon.name,
-                    &mon.group_name,
-                    format!("🟢 被动心跳已恢复：{}", mon.name),
-                    format!("监控项「{}」已重新上报正常心跳。", mon.name),
-                );
-            } else if alerts_on && alert_fail {
-                let body = if clean_msg.is_empty() {
-                    format!("监控项「{}」连续 {} 次报告执行失败。", mon.name, mon.fail_streak)
-                } else {
-                    format!("监控项「{}」连续 {} 次报告异常：{}", mon.name, mon.fail_streak, clean_msg)
-                };
-                crate::notify::emit(
-                    &app,
-                    "push",
-                    &mon.name,
-                    &mon.group_name,
-                    format!("🔴 被动心跳上报异常：{}", mon.name),
-                    body,
-                );
+        Ok(Some((mon, prev_down, _))) => {
+            if mon.changed_state(prev_down) {
+                crate::notify::push_transition(&app, &mon);
             }
             with_public_cors(Json(json!({ "ok": true, "status": status })))
         }

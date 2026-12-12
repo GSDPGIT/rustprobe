@@ -159,7 +159,6 @@ pub(crate) async fn housekeeping(app: Shared) {
         if let Err(err) = maint.map_err(anyhow::Error::from).and_then(|r| r) {
             warn!("maintaining history failed: {err:#}");
         }
-        netdiag::sweep_domain_watches(&app).await;
         netdiag::sweep_rbl(&app).await;
         tokio::time::sleep(next_quarter_delay(Utc::now())).await;
     }

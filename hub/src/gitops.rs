@@ -1079,8 +1079,8 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 subtitle: sp.subtitle,
                 logo_url: sp.logo_url,
                 custom_domain: sp.custom_domain,
-                groups: sp.groups,
-                node_ids,
+                groups: Some(sp.groups),
+                node_ids: Some(node_ids),
                 show_hardware: sp.show_hardware,
                 show_matrix: sp.show_matrix,
             })

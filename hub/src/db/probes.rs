@@ -494,56 +494,54 @@ impl Db {
         Ok(json!({ "probes": probes }))
     }
 
-    pub fn insert_pings(&self, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
-        let conn = self.batched()?;
-        let mut assigned_q = conn.prepare_cached(
-            "SELECT t.chain FROM ping_task t JOIN ping_node pn ON pn.task_id = t.id
-             WHERE t.id = ?1 AND pn.node_id = ?2",
-        )?;
-        let mut ins_ping = conn.prepare_cached(
-            "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        let mut pm_sel = conn.prepare_cached("SELECT alert_after, fail_streak, down_since FROM push_monitor WHERE id = ?1")?;
-        let mut pm_upd = conn.prepare_cached(
-            "UPDATE push_monitor
-             SET last_push_at = ?2, last_status = ?3, last_ping_ms = ?4, last_msg = ?5,
-                 down_since = ?6, fail_streak = ?7
-             WHERE id = ?1",
-        )?;
-        let mut pm_ins = conn.prepare_cached(
-            "INSERT OR REPLACE INTO push_sample (monitor_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        let mut pm_prune = conn.prepare_cached("DELETE FROM push_sample WHERE monitor_id = ?1 AND ts < ?2")?;
-
-        for &(task_id, ts, latency) in results {
-            let Some(chain): Option<String> = assigned_q.query_row(params![task_id, node_id], |r| r.get(0)).optional()? else {
-                continue;
-            };
-            if let Some(pm_id) = chain.trim().strip_prefix("push:").and_then(|s| s.trim().parse::<i64>().ok()) {
-                if let Some((alert_after, fail_streak, prev_down)) = pm_sel
-                    .query_row([pm_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
-                    .optional()?
-                {
-                    let ok = latency >= 0;
-                    let status = if ok { "ok" } else { "fail" };
-                    let ping_ms = ok.then_some(latency);
-                    let msg = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
-                    let (next_streak, next_down) = if ok {
-                        (0, 0)
-                    } else {
-                        let s = fail_streak.saturating_add(1);
-                        let d = if prev_down > 0 { prev_down } else if s >= alert_after.max(1) { ts } else { 0 };
-                        (s, d)
-                    };
-                    pm_upd.execute(params![pm_id, ts, status, ping_ms, msg, next_down, next_streak])?;
-                    pm_ins.execute(params![pm_id, ts, i64::from(ok), ping_ms, msg])?;
-                    pm_prune.execute(params![pm_id, ts.saturating_sub(7 * 86_400)])?;
+    pub fn insert_pings(
+        &self,
+        node_id: i64,
+        results: &[(i64, i64, i64)],
+    ) -> Result<Vec<super::PushMonitorRow>> {
+        let mut batch = self.batched()?;
+        let mut changes = Vec::new();
+        // Roll back this packet (including any pending transitions) on a
+        // partial write, without discarding other agents' buffered reports.
+        let packet = batch.conn.savepoint()?;
+        {
+            let mut assigned = packet.prepare_cached(
+                "SELECT t.chain FROM ping_task t JOIN ping_node pn ON pn.task_id = t.id
+                 WHERE t.id = ?1 AND pn.node_id = ?2",
+            )?;
+            let mut insert = packet.prepare_cached(
+                "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for &(task_id, ts, latency) in results {
+                let chain: Option<String> = assigned
+                    .query_row(params![task_id, node_id], |r| r.get(0))
+                    .optional()?;
+                let Some(chain) = chain else { continue };
+                let relay = chain.trim().strip_prefix("push:").and_then(|s| s.trim().parse().ok());
+                let Some(id) = relay else {
+                    insert.execute(params![node_id, task_id, ts, latency])?;
+                    continue;
+                };
+                let Some(row) = self.push_monitor_in(&packet, id, false)? else {
+                    continue;
+                };
+                let (status, ping, msg) = if latency >= 0 {
+                    ("ok", Some(latency), "AGENT_PROBE_OK")
+                } else {
+                    ("fail", None, "AGENT_PROBE_TIMEOUT")
+                };
+                let (monitor, previous, _) =
+                    Self::record_push_sample(&packet, row, status, ping, msg, ts)?;
+                if monitor.changed_state(previous) {
+                    changes.push(monitor);
                 }
-                continue;
             }
-            ins_ping.execute(params![node_id, task_id, ts, latency])?;
         }
-        Ok(())
+        packet.commit()?;
+        if !changes.is_empty() {
+            batch.commit()?;
+        }
+        Ok(changes)
     }
 
     pub fn ping_records(&self, node_id: i64, span: Span) -> Result<(Vec<Value>, Value)> {
@@ -942,5 +940,57 @@ mod tests {
         assert_eq!(hit["last_ping_ms"].as_i64(), Some(32));
         let matrix = db.latency_matrix(1, true, now + 5).unwrap();
         assert!(matrix["tasks"].as_array().unwrap().iter().all(|t| t["id"].as_i64() != Some(tid)));
+
+        let samples = [
+            (tid, now + 60, -1),
+            (tid, now + 120, -1),
+            (tid, now + 180, -1),
+            (tid, now + 240, -1),
+            (tid, now + 300, 42),
+            (tid, now + 360, 41),
+        ];
+        assert!(db.insert_pings(dst, &samples).unwrap().is_empty());
+
+        db.execute_for_test(
+            "CREATE TEMP TRIGGER reject_fourth BEFORE INSERT ON push_sample
+             WHEN NEW.ts = 1770000840 BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        );
+        assert!(db.insert_pings(src, &samples).is_err());
+        db.execute_for_test("DROP TRIGGER reject_fourth");
+        let prior = db.push_monitor(pm_id, false).unwrap().unwrap();
+        assert_eq!((prior.last_push_at, prior.fail_streak), (now, 0));
+
+        let generation = db.rollback_gen();
+        let edges = db.insert_pings(src, &samples).unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!((edges[0].down_since, edges[0].fail_streak), (now + 180, 3));
+        assert_eq!(edges[0].last_msg, "AGENT_PROBE_TIMEOUT");
+        assert_eq!((edges[1].down_since, edges[1].last_ping_ms), (0, Some(42)));
+        assert_eq!(edges[1].last_push_at, now + 300);
+        assert!(db.current().is_autocommit());
+        assert_eq!(db.rollback_gen(), generation);
+        assert!(!db.batch_lost());
+
+        // No edge: preserve the normal one-second batching path.
+        assert!(db.insert_pings(src, &[(tid, now + 420, 40)]).unwrap().is_empty());
+        assert!(!db.current().is_autocommit());
+    }
+
+    #[test]
+    fn explicit_batch_commit_reports_deferred_failure_once() {
+        let db = Db::open(":memory:").unwrap();
+        db.execute_for_test(
+            "PRAGMA foreign_keys = ON;
+             CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+        );
+        let generation = db.rollback_gen();
+        let batch = db.batched().unwrap();
+        batch.execute("INSERT INTO child VALUES (1)", []).unwrap();
+        assert!(batch.commit().is_err());
+        assert!(db.batch_lost());
+        assert!(!db.batch_lost());
+        assert_eq!(db.rollback_gen(), generation + 1);
+        assert!(db.current().is_autocommit());
     }
 }

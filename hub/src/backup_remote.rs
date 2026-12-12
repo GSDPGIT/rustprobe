@@ -49,9 +49,9 @@ impl ScratchDir {
     fn new(parent: &Path) -> Result<Self> {
         let nonce = hex::encode(rand::random::<[u8; 16]>());
         let path = parent.join(format!(".leeprobe-backup-{nonce}"));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         builder.create(&path).context("无法创建备份工作目录")?;
         Ok(Self(path))
     }
@@ -666,7 +666,11 @@ fn recover_to(
              BEGIN; DELETE FROM session; DELETE FROM webpush_subscription WHERE scope = 'admin'; COMMIT;",
         )?;
     }
-    std::fs::File::open(&staged)?.sync_all()?;
+    // Windows requires a writable handle to flush a file to disk.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)?
+        .sync_all()?;
     let stage_key = scratch.0.join("restore.db.key");
     let mut output_key = format::private_file(&stage_key)?;
     output_key.write_all(hex::encode(key).as_bytes())?;

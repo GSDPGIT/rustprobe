@@ -673,15 +673,25 @@ pub async fn check_and_record_watch(app: &Shared, w: &DomainWatchRow) -> Result<
     app.db.domain_watch(w.id)?.ok_or_else(|| anyhow!("domain_watch {} disappeared", w.id))
 }
 
-pub async fn sweep_domain_watches(app: &Shared) {
-    let Ok(watches) = app.db.domain_watches() else { return };
-    let now = Utc::now().timestamp();
-    for w in watches {
-        let interval = w.interval_secs.clamp(60, 86_400);
-        if w.last_check_at > 0 && now.saturating_sub(w.last_check_at) < interval {
+fn watch_due(last: i64, interval: i64, now: i64) -> bool {
+    last <= 0 || now.saturating_sub(last) >= interval.clamp(60, 86_400)
+}
+
+// Watches can run every minute. Keep them independent of hourly DB maintenance,
+// without overlapping sweeps or replaying missed ticks after a slow lookup.
+pub(crate) async fn watch_domains(app: Shared) {
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let Ok(watches) = app.db.domain_watches() else {
             continue;
+        };
+        for watch in watches {
+            if watch_due(watch.last_check_at, watch.interval_secs, Utc::now().timestamp()) {
+                let _ = check_and_record_watch(&app, &watch).await;
+            }
         }
-        let _ = check_and_record_watch(app, &w).await;
     }
 }
 
@@ -847,6 +857,17 @@ pub async fn check_node_rbl_now(_: Admin, State(app): State<Shared>, Path(id): P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domain_watches_follow_individual_intervals() {
+        assert!(watch_due(0, 3600, 100));
+        assert!(!watch_due(100, 60, 159));
+        assert!(watch_due(100, 60, 160));
+        assert!(!watch_due(100, 3600, 160));
+        assert!(!watch_due(100, 60, 99));
+        assert!(!watch_due(100, 1, 110));
+        assert!(watch_due(100, i64::MAX, 86_500));
+    }
 
     #[test]
     fn three_state_diagnosis_distinguishes_port_block_ip_block_and_true_down() {
