@@ -182,6 +182,40 @@ mod tests {
         assert_ne!(sessions[0].0, "existing");
     }
 
+    #[tokio::test]
+    async fn batch_mutes_are_deduplicated_scoped_and_atomic() {
+        let app = test_app();
+        let create = |name: &str| {
+            let node = Node { name: name.into(), group: name.into(), ..Default::default() };
+            app.db.create_node(&node, name).unwrap()
+        };
+        let east = create("east");
+        let west = create("west");
+        let apply = |ids: Vec<i64>| {
+            let actor = OperatorUser(crate::db::SessionMeta {
+                expires_at: i64::MAX,
+                user_id: 2,
+                username: "test-operator".into(),
+                role: "operator".into(),
+                allowed_groups: "East".into(),
+            });
+            let body = serde_json::from_value(json!({
+                "ids": ids, "action": "set_mute", "mute_until": 500
+            })).unwrap();
+            batch_nodes_as(actor, State(app.clone()), Ok(Json(body)))
+        };
+        assert_eq!(apply(vec![]).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(apply(vec![east, west]).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(apply(vec![east, 999]).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.db.node(east).unwrap().unwrap().mute_until, 0);
+        let saved = apply(vec![east, east]).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let response = axum::body::to_bytes(saved.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&response).unwrap()["affected"], 1);
+        assert_eq!(app.db.node(east).unwrap().unwrap().mute_until, 500);
+        assert_eq!(app.db.node(west).unwrap().unwrap().mute_until, 0);
+    }
+
     fn site_app(site: &str) -> Arc<App> {
         let mut app = App::for_test(Db::open(":memory:").unwrap());
         app.site = site.to_owned();

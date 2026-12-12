@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, NODE_SELECT_COLS};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
-use super::{let_waiters_in, reported_text, Db, Registration};
+use super::{reported_text, Db, Registration, SessionMeta};
 use crate::zone::Zone;
 
 /// Computes the billing calendar date for `at` in `zone`, stepping back a day before `reset_time`.
@@ -129,7 +129,63 @@ fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option
     Ok(None)
 }
 
+pub(crate) enum MuteResult {
+    Updated,
+    NotFound,
+    OutsideScope,
+    MissingTime,
+    NegativeTime,
+}
+
 impl Db {
+    /// Resolve the current group under the same writer lock as the mutation.
+    /// Operators can only change mute_until; no general NodePatch enters this path.
+    pub(crate) fn mute_as_operator(
+        &self,
+        actor: &SessionMeta,
+        ids: &[i64],
+        until: Option<i64>,
+    ) -> Result<MuteResult> {
+        let mut writer = self.conn();
+        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut group = tx.prepare_cached("SELECT group_name FROM node WHERE id = ?1")?;
+            for id in ids {
+                let name: Option<String> = group.query_row([id], |row| row.get(0)).optional()?;
+                let Some(name) = name else { return Ok(MuteResult::NotFound) };
+                if !actor.allows_group(&name) {
+                    return Ok(MuteResult::OutsideScope);
+                }
+            }
+        }
+        let Some(until) = until else { return Ok(MuteResult::MissingTime) };
+        if until < 0 {
+            return Ok(MuteResult::NegativeTime);
+        }
+        {
+            let mut update = tx.prepare_cached("UPDATE node SET mute_until = ?2 WHERE id = ?1")?;
+            for id in ids {
+                if update.execute([*id, until])? != 1 {
+                    return Ok(MuteResult::NotFound);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(MuteResult::Updated)
+    }
+
+    pub(crate) fn present_nodes(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let reader = self.reader();
+        let mut lookup = reader.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?;
+        let mut found = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if lookup.exists([id])? {
+                found.push(id);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn nodes(&self) -> Result<Vec<Node>> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_SELECT_COLS} FROM node ORDER BY sort, id"))?;
@@ -370,22 +426,24 @@ impl Db {
     }
 
     pub fn delete_node(&self, id: i64) -> Result<bool> {
-        let conn = self.conn();
-        conn.execute("DELETE FROM ping_record WHERE node_id = ?1", [id])?;
-        conn.execute("UPDATE push_monitor SET node_id = NULL WHERE node_id = ?1", [id])?;
-        Ok(conn.execute("DELETE FROM node WHERE id = ?1", [id])? > 0)
+        Ok(self.delete_nodes(&[id])? != 0)
     }
 
     pub fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
-        let mut removed = 0usize;
-        for &id in ids {
-            if self.delete_node(id)? {
-                removed += 1;
-            }
-            if ids.len() > 1 {
-                let_waiters_in();
+        let mut writer = self.conn();
+        let tx = writer.transaction()?;
+        let mut removed = 0;
+        {
+            let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
+            let mut unbind = tx.prepare_cached("UPDATE push_monitor SET node_id = NULL WHERE node_id = ?1")?;
+            let mut delete = tx.prepare_cached("DELETE FROM node WHERE id = ?1")?;
+            for id in ids {
+                history.execute([id])?;
+                unbind.execute([id])?;
+                removed += delete.execute([id])?;
             }
         }
+        tx.commit()?;
         Ok(removed)
     }
 
@@ -682,6 +740,28 @@ mod tests {
 
     fn mem() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn failed_batch_deletion_keeps_nodes_and_ping_history() {
+        let db = Db::open(":memory:").unwrap();
+        let a = db.create_node(&Node { name: "first".into(), ..Default::default() }, "one").unwrap();
+        let b = db.create_node(&Node { name: "last".into(), ..Default::default() }, "two").unwrap();
+        db.execute_for_test(&format!(
+            "INSERT INTO ping_record VALUES ({a}, 7, 180, 5);
+             CREATE TEMP TRIGGER interrupt BEFORE DELETE ON node
+             WHEN OLD.id = {b} BEGIN SELECT RAISE(ABORT, 'cancel delete'); END;"
+        ));
+        assert!(db.delete_nodes(&[a, b]).is_err());
+        assert_eq!(db.present_nodes(&[b, 999, a]).unwrap(), [b, a]);
+        let history = || db.conn()
+            .query_row("SELECT COUNT(*) FROM ping_record", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(history(), 1);
+        db.execute_for_test("DROP TRIGGER interrupt");
+        assert_eq!(db.delete_nodes(&[a, b, 999]).unwrap(), 2);
+        assert!(db.present_nodes(&[a, b]).unwrap().is_empty());
+        assert_eq!(history(), 0);
     }
 
     #[test]
