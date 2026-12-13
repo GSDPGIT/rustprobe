@@ -1,6 +1,11 @@
-//! Shared, stable monitoring frame format. Reader policies remain with each endpoint.
+//! Shared monitoring frame format with endpoint-specific reader policies.
 use anyhow::{bail, Result};
 use serde_json::Value;
+
+mod decode;
+pub mod telemetry;
+
+pub use decode::{decode, Receiver};
 
 /// Standard RFC 8949 Self-Described CBOR Tag `55799` (`0xd9f7`) 3-byte prefix.
 pub const SELF_DESCRIBED_CBOR_PREFIX: [u8; 3] = [0xD9, 0xD9, 0xF7];

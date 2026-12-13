@@ -519,7 +519,7 @@ pub struct BatchActionRequest {
 
 fn forget_nodes(app: &Shared, ids: &[i64]) {
     {
-        let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+        let mut agents = app.agents_mut();
         for id in ids {
             agents.remove(id);
         }
@@ -710,7 +710,7 @@ pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         Ok(false) => return no_such_node(),
         Err(err) => return fail(err),
     }
-    app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    app.agents_mut().remove(&id);
     invalidate_snapshot(&app);
     Json(json!({ "token": token })).into_response()
 }

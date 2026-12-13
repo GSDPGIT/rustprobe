@@ -47,83 +47,152 @@ fn decode_optional_expiry<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(de).map(Some)
 }
 
-/// Stored configuration, billing metadata, and last reported host facts of one managed server.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct Node {
-    #[serde(default)] pub id: i64,
-    pub name: String,
-    #[serde(default = "default_true")] pub public: bool,
-    #[serde(default)] pub sort: i64,
-    #[serde(default)] pub price: f64,
-    #[serde(default = "default_usd")] pub currency: String,
-    #[serde(default = "default_monthly")] pub billing_cycle: String,
-    pub expires_at: Option<String>,
-    #[serde(default)] pub remark: String,
-    #[serde(default)] pub public_remark: String,
-    #[serde(default)] pub traffic_limit: i64,
-    #[serde(default = "default_binary_base")] pub traffic_base: u32,
-    #[serde(default = "default_sum")] pub traffic_mode: String,
-    #[serde(default = "default_reset_day")] pub traffic_reset_day: u32,
-    #[serde(default)] pub traffic_reset_time: u32,
-    #[serde(default)] pub billing_timezone: String,
-    #[serde(default)] pub hostname: String,
-    #[serde(default)] pub os: String,
-    #[serde(default)] pub kernel: String,
-    #[serde(default)] pub arch: String,
-    #[serde(default)] pub virt: String,
-    #[serde(default)] pub cpu_name: String,
-    #[serde(default)] pub cpu_cores: i64,
-    #[serde(default)] pub mem_total: i64,
-    #[serde(default)] pub swap_total: i64,
-    #[serde(default)] pub disk_total: i64,
-    #[serde(default)] pub agent_version: String,
-    #[serde(default)] pub ip: String,
-    #[serde(default)] pub ip_other: String,
-    #[serde(default)] pub ipv4: String,
-    #[serde(default)] pub ipv6: String,
-    #[serde(default)] pub country: String,
-    #[serde(default)] pub country_pin: String,
-    #[serde(default)] pub ip_rir_country: String,
-    #[serde(default)] pub group: String,
-    #[serde(default)] pub ipv4_pin: String,
-    #[serde(default)] pub ipv6_pin: String,
-    #[serde(default)] pub last_seen: i64,
-    #[serde(default)] pub notify: bool,
-    #[serde(default)] pub down_since: i64,
-    #[serde(default)] pub token: String,
-    #[serde(default)] pub mute_until: i64,
-    #[serde(default)] pub watch_targets: String,
-    #[serde(default)] pub probe_extra: i64,
-    #[serde(default, skip_deserializing)] pub rbl_hits: String,
-    #[serde(default, skip_deserializing)] pub rbl_checked_at: i64,
+// Generate the SELECT list and positional decoder from the JSON model. An
+// explicit column name handles aliases; custom expressions consume one cell.
+macro_rules! column {
+    ($field:ident) => { stringify!($field) };
+    ($field:ident as $sql:ident) => { stringify!($sql) };
 }
 
-/// Partial update applied to one or more nodes. Omitted fields remain intact; explicit `null` clears `expires_at`.
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct NodePatch {
-    pub name: Option<String>,
-    pub public: Option<bool>,
-    pub price: Option<f64>,
-    pub currency: Option<String>,
-    pub billing_cycle: Option<String>,
-    #[serde(default, deserialize_with = "decode_optional_expiry")] pub expires_at: Option<Option<String>>,
-    pub remark: Option<String>,
-    pub public_remark: Option<String>,
-    pub traffic_limit: Option<i64>,
-    pub traffic_base: Option<u32>,
-    pub traffic_mode: Option<String>,
-    pub traffic_reset_day: Option<u32>,
-    pub traffic_reset_time: Option<u32>,
-    pub billing_timezone: Option<String>,
-    pub notify: Option<bool>,
-    pub country_pin: Option<String>,
-    pub ipv4_pin: Option<String>,
-    pub ipv6_pin: Option<String>,
-    pub group: Option<String>,
-    pub mute_until: Option<i64>,
-    pub watch_targets: Option<String>,
-    pub probe_extra: Option<i64>,
+macro_rules! node_projection {
+    ($cells:ident, $keys:ident; $(
+        $(#[$attr:meta])* $name:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,
+    )+) => {
+        /// Stored configuration, billing metadata and last reported host facts.
+        #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+        pub struct Node {
+            #[serde(default)]
+            pub id: i64,
+            $(
+                $(#[$attr])*
+                pub $name: $ty,
+            )+
+        }
+
+        pub(super) const NODE_SELECT_COLS: &str = concat!(
+            "id", $(", ", column!($name $(as $col)?)),+
+        );
+
+        pub(super) fn map_node_row(row: &Row<'_>, $keys: &Keyring) -> Node {
+            let mut $cells = StrictCursor(row, 0);
+            let node = Node {
+                id: $cells.next().unwrap_or_default(),
+                $($name: node_projection!(@cell $cells $(, $read)?),)+
+            };
+            debug_assert_eq!($cells.1, row.as_ref().column_count());
+            node
+        }
+    };
+    (@cell $cells:ident) => { $cells.next().unwrap_or_default() };
+    (@cell $cells:ident, $read:expr) => { $read };
+}
+
+node_projection! {
+    row, vault;
+    name: String,
+    #[serde(default = "default_true")] public: bool => row.next().unwrap_or(true),
+    #[serde(default)] sort: i64,
+    #[serde(default)] price: f64,
+    #[serde(default = "default_usd")] currency: String,
+    #[serde(default = "default_monthly")] billing_cycle: String,
+    expires_at: Option<String>,
+    #[serde(default)] remark: String,
+    #[serde(default)] public_remark: String,
+    #[serde(default)] traffic_limit: i64,
+    #[serde(default = "default_binary_base")] traffic_base: u32 => if row.next::<i64>().ok() == Some(1000) { 1000 } else { 1024 },
+    #[serde(default = "default_sum")] traffic_mode: String,
+    #[serde(default = "default_reset_day")] traffic_reset_day: u32 => row.next::<i64>().unwrap_or_default() as u32,
+    #[serde(default)] traffic_reset_time: u32 => row.next::<i64>().unwrap_or_default() as u32,
+    #[serde(default)] billing_timezone: String,
+    #[serde(default)] hostname: String,
+    #[serde(default)] os: String,
+    #[serde(default)] kernel: String,
+    #[serde(default)] arch: String,
+    #[serde(default)] virt: String,
+    #[serde(default)] cpu_name: String,
+    #[serde(default)] cpu_cores: i64,
+    #[serde(default)] mem_total: i64,
+    #[serde(default)] swap_total: i64,
+    #[serde(default)] disk_total: i64,
+    #[serde(default)] agent_version: String,
+    #[serde(default)] ip: String,
+    #[serde(default)] ip_other: String,
+    #[serde(default)] ipv4: String,
+    #[serde(default)] ipv6: String,
+    #[serde(default)] country: String,
+    #[serde(default)] country_pin: String,
+    #[serde(default)] ip_rir_country: String,
+    #[serde(default)] group: String as group_name,
+    #[serde(default)] ipv4_pin: String,
+    #[serde(default)] ipv6_pin: String,
+    #[serde(default)] last_seen: i64,
+    #[serde(default)] notify: bool => row.flag().unwrap_or_default(),
+    #[serde(default)] down_since: i64,
+    #[serde(default)] token: String => vault.open(&row.next::<String>().unwrap_or_default()),
+    #[serde(default)] mute_until: i64,
+    #[serde(default)] watch_targets: String,
+    #[serde(default)] probe_extra: i64,
+    #[serde(default, skip_deserializing)] rbl_hits: String,
+    #[serde(default, skip_deserializing)] rbl_checked_at: i64,
+}
+
+// Only the fields listed here are bulk-editable. Keeping assignments beside
+// their bind parameters prevents column drift when adding a setting.
+macro_rules! node_changes {
+    ($($field:ident: $ty:ty $(as $col:ident)?,)+) => {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        pub struct NodePatch {
+            /// Omission preserves the expiry; an explicit null clears it.
+            #[serde(default, deserialize_with = "decode_optional_expiry")]
+            pub expires_at: Option<Option<String>>,
+            $(pub $field: Option<$ty>,)+
+        }
+
+        impl NodePatch {
+            pub(super) fn apply(&self, tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> anyhow::Result<bool> {
+                let mut statement = tx.prepare_cached(concat!(
+                    "UPDATE node SET expires_at = CASE WHEN ? THEN ? ELSE expires_at END",
+                    $(", ", column!($field $(as $col)?), " = COALESCE(?, ", column!($field $(as $col)?), ")"),+,
+                    " WHERE id = ?"
+                ))?;
+                let expiry = self.expires_at.as_ref().and_then(Option::as_deref);
+                for id in ids {
+                    let changed = statement.execute(rusqlite::params![
+                        self.expires_at.is_some(), expiry, $(self.$field,)+ id
+                    ])?;
+                    if changed == 0 {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    };
+}
+
+node_changes! {
+    name: String,
+    public: bool,
+    price: f64,
+    currency: String,
+    billing_cycle: String,
+    remark: String,
+    public_remark: String,
+    traffic_limit: i64,
+    traffic_base: u32,
+    traffic_mode: String,
+    traffic_reset_day: u32,
+    traffic_reset_time: u32,
+    billing_timezone: String,
+    notify: bool,
+    country_pin: String,
+    ipv4_pin: String,
+    ipv6_pin: String,
+    group: String as group_name,
+    mute_until: i64,
+    watch_targets: String,
+    probe_extra: i64,
 }
 
 /// Manual counter adjustment from the admin console.
@@ -332,109 +401,6 @@ pub struct WebPushSubRow { pub id: i64, pub scope: String, pub endpoint: String,
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProbeDiagSummary { pub icmp_ok: u32, pub tcp_http_total: u32, pub tcp_http_dead: u32, pub total: u32, pub dead: u32 }
-
-/// Ordered column list matching `map_node_row` positional reads (46 columns).
-pub(super) const NODE_SELECT_COLS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
-    public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, \
-    hostname, os, kernel, arch, virt, cpu_name, cpu_cores, mem_total, swap_total, disk_total, agent_version, \
-    ip, ip_other, ipv4, ipv6, country, country_pin, ip_rir_country, group_name, ipv4_pin, ipv6_pin, \
-    last_seen, notify, down_since, token, mute_until, watch_targets, probe_extra, rbl_hits, rbl_checked_at";
-
-/// Positional row decoder avoiding per-column name lookup overhead.
-struct RowCursor<'a> {
-    row: &'a Row<'a>,
-    idx: usize,
-}
-
-impl<'a> RowCursor<'a> {
-    fn new(row: &'a Row<'a>) -> Self {
-        Self { row, idx: 0 }
-    }
-
-    fn text(&mut self) -> String {
-        let i = self.idx;
-        self.idx += 1;
-        self.row.get::<_, String>(i).unwrap_or_default()
-    }
-
-    fn int(&mut self) -> i64 {
-        let i = self.idx;
-        self.idx += 1;
-        self.row.get::<_, i64>(i).unwrap_or(0)
-    }
-
-    fn flag(&mut self, fallback: bool) -> bool {
-        let i = self.idx;
-        self.idx += 1;
-        self.row.get::<_, bool>(i).unwrap_or(fallback)
-    }
-
-    fn float(&mut self) -> f64 {
-        let i = self.idx;
-        self.idx += 1;
-        self.row.get::<_, f64>(i).unwrap_or(0.0)
-    }
-
-    fn opt_text(&mut self) -> Option<String> {
-        let i = self.idx;
-        self.idx += 1;
-        self.row.get::<_, Option<String>>(i).unwrap_or(None)
-    }
-}
-
-pub(super) fn map_node_row(row: &Row<'_>, keyring: &Keyring) -> Node {
-    let mut c = RowCursor::new(row);
-    let node = Node {
-        id: c.int(),
-        name: c.text(),
-        public: c.flag(true),
-        sort: c.int(),
-        price: c.float(),
-        currency: c.text(),
-        billing_cycle: c.text(),
-        expires_at: c.opt_text(),
-        remark: c.text(),
-        public_remark: c.text(),
-        traffic_limit: c.int(),
-        traffic_base: if c.int() == 1000 { 1000 } else { 1024 },
-        traffic_mode: c.text(),
-        traffic_reset_day: c.int() as u32,
-        traffic_reset_time: c.int() as u32,
-        billing_timezone: c.text(),
-        hostname: c.text(),
-        os: c.text(),
-        kernel: c.text(),
-        arch: c.text(),
-        virt: c.text(),
-        cpu_name: c.text(),
-        cpu_cores: c.int(),
-        mem_total: c.int(),
-        swap_total: c.int(),
-        disk_total: c.int(),
-        agent_version: c.text(),
-        ip: c.text(),
-        ip_other: c.text(),
-        ipv4: c.text(),
-        ipv6: c.text(),
-        country: c.text(),
-        country_pin: c.text(),
-        ip_rir_country: c.text(),
-        group: c.text(),
-        ipv4_pin: c.text(),
-        ipv6_pin: c.text(),
-        last_seen: c.int(),
-        notify: c.int() != 0,
-        down_since: c.int(),
-        token: keyring.open(&c.text()),
-        mute_until: c.int(),
-        watch_targets: c.text(),
-        probe_extra: c.int(),
-        rbl_hits: c.text(),
-        rbl_checked_at: c.int(),
-    };
-    debug_assert_eq!(c.idx, row.as_ref().column_count(), "map_node_row column count mismatch");
-    node
-}
 
 pub(super) fn parse_id_csv(raw: &str) -> Vec<i64> {
     let mut seen = HashSet::new();

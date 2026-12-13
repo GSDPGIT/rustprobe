@@ -251,7 +251,7 @@ async fn apply_staged_restore(
         outcome?;
         info!("database restored from an uploaded backup");
         hub.db.set("origin_cdn_only", "off")?;
-        hub.agents.write().unwrap_or_else(|e| e.into_inner()).clear();
+        hub.agents_mut().clear();
         hub.readings.lock().unwrap_or_else(|e| e.into_inner()).clear();
         invalidate_snapshot(&hub);
         Ok(())

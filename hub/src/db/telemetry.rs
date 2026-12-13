@@ -165,9 +165,7 @@ fn parse_restart_windows(raw: Option<&str>) -> Vec<(i64, i64)> {
 }
 
 impl Db {
-    pub fn insert_metric(&self, node_id: i64, ts: i64, payload: &Value) -> Result<()> {
-        let flt = |k: &str| payload.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        let int = |k: &str| payload.get(k).and_then(Value::as_i64).unwrap_or(0);
+    pub fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
         self.batched()?
             .prepare_cached(
                 "INSERT OR REPLACE INTO metric (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, \
@@ -175,10 +173,24 @@ impl Db {
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )?
             .execute(params![
-                node_id, ts, flt("cpu"), int("mem_used"), int("swap_used"), int("disk_used"),
-                int("net_rx"), int("net_tx"), int("tcp"), int("udp"), int("procs"),
-                int("net_rx_max"), int("net_tx_max"), flt("cpu_max"), int("disk_read"),
-                int("disk_write"), flt("temp"), flt("cpu_steal"),
+                node_id,
+                sample.ts,
+                sample.cpu,
+                sample.mem_used,
+                sample.swap_used,
+                sample.disk_used,
+                sample.net_rx,
+                sample.net_tx,
+                sample.tcp,
+                sample.udp,
+                sample.procs,
+                sample.net_rx_max,
+                sample.net_tx_max,
+                sample.cpu_max,
+                sample.disk_read,
+                sample.disk_write,
+                sample.temp,
+                sample.cpu_steal,
             ])?;
         Ok(())
     }
@@ -744,16 +756,24 @@ mod tests {
         let node = db.create_node(&Node { name: "tsdb".into(), ..Default::default() }, "tok-tsdb").unwrap();
         let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
         for m in 0..5 {
-            db.insert_metric(
-                node,
-                hour + m * 60,
-                &json!({"cpu": 10.0 + m as f64, "mem_used": 1000, "net_rx": 500, "net_tx": 250}),
-            )
-            .unwrap();
+            let sample = MetricSample {
+                ts: hour + m * 60,
+                cpu: 10.0 + m as f64,
+                mem_used: 1000,
+                net_rx: 500,
+                net_tx: 250,
+                ..Default::default()
+            };
+            db.insert_metric(node, &sample).unwrap();
         }
         // Trigger rollup with a later sample so `hour` is complete.
         let later = hour + 3 * 3_600;
-        db.insert_metric(node, later, &json!({"cpu": 20.0, "mem_used": 1200})).unwrap();
+        db.insert_metric(node, &MetricSample {
+            ts: later,
+            cpu: 20.0,
+            mem_used: 1200,
+            ..Default::default()
+        }).unwrap();
         let folded = db.roll_up(later + 3_600, 30).unwrap();
         assert!(folded >= 1);
 
@@ -773,12 +793,26 @@ mod tests {
         let id = db.create_node(&Node { name: "corrected".into(), ..Default::default() }, "late").unwrap();
         let hour = 490_000 * 3600;
         for minute in 0..5 {
-            db.insert_metric(id, hour + minute * 60, &json!({"cpu": 12.0, "mem_used": 1000})).unwrap();
+            db.insert_metric(id, &MetricSample {
+                ts: hour + minute * 60,
+                cpu: 12.0,
+                mem_used: 1000,
+                ..Default::default()
+            }).unwrap();
         }
         let later = hour + 3 * 3600;
-        db.insert_metric(id, later, &json!({"cpu": 20.0})).unwrap();
+        db.insert_metric(id, &MetricSample {
+            ts: later,
+            cpu: 20.0,
+            ..Default::default()
+        }).unwrap();
         assert!(db.roll_up(later + 3600, 30).unwrap() > 0);
-        db.insert_metric(id, hour + 120, &json!({"cpu": 88.0, "mem_used": 2000})).unwrap();
+        db.insert_metric(id, &MetricSample {
+            ts: hour + 120,
+            cpu: 88.0,
+            mem_used: 2000,
+            ..Default::default()
+        }).unwrap();
 
         let read = || db.metrics(id, Span::minutes(hour, 60)).unwrap();
         let corrected = read();
@@ -804,9 +838,17 @@ mod tests {
         let base = now.timestamp() - 600;
         db.execute_for_test(&format!("UPDATE node SET created_at = {base}"));
         for i in 0..5 {
-            db.insert_metric(node, base + i * 60, &json!({"cpu": 5.0})).unwrap();
+            db.insert_metric(node, &MetricSample {
+                ts: base + i * 60,
+                cpu: 5.0,
+                ..Default::default()
+            }).unwrap();
             if i < 2 {
-                db.insert_metric(outage, base + i * 60, &json!({"cpu": 5.0})).unwrap();
+                db.insert_metric(outage, &MetricSample {
+                    ts: base + i * 60,
+                    cpu: 5.0,
+                    ..Default::default()
+                }).unwrap();
             }
         }
         db.record_hub_stop(base + 300).unwrap();

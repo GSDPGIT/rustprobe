@@ -11,7 +11,7 @@ const CHECKSUM_LEN: usize = 16;
 const MAX_SAMPLES_PER_CHUNK: usize = 4096;
 
 /// One minute-resolution metric row packed into or unpacked from a `metric_chunk`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetricSample {
     pub ts: i64,
     pub cpu: f64,

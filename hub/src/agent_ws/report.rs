@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Number, Value};
+use serde_json::{Number, Value};
+use crate::tsdb::MetricSample;
+pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
 pub(super) const MAX_DISKS: usize = 16;
 pub(super) const MAX_CONTAINERS: usize = 32;
@@ -17,10 +19,6 @@ pub(super) const MAX_ZFS_POOLS: usize = 16;
 pub(super) const IFACE_MAX_BYTES: usize = 1024;
 
 pub(super) const STICKY_KEYS: [&str; 5] = ["boot_id", "iface", "mem_total", "swap_total", "disk_total"];
-const AVG_FLOATS: [&str; 3] = ["cpu", "cpu_steal", "temp"];
-const AVG_INTS: [&str; 8] = ["mem_used", "swap_used", "disk_used", "tcp", "udp", "procs", "disk_read", "disk_write"];
-const MAX_FLOATS: [(&str, &str); 1] = [("cpu", "cpu_max")];
-const MAX_INTS: [(&str, &str); 2] = [("net_rx", "net_rx_max"), ("net_tx", "net_tx_max")];
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OpsIdentity { pub node: String, pub deployment: String }
@@ -56,21 +54,6 @@ pub struct SmartInfo {
     #[serde(deserialize_with = "de_nonneg_f64")] pub temp: f64,
     #[serde(deserialize_with = "de_opt_wear", skip_serializing_if = "Option::is_none")] pub wear_pct: Option<u8>,
 }
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct RouteInfo {
-    pub carrier: String, pub detail: String, pub line: String,
-    #[serde(skip_serializing_if = "Option::is_none")] pub rtt_ms: Option<u32>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ServiceStatus { pub detail: String, pub kind: String, pub name: String, pub ok: bool, pub target: String }
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct UnlockInfo { pub region: String, pub service: String, pub status: String }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -424,61 +407,80 @@ impl Report {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct MinuteRollup {
-    totals: [f64; AVG_FLOATS.len() + AVG_INTS.len()],
-    hits: [f64; AVG_FLOATS.len() + AVG_INTS.len()],
-    samples: f64,
-    highs: [f64; MAX_FLOATS.len() + MAX_INTS.len()],
+struct Mean {
+    sum: f64,
+    count: u32,
 }
 
-impl MinuteRollup {
-    pub(super) fn fold(&mut self, rep: &Report) {
-        for (idx, key) in AVG_FLOATS.iter().chain(&AVG_INTS).enumerate() {
-            if let Some(val) = rep.figure(key).and_then(Number::as_f64) {
-                self.totals[idx] += val;
-                self.hits[idx] += 1.0;
-            }
+impl Mean {
+    fn add(&mut self, value: &Option<Number>) {
+        if let Some(n) = value.as_ref().and_then(Number::as_f64) {
+            self.count += 1;
+            self.sum += n;
         }
-        for (high, (key, _)) in self.highs.iter_mut().zip(MAX_FLOATS.iter().chain(&MAX_INTS)) {
-            if let Some(val) = rep.figure(key).and_then(Number::as_f64) {
-                *high = high.max(val);
-            }
-        }
-        self.samples += 1.0;
     }
 
-    pub(super) fn apply(&self, row: &mut Value) {
-        let Some(map) = row.as_object_mut() else {
-            return;
-        };
-        if self.samples == 0.0 {
-            return;
+    fn value(&self) -> f64 {
+        self.sum / f64::from(self.count.max(1))
+    }
+
+    fn finite(&self) -> f64 {
+        // Match the old JSON null -> SQL zero fallback on float overflow.
+        if self.sum.is_finite() { self.value() } else { 0.0 }
+    }
+}
+
+// Keep sparse counters independent: a missing sample is not a zero sample.
+macro_rules! minute_fields {
+    (float: $($float:ident),+; rounded: $($int:ident),+) => {
+        #[derive(Debug, Default)]
+        pub(super) struct MinuteRollup {
+            $($float: Mean,)+
+            $($int: Mean,)+
+            cpu_max: f64,
+            rx_max: f64,
+            tx_max: f64,
         }
-        for (idx, key) in AVG_FLOATS.iter().chain(&AVG_INTS).enumerate() {
-            let n = self.hits[idx];
-            if n == 0.0 {
-                continue;
+
+        impl MinuteRollup {
+            pub(super) fn fold(&mut self, report: &Report) {
+                $(self.$float.add(&report.$float);)+
+                $(self.$int.add(&report.$int);)+
+                let peak = |value: &Option<Number>| value.as_ref().and_then(Number::as_f64).unwrap_or_default();
+                self.cpu_max = self.cpu_max.max(peak(&report.cpu));
+                self.rx_max = self.rx_max.max(peak(&report.net_rx));
+                self.tx_max = self.tx_max.max(peak(&report.net_tx));
             }
-            let mean = self.totals[idx] / n;
-            let val = if idx < AVG_FLOATS.len() {
-                json!(mean)
-            } else {
-                json!(mean.round() as i64)
-            };
-            map.insert((*key).to_owned(), val);
+
+            pub(super) fn finish(self, ts: i64, rates: (i64, i64)) -> MetricSample {
+                MetricSample {
+                    ts,
+                    $( $float: self.$float.finite(), )+
+                    $( $int: self.$int.value().round() as i64, )+
+                    net_rx: rates.0,
+                    net_tx: rates.1,
+                    cpu_max: self.cpu_max,
+                    net_rx_max: self.rx_max as i64,
+                    net_tx_max: self.tx_max as i64,
+                }
+            }
         }
-        for (idx, (peak, (_, col))) in self
-            .highs
-            .iter()
-            .zip(MAX_FLOATS.iter().chain(&MAX_INTS))
-            .enumerate()
-        {
-            let val = if idx < MAX_FLOATS.len() {
-                json!(peak)
-            } else {
-                json!(*peak as i64)
-            };
-            map.insert((*col).to_owned(), val);
-        }
+    };
+}
+
+minute_fields! {
+    float: cpu, cpu_steal, temp;
+    rounded: mem_used, swap_used, disk_used, tcp, udp, procs, disk_read, disk_write
+}
+
+impl Report {
+    pub(super) fn capacities(&self) -> [Option<i64>; 3] {
+        [&self.mem_total, &self.swap_total, &self.disk_total]
+            .map(|value| value.as_ref().and_then(Number::as_i64))
+    }
+
+    pub(super) fn instantaneous_rates(&self) -> (i64, i64) {
+        let current = |n: &Option<Number>| n.as_ref().and_then(Number::as_i64).unwrap_or_default();
+        (current(&self.net_rx), current(&self.net_tx))
     }
 }

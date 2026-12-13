@@ -10,7 +10,7 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{ws::Utf8Bytes, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -29,17 +29,19 @@ use crate::{
     App, Shared,
 };
 
+// Keep the injected names shared with the agent contract while dispatching
+// their values directly in the same pass as the report fields.
+const TOTAL_RX: &str = agent_ws::INJECTED[0];
+const TOTAL_TX: &str = agent_ws::INJECTED[1];
+const MONTH_RX: &str = agent_ws::INJECTED[2];
+const MONTH_TX: &str = agent_ws::INJECTED[3];
+
 pub(crate) const PUBLIC_METRICS: [&str; 38] = [
     "containers", "containers_running", "containers_total", "cpu", "cpu_iowait", "cpu_steal",
     "disk_read", "disk_total", "disk_used", "disk_write", "disks", "gpus", "load", "mem_cached",
-    "mem_total", "mem_used", "month_rx", "month_tx", "net_rx", "net_tx", "oom_kills", "procs",
+    "mem_total", "mem_used", MONTH_RX, MONTH_TX, "net_rx", "net_tx", "oom_kills", "procs",
     "pve", "routes", "services", "smart", "ssh_failed", "swap_total", "swap_used", "tcp", "temp",
-    "total_rx", "total_tx", "udp", "unlocks", "ups", "uptime", "zfs",
-];
-
-const HARDWARE_KEYS: [&str; 9] = [
-    "containers", "containers_running", "containers_total",
-    "disks", "gpus", "pve", "smart", "ups", "zfs",
+    TOTAL_RX, TOTAL_TX, "udp", "unlocks", "ups", "uptime", "zfs",
 ];
 
 pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
@@ -48,9 +50,9 @@ pub(crate) static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 pub struct SlaCache {
     pub(crate) at_sec: i64,
-    pub(crate) by_node: HashMap<i64, db::NodeSla>,
+    pub(crate) by_node: Arc<HashMap<i64, db::NodeSla>>,
     pub(crate) diag_at_sec: i64,
-    pub(crate) diag_by_node: HashMap<i64, db::ProbeDiagSummary>,
+    pub(crate) diag_by_node: Arc<HashMap<i64, db::ProbeDiagSummary>>,
 }
 
 #[derive(Clone, Default)]
@@ -61,7 +63,17 @@ pub struct Frame {
     pub(crate) delta: Option<Arc<DeltaSnapshot>>,
 }
 
-#[derive(Serialize)]
+impl Frame {
+    fn fresh(&self, now_ms: i64) -> bool {
+        (0..SNAPSHOT_TTL_MS).contains(&now_ms.saturating_sub(self.at))
+    }
+
+    fn ready(&self, now_ms: i64, gzip: bool) -> bool {
+        self.fresh(now_ms) && (!gzip || self.gzip.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
 pub(crate) struct Address<'a> {
     pub(crate) address: &'a str,
     pub(crate) source: &'a str,
@@ -84,22 +96,20 @@ impl Serialize for MetricsView<'_> {
         }
 
         let mut map = serializer.serialize_map(None)?;
-        let mut iface = self.full.then(|| self.report.iface()).flatten();
-        let totals = [self.traffic.total_rx, self.traffic.total_tx, self.traffic.month_rx, self.traffic.month_tx];
-
-        for key in PUBLIC_METRICS {
-            if let Some(val) = iface.take_if(|_| "iface" < key) {
-                map.serialize_entry("iface", val)?;
-            }
-            if self.strip_hardware && HARDWARE_KEYS.contains(&key) {
-                continue;
-            }
-            if let Some(pos) = agent_ws::INJECTED.iter().position(|k| *k == key) {
-                map.serialize_entry(key, &totals[pos])?;
-                continue;
-            }
+        for &key in &PUBLIC_METRICS {
             match key {
-                "load" => emit_opt!(map, key, self.report.load()),
+                "containers" | "containers_running" | "containers_total" | "disks" |
+                "gpus" | "pve" | "smart" | "ups" | "zfs" if self.strip_hardware => continue,
+                TOTAL_RX => map.serialize_entry(key, &self.traffic.total_rx)?,
+                TOTAL_TX => map.serialize_entry(key, &self.traffic.total_tx)?,
+                MONTH_RX => map.serialize_entry(key, &self.traffic.month_rx)?,
+                MONTH_TX => map.serialize_entry(key, &self.traffic.month_tx)?,
+                // Preserve the wire order of the admin-only fields, including
+                // reports where the adjacent public field is absent.
+                "load" => {
+                    if self.full { emit_opt!(map, "iface", self.report.iface()); }
+                    emit_opt!(map, key, self.report.load());
+                }
                 "disks" => emit_opt!(map, key, self.report.disks()),
                 "containers" => emit_opt!(map, key, self.report.containers()),
                 "gpus" => emit_opt!(map, key, self.report.gpus()),
@@ -117,7 +127,6 @@ impl Serialize for MetricsView<'_> {
                 _ => emit_opt!(map, key, self.report.figure(key)),
             }
         }
-        emit_opt!(map, "iface", iface);
         map.end()
     }
 }
@@ -188,52 +197,45 @@ pub(crate) struct NodeView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")] pub(crate) watch_targets: Option<&'a str>,
 }
 
-fn select_addresses<'a>(
-    exits: [&'a str; 2],
-    ifaces: (&'a str, &'a str),
-    pins: (&'a str, &'a str),
-) -> Vec<(&'a str, &'static str)> {
-    let is_public_family = |raw: &str, want_v6: bool| {
+// Resolve each family once. The preview for one family ignores only its own
+// pin: a valid choice for the other family still suppresses private fallbacks.
+fn node_addresses<'a>(node: &'a Node) -> (Vec<Address<'a>>, &'a str, &'a str) {
+    let exits = [node.ip.as_str(), node.ip_other.as_str()];
+    let public = |raw: &str, v6: bool| {
         raw.parse::<IpAddr>()
-            .is_ok_and(|addr| addr.is_ipv6() == want_v6 && agent_ws::public(addr))
+            .is_ok_and(|addr| addr.is_ipv6() == v6 && agent_ws::public(addr))
     };
-    let resolve_family = |pin: &'a str, iface: &'a str, want_v6: bool| {
-        if !pin.is_empty() {
-            Some((pin, "manual"))
-        } else if is_public_family(iface, want_v6) {
-            Some((iface, "interface"))
-        } else if iface.is_empty() {
-            None
+    let candidate = |address: &'a str, source: &'static str| {
+        (!address.is_empty()).then_some(Address { address, source })
+    };
+    let automatic = |iface: &'a str, v6| {
+        if iface.is_empty() || public(iface, v6) {
+            candidate(iface, "interface")
         } else {
-            exits
-                .into_iter()
-                .find(|ip| is_public_family(ip, want_v6))
-                .map(|ip| (ip, "exit"))
+            exits.into_iter().find(|ip| public(ip, v6)).map(|address| Address { address, source: "exit" })
         }
     };
-    let preferred: Vec<_> = [
-        resolve_family(pins.0, ifaces.0, false),
-        resolve_family(pins.1, ifaces.1, true),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !preferred.is_empty() {
-        return preferred;
-    }
-    let iface_fallback: Vec<_> = [ifaces.0, ifaces.1]
-        .into_iter()
-        .filter(|addr| !addr.is_empty())
-        .map(|addr| (addr, "interface"))
-        .collect();
-    if !iface_fallback.is_empty() {
-        return iface_fallback;
-    }
-    if exits[0].is_empty() {
-        Vec::new()
-    } else {
-        vec![(exits[0], "connection")]
-    }
+    let auto4 = automatic(node.ipv4.as_str(), false);
+    let auto6 = automatic(node.ipv6.as_str(), true);
+    let v4 = candidate(&node.ipv4_pin, "manual").or(auto4);
+    let v6 = candidate(&node.ipv6_pin, "manual").or(auto6);
+    let choose = |preferred: [Option<Address<'a>>; 2]| {
+        let chosen = if preferred.iter().any(Option::is_some) {
+            preferred
+        } else if !node.ipv4.is_empty() || !node.ipv6.is_empty() {
+            [candidate(&node.ipv4, "interface"), candidate(&node.ipv6, "interface")]
+        } else {
+            [candidate(exits[0], "connection"), None]
+        };
+        chosen.into_iter().flatten()
+    };
+    let ipv4 = choose([auto4, v6]).find(|a| !a.address.contains(':'));
+    let ipv6 = choose([v4, auto6]).find(|a| a.address.contains(':'));
+    (
+        choose([v4, v6]).collect(),
+        ipv4.map_or("", |a| a.address),
+        ipv6.map_or("", |a| a.address),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,10 +249,9 @@ pub(crate) fn build_node_view<'a>(
     hub_zone: &Zone,
     diag: Option<db::ProbeDiagSummary>,
 ) -> NodeView<'a> {
+    let report = agent.and_then(|a| a.metrics.as_ref());
     let live_cap = |field: &str, stored: i64| {
-        agent
-            .and_then(|a| a.metrics.as_ref()?.figure(field)?.as_i64())
-            .unwrap_or(stored)
+        report.and_then(|r| r.figure(field)?.as_i64()).unwrap_or(stored)
     };
     let last_seen = agent.map(|a| a.last_seen).filter(|ts| *ts > 0).unwrap_or(node.last_seen);
     let online = agent.is_some();
@@ -262,20 +263,8 @@ pub(crate) fn build_node_view<'a>(
         now.timestamp(),
         diag,
     );
-    let gated = |value: &'a str| if full { Some(value) } else { None };
-    let ifaces = (node.ipv4.as_str(), node.ipv6.as_str());
-    let pins = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
-    let exits = [node.ip.as_str(), node.ip_other.as_str()];
-    let auto_addr = |override_pins: (&'a str, &'a str), want_v6: bool| {
-        if !full {
-            return None;
-        }
-        let chosen = select_addresses(exits, ifaces, override_pins)
-            .into_iter()
-            .find(|(addr, _)| addr.contains(':') == want_v6)
-            .map_or("", |(addr, _)| addr);
-        Some(chosen)
-    };
+    let gated = |value: &'a str| full.then_some(value);
+    let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
     let expires_in = node
         .expires_at
         .as_deref()
@@ -283,7 +272,7 @@ pub(crate) fn build_node_view<'a>(
         .map(|exp| (exp - Zone::billing(&node.billing_timezone, hub_zone).date(now)).num_days());
 
     NodeView {
-        addresses: full.then(|| select_addresses(exits, ifaces, pins).into_iter().map(|(address, source)| Address { address, source }).collect()),
+        addresses: full.then_some(addresses),
         agent_version: &node.agent_version, arch: &node.arch, billing_cycle: &node.billing_cycle,
         billing_timezone: gated(&node.billing_timezone),
         country: if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
@@ -295,12 +284,12 @@ pub(crate) fn build_node_view<'a>(
         hostname: gated(&node.hostname), id: node.id,
         interval: full.then(|| agent.and_then(Agent::interval)),
         ip: gated(&node.ip), ip_rir_country: &node.ip_rir_country,
-        ipv4: gated(&node.ipv4), ipv4_auto: auto_addr(("", pins.1), false), ipv4_pin: gated(&node.ipv4_pin),
-        ipv6: gated(&node.ipv6), ipv6_auto: auto_addr((pins.0, ""), true), ipv6_pin: gated(&node.ipv6_pin),
+        ipv4: gated(&node.ipv4), ipv4_auto: gated(ipv4_auto), ipv4_pin: gated(&node.ipv4_pin),
+        ipv6: gated(&node.ipv6), ipv6_auto: gated(ipv6_auto), ipv6_pin: gated(&node.ipv6_pin),
         kernel: &node.kernel, last_seen,
         last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
         mem_total: live_cap("mem_total", node.mem_total),
-        metrics: agent.and_then(|a| a.metrics.as_ref()).map(|report| MetricsView { report, traffic, full, strip_hardware: false }),
+        metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware: false }),
         month_rx: traffic.month_rx, month_start: &traffic.month_start, month_tx: traffic.month_tx,
         month_used: traffic.month_used(&node.traffic_mode), mute_until: node.mute_until,
         name: &node.name, net_diag, notify: full.then_some(node.notify), online,
@@ -315,47 +304,57 @@ pub(crate) fn build_node_view<'a>(
     }
 }
 
-pub(crate) fn cached_sla(app: &App, now: DateTime<Utc>, hub_zone: &Zone) -> HashMap<i64, db::NodeSla> {
-    static REBUILD_LOCK: Mutex<()> = Mutex::new(());
-    let now_sec = now.timestamp();
-    if let Ok(cache) = app.sla_cache.read() {
-        if cache.at_sec != 0 && (0..60).contains(&(now_sec - cache.at_sec)) {
-            return cache.by_node.clone();
-        }
+// Readers keep an immutable map across serialization without holding the
+// cache lock or copying the entire fleet for each audience.
+fn cached_summary<T>(
+    app: &App,
+    rebuild: &Mutex<()>,
+    hit: impl Fn(&SlaCache) -> Option<Arc<T>>,
+    load: impl FnOnce() -> T,
+    publish: impl FnOnce(&mut SlaCache, Arc<T>),
+) -> Arc<T> {
+    let lookup = || app.sla_cache.read().ok().and_then(|cache| hit(&cache));
+    if let Some(data) = lookup() {
+        return data;
     }
-    let _guard = lock_sync(&REBUILD_LOCK);
-    if let Ok(cache) = app.sla_cache.read() {
-        if cache.at_sec != 0 && (0..60).contains(&(now_sec - cache.at_sec)) {
-            return cache.by_node.clone();
-        }
+    let _guard = lock_sync(rebuild);
+    if let Some(data) = lookup() {
+        return data;
     }
-    let fresh = app.db.sla_summary(now, hub_zone).unwrap_or_default();
+    let fresh = Arc::new(load());
     if let Ok(mut cache) = app.sla_cache.write() {
-        cache.at_sec = now_sec;
-        cache.by_node = fresh.clone();
+        publish(&mut cache, fresh.clone());
     }
     fresh
 }
 
-fn cached_diag(app: &App, now_sec: i64) -> HashMap<i64, db::ProbeDiagSummary> {
+pub(crate) fn cached_sla(app: &App, now: DateTime<Utc>, hub_zone: &Zone) -> Arc<HashMap<i64, db::NodeSla>> {
+    static REBUILD_LOCK: Mutex<()> = Mutex::new(());
+    let now_sec = now.timestamp();
+    cached_summary(
+        app,
+        &REBUILD_LOCK,
+        |cache| (cache.at_sec != 0 && (0..60).contains(&(now_sec - cache.at_sec))).then(|| cache.by_node.clone()),
+        || app.db.sla_summary(now, hub_zone).unwrap_or_default(),
+        |cache, data| {
+            cache.at_sec = now_sec;
+            cache.by_node = data;
+        },
+    )
+}
+
+fn cached_diag(app: &App, now_sec: i64) -> Arc<HashMap<i64, db::ProbeDiagSummary>> {
     static DIAG_LOCK: Mutex<()> = Mutex::new(());
-    if let Ok(cache) = app.sla_cache.read() {
-        if cache.diag_at_sec != 0 && (0..15).contains(&(now_sec - cache.diag_at_sec)) {
-            return cache.diag_by_node.clone();
-        }
-    }
-    let _guard = lock_sync(&DIAG_LOCK);
-    if let Ok(cache) = app.sla_cache.read() {
-        if cache.diag_at_sec != 0 && (0..15).contains(&(now_sec - cache.diag_at_sec)) {
-            return cache.diag_by_node.clone();
-        }
-    }
-    let fresh = app.db.probe_diag_summary(now_sec).unwrap_or_default();
-    if let Ok(mut cache) = app.sla_cache.write() {
-        cache.diag_at_sec = now_sec;
-        cache.diag_by_node = fresh.clone();
-    }
-    fresh
+    cached_summary(
+        app,
+        &DIAG_LOCK,
+        |cache| (cache.diag_at_sec != 0 && (0..15).contains(&(now_sec - cache.diag_at_sec))).then(|| cache.diag_by_node.clone()),
+        || app.db.probe_diag_summary(now_sec).unwrap_or_default(),
+        |cache, data| {
+            cache.diag_at_sec = now_sec;
+            cache.diag_by_node = data;
+        },
+    )
 }
 
 fn render_filtered_views<T>(
@@ -370,7 +369,7 @@ fn render_filtered_views<T>(
     let now = Utc::now();
     let sla_map = cached_sla(app, now, &hub_zone);
     let diag_map = cached_diag(app, now.timestamp());
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     let zero_traffic = Traffic::default();
     let views: Vec<_> = nodes
         .iter()
@@ -407,32 +406,29 @@ pub(crate) fn with_scoped_nodes<T>(
     render_filtered_views(app, false, |n| meta.allows_group(&n.group), visit)
 }
 
-pub(crate) fn read_snapshot(app: &App) -> RwLockReadGuard<'_, [Frame; 2]> {
-    match app.snapshot.try_read() {
+fn snapshot_lock<G>(
+    attempt: std::sync::TryLockResult<G>,
+    acquire: impl FnOnce() -> std::sync::LockResult<G>,
+) -> G {
+    match attempt {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(err)) => err.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            let acquire = || app.snapshot.read().unwrap_or_else(|e| e.into_inner());
+            let wait = || acquire().unwrap_or_else(|e| e.into_inner());
             match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
-                _ => acquire(),
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
+                _ => wait(),
             }
         }
     }
 }
 
+pub(crate) fn read_snapshot(app: &App) -> RwLockReadGuard<'_, [Frame; 2]> {
+    snapshot_lock(app.snapshot.try_read(), || app.snapshot.read())
+}
+
 pub(crate) fn write_snapshot(app: &App) -> RwLockWriteGuard<'_, [Frame; 2]> {
-    match app.snapshot.try_write() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(err)) => err.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let acquire = || app.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
-                _ => acquire(),
-            }
-        }
-    }
+    snapshot_lock(app.snapshot.try_write(), || app.snapshot.write())
 }
 
 pub(crate) fn invalidate_snapshot(app: &App) {
@@ -468,43 +464,38 @@ fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
     enc.finish().ok().map(Into::into)
 }
 
-pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) -> Frame {
+fn encode_snapshot(admin: bool, nodes: &[NodeView<'_>]) -> Utf8Bytes {
     #[derive(Serialize)]
     struct Envelope<'a, 'b> {
         admin: bool,
         nodes: &'a [NodeView<'b>],
     }
+    serde_json::to_string(&Envelope { admin, nodes }).unwrap_or_default().into()
+}
 
+pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) -> Frame {
     let cache_key = scoped_cache_key(meta);
     let now_ms = Utc::now().timestamp_millis();
-    let is_fresh = |frame: &Frame| now_ms >= frame.at && now_ms - frame.at < SNAPSHOT_TTL_MS;
 
     {
         let map = app.scoped_frames.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = map.get(&cache_key).filter(|f| is_fresh(f) && (!want_gzip || f.gzip.is_some())) {
+        if let Some(hit) = map.get(&cache_key).filter(|f| f.ready(now_ms, want_gzip)) {
             return hit.clone();
         }
     }
 
     let mut map = app.scoped_frames.write().unwrap_or_else(|e| e.into_inner());
     if map.len() >= 64 && !map.contains_key(&cache_key) {
-        map.retain(|_, f| is_fresh(f));
+        map.retain(|_, f| f.fresh(now_ms));
         if map.len() >= 64 {
             map.clear();
         }
     }
     let slot = map.entry(cache_key).or_default();
-    if !is_fresh(slot) || slot.json.is_empty() {
-        let rendered = with_scoped_nodes(app, meta, |views| {
-            serde_json::to_string(&Envelope { admin: false, nodes: views }).unwrap_or_default()
-        })
-        .unwrap_or_else(|_| r#"{"admin":false,"nodes":[]}"#.to_owned());
-        *slot = Frame {
-            at: now_ms,
-            json: rendered.into(),
-            gzip: None,
-            delta: None,
-        };
+    if !slot.fresh(now_ms) || slot.json.is_empty() {
+        let json = with_scoped_nodes(app, meta, |views| encode_snapshot(false, views))
+            .unwrap_or_else(|_| encode_snapshot(false, &[]));
+        *slot = Frame { at: now_ms, json, ..Frame::default() };
     }
     if want_gzip && slot.gzip.is_none() {
         slot.gzip = gzip_bytes(slot.json.as_bytes());
@@ -519,44 +510,28 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
     {
         let cache = read_snapshot(app);
         let frame = &cache[idx];
-        let fresh = (0..SNAPSHOT_TTL_MS).contains(&now_ms.saturating_sub(frame.at));
-        if fresh && (!want_gzip || frame.gzip.is_some()) {
+        if frame.ready(now_ms, want_gzip) {
             return project(frame);
         }
     }
     let _build_guard = lock_sync(&BUILD_LOCKS[idx]);
-    let mut resolved: Option<Frame> = None;
-    for attempt in 0..2 {
+    let mut retried = false;
+    loop {
         let gen_mark = SNAPSHOT_GEN.load(Ordering::Acquire);
         let now_ms = Utc::now().timestamp_millis();
         let reuse_json = {
             let cache = read_snapshot(app);
             let frame = &cache[idx];
-            let fresh = (0..SNAPSHOT_TTL_MS).contains(&now_ms.saturating_sub(frame.at));
-            if fresh && (!want_gzip || frame.gzip.is_some()) {
-                resolved = Some(frame.clone());
-                break;
+            if frame.ready(now_ms, want_gzip) {
+                return project(frame);
             }
-            if fresh { Some(frame.json.clone()) } else { None }
+            frame.fresh(now_ms).then(|| frame.json.clone())
         };
         let rebuilt = reuse_json.is_none();
-        let json: Utf8Bytes = match reuse_json {
-            Some(existing) => existing,
-            None => {
-                #[derive(Serialize)]
-                struct Envelope<'a, 'b> {
-                    admin: bool,
-                    nodes: &'a [NodeView<'b>],
-                }
-                let encode = |views: &[NodeView<'_>]| {
-                    serde_json::to_string(&Envelope { admin: full, nodes: views })
-                };
-                with_visible_nodes(app, full, encode)
-                    .unwrap_or_else(|_| encode(&[]))
-                    .unwrap_or_default()
-                    .into()
-            }
-        };
+        let json = reuse_json.unwrap_or_else(|| {
+            with_visible_nodes(app, full, |views| encode_snapshot(full, views))
+                .unwrap_or_else(|_| encode_snapshot(full, &[]))
+        });
         let gzip = if want_gzip { gzip_bytes(json.as_bytes()) } else { None };
         let mut cache = write_snapshot(app);
         if SNAPSHOT_GEN.load(Ordering::Acquire) == gen_mark {
@@ -568,15 +543,16 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
             } else if gzip.is_some() {
                 slot.gzip = gzip;
             }
-            resolved = Some(slot.clone());
-            break;
+            return project(slot);
         }
+        // Retry once after invalidation. A second race can serve the caller
+        // directly but must not publish the superseded frame.
         drop(cache);
-        if attempt == 1 {
-            resolved = Some(Frame { at: 0, json, gzip, delta: None });
+        if retried {
+            return project(&Frame { json, gzip, ..Frame::default() });
         }
+        retried = true;
     }
-    project(&resolved.unwrap_or_default())
 }
 
 pub(crate) fn live_snapshot(app: &App, full: bool) -> Utf8Bytes {
@@ -591,8 +567,8 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     let authed_now = viewer.is_some();
     let (role, username, allowed_groups) = match &viewer {
-        Some(ViewerUser(meta)) => (meta.role.clone(), meta.username.clone(), meta.allowed_groups_list()),
-        None => (String::new(), String::new(), Vec::new()),
+        Some(ViewerUser(meta)) => (meta.role.as_str(), meta.username.as_str(), meta.allowed_groups_list()),
+        None => ("", "", Vec::new()),
     };
     let github = crate::auth::github_enabled(&app);
     let payload = Json(json!({
@@ -615,24 +591,25 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    let viewer = ViewerUser::from_headers(&app, &headers);
-    if let Some(ViewerUser(meta)) = &viewer {
-        if meta.role != "admin" {
-            return (
-                [
-                    (header::CONTENT_TYPE, "application/json"),
-                    (header::CACHE_CONTROL, "no-store, no-transform"),
-                ],
-                Bytes::from(scoped_snapshot(&app, meta, false).json),
-            )
-                .into_response();
-        }
+    if let Some(ViewerUser(meta)) = ViewerUser::from_headers(&app, &headers) {
+        let json = if meta.role == "admin" {
+            live_snapshot(&app, true)
+        } else {
+            scoped_snapshot(&app, &meta, false).json
+        };
+        return (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store, no-transform"),
+            ],
+            Bytes::from(json),
+        )
+            .into_response();
     }
-    let full = viewer.is_some();
-    if !full && !app.public_page() {
+    if !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    if !full && accepts(&headers, "gzip") {
+    if accepts(&headers, "gzip") {
         return with_public_cors((
             [
                 (header::CONTENT_TYPE, "application/json"),
@@ -642,18 +619,10 @@ pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
             live_gzip_for(&app, false),
         ));
     }
-    let mut resp = (
+    with_public_cors((
         [(header::CONTENT_TYPE, "application/json")],
-        Bytes::from(live_snapshot(&app, full)),
-    )
-        .into_response();
-    if full {
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-transform"));
-        resp
-    } else {
-        with_public_cors(resp)
-    }
+        Bytes::from(live_snapshot(&app, false)),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -682,6 +651,25 @@ fn compute_span(hours: i64, points: Option<i64>, now: i64) -> db::Span {
     }
 }
 
+// Keep the permit through serialization. Large histories should neither block
+// the async worker nor be converted into a second tree of JSON values.
+async fn history_query(
+    public_cors: bool,
+    query: impl FnOnce(i64) -> anyhow::Result<Value> + Send + 'static,
+) -> Response {
+    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
+        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
+    };
+    let now = Utc::now().timestamp();
+    let task = tokio::task::spawn_blocking(move || query(now).map(|data| Json(data).into_response()));
+    let resp = match task.await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => fail(err),
+        Err(err) => fail(err),
+    };
+    if public_cors { with_public_cors(resp) } else { resp }
+}
+
 pub async fn metrics(
     State(app): State<Shared>,
     headers: HeaderMap,
@@ -692,48 +680,35 @@ pub async fn metrics(
     if !can_read_node(&app, viewer.as_ref(), id) {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    let is_authed = viewer.is_some();
-    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
-    };
-    let hours = window.hours.clamp(1, app.db.retention_days() * 24);
-    let span = compute_span(hours, window.points, Utc::now().timestamp());
-    let include_metrics = window.series.as_deref().is_none_or(|s| s == "metrics");
-    let include_ping = window.series.as_deref().is_none_or(|s| s == "ping");
-
-    let task = tokio::task::spawn_blocking(move || {
-        let probes = if include_ping {
-            app.db.ping_task_names(id).unwrap_or_else(|_| json!({}))
+    history_query(viewer.is_none(), move |now| {
+        let hours = window.hours.clamp(1, app.db.retention_days() * 24);
+        let span = compute_span(hours, window.points, now);
+        let include_metrics = window.series.as_deref().is_none_or(|s| s == "metrics");
+        let include_ping = window.series.as_deref().is_none_or(|s| s == "ping");
+        let (probes, probe_meta) = if include_ping {
+            (
+                app.db.ping_task_names(id).unwrap_or_else(|_| json!({})),
+                app.db.ping_task_meta(id).unwrap_or_else(|_| json!({})),
+            )
         } else {
-            json!({})
+            (json!({}), json!({}))
         };
-        let probe_meta = if include_ping {
-            app.db.ping_task_meta(id).unwrap_or_else(|_| json!({}))
-        } else {
-            json!({})
-        };
-        let metrics_rows = if include_metrics { app.db.metrics(id, span)? } else { Vec::new() };
-        let (ping_rows, loss) = if include_ping {
+        let metrics = if include_metrics { app.db.metrics(id, span)? } else { Vec::new() };
+        let (ping, loss) = if include_ping {
             app.db.ping_records(id, span)?
         } else {
             (Vec::new(), json!({}))
         };
-        anyhow::Ok(json!({
-            "metrics": metrics_rows,
-            "ping": ping_rows,
-            "probes": probes,
-            "probe_meta": probe_meta,
-            "loss": loss,
-            "step": span.step,
-        }))
+        Ok(Value::Object([
+            ("metrics".into(), Value::Array(metrics)),
+            ("ping".into(), Value::Array(ping)),
+            ("probes".into(), probes),
+            ("probe_meta".into(), probe_meta),
+            ("loss".into(), loss),
+            ("step".into(), span.step.into()),
+        ].into_iter().collect()))
     })
-    .await;
-
-    let resp = match task.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(payload) => Json(payload).into_response(),
-        Err(err) => fail(err),
-    };
-    if is_authed { resp } else { with_public_cors(resp) }
+    .await
 }
 
 #[derive(Deserialize)]
@@ -751,37 +726,7 @@ pub async fn latency_matrix(
     headers: HeaderMap,
     Query(window): Query<MatrixWindow>,
 ) -> Response {
-    let viewer = ViewerUser::from_headers(&app, &headers);
-    if viewer.is_none() && !app.public_page() {
-        return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
-    }
-    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
-    };
-    let hours = window.hours.clamp(1, app.db.retention_days() * 24);
-    let now_ts = Utc::now().timestamp();
-
-    let task = tokio::task::spawn_blocking(move || match viewer {
-        Some(ViewerUser(meta)) if meta.role == "admin" => app.db.latency_matrix(hours, true, now_ts),
-        Some(ViewerUser(meta)) => {
-            let allowed: HashSet<i64> = app
-                .db
-                .nodes()?
-                .into_iter()
-                .filter(|n| meta.allows_group(&n.group))
-                .map(|n| n.id)
-                .collect();
-            app.db.latency_matrix_filtered(hours, false, now_ts, Some(&allowed))
-        }
-        None => app.db.latency_matrix(hours, false, now_ts),
-    })
-    .await;
-
-    let resp = match task.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(payload) => Json(payload).into_response(),
-        Err(err) => fail(err),
-    };
-    with_public_cors(resp)
+    probe_response(app, headers, ProbeQuery::Matrix(window.hours)).await
 }
 
 #[derive(Deserialize)]
@@ -799,37 +744,43 @@ pub async fn focus_probes(
     headers: HeaderMap,
     Query(query): Query<FocusProbesQuery>,
 ) -> Response {
+    probe_response(app, headers, ProbeQuery::Focus(query.limit)).await
+}
+
+enum ProbeQuery {
+    Matrix(i64),
+    Focus(usize),
+}
+
+async fn probe_response(app: Shared, headers: HeaderMap, query: ProbeQuery) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    let is_authed = viewer.is_some();
-    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
-    };
-    let limit = query.limit.clamp(12, 60);
-
-    let task = tokio::task::spawn_blocking(move || match viewer {
-        Some(ViewerUser(meta)) if meta.role == "admin" => app.db.focus_probes(true, limit, None),
-        Some(ViewerUser(meta)) => {
-            let allowed: HashSet<i64> = app
-                .db
-                .nodes()?
-                .into_iter()
-                .filter(|n| meta.allows_group(&n.group))
-                .map(|n| n.id)
-                .collect();
-            app.db.focus_probes(false, limit, Some(&allowed))
+    // The matrix has always sent CORS headers, including authenticated reads.
+    let public_cors = viewer.is_none() || matches!(query, ProbeQuery::Matrix(_));
+    history_query(public_cors, move |now| {
+        // Some(empty) must stay distinct from None (public-only).
+        let (full, allowed): (bool, Option<HashSet<i64>>) = match viewer {
+            Some(ViewerUser(meta)) if meta.role == "admin" => (true, None),
+            Some(ViewerUser(meta)) => {
+                let ids = app.db.nodes()?.into_iter()
+                    .filter(|node| meta.allows_group(&node.group))
+                    .map(|node| node.id)
+                    .collect();
+                (false, Some(ids))
+            }
+            None => (false, None),
+        };
+        match query {
+            ProbeQuery::Matrix(hours) => {
+                let hours = hours.clamp(1, app.db.retention_days() * 24);
+                app.db.latency_matrix_filtered(hours, full, now, allowed.as_ref())
+            }
+            ProbeQuery::Focus(limit) => app.db.focus_probes(full, limit.clamp(12, 60), allowed.as_ref()),
         }
-        None => app.db.focus_probes(false, limit, None),
     })
-    .await;
-
-    let resp = match task.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(payload) => Json(payload).into_response(),
-        Err(err) => fail(err),
-    };
-    if is_authed { resp } else { with_public_cors(resp) }
+    .await
 }
 
 const FX_LIVE_TTL_SECS: i64 = 12 * 3_600;
@@ -968,4 +919,57 @@ pub async fn fx_rates(State(app): State<Shared>, headers: HeaderMap) -> Response
     guard.source = "fallback".to_owned();
     guard.rates = rates.clone();
     fx_response(now_ts, "fallback", &rates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_preserve_admin_order_and_public_hardware_filter() {
+        let report = serde_json::from_value(json!({
+            "iface": "eth1", "containers_running": 2, "ssh_status": "file"
+        })).unwrap();
+        let traffic = Traffic { total_rx: 1, total_tx: 2, month_rx: 3, month_tx: 4, ..Traffic::default() };
+        let render = |full, strip_hardware| {
+            serde_json::to_string(&MetricsView { report: &report, traffic: &traffic, full, strip_hardware }).unwrap()
+        };
+        assert_eq!(render(true, false),
+            r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#);
+        assert_eq!(render(false, false),
+            r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#);
+        assert_eq!(render(false, true), r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#);
+    }
+
+    #[test]
+    fn address_preview_ignores_only_the_current_family_pin() {
+        let mut node = Node {
+            ipv4: "10.0.0.1".into(), ipv6: "fd00::1".into(),
+            ipv4_pin: "192.0.2.1".into(), ipv6_pin: "2001:db8::1".into(),
+            ..Node::default()
+        };
+        let (selected, v4, v6) = node_addresses(&node);
+        assert_eq!((selected[0].address, selected[1].address), ("192.0.2.1", "2001:db8::1"));
+        assert_eq!((v4, v6), ("", ""));
+        node.ipv6_pin.clear();
+        assert_eq!(node_addresses(&node).1, "10.0.0.1");
+        node.ip_other = "192.0.2.2".into();
+        assert_eq!(node_addresses(&node).1, "192.0.2.2");
+        node.ipv4.clear();
+        assert_eq!(node_addresses(&node).1, "");
+    }
+
+    #[test]
+    fn summary_hits_share_maps_until_their_independent_deadlines() {
+        let app = App::for_test(db::Db::open(":memory:").unwrap());
+        let now = Utc::now();
+        let zone = app.db.hub_zone();
+        let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);
+        let diag = |seconds| cached_diag(&app, now.timestamp() + seconds);
+        let (first_sla, first_diag) = (sla(0), diag(0));
+        assert!(Arc::ptr_eq(&first_diag, &diag(14)));
+        assert!(!Arc::ptr_eq(&first_diag, &diag(15)));
+        assert!(Arc::ptr_eq(&first_sla, &sla(59)));
+        assert!(!Arc::ptr_eq(&first_sla, &sla(60)));
+    }
 }

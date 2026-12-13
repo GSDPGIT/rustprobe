@@ -26,6 +26,8 @@ const DEADBAND_PCT: i64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Gauge { Cpu, Mem, Disk, Loss }
 
+const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
+
 #[derive(Debug, Default, Clone)]
 struct Latch { streak: u8, active: bool }
 
@@ -111,11 +113,13 @@ fn required_sweeps(mins: i64) -> u8 {
     }
 }
 
+type Rows<'a> = Vec<(&'a str, &'a str, String)>;
+
 fn pack_note(
     event: &'static str,
     icon: &str,
     suffix: &str,
-    entries: Vec<(&str, &str, String)>,
+    entries: Rows<'_>,
 ) -> Option<Note> {
     let (title, message) = match entries.as_slice() {
         [] => return None,
@@ -233,9 +237,7 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
     let online_set: HashSet<i64> = app
-        .agents
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .agents()
         .keys()
         .copied()
         .collect();
@@ -403,15 +405,6 @@ fn format_gb(bytes: i64, base: u32) -> String {
     format!("{:.2} GB", bytes as f64 / f64::from(base).powi(3))
 }
 
-fn pass_cooldown(map: &mut HashMap<(i64, String), i64>, node_id: i64, key: String, now: i64) -> bool {
-    let k = (node_id, key);
-    if map.get(&k).is_some_and(|&prev| now >= prev && now - prev < ITEM_COOLDOWN_SECS) {
-        return false;
-    }
-    map.insert(k, now);
-    true
-}
-
 fn container_unhealthy(c: &ContainerInfo) -> bool {
     let st = c.state.trim().to_ascii_lowercase();
     if st == "dead" || c.status.to_ascii_lowercase().contains("unhealthy") {
@@ -453,9 +446,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     let allowed = load_allowed_groups(app);
 
     let reports: HashMap<i64, Option<Report>> = app
-        .agents
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .agents()
         .iter()
         .map(|(&id, a)| (id, a.metrics.clone()))
         .collect();
@@ -615,6 +606,105 @@ fn sweep_traffic(
     Ok(())
 }
 
+#[derive(Default)]
+struct Changes<'a> {
+    alerts: Rows<'a>,
+    recoveries: Rows<'a>,
+}
+
+impl<'a> Changes<'a> {
+    fn record(&mut self, node: &'a Node, failed: bool, message: String) {
+        let rows = if failed { &mut self.alerts } else { &mut self.recoveries };
+        rows.push((&node.name, &node.group, message));
+    }
+
+    fn append_to(
+        self,
+        notes: &mut Vec<Note>,
+        (event, icon, title): (&'static str, &str, &str),
+        (recovery, restored): (&'static str, &str),
+    ) {
+        notes.extend(pack_note(event, icon, title, self.alerts));
+        notes.extend(pack_note(recovery, "🟢", restored, self.recoveries));
+    }
+}
+
+struct Threshold<'a> {
+    gauge: Gauge,
+    limit: i64,
+    required: u8,
+    changes: Changes<'a>,
+}
+
+impl<'a> Threshold<'a> {
+    fn new(gauge: Gauge, limit: i64, required: u8) -> Self {
+        Self { gauge, limit, required, changes: Changes::default() }
+    }
+
+    fn sample(&mut self, st: &mut WatchState, node: &'a Node, pct: f64, source: Option<&str>) {
+        let latch = st.latches.entry((node.id, self.gauge)).or_default();
+        let Some(high) = latch.feed(pct, self.limit, self.required) else {
+            return;
+        };
+        let detail = match (self.gauge, source, high) {
+            (Gauge::Disk, Some(mount), true) => format!("分区 {mount} 已用 {pct:.1}%"),
+            (Gauge::Loss, Some(probe), _) => format!("{probe} 丢包 {pct:.1}%"),
+            _ => format!("当前 {pct:.1}%"),
+        };
+        let message = if high { format!("{detail}（阈值 {}%）", self.limit) } else { detail };
+        self.changes.record(node, high, message);
+    }
+}
+
+fn used_pct(rep: &Report, used: &str, total: &str, fallback: i64) -> Option<f64> {
+    let used = rep.figure(used)?.as_f64()?;
+    let total = rep.figure(total).and_then(serde_json::Number::as_f64).unwrap_or(fallback as f64);
+    (total > 0.0).then(|| used * 100.0 / total)
+}
+
+fn disk_usage(rep: &Report, fallback: i64, limit: i64) -> Option<(f64, Option<&str>)> {
+    let mut worst = used_pct(rep, "disk_used", "disk_total", fallback).map(|pct| (pct, None));
+    for mount in rep.disks().into_iter().flatten().filter(|m| m.total > 0) {
+        let pct = mount.used as f64 * 100.0 / mount.total as f64;
+        // On a threshold breach prefer a named mount over a tied aggregate.
+        if worst.is_none_or(|(cur, name)| {
+            pct > cur || (name.is_none() && pct >= limit as f64 && (pct - cur).abs() < 1e-6)
+        }) {
+            worst = Some((pct, Some(mount.mount.as_str())));
+        }
+    }
+    worst
+}
+
+struct ItemSweep<'a> {
+    node_id: i64,
+    now: i64,
+    cooldowns: &'a mut HashMap<(i64, String), i64>,
+}
+
+impl ItemSweep<'_> {
+    // Record even a suppressed failure. Recovery is independent of cooldown,
+    // and a continuing failure must not re-fire when the cooldown expires.
+    fn transition(&mut self, active: &mut HashSet<String>, kind: &str, key: &str, failed: bool) -> Option<bool> {
+        if !failed {
+            return active.remove(key).then_some(false);
+        }
+        if active.contains(key) {
+            return None;
+        }
+        active.insert(key.to_owned());
+        let item = (self.node_id, format!("{kind}:{key}"));
+        // run_sweep prunes expired and future timestamps before checking items.
+        match self.cooldowns.entry(item) {
+            std::collections::hash_map::Entry::Occupied(_) => None,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(self.now);
+                Some(true)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sweep_metrics_and_health(
     app: &App,
@@ -648,28 +738,37 @@ fn sweep_metrics_and_health(
     if cert_lim <= 0 {
         st.cert_days_sent.clear();
     }
-    if !on_container {
-        st.containers_bad.clear();
-    }
-    if !on_smart {
-        st.smart_bad.clear();
-    }
-    if !on_service {
-        st.services_down.clear();
+    for (enabled, active) in [
+        (on_container, &mut st.containers_bad),
+        (on_smart, &mut st.smart_bad),
+        (on_service, &mut st.services_down),
+        (on_homelab, &mut st.homelab_bad),
+    ] {
+        if !enabled {
+            active.clear();
+        }
     }
     if !on_oom {
         st.oom_baseline.clear();
-    }
-    if !on_homelab {
-        st.homelab_bad.clear();
     }
     if !armed {
         return;
     }
 
+    let mut cpu = Threshold::new(Gauge::Cpu, cpu_lim, metric_req);
+    let mut mem = Threshold::new(Gauge::Mem, mem_lim, metric_req);
+    let mut disk = Threshold::new(Gauge::Disk, disk_lim, metric_req);
+    let mut loss = Threshold::new(Gauge::Loss, loss_lim, loss_req);
+    let mut loss_nodes = Vec::new();
+    let mut containers = Vec::new();
+    let mut smart = Vec::new();
+    let mut services = Changes::default();
+    let mut oom = Vec::new();
+    let mut homelab = Changes::default();
+
     for node in nodes {
         if !node.notify || !matches_group_filter(allowed, &node.group) {
-            for g in [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss] {
+            for g in GAUGES {
                 st.latches.remove(&(node.id, g));
             }
             st.containers_bad.remove(&node.id);
@@ -677,339 +776,199 @@ fn sweep_metrics_and_health(
             st.services_down.remove(&node.id);
             st.oom_baseline.remove(&node.id);
             st.homelab_bad.remove(&node.id);
-        } else if !reports.contains_key(&node.id) || node.mute_until > now {
-            for g in [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss] {
+            continue;
+        }
+        let Some(report) = reports.get(&node.id).filter(|_| node.mute_until <= now) else {
+            for g in GAUGES {
                 if let Some(latch) = st.latches.get_mut(&(node.id, g)) {
                     latch.streak = 0;
                 }
             }
-        }
-    }
-
-    let (mut cpu_hi, mut cpu_ok) = (Vec::new(), Vec::new());
-    let (mut mem_hi, mut mem_ok) = (Vec::new(), Vec::new());
-    let (mut disk_hi, mut disk_ok) = (Vec::new(), Vec::new());
-    let (mut loss_hi, mut loss_ok) = (Vec::new(), Vec::new());
-    let (mut c_bad, mut s_bad, mut oom_bad) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut svc_bad, mut svc_ok) = (Vec::new(), Vec::new());
-    let (mut hl_bad, mut hl_ok) = (Vec::new(), Vec::new());
-
-    for node in nodes
-        .iter()
-        .filter(|n| n.notify && n.mute_until <= now && matches_group_filter(allowed, &n.group))
-    {
-        let Some(Some(rep)) = reports.get(&node.id) else {
             continue;
         };
-        let grp = node.group.as_str();
+        // Ping results can arrive before a connected agent's first metrics report.
+        if loss_lim > 0 {
+            loss_nodes.push(node);
+        }
+        let Some(rep) = report else { continue };
+        let name = node.name.as_str();
+        let group = node.group.as_str();
 
         if cpu_lim > 0 {
             if let Some(pct) = rep.figure("cpu").and_then(serde_json::Number::as_f64) {
-                match st.latches.entry((node.id, Gauge::Cpu)).or_default().feed(pct, cpu_lim, metric_req) {
-                    Some(true) => cpu_hi.push((node.name.as_str(), grp, format!("当前 {pct:.1}%（阈值 {cpu_lim}%）"))),
-                    Some(false) => cpu_ok.push((node.name.as_str(), grp, format!("当前 {pct:.1}%"))),
-                    None => {}
-                }
+                cpu.sample(st, node, pct, None);
             }
         }
-
         if mem_lim > 0 {
-            let used = rep.figure("mem_used").and_then(serde_json::Number::as_f64);
-            let total = rep
-                .figure("mem_total")
-                .and_then(serde_json::Number::as_f64)
-                .or_else(|| (node.mem_total > 0).then_some(node.mem_total as f64));
-            if let (Some(u), Some(t)) = (used, total.filter(|&v| v > 0.0)) {
-                let pct = u * 100.0 / t;
-                match st.latches.entry((node.id, Gauge::Mem)).or_default().feed(pct, mem_lim, metric_req) {
-                    Some(true) => mem_hi.push((node.name.as_str(), grp, format!("当前 {pct:.1}%（阈值 {mem_lim}%）"))),
-                    Some(false) => mem_ok.push((node.name.as_str(), grp, format!("当前 {pct:.1}%"))),
-                    None => {}
-                }
+            if let Some(pct) = used_pct(rep, "mem_used", "mem_total", node.mem_total) {
+                mem.sample(st, node, pct, None);
             }
         }
-
         if disk_lim > 0 {
-            let mut worst: Option<(f64, Option<&str>)> = None;
-            let used = rep.figure("disk_used").and_then(serde_json::Number::as_f64);
-            let total = rep
-                .figure("disk_total")
-                .and_then(serde_json::Number::as_f64)
-                .or_else(|| (node.disk_total > 0).then_some(node.disk_total as f64));
-            if let (Some(u), Some(t)) = (used, total.filter(|&v| v > 0.0)) {
-                worst = Some((u * 100.0 / t, None));
-            }
-            for mount in rep.disks().into_iter().flatten() {
-                if mount.total > 0 {
-                    let p = mount.used as f64 * 100.0 / mount.total as f64;
-                    if worst.is_none_or(|(cur, m)| {
-                        p > cur || (m.is_none() && p >= disk_lim as f64 && (p - cur).abs() < 1e-6)
-                    }) {
-                        worst = Some((p, Some(mount.mount.as_str())));
-                    }
-                }
-            }
-            if let Some((pct, mount)) = worst {
-                match st.latches.entry((node.id, Gauge::Disk)).or_default().feed(pct, disk_lim, metric_req) {
-                    Some(true) => {
-                        let msg = match mount {
-                            Some(m) => format!("分区 {m} 已用 {pct:.1}%（阈值 {disk_lim}%）"),
-                            None => format!("当前 {pct:.1}%（阈值 {disk_lim}%）"),
-                        };
-                        disk_hi.push((node.name.as_str(), grp, msg));
-                    }
-                    Some(false) => disk_ok.push((node.name.as_str(), grp, format!("当前 {pct:.1}%"))),
-                    None => {}
-                }
+            if let Some((pct, mount)) = disk_usage(rep, node.disk_total, disk_lim) {
+                disk.sample(st, node, pct, mount);
             }
         }
 
-        if on_container {
-            if let Some(list) = rep.containers() {
-                let mut cur_bad = HashSet::new();
-                let seen = st.containers_bad.entry(node.id).or_default();
-                for c in list {
-                    if !c.name.is_empty() && container_unhealthy(c) {
-                        cur_bad.insert(c.name.clone());
-                        if seen.insert(c.name.clone())
-                            && pass_cooldown(&mut st.cooldowns, node.id, format!("c:{}", c.name), now)
-                        {
-                            let msg = if c.status.is_empty() {
-                                format!("容器 {} 异常（{}）", c.name, c.state)
-                            } else {
-                                format!("容器 {} 异常（{} · {}）", c.name, c.state, c.status)
-                            };
-                            c_bad.push((node.name.as_str(), grp, msg));
-                        }
-                    }
-                }
-                seen.retain(|n| cur_bad.contains(n));
-            }
-        }
-
-        if on_smart {
-            if let Some(list) = rep.smart() {
-                let mut cur_bad = HashSet::new();
-                let seen = st.smart_bad.entry(node.id).or_default();
-                for d in list {
-                    if !d.device.is_empty() {
-                        if let Some(msg) = diagnose_smart(d) {
-                            cur_bad.insert(d.device.clone());
-                            if seen.insert(d.device.clone()) {
-                                s_bad.push((node.name.as_str(), grp, msg));
-                            }
-                        }
-                    }
-                }
-                seen.retain(|dev| cur_bad.contains(dev));
-            }
-        }
-
-        if on_service {
-            if let Some(list) = rep.services() {
-                let mut cur_down = HashSet::new();
-                let mut reported = HashSet::new();
-                let down = st.services_down.entry(node.id).or_default();
-                for svc in list {
-                    let key = if svc.target.is_empty() {
-                        svc.name.clone()
+        let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
+        if let Some(list) = rep.containers().filter(|_| on_container) {
+            let seen = st.containers_bad.entry(node.id).or_default();
+            let mut current = HashSet::new();
+            for c in list.iter().filter(|c| !c.name.is_empty() && container_unhealthy(c)) {
+                current.insert(c.name.as_str());
+                if items.transition(seen, "c", &c.name, true).is_some() {
+                    let msg = if c.status.is_empty() {
+                        format!("容器 {} 异常（{}）", c.name, c.state)
                     } else {
-                        svc.target.clone()
+                        format!("容器 {} 异常（{} · {}）", c.name, c.state, c.status)
                     };
-                    if key.is_empty() {
-                        continue;
-                    }
-                    reported.insert(key.clone());
-                    let lbl = if svc.name.is_empty() {
-                        key.clone()
-                    } else if svc.kind.is_empty() {
-                        svc.name.clone()
-                    } else {
-                        format!("{} ({})", svc.name, svc.kind)
-                    };
-                    if !svc.ok {
-                        cur_down.insert(key.clone());
-                        if down.insert(key.clone())
-                            && pass_cooldown(&mut st.cooldowns, node.id, format!("s:{key}"), now)
-                        {
-                            let msg = if svc.detail.is_empty() {
-                                format!("服务 {lbl} 异常停止")
-                            } else {
-                                format!("服务 {lbl} 异常（{}）", svc.detail)
-                            };
-                            svc_bad.push((node.name.as_str(), grp, msg));
-                        }
-                    } else if down.remove(&key) {
-                        svc_ok.push((node.name.as_str(), grp, format!("服务 {lbl} 已恢复正常")));
+                    containers.push((name, group, msg));
+                }
+            }
+            seen.retain(|key| current.contains(key.as_str()));
+        }
+
+        if let Some(list) = rep.smart().filter(|_| on_smart) {
+            let seen = st.smart_bad.entry(node.id).or_default();
+            let mut current = HashSet::new();
+            for d in list.iter().filter(|d| !d.device.is_empty()) {
+                if let Some(msg) = diagnose_smart(d) {
+                    current.insert(d.device.as_str());
+                    if seen.insert(d.device.clone()) {
+                        smart.push((name, group, msg));
                     }
                 }
-                down.retain(|k| cur_down.contains(k) && reported.contains(k));
             }
+            seen.retain(|key| current.contains(key.as_str()));
+        }
+
+        if let Some(list) = rep.services().filter(|_| on_service) {
+            let down = st.services_down.entry(node.id).or_default();
+            let mut current = HashSet::new();
+            for svc in list {
+                let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
+                if key.is_empty() {
+                    continue;
+                }
+                if !svc.ok {
+                    current.insert(key.as_str());
+                }
+                let Some(failed) = items.transition(down, "s", key, !svc.ok) else { continue };
+                let label = if svc.name.is_empty() {
+                    key.clone()
+                } else if svc.kind.is_empty() {
+                    svc.name.clone()
+                } else {
+                    format!("{} ({})", svc.name, svc.kind)
+                };
+                let msg = if !failed {
+                    format!("服务 {label} 已恢复正常")
+                } else if svc.detail.is_empty() {
+                    format!("服务 {label} 异常停止")
+                } else {
+                    format!("服务 {label} 异常（{}）", svc.detail)
+                };
+                services.record(node, failed, msg);
+            }
+            down.retain(|key| current.contains(key.as_str()));
         }
 
         if on_oom {
             if let Some(kills) = rep.figure("oom_kills").and_then(serde_json::Number::as_u64) {
                 // The interface digest following '/' is a traffic epoch, not a kernel reboot.
                 let epoch = rep.boot_id_str().unwrap_or_default();
-                let boot = epoch.split_once('/').map_or(epoch, |(boot, _)| boot).to_owned();
-                if let Some((prev_boot, prev_k)) = st.oom_baseline.get(&node.id) {
-                    if *prev_boot == boot && kills > *prev_k {
-                        oom_bad.push((
-                            node.name.as_str(),
-                            grp,
-                            format!(
-                                "新增 {} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）",
-                                kills - *prev_k
-                            ),
-                        ));
+                let boot = epoch.split_once('/').map_or(epoch, |(boot, _)| boot);
+                if let Some((prev_boot, prev)) = st.oom_baseline.insert(node.id, (boot.to_owned(), kills)) {
+                    if prev_boot == boot && kills > prev {
+                        let msg = format!("新增 {} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）", kills - prev);
+                        oom.push((name, group, msg));
                     }
                 }
-                st.oom_baseline.insert(node.id, (boot, kills));
             }
         }
 
         if on_homelab {
             let seen = st.homelab_bad.entry(node.id).or_default();
             if let Some(ups) = rep.ups() {
-                let on_batt = ups
-                    .status
-                    .split_whitespace()
+                let on_batt = ups.status.split_whitespace()
                     .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
-                if on_batt {
-                    if seen.insert("ups".to_owned())
-                        && pass_cooldown(&mut st.cooldowns, node.id, "h:ups".to_owned(), now)
-                    {
-                        hl_bad.push((
-                            node.name.as_str(),
-                            grp,
-                            format!(
-                                "UPS 切换电池供电/低电量（状态 {} · 电量 {:.0}%）",
-                                ups.status, ups.charge_pct
-                            ),
-                        ));
-                    }
-                } else if seen.remove("ups") {
-                    hl_ok.push((
-                        node.name.as_str(),
-                        grp,
-                        format!("UPS 市电已恢复（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct),
-                    ));
+                if let Some(failed) = items.transition(seen, "h", "ups", on_batt) {
+                    let action = if failed { "切换电池供电/低电量" } else { "市电已恢复" };
+                    let msg = format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct);
+                    homelab.record(node, failed, msg);
                 }
             }
-            if let Some(pools) = rep.zfs() {
-                for p in pools {
-                    if p.name.is_empty() {
-                        continue;
-                    }
-                    let key = format!("zfs:{}", p.name);
-                    if !p.health.eq_ignore_ascii_case("ONLINE") || p.errors > 0 {
-                        if seen.insert(key.clone())
-                            && pass_cooldown(&mut st.cooldowns, node.id, format!("h:{key}"), now)
-                        {
-                            hl_bad.push((
-                                node.name.as_str(),
-                                grp,
-                                format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", p.name, p.health, p.errors),
-                            ));
-                        }
-                    } else if seen.remove(&key) {
-                        hl_ok.push((node.name.as_str(), grp, format!("ZFS 存储池 {} 已恢复 ONLINE", p.name)));
-                    }
+            for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
+                let key = format!("zfs:{}", pool.name);
+                let bad = !pool.health.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
+                if let Some(failed) = items.transition(seen, "h", &key, bad) {
+                    let msg = if failed {
+                        format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors)
+                    } else {
+                        format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name)
+                    };
+                    homelab.record(node, failed, msg);
                 }
             }
         }
     }
 
     if loss_lim > 0 {
-        let eligible: Vec<&Node> = nodes
-            .iter()
-            .filter(|n| {
-                n.notify
-                    && n.mute_until <= now
-                    && matches_group_filter(allowed, &n.group)
-                    && reports.contains_key(&n.id)
-            })
-            .collect();
-        let ids: Vec<i64> = eligible.iter().map(|n| n.id).collect();
+        let ids: Vec<i64> = loss_nodes.iter().map(|n| n.id).collect();
         if let Ok(losses) = app.db.recent_ping_loss(&ids, now) {
-            for node in eligible {
+            for node in loss_nodes {
                 if let Some((probe, pct)) = losses.get(&node.id) {
-                    match st.latches.entry((node.id, Gauge::Loss)).or_default().feed(*pct, loss_lim, loss_req) {
-                        Some(true) => loss_hi.push((
-                            node.name.as_str(),
-                            node.group.as_str(),
-                            format!("{probe} 丢包 {pct:.1}%（阈值 {loss_lim}%）"),
-                        )),
-                        Some(false) => loss_ok.push((
-                            node.name.as_str(),
-                            node.group.as_str(),
-                            format!("{probe} 丢包 {pct:.1}%"),
-                        )),
-                        None => {}
-                    }
+                    loss.sample(st, node, *pct, Some(probe));
                 }
             }
         }
     }
 
-    notes.extend(pack_note("cpu", "🔥", "CPU 持续过高", cpu_hi));
-    notes.extend(pack_note("cpu_ok", "🟢", "CPU 已恢复", cpu_ok));
-    notes.extend(pack_note("mem", "⚠️", "内存占用过高", mem_hi));
-    notes.extend(pack_note("mem_ok", "🟢", "内存已恢复", mem_ok));
-    notes.extend(pack_note("disk", "💾", "磁盘空间告警", disk_hi));
-    notes.extend(pack_note("disk_ok", "🟢", "磁盘空间已恢复", disk_ok));
-    notes.extend(pack_note("loss", "📉", "探测丢包告警", loss_hi));
-    notes.extend(pack_note("loss_ok", "🟢", "探测丢包已恢复", loss_ok));
-    notes.extend(pack_note("container", "🐳", "容器异常退出", c_bad));
-    notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", s_bad));
-    notes.extend(pack_note("service", "🚨", "守护服务异常", svc_bad));
-    notes.extend(pack_note("service", "🟢", "守护服务已恢复", svc_ok));
-    notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom_bad));
-    notes.extend(pack_note("homelab", "🏠", "Homelab 宿主机告警", hl_bad));
-    notes.extend(pack_note("homelab_ok", "🟢", "Homelab 宿主机已恢复", hl_ok));
-
+    cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
+    mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
+    disk.changes.append_to(notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
+    loss.changes.append_to(notes, ("loss", "📉", "探测丢包告警"), ("loss_ok", "探测丢包已恢复"));
+    notes.extend(pack_note("container", "🐳", "容器异常退出", containers));
+    notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", smart));
+    services.append_to(notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
+    notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
+    homelab.append_to(notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
     if cert_lim > 0 {
-        if let Ok(tasks) = app.db.ping_tasks() {
-            let today = Utc
-                .timestamp_opt(now, 0)
-                .single()
-                .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
-            st.cert_days_sent.retain(|id, _| tasks.iter().any(|t| t.id == *id));
-            let mut certs = Vec::new();
-            for task in &tasks {
-                if task.kind != "http" {
-                    st.cert_days_sent.remove(&task.id);
-                    continue;
-                }
-                let Some(days) = task.last_cert_days else {
-                    continue;
-                };
-                if days > cert_lim {
-                    st.cert_days_sent.remove(&task.id);
-                    continue;
-                }
-                let expired = days <= 0;
-                if st
-                    .cert_days_sent
-                    .get(&task.id)
-                    .is_some_and(|&(d, prev_exp)| d == today && (prev_exp || !expired))
-                {
-                    continue;
-                }
-                st.cert_days_sent.insert(task.id, (today, expired));
-                let detail = if days < 0 {
-                    format!("证书已过期 {} 天", -days)
-                } else if days == 0 {
-                    "证书今天到期".to_owned()
-                } else {
-                    format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）")
-                };
-                certs.push((task.name.clone(), detail));
-            }
-            let refs: Vec<(&str, String)> = certs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
-            notes.extend(pack_simple("cert", "🔒", "SSL 证书即将到期", refs));
-        }
+        notes.extend(certificate_alert(app, st, now, cert_lim));
     }
+}
+
+fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) -> Option<Note> {
+    let tasks = app.db.ping_tasks().ok()?;
+    let today = Utc
+        .timestamp_opt(now, 0)
+        .single()
+        .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
+    let http = tasks.iter().filter(|task| task.kind == "http");
+    let ids: HashSet<_> = http.clone().map(|task| task.id).collect();
+    st.cert_days_sent.retain(|id, _| ids.contains(id));
+    let mut certs = Vec::new();
+    for task in http {
+        let Some(days) = task.last_cert_days else { continue };
+        if days > cert_lim {
+            st.cert_days_sent.remove(&task.id);
+            continue;
+        }
+        let expired = days <= 0;
+        if st.cert_days_sent.get(&task.id).is_some_and(|&(d, prev_exp)| d == today && (prev_exp || !expired)) {
+            continue;
+        }
+        st.cert_days_sent.insert(task.id, (today, expired));
+        let detail = if days < 0 {
+            format!("证书已过期 {} 天", -days)
+        } else if days == 0 {
+            "证书今天到期".to_owned()
+        } else {
+            format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）")
+        };
+        certs.push((task.name.as_str(), detail));
+    }
+    pack_simple("cert", "🔒", "SSL 证书即将到期", certs)
 }
 
 #[cfg(test)]
@@ -1032,7 +991,7 @@ mod tests {
                 let rep: crate::agent_ws::Report = serde_json::from_value(json!({
                     "boot_id": boot, "cpu": 5.0, "oom_kills": kills
                 })).unwrap();
-                app.agents.write().unwrap().get_mut(&id).unwrap().metrics = Some(rep);
+                app.agents_mut().get_mut(&id).unwrap().metrics = Some(rep);
                 let notices = run_sweep(&app, &mut watch, now + dt, dt).unwrap();
                 if dt > 0 {
                     let count = notices.iter().filter(|n| n.event == "oom").count();
@@ -1064,13 +1023,13 @@ mod tests {
             .create_node(&Node { name: name.into(), traffic_reset_day: 1, ..Default::default() }, name)
             .unwrap();
         app.db.update_node(id, &NodePatch { notify: Some(notify), ..Default::default() }).unwrap();
-        app.db.touch_seen(id, seen, &serde_json::Value::Null).unwrap();
+        app.db.touch_seen(id, seen, [None; 3]).unwrap();
         id
     }
 
     fn online(app: &App, id: i64) {
         let (tx, _) = mpsc::channel(1);
-        app.agents.write().unwrap().insert(id, Agent::new(1, tx));
+        app.agents_mut().insert(id, Agent::new(1, tx));
     }
 
     fn arm(app: &App) {
@@ -1143,7 +1102,7 @@ mod tests {
         assert_eq!(back[0].event, "online");
 
         // Flapping requires FLAP_GRACE_SECS
-        app.agents.write().unwrap().remove(&a);
+        app.agents_mut().remove(&a);
         assert!(run_sweep(&app, &mut st, now + 1_200, now + 1_200).unwrap().is_empty());
         assert!(run_sweep(&app, &mut st, now + 1_800, now + 1_800).unwrap().is_empty());
         assert_eq!(
@@ -1218,7 +1177,7 @@ mod tests {
                 "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
             }))
             .unwrap();
-            app.agents.write().unwrap().get_mut(&id).unwrap().metrics = Some(rep);
+            app.agents_mut().get_mut(&id).unwrap().metrics = Some(rep);
         };
 
         let mut st = WatchState::default();
@@ -1251,6 +1210,39 @@ mod tests {
         app.db.set("digest_hour", "8").unwrap();
         let d = fleet_digest(&app, Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap()).unwrap().unwrap();
         assert!(d.message.contains("USD 12.00"));
+    }
+
+    #[test]
+    fn gauge_order_and_service_recovery_survive_suppressed_realerts() {
+        let app = test_app();
+        arm(&app);
+        let now = 1_850_000_000;
+        let id = mk_node(&app, "fixture", true, now);
+        online(&app, id);
+        app.db.set("notify_mem", "80").unwrap();
+        app.db.set("notify_disk", "80").unwrap();
+        let mut watch = WatchState::default();
+        let mut sweep = |dt: i64, used: u64, ok: bool| {
+            let report = serde_json::from_value(json!({
+                "mem_used": used, "mem_total": 100, "disk_used": used, "disk_total": 100,
+                "disks": [{"fs": "ext4", "mount": "/data", "used": used, "total": 100}],
+                "services": [{"name": "db", "ok": ok}]
+            })).unwrap();
+            app.agents_mut().get_mut(&id).unwrap().metrics = Some(report);
+            run_sweep(&app, &mut watch, now + dt, dt).unwrap()
+        };
+        assert!(sweep(0, 80, true).is_empty());
+        assert!(sweep(30, 80, true).is_empty());
+        let high = sweep(60, 80, false);
+        assert_eq!(high.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem", "disk", "service"]);
+        assert_eq!(high[1].message, "分区 /data 已用 80.0%（阈值 80%）");
+        let low = sweep(90, 70, true);
+        assert_eq!(low.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem_ok", "disk_ok", "service"]);
+        assert_eq!(low[1].message, "当前 70.0%");
+        assert!(sweep(120, 70, false).is_empty());
+        assert!(sweep(390, 70, false).is_empty());
+        assert_eq!(sweep(420, 70, true)[0].message, "服务 db 已恢复正常");
+        assert_eq!(sweep(450, 70, false)[0].message, "服务 db 异常停止");
     }
 
     #[tokio::test(start_paused = true)]

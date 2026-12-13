@@ -192,6 +192,14 @@ impl Db {
         read_rows(&self.conn(), &sql, [], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
+    /// The heartbeat only needs probe options, not the node token or host facts.
+    pub(crate) fn probe_config(&self, id: i64) -> Result<Option<(String, i64)>> {
+        let sql = "SELECT watch_targets, probe_extra FROM node WHERE id = ?1";
+        read_optional(&self.conn(), sql, [id], |row| {
+            Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
+        })
+    }
+
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
         let sql = format!("SELECT {NODE_SELECT_COLS} FROM node WHERE id = ?1");
         read_optional(&self.conn(), &sql, [id], |row| Ok(map_node_row(row, &self.keyring)))
@@ -277,15 +285,14 @@ impl Db {
         Ok(Registration::Created)
     }
 
-    pub fn touch_seen(&self, id: i64, ts: i64, metrics: &Value) -> Result<()> {
-        let cap = |k: &str| metrics.get(k).and_then(Value::as_i64);
+    pub fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
         self.batched()?
             .prepare_cached(
                 "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
                                  swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
                  WHERE id = ?1",
             )?
-            .execute(params![id, ts, cap("mem_total"), cap("swap_total"), cap("disk_total")])?;
+            .execute(params![id, ts, memory, swap, disk])?;
         Ok(())
     }
 
@@ -307,30 +314,7 @@ impl Db {
         if let Some(group) = patch.group.as_deref().filter(|g| !g.is_empty()) {
             Self::cluster_into_group(tx, ids, group)?;
         }
-        let mut stmt = tx.prepare(
-            "UPDATE node SET name = COALESCE(?2, name), public = COALESCE(?3, public), \
-             price = COALESCE(?4, price), currency = COALESCE(?5, currency), billing_cycle = COALESCE(?6, billing_cycle), \
-             expires_at = CASE WHEN ?7 THEN ?8 ELSE expires_at END, remark = COALESCE(?9, remark), \
-             traffic_limit = COALESCE(?10, traffic_limit), traffic_mode = COALESCE(?11, traffic_mode), \
-             traffic_reset_day = COALESCE(?12, traffic_reset_day), notify = COALESCE(?13, notify), \
-             country_pin = COALESCE(?14, country_pin), ipv4_pin = COALESCE(?15, ipv4_pin), ipv6_pin = COALESCE(?16, ipv6_pin), \
-             group_name = COALESCE(?17, group_name), public_remark = COALESCE(?18, public_remark), \
-             traffic_reset_time = COALESCE(?19, traffic_reset_time), billing_timezone = COALESCE(?20, billing_timezone), \
-             traffic_base = COALESCE(?21, traffic_base), mute_until = COALESCE(?22, mute_until), \
-             watch_targets = COALESCE(?23, watch_targets), probe_extra = COALESCE(?24, probe_extra) WHERE id = ?1",
-        )?;
-        let expiry_val = patch.expires_at.as_ref().and_then(|inner| inner.as_deref());
-        for &id in ids {
-            let changed = stmt.execute(params![
-                id, patch.name, patch.public, patch.price, patch.currency, patch.billing_cycle,
-                patch.expires_at.is_some(), expiry_val, patch.remark, patch.traffic_limit, patch.traffic_mode,
-                patch.traffic_reset_day, patch.notify, patch.country_pin, patch.ipv4_pin, patch.ipv6_pin,
-                patch.group, patch.public_remark, patch.traffic_reset_time, patch.billing_timezone,
-                patch.traffic_base, patch.mute_until, patch.watch_targets, patch.probe_extra,
-            ])?;
-            if changed == 0 { return Ok(false); }
-        }
-        Ok(true)
+        patch.apply(tx, ids)
     }
 
     fn cluster_into_group(tx: &Transaction<'_>, ids: &[i64], target_group: &str) -> Result<()> {
@@ -726,6 +710,34 @@ mod tests {
     }
 
     #[test]
+    fn editable_node_columns_round_trip_without_overwriting_host_facts() -> Result<()> {
+        let db = mem();
+        let id = db.create_node(&Node::default(), "persisted")?;
+        let data = serde_json::json!({
+            "name": "east", "public": true, "price": 22.5, "currency": "EUR",
+            "billing_cycle": "yearly", "expires_at": "2029-03-04", "remark": "internal",
+            "public_remark": "external", "traffic_limit": 420, "traffic_base": 1000,
+            "traffic_mode": "max", "traffic_reset_day": 23, "traffic_reset_time": 3600,
+            "billing_timezone": "Asia/Hong_Kong", "notify": true, "group": "pool",
+            "country_pin": "DE", "ipv4_pin": "192.0.2.4", "ipv6_pin": "2001:db8::1",
+            "mute_until": 1750000000, "watch_targets": "web", "probe_extra": 7
+        });
+        assert!(db.update_node(id, &serde_json::from_value(data.clone())?)?);
+        let stored = serde_json::to_value(db.nodes()?.remove(0))?;
+        for (field, expected) in data.as_object().unwrap() {
+            assert_eq!(&stored[field], expected, "{field}");
+        }
+        let clear = serde_json::json!({"expires_at": null, "token": "ignored", "mem_total": 9});
+        assert!(db.update_node(id, &serde_json::from_value(clear)?)?);
+        let actual = db.node(id)?.unwrap();
+        assert_eq!(actual.expires_at, None);
+        assert_eq!(actual.token, "persisted");
+        assert_eq!(actual.mem_total, 0);
+        assert_eq!(actual.name, "east");
+        Ok(())
+    }
+
+    #[test]
     fn unsuccessful_insert_does_not_publish_an_allocation() {
         let db = Db::open(":memory:").unwrap();
         let first = db.create_node(&Node::default(), "first").unwrap();
@@ -795,7 +807,7 @@ mod tests {
         assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
 
         // Unseen reboot after last_seen books counters since boot.
-        db.touch_seen(id, t0.timestamp() + 120, &serde_json::Value::Null).unwrap();
+        db.touch_seen(id, t0.timestamp() + 120, [None; 3]).unwrap();
         let rebooted = db
             .accumulate(id, "bootB", (300, 150), t0 + chrono::Duration::seconds(240), Some(t0.timestamp() + 180))
             .unwrap();
