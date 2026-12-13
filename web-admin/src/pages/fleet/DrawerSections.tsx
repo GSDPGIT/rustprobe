@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/common"
-import { Badge, Button, Columns, Row, Stack } from "@/components/ui"
+import { Badge, Button, Cluster, Columns, Row, Split, Stack, Toolbar } from "@/components/ui"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/api"
 import { bytes, uptime } from "@/lib/format"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar } from "./fleetUi"
@@ -13,7 +13,7 @@ const SMART_TONES: Record<string, { tone: PillTone; label: string }> = { crit: {
 export function UptimeStrip({ sla, bars }: { sla?: number | null; bars?: number[] | null }) {
   if (sla == null && !bars?.length) return null
   return (
-    <Row split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
+    <Split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
       <div className="text-xs">
         <span className="text-muted-foreground">近 30 天可用率</span>
         {sla != null && <span className={`tnum ml-2 font-semibold ${sla < 95 ? "text-over" : sla < 99 ? "text-near" : "text-foreground"}`}>{sla.toFixed(2)}%</span>}
@@ -23,7 +23,7 @@ export function UptimeStrip({ sla, bars }: { sla?: number | null; bars?: number[
           {bars.map((v, i) => <span key={i} title={v === 255 ? "未建档" : `${v}%`} className={`h-4 w-1.5 rounded-[1px] ${v === 255 ? "bg-muted-foreground/20" : v >= 99 ? "bg-emerald-500" : v >= 90 ? "bg-amber-500" : "bg-rose-500"}`} />)}
         </Row>
       )}
-    </Row>
+    </Split>
   )
 }
 
@@ -78,7 +78,7 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
         )}
         {ups && (
           <InfoCard className="space-y-1">
-            <Row split><span className="font-medium">UPS 不间断电源</span><StatusPill tone={ups.status.startsWith("OL") ? "ok" : "crit"}>{ups.status}</StatusPill></Row>
+            <Split><span className="font-medium">UPS 不间断电源</span><StatusPill tone={ups.status.startsWith("OL") ? "ok" : "crit"}>{ups.status}</StatusPill></Split>
             <div className="tnum text-muted-foreground">电量 {ups.charge_pct}% · 负载 {ups.load_pct}%{ups.power_w > 0 ? ` (${ups.power_w}W)` : ""}{ups.runtime_secs > 0 ? ` · 续航 ${uptime(ups.runtime_secs)}` : ""}</div>
           </InfoCard>
         )}
@@ -86,7 +86,7 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
           const pct = pool.size > 0 ? Math.min(100, (pool.alloc / pool.size) * 100) : 0
           return (
             <InfoCard key={pool.name} className="space-y-1.5">
-              <Row split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Row>
+              <Split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Split>
               <UsageBar percent={pct} warn={80} crit={90} />
               <div className="tnum text-[11px] text-muted-foreground">{bytes(pool.alloc)} / {bytes(pool.size)} ({pct.toFixed(1)}%)</div>
             </InfoCard>
@@ -104,7 +104,7 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
       {routes && routes.length > 0 && (
         <Stack space={2}>
           <SectionHeader icon={<Route className="size-3.5" />} title="三网回程路由指纹" />
-          <Row wrap align="stretch">
+          <Cluster align="stretch">
             {routes.map((rt, idx) => (
               <div key={`${rt.carrier}-${idx}`} title={rt.detail} className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/20 px-2.5 py-1.5 text-xs">
                 <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">{CARRIER_ZH[rt.carrier] ?? rt.carrier}</Badge>
@@ -112,13 +112,13 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
                 {rt.rtt_ms != null && <span className="tnum text-[11px] text-muted-foreground">{rt.rtt_ms}ms</span>}
               </div>
             ))}
-          </Row>
+          </Cluster>
         </Stack>
       )}
       {unlocks && unlocks.length > 0 && (
         <Stack space={2}>
           <SectionHeader icon={<Sparkles className="size-3.5" />} title="流媒体与 AI 解锁检测" />
-          <Row wrap align="stretch" gap={1.5}>
+          <Cluster align="stretch" gap={1.5}>
             {unlocks.map((e) => {
               const tone: PillTone = e.status === "ok" ? "ok" : e.status === "org" ? "warn" : "neutral"
               return (
@@ -127,7 +127,7 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
                 </StatusPill>
               )
             })}
-          </Row>
+          </Cluster>
         </Stack>
       )}
     </section>
@@ -144,20 +144,20 @@ export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
           const vramPct = gpu.mem_total > 0 ? Math.min(100, (gpu.mem_used / gpu.mem_total) * 100) : 0
           return (
             <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
-              <Row split>
+              <Split>
                 <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
                 <Row className="tnum shrink-0 text-[11px] text-muted-foreground">
                   {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
                   {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
                 </Row>
-              </Row>
+              </Split>
               <Stack space={1}>
-                <Row split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">核心利用率</span><span className={`font-medium ${levelTextClass(gpu.util, 85, 95)}`}>{gpu.util.toFixed(1)}%</span></Row>
+                <Split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">核心利用率</span><span className={`font-medium ${levelTextClass(gpu.util, 85, 95)}`}>{gpu.util.toFixed(1)}%</span></Split>
                 <UsageBar percent={gpu.util} warn={85} crit={95} />
               </Stack>
               {gpu.mem_total > 0 && (
                 <Stack space={1}>
-                  <Row split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">显存 {bytes(gpu.mem_used)} / {bytes(gpu.mem_total)}</span><span className={`font-medium ${levelTextClass(vramPct, 85, 95)}`}>{vramPct.toFixed(1)}%</span></Row>
+                  <Split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">显存 {bytes(gpu.mem_used)} / {bytes(gpu.mem_total)}</span><span className={`font-medium ${levelTextClass(vramPct, 85, 95)}`}>{vramPct.toFixed(1)}%</span></Split>
                   <UsageBar percent={vramPct} warn={85} crit={95} />
                 </Stack>
               )}
@@ -180,10 +180,10 @@ export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[];
           const pct = disk.total > 0 ? Math.min(100, (disk.used / disk.total) * 100) : 0
           return (
             <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
-              <Row split>
+              <Split>
                 <Row gap={1.5} className="min-w-0"><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Row>
                 <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
-              </Row>
+              </Split>
               <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
               <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
             </InfoCard>
@@ -206,15 +206,15 @@ export function SmartSection({ smart }: { smart?: SmartInfo[] }) {
           const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
           return (
             <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
-              <Row split>
+              <Split>
                 <div className="min-w-0"><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</div>
                 <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
-              </Row>
-              <Row wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+              </Split>
+              <Cluster gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
                 {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
                 {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
                 {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
-              </Row>
+              </Cluster>
               {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
             </InfoCard>
           )
@@ -235,13 +235,13 @@ export function ContainersSection({ containers, running, total }: { containers?:
           {rows.map((ctr) => {
             const tone: PillTone = ctr.state === "running" ? "ok" : ctr.state === "paused" ? "warn" : "crit"
             return (
-              <Row key={ctr.name} split className="py-2 text-xs">
+              <Split key={ctr.name} className="py-2 text-xs">
                 <Stack space={0.5} className="min-w-0">
                   <Row gap={1.5}><StatusPill tone={tone}>{ctr.state}</StatusPill><code className="truncate font-mono font-medium">{ctr.name}</code></Row>
                   {(ctr.image || ctr.status) && <div className="truncate text-[11px] text-muted-foreground">{[ctr.image, ctr.status].filter(Boolean).join(" · ")}</div>}
                 </Stack>
                 <div className="tnum shrink-0 text-right text-[11px] text-muted-foreground">{ctr.cpu !== undefined && <div>CPU {ctr.cpu.toFixed(1)}%</div>}{ctr.mem !== undefined && ctr.mem > 0 && <div>{bytes(ctr.mem)}</div>}</div>
-              </Row>
+              </Split>
             )
           })}
         </div>
@@ -255,17 +255,17 @@ export function NodeBadgeSection({ node, site }: { node: Node; site: string }) {
   const svgUrl = `${site.replace(/\/$/, "")}/api/badge/node/${node.id}.svg?theme=${scheme}`
   return (
     <section className="space-y-2.5 rounded-xl border bg-muted/20 p-3.5">
-      <Row wrap split>
+      <Toolbar>
         <span className="flex items-center gap-1.5 text-xs font-medium"><Share2 className="size-3.5 text-muted-foreground" /> 单节点公开状态 SVG 徽章</span>
         {node.public && <Segments label="徽章配色" value={scheme} onPick={setScheme} options={[{ key: "dark", label: "暗色" }, { key: "light", label: "亮色" }]} />}
-      </Row>
+      </Toolbar>
       {node.public ? (
         <Stack space={2.5}>
           <div className="overflow-x-auto rounded-lg border bg-background/60 p-2.5"><img src={`/api/badge/node/${node.id}.svg?theme=${scheme}`} alt={`${node.name} 状态徽章`} className="h-5" /></div>
-          <Row wrap align="stretch">
+          <Cluster align="stretch">
             <Button size="xs" variant="outline" onClick={() => copy(`![${node.name}](${svgUrl})`, "已复制 Markdown 徽章代码")}><Copy className="size-3" /> 复制 Markdown</Button>
             <Button size="xs" variant="ghost" onClick={() => copy(svgUrl, "已复制 SVG 徽章直链")}>复制 SVG 链接</Button>
-          </Row>
+          </Cluster>
         </Stack>
       ) : <p className="text-xs text-muted-foreground">当前为私有节点（外部访问返回 404）。将节点设为「公开显示」并开放公开页后，可在此一键复制实时 SVG 状态徽章嵌入 README 或监控页。</p>}
     </section>

@@ -6,6 +6,7 @@ import { SuggestInput, ZoneInput } from "@/components/suggest"
 import {
   Button,
   Choice,
+  Cluster,
   Columns,
   DialogFooter,
   DialogHeader,
@@ -16,8 +17,10 @@ import {
   SelectItem,
   Stack,
   Switch,
+  Tiles,
 } from "@/components/ui"
 import { api, batchNodes, changes, gbOf, trafficCorrection, type Node } from "@/lib/api"
+import { useDialogSave } from "@/lib/useDialogSave"
 import { addMonths, clockSeconds, clockTime, cycleMonths, uptime, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
@@ -38,22 +41,6 @@ const TAB_BY_FIELD: Partial<Record<keyof Node, TabKey>> = {
 
 const fxDisplay = new Intl.DisplayNames(["zh-CN"], { type: "currency" })
 const currencyNote = (iso: string) => { try { const s = fxDisplay.of(iso); return s === iso ? "未知代码，照原样显示" : s } catch { return undefined } }
-
-function useDialogSave() {
-  const [busy, setBusy] = useState(false)
-  const save = async (action: () => Promise<void>, onError?: () => void) => {
-    setBusy(true)
-    try {
-      await action()
-    } catch (err) {
-      onError?.()
-      toast.error((err as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return { busy, save }
-}
 
 function useHubZoneMeta() {
   const { s } = useSettings(true)
@@ -76,7 +63,7 @@ export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "grou
 export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
   const [name, setName] = useState("")
   const [picked, setPicked] = useState<Set<number>>(() => new Set())
-  const { busy, save } = useDialogSave()
+  const [busy, save] = useDialogSave()
   const clean = name.trim()
   const selected = nodes.filter((n) => picked.has(n.id))
   const ids = selected.map((n) => n.id)
@@ -101,7 +88,7 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
 
 export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
   const [name, setName] = useState("")
-  const { busy, save } = useDialogSave()
+  const [busy, save] = useDialogSave()
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -152,7 +139,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const { baseline, counters, watchStr, limitStr, dayStr, timeStr, priceStr, unitKind, unitQty } = form
   const [probeExtra, setProbeExtra] = useState(node.probe_extra ?? 0)
   const [bumpCount, setBumpCount] = useState(0)
-  const { busy, save } = useDialogSave()
+  const [busy, save] = useDialogSave()
 
   const unit = gbOf(form.traffic_base)
   const hubZone = useHubZoneMeta()
@@ -223,8 +210,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
       toast.success("节点设置已保存")
       onClose()
       onSaved(patch.group)
-    }, () => {
-      if (tabsHit.length && !tabsHit.includes(tab)) setTab(tabsHit[0])
+    }, {
+      onError: () => {
+        if (tabsHit.length && !tabsHit.includes(tab)) setTab(tabsHit[0])
+      },
     })
   }
 
@@ -270,11 +259,11 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   <div className="font-medium">计划维护静默窗口</div>
                   <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div>
                 </div>
-                <Row wrap align="stretch" gap={1.5} className="pt-1">
+                <Cluster align="stretch" gap={1.5} className="pt-1">
                   {MUTE_WINDOWS.filter(({ hours }) => hours > 0 || muteLeft > 0).map(({ hours, label }) => (
                     <Button key={hours} type="button" size="xs" variant={hours ? "outline" : "ghost"} onClick={() => setField("mute_until", hours ? Math.floor(Date.now() / 1000) + hours * 3600 : 0)}>{label}</Button>
                   ))}
-                </Row>
+                </Cluster>
               </Stack>
             </Stack>
           )}
@@ -282,19 +271,19 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
             <Stack space={5}>
               <Field label="服务 / 进程 / 端口守护 (watch_targets)" hint="逗号分隔多个守护目标。Agent 每 10 秒本地巡检一次，异常或恢复时自动触发关键服务告警。">
                 <Input {...input("watchStr")} spellCheck={false} className="font-mono text-xs" placeholder="systemd:nginx, proc:xray, port:443, win_svc:Spooler" />
-                <Row wrap gap={1.5} className="pt-1">
+                <Cluster gap={1.5} className="pt-1">
                   <span className="text-[11px] text-muted-foreground">快捷添加示例：</span>
                   {WATCH_EXAMPLES.map((ex) => (
                     <button key={ex} type="button" onClick={() => addWatch(ex)} className="rounded border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">+ {ex}</button>
                   ))}
-                </Row>
+                </Cluster>
               </Field>
               <NodeAdvancedSecurityAndDdns node={node} probeExtra={probeExtra} setProbeExtra={setProbeExtra} onRblChanged={() => onSaved()} />
             </Stack>
           )}
           {tab === "traffic" && (
             <Stack space={6}>
-              <div className="grid grid-cols-2 gap-4">
+              <Tiles gap={4}>
                 <Field label="每月额度 (GB)"><Input type="number" {...input("limitStr")} placeholder="不限" /></Field>
                 <Field label="计算方式">
                   <Choice value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
@@ -315,11 +304,11 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   <ZoneInput zones={hubZone.zones} empty="跟随 hub" value={form.billing_timezone ?? ""} onChange={(v) => setField("billing_timezone", v)} />
                   {badTz && <p className="text-xs text-amber-600 dark:text-amber-400">hub 所在机器上找不到这个时区，现跟随 hub；装上 tzdata 即恢复</p>}
                 </Field>
-              </div>
+              </Tiles>
               <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
                 <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
                 <p className="mt-2 text-xs leading-relaxed text-muted-foreground">按 GB 填入需要校正的值，未修改的计数器继续正常累计。</p>
-                <div className="mt-3 grid grid-cols-2 gap-4">
+                <Tiles gap={4} className="mt-3">
                   {COUNTER_FIELDS.map(([k, lbl]) => <TextField
                     key={k}
                     label={`${lbl} (GB)`}
@@ -328,12 +317,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                     value={counters[k]}
                     onValue={(value) => setCounter(k, value)}
                   />)}
-                </div>
+                </Tiles>
               </details>
             </Stack>
           )}
           {tab === "billing" && (
-            <div className="grid grid-cols-2 gap-4">
+            <Tiles gap={4}>
               <Field label="价格"><Input type="number" min="0" step="0.01" {...input("priceStr")} placeholder="免费" /></Field>
               <Field label="货币" hint={currencyNote(form.currency.toUpperCase())} helpWidth="max-w-72" help={<><p>填三个字母的货币代码，大小写都行。</p><ExampleLine list={FX_HINTS} /></>}>
                 <Input maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...input("currency")} placeholder="USD" />
@@ -352,7 +341,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   {bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>}
                 </div>
               </Field>
-            </div>
+            </Tiles>
           )}
         </div>
         <DialogFooter className="border-t px-6 py-4">

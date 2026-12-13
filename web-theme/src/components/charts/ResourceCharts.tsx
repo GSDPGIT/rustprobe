@@ -1,22 +1,18 @@
+import { Cluster, Stack, Toolbar } from "@/components/Layout"
+import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/api"
 import { cn } from "@/lib/cn"
 import { bytes, rate } from "@/lib/format"
-import { axisBytes, axisTop, quarters, RATE_FLOOR, rateAxis, tickClock, timeTicks, withGaps } from "@/lib/chartMath"
+import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/chartMath"
 import {
-  AreaGradient, buildBand, buildCurveAndArea, findNearest, formatRange,
-  linearY, logY, PLOT_PAD, SyncChartCard, TIME_SHORT, useContainerWidth, useMultiPanelDrag,
+  AreaGradient, buildBand, buildCurveAndArea, formatRange,
+  linearY, logY, SyncChartCard, TIME_SHORT, useContainerWidth, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
-type PreparedRow = MetricPoint & {
-  ts: number; rxLift: number; txLift: number; rxMaxLift: number; txMaxLift: number; drLift: number; dwLift: number
-}
-
-const liftRate = (v: number) => Math.max(v || 0, RATE_FLOOR)
-const clipWindow = <T extends { ts: number }>(rows: T[], zoom: [number, number] | null): T[] => {
-  if (!zoom) return rows
-  const inside = rows.filter((r) => r.ts >= zoom[0] && r.ts <= zoom[1])
-  return inside.length >= 2 ? inside : rows
+interface ResourceWindow extends TimeWindow<ResourceRow> {
+  gapped: ReturnType<typeof withGaps<ResourceRow>>
+  connectGaps: boolean
 }
 
 const C = {
@@ -38,29 +34,6 @@ function ModePillSwitch<T extends string>({ value, options, onChange }: { value:
   )
 }
 
-function usePanelFrame<T extends { ts: number }>(
-  rows: T[], panelW: number, height: number, hours: number, zoomRange: [number, number] | null,
-  syncTs: number | null, setSyncTs: (ts: number | null) => void, setZoomRange: (range: [number, number] | null) => void,
-  tickBreakpoint: number, narrowTicks: number, wideTicks: number,
-) {
-  const minTs = rows[0]?.ts ?? 0, maxTs = rows[rows.length - 1]?.ts ?? 1, spanTs = Math.max(maxTs - minTs, 1)
-  const plotW = Math.max(90, panelW - PLOT_PAD.l - PLOT_PAD.r), plotH = height - PLOT_PAD.t - PLOT_PAD.b, baseY = PLOT_PAD.t + plotH
-  const xOf = (ts: number) => PLOT_PAD.l + ((ts - minTs) / spanTs) * plotW
-  const tsOfX = (x: number) => minTs + Math.max(0, Math.min(1, (x - PLOT_PAD.l) / plotW)) * spanTs
-  const effHours = zoomRange ? Math.max(0.25, (maxTs - minTs) / 3_600_000) : hours
-  const xTicks = useMemo(() => timeTicks(minTs, maxTs, panelW < tickBreakpoint ? narrowTicks : wideTicks), [minTs, maxTs, panelW])
-  const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
-  const activeRow = useMemo(() => (syncTs !== null ? findNearest(rows, syncTs) : null), [rows, syncTs])
-  const drag = useMultiPanelDrag(rows, panelW, minTs, maxTs, tsOfX, setSyncTs, setZoomRange)
-  const syncX = activeRow ? xOf(activeRow.ts) : null
-  const panelProps = (key: string) => ({
-    panelW, height, xTicks, fmtX, xOf, syncX, dragRect: drag.rectOf(key), activeTs: activeRow?.ts,
-    onPointerDown: (e: PointerEvent) => drag.onDown(key, e), onPointerMove: (e: PointerEvent) => drag.onMove(key, e),
-    onPointerUp: drag.onUp, onPointerLeave: drag.onLeave, onDblClick: () => setZoomRange(null),
-  })
-  return { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activeRow, drag, syncX, panelProps }
-}
-
 const FocusDot = ({ x, y, fill, r = 3.5 }: { x: number; y: number; fill: string; r?: number }) => (
   <circle cx={x} cy={y} r={r} fill={fill} stroke="var(--card)" stroke-width={1.5} />
 )
@@ -70,11 +43,12 @@ export interface ResourceChartsProps {
   syncTs?: number | null; onSyncTsChange?: (ts: number | null) => void
   zoomRange?: [number, number] | null; onZoomRangeChange?: (range: [number, number] | null) => void
   connectGaps?: boolean; onConnectGapsChange?: (v: boolean) => void; showControls?: boolean
+  renderExtended?: (window: ResourceWindow) => ComponentChildren
 }
 
 export function ResourceCharts({
   points, hours, memTotal, diskTotal, compact = false, syncTs: extSyncTs, onSyncTsChange,
-  zoomRange: extZoom, onZoomRangeChange, connectGaps: extGaps, onConnectGapsChange, showControls = !compact,
+  zoomRange: extZoom, onZoomRangeChange, connectGaps: extGaps, onConnectGapsChange, showControls = !compact, renderExtended,
 }: ResourceChartsProps) {
   const uid = useId()
   const [measureRef, panelW] = useContainerWidth(compact ? 380 : 520)
@@ -89,17 +63,13 @@ export function ResourceCharts({
 
   useEffect(() => { setZoomRange(null) }, [hours, points])
 
-  const hasDiskIo = useMemo(() => points.some((p) => (p.disk_read ?? 0) > 0 || (p.disk_write ?? 0) > 0), [points])
+  const { rows: allRows, hasDiskIo, hasExtended } = useMemo(() => prepareResources(points), [points])
   const diskMode = hasDiskIo ? diskView : "usage"
-  const allRows = useMemo<PreparedRow[]>(() => points.map((p) => ({
-    ...p, ts: p.ts * 1000, rxLift: liftRate(p.net_rx), txLift: liftRate(p.net_tx),
-    rxMaxLift: liftRate(p.net_rx_max ?? p.net_rx), txMaxLift: liftRate(p.net_tx_max ?? p.net_tx),
-    drLift: liftRate(p.disk_read ?? 0), dwLift: liftRate(p.disk_write ?? 0),
-  })), [points])
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
-  const gapped = useMemo(() => (connectGaps ? rows : withGaps(rows)), [rows, connectGaps])
-  const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activeRow, drag, syncX, panelProps } =
-    usePanelFrame(rows, panelW, compact ? 128 : 172, hours, zoomRange, syncTs, setSyncTs, setZoomRange, 420, 4, 6)
+  const gapped = useMemo(() => connectGaps ? rows : withGaps(rows), [rows, connectGaps])
+  const shared = { rows, gapped, hours, zoomRange, setZoomRange, syncTs, setSyncTs, connectGaps }
+  const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
+    useTimePlot(shared, panelW, compact ? 128 : 172, { minWidth: 90, ticks: panelW < 420 ? 4 : 6 })
   const yLin = (v: number, top: number) => linearY(v, top, baseY, plotH)
   const yLog = (v: number, dom: [number, number]) => logY(v, dom, baseY, plotH)
 
@@ -150,27 +120,27 @@ export function ResourceCharts({
     }
   }, [gapped, diskMode, scales, plotW, minTs, spanTs, connectGaps])
 
-  return (
-    <div className="space-y-3">
+  const panels = (
+    <Stack space={3}>
       {showControls && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
-          <div className="tnum flex flex-wrap items-center gap-2">
+        <Toolbar className="px-0.5 text-[11px] text-muted-foreground">
+          <Cluster className="tnum">
             {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
             <span>· 采样 {rows.length} 个点</span>
             <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
             {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</button>}
-          </div>
+          </Cluster>
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border bg-muted/45 px-2.5 py-1 text-xs font-medium text-foreground select-none hover:bg-muted">
             <input type="checkbox" checked={connectGaps} onChange={(e) => setConnectGaps((e.target as HTMLInputElement).checked)} className="accent-brand" />断点连线
           </label>
-        </div>
+        </Toolbar>
       )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <SyncChartCard {...panelProps("cpu")} measureRef={measureRef} title="处理器负载 (CPU)"
           readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.cpu.toFixed(1)}%${activeRow.cpu_max ? ` (峰 ${activeRow.cpu_max.toFixed(1)}%)` : ""}${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}` : "均值曲线 · 峰值波段 · Steal 监测"}
           yTicks={scales.cpu.ticks.map((t) => ({ y: yLin(t, scales.cpu.top), label: `${Math.round(t)}%` }))}
-          tooltip={drag.activeKey === "cpu" && activeRow ? [
+          tooltip={activeKey === "cpu" && activeRow ? [
             { color: C.cpu, label: "CPU 均值", val: `${activeRow.cpu.toFixed(1)}%` },
             ...(activeRow.cpu_max !== undefined ? [{ color: "oklch(0.62 0.19 258 / 0.5)", label: "区间峰值", val: `${activeRow.cpu_max.toFixed(1)}%` }] : []),
             ...(activeRow.cpu_steal ? [{ color: C.steal, label: "超售 Steal", val: `${activeRow.cpu_steal.toFixed(2)}%` }] : []),
@@ -188,7 +158,7 @@ export function ResourceCharts({
         <SyncChartCard {...panelProps("mem")} title={`物理内存 · ${bytes(memTotal)}`}
           readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${bytes(activeRow.mem_used)}${activeRow.swap_used ? ` · Swap ${bytes(activeRow.swap_used)}` : ""}` : "容量封顶比例尺 · 含 Swap 曲线"}
           yTicks={scales.mem.ticks.map((t) => ({ y: yLin(t, scales.mem.top), label: axisBytes(t) }))}
-          tooltip={drag.activeKey === "mem" && activeRow ? [
+          tooltip={activeKey === "mem" && activeRow ? [
             { color: C.mem, label: "已用内存", val: bytes(activeRow.mem_used) },
             ...(activeRow.swap_used ? [{ color: C.swap, label: "交换分区", val: bytes(activeRow.swap_used) }] : []),
           ] : null}>
@@ -203,7 +173,7 @@ export function ResourceCharts({
         <SyncChartCard {...panelProps("net")} title="实时吞吐网速 (对数坐标)"
           readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ↓ ${rate(activeRow.net_rx)} · ↑ ${rate(activeRow.net_tx)}` : peakNet ? `窗口峰值 ↓ ${rate(peakNet.rx)} · ↑ ${rate(peakNet.tx)}` : "下行翠绿 · 上行电光蓝 · 峰值波段"}
           yTicks={scales.net.ticks.map((t) => ({ y: yLog(t, scales.net.domain), label: `${axisBytes(t)}/s` }))}
-          tooltip={drag.activeKey === "net" && activeRow ? [
+          tooltip={activeKey === "net" && activeRow ? [
             { color: C.rx, label: "下行吞吐", val: activeRow.net_rx_max !== undefined ? `${rate(activeRow.net_rx)} (峰 ${rate(activeRow.net_rx_max)})` : rate(activeRow.net_rx) },
             { color: C.tx, label: "上行吞吐", val: activeRow.net_tx_max !== undefined ? `${rate(activeRow.net_tx)} (峰 ${rate(activeRow.net_tx_max)})` : rate(activeRow.net_tx) },
           ] : null}>
@@ -224,7 +194,7 @@ export function ResourceCharts({
           readout={activeRow ? (diskMode === "io" ? `${TIME_SHORT.format(activeRow.ts)} · 读 ${rate(activeRow.disk_read ?? 0)} · 写 ${rate(activeRow.disk_write ?? 0)}` : `${TIME_SHORT.format(activeRow.ts)} · 已用 ${bytes(activeRow.disk_used)}`) : (diskMode === "io" ? "块设备物理读取与写入吞吐速率" : "总存储空间占用趋势")}
           headerExtra={hasDiskIo ? <ModePillSwitch value={diskMode} options={[["io", "读写 I/O"], ["usage", "空间占用"]]} onChange={setDiskView} /> : null}
           yTicks={diskMode === "io" ? scales.io.ticks.map((t) => ({ y: yLog(t, scales.io.domain), label: `${axisBytes(t)}/s` })) : scales.disk.ticks.map((t) => ({ y: yLin(t, scales.disk.top), label: axisBytes(t) }))}
-          tooltip={drag.activeKey === "disk" && activeRow ? (diskMode === "io" ? [{ color: C.read, label: "读取速率", val: rate(activeRow.disk_read ?? 0) }, { color: C.write, label: "写入速率", val: rate(activeRow.disk_write ?? 0) }] : [{ color: C.disk, label: "已用空间", val: bytes(activeRow.disk_used) }]) : null}>
+          tooltip={activeKey === "disk" && activeRow ? (diskMode === "io" ? [{ color: C.read, label: "读取速率", val: rate(activeRow.disk_read ?? 0) }, { color: C.write, label: "写入速率", val: rate(activeRow.disk_write ?? 0) }] : [{ color: C.disk, label: "已用空间", val: bytes(activeRow.disk_used) }]) : null}>
           <defs><AreaGradient id={`grad-disk-${uid}`} color={C.disk} topOpacity={0.26} baseY={baseY} /></defs>
           {geos.disk.mode === "io" ? (
             <>
@@ -242,35 +212,22 @@ export function ResourceCharts({
           )}
         </SyncChartCard>
       </div>
-    </div>
+    </Stack>
   )
+  return <>{panels}{hasExtended && renderExtended?.(shared)}</>
 }
 
-export interface ExtendedResourceChartsProps {
-  points: MetricPoint[]; hours: number; swapTotal?: number
-  syncTs?: number | null; onSyncTsChange?: (ts: number | null) => void
-  zoomRange?: [number, number] | null; onZoomRangeChange?: (range: [number, number] | null) => void
-  connectGaps?: boolean
-}
-
-export function ExtendedResourceCharts({ points, hours, swapTotal = 0, syncTs: extSyncTs, onSyncTsChange, zoomRange: extZoom, onZoomRangeChange, connectGaps = false }: ExtendedResourceChartsProps) {
+export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: ResourceWindow; swapTotal?: number }) {
   const uid = useId()
   const [measureRef, panelW] = useContainerWidth(380)
-  const [localSync, setLocalSync] = useState<number | null>(null)
-  const [localZoom, setLocalZoom] = useState<[number, number] | null>(null)
   const [thirdTab, setThirdTab] = useState<"swap" | "temp">("swap")
-
-  const syncTs = extSyncTs !== undefined ? extSyncTs : localSync, setSyncTs = onSyncTsChange ?? setLocalSync
-  const zoomRange = extZoom !== undefined ? extZoom : localZoom, setZoomRange = onZoomRangeChange ?? setLocalZoom
-  const allRows = useMemo(() => points.map((p) => ({ ...p, ts: p.ts * 1000 })), [points])
-  const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
-  const gapped = useMemo(() => (connectGaps ? rows : withGaps(rows)), [rows, connectGaps])
+  const { rows, gapped, connectGaps } = window
   const hasTemp = useMemo(() => rows.some((r) => (r.temp ?? 0) > 0), [rows])
   const hasSwap = useMemo(() => swapTotal > 0 || rows.some((r) => (r.swap_used ?? 0) > 0), [rows, swapTotal])
   const thirdMode = hasSwap && hasTemp ? thirdTab : hasTemp ? "temp" : hasSwap ? "swap" : "steal"
 
-  const { minTs, spanTs, plotW, plotH, baseY, xOf, activeRow, drag, syncX, panelProps } =
-    usePanelFrame(rows, panelW, 154, hours, zoomRange, syncTs, setSyncTs, setZoomRange, 360, 3, 5)
+  const { minTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
+    useTimePlot(window, panelW, 154, { minWidth: 90, ticks: panelW < 360 ? 3 : 5 })
   const yLin = (v: number, top: number) => linearY(v, Math.max(top, 1), baseY, plotH)
 
   const scales = useMemo(() => {
@@ -311,7 +268,7 @@ export function ExtendedResourceCharts({ points, hours, swapTotal = 0, syncTs: e
       <SyncChartCard {...panelProps("conn")} measureRef={measureRef} title="网络连接数 (TCP / UDP)"
         readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
         yTicks={scales.conn.ticks.map((t) => ({ y: yLin(t, scales.conn.top), label: `${Math.round(t)}` }))}
-        tooltip={drag.activeKey === "conn" && activeRow ? [{ color: C.tcp, label: "TCP 连接", val: `${activeRow.tcp ?? 0}` }, { color: C.udp, label: "UDP 连接", val: `${activeRow.udp ?? 0}` }] : null}>
+        tooltip={activeKey === "conn" && activeRow ? [{ color: C.tcp, label: "TCP 连接", val: `${activeRow.tcp ?? 0}` }, { color: C.udp, label: "UDP 连接", val: `${activeRow.udp ?? 0}` }] : null}>
         <defs><AreaGradient id={`grad-tcp-${uid}`} color={C.tcp} topOpacity={0.22} baseY={baseY} /></defs>
         {geos.tcp.area && <path d={geos.tcp.area} fill={`url(#grad-tcp-${uid})`} />}
         {geos.tcp.line && <path d={geos.tcp.line} fill="none" stroke={C.tcp} stroke-width={1.6} />}
@@ -322,7 +279,7 @@ export function ExtendedResourceCharts({ points, hours, swapTotal = 0, syncTs: e
       <SyncChartCard {...panelProps("procs")} title="活跃进程数 (Procs)"
         readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.procs ?? 0} 个进程` : "系统活跃进程与线程数趋势"}
         yTicks={scales.procs.ticks.map((t) => ({ y: yLin(t, scales.procs.top), label: `${Math.round(t)}` }))}
-        tooltip={drag.activeKey === "procs" && activeRow ? [{ color: C.procs, label: "活跃进程", val: `${activeRow.procs ?? 0}` }] : null}>
+        tooltip={activeKey === "procs" && activeRow ? [{ color: C.procs, label: "活跃进程", val: `${activeRow.procs ?? 0}` }] : null}>
         <defs><AreaGradient id={`grad-procs-${uid}`} color={C.procs} topOpacity={0.24} baseY={baseY} /></defs>
         {geos.procs.area && <path d={geos.procs.area} fill={`url(#grad-procs-${uid})`} />}
         {geos.procs.line && <path d={geos.procs.line} fill="none" stroke={C.procs} stroke-width={1.6} />}
@@ -338,7 +295,7 @@ export function ExtendedResourceCharts({ points, hours, swapTotal = 0, syncTs: e
           : (thirdMode === "swap" ? "交换空间占用历史趋势" : thirdMode === "temp" ? "传感器核心温度变化" : "CPU 区间峰值与 Steal 趋势")}
         headerExtra={hasSwap && hasTemp ? <ModePillSwitch value={thirdMode as "swap" | "temp"} options={[["swap", "Swap"], ["temp", "温度"]]} onChange={setThirdTab} /> : null}
         yTicks={thirdMode === "swap" ? scales.swap.ticks.map((t) => ({ y: yLin(t, scales.swap.top), label: axisBytes(t) })) : thirdMode === "temp" ? scales.temp.ticks.map((t) => ({ y: yLin(t, scales.temp.top), label: `${Math.round(t)}°C` })) : scales.steal.ticks.map((t) => ({ y: yLin(t, scales.steal.top), label: `${Math.round(t)}%` }))}
-        tooltip={drag.activeKey === "third" && activeRow ? (
+        tooltip={activeKey === "third" && activeRow ? (
           thirdMode === "swap" ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used ?? 0) }, ...(activeRow.temp ? [{ color: C.hot, label: "核心温度", val: `${activeRow.temp.toFixed(1)}°C` }] : [])]
             : thirdMode === "temp" ? [{ color: C.hot, label: "核心温度", val: activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—" }, ...(activeRow.swap_used ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used) }] : [])]
             : [{ color: C.amber, label: "CPU 峰值", val: `${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%` }, ...(activeRow.cpu_steal !== undefined ? [{ color: C.hot, label: "Steal 超售", val: `${activeRow.cpu_steal.toFixed(2)}%` }] : [])]

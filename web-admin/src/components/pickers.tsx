@@ -5,12 +5,12 @@ import {
   Badge,
   Button,
   Choice,
+  Cluster,
   Input,
   Popover,
   PopoverAnchor,
   PopoverContent,
   PopoverTrigger,
-  Row,
   SelectItem,
   Stack,
 } from "@/components/ui"
@@ -58,11 +58,11 @@ function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set
   const hitCount = p.visible.filter((it) => p.chosen.has(it.id)).length
   return (
     <div className="rounded-lg border">
-      <Row wrap gap={1} className="border-b p-2">
+      <Cluster gap={1} className="border-b p-2">
         {p.toolbar}
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === p.visible.length} onClick={() => p.onPick(p.visible, true)}>全选</Button>
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === 0} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
-      </Row>
+      </Cluster>
       <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${p.listClass}`}>
         {p.visible.map((it) => (
           <label key={it.id} title={p.title(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">

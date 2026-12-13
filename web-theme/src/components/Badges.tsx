@@ -1,3 +1,4 @@
+import { Cluster, Split } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/api"
 import type { TargetCurrency } from "@/lib/config"
@@ -182,7 +183,7 @@ export function RouteUnlockPills({ routes, unlocks, compact = false }: { routes?
   const uShow = uList.slice(0, compact ? 2 : 4)
   const extra = rList.length - rShow.length + (uList.length - uShow.length)
   return (
-    <div className="flex flex-wrap items-center gap-1">
+    <Cluster gap={1}>
       {rShow.map((r, i) => (
         <span key={`r-${r.carrier}-${i}`} title={`${carrierName(r.carrier)}回程: ${r.line} (${r.detail})${r.rtt_ms != null ? ` · ${r.rtt_ms}ms` : ""}`} className={cn("tnum inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>
           {compact ? r.line : `${carrierName(r.carrier)} ${r.line}`}
@@ -197,7 +198,7 @@ export function RouteUnlockPills({ routes, unlocks, compact = false }: { routes?
         )
       })}
       {extra > 0 && <span className="tnum text-[10px] text-muted-foreground">+{extra}</span>}
-    </div>
+    </Cluster>
   )
 }
 
@@ -205,10 +206,10 @@ export function RemarkPills({ node, max }: { node: Pick<Node, "public_remark" | 
   const tags = splitRemarks(node.public_remark || node.remark)
   if (!tags.length) return null
   return (
-    <div className="flex flex-wrap items-center gap-1">
+    <Cluster gap={1}>
       {(max ? tags.slice(0, max) : tags).map((tag, i) => <span key={`${tag}-${i}`} title={tag} className="inline-flex max-w-44 truncate rounded-md bg-brand/8 px-1.5 py-0.5 text-[10px] font-medium text-brand ring-1 ring-inset ring-brand/18 dark:bg-brand/12 dark:ring-brand/25">{tag}</span>)}
       {max && tags.length > max && <span className="tnum text-[10px] text-muted-foreground">+{tags.length - max}</span>}
-    </div>
+    </Cluster>
   )
 }
 
@@ -230,6 +231,6 @@ export function BillingBadges({ node, targetCurrency, compact = false, showFreeB
   const remEl = rem !== null && rem > 0 ? <span title={tip || `按当前周期剩余天数折算为 ${targetCurrency} 的剩余价值`} className="inline-flex h-5 items-center rounded bg-online/10 px-1.5 leading-none font-medium text-online ring-1 ring-inset ring-online/20">剩 {shortMoney(rem, targetCurrency)}</span> : null
 
   return fullRow
-    ? <div className="tnum flex w-full items-center justify-between gap-1.5 text-[11px]" title={tip || undefined}><div className="flex min-w-0 flex-wrap items-center gap-1">{priceEl}{remEl}</div><div className="shrink-0">{expEl}</div></div>
-    : <div className="tnum flex flex-wrap items-center justify-end gap-1 text-[11px]" title={tip || undefined}>{priceEl}{remEl}{expEl}</div>
+    ? <Split gap={1.5} className="tnum w-full text-[11px]" title={tip || undefined}><Cluster shrinkable gap={1}>{priceEl}{remEl}</Cluster><div className="shrink-0">{expEl}</div></Split>
+    : <Cluster gap={1} className="tnum justify-end text-[11px]" title={tip || undefined}>{priceEl}{remEl}{expEl}</Cluster>
 }

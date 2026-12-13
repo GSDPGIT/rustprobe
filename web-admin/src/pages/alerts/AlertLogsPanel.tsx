@@ -14,16 +14,20 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Toolbar,
 } from "@/components/ui"
 import { api, type AlertLogItem } from "@/lib/api"
+import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 
 const DELIVERED = new Set(["ok", "sent", "success"])
 
 export function AlertLogsPanel() {
   const [rows, setRows] = useState<AlertLogItem[] | null>(null), [scope, setScope] = useState<"all" | "failed" | "ok">("all")
-  const [loading, setLoading] = useState(false), [retryingId, setRetryingId] = useState<number | null>(null)
-  const [confirmPurge, setConfirmPurge] = useState(false), [purging, setPurging] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [retryingId, retry] = usePendingAction<number | null>(null)
+  const [confirmPurge, setConfirmPurge] = useState(false)
+  const [purging, purge] = useDialogSave()
 
   const refresh = useCallback(() => api<{ logs?: AlertLogItem[] } | AlertLogItem[]>("/notify-logs")
     .then((res) => setRows(Array.isArray(res) ? res : (res.logs ?? [])))
@@ -34,26 +38,27 @@ export function AlertLogsPanel() {
   const all = rows ?? [], okCount = all.filter((i) => DELIVERED.has(i.status)).length
   const visible = all.filter((i) => scope === "all" || (scope === "ok" ? DELIVERED.has(i.status) : !DELIVERED.has(i.status)))
 
-  async function retryEntry(id: number) {
-    setRetryingId(id)
-    try { await api(`/notify-logs/${id}/retry`, { method: "POST", body: "{}" }); toast.success("已重新投递该告警通知"); void refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setRetryingId(null) }
-  }
-  async function purgeLogs() {
-    setPurging(true)
-    try { await api("/notify-logs", { method: "DELETE" }); toast.success("已清空告警投递日志"); setConfirmPurge(false); setRows([]) }
-    catch (err) { toast.error((err as Error).message) } finally { setPurging(false) }
-  }
+  const retryEntry = (id: number) => retry(id, async () => {
+    await api(`/notify-logs/${id}/retry`, { method: "POST", body: "{}" })
+    toast.success("已重新投递该告警通知")
+    void refresh()
+  })
+  const purgeLogs = () => purge(async () => {
+    await api("/notify-logs", { method: "DELETE" })
+    toast.success("已清空告警投递日志")
+    setConfirmPurge(false)
+    setRows([])
+  })
 
   return (
     <Stack>
-      <Row wrap split>
+      <Toolbar>
         <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
         <Row>
           <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh() }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
           <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
         </Row>
-      </Row>
+      </Toolbar>
       <Card variant="table">
         <Table>
           <TableHeader><TableRow><TableHead className="w-40">时间</TableHead><TableHead className="w-28">状态 / HTTP</TableHead><TableHead className="w-40">目标通道</TableHead><TableHead className="w-36">事件 / 节点</TableHead><TableHead>通知摘要与错误详情</TableHead><TableHead className="w-24 text-right">操作</TableHead></TableRow></TableHeader>

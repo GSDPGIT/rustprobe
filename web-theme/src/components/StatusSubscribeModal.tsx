@@ -1,3 +1,4 @@
+import { Row, Split, Stack, Tiles } from "@/components/Layout"
 import { useEffect, useState } from "preact/hooks"
 import { api, apiPost } from "@/lib/api"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
@@ -77,17 +78,17 @@ export function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: Statu
 
   return (
     <div role="dialog" aria-modal="true" aria-label="订阅服务状态通知" onClick={onClose} className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4 backdrop-blur-xs">
-      <div onClick={(e) => e.stopPropagation()} className="surface w-full max-w-md space-y-4 p-5 shadow-xl">
-        <div className="flex items-start justify-between gap-3">
-          <div className="space-y-0.5"><h3 className="flex items-center gap-2 text-sm font-semibold text-foreground"><IconBell className="size-4 text-brand" />订阅故障与维护通知</h3><p className="truncate text-xs text-muted-foreground">{pageTitle}</p></div>
+      <Stack onClick={(e) => e.stopPropagation()} className="surface w-full max-w-md p-5 shadow-xl">
+        <Split align="start" gap={3}>
+          <Stack space={0.5}><h3 className="flex items-center gap-2 text-sm font-semibold text-foreground"><IconBell className="size-4 text-brand" />订阅故障与维护通知</h3><p className="truncate text-xs text-muted-foreground">{pageTitle}</p></Stack>
           <button type="button" onClick={onClose} className="rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-4" /></button>
-        </div>
+        </Split>
 
-        <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted/70 p-1 text-xs">
+        <Tiles columns={3} gap={1} className="rounded-lg bg-muted/70 p-1 text-xs">
           {TABS.map(([k, label]) => (
             <button key={k} type="button" onClick={() => { setTab(k); setMsg(null) }} className={cn("rounded-md py-1.5 font-medium transition-all", tab === k ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</button>
           ))}
-        </div>
+        </Tiles>
 
         {tab === "webhook" && (
           <form onSubmit={submitWebhook} className="space-y-3 text-xs">
@@ -98,29 +99,29 @@ export function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: Statu
         )}
 
         {tab === "webpush" && (
-          <div className="space-y-3 text-xs">
+          <Stack space={3} className="text-xs">
             <p className="leading-relaxed text-muted-foreground">使用原生 W3C VAPID Web Push 标准订阅本状态页，无需保持网页打开即可接收系统级桌面/锁屏推送提醒。</p>
             <button type="button" disabled={busy} onClick={() => void toggleWebPush()} className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary py-2 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
               <IconBell className="size-3.5" />{busy ? "正在处理订阅…" : pushActive ? "取消此状态页推送" : "开启当前设备浏览器推送"}
             </button>
-          </div>
+          </Stack>
         )}
 
         {tab === "rss" && (
-          <div className="space-y-3 text-xs">
+          <Stack space={3} className="text-xs">
             <p className="leading-relaxed text-muted-foreground">将以下 RSS 2.0 订阅源添加至 Feedly、Inoreader、NetNewsWire 或监控机器人：</p>
-            <div className="flex items-center gap-1.5">
+            <Row gap={1.5}>
               <input type="text" readOnly value={fullRssUrl} className="h-9 min-w-0 flex-1 rounded-lg border bg-muted/40 px-2.5 font-mono text-[11px] text-foreground focus:outline-none" />
               <button type="button" onClick={() => void copyRss()} className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border bg-card px-3 font-medium text-foreground hover:bg-accent">
                 {copied ? <IconCheck className="size-3.5 text-online" /> : <IconCopy className="size-3.5" />}{copied ? "已复制" : "复制"}
               </button>
-            </div>
+            </Row>
             <a href={rssUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-brand underline"><IconRss className="size-3.5" />在新标签页打开 RSS XML</a>
-          </div>
+          </Stack>
         )}
 
         {msg && <div role="status" className={cn("rounded-lg border px-3 py-2 text-xs", msg.ok ? "border-online/30 bg-online/10 text-online" : "border-danger/30 bg-danger/10 text-danger")}>{msg.text}</div>}
-      </div>
+      </Stack>
     </div>
   )
 }

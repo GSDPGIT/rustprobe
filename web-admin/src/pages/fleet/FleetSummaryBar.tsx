@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
 import { copy } from "@/components/common"
-import { Card, Row } from "@/components/ui"
+import { Card, Cluster, Row, Split, Tiles } from "@/components/ui"
 import type { FxRates, Node } from "@/lib/api"
 import { bytes, estimateMonthlySpend, rate } from "@/lib/format"
 import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
@@ -109,11 +109,11 @@ export function FleetSummaryBar({
       label: "实时总速率",
       right: <Activity className="size-3.5 opacity-70" />,
       main: (
-        <Row wrap align="baseline" gap={0} className="tnum gap-x-2.5 gap-y-0.5 text-sm font-semibold">
+        <Cluster align="baseline" gap={0} className="tnum gap-x-2.5 gap-y-0.5 text-sm font-semibold">
           <span>↑ {rate(stats.txRate)}</span>
           <span className="text-muted-foreground">·</span>
           <span>↓ {rate(stats.rxRate)}</span>
-        </Row>
+        </Cluster>
       ),
       sub: (
         <div className="tnum truncate text-xs text-muted-foreground">
@@ -160,17 +160,17 @@ export function FleetSummaryBar({
   ]
 
   return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+    <Tiles gap={3} className="lg:grid-cols-4">
       {cards.map((c) => (
         <Card key={c.id} className="gap-1.5 px-4 py-3.5" title={c.cardTitle}>
-          <Row split gap={0} className="text-xs text-muted-foreground">
+          <Split gap={0} className="text-xs text-muted-foreground">
             <span>{c.label}</span>
             {c.right}
-          </Row>
+          </Split>
           {c.main}
           {c.sub}
         </Card>
       ))}
-    </div>
+    </Tiles>
   )
 }

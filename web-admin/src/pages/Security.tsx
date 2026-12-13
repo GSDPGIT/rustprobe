@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
 import { copy, TextField } from "@/components/common"
-import { Badge, Button, Card, Columns, Row, Stack } from "@/components/ui"
+import { Badge, Button, Card, Cluster, Columns, Row, Stack } from "@/components/ui"
 import { useSettings } from "@/lib/settings"
 import { PasskeysCard, SessionsCard, TotpCard, useSessions } from "./security/AuthFactors"
 import { RbacUsersFold } from "./security/RbacPanel"
@@ -85,10 +85,10 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           onValue={(value) => set("oidc_admin_subjects", value)}
           placeholder="8f1c1f54-3d6d-48ac-ba1e-e6d2282285b5"
         />
-        <Row wrap align="stretch">
+        <Cluster align="stretch">
           <Button size="sm" onClick={commitOidc}>保存 OIDC 设置</Button>
           {(oidcActive || Boolean(s.oidc_client_secret_set)) && <Button size="sm" variant="ghost" onClick={wipeOidc}>清除 OIDC</Button>}
-        </Row>
+        </Cluster>
       </Card>
 
       <Card variant="panel">

@@ -1,6 +1,7 @@
+import { Split, Stack } from "@/components/Layout"
 import type { ComponentChildren, RefObject } from "preact"
-import { useEffect, useRef, useState } from "preact/hooks"
-import { clampZoomRange } from "@/lib/chartMath"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { clampZoomRange, tickClock, timeTicks } from "@/lib/chartMath"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12
@@ -218,35 +219,35 @@ export function SyncChartCard({
   panelW: number; height: number; xTicks: number[]; fmtX: (ms: number) => string; xOf: (ts: number) => number
   yTicks: { y: number; label: string }[]; syncX: number | null; dragRect?: { x: number; w: number } | null
   tooltip: TooltipEntry[] | null; activeTs?: number
-  onPointerDown?: (e: PointerEvent) => void; onPointerMove: (e: PointerEvent) => void; onPointerUp?: () => void
+  onPointerDown?: (e: PointerEvent) => void; onPointerMove: (e: PointerEvent) => void; onPointerUp?: (e: PointerEvent) => void
   onPointerLeave: () => void; onDblClick?: () => void; children: ComponentChildren
 }) {
   const baseY = height - PLOT_PAD.b
   const flipLeft = syncX !== null && syncX > panelW * 0.56
   return (
     <div className="surface flex flex-col p-3.5">
-      <div className="mb-2 flex items-start justify-between gap-2">
+      <Split align="start" className="mb-2">
         <div className="min-w-0">
           <h4 className="text-xs font-semibold text-foreground">{title}</h4>
           <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
         </div>
         {headerExtra}
-      </div>
+      </Split>
       <div ref={measureRef} className="relative w-full select-none">
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
           <div style={flipLeft ? { left: `${PLOT_PAD.l + 8}px` } : { right: `${PLOT_PAD.r + 8}px` }}
             className="pointer-events-none absolute top-1.5 z-10 rounded-lg border bg-popover/95 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-xs">
             <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_SHORT.format(activeTs)}</div>
-            <div className="space-y-0.5">
+            <Stack space={0.5}>
               {tooltip.map((entry) => (
-                <div key={entry.label} className="tnum flex items-center justify-between gap-3">
+                <Split key={entry.label} gap={3} className="tnum">
                   <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                     <span className="size-2 rounded-full" style={{ backgroundColor: entry.color }} />{entry.label}
                   </span>
                   <span className="font-semibold text-foreground">{entry.val}</span>
-                </div>
+                </Split>
               ))}
-            </div>
+            </Stack>
           </div>
         )}
         <svg viewBox={`0 0 ${panelW} ${height}`} style={{ height: `${height}px` }}
@@ -262,34 +263,69 @@ export function SyncChartCard({
   )
 }
 
-export function useMultiPanelDrag<T extends { ts: number }>(
-  rows: T[], panelW: number, minTs: number, maxTs: number, tsOfX: (x: number) => number,
-  setSyncTs: (ts: number | null) => void, setZoomRange: (range: [number, number] | null) => void,
-) {
-  const [activeKey, setActiveKey] = useState<string | null>(null)
-  const [drag, setDrag] = useState<{ key: string; a: number; b: number } | null>(null)
+export interface TimeWindow<T> {
+  rows: T[]
+  hours: number
+  zoomRange: [number, number] | null
+  setZoomRange: (range: [number, number] | null) => void
+  syncTs: number | null
+  setSyncTs: (ts: number | null) => void
+}
 
-  const onDown = (key: string, ev: PointerEvent) => {
-    if (ev.button !== 0 || rows.length < 3) return
-    const x = svgXOf(ev, panelW)
-    setDrag({ key, a: x, b: x })
+// Each panel owns its geometry and drag state; only time is synchronized.
+export function useTimePlot<T extends { ts: number }>(
+  { rows, hours, zoomRange, setZoomRange, syncTs, setSyncTs }: TimeWindow<T>,
+  width: number, height: number, { minWidth = 120, ticks = width < 480 ? 4 : 7, capture = false } = {},
+) {
+  const minTs = rows[0]?.ts ?? 0, maxTs = rows.at(-1)?.ts ?? 1, spanTs = Math.max(maxTs - minTs, 1)
+  const plotW = Math.max(minWidth, width - PLOT_PAD.l - PLOT_PAD.r)
+  const plotH = height - PLOT_PAD.t - PLOT_PAD.b, baseY = PLOT_PAD.t + plotH
+  const xOf = (ts: number) => PLOT_PAD.l + ((ts - minTs) / spanTs) * plotW
+  const tsOfX = (x: number) => minTs + Math.max(0, Math.min(1, (x - PLOT_PAD.l) / plotW)) * spanTs
+  const effHours = zoomRange ? Math.max(0.25, (maxTs - minTs) / 3_600_000) : hours
+  const xTicks = useMemo(() => timeTicks(minTs, maxTs, ticks), [minTs, maxTs, ticks])
+  const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
+  const activePoint = useMemo(() => syncTs === null ? null : findNearest(rows, syncTs), [rows, syncTs])
+  const syncX = activePoint ? xOf(activePoint.ts) : null
+  const flipLeft = syncX !== null && syncX > width * 0.56
+
+  const [activeKey, setActiveKey] = useState<string | null>(null)
+  const [drag, setDrag] = useState<{ key: string | null; a: number; b: number } | null>(null)
+  const reset = () => { setDrag(null); setSyncTs(null); setActiveKey(null) }
+  const controls = (key: string | null = null) => ({
+    dragRect: drag && drag.key === key ? { x: Math.min(drag.a, drag.b), w: Math.abs(drag.b - drag.a) } : null,
+    handlers: {
+      onPointerDown: (e: PointerEvent) => {
+        if (e.button !== 0 || rows.length < 3) return
+        if (capture) try { (e.currentTarget as Element).setPointerCapture(e.pointerId) } catch {}
+        const x = svgXOf(e, width)
+        setDrag({ key, a: x, b: x })
+      },
+      onPointerMove: (e: PointerEvent) => {
+        const x = svgXOf(e, width)
+        if (drag && drag.key === key) setDrag((prev) => prev ? { ...prev, b: x } : null)
+        setSyncTs(findNearest(rows, tsOfX(x))?.ts ?? null)
+        setActiveKey(key)
+      },
+      onPointerUp: (e: PointerEvent) => {
+        if (capture) try { (e.currentTarget as Element).releasePointerCapture(e.pointerId) } catch {}
+        if (drag && Math.abs(drag.b - drag.a) >= MIN_ZOOM_DRAG_PX) {
+          const range = clampZoomRange(tsOfX(drag.a), tsOfX(drag.b), minTs, maxTs)
+          if (range) setZoomRange(range)
+        }
+        setDrag(null)
+      },
+      onPointerCancel: reset,
+      onPointerLeave: () => { if (!capture || !drag) reset() },
+      onDblClick: () => setZoomRange(null),
+    },
+  })
+  const panelProps = (key: string) => {
+    const { dragRect, handlers } = controls(key)
+    return { panelW: width, height, xTicks, fmtX, xOf, syncX, activeTs: activePoint?.ts, dragRect, ...handlers }
   }
-  const onMove = (key: string, ev: PointerEvent) => {
-    const x = svgXOf(ev, panelW)
-    if (drag && drag.key === key) setDrag((prev) => (prev ? { ...prev, b: x } : null))
-    const hit = findNearest(rows, tsOfX(x))
-    setSyncTs(hit ? hit.ts : null)
-    setActiveKey(key)
+  return {
+    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft,
+    activeKey, drag, controls, panelProps,
   }
-  const onUp = () => {
-    if (!drag) return
-    if (Math.abs(drag.b - drag.a) >= MIN_ZOOM_DRAG_PX) {
-      const range = clampZoomRange(tsOfX(drag.a), tsOfX(drag.b), minTs, maxTs)
-      if (range) setZoomRange(range)
-    }
-    setDrag(null)
-  }
-  const onLeave = () => { setDrag(null); setSyncTs(null); setActiveKey(null) }
-  const rectOf = (key: string) => drag && drag.key === key ? { x: Math.min(drag.a, drag.b), w: Math.abs(drag.b - drag.a) } : null
-  return { activeKey, onDown, onMove, onUp, onLeave, rectOf }
 }

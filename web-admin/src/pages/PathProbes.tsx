@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Choice,
+  Cluster,
   Row,
   SelectItem,
   Skeleton,
@@ -14,6 +15,7 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Toolbar,
 } from "@/components/ui"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/api"
 import {
@@ -110,10 +112,10 @@ export function PathProbes() {
   const locked = busy || loading || !!loadError
   return (
     <Stack space={5}>
-      <Row wrap split align="start" gap={3}>
+      <Toolbar align="start" gap={3}>
         <header className="space-y-1.5"><h1 className="text-xl font-semibold tracking-tight">链路测速</h1><p className="text-sm text-muted-foreground">按顺序选择 1–4 个在线测速节点，由最后一个节点访问测试目标。</p></header>
         <Button type="button" variant="outline" size="sm" disabled={busy || loading} onClick={() => { setLoading(true); setRefresh((n) => n + 1) }}><RefreshCw /> 刷新节点</Button>
-      </Row>
+      </Toolbar>
 
       {loading ? <Skeleton className="h-48" aria-label="加载测速节点" /> : loadError ? <p role="alert" className="rounded-xl border px-4 py-5 text-sm text-destructive">{loadError}</p>
         : !nodes.length ? <Card className="gap-2 px-4 sm:px-6"><h2 className="font-medium">没有可用测速节点</h2><p className="text-sm text-muted-foreground">请确认 Agent 在线，并在节点本机配置测速别名和相邻节点。</p></Card> : (
@@ -165,11 +167,11 @@ export function PathProbes() {
               </fieldset>
             </div>
             <Stack space={3} className="border-t pt-4">
-              <Row wrap align="stretch">
+              <Cluster align="stretch">
                 <Button type="button" disabled={!canRun(latencyPlan)} onClick={() => void launch("latency", latencyPlan)}><Play /> 测试所选链路</Button>
                 <Button type="button" variant="outline" disabled={route.length < 3 || !canRun(comparePlan)} onClick={() => void launch("compare", comparePlan)}><Network /> 逐段对比</Button>
                 <Button type="button" variant="outline" disabled={!canRun(downloadPlan)} onClick={() => void launch("download", downloadPlan)}><Download /> 测试下载</Button>
-              </Row>
+              </Cluster>
               <p className="text-xs leading-relaxed text-muted-foreground">选 3–4 个节点可逐段对比。从前两个节点开始，每次加一个节点，按顺序单独测试。每次下载样本最多 2 MiB，下载测速间隔至少 30 秒。</p>
             </Stack>
           </Card>

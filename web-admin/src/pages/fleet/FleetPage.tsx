@@ -5,8 +5,9 @@ import { ConfirmDialog, Segments } from "@/components/common"
 import { useDragOrder } from "@/components/drag"
 import { regionName } from "@/components/Flag"
 import { GroupFilter, NodeSearch, searchNodes, useGroupFilter } from "@/components/pickers"
-import { Button, Card, Row, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
+import { Button, Card, Cluster, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
 import { api, batchNodes, byName, fetchFxRates, groupsOf, inGroup, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/api"
+import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/commands"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
@@ -35,11 +36,14 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [inspectNode, setInspectNode] = useState<Node | null>(null)
   const [opsTarget, setOpsTarget] = useState<Node | null>(null)
   const [deployTarget, setDeployTarget] = useState<Node | null>(null)
-  const [delTarget, setDelTarget] = useState<Node | null>(null)
+  const [delTarget, setDelTarget, delBusy, doDeleteOne] = useConfirmDelete<Node>(
+    (id) => api(`/nodes/${id}`, { method: "DELETE" }),
+    () => "已删除",
+    refresh,
+  )
   const [regOpen, setRegOpen] = useState(false)
   const [grpOpen, setGrpOpen] = useState(false)
   const [alphaAsk, setAlphaAsk] = useState(false)
-  const [delBusy, setDelBusy] = useState(false)
   const [unPlat, setUnPlat] = useState<CommandPlatform>("unix")
 
   const regWin = useRegisterWindow(isAdmin)
@@ -47,7 +51,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const lastClickRef = useRef<number | null>(null)
   const [batchDlg, setBatchDlg] = useState<BatchModal>(null)
   const [mutePop, setMutePop] = useState(false)
-  const [batchRunning, setBatchRunning] = useState(false)
+  const [batchRunning, applyBatch] = useDialogSave()
 
   const [q, setQ] = useState("")
   const [grp, setGrp] = useGroupFilter(nodes)
@@ -189,18 +193,15 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, orderRef.current).map((n) => n.id), tbody) } })
   }
 
-  const doDeleteOne = async () => {
-    if (!delTarget) return
-    setDelBusy(true)
-    try { await api(`/nodes/${delTarget.id}`, { method: "DELETE" }); toast.success("已删除"); setDelTarget(null); refresh() }
-    catch (e) { toast.error((e as Error).message) } finally { setDelBusy(false) }
-  }
-
-  const runBatch = async (req: Parameters<typeof batchNodes>[0], msg: string, clear = false) => {
+  const runBatch = (req: Parameters<typeof batchNodes>[0], msg: string, clear = false) => {
     if (!chosenIds.length || batchRunning) return
-    setBatchRunning(true)
-    try { await batchNodes(req); toast.success(msg); if (clear) setRawPicked(new Set()); setBatchDlg(null); refresh() }
-    catch (e) { toast.error((e as Error).message) } finally { setBatchRunning(false) }
+    return applyBatch(async () => {
+      await batchNodes(req)
+      toast.success(msg)
+      if (clear) setRawPicked(new Set())
+      setBatchDlg(null)
+      refresh()
+    })
   }
 
   const pickedNames = useMemo(() => {
@@ -216,7 +217,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
       <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} thresholds={thresholds} />
 
-      <Row wrap className="justify-end">
+      <Cluster className="justify-end">
         <div className={`mr-auto flex w-full gap-2 sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
           <NodeSearch className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" value={q} onChange={snapAndSet(setQ)} />
           <GroupFilter nodes={nodes} value={grp} onChange={snapAndSet(setGrp)} className="w-32" />
@@ -233,7 +234,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             <Button disabled={Boolean(refusal)} onClick={() => setAddOpen(true)}><Plus /> 添加节点</Button>
           </>
         )}
-      </Row>
+      </Cluster>
 
       <Card variant="table">
         <Table className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined}>
@@ -274,7 +275,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       </Card>
 
       {canOp && chosenIds.length > 0 && (
-        <Row role="region" aria-label="批量操作栏" wrap gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
+        <Cluster role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
           <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
           <Button size="xs" variant="ghost" onClick={() => setRawPicked(new Set())} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
           <span className="mx-0.5 h-4 w-px bg-border" />
@@ -297,7 +298,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               <Button size="xs" variant="destructive" disabled={batchRunning} onClick={() => setBatchDlg("delete")}><Trash2 className="size-3.5" /> 删除</Button>
             </>
           )}
-        </Row>
+        </Cluster>
       )}
 
       {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}

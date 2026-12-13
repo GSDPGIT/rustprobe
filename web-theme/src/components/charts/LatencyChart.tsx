@@ -1,12 +1,13 @@
+import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import type { PingPoint, ProbeMeta, PushMonitorSample } from "@/lib/api"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/cn"
-import { clampZoomRange, computeSeriesStats, despike, despikeWindow, tickClock, timeTicks, withGaps } from "@/lib/chartMath"
+import { clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/chartMath"
 import {
-  AreaGradient, buildBand, buildCurveAndArea, findNearest, formatMs, formatRange,
-  MIN_ZOOM_DRAG_PX, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, svgXOf, TIME_FULL, useContainerWidth,
+  AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
+  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, TIME_FULL, useContainerWidth, useTimePlot,
 } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -32,40 +33,6 @@ const ToggleChip = ({ checked, label, compactPadding = false, onChange }: {
     <input type="checkbox" checked={checked} onChange={(e) => onChange((e.target as HTMLInputElement).checked)} className="accent-brand" />{label}
   </label>
 )
-
-function useSinglePlotDrag<T extends { ts: number }>(
-  rows: T[], width: number, minTs: number, maxTs: number, tsOfX: (x: number) => number,
-  setHoverTs: (ts: number | null) => void, setZoomRange: (range: [number, number] | null) => void, capture = false,
-) {
-  const [drag, setDrag] = useState<{ a: number; b: number } | null>(null)
-  const dragRect = drag ? { x: Math.min(drag.a, drag.b), w: Math.abs(drag.b - drag.a) } : null
-  const handlers = {
-    onPointerDown: (e: PointerEvent) => {
-      if (e.button !== 0 || rows.length < 3) return
-      if (capture) try { (e.currentTarget as Element).setPointerCapture(e.pointerId) } catch {}
-      const x = svgXOf(e, width)
-      setDrag({ a: x, b: x })
-    },
-    onPointerMove: (e: PointerEvent) => {
-      const x = svgXOf(e, width)
-      if (drag) setDrag((prev) => (prev ? { ...prev, b: x } : null))
-      const near = findNearest(rows, tsOfX(x))
-      setHoverTs(near ? near.ts : null)
-    },
-    onPointerUp: (e: PointerEvent) => {
-      if (capture) try { (e.currentTarget as Element).releasePointerCapture(e.pointerId) } catch {}
-      if (drag && Math.abs(drag.b - drag.a) >= MIN_ZOOM_DRAG_PX) {
-        const next = clampZoomRange(tsOfX(drag.a), tsOfX(drag.b), minTs, maxTs)
-        if (next) setZoomRange(next)
-      }
-      setDrag(null)
-    },
-    onPointerCancel: () => { setDrag(null); setHoverTs(null) },
-    onPointerLeave: () => { if (!capture) setDrag(null); if (!drag || !capture) setHoverTs(null) },
-    onDblClick: () => setZoomRange(null),
-  }
-  return { drag, dragRect, handlers }
-}
 
 export interface LatencyChartProps {
   ping: PingPoint[]; probes: Record<string, string>; loss?: Record<string, number>
@@ -145,10 +112,11 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }, [visible, smooth])
 
   const height = compact ? 206 : 278
-  const plotW = Math.max(120, width - PLOT_PAD.l - PLOT_PAD.r), plotH = height - PLOT_PAD.t - PLOT_PAD.b, baseY = PLOT_PAD.t + plotH
-  const minTs = timeline[0]?.ts ?? 0, maxTs = timeline[timeline.length - 1]?.ts ?? 1, spanTs = Math.max(maxTs - minTs, 1)
-  const xOf = (ts: number) => PLOT_PAD.l + ((ts - minTs) / spanTs) * plotW
-  const tsOfX = (x: number) => minTs + Math.max(0, Math.min(1, (x - PLOT_PAD.l) / plotW)) * spanTs
+  const {
+    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
+  } = useTimePlot({ rows: timeline, hours, zoomRange, setZoomRange, syncTs: hoverTs, setSyncTs: setHoverTs },
+    width, height, { capture: true })
+  const { dragRect, handlers } = controls()
 
   const yScale = useMemo(() => {
     let lo = Infinity, hi = -Infinity
@@ -165,14 +133,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }, [visible, smooth, focusedId])
 
   const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - yScale.domainMin) / Math.max(yScale.domainMax - yScale.domainMin, 1))) * plotH
-  const effHours = zoomRange ? Math.max(0.25, (maxTs - minTs) / 3_600_000) : hours
-  const xTicks = useMemo(() => timeTicks(minTs, maxTs, width < 480 ? 4 : 7), [minTs, maxTs, width])
-  const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
-  const activePoint = useMemo(() => (hoverTs !== null ? findNearest(timeline, hoverTs) : null), [timeline, hoverTs])
-  const syncX = activePoint ? xOf(activePoint.ts) : null
-  const flipLeft = syncX !== null && syncX > width * 0.56
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
-  const { drag, dragRect, handlers } = useSinglePlotDrag(timeline, width, minTs, maxTs, tsOfX, setHoverTs, setZoomRange, true)
 
   const geos = useMemo(() => {
     const spotlight = visible.length === 1 ? visible[0].id : focusedId
@@ -199,18 +160,18 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   return (
     <div className={cn(embedded ? "rounded-lg border border-border/70 bg-card/85 p-3" : "surface space-y-3 p-4")}>
       <div className={cn("flex flex-wrap items-start justify-between gap-2.5", compact && "mb-2")}>
-        <div className="min-w-0 space-y-1">
+        <Stack space={1} className="min-w-0">
           <h4 className="text-xs font-semibold text-foreground">多线路 TCP / HTTP 延迟与丢包监测</h4>
           {!compact && (
-            <div className="tnum flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+            <Cluster gap={0} className="tnum gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
               {timeline.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
               <span>{timeline.length > 1 ? "· " : ""}采样 {timeline.length} 个点</span>
               <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
               {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</button>}
-            </div>
+            </Cluster>
           )}
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        </Stack>
+        <Cluster gap={1.5}>
           {headerExtra}
           <ToggleChip checked={smooth} label={compact ? "曲线平滑" : "削峰平滑"} onChange={setSmooth} />
           {!compact && (
@@ -228,11 +189,11 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               )}
             </>
           )}
-        </div>
+        </Cluster>
       </div>
 
       {!compact && chains.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
+        <Cluster className="rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
           {chains.map((c) => (
             <div key={c.chain} className="inline-flex min-w-0 items-center gap-1.5">
               <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: c.color }} />
@@ -240,11 +201,11 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               <span className="truncate text-muted-foreground">{c.chain}</span>
             </div>
           ))}
-        </div>
+        </Cluster>
       )}
 
       {!compact && (
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+        <Columns gap={2.5} className="grid-cols-1 xl:grid-cols-3">
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id), st = s.stats
             const lossTone = st.loss <= 0 ? "bg-online/12 text-online" : st.loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
@@ -253,28 +214,28 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                 onPointerEnter={() => active && setFocusedId(s.id)} onPointerLeave={() => setFocusedId(null)}
                 style={{ borderColor: active ? `color-mix(in oklab, ${s.color} 38%, var(--border))` : undefined, backgroundColor: active ? `color-mix(in oklab, ${s.color} 5%, var(--card))` : undefined }}
                 className={cn("flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition-all", active ? "shadow-2xs hover:shadow-xs" : "border-border/60 bg-muted/35 opacity-45 hover:opacity-70", focusedId === s.id && active && "ring-1 ring-brand/40")}>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
+                <Split>
+                  <Row shrinkable gap={1.5}>
                     <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: s.color }} />
                     <span className="truncate text-xs font-semibold text-foreground" title={s.name}>{s.name}</span>
                     {s.kind && <span className="rounded bg-muted px-1 py-px font-mono text-[9px] uppercase text-muted-foreground">{s.kind}</span>}
-                  </div>
+                  </Row>
                   <span className="tnum shrink-0 text-sm font-bold" style={{ color: active && st.latest !== null ? s.color : undefined }}>{formatMs(st.latest)}</span>
-                </div>
-                <div className="tnum flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
+                </Split>
+                <Toolbar gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
                   <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
                   <span className={cn("rounded px-1.5 py-px font-medium", lossTone)}>{s.kind === "http" ? "失败" : "丢包"} {st.loss.toFixed(1)}%</span>
-                </div>
-                <div className="tnum grid grid-cols-3 gap-1 border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
+                </Toolbar>
+                <Tiles columns={3} gap={1} className="tnum border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
                   <div>P99 <span className="font-medium text-foreground">{formatMs(st.p99)}</span></div>
                   <div>抖动 <span className="font-medium text-foreground">{st.jitter !== null ? `±${Math.round(st.jitter)}ms` : "—"}</span></div>
                   <div className="text-right">{st.count}点{st.interval ? ` · ${st.interval}s` : ""}</div>
-                  <div className="col-span-3 flex items-center justify-between text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></div>
-                </div>
+                  <Split gap={0} className="col-span-3 text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></Split>
+                </Tiles>
               </button>
             )
           })}
-        </div>
+        </Columns>
       )}
 
       <div ref={boxRef} className="relative w-full select-none">
@@ -286,20 +247,20 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               <div style={flipLeft ? { left: `${PLOT_PAD.l + 10}px` } : { right: `${PLOT_PAD.r + 10}px` }}
                 className="pointer-events-none absolute top-2 z-10 min-w-44 rounded-lg border bg-popover/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur-xs">
                 <div className="tnum mb-1.5 font-medium text-muted-foreground">{TIME_FULL.format(activePoint.ts)}</div>
-                <div className="space-y-1">
+                <Stack space={1}>
                   {visible.map((s) => {
                     const cell = activePoint.values[s.id]
                     return (
-                      <div key={s.id} className="tnum flex items-center justify-between gap-3">
+                      <Split key={s.id} gap={3} className="tnum">
                         <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} />{s.name}</span>
                         <span className={cn("font-semibold", !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground")}>
                           {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
                           {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">丢{Math.round(cell.loss)}%</span>}
                         </span>
-                      </div>
+                      </Split>
                     )
                   })}
-                </div>
+                </Stack>
               </div>
             )}
             <svg viewBox={`0 0 ${width} ${height}`} className={cn("block w-full cursor-crosshair touch-pan-y overflow-hidden", compact ? "h-[206px]" : "h-[278px]")} {...handlers}>
@@ -333,7 +294,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
       </div>
 
       {compact && (
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-2 border-t pt-3">
+        <Cluster className="mt-3 justify-center border-t pt-3">
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id)
             return (
@@ -347,7 +308,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               </button>
             )
           })}
-        </div>
+        </Cluster>
       )}
     </div>
   )
@@ -369,16 +330,12 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     samples.map((s) => ({ ...s, ts: s.ts > 0 && s.ts < 1e12 ? s.ts * 1000 : s.ts, val: s.ok && s.ping_ms !== null && Number.isFinite(s.ping_ms) ? s.ping_ms : null })).sort((a, b) => a.ts - b.ts),
     [samples],
   )
-  const rows = useMemo(() => {
-    if (!zoomRange) return allRows
-    const sliced = allRows.filter((r) => r.ts >= zoomRange[0] && r.ts <= zoomRange[1])
-    return sliced.length >= 2 ? sliced : allRows
-  }, [allRows, zoomRange])
-
-  const height = 256, plotW = Math.max(120, width - PLOT_PAD.l - PLOT_PAD.r), plotH = height - PLOT_PAD.t - PLOT_PAD.b, baseY = PLOT_PAD.t + plotH
-  const minTs = rows[0]?.ts ?? 0, maxTs = rows[rows.length - 1]?.ts ?? 1, spanTs = Math.max(maxTs - minTs, 1)
-  const xOf = (ts: number) => PLOT_PAD.l + ((ts - minTs) / spanTs) * plotW
-  const tsOfX = (x: number) => minTs + Math.max(0, Math.min(1, (x - PLOT_PAD.l) / plotW)) * spanTs
+  const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
+  const height = 256
+  const {
+    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
+  } = useTimePlot({ rows, hours, zoomRange, setZoomRange, syncTs: hoverTs, setSyncTs: setHoverTs }, width, height)
+  const { dragRect, handlers } = controls()
 
   const yScale = useMemo(() => {
     let lo = Infinity, hi = -Infinity
@@ -387,45 +344,38 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   }, [rows])
 
   const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - yScale.domainMin) / Math.max(yScale.domainMax - yScale.domainMin, 1))) * plotH
-  const effHours = zoomRange ? Math.max(0.25, (maxTs - minTs) / 3_600_000) : hours
-  const xTicks = useMemo(() => timeTicks(minTs, maxTs, width < 480 ? 4 : 7), [minTs, maxTs, width])
-  const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
   const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, smooth, connectGaps, plotW, yScale, minTs, spanTs])
   const failedXs = useMemo(() => rows.filter((r) => !r.ok).map((r) => xOf(r.ts)), [rows, minTs, spanTs, plotW])
-  const activePoint = useMemo(() => (hoverTs !== null ? findNearest(rows, hoverTs) : null), [rows, hoverTs])
-  const syncX = activePoint ? xOf(activePoint.ts) : null
-  const flipLeft = syncX !== null && syncX > width * 0.56
-  const { drag, dragRect, handlers } = useSinglePlotDrag(rows, width, minTs, maxTs, tsOfX, setHoverTs, setZoomRange)
 
   if (!rows.length) {
     return <div className="rounded-xl border border-border/60 bg-muted/20 py-10 text-center text-xs text-muted-foreground">该时间窗口暂无端到端响应采样记录</div>
   }
 
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <div className="tnum flex flex-wrap items-center gap-2">
+    <Stack space={2.5}>
+      <Toolbar className="text-[11px] text-muted-foreground">
+        <Cluster className="tnum">
           {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
           <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
           {failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>}
           {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand/18">还原缩放</button>}
-        </div>
-        <div className="flex items-center gap-1.5">
+        </Cluster>
+        <Row gap={1.5}>
           <ToggleChip checked={smooth} label="平滑曲线" compactPadding onChange={setSmooth} />
           <ToggleChip checked={connectGaps} label="断点连线" compactPadding onChange={setConnectGaps} />
-        </div>
-      </div>
+        </Row>
+      </Toolbar>
       <div ref={boxRef} className="relative w-full select-none">
         {activePoint && syncX !== null && !drag && (
           <div style={flipLeft ? { left: `${PLOT_PAD.l + 10}px` } : { right: `${PLOT_PAD.r + 10}px` }}
             className="pointer-events-none absolute top-2 z-10 max-w-64 rounded-lg border bg-popover/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur-xs">
             <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_FULL.format(activePoint.ts)}</div>
-            <div className="tnum flex items-center justify-between gap-3">
+            <Split gap={3} className="tnum">
               <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
               <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
                 {activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}
               </span>
-            </div>
+            </Split>
             {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
           </div>
         )}
@@ -444,6 +394,6 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
           )}
         </svg>
       </div>
-    </div>
+    </Stack>
   )
 }

@@ -1,3 +1,4 @@
+import { Cluster, Columns, Row, Stack, Toolbar } from "@/components/Layout"
 import { memo } from "@/lib/memo"
 import { useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/api"
@@ -103,14 +104,14 @@ const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling
         onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), toggle())}
         className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), open && "bg-accent/40")}>
         <td className="py-2 pr-2 pl-3.5">
-          <div className="flex items-center gap-2">
+          <Row>
             <span className="text-muted-foreground">{open ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}</span>
             <span className={cn("size-2 shrink-0 rounded-full", muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40")} />
             <CountryFlag code={node.country} />
             <span className="max-w-44 truncate font-medium text-foreground" title={node.name}>{node.name}</span>
             <WorkloadBadges node={node} compact /><EdgeTelemetryPills node={node} compact />
             {live?.temp && <TempBadge temp={live.temp} />}
-          </div>
+          </Row>
         </td>
         <td className="px-2 py-2 text-muted-foreground max-lg:hidden">
           <span className="inline-flex items-center gap-1.5"><OsIcon os={node.os} /><span className="max-w-24 truncate">{distroShort(node.os) || "—"}</span></span>
@@ -166,16 +167,16 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
   ]
 
   return (
-    <div className="space-y-3 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+    <Stack space={3} className="text-xs">
+      <Toolbar>
+        <Cluster>
           <span className="font-semibold text-foreground">{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}C` : `${node.cpu_cores}C CPU`}</span>
           <span className="text-muted-foreground">·</span>
           <span className="text-muted-foreground">{[osName(node.os), node.kernel, node.virt !== "none" && node.virt, node.arch].filter(Boolean).join(" / ")}</span>
           <RemarkPills node={node} />
           {live && <RouteUnlockPills routes={live.routes} unlocks={live.unlocks} />}
-        </div>
-        <div className="flex items-center gap-2">
+        </Cluster>
+        <Row>
           <button type="button" onClick={(ev) => { ev.stopPropagation(); onShare() }}
             className="inline-flex items-center gap-1 rounded-lg border bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
             <IconShare className="size-3.5 text-brand" />{pick("Share Card", "共有カード", "分享 / 出鸡卡")}
@@ -184,13 +185,13 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
             className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">
             {pick("Full Telemetry →", "詳細を開く →", "进入完整详情 →")}
           </button>
-        </div>
-      </div>
-      <div className="tnum grid gap-x-6 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-4">
+        </Row>
+      </Toolbar>
+      <Columns gap={0} className="tnum gap-x-6 gap-y-1.5 lg:grid-cols-4">
         {specCells.map((cell) => <div key={cell.label}><span className="text-muted-foreground">{cell.label}</span>{cell.value}</div>)}
-      </div>
+      </Columns>
       {live?.disks && live.disks.length > 0 && (
-        <div className="flex flex-wrap gap-2 pt-1">
+        <Cluster align="stretch" className="pt-1">
           {live.disks.map((part) => (
             <span key={part.mount} className="tnum inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 text-[11px]">
               <span className="font-medium text-foreground">{part.mount}</span>
@@ -198,9 +199,9 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
               <span>{pair(part.used, part.total)}</span>
             </span>
           ))}
-        </div>
+        </Cluster>
       )}
       <LazyLatencyPanel nodeId={node.id} />
-    </div>
+    </Stack>
   )
 }

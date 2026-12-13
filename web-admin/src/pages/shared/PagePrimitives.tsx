@@ -3,13 +3,14 @@ import { Command, Segments } from "@/components/common"
 import {
   Badge,
   Button,
+  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   Modal,
-  Row,
   Stack,
+  Toolbar,
 } from "@/components/ui"
 import type { CommandPlatform } from "@/lib/commands"
 
@@ -29,13 +30,13 @@ export const StatusTag = ({ tone, children, title, className = "" }: { tone: Sta
 )
 
 export const SectionHeader = ({ icon, title, badge, description, action }: { icon?: ReactNode; title: ReactNode; badge?: ReactNode; description?: ReactNode; action?: ReactNode }) => (
-  <Row wrap split align="start" gap={3}>
+  <Toolbar align="start" gap={3}>
     <div className="min-w-0 flex-1">
-      <Row wrap>{icon}<h3 className="text-sm font-medium">{title}</h3>{badge}</Row>
+      <Cluster>{icon}<h3 className="text-sm font-medium">{title}</h3>{badge}</Cluster>
       {description && <div className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</div>}
     </div>
     {action && <div className="shrink-0">{action}</div>}
-  </Row>
+  </Toolbar>
 )
 
 export const EmptyBox = ({ children, className = "" }: { children: ReactNode; className?: string }) => (
@@ -67,10 +68,10 @@ export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel 
   platformOptions: { key: CommandPlatform; label: string }[]; hint?: ReactNode; command: string; placeholder?: string; commandClass?: string; actions?: ReactNode
 }) => (
   <Stack space={2.5}>
-    <Row wrap split>
+    <Toolbar>
       {title ? <h3 className="text-sm font-medium">{title}</h3> : hint && <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p>}
       <Segments label={platformLabel} options={platformOptions} value={platform} onPick={onPlatformChange} />
-    </Row>
+    </Toolbar>
     {title && hint && <p className="text-xs text-muted-foreground">{hint}</p>}
     <Command className={`${commandClass} ${command ? "" : "text-muted-foreground"}`}>{command || placeholder}</Command>
     {actions}

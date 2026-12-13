@@ -1,3 +1,4 @@
+import { Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
 import { api, bucketBy, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/api"
@@ -249,8 +250,8 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
   return (
     <div className="min-h-svh pb-14">
       <header className="sticky top-0 z-30 border-b border-border/80 bg-background/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1120px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+        <Toolbar gap={3} className="mx-auto max-w-[1120px] px-4 py-3 sm:px-6">
+          <Row shrinkable gap={3}>
             {data?.page.logo_url && !logoFailed ? (
               <img src={data.page.logo_url} alt={data.page.title} onError={() => setLogoFailed(true)} className="size-8 shrink-0 rounded-lg object-contain ring-1 ring-border/60" />
             ) : (
@@ -262,9 +263,9 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
               <h1 className="truncate text-base font-semibold tracking-tight text-foreground">{data?.page.title || "基础设施状态中心"}</h1>
               {data?.page.subtitle && <p className="truncate text-xs text-muted-foreground">{data.page.subtitle}</p>}
             </div>
-          </div>
+          </Row>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <Cluster>
             {data && !err && (
               <div className="inline-flex items-center rounded-lg border bg-card p-0.5 shadow-2xs">
                 <button type="button" onClick={() => triggerExport("png")} title="生成并下载 2x Retina 超清月度 SLA 可用性报告长图 (PNG)"
@@ -299,18 +300,18 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                 </button>
               ))}
             </div>
-          </div>
-        </div>
+          </Cluster>
+        </Toolbar>
       </header>
 
       <main className="mx-auto max-w-[1120px] space-y-5 px-4 pt-5 sm:px-6">
         {err && !data ? (
-          <div className="surface space-y-3 py-16 text-center">
+          <Stack space={3} className="surface py-16 text-center">
             <p className="text-sm font-medium text-danger">无法加载公开状态页：{err}</p>
             <button type="button" onClick={() => fetchStatus(false)} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">重试加载</button>
-          </div>
+          </Stack>
         ) : !data ? (
-          <div className="space-y-4"><div className="surface h-28 animate-pulse bg-muted/40" /><div className="surface h-72 animate-pulse bg-muted/40" /></div>
+          <Stack><div className="surface h-28 animate-pulse bg-muted/40" /><div className="surface h-72 animate-pulse bg-muted/40" /></Stack>
         ) : (
           <>
             {err ? (
@@ -323,82 +324,82 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
             ) : (
             <section className={cn("surface relative overflow-hidden p-5 sm:p-6", hero.border)}>
               <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2.5">
+                <Stack space={1.5}>
+                  <Cluster gap={2.5}>
                     <span className="relative flex size-3.5 items-center justify-center"><span className={cn("size-3 rounded-full", hero.dot)} /></span>
                     <span className="text-lg font-bold tracking-tight text-foreground sm:text-xl">{hero.en}</span>
                     <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset", hero.badge)}>{hero.zh}</span>
-                  </div>
+                  </Cluster>
                   <p className="tnum text-xs text-muted-foreground">
                     当前监控 {nodes.length} 个服务节点 · 在线 {nodes.filter((n) => n.online).length}/{nodes.length}
                     {activeIncidents.length > 0 && ` · ${activeIncidents.length} 项进行中事件`}
                   </p>
-                </div>
-                <div className="flex items-center gap-5 border-t border-border/60 pt-3 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-6">
+                </Stack>
+                <Row gap={5} className="border-t border-border/60 pt-3 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-6">
                   <div>
                     <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">30d Fleet SLA</div>
                     <div className={cn("tnum mt-0.5 text-2xl font-extrabold tracking-tight sm:text-3xl", (fleetSla ?? 100) >= 99.5 ? "text-online" : (fleetSla ?? 100) >= 98 ? "text-warn" : "text-danger")}>
                       {fleetSla != null ? `${fleetSla.toFixed(2)}%` : "—"}
                     </div>
                   </div>
-                </div>
+                </Row>
               </div>
             </section>
             )}
 
             <section className="surface space-y-3.5 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2"><IconAlert className="size-4 text-brand" /><h2 className="text-sm font-semibold text-foreground">{t("spTimeline")}</h2></div>
+              <Toolbar>
+                <Row><IconAlert className="size-4 text-brand" /><h2 className="text-sm font-semibold text-foreground">{t("spTimeline")}</h2></Row>
                 {!err && <span className="tnum text-xs text-muted-foreground">{activeIncidents.length > 0 ? `${activeIncidents.length}` : t("spNoActive")}</span>}
-              </div>
+              </Toolbar>
               {incidents.length === 0 ? !err && (
-                <div className="flex items-center gap-2.5 rounded-xl border border-online/20 bg-online/[0.04] px-4 py-3 text-xs text-foreground/90">
+                <Row gap={2.5} className="rounded-xl border border-online/20 bg-online/[0.04] px-4 py-3 text-xs text-foreground/90">
                   <IconShield className="size-4 shrink-0 text-online" /><span>{t("spNoIncidents")}</span>
-                </div>
+                </Row>
               ) : (
-                <div className="relative space-y-3 pl-4 before:absolute before:top-2 before:bottom-2 before:left-1.5 before:w-px before:bg-border">
+                <Stack space={3} className="relative pl-4 before:absolute before:top-2 before:bottom-2 before:left-1.5 before:w-px before:bg-border">
                   {incidents.map((inc: Incident) => {
                     const st = incidentStatusMeta(inc.status), sev = incidentSeverityMeta(inc.severity), active = isIncidentActive(inc)
                     const body = incidentBody(inc), created = formatIncidentTimestamp(inc.created_at), resolved = formatIncidentTimestamp(inc.resolved_at)
                     return (
                       <article key={inc.id} className={cn("relative rounded-xl border p-3.5 text-xs transition-colors", active ? "border-warn/35 bg-warn/[0.03] dark:bg-warn/[0.05]" : "border-border/70 bg-muted/20")}>
                         <span className={cn("absolute top-4 -left-[13.5px] size-2.5 rounded-full ring-4 ring-card", st.dot)} />
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                        <Toolbar>
+                          <Cluster gap={1.5}>
                             <span className={cn("rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset", st.cls)}>{st.label}</span>
                             {sev && <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", sev.cls)}>{sev.label}</span>}
                             <h3 className="text-[13px] font-semibold text-foreground">{inc.title}</h3>
-                          </div>
+                          </Cluster>
                           <span className="tnum text-[11px] text-muted-foreground">{created}{resolved ? ` → 已恢复 (${resolved})` : ""}</span>
-                        </div>
+                        </Toolbar>
                         {body && <p className="mt-2 whitespace-pre-wrap leading-relaxed text-muted-foreground">{body}</p>}
                       </article>
                     )
                   })}
-                </div>
+                </Stack>
               )}
             </section>
 
             {Array.isArray(data.domain_watches) && data.domain_watches.length > 0 && (
               <section className="surface divide-y divide-border/70 overflow-hidden">
-                <div className="flex items-center justify-between bg-muted/35 px-4 py-2.5 text-xs">
-                  <div className="flex items-center gap-2"><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">HTTPS / SSL 拨测与证书监测</span></div>
+                <Split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
+                  <Row><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">HTTPS / SSL 拨测与证书监测</span></Row>
                   <span className="tnum text-[11px] text-muted-foreground">正常 {data.domain_watches.filter((w) => w.ok).length} / {data.domain_watches.length}</span>
-                </div>
+                </Split>
                 <div className="divide-y divide-border/60">
                   {data.domain_watches.map((w) => (
-                    <div key={w.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-                      <div className="flex min-w-0 items-center gap-2">
+                    <Toolbar key={w.id} className="px-4 py-3 text-xs">
+                      <Row shrinkable>
                         <span className={cn("size-2 shrink-0 rounded-full", w.ok ? "bg-online" : "bg-danger")} />
                         <span className="truncate font-semibold text-foreground">{w.name || w.domain}</span>
                         <span className="truncate font-mono text-[11px] text-muted-foreground">{w.domain}{w.port && w.port !== 443 ? `:${w.port}` : ""}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                      </Row>
+                      <Cluster gap={1.5} className="font-mono text-[11px]">
                         {w.cert_days != null && <span className={cn("rounded-full px-2 py-0.5 ring-1 ring-inset", w.cert_days <= 14 ? "bg-warn/15 text-warn ring-warn/30" : "bg-online/12 text-online ring-online/25")}>SSL {w.cert_days}d</span>}
                         {w.chain_ok != null && <span className={cn("rounded-full px-2 py-0.5 ring-1 ring-inset", w.chain_ok ? "bg-online/10 text-online ring-online/20" : "bg-danger/15 text-danger ring-danger/30")}>TLS {w.chain_ok ? "OK" : "ERR"}</span>}
                         {w.dns_ok != null && <span className={cn("rounded-full px-2 py-0.5 ring-1 ring-inset", w.dns_ok ? "bg-brand/10 text-brand ring-brand/20" : "bg-danger/15 text-danger ring-danger/30")}>DNS {w.dns_ok ? "OK" : "ERR"}</span>}
-                      </div>
-                    </div>
+                      </Cluster>
+                    </Toolbar>
                   ))}
                 </div>
               </section>
@@ -406,17 +407,17 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
 
             {groupedNodes.map(([groupName, groupList]) => (
               <section key={groupName} className="surface divide-y divide-border/70 overflow-hidden">
-                <div className="flex items-center justify-between bg-muted/35 px-4 py-2.5 text-xs">
+                <Split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
                   <span className="font-semibold text-foreground">{groupName}</span>
                   <span className="tnum text-[11px] text-muted-foreground">在线 {groupList.filter((n) => n.online).length} / {groupList.length}</span>
-                </div>
+                </Split>
                 {groupList.map((node) => {
                   const m = node.online ? node.metrics : null, services = m?.services ?? [], downSvc = services.filter((s) => !s.ok).length, showHw = data.page.show_hardware
                   return (
-                    <div key={node.id} className="space-y-2.5 px-4 py-3.5 transition-colors hover:bg-accent/35">
+                    <Stack key={node.id} space={2.5} className="px-4 py-3.5 transition-colors hover:bg-accent/35">
                       <div className="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
+                        <Stack space={1} className="min-w-0">
+                          <Cluster>
                             <CountryFlag code={node.country} />
                             <span className="truncate text-[13.5px] font-semibold text-foreground">{node.name}</span>
                             {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
@@ -427,10 +428,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                             )}
                             <RemarkPills node={node} max={3} />
                             <EdgeTelemetryPills node={node} compact />
-                          </div>
+                          </Cluster>
                           {m && (m.routes?.length || m.unlocks?.length) ? <RouteUnlockPills routes={m.routes} unlocks={m.unlocks} compact /> : null}
                           {showHw && (node.cpu_name || node.cpu_cores > 0) && (
-                            <div className="tnum flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                            <Cluster gap={3} className="tnum text-[11px] text-muted-foreground">
                               <span>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核`}</span>
                               {node.mem_total > 0 && <span>内存 {bytes(node.mem_total)}</span>}
                               {m && (
@@ -439,22 +440,22 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                                   <span className="inline-flex items-center gap-0.5"><IconArrowUp className="size-3 text-brand" />{compactRate(m.net_tx)}</span>
                                 </span>
                               )}
-                            </div>
+                            </Cluster>
                           )}
-                        </div>
-                        <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end">
+                        </Stack>
+                        <Toolbar gap={3} className="sm:justify-end">
                           <UptimeBars bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
                           <StatusBadge node={node} compact />
-                        </div>
+                        </Toolbar>
                       </div>
                       {showHw && m && (
-                        <div className="grid grid-cols-3 gap-3 pt-1 sm:max-w-lg">
+                        <Tiles columns={3} gap={3} className="pt-1 sm:max-w-lg">
                           <Meter label="CPU" pct={m.cpu} foot={`Load ${m.load[0].toFixed(2)}`} />
                           <Meter label="内存" pct={percent(m.mem_used, m.mem_total)} foot={pair(m.mem_used, m.mem_total)} />
                           <Meter label="存储" pct={percent(m.disk_used, m.disk_total)} foot={pair(m.disk_used, m.disk_total)} />
-                        </div>
+                        </Tiles>
                       )}
-                    </div>
+                    </Stack>
                   )
                 })}
               </section>
@@ -462,10 +463,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
 
             {data.page.show_matrix && matrixNodes.length > 0 && matrixTasks.length > 0 && (
               <section className="space-y-2.5">
-                <div className="flex items-center justify-between px-1 text-xs">
+                <Split gap={0} className="px-1 text-xs">
                   <span className="font-semibold text-foreground">{t("spMatrixTitle")}</span>
                   <span className="text-[11px] text-muted-foreground">24h RTT / Jitter</span>
-                </div>
+                </Split>
                 <div className="surface overflow-x-auto">
                   <table className="w-full border-collapse text-xs">
                     <thead>
@@ -487,7 +488,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                         return (
                           <tr key={node.id} className="hover:bg-accent/30">
                             <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
-                              <div className="flex items-center gap-2"><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></div>
+                              <Row><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Row>
                             </td>
                             {matrixTasks.map((task) => {
                               const c = cells[String(task.id)], ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100

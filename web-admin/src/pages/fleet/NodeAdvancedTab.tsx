@@ -2,8 +2,20 @@ import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, Field, Segments, TextField } from "@/components/common"
-import { Badge, Button, Choice, Columns, Row, SelectItem, Stack } from "@/components/ui"
+import {
+  Badge,
+  Button,
+  Choice,
+  Cluster,
+  Columns,
+  Row,
+  SelectItem,
+  Split,
+  Stack,
+  Toolbar,
+} from "@/components/ui"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/api"
+import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
 
 const EXTRA_FLAGS = [
@@ -26,49 +38,48 @@ const BLANK_DDNS: DdnsDraft = { provider: "cloudflare", zone_id: "", record_name
 export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, onRblChanged }: {
   node: Node; probeExtra: number; setProbeExtra: React.Dispatch<React.SetStateAction<number>>; onRblChanged: () => void
 }) {
-  const [rblHits, setRblHits] = useState<string[]>(() => node.rbl_hits ?? []), [rblChecked, setRblChecked] = useState(() => (node.rbl_checked_at ?? 0) > 0), [rblBusy, setRblBusy] = useState(false)
+  const [rblHits, setRblHits] = useState<string[]>(() => node.rbl_hits ?? []), [rblChecked, setRblChecked] = useState(() => (node.rbl_checked_at ?? 0) > 0)
+  const [rblBusy, checkRbl] = useDialogSave()
   const [ddnsList, setDdnsList] = useState<DdnsRule[]>([]), [ddnsLoaded, setDdnsLoaded] = useState(false), [draft, setDraft] = useState<DdnsDraft | null>(null)
-  const [savingDdns, setSavingDdns] = useState(false), [syncingId, setSyncingId] = useState<number | null>(null), [removingId, setRemovingId] = useState<number | null>(null)
+  const [savingDdns, saveRule] = useDialogSave()
+  const [syncingId, sync] = usePendingAction<number | null>(null)
+  const [removingId, remove] = usePendingAction<number | null>(null)
 
   const loadDdns = useCallback(() => { listDdnsRules(node.id).then((rows) => { setDdnsList(rows); setDdnsLoaded(true) }).catch(() => setDdnsLoaded(true)) }, [node.id])
   const patch = <K extends keyof DdnsDraft>(k: K, v: DdnsDraft[K]) => setDraft((p) => (p ? { ...p, [k]: v } : p))
 
-  async function runRbl() {
-    setRblBusy(true)
-    try {
-      const resp = await checkNodeRbl(node.id), hits = resp.rbl_hits ?? resp.hits ?? []
-      setRblHits(hits); setRblChecked(true)
-      if (hits.length) toast.warning(`检测到 ${hits.length} 项 RBL 黑名单命中：${hits.join(", ")}`)
-      else toast.success("节点公网 IP 未命中主流 RBL 黑名单")
-      onRblChanged()
-    } catch (err) { toast.error((err as Error).message) } finally { setRblBusy(false) }
-  }
+  const runRbl = () => checkRbl(async () => {
+    const resp = await checkNodeRbl(node.id), hits = resp.rbl_hits ?? resp.hits ?? []
+    setRblHits(hits); setRblChecked(true)
+    if (hits.length) toast.warning(`检测到 ${hits.length} 项 RBL 黑名单命中：${hits.join(", ")}`)
+    else toast.success("节点公网 IP 未命中主流 RBL 黑名单")
+    onRblChanged()
+  })
 
-  async function saveDdns() {
+  function saveDdns() {
     if (!draft) return
     const record = draft.record_name.trim()
     if (!record) return void toast.error("请填写需要绑定的完整域名记录，如 hk1.example.com")
     if (!draft.id && !draft.token.trim()) return void toast.error(`请填写 ${DDNS_META[draft.provider].tokenLbl}`)
-    setSavingDdns(true)
-    try {
+    return saveRule(async () => {
       const body = { node_id: node.id, provider: draft.provider, zone_id: draft.zone_id.trim(), record_name: record, ip_mode: draft.ip_mode, enabled: draft.enabled, ...(draft.token.trim() ? { token: draft.token.trim() } : {}) }
       if (draft.id) { await updateDdnsRule(draft.id, body); toast.success(`DDNS 规则「${record}」已更新`) }
       else { await createDdnsRule(body); toast.success(`DDNS 规则「${record}」已创建`) }
       setDraft(null); loadDdns()
-    } catch (err) { toast.error((err as Error).message) } finally { setSavingDdns(false) }
+    })
   }
 
-  async function syncRule(item: DdnsRule) {
-    setSyncingId(item.id)
-    try { const r = await syncDdnsRule(item.id), ip = r.ip || r.last_ip; toast.success(ip ? `已同步 ${item.record_name} → ${ip}` : `已触发「${item.record_name}」即时同步`); loadDdns() }
-    catch (err) { toast.error((err as Error).message) } finally { setSyncingId(null) }
-  }
+  const syncRule = (item: DdnsRule) => sync(item.id, async () => {
+    const r = await syncDdnsRule(item.id), ip = r.ip || r.last_ip
+    toast.success(ip ? `已同步 ${item.record_name} → ${ip}` : `已触发「${item.record_name}」即时同步`)
+    loadDdns()
+  })
 
-  async function removeRule(item: DdnsRule) {
-    setRemovingId(item.id)
-    try { await deleteDdnsRule(item.id); toast.success(`已删除 DDNS 规则「${item.record_name}」`); loadDdns() }
-    catch (err) { toast.error((err as Error).message) } finally { setRemovingId(null) }
-  }
+  const removeRule = (item: DdnsRule) => remove(item.id, async () => {
+    await deleteDdnsRule(item.id)
+    toast.success(`已删除 DDNS 规则「${item.record_name}」`)
+    loadDdns()
+  })
 
   const activeCount = EXTRA_FLAGS.filter((c) => (probeExtra & c.bit) !== 0).length
   const meta = draft ? DDNS_META[draft.provider] : null
@@ -89,22 +100,22 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
       </Stack>
 
       <Stack space={2} className="border-t pt-3.5">
-        <Row wrap split>
+        <Toolbar>
           <Stack space={0.5}><div className="text-xs font-medium">IP 信誉与邮件/反欺诈黑名单 (DNSBL / RBL)</div><div className="text-[11px] text-muted-foreground">即时查询 Spamhaus / Barracuda / SpamCop 等主流 DNSBL，排查节点 IP 是否被污染拉黑</div></Stack>
           <Button type="button" size="xs" variant="outline" disabled={rblBusy} onClick={runRbl}><RefreshCw className={`size-3 ${rblBusy ? "animate-spin" : ""}`} />{rblBusy ? "检测中…" : "检测 IP 黑名单 (RBL)"}</Button>
-        </Row>
-        <Row wrap gap={1.5}>
+        </Toolbar>
+        <Cluster gap={1.5}>
           {rblHits.length > 0 ? rblHits.map((hit) => <StatusPill key={hit} tone="crit" mono className="px-2 py-0.5 text-[11px]"><ShieldAlert className="mr-1 size-3" /> {hit}</StatusPill>)
             : rblChecked ? <StatusPill tone="ok" className="px-2 py-0.5 text-[11px]">未命中黑名单 (Clean)</StatusPill>
             : <span className="text-[11px] text-muted-foreground">尚未检测，点击右侧按钮立即校验</span>}
-        </Row>
+        </Cluster>
       </Stack>
 
       <Stack space={2.5} className="border-t pt-3.5">
-        <Row wrap split>
+        <Toolbar>
           <Stack space={0.5}><div className="text-xs font-medium">DDNS 动态域名规则</div><div className="text-[11px] text-muted-foreground">节点出口 IPv4 / IPv6 变化时由 Hub 自动同步至 DNS 服务商，无需在机器上额外部署 ddns 脚本</div></Stack>
           {!draft && <Button type="button" size="xs" variant="outline" onClick={() => setDraft({ ...BLANK_DDNS })}><Plus className="size-3" /> 添加 DDNS 规则</Button>}
-        </Row>
+        </Toolbar>
         {draft && meta && (
           <Stack space={3} className="rounded-lg border bg-background p-3 text-xs">
             <Columns gap={3}>
@@ -140,13 +151,13 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
               onValue={(value) => patch("token", value)}
               placeholder={draft.id ? "••••••••" : meta.tokenPh}
             />
-            <Row split gap={0} className="pt-1">
+            <Split gap={0} className="pt-1">
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs"><input type="checkbox" checked={draft.enabled} onChange={(e) => patch("enabled", e.target.checked)} className="rounded accent-primary" /><span>启用自动同步</span></label>
               <Row gap={1.5}>
                 <Button type="button" size="xs" variant="ghost" onClick={() => setDraft(null)}>取消</Button>
                 <Button type="button" size="xs" disabled={savingDdns} onClick={saveDdns}>{savingDdns ? "保存中…" : "保存规则"}</Button>
               </Row>
-            </Row>
+            </Split>
           </Stack>
         )}
         {ddnsList.length > 0 ? (
@@ -154,14 +165,14 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
             {ddnsList.map((rule) => {
               const active = rule.enabled === true || rule.enabled === 1
               return (
-                <Row key={rule.id} wrap split className="py-2.5 text-xs">
+                <Toolbar key={rule.id} className="py-2.5 text-xs">
                   <Stack space={0.5} className="min-w-0">
-                    <Row wrap gap={1.5}>
+                    <Cluster gap={1.5}>
                       <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{DDNS_META[rule.provider]?.label ?? rule.provider}</Badge>
                       <code className="font-mono font-medium">{rule.record_name}</code>
                       <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{rule.ip_mode}</Badge>
                       {!active && <StatusPill>已暂停</StatusPill>}
-                    </Row>
+                    </Cluster>
                     <div className="tnum text-[11px] text-muted-foreground">
                       {rule.last_ip ? `最近同步 ${rule.last_ip}` : "尚未同步"}{rule.last_sync_at > 0 ? ` · ${new Date(rule.last_sync_at * 1000).toLocaleString("zh-CN")}` : ""}
                       {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}
@@ -172,7 +183,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
                     <Button type="button" size="icon" variant="ghost" title="编辑 DDNS" onClick={() => setDraft({ id: rule.id, provider: rule.provider, zone_id: rule.zone_id, record_name: rule.record_name, token: "", ip_mode: rule.ip_mode, enabled: active })}><Pencil className="size-3.5" /></Button>
                     <Button type="button" size="icon" variant="ghost" disabled={removingId === rule.id} title="删除 DDNS" onClick={() => removeRule(rule)}><Trash2 className="size-3.5 text-destructive" /></Button>
                   </Row>
-                </Row>
+                </Toolbar>
               )
             })}
           </div>

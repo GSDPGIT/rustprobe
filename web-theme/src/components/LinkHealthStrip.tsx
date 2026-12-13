@@ -1,3 +1,4 @@
+import { Cluster, Split, Toolbar } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { PublicPushMonitor } from "@/lib/api"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
@@ -95,7 +96,7 @@ export function LinkHealthStrip({
       aria-label={isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}
       className="surface px-2.5 py-2"
     >
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5 md:flex-nowrap">
+      <Cluster gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
         <div className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-foreground">
           <IconActivity className="size-3.5 text-brand" />
           <span>{isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}</span>
@@ -103,7 +104,7 @@ export function LinkHealthStrip({
 
         <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 md:block" />
 
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 md:flex-nowrap">
+        <Cluster shrinkable gap={1} className="flex-1 md:flex-nowrap">
           {visible.map((m, idx) => {
             const st = monitorStatus(m, isEn, isJa)
             const clockText = formatPushClock(m.last_push_at)
@@ -170,12 +171,12 @@ export function LinkHealthStrip({
                       popoverAlign,
                     )}
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <Split>
                       <span className="truncate font-semibold text-foreground">{m.name}</span>
                       <span className={cn("tnum shrink-0 font-semibold", st.tone === "ok" ? "text-online" : st.tone === "warn" ? "text-warn" : "text-danger")}>
                         {st.statusText}
                       </span>
-                    </div>
+                    </Split>
                     {clockText && (
                       <div className="tnum mt-0.5 text-[10px] text-muted-foreground">
                         {isEn ? `Updated: ${clockText}` : isJa ? `最終更新：${clockText}` : `最近上报：${clockText}`}
@@ -191,17 +192,17 @@ export function LinkHealthStrip({
                         {isEn ? `Reply: ${m.last_msg}` : isJa ? `応答：${m.last_msg}` : `返回：${m.last_msg}`}
                       </div>
                     )}
-                    <div className="tnum mt-1.5 flex flex-wrap items-center justify-between gap-1 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
+                    <Toolbar gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
                       <span>{isEn ? `Every ${m.interval_secs}s · Grace ${m.grace_secs}s` : isJa ? `間隔 ${m.interval_secs}s · 猶予 ${m.grace_secs}s` : `周期 ${m.interval_secs}s · 宽限 ${m.grace_secs}s`}</span>
                       <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>
-                    </div>
+                    </Toolbar>
                   </div>
                 )}
               </div>
             )
           })}
-        </div>
-      </div>
+        </Cluster>
+      </Cluster>
     </section>
   )
 }
