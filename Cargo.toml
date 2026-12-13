@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["hub", "agent", "net-policy", "wire-codec"]
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+panic = "abort"
+strip = true

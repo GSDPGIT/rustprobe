@@ -1,0 +1,647 @@
+//! SQLite storage coordinator: pooled read-only readers, batched telemetry writes, settings cache, and domain submodules.
+
+mod alerts; mod auth; mod backup; mod fleet; mod integrations;
+mod models; mod probes; mod schema; mod status; mod telemetry;
+
+use std::{
+    collections::HashMap,
+    sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Mutex, MutexGuard, RwLock, TryLockError},
+    time::Duration,
+};
+
+use anyhow::Result;
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use tokio::runtime::RuntimeFlavor;
+
+use crate::{crypto::Keyring, recurring::Recurring, zone::Zone};
+
+pub(crate) use fleet::MuteResult;
+pub(crate) use models::defaults;
+pub use models::{
+    AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
+    DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
+    NotifyChannelRow, PanelUserInput, PasskeyRecord, PingTask, ProbeDiagSummary, PushMonitorInput,
+    PushMonitorRow, Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
+};
+
+/// Maximum duration agent report writes stay buffered in the open batch transaction.
+pub const BATCH: Duration = Duration::from_secs(1);
+
+/// High-resolution minute history retention ceiling in days.
+pub const DETAIL_DAYS: i64 = 7;
+
+/// Upper bound on total history retention in days.
+pub const MAX_RETENTION_DAYS: i64 = 365;
+
+/// Default retention window when unconfigured.
+pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 30;
+
+/// Setting key storing the hourly rollup watermark timestamp.
+pub(crate) const ROLLED: &str = "history_rolled";
+
+/// Late-arrival buffer (seconds) before an hour is considered settled for rollup.
+const LATE: i64 = 3_600 + 60;
+
+const READER_POOL_SIZE: usize = 4;
+
+/// Primary-key-ordered scan for per-minute latency chart buckets.
+const PING_ROWS: &str = "SELECT ts/?3, task_id, latency FROM ping_record
+     WHERE node_id=?1 AND ts>=?2
+           AND task_id IN (SELECT task_id FROM ping_node WHERE node_id=?1)
+     ORDER BY ts";
+
+/// Primary-key-ordered scan for hourly latency chart buckets before watermark `?4`.
+const PING_HOURS: &str = "SELECT ts/?3, task_id, answered, lost, latency, lo, hi FROM ping_hour
+     WHERE node_id=?1 AND ts>=?2 AND ts<?4
+           AND task_id IN (SELECT task_id FROM ping_node WHERE node_id=?1)
+     ORDER BY ts";
+
+static HALTED: AtomicBool = AtomicBool::new(false);
+
+/// Signals long-running maintenance loops (`roll_up`, `prune`) to stop cleanly on shutdown.
+pub fn halt() {
+    HALTED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn halted() -> bool {
+    HALTED.load(Ordering::Relaxed)
+}
+
+/// Extracts the underlying SQLite error code from anywhere in an `anyhow::Error` chain.
+pub fn error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    err.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+}
+
+// Report a domain-specific message only for constraint failures. All other
+// database errors retain their original type for internal diagnostics.
+fn constraint(message: &'static str) -> impl FnOnce(rusqlite::Error) -> anyhow::Error {
+    move |error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation) => {
+            anyhow::Error::from(error).context(crate::Shown(message.to_owned()))
+        }
+        _ => error.into(),
+    }
+}
+
+fn check_capacity(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    limit: i64,
+    message: impl FnOnce(i64) -> String,
+) -> Result<()> {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let count: i64 = tx.prepare_cached(&sql)?.query_row([], |row| row.get(0))?;
+    if count >= limit {
+        refuse!("{}", message(limit));
+    }
+    Ok(())
+}
+
+/// Sanitizes untrusted agent-reported text by stripping control and HTML/attribute metacharacters.
+pub fn reported_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '\''))
+        .take(max_chars)
+        .collect()
+}
+
+/// Points SQLite temp scratch files at the database directory so `VACUUM` works inside read-only containers.
+pub fn temp_files_beside(database: &str) -> Result<()> {
+    let Some(parent) = std::path::Path::new(database).parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let escaped = parent.to_string_lossy().replace('\'', "''");
+    Connection::open_in_memory()?.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped}'"))?;
+    Ok(())
+}
+
+/// Acquires `mutex`, yielding the Tokio multi-threaded worker slot if contention forces blocking.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let acquire = || mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+                Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
+                _ => acquire(),
+            }
+        }
+    }
+}
+
+pub(crate) fn let_waiters_in() {
+    std::thread::sleep(Duration::from_millis(1));
+}
+
+fn chmod_owner_only(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn restrict_db_files(path: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        chmod_owner_only(&format!("{path}{suffix}"));
+    }
+}
+
+pub(crate) fn open_read_only(file: &str) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 67108864;
+         PRAGMA cache_size = -4096;",
+    )?;
+    Ok(conn)
+}
+
+pub(crate) fn main_file(conn: &Connection) -> String {
+    conn.query_row("PRAGMA database_list", [], |r| r.get(2)).unwrap_or_default()
+}
+
+pub(crate) fn file_bytes(path: &str) -> i64 {
+    std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+}
+
+pub(crate) fn disk_usage(file: &str) -> i64 {
+    file_bytes(file) + file_bytes(&format!("{file}-wal"))
+}
+
+pub(crate) struct CachedState {
+    settings: HashMap<String, String>,
+    has_passkeys: bool,
+}
+
+pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<CachedState> {
+    let settings = conn
+        .prepare("SELECT key, value FROM setting")?
+        .query_map([], |r| {
+            let key: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            let val = if schema::is_encrypted_setting(&key) { keyring.open(&raw) } else { raw };
+            Ok((key, val))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let has_passkeys: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM passkey)", [], |r| r.get(0))?;
+    Ok(CachedState { settings, has_passkeys })
+}
+
+/// Handle to the SQLite writer connection while an agent-report batch transaction is active.
+pub(crate) struct Batch<'a> {
+    conn: MutexGuard<'a, Connection>,
+    db: &'a Db,
+    finalized: bool,
+}
+
+impl Batch<'_> {
+    // A notification must not escape an uncommitted batch. The explicit
+    // commit path handles its own rollback accounting, exactly once.
+    fn commit(mut self) -> Result<()> {
+        self.finalized = true;
+        self.db.try_commit(&self.conn)
+    }
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if !self.finalized && self.conn.is_autocommit() {
+            self.db.note_rollback();
+        }
+    }
+}
+
+/// Optional replacement session is issued by the interactive password change only.
+pub(crate) struct PasswordChange<'a> {
+    pub digest: &'a str,
+    pub replacement: Option<(&'a str, i64)>,
+}
+
+/// Main database handle.
+///
+/// Field declaration order is significant: `readers` and `auth_reader` MUST precede `conn`
+/// so all read-only handles drop before the writer closes and folds the WAL cleanly.
+pub struct Db {
+    readers: Vec<Mutex<Connection>>,
+    auth_reader: Option<Mutex<Connection>>,
+    next_reader: AtomicUsize,
+    wal_path: String,
+    conn: Mutex<Connection>,
+    keyring: Keyring,
+    settings: RwLock<HashMap<String, String>>,
+    has_passkeys: AtomicBool,
+    lost: AtomicBool,
+    rollback_gen: AtomicU64,
+    failing: Recurring,
+}
+
+impl Drop for Db { fn drop(&mut self) { self.commit_batch(); } }
+
+// The caller chooses a read snapshot or the writer (which flushes pending
+// telemetry). Keep that decision explicit even for single-statement reads.
+fn read_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map(params, decode)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_optional<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    use rusqlite::OptionalExtension;
+    let mut statement = conn.prepare_cached(sql)?;
+    Ok(statement.query_row(params, decode).optional()?)
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(version <= schema::SCHEMA_VERSION, "数据库版本 {version} 高于此 Hub 支持的 {}", schema::SCHEMA_VERSION);
+        let keyring = Keyring::load_or_create(path, || {
+            schema::visit_encrypted_credentials(&conn, |_, _| anyhow::bail!("数据库已有加密凭据，请提供原数据库 .key 或 MONITOR_SECRET_KEY"))
+        })?;
+        schema::check_encrypted_credentials(&conn, &keyring)?;
+
+        let is_fresh = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get::<_, i64>(0))? == 0;
+        conn.execute_batch(schema::SCHEMA)?;
+        restrict_db_files(path);
+        schema::migrate(&conn, if is_fresh { schema::SCHEMA_VERSION } else { version }, &keyring)?;
+
+        for table in schema::ID_TABLES {
+            let mark = schema::issued(&conn, table)?;
+            schema::put_setting(&conn, &format!("{table}_id_issued"), &mark.to_string())?;
+        }
+
+        let file = main_file(&conn);
+        let (readers, wal_path, auth_reader) = if file.is_empty() {
+            (Vec::new(), String::new(), None)
+        } else {
+            let pool = (0..READER_POOL_SIZE).map(|_| open_read_only(&file).map(Mutex::new)).collect::<Result<Vec<_>>>()?;
+            (pool, format!("{file}-wal"), Some(Mutex::new(open_read_only(&file)?)))
+        };
+        let caches = load_caches(&conn, &keyring)?;
+        Ok(Self {
+            readers, auth_reader, next_reader: AtomicUsize::new(0), wal_path,
+            conn: Mutex::new(conn), keyring, settings: RwLock::new(caches.settings),
+            has_passkeys: AtomicBool::new(caches.has_passkeys), lost: AtomicBool::new(false),
+            rollback_gen: AtomicU64::new(0), failing: Recurring::new("committing the reports' writes"),
+        })
+    }
+
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        let guard = lock(&self.conn);
+        self.settle(&guard);
+        guard
+    }
+
+    /// Publish the high-water mark under the writer lock, and only after
+    /// SQLite has accepted the same transaction that allocated the ID.
+    fn commit_issued(&self, tx: rusqlite::Transaction<'_>, table: &str, id: i64) -> Result<i64> {
+        tx.commit()?;
+        self.settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("{table}_id_issued"), id.to_string());
+        Ok(id)
+    }
+
+    fn create_record(
+        &self,
+        table: &str,
+        insert: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<i64>,
+    ) -> Result<i64> {
+        let mut writer = self.conn();
+        let tx = writer.transaction()?;
+        let id = insert(&tx)?;
+        self.commit_issued(tx, table, id)
+    }
+
+    // These inserts have no secondary cache to update after commit.
+    fn create_limited(
+        &self,
+        table: &'static str,
+        limit: i64,
+        message: impl FnOnce(i64) -> String,
+        insert: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<i64> {
+        self.create_record(table, |tx| {
+            check_capacity(tx, table, limit, message)?;
+            let allocated = schema::next_id(tx, table)?;
+            insert(tx, allocated)?;
+            Ok(allocated)
+        })
+    }
+
+    // The closure may return an error at any point; SQLite then rolls the
+    // entire change back. Leave conditional commits and cache publication to
+    // their callers, which must keep the writer guard until publication.
+    fn write<T>(
+        &self,
+        mode: TransactionBehavior,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.conn();
+        let transaction = guard.transaction_with_behavior(mode)?;
+        let value = operation(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn current(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.conn)
+    }
+
+    pub(crate) fn auth_reader(&self) -> MutexGuard<'_, Connection> {
+        match &self.auth_reader {
+            Some(reader) => lock(reader),
+            None => self.conn(),
+        }
+    }
+
+    pub(crate) fn batched(&self) -> Result<Batch<'_>> {
+        let guard = lock(&self.conn);
+        if guard.is_autocommit() {
+            guard.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        Ok(Batch { conn: guard, db: self, finalized: false })
+    }
+
+    pub fn commit_batch(&self) {
+        self.settle(&lock(&self.conn));
+    }
+
+    pub(crate) fn settle(&self, conn: &Connection) {
+        if !conn.is_autocommit() {
+            let _ = self.try_commit(conn);
+        }
+    }
+
+    fn note_rollback(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+        self.rollback_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn try_commit(&self, conn: &Connection) -> Result<()> {
+        match conn.execute_batch("COMMIT") {
+            Ok(()) => {
+                self.failing.succeeded();
+                Ok(())
+            }
+            Err(err) => {
+                self.failing.failed(err.sqlite_error_code(), &err);
+                let _ = conn.execute_batch("ROLLBACK");
+                self.note_rollback();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn batch_lost(&self) -> bool {
+        self.lost.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn rollback_gen(&self) -> u64 {
+        self.rollback_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
+        let count = self.readers.len();
+        if count == 0 {
+            return self.conn();
+        }
+        if let Ok(pending) = self.conn.try_lock() {
+            self.settle(&pending);
+        }
+        const CHECKPOINT_AT: i64 = 4 << 20;
+        if !self.wal_path.is_empty() && file_bytes(&self.wal_path) > CHECKPOINT_AT {
+            if let Some(first) = self.checkpoint_readers() {
+                return first;
+            }
+        }
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % count;
+        let (before, after) = self.readers.split_at(start);
+        after.iter().chain(before)
+            .find_map(|slot| slot.try_lock().ok())
+            .unwrap_or_else(|| lock(&after[0]))
+    }
+
+    fn checkpoint_readers(&self) -> Option<MutexGuard<'_, Connection>> {
+        // Never wait for a reader while holding the writer. Use the first
+        // reader for the caller and only park the others during the checkpoint.
+        drop(self.conn.try_lock().ok()?);
+        let (head, rest) = self.readers.split_first()?;
+        let first = lock(head);
+        let _parked: Vec<_> = rest.iter().map(lock).collect();
+        if let Ok(writer) = self.conn.try_lock() {
+            self.settle(&writer);
+            let _ = writer.busy_timeout(Duration::ZERO);
+            let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let _ = writer.busy_timeout(Duration::from_secs(5));
+        }
+        Some(first)
+    }
+
+    pub(crate) fn reload_caches(&self, conn: &Connection) -> Result<()> {
+        let caches = load_caches(conn, &self.keyring)?;
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = caches.settings;
+        self.has_passkeys.store(caches.has_passkeys, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn keyring(&self) -> &Keyring {
+        &self.keyring
+    }
+
+    pub fn file(&self) -> String {
+        main_file(&self.conn())
+    }
+
+    pub fn retention_days(&self) -> i64 {
+        self.get("retention_days")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_RETENTION_DAYS)
+            .clamp(1, MAX_RETENTION_DAYS)
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    pub fn hub_zone(&self) -> Zone {
+        Zone::hub(self.get("timezone").as_deref())
+    }
+
+    pub fn lookup(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.get(key))
+    }
+
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.apply_settings(&[(key, value)], None)
+    }
+
+    /// Publish the cache all at once after durable commit, still inside the writer lock.
+    pub(crate) fn apply_settings(
+        &self,
+        edits: &[(&str, &str)],
+        password: Option<PasswordChange<'_>>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut updates = Vec::with_capacity(edits.len() + 2);
+        for &(key, value) in edits {
+            let provider = match key {
+                "github_client_id" | "github_client_secret" | "github_redirect_uri"
+                | "github_allowed_users" => Some("github"),
+                "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
+                | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
+                _ => None,
+            };
+            let encrypted = schema::is_encrypted_setting(key);
+            if let Some(provider) = provider {
+                let previous = schema::setting(&tx, key)?
+                    .map(|old| if encrypted { self.keyring.open(&old) } else { old });
+                if previous.as_deref() != Some(value) {
+                    Self::rotate_sso_epoch(&tx, provider)?;
+                }
+            }
+            if key == "github_allowed_users" {
+                let ids = crate::auth::GITHUB_IDS;
+                let previous = schema::setting(&tx, ids)?.unwrap_or_default();
+                let retained = crate::auth::keep_listed(&previous, value);
+                schema::put_setting(&tx, ids, &retained)?;
+                updates.push((ids.to_owned(), retained));
+            }
+            let sealed;
+            let stored = if encrypted {
+                sealed = self.keyring.seal(value)?;
+                sealed.as_str()
+            } else {
+                value
+            };
+            schema::put_setting(&tx, key, stored)?;
+            updates.push((key.to_owned(), value.to_owned()));
+        }
+
+        if let Some(change) = password {
+            let key = "admin_password_hash";
+            schema::put_setting(&tx, key, change.digest)?;
+            tx.execute("DELETE FROM session", [])?;
+            if let Some((token, expires)) = change.replacement {
+                anyhow::ensure!(Self::insert_password_session(&tx, token, expires, change.digest)?);
+            }
+            updates.push((key.to_owned(), change.digest.to_owned()));
+        }
+        tx.commit()?;
+        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updates);
+        Ok(())
+    }
+
+    pub(crate) fn record_backup_attempt(
+        &self,
+        finished_at: i64,
+        status: &str,
+        receipt: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ts_text = finished_at.to_string();
+        let mut pairs = vec![("backup_last_at", ts_text.as_str()), ("backup_last_status", status)];
+        if let Some(tag) = receipt {
+            pairs.extend([("backup_last_success_at", ts_text.as_str()), ("backup_last_receipt", tag)]);
+        }
+        for &(k, v) in &pairs {
+            schema::put_setting(&tx, k, v)?;
+        }
+        tx.commit()?;
+        self.settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(pairs.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())));
+        Ok(())
+    }
+
+    fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {
+        schema::put_setting(conn, &format!("{provider}_session_epoch"), &crate::auth::random_token())?;
+        conn.execute("DELETE FROM session WHERE source = ?1", [provider])?;
+        Ok(())
+    }
+
+    pub fn allowed_github_account(&self, login: &str, id: &str) -> Result<Option<String>> {
+        let conn = self.auth_reader();
+        let (list, bindings): (String, String) = conn.query_row(
+            "SELECT
+                COALESCE((SELECT value FROM setting WHERE key = 'github_allowed_users'), ''),
+                COALESCE((SELECT value FROM setting WHERE key = 'github_user_ids'), '')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let allowed = crate::auth::allowed_logins(&list);
+        if let Ok(uid) = id.parse::<u64>() {
+            if allowed.iter().filter_map(|e| crate::auth::github_id(e)).any(|x| x == uid) {
+                return Ok(Some(id.to_owned()));
+            }
+        }
+        Ok(allowed
+            .iter()
+            .any(|name| name == login)
+            .then(|| crate::auth::bound_id(&bindings, login).map(str::to_owned))
+            .flatten())
+    }
+
+    pub(crate) fn apply_configuration<T>(
+        &self,
+        apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = apply(&tx)?;
+        let mut updated = Vec::new();
+        for table in ["node", "ping_task", "domain_watch", "push_monitor", "status_page"] {
+            let key = format!("{table}_id_issued");
+            if let Some(val) = schema::setting(&tx, &key)? {
+                updated.push((key, val));
+            }
+        }
+        {
+            let mut stmt = tx.prepare("SELECT key, value FROM setting WHERE key GLOB 'theme_config:*'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for pair in rows {
+                updated.push(pair?);
+            }
+        }
+        tx.commit()?;
+        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updated);
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub fn execute_for_test(&self, sql: &str) {
+        let conn = self.conn();
+        conn.execute_batch(sql).unwrap();
+        let _ = self.reload_caches(&conn);
+    }
+}

@@ -1,0 +1,158 @@
+import { type FormEvent, useRef, useState } from "react"
+import { Download, Upload } from "lucide-react"
+import { toast } from "sonner"
+import { Field, OptionRow, TEXT_BOX } from "@/components/common"
+import { Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
+import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/api"
+import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
+
+export type ThemeItem = {
+  name: string; short: string; description: string; version: string; author: string; url: string
+  selected: boolean; builtin: boolean; config?: unknown; preview: boolean
+}
+
+type SwatchSpec = { id: string; name: string; colors: readonly [string, string, string] }
+type SwatchTuple = readonly [string, string, string, string, string]
+
+const SWATCHES: Record<string, readonly SwatchTuple[]> = {
+  bento: [["p1", "极光靛蓝", "#f4f6fb", "#3b82f6", "#10b981"], ["p2", "奶油暖纸", "#f7f3eb", "#d97745", "#5a8f69"], ["p3", "翡翠森屿", "#eff7f3", "#059669", "#14b8a6"], ["p4", "曜石黑金", "#0d0d10", "#d4af37", "#f5d77f"], ["p5", "樱花绯红", "#fdf2f5", "#e11d48", "#fb7185"], ["p6", "暮光紫罗兰", "#f5f3ff", "#7c3aed", "#a78bfa"]],
+  nezha: [["p1", "经典海蓝", "#f0f5fc", "#2563eb", "#38bdf8"], ["p2", "深海青碧", "#eef8f9", "#0891b2", "#2dd4bf"], ["p3", "丹霞琥珀", "#fdf6ee", "#d97706", "#f59e0b"], ["p4", "极夜石墨", "#14161a", "#64748b", "#94a3b8"], ["p5", "翠竹清风", "#f0f8f2", "#16a34a", "#4ade80"], ["p6", "玫瑰陶红", "#fcf2f3", "#be123c", "#f43f5e"]],
+  komari: [["p1", "灵动天青", "#f0f9ff", "#0284c7", "#38bdf8"], ["p2", "薰衣草雾", "#f6f3ff", "#8b5cf6", "#c084fc"], ["p3", "蜜桃珊瑚", "#fff4f0", "#f97316", "#fb7185"], ["p4", "薄荷苏打", "#ecfdf5", "#10b981", "#34d399"], ["p5", "星夜靛紫", "#111322", "#6366f1", "#a855f7"], ["p6", "鎏金黑曜", "#12100e", "#eab308", "#f59e0b"]],
+  terminal: [["p1", "矩阵磷绿", "#0d1512", "#22c55e", "#4ade80"], ["p2", "琥珀示波", "#14110b", "#f59e0b", "#fbbf24"], ["p3", "赛博霓虹青", "#0b1120", "#06b6d4", "#22d3ee"], ["p4", "告警赤红", "#170d0e", "#ef4444", "#fb7185"], ["p5", "冰川冷白", "#f1f5f9", "#0f172a", "#3b82f6"], ["p6", "德古拉紫", "#15121f", "#a855f7", "#f472b6"]],
+  glass: [["p1", "琉璃极光", "#eef2ff", "#8b5cf6", "#06b6d4"], ["p2", "冰川晴空", "#ecfeff", "#0ea5e9", "#60a5fa"], ["p3", "晚霞珊瑚", "#fff1f2", "#f43f5e", "#fb923c"], ["p4", "幻彩紫晶", "#faf5ff", "#a855f7", "#ec4899"], ["p5", "碧海晴波", "#f0fdfa", "#14b8a6", "#38bdf8"], ["p6", "暗夜水银", "#101318", "#94a3b8", "#e2e8f0"]],
+  editorial: [["p1", "纯粹黑白", "#fafafa", "#171717", "#525252"], ["p2", "瑞士国际红", "#faf9f7", "#dc2626", "#171717"], ["p3", "克莱因蓝", "#f7f9fc", "#1d4ed8", "#3b82f6"], ["p4", "橄榄纪事", "#f8f9f5", "#4d7c0f", "#65a30d"], ["p5", "焦糖复古", "#faf6f0", "#b45309", "#d97706"], ["p6", "午夜青灰", "#f4f6f8", "#334155", "#0284c7"]],
+}
+const NON_EMPTY_KEYS = new Set(["probe_placeholder_title", "probe_placeholder_label"])
+
+const swatchLookup = (layout: string) => new Map<string, SwatchSpec>((SWATCHES[layout] ?? SWATCHES.bento).map(([id, name, a, b, c]) => [id, { id, name, colors: [a, b, c] }]))
+
+function normalizeDefaults(fields: ConfigField[], src: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...src }
+  for (const f of fields) if (NON_EMPTY_KEYS.has(f.key) && typeof out[f.key] === "string" && !(out[f.key] as string).trim()) out[f.key] = f.default
+  return out
+}
+
+const PaletteSwatch = ({ spec }: { spec: SwatchSpec }) => (
+  <span className="inline-flex items-center gap-2">
+    <span className="inline-flex shrink-0 items-center gap-0.5" aria-hidden="true">
+      {spec.colors.map((hex, i) => <span key={i} className="size-2.5 rounded-full border border-black/15 dark:border-white/20" style={{ backgroundColor: hex }} />)}
+    </span>
+    <span>{`${spec.id} · ${spec.name}`}</span>
+  </span>
+)
+
+export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeItem; saved: Record<string, unknown>; onClose: () => void }) {
+  const entries = configForm(theme.config)
+  const fields = entries.filter((item): item is ConfigField => item.type !== "title")
+  const sections = configSections(entries), wide = fields.length > 6, tabbed = wide && sections.length > 1
+  const [sectionIdx, setSectionIdx] = useState(0)
+  const [draft, setDraft] = useState(() => normalizeDefaults(fields, configValues(fields, saved)))
+  const [baseline, setBaseline] = useState(saved), [saving, setSaving] = useState(false)
+  const importRef = useRef<HTMLInputElement>(null)
+
+  const patch = (key: string, val: unknown) => setDraft((prev) => ({ ...prev, [key]: val }))
+  const titleOf = (f: ConfigField) => f.label || f.key
+  const valueOf = (f: ConfigField) => (f.type !== "number" ? draft[f.key] : draft[f.key] === "" ? NaN : Number(draft[f.key]))
+  const dirty = (f: ConfigField) => valueOf(f) !== f.default
+  const hasLayout = fields.some((f) => f.key === "layout"), hasSkin = fields.some((f) => f.key === "skin")
+  const palettes = theme.short === "default" ? swatchLookup(typeof draft.layout === "string" && draft.layout in SWATCHES ? draft.layout : "bento") : null
+
+  function handleExport() {
+    downloadBlobFile(`rustprobe-theme-${theme.short}.json`, JSON.stringify(buildSanitizedThemePreset(theme.short, fields, draft), null, 2), "application/json;charset=utf-8")
+    toast.success("已导出脱敏主题外观 JSON（不含任何密钥）")
+  }
+  function handleImport(file: File) {
+    if (file.size > 64 * 1024) return void toast.error("配置文件体积超过 64 KiB 上限")
+    file.text().then((raw) => {
+      const parsed = parseThemePresetImport(raw, fields, draft)
+      if (!parsed.ok) return void toast.error(parsed.error)
+      setDraft(normalizeDefaults(fields, parsed.values))
+      if (parsed.fullReset) setBaseline({})
+      toast.success(`已载入 ${parsed.appliedCount} 项外观配置${parsed.ignoredKeys.length > 0 ? `（已自动忽略 ${parsed.ignoredKeys.length} 个未声明字段）` : ""}，点击「保存」生效`)
+    }).catch(() => toast.error("读取配置文件失败"))
+  }
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault()
+    const bad = fields.find((f) => f.type === "number" && !fits(f, valueOf(f)))
+    if (bad) {
+      setSectionIdx(Math.max(0, sections.findIndex((sec) => sec.fields.includes(bad))))
+      const bounds = bad.min !== undefined && bad.max !== undefined ? `${bad.min}–${bad.max} 之间的` : bad.min !== undefined ? `不小于 ${bad.min} 的` : bad.max !== undefined ? `不大于 ${bad.max} 的` : ""
+      return void toast.error(`「${titleOf(bad)}」要填${bounds}数字`)
+    }
+    setSaving(true)
+    try {
+      const cleaned = Object.fromEntries(fields.map((f) => {
+        const v = valueOf(f)
+        if (NON_EMPTY_KEYS.has(f.key) && typeof v === "string") return [f.key, v.trim() || f.default]
+        return [f.key, v]
+      }))
+      const diff = configOverrides(fields, baseline, cleaned)
+      if (hasLayout && !hasSkin) delete diff.skin
+      await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(diff) })
+      toast.success("主题设置已保存，公开页刷新后生效"); onClose()
+    } catch (err) { toast.error((err as Error).message) } finally { setSaving(false) }
+  }
+
+  function renderField(f: ConfigField) {
+    if (f.type === "boolean") return <OptionRow key={f.key} title={titleOf(f)} hint={f.help} toggle><Switch checked={Boolean(draft[f.key])} onCheckedChange={(v) => patch(f.key, v)} /></OptionRow>
+    const swMap = f.key === "palette" ? palettes : null, activeSw = swMap?.get(String(draft[f.key]))
+    const isCss = f.key === "custom_css"
+    const control = f.type === "text" ? (
+      <textarea rows={isCss ? 8 : 4} spellCheck={isCss ? false : undefined} className={`${TEXT_BOX} ${isCss ? "font-mono text-xs" : "text-sm"}`}
+        placeholder={isCss ? "/* 例如：自定义卡片圆角或字体\n.surface { border-radius: 14px; } */" : undefined} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
+    ) : f.type === "select" ? (
+      <Choice
+        display={activeSw ? <PaletteSwatch spec={activeSw} /> : undefined}
+        value={String(draft[f.key] ?? "")}
+        onValueChange={(v) => patch(f.key, v)}
+      >
+        {(f.options ?? []).map((opt) => { const sw = swMap?.get(opt.value); return <SelectItem key={opt.value} value={opt.value}>{sw ? <PaletteSwatch spec={sw} /> : opt.label || opt.value}</SelectItem> })}
+      </Choice>
+    ) : f.type === "number" ? (
+      <Input type="number" required step={typeof f.step === "number" && f.step > 0 ? f.step : "any"} min={f.min} max={f.max} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
+    ) : <Input spellCheck={f.key === "wallpaper_url" ? false : undefined} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
+    return <Field key={f.key} label={titleOf(f)} hint={f.help} className={wide && f.type === "text" ? "sm:col-span-2" : ""}>{control}</Field>
+  }
+
+  return (
+    <Modal
+      onClose={onClose}
+      preventAutoFocus
+      className={wide ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
+    >
+      <DialogHeader><DialogTitle>{theme.name} 设置</DialogTitle></DialogHeader>
+      <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
+        <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
+          {tabbed && (
+            <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
+              {sections.map((sec, idx) => (
+                <button key={idx} type="button" aria-current={idx === sectionIdx} onClick={() => setSectionIdx(idx)}
+                  className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${idx === sectionIdx ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"}`}>
+                  <span className="whitespace-nowrap sm:whitespace-normal">{sec.label}</span>
+                  {sec.fields.some(dirty) && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />}
+                </button>
+              ))}
+            </nav>
+          )}
+          <div className={`min-h-0 flex-1 ${wide ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
+            <div className={`grid items-start gap-4 ${wide ? "sm:grid-cols-2" : ""}`}>
+              {tabbed ? sections[sectionIdx].fields.map(renderField)
+                : entries.map((entry, idx) => entry.type === "title"
+                  ? <h3 key={`heading-${idx}`} className={`pt-2 text-sm font-semibold first:pt-0 ${wide ? "sm:col-span-2" : ""}`}>{entry.label}</h3>
+                  : renderField(entry))}
+            </div>
+          </div>
+        </div>
+        <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
+          <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
+          <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
+          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={() => importRef.current?.click()} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
+          <input ref={importRef} type="file" accept=".json,application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleImport(f) }} />
+          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+          <Button type="submit" disabled={saving}>保存</Button>
+        </DialogFooter>
+      </form>
+    </Modal>
+  )
+}

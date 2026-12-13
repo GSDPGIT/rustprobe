@@ -1,0 +1,247 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-hub:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22.23.2
+
+      - run: npm ci && npm run build
+        working-directory: web-theme
+
+      - run: npm ci && npm run build
+        working-directory: web-admin
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - run: cargo install --locked cross --version 0.2.5
+      - run: cross build --release --locked -p monitor-hub --target ${{ matrix.target }}
+      - run: cp "target/${{ matrix.target }}/release/monitor-hub" "monitor-hub-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hub-${{ matrix.target }}
+          path: monitor-hub-${{ matrix.target }}
+
+  build-agent-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - run: cargo install --locked cross --version 0.2.5
+      - run: cross build --release --locked -p monitor-agent --target ${{ matrix.target }}
+      - run: cp "target/${{ matrix.target }}/release/monitor-agent" "monitor-agent-${{ matrix.target }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-${{ matrix.target }}
+          path: monitor-agent-${{ matrix.target }}
+
+  build-agent-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release -p monitor-agent --target ${{ matrix.target }}
+      - run: Copy-Item "target/${{ matrix.target }}/release/monitor-agent.exe" "monitor-agent-${{ matrix.target }}.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-${{ matrix.target }}
+          path: monitor-agent-${{ matrix.target }}.exe
+
+  build-agent-macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: |
+          cargo build --locked --release -p monitor-agent --target aarch64-apple-darwin
+          cargo build --locked --release -p monitor-agent --target x86_64-apple-darwin
+          cp "target/aarch64-apple-darwin/release/monitor-agent" "monitor-agent-aarch64-apple-darwin"
+          cp "target/x86_64-apple-darwin/release/monitor-agent" "monitor-agent-x86_64-apple-darwin"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-macos
+          path: |
+            monitor-agent-aarch64-apple-darwin
+            monitor-agent-x86_64-apple-darwin
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    environment: release-signing
+    needs: [build-hub, build-agent-linux, build-agent-windows, build-agent-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check release public keys before signing
+        run: python3 scripts/check-release-pins.py
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: bin
+          merge-multiple: true
+
+      - name: Build portable container archives
+        run: |
+          set -euo pipefail
+          cp bin/monitor-hub-x86_64-unknown-linux-musl monitor-hub-amd64
+          cp bin/monitor-hub-aarch64-unknown-linux-musl monitor-hub-arm64
+          docker buildx create --use --driver docker-container
+          VERSION="${GITHUB_REF_NAME#v}"
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" \
+              --output "type=docker,dest=$RUNNER_TEMP/rustprobe-$arch.tar" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              -t "rustprobe:$VERSION" .
+            gzip -n < "$RUNNER_TEMP/rustprobe-$arch.tar" > "bin/rustprobe-container-linux-$arch.tar.gz"
+          done
+
+      - name: Build Debian (.deb) packages
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          build_deb() {
+            local pkg="$1" bin_src="$2" bin_name="$3" arch="$4" desc="$5"
+            local root="$RUNNER_TEMP/deb-${pkg}-${arch}"
+            rm -rf "$root"
+            install -d -m 0755 "$root/DEBIAN" "$root/usr/local/bin"
+            install -m 0755 "$bin_src" "$root/usr/local/bin/$bin_name"
+            printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: GSDP <hello@rustprobe.com>\nHomepage: https://rustprobe.com\nDescription: %s\n' \
+              "${pkg}" "${VERSION}" "${arch}" "${desc}" > "$root/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "$root" "bin/${pkg}_${VERSION}_${arch}.deb"
+          }
+          build_deb rustprobe-hub bin/monitor-hub-x86_64-unknown-linux-musl monitor-hub amd64 "Ultra-lightweight Rust server monitoring Hub (Zero WebShell, Read-Only MCP)"
+          build_deb rustprobe-hub bin/monitor-hub-aarch64-unknown-linux-musl monitor-hub arm64 "Ultra-lightweight Rust server monitoring Hub (Zero WebShell, Read-Only MCP)"
+          build_deb rustprobe-agent bin/monitor-agent-x86_64-unknown-linux-musl monitor-agent amd64 "Ultra-lightweight Rust server monitoring Agent (~4.5 MiB RSS)"
+          build_deb rustprobe-agent bin/monitor-agent-aarch64-unknown-linux-musl monitor-agent arm64 "Ultra-lightweight Rust server monitoring Agent (~4.5 MiB RSS)"
+
+      - name: Sign release artifacts
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          pub="$(mktemp)"
+          trap 'rm -f "$key" "$pub"' EXIT
+          [[ -n "$RELEASE_SIGNING_KEY" ]] || { echo 'Release signing key is missing' >&2; exit 1; }
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          unset RELEASE_SIGNING_KEY
+          openssl pkey -in "$key" -pubout -out "$pub"
+          expected='MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U='
+          actual="$(openssl pkey -pubin -in "$pub" -outform DER | openssl base64 -A)"
+          [[ "$actual" == "$expected" ]] || { echo 'Release signer does not match the embedded public key' >&2; exit 1; }
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Tag must be a stable release version' >&2; exit 1; }
+          for manifest in hub/Cargo.toml agent/Cargo.toml; do
+            grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" "$manifest" >/dev/null ||
+              { echo "The tag does not match $manifest" >&2; exit 1; }
+          done
+          cp install.sh install.ps1 install-hub.sh compose.yaml bin/
+          cp scripts/install.sh bin/rustprobe-install.sh
+          cd bin
+          printf '%s\n' "$GITHUB_REF_NAME" > release-version.txt
+          sha256sum monitor-hub-* monitor-agent-* install.sh install.ps1 install-hub.sh \
+            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb release-version.txt > sha256sums.txt
+          sha256sum -c sha256sums.txt
+          for file in monitor-hub-* monitor-agent-* install.sh install.ps1 install-hub.sh \
+            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb sha256sums.txt; do
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$file" -out "$file.sig"
+            openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$file" -sigfile "$file.sig" >/dev/null
+          done
+          for file in monitor-agent-*; do
+            [[ "$file" != *.sig ]] || continue
+            { printf '%s\n' "$GITHUB_REF_NAME"; sha256sum "$file"; } > "$file.release"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$file.release" -out "$file.release.sig"
+            openssl pkeyutl -verify -rawin -pubin -inkey "$pub" \
+              -in "$file.release" -sigfile "$file.release.sig" >/dev/null
+          done
+      - name: Test signed Hub and Agent systemd lifecycle
+        run: sudo sh scripts/installer-smoke.sh bin
+
+      - name: Test signed portable Compose deployment
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker load -i bin/rustprobe-container-linux-amd64.tar.gz
+          docker run --rm --entrypoint /monitor-hub "rustprobe:$VERSION" --version | grep -Fx "$VERSION"
+          export RUSTPROBE_IMAGE="rustprobe:$VERSION"
+          trap 'docker compose down --volumes' EXIT
+          docker compose up --pull never -d --wait --wait-timeout 75
+          curl -fsS -o /dev/null http://127.0.0.1:28080/healthz
+
+      - name: Publish signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=(--generate-notes)
+          if [[ "$GITHUB_REF_NAME" == v0.1.0 ]]; then
+            # The new history has no earlier release to diff against.
+            notes=(--notes-file docs/releases/v0.1.0.md --latest)
+          fi
+          gh release create "$GITHUB_REF_NAME" bin/* --verify-tag "${notes[@]}" --repo "$GITHUB_REPOSITORY"
+      - name: Publish registry image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          VERSION="${GITHUB_REF_NAME#v}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .

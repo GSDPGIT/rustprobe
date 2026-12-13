@@ -1,0 +1,108 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths: ["**", "!**.md", "!LICENSE", "docs/guide/install.md"]
+  pull_request:
+    paths: ["**", "!**.md", "!LICENSE", "docs/guide/install.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check release public keys and reject mismatched pins
+        run: python3 scripts/check-release-pins.py --self-test
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22.23.2
+
+      - name: Build & test flagship theme (web-theme)
+        working-directory: web-theme
+        run: |
+          npm ci
+          npm test
+          npm run build
+          ls -lh dist/assets/
+
+      - name: Build & test admin panel (web-admin)
+        working-directory: web-admin
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: clippy
+
+      - name: Check standalone Agent without dev dependencies
+        run: cargo check --locked -p monitor-agent
+
+      - name: Rust Clippy & Workspace Unit Tests
+        run: |
+          cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+          cargo test --locked --workspace --no-fail-fast
+
+      - name: ShellCheck deployment scripts
+        run: shellcheck -S warning install.sh install-hub.sh scripts/*.sh
+
+      - name: End-to-End Hub + Agent integration test
+        run: |
+          cargo build --locked --workspace
+          scripts/e2e.sh target/debug/monitor-hub target/debug/monitor-agent
+
+      - name: Exercise signed installer lifecycle under systemd
+        run: sh scripts/ci-installer-smoke.sh target/debug/monitor-hub target/debug/monitor-agent
+
+  agent-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - name: Windows installer transactions
+        shell: pwsh
+        run: ./scripts/windows-install-transaction.ps1
+
+      - name: Clippy & Unit Tests for native Windows Agent
+        run: |
+          cargo clippy --locked -p monitor-agent --all-targets --keep-going -- -D warnings
+          cargo test --locked -p monitor-agent --no-fail-fast
+
+  agent-macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - name: Clippy & Unit Tests for native macOS Agent
+        run: |
+          cargo clippy --locked -p monitor-agent --all-targets --keep-going -- -D warnings
+          cargo test --locked -p monitor-agent --no-fail-fast

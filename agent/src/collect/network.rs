@@ -1,0 +1,239 @@
+//! Network interface filtering, host IP ranking, epoch fingerprinting,
+//! and per-interface throughput rate tracking.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::time::Instant;
+
+/// Cloudflare WARP `/32` IPv6 prefix excluded from host identity addresses.
+const WARP_V6_PREFIX: [u16; 2] = [0x2606, 0x4700];
+
+/// FNV-1a 64-bit parameters for interface-set epoch hashing.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Parsed `--iface` traffic filter specification.
+#[derive(Default)]
+pub struct Ifaces {
+    pub(in crate::collect) spec: String,
+    pub(in crate::collect) only: Vec<String>,
+    pub(in crate::collect) skip: Vec<String>,
+}
+
+pub(in crate::collect) fn valid_iface_name(candidate: &str, allow_spaces: bool) -> bool {
+    let invalid_shape = candidate.is_empty()
+        || candidate.starts_with('-')
+        || candidate.chars().any(char::is_control);
+    if invalid_shape {
+        return false;
+    }
+    allow_spaces || !candidate.contains(char::is_whitespace)
+}
+
+impl Ifaces {
+    pub fn parse(raw_spec: &str) -> Result<Self, String> {
+        let tokens: Vec<&str> =
+            raw_spec.split(',').map(str::trim).filter(|item| !item.is_empty()).collect();
+        let mut parsed = Self { spec: tokens.join(","), only: Vec::new(), skip: Vec::new() };
+        for token in tokens {
+            let (bucket, iface) = if let Some(excluded) = token.strip_prefix('-') {
+                (&mut parsed.skip, excluded)
+            } else {
+                (&mut parsed.only, token)
+            };
+            if !valid_iface_name(iface, cfg!(windows)) {
+                return Err(format!(
+                    "--iface: {token:?} is not an interface name; give full names separated by commas"
+                ));
+            }
+            bucket.push(iface.to_string());
+        }
+        Ok(parsed)
+    }
+
+    pub(in crate::collect) fn matches_explicit(&self, iface: &str) -> Option<bool> {
+        if self.skip.iter().any(|item| item == iface) {
+            return Some(false);
+        }
+        if !self.only.is_empty() {
+            return Some(self.only.iter().any(|item| item == iface));
+        }
+        None
+    }
+}
+
+#[inline]
+pub fn is_public(addr: IpAddr) -> bool {
+    net_policy::is_public(addr)
+}
+
+pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
+    if iface.eq_ignore_ascii_case("meta") {
+        return true;
+    }
+    // Only compare virtual-interface prefixes sharing the first byte. This
+    // keeps a short path for common physical eth/en/wlan device names.
+    match iface.as_bytes().first() {
+        Some(b'b') => iface.starts_with("br-"),
+        Some(b'c') => iface.starts_with("clash") || iface.starts_with("cni") || iface.starts_with("cali") || iface.starts_with("cilium"),
+        Some(b'd') => iface.starts_with("docker"),
+        Some(b'e') => iface.starts_with("erspan"),
+        Some(b'f') => iface.starts_with("flannel") || iface.starts_with("fwbr") || iface.starts_with("fwpr") || iface.starts_with("fwln"),
+        Some(b'g') => iface.starts_with("gretap"),
+        Some(b'i') => iface.starts_with("ifb"),
+        Some(b'k') => iface.starts_with("kube"),
+        Some(b'l') => iface.starts_with("lo") || iface.starts_with("lxc"),
+        Some(b'm') => iface.starts_with("mihomo"),
+        Some(b'n') => iface.starts_with("nerdctl"),
+        Some(b'p') => iface.starts_with("podman"),
+        Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
+        Some(b'u') => iface.starts_with("utun"),
+        Some(b'v') => iface.starts_with("veth") || iface.starts_with("virbr"),
+        Some(b'w') => iface.starts_with("wg"),
+        Some(b'z') => iface.starts_with("zt"),
+        _ => false,
+    }
+}
+
+pub(in crate::collect) fn lends_address(iface: &str, addr: IpAddr) -> bool {
+    if let IpAddr::V6(v6) = addr {
+        if v6.segments()[..2] == WARP_V6_PREFIX {
+            return false;
+        }
+    }
+    if !skip_iface(iface) {
+        return true;
+    }
+    iface.starts_with("wg") && addr.is_ipv6() && is_public(addr)
+}
+
+pub(in crate::collect) fn pick(candidates: &[IpAddr], transient_v6: &[Ipv6Addr]) -> (String, String) {
+    let priority = |candidate: &IpAddr| {
+        let temporary = matches!(candidate, IpAddr::V6(ip) if transient_v6.contains(ip));
+        (!is_public(*candidate), temporary)
+    };
+    let mut best = [None, None];
+    for address in candidates {
+        let slot = &mut best[usize::from(address.is_ipv6())];
+        let score = priority(address);
+        if slot.is_none_or(|(current, _)| score < current) {
+            *slot = Some((score, address));
+        }
+    }
+    let [ipv4, ipv6] = best.map(|item| item.map_or_else(String::new, |(_, ip)| ip.to_string()));
+    (ipv4, ipv6)
+}
+
+pub(in crate::collect) fn epoch<'a>(
+    boot_id: &str,
+    iface_names: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut sorted: Vec<&str> = iface_names.collect();
+    sorted.sort_unstable();
+    let mut hash = FNV_OFFSET;
+    let mut feed = |byte: u8| {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+    };
+    for (idx, iface) in sorted.iter().enumerate() {
+        if idx != 0 {
+            feed(b'\n');
+        }
+        iface.bytes().for_each(&mut feed);
+    }
+    format!("{boot_id}/{hash:016x}")
+}
+
+pub(in crate::collect) fn totals(samples: &[(&str, u64, u64)]) -> (u64, u64) {
+    let (mut rx_sum, mut tx_sum) = (0u64, 0u64);
+    for &(_, rx, tx) in samples {
+        rx_sum = rx_sum.saturating_add(rx);
+        tx_sum = tx_sum.saturating_add(tx);
+    }
+    (rx_sum, tx_sum)
+}
+
+struct IfaceSample {
+    rx: u64,
+    tx: u64,
+    stamp: u64,
+}
+
+/// Tracks cumulative byte counters per interface and computes aggregate B/s rates.
+#[derive(Default)]
+pub(in crate::collect) struct NetRateTracker {
+    last_tick: Option<Instant>,
+    epoch_tick: u64,
+    history: HashMap<String, IfaceSample>,
+}
+
+impl NetRateTracker {
+    /// A failed OS read isn't an empty NIC set. Keep the last cumulative
+    /// counters and epoch, and measure the next rate over the entire gap.
+    pub(in crate::collect) fn report(
+        &mut self,
+        boot: &str,
+        sample: Option<&[(&str, u64, u64)]>,
+        now: Instant,
+    ) -> (String, u64, u64, u64, u64) {
+        let previous;
+        let (rows, rates) = match sample {
+            Some(rows) => (rows, self.update(rows, now)),
+            None => {
+                previous = self.history.iter()
+                    .map(|(name, last)| (name.as_str(), last.rx, last.tx))
+                    .collect::<Vec<_>>();
+                (previous.as_slice(), (0, 0))
+            }
+        };
+        let (rx, tx) = totals(rows);
+        let id = epoch(boot, rows.iter().map(|&(name, _, _)| name));
+        (id, rx, tx, rates.0, rates.1)
+    }
+
+    pub(in crate::collect) fn update(
+        &mut self,
+        samples: &[(&str, u64, u64)],
+        now: Instant,
+    ) -> (u64, u64) {
+        let rates = self.compute_rates(samples, now);
+        self.last_tick = Some(now);
+        self.epoch_tick = self.epoch_tick.wrapping_add(1);
+        let stamp = self.epoch_tick;
+        for &(iface, rx, tx) in samples {
+            if let Some(entry) = self.history.get_mut(iface) {
+                entry.rx = rx;
+                entry.tx = tx;
+                entry.stamp = stamp;
+            } else {
+                self.history.insert(iface.to_string(), IfaceSample { rx, tx, stamp });
+            }
+        }
+        if self.history.len() > samples.len() {
+            self.history.retain(|_, entry| entry.stamp == stamp);
+        }
+        rates
+    }
+
+    fn compute_rates(&self, samples: &[(&str, u64, u64)], now: Instant) -> (u64, u64) {
+        let Some(prev_at) = self.last_tick else {
+            return (0, 0);
+        };
+        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+        if elapsed <= 0.0 {
+            return (0, 0);
+        }
+        let (mut drx, mut dtx) = (0u64, 0u64);
+        for &(iface, rx, tx) in samples {
+            if let Some(prev) = self.history.get(iface) {
+                drx = drx.saturating_add(rx.saturating_sub(prev.rx));
+                dtx = dtx.saturating_add(tx.saturating_sub(prev.tx));
+            }
+        }
+        ((drx as f64 / elapsed) as u64, (dtx as f64 / elapsed) as u64)
+    }
+
+    #[cfg(test)]
+    pub(in crate::collect) fn tracked_len(&self) -> usize {
+        self.history.len()
+    }
+}

@@ -1,0 +1,1716 @@
+@import "tailwindcss" source(none);
+@source "../index.html";
+@source "../src";
+@source "../../web-shared";
+
+@custom-variant dark (&:is(.dark:not([data-studio-tone="light"]) *, [data-studio-tone="dark"] *));
+
+:root {
+  --radius: 0.875rem;
+  --background: oklch(0.982 0.004 260);
+  --foreground: oklch(0.165 0.014 260);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.165 0.014 260);
+  --popover: oklch(1 0 0 / 0.96);
+  --primary: oklch(0.205 0.015 260);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.952 0.006 260);
+  --secondary-foreground: oklch(0.205 0.015 260);
+  --muted: oklch(0.952 0.006 260);
+  --muted-foreground: oklch(0.50 0.015 260);
+  --accent: oklch(0.945 0.010 260);
+  --accent-foreground: oklch(0.18 0.015 260);
+  --border: oklch(0.908 0.007 260);
+  --ring: oklch(0.58 0.18 258);
+  --brand: oklch(0.56 0.19 258);
+  --online: oklch(0.62 0.175 152);
+  --maint: oklch(0.58 0.145 220);
+  --offline: oklch(0.55 0.012 260);
+  --warn: oklch(0.66 0.165 65);
+  --danger: oklch(0.58 0.21 25);
+  --bar-track: oklch(0.935 0.007 260);
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.132 0.010 262);
+  --foreground: oklch(0.965 0.005 262);
+  --card: oklch(0.174 0.012 262);
+  --card-foreground: oklch(0.965 0.005 262);
+  --popover: oklch(0.192 0.014 262 / 0.96);
+  --primary: oklch(0.955 0.006 262);
+  --primary-foreground: oklch(0.155 0.012 262);
+  --secondary: oklch(0.225 0.014 262);
+  --secondary-foreground: oklch(0.96 0.006 262);
+  --muted: oklch(0.220 0.014 262);
+  --muted-foreground: oklch(0.665 0.015 262);
+  --accent: oklch(0.238 0.016 262);
+  --accent-foreground: oklch(0.965 0.005 262);
+  --border: oklch(1 0 0 / 0.088);
+  --ring: oklch(0.66 0.18 258);
+  --brand: oklch(0.66 0.18 258);
+  --online: oklch(0.72 0.18 152);
+  --maint: oklch(0.74 0.145 215);
+  --offline: oklch(0.52 0.014 262);
+  --warn: oklch(0.76 0.16 72);
+  --danger: oklch(0.66 0.20 25);
+  --bar-track: oklch(1 0 0 / 0.085);
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-brand: var(--brand);
+  --color-online: var(--online);
+  --color-maint: var(--maint);
+  --color-offline: var(--offline);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --color-bar-track: var(--bar-track);
+  --font-sans: "SF Pro Display", "SF Pro Text", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    scrollbar-gutter: stable;
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  /* Uniform 75% desktop visual density across 1K / 2K / 4K screens.
+   * Scoped to .rp-scale-shell so fixed overlays (HoverPanorama, SkinDrawerPanel, Modals) keep exact 1:1 viewport coords. */
+  @media (min-width: 1024px) {
+    .rp-scale-shell {
+      zoom: 0.75;
+    }
+  }
+  h1, h2, h3, h4 {
+    letter-spacing: -0.02em;
+  }
+  body {
+    @apply bg-background text-foreground selection:bg-brand/20 selection:text-foreground;
+  }
+}
+
+/* Tabular figures eliminate layout jitter across 2-second live updates */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature card surface */
+.surface {
+  background-color: var(--card);
+  color: var(--card-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 0.03), 0 4px 12px oklch(0 0 0 / 0.02);
+}
+
+.dark .surface {
+  background-color: color-mix(in oklab, var(--card) 94%, transparent);
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.06), 0 4px 16px oklch(0 0 0 / 0.22);
+}
+
+.surface-hover {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.surface-hover:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in oklab, var(--foreground) 14%, var(--border));
+  box-shadow: 0 4px 14px oklch(0 0 0 / 0.045), 0 1px 3px oklch(0 0 0 / 0.035);
+}
+
+.dark .surface-hover:hover {
+  border-color: oklch(1 0 0 / 0.16);
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.08), 0 8px 22px oklch(0 0 0 / 0.34);
+}
+
+/* Subtle emerald breathing indicator for online nodes */
+@keyframes pulse-dot {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--online) 45%, transparent); }
+  50% { box-shadow: 0 0 0 4px color-mix(in oklab, var(--online) 0%, transparent); }
+}
+
+.dot-pulse {
+  animation: pulse-dot 2.6s ease-in-out infinite;
+}
+
+@keyframes map-flow {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; }
+}
+
+.map-arc-flow {
+  animation: map-flow 1.8s linear infinite;
+}
+
+/* ============================================================================
+ * 6 STRUCTURAL LAYOUT ENGINES × 6 DEDICATED PALETTES = 36 UNIQUE COMBINATIONS
+ * ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 1: BENTO (极光便当 · Bento Grid) — 24-segment meter mask + dot strip
+ * ---------------------------------------------------------------------------- */
+[data-layout="bento"] {
+  --radius: 0.9rem;
+}
+
+[data-layout="bento"] .meter-track {
+  height: 0.45rem;
+  border-radius: 3px;
+  -webkit-mask-image: repeating-linear-gradient(
+    90deg,
+    #000 0,
+    #000 calc(4.1667% - 1.5px),
+    transparent calc(4.1667% - 1.5px),
+    transparent 4.1667%
+  );
+  mask-image: repeating-linear-gradient(
+    90deg,
+    #000 0,
+    #000 calc(4.1667% - 1.5px),
+    transparent calc(4.1667% - 1.5px),
+    transparent 4.1667%
+  );
+}
+
+[data-layout="bento"] .meter-fill,
+[data-layout="bento"] .meter-sec {
+  border-radius: 0;
+}
+
+/* Bento p1: 极光靛蓝 */
+[data-layout="bento"][data-palette="p1"] {
+  --background: oklch(0.980 0.005 258);
+  --card: oklch(1 0 0);
+  --border: oklch(0.905 0.008 258);
+  --brand: oklch(0.56 0.19 258);
+  --ring: oklch(0.56 0.19 258);
+  --primary: oklch(0.52 0.19 258);
+  --online: oklch(0.62 0.175 154);
+}
+.dark[data-layout="bento"][data-palette="p1"] {
+  --background: oklch(0.130 0.011 262);
+  --card: oklch(0.174 0.013 262);
+  --border: oklch(0.75 0.05 260 / 0.13);
+  --brand: oklch(0.68 0.18 255);
+  --ring: oklch(0.68 0.18 255);
+  --primary: oklch(0.68 0.18 255);
+  --primary-foreground: oklch(0.13 0.012 262);
+  --online: oklch(0.73 0.18 154);
+}
+
+/* Bento p2: 奶油暖纸 */
+[data-layout="bento"][data-palette="p2"] {
+  --background: oklch(0.964 0.014 82);
+  --foreground: oklch(0.22 0.018 52);
+  --card: oklch(0.994 0.006 84);
+  --card-foreground: oklch(0.22 0.018 52);
+  --popover: oklch(0.994 0.006 84 / 0.97);
+  --secondary: oklch(0.940 0.016 80);
+  --muted: oklch(0.935 0.016 78);
+  --muted-foreground: oklch(0.49 0.022 60);
+  --accent: oklch(0.922 0.024 72);
+  --border: oklch(0.885 0.018 76);
+  --brand: oklch(0.60 0.155 42);
+  --ring: oklch(0.60 0.155 42);
+  --primary: oklch(0.56 0.15 42);
+  --primary-foreground: oklch(0.99 0.005 84);
+  --online: oklch(0.57 0.13 148);
+  --bar-track: oklch(0.910 0.016 78);
+}
+.dark[data-layout="bento"][data-palette="p2"] {
+  --background: oklch(0.145 0.012 56);
+  --foreground: oklch(0.945 0.012 78);
+  --card: oklch(0.190 0.014 58);
+  --card-foreground: oklch(0.945 0.012 78);
+  --popover: oklch(0.205 0.014 58 / 0.96);
+  --secondary: oklch(0.242 0.016 60);
+  --muted: oklch(0.235 0.015 60);
+  --muted-foreground: oklch(0.69 0.018 70);
+  --accent: oklch(0.262 0.022 62);
+  --border: oklch(0.88 0.024 76 / 0.13);
+  --brand: oklch(0.74 0.15 48);
+  --ring: oklch(0.74 0.15 48);
+  --primary: oklch(0.74 0.15 48);
+  --primary-foreground: oklch(0.15 0.012 56);
+  --online: oklch(0.71 0.13 148);
+  --bar-track: oklch(0.92 0.02 78 / 0.11);
+}
+
+/* Bento p3: 翡翠森屿 */
+[data-layout="bento"][data-palette="p3"] {
+  --background: oklch(0.972 0.011 162);
+  --foreground: oklch(0.175 0.022 168);
+  --card: oklch(0.996 0.004 162);
+  --card-foreground: oklch(0.175 0.022 168);
+  --popover: oklch(0.996 0.004 162 / 0.97);
+  --secondary: oklch(0.940 0.016 162);
+  --muted: oklch(0.936 0.015 162);
+  --muted-foreground: oklch(0.46 0.024 166);
+  --accent: oklch(0.920 0.026 162);
+  --border: oklch(0.880 0.020 162);
+  --brand: oklch(0.55 0.155 160);
+  --ring: oklch(0.55 0.155 160);
+  --primary: oklch(0.50 0.15 162);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.60 0.17 152);
+  --bar-track: oklch(0.905 0.018 162);
+}
+.dark[data-layout="bento"][data-palette="p3"] {
+  --background: oklch(0.128 0.016 168);
+  --foreground: oklch(0.955 0.010 162);
+  --card: oklch(0.172 0.019 168);
+  --card-foreground: oklch(0.955 0.010 162);
+  --popover: oklch(0.188 0.020 168 / 0.96);
+  --secondary: oklch(0.225 0.022 168);
+  --muted: oklch(0.218 0.020 168);
+  --muted-foreground: oklch(0.68 0.022 165);
+  --accent: oklch(0.245 0.028 166);
+  --border: oklch(0.78 0.07 162 / 0.15);
+  --brand: oklch(0.72 0.155 165);
+  --ring: oklch(0.72 0.155 165);
+  --primary: oklch(0.72 0.155 165);
+  --primary-foreground: oklch(0.13 0.016 168);
+  --online: oklch(0.75 0.17 152);
+  --bar-track: oklch(0.85 0.05 162 / 0.11);
+}
+
+/* Bento p4: 曜石黑金 */
+[data-layout="bento"][data-palette="p4"] {
+  --background: oklch(0.978 0.008 88);
+  --foreground: oklch(0.165 0.012 80);
+  --card: oklch(1 0.002 88);
+  --card-foreground: oklch(0.165 0.012 80);
+  --popover: oklch(1 0.003 88 / 0.97);
+  --secondary: oklch(0.948 0.012 86);
+  --muted: oklch(0.944 0.012 86);
+  --muted-foreground: oklch(0.49 0.016 80);
+  --accent: oklch(0.935 0.024 86);
+  --border: oklch(0.878 0.024 86);
+  --brand: oklch(0.60 0.138 80);
+  --ring: oklch(0.60 0.138 80);
+  --primary: oklch(0.22 0.015 80);
+  --primary-foreground: oklch(0.95 0.025 86);
+  --online: oklch(0.60 0.155 154);
+  --bar-track: oklch(0.922 0.015 86);
+}
+.dark[data-layout="bento"][data-palette="p4"] {
+  --background: oklch(0.095 0.005 275);
+  --foreground: oklch(0.965 0.008 86);
+  --card: oklch(0.138 0.006 275);
+  --card-foreground: oklch(0.965 0.008 86);
+  --popover: oklch(0.155 0.008 275 / 0.96);
+  --secondary: oklch(0.188 0.009 275);
+  --muted: oklch(0.182 0.009 275);
+  --muted-foreground: oklch(0.66 0.018 84);
+  --accent: oklch(0.218 0.020 84);
+  --border: oklch(0.78 0.11 84 / 0.18);
+  --brand: oklch(0.79 0.13 84);
+  --ring: oklch(0.79 0.13 84);
+  --primary: oklch(0.80 0.13 84);
+  --primary-foreground: oklch(0.11 0.006 275);
+  --online: oklch(0.73 0.16 154);
+  --bar-track: oklch(0.82 0.10 84 / 0.12);
+}
+.dark[data-layout="bento"][data-palette="p4"] body {
+  background-image: radial-gradient(56rem 24rem at 50% -10%, oklch(0.65 0.12 84 / 0.13), transparent 62%);
+}
+
+/* Bento p5: 樱花绯红 */
+[data-layout="bento"][data-palette="p5"] {
+  --background: oklch(0.976 0.010 355);
+  --foreground: oklch(0.19 0.020 355);
+  --card: oklch(0.998 0.003 355);
+  --card-foreground: oklch(0.19 0.020 355);
+  --popover: oklch(0.998 0.003 355 / 0.97);
+  --secondary: oklch(0.946 0.015 355);
+  --muted: oklch(0.942 0.014 355);
+  --muted-foreground: oklch(0.49 0.022 355);
+  --accent: oklch(0.928 0.026 355);
+  --border: oklch(0.892 0.020 355);
+  --brand: oklch(0.58 0.21 12);
+  --ring: oklch(0.58 0.21 12);
+  --primary: oklch(0.56 0.21 12);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.60 0.165 154);
+  --bar-track: oklch(0.916 0.016 355);
+}
+.dark[data-layout="bento"][data-palette="p5"] {
+  --background: oklch(0.130 0.016 352);
+  --foreground: oklch(0.96 0.009 355);
+  --card: oklch(0.174 0.018 352);
+  --card-foreground: oklch(0.96 0.009 355);
+  --popover: oklch(0.190 0.020 352 / 0.96);
+  --secondary: oklch(0.228 0.022 352);
+  --muted: oklch(0.220 0.020 352);
+  --muted-foreground: oklch(0.69 0.022 355);
+  --accent: oklch(0.252 0.030 355);
+  --border: oklch(0.80 0.07 355 / 0.15);
+  --brand: oklch(0.71 0.20 12);
+  --ring: oklch(0.71 0.20 12);
+  --primary: oklch(0.71 0.20 12);
+  --primary-foreground: oklch(0.13 0.015 352);
+  --online: oklch(0.73 0.17 154);
+  --bar-track: oklch(0.86 0.05 355 / 0.11);
+}
+
+/* Bento p6: 暮光紫罗兰 */
+[data-layout="bento"][data-palette="p6"] {
+  --background: oklch(0.974 0.010 292);
+  --foreground: oklch(0.18 0.022 292);
+  --card: oklch(0.998 0.003 292);
+  --card-foreground: oklch(0.18 0.022 292);
+  --popover: oklch(0.998 0.003 292 / 0.97);
+  --secondary: oklch(0.944 0.016 292);
+  --muted: oklch(0.940 0.015 292);
+  --muted-foreground: oklch(0.48 0.024 292);
+  --accent: oklch(0.925 0.028 292);
+  --border: oklch(0.888 0.022 292);
+  --brand: oklch(0.55 0.22 290);
+  --ring: oklch(0.55 0.22 290);
+  --primary: oklch(0.53 0.22 290);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.61 0.17 158);
+  --bar-track: oklch(0.914 0.018 292);
+}
+.dark[data-layout="bento"][data-palette="p6"] {
+  --background: oklch(0.128 0.018 292);
+  --foreground: oklch(0.962 0.008 292);
+  --card: oklch(0.172 0.020 292);
+  --card-foreground: oklch(0.962 0.008 292);
+  --popover: oklch(0.188 0.022 292 / 0.96);
+  --secondary: oklch(0.226 0.024 292);
+  --muted: oklch(0.218 0.022 292);
+  --muted-foreground: oklch(0.69 0.024 292);
+  --accent: oklch(0.252 0.032 292);
+  --border: oklch(0.78 0.08 292 / 0.16);
+  --brand: oklch(0.72 0.20 292);
+  --ring: oklch(0.72 0.20 292);
+  --primary: oklch(0.72 0.20 292);
+  --primary-foreground: oklch(0.13 0.018 292);
+  --online: oklch(0.74 0.17 158);
+  --bar-track: oklch(0.84 0.06 292 / 0.12);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 2: NEZHA (哪吒经典 · Nezha Classic) — Left status rail + slim rows
+ * ---------------------------------------------------------------------------- */
+[data-layout="nezha"] {
+  --radius: 0.625rem;
+}
+
+[data-layout="nezha"] .surface {
+  box-shadow: 0 1px 3px oklch(0 0 0 / 0.04);
+}
+.dark[data-layout="nezha"] .surface {
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.05), 0 3px 12px oklch(0 0 0 / 0.26);
+}
+
+/* Nezha p1: 经典海蓝 */
+[data-layout="nezha"][data-palette="p1"] {
+  --background: oklch(0.968 0.009 245);
+  --card: oklch(0.998 0.002 245);
+  --border: oklch(0.888 0.014 245);
+  --brand: oklch(0.54 0.19 252);
+  --ring: oklch(0.54 0.19 252);
+  --primary: oklch(0.52 0.19 252);
+  --online: oklch(0.60 0.17 152);
+}
+.dark[data-layout="nezha"][data-palette="p1"] {
+  --background: oklch(0.130 0.014 248);
+  --card: oklch(0.172 0.017 248);
+  --border: oklch(0.74 0.06 248 / 0.15);
+  --brand: oklch(0.68 0.17 248);
+  --ring: oklch(0.68 0.17 248);
+  --primary: oklch(0.68 0.17 248);
+  --primary-foreground: oklch(0.13 0.014 248);
+  --online: oklch(0.73 0.17 152);
+}
+
+/* Nezha p2: 深海青碧 */
+[data-layout="nezha"][data-palette="p2"] {
+  --background: oklch(0.968 0.011 205);
+  --card: oklch(0.998 0.003 205);
+  --secondary: oklch(0.938 0.016 205);
+  --muted: oklch(0.934 0.015 205);
+  --accent: oklch(0.920 0.024 205);
+  --border: oklch(0.880 0.020 205);
+  --brand: oklch(0.56 0.145 204);
+  --ring: oklch(0.56 0.145 204);
+  --primary: oklch(0.52 0.145 204);
+  --online: oklch(0.62 0.155 166);
+}
+.dark[data-layout="nezha"][data-palette="p2"] {
+  --background: oklch(0.125 0.018 212);
+  --card: oklch(0.168 0.020 212);
+  --secondary: oklch(0.220 0.022 212);
+  --muted: oklch(0.214 0.020 212);
+  --accent: oklch(0.242 0.028 210);
+  --border: oklch(0.76 0.08 205 / 0.16);
+  --brand: oklch(0.73 0.145 202);
+  --ring: oklch(0.73 0.145 202);
+  --primary: oklch(0.73 0.145 202);
+  --primary-foreground: oklch(0.12 0.018 212);
+  --online: oklch(0.75 0.16 166);
+}
+
+/* Nezha p3: 丹霞琥珀 */
+[data-layout="nezha"][data-palette="p3"] {
+  --background: oklch(0.972 0.012 72);
+  --card: oklch(0.998 0.004 72);
+  --secondary: oklch(0.942 0.018 72);
+  --muted: oklch(0.938 0.016 72);
+  --accent: oklch(0.924 0.028 70);
+  --border: oklch(0.884 0.022 72);
+  --brand: oklch(0.62 0.17 58);
+  --ring: oklch(0.62 0.17 58);
+  --primary: oklch(0.49 0.17 56);
+  --online: oklch(0.59 0.155 150);
+}
+.dark[data-layout="nezha"][data-palette="p3"] {
+  --background: oklch(0.135 0.014 60);
+  --card: oklch(0.178 0.016 60);
+  --secondary: oklch(0.230 0.020 62);
+  --muted: oklch(0.222 0.018 62);
+  --accent: oklch(0.254 0.026 64);
+  --border: oklch(0.80 0.08 66 / 0.16);
+  --brand: oklch(0.76 0.16 64);
+  --ring: oklch(0.76 0.16 64);
+  --primary: oklch(0.76 0.16 64);
+  --primary-foreground: oklch(0.14 0.014 60);
+  --online: oklch(0.73 0.16 150);
+}
+
+/* Nezha p4: 极夜石墨 */
+[data-layout="nezha"][data-palette="p4"] {
+  --background: oklch(0.958 0.004 250);
+  --card: oklch(0.992 0.002 250);
+  --secondary: oklch(0.928 0.006 250);
+  --muted: oklch(0.924 0.006 250);
+  --accent: oklch(0.908 0.009 250);
+  --border: oklch(0.865 0.008 250);
+  --brand: oklch(0.45 0.03 250);
+  --ring: oklch(0.45 0.03 250);
+  --primary: oklch(0.32 0.02 250);
+  --online: oklch(0.60 0.16 155);
+}
+.dark[data-layout="nezha"][data-palette="p4"] {
+  --background: oklch(0.115 0.005 255);
+  --card: oklch(0.158 0.006 255);
+  --secondary: oklch(0.208 0.008 255);
+  --muted: oklch(0.202 0.008 255);
+  --accent: oklch(0.232 0.010 255);
+  --border: oklch(1 0 0 / 0.10);
+  --brand: oklch(0.72 0.03 250);
+  --ring: oklch(0.72 0.03 250);
+  --primary: oklch(0.85 0.02 250);
+  --primary-foreground: oklch(0.12 0.005 255);
+  --online: oklch(0.74 0.17 155);
+}
+
+/* Nezha p5: 翠竹清风 */
+[data-layout="nezha"][data-palette="p5"] {
+  --background: oklch(0.972 0.011 146);
+  --card: oklch(0.998 0.003 146);
+  --secondary: oklch(0.942 0.016 146);
+  --muted: oklch(0.938 0.015 146);
+  --accent: oklch(0.922 0.026 146);
+  --border: oklch(0.882 0.020 146);
+  --brand: oklch(0.54 0.17 146);
+  --ring: oklch(0.54 0.17 146);
+  --primary: oklch(0.50 0.165 146);
+  --online: oklch(0.60 0.18 148);
+}
+.dark[data-layout="nezha"][data-palette="p5"] {
+  --background: oklch(0.128 0.015 150);
+  --card: oklch(0.170 0.018 150);
+  --secondary: oklch(0.222 0.020 150);
+  --muted: oklch(0.215 0.019 150);
+  --accent: oklch(0.244 0.026 150);
+  --border: oklch(0.78 0.08 148 / 0.15);
+  --brand: oklch(0.72 0.17 146);
+  --ring: oklch(0.72 0.17 146);
+  --primary: oklch(0.72 0.17 146);
+  --primary-foreground: oklch(0.13 0.015 150);
+  --online: oklch(0.75 0.18 148);
+}
+
+/* Nezha p6: 玫瑰陶红 */
+[data-layout="nezha"][data-palette="p6"] {
+  --background: oklch(0.974 0.009 16);
+  --card: oklch(0.998 0.003 16);
+  --secondary: oklch(0.944 0.014 16);
+  --muted: oklch(0.940 0.013 16);
+  --accent: oklch(0.924 0.024 16);
+  --border: oklch(0.886 0.018 16);
+  --brand: oklch(0.54 0.195 16);
+  --ring: oklch(0.54 0.195 16);
+  --primary: oklch(0.50 0.19 16);
+  --online: oklch(0.60 0.16 154);
+}
+.dark[data-layout="nezha"][data-palette="p6"] {
+  --background: oklch(0.130 0.015 16);
+  --card: oklch(0.174 0.018 16);
+  --secondary: oklch(0.226 0.020 16);
+  --muted: oklch(0.218 0.019 16);
+  --accent: oklch(0.248 0.028 16);
+  --border: oklch(0.80 0.08 16 / 0.16);
+  --brand: oklch(0.70 0.19 18);
+  --ring: oklch(0.70 0.19 18);
+  --primary: oklch(0.70 0.19 18);
+  --primary-foreground: oklch(0.13 0.015 16);
+  --online: oklch(0.73 0.165 154);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 3: KOMARI (Komari 灵动 · Komari Rings) — Pill-forward + 4 SVG Rings
+ * ---------------------------------------------------------------------------- */
+[data-layout="komari"] {
+  --radius: 1.15rem;
+}
+
+[data-layout="komari"] .surface {
+  box-shadow: 0 2px 6px oklch(0 0 0 / 0.035), 0 10px 26px oklch(0 0 0 / 0.03);
+}
+.dark[data-layout="komari"] .surface {
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.08), 0 10px 28px oklch(0 0 0 / 0.34);
+}
+[data-layout="komari"] .surface-hover:hover {
+  transform: translateY(-2.5px);
+}
+
+/* Komari p1: 灵动天青 */
+[data-layout="komari"][data-palette="p1"] {
+  --background: oklch(0.974 0.011 232);
+  --card: oklch(1 0 0);
+  --secondary: oklch(0.942 0.016 232);
+  --muted: oklch(0.938 0.015 232);
+  --accent: oklch(0.922 0.025 230);
+  --border: oklch(0.892 0.018 232);
+  --brand: oklch(0.58 0.165 235);
+  --ring: oklch(0.58 0.165 235);
+  --primary: oklch(0.55 0.165 235);
+  --online: oklch(0.62 0.175 156);
+}
+.dark[data-layout="komari"][data-palette="p1"] {
+  --background: oklch(0.128 0.016 236);
+  --card: oklch(0.172 0.019 236);
+  --secondary: oklch(0.224 0.022 236);
+  --muted: oklch(0.218 0.020 236);
+  --accent: oklch(0.246 0.028 235);
+  --border: oklch(0.78 0.08 232 / 0.16);
+  --brand: oklch(0.72 0.16 232);
+  --ring: oklch(0.72 0.16 232);
+  --primary: oklch(0.72 0.16 232);
+  --primary-foreground: oklch(0.13 0.016 236);
+  --online: oklch(0.75 0.175 156);
+}
+
+/* Komari p2: 薰衣草雾 */
+[data-layout="komari"][data-palette="p2"] {
+  --background: oklch(0.972 0.014 295);
+  --card: oklch(0.998 0.004 295);
+  --secondary: oklch(0.940 0.020 295);
+  --muted: oklch(0.936 0.019 295);
+  --accent: oklch(0.920 0.030 295);
+  --border: oklch(0.886 0.024 295);
+  --brand: oklch(0.57 0.21 294);
+  --ring: oklch(0.57 0.21 294);
+  --primary: oklch(0.55 0.21 294);
+  --online: oklch(0.61 0.165 160);
+}
+.dark[data-layout="komari"][data-palette="p2"] {
+  --background: oklch(0.132 0.020 296);
+  --card: oklch(0.178 0.023 296);
+  --secondary: oklch(0.232 0.026 296);
+  --muted: oklch(0.224 0.024 296);
+  --accent: oklch(0.258 0.034 296);
+  --border: oklch(0.80 0.09 296 / 0.17);
+  --brand: oklch(0.74 0.19 296);
+  --ring: oklch(0.74 0.19 296);
+  --primary: oklch(0.74 0.19 296);
+  --primary-foreground: oklch(0.13 0.02 296);
+  --online: oklch(0.74 0.165 160);
+}
+
+/* Komari p3: 蜜桃珊瑚 */
+[data-layout="komari"][data-palette="p3"] {
+  --background: oklch(0.976 0.014 38);
+  --card: oklch(0.999 0.004 38);
+  --secondary: oklch(0.946 0.020 38);
+  --muted: oklch(0.942 0.018 38);
+  --accent: oklch(0.925 0.032 36);
+  --border: oklch(0.890 0.024 38);
+  --brand: oklch(0.63 0.195 36);
+  --ring: oklch(0.63 0.195 36);
+  --primary: oklch(0.50 0.195 36);
+  --online: oklch(0.60 0.16 154);
+}
+.dark[data-layout="komari"][data-palette="p3"] {
+  --background: oklch(0.136 0.016 32);
+  --card: oklch(0.180 0.019 32);
+  --secondary: oklch(0.234 0.022 32);
+  --muted: oklch(0.226 0.020 32);
+  --accent: oklch(0.258 0.030 34);
+  --border: oklch(0.82 0.08 36 / 0.16);
+  --brand: oklch(0.74 0.18 38);
+  --ring: oklch(0.74 0.18 38);
+  --primary: oklch(0.74 0.18 38);
+  --primary-foreground: oklch(0.14 0.016 32);
+  --online: oklch(0.73 0.165 154);
+}
+
+/* Komari p4: 薄荷苏打 */
+[data-layout="komari"][data-palette="p4"] {
+  --background: oklch(0.974 0.014 166);
+  --card: oklch(0.998 0.004 166);
+  --secondary: oklch(0.942 0.020 166);
+  --muted: oklch(0.938 0.018 166);
+  --accent: oklch(0.920 0.030 166);
+  --border: oklch(0.884 0.024 166);
+  --brand: oklch(0.58 0.16 164);
+  --ring: oklch(0.58 0.16 164);
+  --primary: oklch(0.55 0.16 164);
+  --online: oklch(0.62 0.175 152);
+}
+.dark[data-layout="komari"][data-palette="p4"] {
+  --background: oklch(0.126 0.018 168);
+  --card: oklch(0.170 0.020 168);
+  --secondary: oklch(0.224 0.024 168);
+  --muted: oklch(0.216 0.022 168);
+  --accent: oklch(0.246 0.030 166);
+  --border: oklch(0.78 0.08 166 / 0.16);
+  --brand: oklch(0.75 0.16 166);
+  --ring: oklch(0.75 0.16 166);
+  --primary: oklch(0.75 0.16 166);
+  --primary-foreground: oklch(0.13 0.018 168);
+  --online: oklch(0.76 0.18 152);
+}
+
+/* Komari p5: 星夜靛紫 */
+[data-layout="komari"][data-palette="p5"] {
+  --background: oklch(0.966 0.014 274);
+  --card: oklch(0.996 0.005 274);
+  --secondary: oklch(0.936 0.020 274);
+  --muted: oklch(0.930 0.018 274);
+  --accent: oklch(0.912 0.030 274);
+  --border: oklch(0.876 0.024 274);
+  --brand: oklch(0.53 0.22 272);
+  --ring: oklch(0.53 0.22 272);
+  --primary: oklch(0.50 0.22 272);
+  --online: oklch(0.62 0.17 160);
+}
+.dark[data-layout="komari"][data-palette="p5"] {
+  --background: oklch(0.112 0.024 274);
+  --card: oklch(0.158 0.028 274);
+  --secondary: oklch(0.212 0.032 274);
+  --muted: oklch(0.205 0.030 274);
+  --accent: oklch(0.242 0.040 276);
+  --border: oklch(0.76 0.11 274 / 0.20);
+  --brand: oklch(0.70 0.20 274);
+  --ring: oklch(0.70 0.20 274);
+  --primary: oklch(0.70 0.20 274);
+  --primary-foreground: oklch(0.12 0.024 274);
+  --online: oklch(0.75 0.175 160);
+}
+
+/* Komari p6: 鎏金黑曜 */
+[data-layout="komari"][data-palette="p6"] {
+  --background: oklch(0.974 0.012 92);
+  --card: oklch(0.999 0.004 92);
+  --secondary: oklch(0.944 0.018 92);
+  --muted: oklch(0.938 0.016 92);
+  --accent: oklch(0.922 0.028 90);
+  --border: oklch(0.884 0.024 90);
+  --brand: oklch(0.63 0.155 86);
+  --ring: oklch(0.63 0.155 86);
+  --primary: oklch(0.49 0.15 84);
+  --online: oklch(0.60 0.16 154);
+}
+.dark[data-layout="komari"][data-palette="p6"] {
+  --background: oklch(0.105 0.008 70);
+  --card: oklch(0.150 0.011 70);
+  --secondary: oklch(0.204 0.014 72);
+  --muted: oklch(0.198 0.013 72);
+  --accent: oklch(0.232 0.022 76);
+  --border: oklch(0.82 0.12 86 / 0.19);
+  --brand: oklch(0.80 0.15 88);
+  --ring: oklch(0.80 0.15 88);
+  --primary: oklch(0.80 0.15 88);
+  --primary-foreground: oklch(0.11 0.008 70);
+  --online: oklch(0.74 0.16 154);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 4: TERMINAL (运维终端 · Ops NOC HUD) — Mono, sharp border, gridline
+ * ---------------------------------------------------------------------------- */
+[data-layout="terminal"] {
+  --radius: 0.375rem;
+  --grid-dot: oklch(0.50 0.12 152 / 0.12);
+}
+
+[data-layout="terminal"] body {
+  font-family: var(--font-mono);
+  letter-spacing: -0.015em;
+  background-image:
+    linear-gradient(to right, var(--grid-dot) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+[data-layout="terminal"] .surface,
+.dark[data-layout="terminal"] .surface {
+  background-color: var(--card);
+  box-shadow: none;
+}
+
+[data-layout="terminal"] .surface-hover:hover,
+.dark[data-layout="terminal"] .surface-hover:hover {
+  transform: none;
+  border-color: var(--brand);
+  box-shadow: inset 3px 0 0 0 var(--brand);
+}
+
+[data-layout="terminal"] .meter-track,
+[data-layout="terminal"] .meter-fill,
+[data-layout="terminal"] .meter-sec {
+  border-radius: 1px;
+}
+
+[data-layout="terminal"] .meter-track {
+  height: 0.42rem;
+}
+
+[data-layout="terminal"] .meter-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(90deg, transparent 0 5px, var(--card) 5px 7px);
+  opacity: 0.85;
+}
+
+/* Terminal p1: 矩阵磷绿 */
+[data-layout="terminal"][data-palette="p1"] {
+  --background: oklch(0.966 0.006 156);
+  --card: oklch(0.996 0.002 156);
+  --border: oklch(0.835 0.014 156);
+  --brand: oklch(0.50 0.165 152);
+  --ring: oklch(0.50 0.165 152);
+  --primary: oklch(0.48 0.16 152);
+  --online: oklch(0.56 0.18 150);
+  --grid-dot: oklch(0.52 0.14 152 / 0.10);
+}
+.dark[data-layout="terminal"][data-palette="p1"] {
+  --background: oklch(0.112 0.014 162);
+  --foreground: oklch(0.94 0.012 154);
+  --card: oklch(0.148 0.016 162);
+  --card-foreground: oklch(0.94 0.012 154);
+  --popover: oklch(0.160 0.018 162 / 0.98);
+  --secondary: oklch(0.198 0.018 162);
+  --muted: oklch(0.192 0.017 162);
+  --muted-foreground: oklch(0.67 0.024 158);
+  --accent: oklch(0.222 0.024 160);
+  --border: oklch(0.72 0.16 152 / 0.24);
+  --brand: oklch(0.76 0.195 148);
+  --ring: oklch(0.76 0.195 148);
+  --primary: oklch(0.76 0.195 148);
+  --primary-foreground: oklch(0.11 0.014 162);
+  --online: oklch(0.78 0.20 148);
+  --grid-dot: oklch(0.74 0.18 150 / 0.08);
+}
+
+/* Terminal p2: 琥珀示波 */
+[data-layout="terminal"][data-palette="p2"] {
+  --background: oklch(0.968 0.008 78);
+  --card: oklch(0.996 0.003 78);
+  --border: oklch(0.845 0.018 76);
+  --brand: oklch(0.60 0.165 68);
+  --ring: oklch(0.60 0.165 68);
+  --primary: oklch(0.56 0.16 66);
+  --online: oklch(0.58 0.16 148);
+  --grid-dot: oklch(0.62 0.14 70 / 0.11);
+}
+.dark[data-layout="terminal"][data-palette="p2"] {
+  --background: oklch(0.115 0.012 68);
+  --foreground: oklch(0.945 0.018 82);
+  --card: oklch(0.152 0.015 68);
+  --card-foreground: oklch(0.945 0.018 82);
+  --popover: oklch(0.165 0.016 68 / 0.98);
+  --secondary: oklch(0.204 0.018 70);
+  --muted: oklch(0.198 0.017 70);
+  --muted-foreground: oklch(0.69 0.030 76);
+  --accent: oklch(0.228 0.025 72);
+  --border: oklch(0.78 0.15 74 / 0.24);
+  --brand: oklch(0.79 0.17 76);
+  --ring: oklch(0.79 0.17 76);
+  --primary: oklch(0.79 0.17 76);
+  --primary-foreground: oklch(0.12 0.012 68);
+  --online: oklch(0.76 0.17 148);
+  --grid-dot: oklch(0.78 0.16 74 / 0.08);
+}
+
+/* Terminal p3: 赛博霓虹青 */
+[data-layout="terminal"][data-palette="p3"] {
+  --background: oklch(0.962 0.010 222);
+  --card: oklch(0.994 0.004 222);
+  --border: oklch(0.820 0.030 218);
+  --brand: oklch(0.54 0.175 210);
+  --ring: oklch(0.54 0.175 210);
+  --primary: oklch(0.50 0.175 210);
+  --online: oklch(0.60 0.18 164);
+  --grid-dot: oklch(0.56 0.15 212 / 0.11);
+}
+.dark[data-layout="terminal"][data-palette="p3"] {
+  --background: oklch(0.102 0.018 242);
+  --foreground: oklch(0.955 0.012 212);
+  --card: oklch(0.138 0.022 242);
+  --card-foreground: oklch(0.955 0.012 212);
+  --popover: oklch(0.150 0.024 242 / 0.97);
+  --secondary: oklch(0.188 0.024 242);
+  --muted: oklch(0.180 0.022 242);
+  --muted-foreground: oklch(0.67 0.028 220);
+  --accent: oklch(0.214 0.032 235);
+  --border: oklch(0.76 0.15 204 / 0.25);
+  --brand: oklch(0.79 0.17 202);
+  --ring: oklch(0.79 0.17 202);
+  --primary: oklch(0.79 0.17 202);
+  --primary-foreground: oklch(0.11 0.02 242);
+  --online: oklch(0.78 0.20 156);
+  --grid-dot: oklch(0.76 0.16 202 / 0.09);
+}
+
+/* Terminal p4: 告警赤红 */
+[data-layout="terminal"][data-palette="p4"] {
+  --background: oklch(0.968 0.008 20);
+  --card: oklch(0.996 0.003 20);
+  --border: oklch(0.845 0.022 20);
+  --brand: oklch(0.56 0.22 22);
+  --ring: oklch(0.56 0.22 22);
+  --primary: oklch(0.54 0.22 22);
+  --online: oklch(0.58 0.17 152);
+  --grid-dot: oklch(0.56 0.18 22 / 0.10);
+}
+.dark[data-layout="terminal"][data-palette="p4"] {
+  --background: oklch(0.112 0.016 20);
+  --foreground: oklch(0.955 0.010 20);
+  --card: oklch(0.148 0.018 20);
+  --card-foreground: oklch(0.955 0.010 20);
+  --popover: oklch(0.162 0.020 20 / 0.98);
+  --secondary: oklch(0.202 0.022 20);
+  --muted: oklch(0.195 0.020 20);
+  --muted-foreground: oklch(0.68 0.026 20);
+  --accent: oklch(0.232 0.032 20);
+  --border: oklch(0.70 0.18 22 / 0.26);
+  --brand: oklch(0.68 0.22 22);
+  --ring: oklch(0.68 0.22 22);
+  --primary: oklch(0.68 0.22 22);
+  --primary-foreground: oklch(0.12 0.02 22);
+  --online: oklch(0.75 0.18 152);
+  --grid-dot: oklch(0.68 0.20 22 / 0.09);
+}
+
+/* Terminal p5: 冰川冷白 */
+[data-layout="terminal"][data-palette="p5"] {
+  --background: oklch(0.955 0.006 240);
+  --foreground: oklch(0.14 0.012 245);
+  --card: oklch(0.996 0.002 240);
+  --border: oklch(0.83 0.012 242);
+  --brand: oklch(0.45 0.15 248);
+  --ring: oklch(0.45 0.15 248);
+  --primary: oklch(0.22 0.018 248);
+  --online: oklch(0.56 0.16 154);
+  --grid-dot: oklch(0.42 0.03 245 / 0.09);
+}
+.dark[data-layout="terminal"][data-palette="p5"] {
+  --background: oklch(0.125 0.010 245);
+  --foreground: oklch(0.97 0.004 240);
+  --card: oklch(0.165 0.012 245);
+  --card-foreground: oklch(0.97 0.004 240);
+  --popover: oklch(0.180 0.013 245 / 0.98);
+  --secondary: oklch(0.218 0.014 245);
+  --muted: oklch(0.210 0.013 245);
+  --muted-foreground: oklch(0.72 0.014 242);
+  --accent: oklch(0.242 0.018 245);
+  --border: oklch(0.86 0.02 242 / 0.18);
+  --brand: oklch(0.78 0.12 240);
+  --ring: oklch(0.78 0.12 240);
+  --primary: oklch(0.94 0.01 240);
+  --primary-foreground: oklch(0.13 0.010 245);
+  --online: oklch(0.76 0.17 154);
+  --grid-dot: oklch(0.86 0.03 240 / 0.07);
+}
+
+/* Terminal p6: 德古拉紫 */
+[data-layout="terminal"][data-palette="p6"] {
+  --background: oklch(0.968 0.009 298);
+  --card: oklch(0.996 0.003 298);
+  --border: oklch(0.840 0.022 298);
+  --brand: oklch(0.55 0.21 300);
+  --ring: oklch(0.55 0.21 300);
+  --primary: oklch(0.53 0.21 300);
+  --online: oklch(0.60 0.175 154);
+  --grid-dot: oklch(0.56 0.16 300 / 0.10);
+}
+.dark[data-layout="terminal"][data-palette="p6"] {
+  --background: oklch(0.135 0.022 288);
+  --foreground: oklch(0.955 0.010 292);
+  --card: oklch(0.176 0.025 288);
+  --card-foreground: oklch(0.955 0.010 292);
+  --popover: oklch(0.192 0.026 288 / 0.98);
+  --secondary: oklch(0.232 0.028 288);
+  --muted: oklch(0.224 0.026 288);
+  --muted-foreground: oklch(0.70 0.032 288);
+  --accent: oklch(0.262 0.038 294);
+  --border: oklch(0.76 0.14 300 / 0.24);
+  --brand: oklch(0.74 0.19 302);
+  --ring: oklch(0.74 0.19 302);
+  --primary: oklch(0.74 0.19 302);
+  --primary-foreground: oklch(0.14 0.022 288);
+  --online: oklch(0.78 0.19 152);
+  --grid-dot: oklch(0.74 0.18 302 / 0.08);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 5: GLASS (液态玻璃 · Liquid Glass) — Frosted specular + ambient mesh
+ * ---------------------------------------------------------------------------- */
+[data-layout="glass"] {
+  --radius: 1.125rem;
+  --mesh-1: oklch(0.82 0.12 288 / 0.42);
+  --mesh-2: oklch(0.84 0.11 205 / 0.38);
+  --mesh-3: oklch(0.86 0.10 335 / 0.28);
+}
+
+[data-layout="glass"] body {
+  background-attachment: fixed;
+  background-image:
+    radial-gradient(62rem 36rem at 8% -6%, var(--mesh-1), transparent 62%),
+    radial-gradient(52rem 34rem at 92% 4%, var(--mesh-2), transparent 60%),
+    radial-gradient(48rem 32rem at 52% 105%, var(--mesh-3), transparent 64%);
+}
+
+[data-layout="glass"] .surface {
+  backdrop-filter: blur(20px) saturate(1.5);
+  -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.85), 0 8px 28px oklch(0.35 0.06 270 / 0.08);
+}
+
+.dark[data-layout="glass"] .surface {
+  background-color: var(--card);
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.18), 0 12px 32px oklch(0.04 0.02 270 / 0.48);
+}
+
+[data-layout="glass"] .surface-hover:hover {
+  transform: translateY(-2.5px);
+  border-color: color-mix(in oklab, var(--brand) 52%, oklch(1 0 0 / 0.5));
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.92), 0 14px 36px color-mix(in oklab, var(--brand) 18%, transparent);
+}
+
+.dark[data-layout="glass"] .surface-hover:hover {
+  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.24), 0 14px 36px oklch(0.03 0.02 270 / 0.6), 0 0 22px color-mix(in oklab, var(--brand) 18%, transparent);
+}
+
+[data-layout="glass"] .skin-header {
+  background-color: color-mix(in oklab, var(--background) 62%, transparent);
+  backdrop-filter: blur(22px) saturate(1.55);
+  -webkit-backdrop-filter: blur(22px) saturate(1.55);
+}
+
+/* Glass p1: 琉璃极光 */
+[data-layout="glass"][data-palette="p1"] {
+  --background: oklch(0.965 0.015 268);
+  --card: oklch(1 0 0 / 0.68);
+  --popover: oklch(0.99 0.008 270 / 0.92);
+  --border: oklch(0.84 0.035 275 / 0.45);
+  --brand: oklch(0.56 0.21 282);
+  --ring: oklch(0.56 0.21 282);
+  --primary: oklch(0.52 0.21 282);
+  --online: oklch(0.62 0.17 162);
+  --mesh-1: oklch(0.82 0.12 288 / 0.42);
+  --mesh-2: oklch(0.84 0.11 205 / 0.38);
+  --mesh-3: oklch(0.86 0.10 335 / 0.28);
+}
+.dark[data-layout="glass"][data-palette="p1"] {
+  --background: oklch(0.125 0.026 276);
+  --card: oklch(0.195 0.026 276 / 0.56);
+  --popover: oklch(0.18 0.028 276 / 0.90);
+  --border: oklch(0.85 0.06 275 / 0.17);
+  --brand: oklch(0.73 0.19 288);
+  --ring: oklch(0.73 0.19 288);
+  --primary: oklch(0.75 0.18 288);
+  --primary-foreground: oklch(0.13 0.02 276);
+  --online: oklch(0.76 0.17 166);
+  --mesh-1: oklch(0.42 0.19 288 / 0.36);
+  --mesh-2: oklch(0.40 0.15 206 / 0.32);
+  --mesh-3: oklch(0.36 0.16 332 / 0.24);
+}
+
+/* Glass p2: 冰川晴空 */
+[data-layout="glass"][data-palette="p2"] {
+  --background: oklch(0.968 0.015 224);
+  --card: oklch(1 0 0 / 0.68);
+  --popover: oklch(0.99 0.008 224 / 0.92);
+  --border: oklch(0.84 0.032 224 / 0.45);
+  --brand: oklch(0.58 0.165 232);
+  --ring: oklch(0.58 0.165 232);
+  --primary: oklch(0.54 0.165 232);
+  --online: oklch(0.62 0.17 162);
+  --mesh-1: oklch(0.84 0.11 220 / 0.44);
+  --mesh-2: oklch(0.86 0.10 192 / 0.36);
+  --mesh-3: oklch(0.88 0.09 252 / 0.28);
+}
+.dark[data-layout="glass"][data-palette="p2"] {
+  --background: oklch(0.122 0.024 236);
+  --card: oklch(0.190 0.026 236 / 0.56);
+  --popover: oklch(0.176 0.028 236 / 0.90);
+  --border: oklch(0.84 0.06 226 / 0.17);
+  --brand: oklch(0.74 0.16 226);
+  --ring: oklch(0.74 0.16 226);
+  --primary: oklch(0.74 0.16 226);
+  --primary-foreground: oklch(0.12 0.02 236);
+  --online: oklch(0.76 0.17 164);
+  --mesh-1: oklch(0.42 0.16 226 / 0.36);
+  --mesh-2: oklch(0.38 0.14 192 / 0.30);
+  --mesh-3: oklch(0.38 0.15 256 / 0.24);
+}
+
+/* Glass p3: 晚霞珊瑚 */
+[data-layout="glass"][data-palette="p3"] {
+  --background: oklch(0.970 0.015 22);
+  --card: oklch(1 0 0 / 0.68);
+  --popover: oklch(0.995 0.008 22 / 0.92);
+  --border: oklch(0.86 0.036 22 / 0.45);
+  --brand: oklch(0.60 0.20 18);
+  --ring: oklch(0.60 0.20 18);
+  --primary: oklch(0.50 0.20 18);
+  --online: oklch(0.61 0.165 156);
+  --mesh-1: oklch(0.85 0.12 20 / 0.40);
+  --mesh-2: oklch(0.86 0.11 55 / 0.36);
+  --mesh-3: oklch(0.86 0.10 345 / 0.30);
+}
+.dark[data-layout="glass"][data-palette="p3"] {
+  --background: oklch(0.130 0.024 18);
+  --card: oklch(0.195 0.026 18 / 0.56);
+  --popover: oklch(0.180 0.028 18 / 0.90);
+  --border: oklch(0.85 0.07 24 / 0.17);
+  --brand: oklch(0.73 0.19 20);
+  --ring: oklch(0.73 0.19 20);
+  --primary: oklch(0.73 0.19 20);
+  --primary-foreground: oklch(0.13 0.02 18);
+  --online: oklch(0.75 0.165 156);
+  --mesh-1: oklch(0.44 0.18 18 / 0.34);
+  --mesh-2: oklch(0.42 0.15 55 / 0.28);
+  --mesh-3: oklch(0.38 0.17 345 / 0.26);
+}
+
+/* Glass p4: 幻彩紫晶 */
+[data-layout="glass"][data-palette="p4"] {
+  --background: oklch(0.968 0.016 310);
+  --card: oklch(1 0 0 / 0.68);
+  --popover: oklch(0.995 0.008 310 / 0.92);
+  --border: oklch(0.85 0.038 310 / 0.45);
+  --brand: oklch(0.57 0.22 308);
+  --ring: oklch(0.57 0.22 308);
+  --primary: oklch(0.55 0.22 308);
+  --online: oklch(0.62 0.17 160);
+  --mesh-1: oklch(0.82 0.13 308 / 0.40);
+  --mesh-2: oklch(0.85 0.12 346 / 0.36);
+  --mesh-3: oklch(0.84 0.11 268 / 0.30);
+}
+.dark[data-layout="glass"][data-palette="p4"] {
+  --background: oklch(0.128 0.028 308);
+  --card: oklch(0.192 0.030 308 / 0.56);
+  --popover: oklch(0.178 0.030 308 / 0.90);
+  --border: oklch(0.84 0.08 312 / 0.18);
+  --brand: oklch(0.74 0.20 310);
+  --ring: oklch(0.74 0.20 310);
+  --primary: oklch(0.74 0.20 310);
+  --primary-foreground: oklch(0.13 0.025 308);
+  --online: oklch(0.76 0.17 160);
+  --mesh-1: oklch(0.44 0.20 310 / 0.36);
+  --mesh-2: oklch(0.42 0.18 346 / 0.30);
+  --mesh-3: oklch(0.38 0.17 268 / 0.26);
+}
+
+/* Glass p5: 碧海晴波 */
+[data-layout="glass"][data-palette="p5"] {
+  --background: oklch(0.968 0.014 182);
+  --card: oklch(1 0 0 / 0.68);
+  --popover: oklch(0.995 0.006 182 / 0.92);
+  --border: oklch(0.84 0.032 182 / 0.45);
+  --brand: oklch(0.56 0.145 182);
+  --ring: oklch(0.56 0.145 182);
+  --primary: oklch(0.53 0.145 182);
+  --online: oklch(0.62 0.17 156);
+  --mesh-1: oklch(0.84 0.11 178 / 0.40);
+  --mesh-2: oklch(0.85 0.10 218 / 0.36);
+  --mesh-3: oklch(0.86 0.10 150 / 0.28);
+}
+.dark[data-layout="glass"][data-palette="p5"] {
+  --background: oklch(0.122 0.022 190);
+  --card: oklch(0.188 0.024 190 / 0.56);
+  --popover: oklch(0.174 0.026 190 / 0.90);
+  --border: oklch(0.84 0.06 184 / 0.17);
+  --brand: oklch(0.75 0.145 184);
+  --ring: oklch(0.75 0.145 184);
+  --primary: oklch(0.75 0.145 184);
+  --primary-foreground: oklch(0.12 0.02 190);
+  --online: oklch(0.76 0.17 156);
+  --mesh-1: oklch(0.42 0.15 180 / 0.34);
+  --mesh-2: oklch(0.40 0.14 220 / 0.30);
+  --mesh-3: oklch(0.38 0.15 152 / 0.24);
+}
+
+/* Glass p6: 暗夜水银 */
+[data-layout="glass"][data-palette="p6"] {
+  --background: oklch(0.958 0.006 250);
+  --card: oklch(1 0 0 / 0.72);
+  --popover: oklch(0.99 0.004 250 / 0.94);
+  --border: oklch(0.82 0.012 250 / 0.55);
+  --brand: oklch(0.42 0.025 250);
+  --ring: oklch(0.42 0.025 250);
+  --primary: oklch(0.28 0.018 250);
+  --online: oklch(0.60 0.16 156);
+  --mesh-1: oklch(0.84 0.025 250 / 0.42);
+  --mesh-2: oklch(0.88 0.020 215 / 0.35);
+  --mesh-3: oklch(0.86 0.018 280 / 0.28);
+}
+.dark[data-layout="glass"][data-palette="p6"] {
+  --background: oklch(0.105 0.008 255);
+  --card: oklch(0.180 0.010 255 / 0.56);
+  --popover: oklch(0.165 0.012 255 / 0.92);
+  --border: oklch(0.90 0.015 250 / 0.17);
+  --brand: oklch(0.78 0.025 250);
+  --ring: oklch(0.78 0.025 250);
+  --primary: oklch(0.88 0.015 250);
+  --primary-foreground: oklch(0.11 0.008 255);
+  --online: oklch(0.75 0.165 156);
+  --mesh-1: oklch(0.36 0.04 250 / 0.38);
+  --mesh-2: oklch(0.34 0.03 215 / 0.30);
+  --mesh-3: oklch(0.32 0.03 280 / 0.25);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 6: EDITORIAL (瑞士网格 · Linear Editorial) — Zero shadow, 1px grid
+ * ---------------------------------------------------------------------------- */
+[data-layout="editorial"] {
+  --radius: 0.25rem;
+}
+
+[data-layout="editorial"] .surface,
+.dark[data-layout="editorial"] .surface {
+  background-color: var(--card);
+  box-shadow: none;
+}
+
+[data-layout="editorial"] .surface-hover:hover,
+.dark[data-layout="editorial"] .surface-hover:hover {
+  transform: none;
+  border-color: var(--foreground);
+  box-shadow: none;
+}
+
+/* Editorial p1: 纯粹黑白 */
+[data-layout="editorial"][data-palette="p1"] {
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.14 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.14 0 0);
+  --popover: oklch(1 0 0 / 0.98);
+  --secondary: oklch(0.955 0 0);
+  --muted: oklch(0.950 0 0);
+  --muted-foreground: oklch(0.48 0 0);
+  --accent: oklch(0.935 0 0);
+  --border: oklch(0.86 0 0);
+  --brand: oklch(0.18 0 0);
+  --ring: oklch(0.20 0 0);
+  --primary: oklch(0.15 0 0);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.56 0.16 150);
+  --bar-track: oklch(0.91 0 0);
+}
+.dark[data-layout="editorial"][data-palette="p1"] {
+  --background: oklch(0.10 0 0);
+  --foreground: oklch(0.96 0 0);
+  --card: oklch(0.13 0 0);
+  --card-foreground: oklch(0.96 0 0);
+  --popover: oklch(0.145 0 0 / 0.98);
+  --secondary: oklch(0.19 0 0);
+  --muted: oklch(0.185 0 0);
+  --muted-foreground: oklch(0.66 0 0);
+  --accent: oklch(0.22 0 0);
+  --border: oklch(1 0 0 / 0.16);
+  --brand: oklch(0.92 0 0);
+  --ring: oklch(0.92 0 0);
+  --primary: oklch(0.96 0 0);
+  --primary-foreground: oklch(0.10 0 0);
+  --online: oklch(0.74 0.17 150);
+  --bar-track: oklch(1 0 0 / 0.12);
+}
+
+/* Editorial p2: 瑞士国际红 */
+[data-layout="editorial"][data-palette="p2"] {
+  --background: oklch(0.982 0.004 75);
+  --foreground: oklch(0.14 0.006 40);
+  --card: oklch(0.998 0.002 75);
+  --card-foreground: oklch(0.14 0.006 40);
+  --secondary: oklch(0.950 0.006 75);
+  --muted: oklch(0.946 0.006 75);
+  --muted-foreground: oklch(0.47 0.008 40);
+  --accent: oklch(0.930 0.012 28);
+  --border: oklch(0.855 0.008 60);
+  --brand: oklch(0.56 0.225 27);
+  --ring: oklch(0.56 0.225 27);
+  --primary: oklch(0.56 0.225 27);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.56 0.155 150);
+}
+.dark[data-layout="editorial"][data-palette="p2"] {
+  --background: oklch(0.105 0.005 30);
+  --foreground: oklch(0.96 0.004 70);
+  --card: oklch(0.138 0.006 30);
+  --card-foreground: oklch(0.96 0.004 70);
+  --secondary: oklch(0.195 0.008 30);
+  --muted: oklch(0.190 0.008 30);
+  --muted-foreground: oklch(0.67 0.010 40);
+  --accent: oklch(0.230 0.022 27);
+  --border: oklch(0.88 0.012 50 / 0.18);
+  --brand: oklch(0.67 0.22 26);
+  --ring: oklch(0.67 0.22 26);
+  --primary: oklch(0.67 0.22 26);
+  --primary-foreground: oklch(0.12 0.02 26);
+  --online: oklch(0.74 0.165 150);
+}
+
+/* Editorial p3: 克莱因蓝 */
+[data-layout="editorial"][data-palette="p3"] {
+  --background: oklch(0.980 0.005 256);
+  --foreground: oklch(0.15 0.018 260);
+  --card: oklch(1 0 0);
+  --border: oklch(0.855 0.016 258);
+  --brand: oklch(0.47 0.235 264);
+  --ring: oklch(0.47 0.235 264);
+  --primary: oklch(0.47 0.235 264);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.58 0.165 154);
+}
+.dark[data-layout="editorial"][data-palette="p3"] {
+  --background: oklch(0.105 0.014 264);
+  --foreground: oklch(0.965 0.006 256);
+  --card: oklch(0.140 0.018 264);
+  --border: oklch(0.78 0.07 264 / 0.20);
+  --brand: oklch(0.66 0.21 262);
+  --ring: oklch(0.66 0.21 262);
+  --primary: oklch(0.66 0.21 262);
+  --primary-foreground: oklch(0.12 0.02 262);
+  --online: oklch(0.74 0.17 154);
+}
+
+/* Editorial p4: 橄榄纪事 */
+[data-layout="editorial"][data-palette="p4"] {
+  --background: oklch(0.978 0.009 116);
+  --foreground: oklch(0.18 0.018 122);
+  --card: oklch(0.998 0.004 116);
+  --secondary: oklch(0.945 0.014 116);
+  --muted: oklch(0.940 0.013 116);
+  --accent: oklch(0.922 0.022 118);
+  --border: oklch(0.858 0.020 118);
+  --brand: oklch(0.50 0.135 126);
+  --ring: oklch(0.50 0.135 126);
+  --primary: oklch(0.46 0.13 126);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.56 0.155 148);
+}
+.dark[data-layout="editorial"][data-palette="p4"] {
+  --background: oklch(0.118 0.012 126);
+  --foreground: oklch(0.950 0.010 116);
+  --card: oklch(0.156 0.015 126);
+  --secondary: oklch(0.208 0.018 126);
+  --muted: oklch(0.200 0.016 126);
+  --accent: oklch(0.232 0.024 126);
+  --border: oklch(0.80 0.06 122 / 0.18);
+  --brand: oklch(0.72 0.14 126);
+  --ring: oklch(0.72 0.14 126);
+  --primary: oklch(0.72 0.14 126);
+  --primary-foreground: oklch(0.12 0.012 126);
+  --online: oklch(0.74 0.16 148);
+}
+
+/* Editorial p5: 焦糖复古 */
+[data-layout="editorial"][data-palette="p5"] {
+  --background: oklch(0.974 0.011 72);
+  --foreground: oklch(0.19 0.020 52);
+  --card: oklch(0.998 0.004 72);
+  --secondary: oklch(0.942 0.016 70);
+  --muted: oklch(0.936 0.015 70);
+  --accent: oklch(0.920 0.025 66);
+  --border: oklch(0.856 0.022 68);
+  --brand: oklch(0.54 0.145 55);
+  --ring: oklch(0.54 0.145 55);
+  --primary: oklch(0.50 0.14 55);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.56 0.14 148);
+}
+.dark[data-layout="editorial"][data-palette="p5"] {
+  --background: oklch(0.120 0.012 52);
+  --foreground: oklch(0.948 0.012 72);
+  --card: oklch(0.158 0.014 52);
+  --secondary: oklch(0.212 0.018 54);
+  --muted: oklch(0.205 0.016 54);
+  --accent: oklch(0.238 0.024 56);
+  --border: oklch(0.82 0.06 64 / 0.18);
+  --brand: oklch(0.74 0.145 60);
+  --ring: oklch(0.74 0.145 60);
+  --primary: oklch(0.74 0.145 60);
+  --primary-foreground: oklch(0.12 0.012 52);
+  --online: oklch(0.73 0.15 148);
+}
+
+/* Editorial p6: 午夜青灰 */
+[data-layout="editorial"][data-palette="p6"] {
+  --background: oklch(0.968 0.008 232);
+  --foreground: oklch(0.17 0.016 238);
+  --card: oklch(0.996 0.002 232);
+  --secondary: oklch(0.936 0.012 232);
+  --muted: oklch(0.930 0.011 232);
+  --accent: oklch(0.914 0.018 232);
+  --border: oklch(0.848 0.016 234);
+  --brand: oklch(0.46 0.08 234);
+  --ring: oklch(0.46 0.08 234);
+  --primary: oklch(0.32 0.045 236);
+  --primary-foreground: oklch(0.99 0 0);
+  --online: oklch(0.58 0.16 156);
+}
+.dark[data-layout="editorial"][data-palette="p6"] {
+  --background: oklch(0.116 0.012 238);
+  --foreground: oklch(0.952 0.008 232);
+  --card: oklch(0.154 0.014 238);
+  --secondary: oklch(0.206 0.016 238);
+  --muted: oklch(0.198 0.015 238);
+  --accent: oklch(0.232 0.022 236);
+  --border: oklch(0.78 0.04 234 / 0.19);
+  --brand: oklch(0.72 0.10 226);
+  --ring: oklch(0.72 0.10 226);
+  --primary: oklch(0.82 0.06 230);
+  --primary-foreground: oklch(0.12 0.012 238);
+  --online: oklch(0.75 0.165 156);
+}
+
+/* ----------------------------------------------------------------------------
+ * LAYOUT 7: QUITAVIEW (原生黑曜石 · QuitaView) — 1:1 Duoasa/QuotaView dark aesthetic
+ * Always-dark futuristic obsidian canvas with deep midnight indigo glow,
+ * 1px hairline borders, embedded charcoal sub-cards, left-to-right luminous
+ * vertical bar gradients & 5x24 pixel heatmap activity matrices.
+ * ---------------------------------------------------------------------------- */
+[data-layout="quitaview"],
+.dark[data-layout="quitaview"] {
+  --radius: 1.25rem;
+  color-scheme: dark;
+  --background: oklch(0.095 0.006 270);
+  --foreground: oklch(0.965 0.004 265);
+  --card: oklch(0.145 0.008 272);
+  --card-foreground: oklch(0.965 0.004 265);
+  --popover: oklch(0.155 0.009 272 / 0.98);
+  --secondary: oklch(0.20 0.009 272);
+  --secondary-foreground: oklch(0.96 0.004 265);
+  --muted: oklch(0.195 0.009 272);
+  --muted-foreground: oklch(0.62 0.010 268);
+  --accent: oklch(0.235 0.012 272);
+  --accent-foreground: oklch(0.965 0.004 265);
+  --border: oklch(1 0 0 / 0.085);
+  --brand: oklch(0.92 0.005 265);
+  --ring: oklch(0.76 0.21 148);
+  --primary: oklch(0.96 0.004 265);
+  --primary-foreground: oklch(0.10 0.006 270);
+  --online: oklch(0.76 0.21 148);
+  --maint: oklch(0.74 0.145 215);
+  --offline: oklch(0.52 0.014 262);
+  --warn: oklch(0.79 0.16 78);
+  --danger: oklch(0.66 0.21 24);
+  --bar-track: oklch(1 0 0 / 0.095);
+  --qv-bar-top: #ffffff;
+  --qv-bar-bot: rgba(218, 220, 232, 0.48);
+  --qv-heat-0: rgba(255, 255, 255, 0.06);
+  --qv-heat-1: rgba(255, 255, 255, 0.14);
+  --qv-heat-2: rgba(255, 255, 255, 0.28);
+  --qv-heat-3: rgba(255, 255, 255, 0.52);
+  --qv-heat-4: #f5f5f7;
+}
+
+[data-layout="quitaview"] body,
+.dark[data-layout="quitaview"] body {
+  background-color: #07070a;
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -12%, rgba(96, 86, 178, 0.16), transparent 72%),
+    radial-gradient(ellipse 65% 55% at 88% 88%, rgba(72, 66, 140, 0.18), transparent 68%),
+    radial-gradient(ellipse 55% 45% at 10% 78%, rgba(44, 52, 92, 0.12), transparent 65%);
+  background-attachment: fixed;
+  color: var(--foreground);
+}
+
+[data-layout="quitaview"] header,
+.dark[data-layout="quitaview"] header {
+  background-color: rgba(9, 9, 13, 0.82);
+  border-bottom-color: rgba(255, 255, 255, 0.075);
+}
+
+[data-layout="quitaview"] .surface,
+.dark[data-layout="quitaview"] .surface {
+  background: linear-gradient(180deg, rgba(19, 19, 24, 0.96) 0%, rgba(23, 23, 31, 0.96) 100%);
+  border-color: rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 12px 32px -22px rgba(0, 0, 0, 0.85);
+}
+
+[data-layout="quitaview"] .qv-card,
+.dark[data-layout="quitaview"] .qv-card {
+  background: linear-gradient(180deg, #101014 0%, #14141b 58%, #181823 100%);
+}
+
+[data-layout="quitaview"] .surface-hover:hover,
+.dark[data-layout="quitaview"] .surface-hover:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 18px 40px -22px rgba(0, 0, 0, 0.92);
+}
+
+[data-layout="quitaview"] .qv-subcard,
+.dark[data-layout="quitaview"] .qv-subcard {
+  background: linear-gradient(180deg, rgba(30, 30, 38, 0.88) 0%, rgba(23, 23, 30, 0.92) 100%);
+  border-color: rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+[data-layout="quitaview"] .qv-status-pill,
+.dark[data-layout="quitaview"] .qv-status-pill {
+  background-color: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  color: rgba(244, 244, 248, 0.88);
+}
+
+[data-layout="quitaview"] .qv-seg,
+.dark[data-layout="quitaview"] .qv-seg {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+[data-layout="quitaview"] .qv-seg-active,
+.dark[data-layout="quitaview"] .qv-seg-active {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #f5f5f7;
+}
+
+[data-layout="quitaview"] .qv-chip,
+.dark[data-layout="quitaview"] .qv-chip {
+  background: linear-gradient(135deg, #f6f6f9 0%, #cfcfe0 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+[data-layout="quitaview"] .qv-glow-online,
+.dark[data-layout="quitaview"] .qv-glow-online {
+  box-shadow: 0 0 12px color-mix(in oklch, var(--online) 55%, transparent);
+}
+[data-layout="quitaview"] .qv-glow-warn,
+.dark[data-layout="quitaview"] .qv-glow-warn {
+  box-shadow: 0 0 10px color-mix(in oklch, var(--warn) 48%, transparent);
+}
+[data-layout="quitaview"] .qv-glow-danger,
+.dark[data-layout="quitaview"] .qv-glow-danger {
+  box-shadow: 0 0 10px color-mix(in oklch, var(--danger) 50%, transparent);
+}
+
+/* Dynamic Island obsidian capsule styling for top LinkHealthStrip */
+[data-layout="quitaview"] [aria-label="关键链路监控"] .rounded-full.border,
+.dark[data-layout="quitaview"] [aria-label="关键链路监控"] .rounded-full.border {
+  background-color: rgba(255, 255, 255, 0.045) !important;
+  border-color: rgba(255, 255, 255, 0.095) !important;
+}
+
+/* QuitaView p1: 黑曜荧光绿 (1:1 zoomed white gradient bars + monochrome pixel matrix) */
+[data-layout="quitaview"][data-palette="p1"],
+.dark[data-layout="quitaview"][data-palette="p1"] {
+  --brand: oklch(0.92 0.005 265);
+  --online: oklch(0.76 0.21 148);
+  --qv-bar-top: #ffffff;
+  --qv-bar-bot: rgba(218, 220, 232, 0.46);
+  --qv-heat-0: rgba(255, 255, 255, 0.06);
+  --qv-heat-1: rgba(255, 255, 255, 0.14);
+  --qv-heat-2: rgba(255, 255, 255, 0.28);
+  --qv-heat-3: rgba(255, 255, 255, 0.54);
+  --qv-heat-4: #ffffff;
+}
+
+/* QuitaView p2: 钴蓝点阵 (1:1 QuotaView 1/2 blue pixel matrix + neon green bar) */
+[data-layout="quitaview"][data-palette="p2"],
+.dark[data-layout="quitaview"][data-palette="p2"] {
+  --brand: oklch(0.68 0.19 254);
+  --ring: oklch(0.68 0.19 254);
+  --online: oklch(0.76 0.21 148);
+  --qv-bar-top: #f2f6ff;
+  --qv-bar-bot: rgba(176, 198, 240, 0.45);
+  --qv-heat-0: rgba(255, 255, 255, 0.055);
+  --qv-heat-1: rgba(37, 99, 235, 0.28);
+  --qv-heat-2: rgba(59, 130, 246, 0.52);
+  --qv-heat-3: rgba(96, 165, 250, 0.80);
+  --qv-heat-4: #bfdbfe;
+}
+
+/* QuitaView p3: 极简银墨 (Pure titanium silver gradient + obsidian) */
+[data-layout="quitaview"][data-palette="p3"],
+.dark[data-layout="quitaview"][data-palette="p3"] {
+  --brand: oklch(0.86 0 0);
+  --ring: oklch(0.86 0 0);
+  --online: oklch(0.79 0.13 152);
+  --qv-bar-top: #f4f4f5;
+  --qv-bar-bot: rgba(161, 161, 170, 0.42);
+  --qv-heat-0: rgba(255, 255, 255, 0.05);
+  --qv-heat-1: rgba(212, 212, 216, 0.16);
+  --qv-heat-2: rgba(212, 212, 216, 0.34);
+  --qv-heat-3: rgba(228, 228, 231, 0.62);
+  --qv-heat-4: #fafafa;
+}
+
+/* QuitaView p4: 暖金精工 (Obsidian + precision warm amber bars & matrix) */
+[data-layout="quitaview"][data-palette="p4"],
+.dark[data-layout="quitaview"][data-palette="p4"] {
+  --brand: oklch(0.80 0.16 76);
+  --ring: oklch(0.80 0.16 76);
+  --online: oklch(0.76 0.20 148);
+  --qv-bar-top: #fef3c7;
+  --qv-bar-bot: rgba(245, 158, 11, 0.46);
+  --qv-heat-0: rgba(255, 255, 255, 0.055);
+  --qv-heat-1: rgba(245, 158, 11, 0.22);
+  --qv-heat-2: rgba(245, 158, 11, 0.44);
+  --qv-heat-3: rgba(251, 191, 36, 0.76);
+  --qv-heat-4: #fde68a;
+}
+
+/* QuitaView p5: 灵动紫晶 (Electric midnight violet glow + obsidian) */
+[data-layout="quitaview"][data-palette="p5"],
+.dark[data-layout="quitaview"][data-palette="p5"] {
+  --brand: oklch(0.73 0.20 286);
+  --ring: oklch(0.73 0.20 286);
+  --online: oklch(0.76 0.21 148);
+  --qv-bar-top: #f3e8ff;
+  --qv-bar-bot: rgba(167, 139, 250, 0.46);
+  --qv-heat-0: rgba(255, 255, 255, 0.055);
+  --qv-heat-1: rgba(139, 92, 246, 0.24);
+  --qv-heat-2: rgba(139, 92, 246, 0.48);
+  --qv-heat-3: rgba(167, 139, 250, 0.78);
+  --qv-heat-4: #ddd6fe;
+}
+
+/* QuitaView p6: 石墨薄荷 (Graphite obsidian + luminous mint teal) */
+[data-layout="quitaview"][data-palette="p6"],
+.dark[data-layout="quitaview"][data-palette="p6"] {
+  --brand: oklch(0.76 0.15 178);
+  --ring: oklch(0.76 0.15 178);
+  --online: oklch(0.77 0.19 156);
+  --qv-bar-top: #ccfbf1;
+  --qv-bar-bot: rgba(45, 212, 191, 0.46);
+  --qv-heat-0: rgba(255, 255, 255, 0.055);
+  --qv-heat-1: rgba(20, 184, 166, 0.24);
+  --qv-heat-2: rgba(45, 212, 191, 0.48);
+  --qv-heat-3: rgba(94, 234, 212, 0.78);
+  --qv-heat-4: #99f6e4;
+}
+
+/* 18 Handpicked Curated Studio Skins (#29–#97): intrinsic light/dark canvas & glass harmonization */
+[data-studio="1"][data-studio-tone="dark"],
+.dark[data-studio="1"][data-studio-tone="dark"] {
+  color-scheme: dark;
+}
+[data-studio="1"][data-studio-tone="light"],
+.dark[data-studio="1"][data-studio-tone="light"] {
+  color-scheme: light;
+}
+[data-studio="1"] body,
+.dark[data-studio="1"] body {
+  background: var(--studio-bg, var(--background)) !important;
+  background-attachment: fixed !important;
+  color: var(--foreground) !important;
+}
+[data-studio="1"] .surface,
+.dark[data-studio="1"] .surface {
+  background: var(--studio-card, var(--card));
+  border-color: var(--studio-border, var(--border));
+  color: var(--foreground);
+}
+[data-studio="1"][data-studio-tone="light"] .surface,
+.dark[data-studio="1"][data-studio-tone="light"] .surface {
+  box-shadow: 0 1px 2px oklch(0 0 0 / 0.03), 0 4px 12px oklch(0 0 0 / 0.02);
+}
+[data-studio="1"][data-studio-tone="dark"] [aria-label="关键链路监控"] .rounded-full.border {
+  background-color: var(--studio-sub, rgba(255, 255, 255, 0.05)) !important;
+  border-color: var(--studio-border, rgba(255, 255, 255, 0.1)) !important;
+}
+
+/* Frosted-Glass Wallpaper Workshop (active ONLY when valid wallpaper_url is set).
+ * Placed last and scoped across [data-layout] & .dark[data-layout] so wallpaper_url,
+ * card_opacity, and wallpaper_blur apply identically across ALL 7 layouts in Light & Dark modes. */
+.has-wallpaper .surface,
+[data-layout] .has-wallpaper .surface,
+.dark[data-layout] .has-wallpaper .surface,
+.has-wallpaper .editorial-grid-cell,
+[data-layout] .has-wallpaper .editorial-grid-cell,
+.dark[data-layout] .has-wallpaper .editorial-grid-cell {
+  background-color: color-mix(in oklab, var(--card) var(--wp-card-opacity, 82%), transparent);
+  backdrop-filter: blur(var(--wp-blur, 14px)) saturate(1.25);
+  -webkit-backdrop-filter: blur(var(--wp-blur, 14px)) saturate(1.25);
+}
+
+/* Clean, distraction-free card hover elevation (zero glare / color wash) */
+@media (hover: hover) and (pointer: fine) {
+  [data-skin-fx] {
+    transition:
+      transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 200ms ease,
+      box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  }
+
+  [data-skin-fx]:hover {
+    transform: translateY(-1px);
+  }
+  [data-skin-fx][data-skin-tone="light"]:hover {
+    border-color: rgba(15, 23, 42, 0.16) !important;
+    box-shadow: 0 6px 18px -10px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05) !important;
+  }
+  [data-skin-fx][data-skin-tone="dark"]:hover {
+    border-color: rgba(255, 255, 255, 0.18) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 16px 36px -12px rgba(0, 0, 0, 0.56) !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-skin-fx]:hover {
+    transform: none !important;
+  }
+  [data-skin-fx]::before,
+  [data-skin-fx]::after {
+    display: none !important;
+  }
+}

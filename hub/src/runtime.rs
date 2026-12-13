@@ -1,0 +1,719 @@
+//! HTTP router assembly, HTTP/1 server lifecycle, billing renewal, and background housekeeping.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::extract::ConnectInfo;
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use chrono::{DateTime, Months, NaiveDate, Utc};
+#[cfg(unix)]
+use tokio::signal::unix::{signal, SignalKind};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType};
+use tower_http::compression::Predicate;
+use tower_http::limit::RequestBodyLimitLayer;
+use tracing::{info, warn};
+
+use crate::db::Db;
+use crate::{
+    agent_ws, api, auth, backup_remote, db, ddns, frontend, gitops, mcp, netdiag, notify,
+    path_probe, recurring, relay, webpush, zone, App, Shared,
+};
+
+#[cfg(unix)]
+const TARGET_NOFILE: u64 = 65_536;
+#[cfg(unix)]
+const TCP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
+const CYCLE_LABELS: [(&str, u32); 6] = [
+    ("monthly", 1),
+    ("quarterly", 3),
+    ("semiannual", 6),
+    ("yearly", 12),
+    ("biennial", 24),
+    ("triennial", 36),
+];
+const MAX_CYCLE_MONTHS: u32 = 1_200;
+
+pub fn cycle_months(label: &str) -> Option<u32> {
+    if let Some(&(_, months)) = CYCLE_LABELS.iter().find(|(k, _)| *k == label) {
+        return Some(months);
+    }
+    label
+        .strip_suffix('m')?
+        .parse::<u32>()
+        .ok()
+        .filter(|m| (1..=MAX_CYCLE_MONTHS).contains(m))
+}
+
+pub fn cycle_name(months: u32) -> String {
+    CYCLE_LABELS
+        .iter()
+        .find(|(_, m)| *m == months)
+        .map_or_else(|| format!("{months}m"), |(k, _)| (*k).to_owned())
+}
+
+fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let step = Months::new(cycle_months(cycle)?);
+    let mut candidate = current;
+    while candidate < today {
+        candidate = candidate.checked_add_months(step)?;
+    }
+    if candidate != current { Some(candidate) } else { None }
+}
+
+pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
+    let hub_zone = app.db.hub_zone();
+    let now = Utc::now();
+    let connected: Vec<i64> = app.agents()
+        .keys()
+        .copied()
+        .collect();
+    let nodes = app.db.nodes()?;
+    let mut updates = Vec::new();
+    for node in &nodes {
+        if !connected.contains(&node.id) {
+            continue;
+        }
+        let Some(exp) = node
+            .expires_at
+            .as_deref()
+            .and_then(|s| s.parse::<NaiveDate>().ok())
+        else {
+            continue;
+        };
+        let today = zone::Zone::billing(&node.billing_timezone, &hub_zone).date(now);
+        let Some(next) = roll_expiry(exp, &node.billing_cycle, today) else {
+            continue;
+        };
+        app.db.set_expiry(node.id, &next.to_string())?;
+        info!("node {} is still up past {exp}, expiry rolled to {next}", node.name);
+        updates.push((node.name.as_str(), format!("{exp} → {next}")));
+    }
+    notify::renewed(app, updates);
+    Ok(())
+}
+
+pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
+    Duration::from_secs((900 - now.timestamp().rem_euclid(900)) as u64)
+}
+
+pub(crate) async fn commit_batches(app: Shared) {
+    let mut ticker = tokio::time::interval(db::BATCH);
+    loop {
+        ticker.tick().await;
+        let hub = app.clone();
+        let _ = tokio::task::spawn_blocking(move || hub.db.commit_batch()).await;
+    }
+}
+
+pub(crate) async fn housekeeping(app: Shared) {
+    let mut last_folded_hour = None;
+    loop {
+        if let Err(err) = renew_online_nodes(&app) {
+            warn!("rolling expiry dates failed: {err:#}");
+        }
+        if let Err(err) = app.db.expire_sessions() {
+            warn!("expiring sessions failed: {err:#}");
+        }
+        match notify::expiry_digest(&app, Utc::now()) {
+            Ok(Some(note)) => notify::send(&app, note),
+            Ok(None) => {}
+            Err(err) => warn!("expiry digest failed: {err:#}"),
+        }
+        match notify::fleet_digest(&app, Utc::now()) {
+            Ok(Some(note)) => notify::send(&app, note),
+            Ok(None) => {}
+            Err(err) => warn!("fleet digest failed: {err:#}"),
+        }
+
+        let current_hour = Utc::now().timestamp().div_euclid(3_600);
+        if last_folded_hour.replace(current_hour) == Some(current_hour) {
+            tokio::time::sleep(next_quarter_delay(Utc::now())).await;
+            continue;
+        }
+
+        let hub = app.clone();
+        let maint = tokio::task::spawn_blocking(move || {
+            let now_ts = Utc::now().timestamp();
+            let keep = hub.db.retention_days();
+            match hub.db.roll_up(now_ts, keep) {
+                Ok(n) if n > 1 => info!("folded {n} hours of history into the hourly tier"),
+                Ok(_) => {}
+                Err(err) => warn!("folding history failed: {err:#}"),
+            }
+            if hub.db.get("tsdb_compact").as_deref() != Some("off") {
+                if let Err(err) = hub.db.compact_chunks(now_ts, 7_200) {
+                    warn!("compacting gorilla metric chunks failed: {err:#}");
+                }
+            }
+            hub.db.prune(keep)
+        })
+        .await;
+        if let Err(err) = maint.map_err(anyhow::Error::from).and_then(|r| r) {
+            warn!("maintaining history failed: {err:#}");
+        }
+        netdiag::sweep_rbl(&app).await;
+        tokio::time::sleep(next_quarter_delay(Utc::now())).await;
+    }
+}
+
+pub(crate) fn compressible() -> impl Predicate {
+    DefaultPredicate::new()
+        .and(NotForContentType::const_new("application/octet-stream"))
+        .and(|status: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+            let block_transform = headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|dir| dir.trim().eq_ignore_ascii_case("no-transform"));
+            status != StatusCode::SWITCHING_PROTOCOLS && !block_transform
+        })
+}
+
+macro_rules! mount_routes {
+    ($router:expr, $( $path:literal => $handler:expr ),* $(,)?) => {
+        $router $( .route($path, $handler) )*
+    };
+}
+
+pub(crate) fn router(app: Shared) -> Router {
+    let health = get(|| async { ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT) });
+    let public_and_panel = mount_routes!(
+        Router::new(),
+        "/healthz" => health,
+        "/api/me" => get(api::me),
+        "/api/nodes" => get(api::nodes).post(api::create_node),
+        "/api/nodes/focus-probes" => get(api::focus_probes),
+        "/api/nodes/{id}/metrics" => get(api::metrics),
+        "/api/latency-matrix" => get(api::latency_matrix),
+        "/api/rates" => get(api::fx_rates),
+        "/api/push-monitors/public" => get(api::public_push_monitors),
+        "/api/push-monitors/{id}/history" => get(api::push_monitor_history),
+        "/api/incidents" => get(api::public_incidents),
+        "/api/status-pages/_host" => get(api::status_page_by_host),
+        "/api/status-pages/{slug}" => get(api::public_status_page),
+        "/api/status-pages/{slug}/rss.xml" => get(api::status_page_rss),
+        "/api/webpush/vapid-public-key" => get(webpush::vapid_public_key),
+        "/api/webpush/subscribe" => post(webpush::subscribe),
+        "/api/webpush/subscription" => post(webpush::subscription),
+        "/api/webpush/test" => post(webpush::test_webpush),
+        "/api/v1/scriptable.js" => get(webpush::scriptable_widget),
+        "/metrics" => get(api::prometheus_metrics),
+        "/api/metrics" => get(api::prometheus_metrics),
+        "/api/v1/fleet" => get(api::fleet_overview),
+        "/api/v1/widget" => get(api::widget_overview),
+        "/api/badge/summary.svg" => get(api::badge_summary),
+        "/api/badge/node/{tail}" => get(api::badge_node),
+        "/api/ws" => get(api::live_ws),
+        "/api/themes/{short}/config" => get(api::theme_config).put(api::save_theme_config),
+        "/api/auth/login" => post(auth::login),
+        "/api/auth/logout" => post(auth::logout),
+        "/api/auth/github" => get(auth::github_start),
+        "/api/auth/github/callback" => get(auth::github_callback),
+        "/api/auth/oidc" => get(auth::oidc_start),
+        "/api/auth/oidc/callback" => get(auth::oidc_callback),
+        "/api/auth/totp/setup" => post(auth::totp_setup),
+        "/api/auth/totp/enable" => post(auth::totp_enable),
+        "/api/auth/totp/disable" => post(auth::totp_disable),
+        "/api/auth/passkey/register/start" => post(auth::passkey_register_start),
+        "/api/auth/passkey/register/finish" => post(auth::passkey_register_finish),
+        "/api/auth/passkeys" => get(auth::list_passkeys),
+        "/api/auth/passkeys/{id}" => delete(auth::delete_passkey),
+        "/api/auth/passkey/login/start" => post(auth::passkey_login_start),
+        "/api/auth/passkey/login/finish" => post(auth::passkey_login_finish),
+        "/api/users" => get(auth::list_users).post(auth::save_user),
+        "/api/users/{id}" => put(auth::save_user).delete(auth::delete_user),
+        "/api/path-probes" => get(path_probe::list).post(path_probe::run),
+        "/api/register-window" => post(api::open_register).delete(api::close_register),
+        "/api/nodes/order" => put(api::reorder_nodes),
+        "/api/nodes/batch" => put(api::update_nodes).post(api::batch_nodes_as),
+        "/api/nodes/ops-batch" => post(api::exec_batch_ops),
+        "/api/nodes/{id}" => put(api::update_node_as).delete(api::delete_node),
+        "/api/nodes/{id}/ops" => get(api::ops_identity).post(api::exec_node_ops),
+        "/api/nodes/{id}/rbl-check" => post(netdiag::check_node_rbl_now),
+        "/api/nodes/{id}/reprobe" => post(api::reprobe_node),
+        "/api/nodes/{id}/token" => get(api::node_token).post(api::reset_token),
+        "/api/nodes/{id}/traffic" => put(api::patch_traffic),
+        "/api/nodes/{id}/ping-tasks" => put(api::set_node_ping_tasks),
+        "/api/ping-tasks" => get(api::ping_tasks_view).post(api::save_ping_task).put(api::save_ping_task),
+        "/api/ping-tasks/order" => put(api::reorder_ping_tasks),
+        "/api/ping-tasks/{id}" => put(api::update_ping_task).delete(api::delete_ping_task),
+        "/api/domain-watches" => get(netdiag::list_domain_watches).post(netdiag::save_domain_watch),
+        "/api/domain-watches/{id}" => put(netdiag::save_domain_watch).delete(netdiag::delete_domain_watch),
+        "/api/domain-watches/{id}/check" => post(netdiag::check_domain_watch_now),
+        "/api/push-monitors" => get(api::list_push_monitors).post(api::save_push_monitor),
+        "/api/push-monitors/{id}" => put(api::save_push_monitor).delete(api::delete_push_monitor),
+        "/api/ddns-rules" => get(ddns::list_ddns_rules).post(ddns::save_ddns_rule),
+        "/api/ddns-rules/{id}" => put(ddns::save_ddns_rule).delete(ddns::delete_ddns_rule),
+        "/api/ddns-rules/{id}/sync" => post(ddns::sync_ddns_rule_now),
+        "/api/admin/status-pages" => get(api::admin_list_status_pages).post(api::admin_save_status_page),
+        "/api/admin/status-pages/{id}" => put(api::admin_save_status_page).delete(api::admin_delete_status_page),
+        "/api/admin/status-subscribers" => get(api::admin_list_status_subscribers),
+        "/api/admin/status-subscribers/{id}" => delete(api::admin_delete_status_subscriber),
+        "/api/admin/incidents" => get(api::admin_list_incidents).post(api::admin_save_incident),
+        "/api/admin/incidents/{id}" => put(api::admin_save_incident).delete(api::admin_delete_incident),
+        "/api/admin/gitops/export" => get(gitops::export_gitops),
+        "/api/api-keys" => get(api::list_api_keys).post(api::create_api_key),
+        "/api/api-keys/{id}" => delete(api::delete_api_key),
+        "/api/sessions" => get(api::sessions),
+        "/api/sessions/{id}" => delete(api::delete_session),
+        "/api/settings" => get(api::settings).put(api::save_settings),
+        "/api/version" => get(api::versions),
+        "/api/notify/test" => post(notify::test),
+        "/api/notify/digest-test" => post(notify::digest_test),
+        "/api/notify-logs" => get(notify::list_logs).delete(notify::clear_logs),
+        "/api/notify-logs/{id}/retry" => post(notify::retry_log),
+        "/api/notify-channels" => get(notify::list_channels).post(notify::save_channel),
+        "/api/notify-channels/{id}" => put(notify::save_channel).delete(notify::delete_channel),
+        "/api/notify-channels/{id}/test" => post(notify::test_channel),
+        "/api/themes" => get(api::themes),
+        "/api/themes/{short}" => delete(api::delete_theme),
+        "/api/themes/{short}/preview" => get(api::theme_preview),
+        "/api/themes/{short}/update" => post(api::update_theme),
+        "/api/theme-install" => post(api::install_theme),
+        "/api/db" => get(api::db_stats),
+        "/api/db/backup" => get(api::db_backup),
+        "/api/db/backup-remote" => post(backup_remote::trigger_backup_remote),
+        "/api/db/vacuum" => post(api::db_vacuum),
+    )
+    .fallback(frontend::serve)
+    .layer(RequestBodyLimitLayer::new(64 * 1024));
+
+    let gitops_upload = mount_routes!(Router::new(), "/api/admin/gitops/import" => post(gitops::import_gitops))
+        .layer(RequestBodyLimitLayer::new(600 * 1024))
+        .with_state(app.clone());
+
+    let chunked_uploads = mount_routes!(
+        Router::new(),
+        "/api/db/restore" => post(api::db_restore),
+        "/api/themes" => post(api::upload_theme),
+    )
+    .layer(RequestBodyLimitLayer::new(api::MAX_CHUNK))
+    .with_state(app.clone());
+
+    let public_subscribe = mount_routes!(
+        Router::new(),
+        "/api/status-pages/{slug}/subscribe" => post(api::subscribe_status_page).options(api::subscribe_status_page_preflight),
+    )
+    .layer(RequestBodyLimitLayer::new(64 * 1024))
+    .with_state(app.clone());
+
+    let agent_and_machine = mount_routes!(
+        Router::new(),
+        "/api/agent/ws" => get(agent_ws::handler),
+        "/api/agent/echo" => get(agent_ws::echo),
+        "/api/agent/register" => post(api::agent_register),
+        "/api/push/{token}" => get(api::push_heartbeat).post(api::push_heartbeat),
+        "/install.sh" => get(relay::install_script),
+        "/install.ps1" => get(relay::install_ps1),
+        "/install.sh.sig" => get(relay::install_shell_signature),
+        "/install.ps1.sig" => get(relay::install_powershell_signature),
+        "/mcp" => post(mcp::handle),
+        "/agent/{arch}" => get(relay::agent_binary),
+    )
+    .layer(RequestBodyLimitLayer::new(64 * 1024))
+    .with_state(app.clone());
+
+    public_and_panel
+        .merge(gitops_upload)
+        .merge(chunked_uploads)
+        .layer(axum::middleware::from_fn(api::same_origin_writes))
+        .merge(public_subscribe)
+        .layer(axum::middleware::map_response(api::plain_errors))
+        .merge(agent_and_machine)
+        .layer(tower_http::compression::CompressionLayer::new().compress_when(compressible()))
+        .with_state(app)
+}
+
+async fn handle_accept_error(tracker: &recurring::Recurring, err: std::io::Error) {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    if !matches!(err.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset) {
+        tracker.failed(err.raw_os_error(), &err);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn wait_shutdown() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    info!("shutting down");
+    db::halt();
+}
+
+pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
+    use hyper::body::Incoming;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::service::TowerToHyperService;
+    use tower::ServiceExt;
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(TokioTimer::new());
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
+    let mut stop_fut = std::pin::pin!(wait_shutdown());
+    let accept_log = recurring::Recurring::new("accepting a connection");
+
+    loop {
+        let (stream, peer) = tokio::select! {
+            res = listener.accept() => match res {
+                Ok(pair) => {
+                    accept_log.succeeded();
+                    pair
+                }
+                Err(err) => {
+                    handle_accept_error(&accept_log, err).await;
+                    continue;
+                }
+            },
+            () = &mut stop_fut => break,
+        };
+        #[cfg(unix)]
+        let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, TCP_STALL_TIMEOUT.as_millis() as u32);
+        let svc = routes.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
+        });
+        let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
+        let mut rx = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut pinned = std::pin::pin!(conn.with_upgrades());
+            tokio::select! {
+                _ = pinned.as_mut() => return,
+                _ = rx.changed() => pinned.as_mut().graceful_shutdown(),
+            }
+            let _ = pinned.await;
+        });
+    }
+    drop((listener, stop_rx));
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, stop_tx.closed()).await;
+}
+
+#[cfg(unix)]
+pub(crate) fn raise_open_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+    let mut lim = getrlimit(Resource::Nofile);
+    let Some(cur) = lim.current else {
+        return;
+    };
+    let target = lim.maximum.map_or(TARGET_NOFILE, |hard| hard.min(TARGET_NOFILE));
+    let mut effective = cur;
+    if cur < target {
+        lim.current = Some(target);
+        match setrlimit(Resource::Nofile, lim) {
+            Ok(()) => effective = target,
+            Err(err) => warn!("open-file limit could not be raised from {cur}: {err}"),
+        }
+    }
+    if effective < TARGET_NOFILE {
+        warn!(
+            "open-file limit is {effective}, and the hub stops accepting connections near it. Raise \
+             LimitNOFILE for the service, or --ulimit nofile for the container"
+        );
+    } else if effective > cur {
+        info!("open-file limit raised from {cur} to {effective}");
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn raise_open_files() {}
+
+pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
+    [("0.0.0.0:0", "1.1.1.1:80"), ("[::]:0", "[2606:4700:4700::1111]:80")]
+        .into_iter()
+        .find_map(|(bind_addr, remote)| {
+            let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+            sock.connect(remote).ok()?;
+            sock.local_addr().ok().map(|a| a.ip())
+        })
+}
+
+pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
+    if !site.is_empty() {
+        return site.to_owned();
+    }
+    let ip = if listen.ip().is_unspecified() {
+        detect_outbound_ip().unwrap_or_else(|| listen.ip())
+    } else {
+        listen.ip()
+    };
+    format!("http://{}", SocketAddr::new(ip, listen.port()))
+}
+
+fn authority_is_loopback(authority: &str) -> bool {
+    let head = authority.split('/').next().unwrap_or("");
+    let host_port = head.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.is_empty() || host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn is_plain_http_exposed(url: &str) -> bool {
+    match url.strip_prefix("http://") {
+        Some(rest) => !authority_is_loopback(rest),
+        None => false,
+    }
+}
+
+pub(crate) fn running_in_container() -> bool {
+    ["/.dockerenv", "/run/.containerenv"]
+        .into_iter()
+        .any(|marker| std::path::Path::new(marker).exists())
+}
+
+pub(crate) fn rotate_emergency_password(db: &Db) -> Result<String> {
+    let secret = auth::random_token()[..24].to_owned();
+    db.replace_password(&auth::hash_password(&secret)?)?;
+    Ok(secret)
+}
+
+pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
+    if app.db.get("admin_password_hash").is_some() {
+        return Ok(());
+    }
+    let secret = rotate_emergency_password(&app.db)?;
+    println!(
+        "\n  RustProbe hub is ready.\n\n  \
+         Sign in at {url}/admin\n  \
+         Emergency password: {secret}\n\n  \
+         This is shown once. Change it, and set up GitHub sign-in, under Security.\n"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::http::Uri;
+    use axum::response::Response;
+    use chrono::{Local, TimeZone};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::agent_ws::Agent;
+    use crate::TempDir;
+
+    fn mk_app(site: &str) -> App {
+        App::new_for_site(
+            Db::open(":memory:").unwrap(),
+            site.to_owned(),
+            PathBuf::from("themes"),
+            tokio::sync::mpsc::channel(1).0,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_committer_flushes_metrics_on_tick() {
+        let dir = TempDir::new("rt-batch");
+        let path = dir.0.join("hub.db").to_string_lossy().into_owned();
+        let app = Arc::new(App::for_test(Db::open(&path).unwrap()));
+        let nid = app.db.create_node(&db::Node { name: "n1".into(), ..Default::default() }, "tok").unwrap();
+        let count_rows = || {
+            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+                .query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        tokio::spawn(commit_batches(app.clone()));
+        tokio::time::sleep(db::BATCH / 2).await;
+        let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
+        app.db.insert_metric(nid, &sample).unwrap();
+        assert_eq!(count_rows(), 0);
+        tokio::time::sleep(db::BATCH).await;
+        assert_eq!(count_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids() {
+        let app = Arc::new(App::for_test(Db::open(":memory:").unwrap()));
+        let routes = router(app.clone());
+        let staff = crate::auth::sha256("staff");
+        let manager = crate::auth::sha256("manager");
+        app.db.create_user_session(&staff, i64::MAX, 3, "test", "operator", "").unwrap();
+        app.db.create_session(&manager, i64::MAX).unwrap();
+        let request = |method: &str, path: &str, session: &str, body: &'static str| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
+                .header("sec-fetch-site", "same-origin")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            routes.clone().oneshot(req)
+        };
+        let collection = "/api/admin/incidents";
+        let payload = r#"{"title":"test incident","node_ids":[2]}"#;
+        for (session, expected) in [("expired", 401), ("staff", 403)] {
+            let response = request("POST", collection, session, payload).await.unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        assert!(app.db.incidents().unwrap().is_empty());
+        let created = request("POST", collection, "manager", payload).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(created.into_body(), 1024).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let id = app.db.incidents().unwrap()[0].id;
+        assert_eq!(reply, serde_json::json!({"ok": true, "id": id}));
+
+        for (suffix, expected) in [("xyz", 400), ("999", 404)] {
+            let url = format!("{collection}/{suffix}");
+            let response = request("PUT", &url, "manager", payload).await.unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        let url = format!("{collection}/{id}");
+        let edit = request("PUT", &url, "manager", r#"{"title":"updated"}"#).await.unwrap();
+        assert_eq!(edit.status(), StatusCode::OK);
+        let items = app.db.incidents().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "updated");
+        assert_eq!(items[0].node_ids, vec![2]);
+        let removed = request("DELETE", &url, "manager", "").await.unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(app.db.incidents().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn router_applies_body_limits_csrf_and_compression_correctly() {
+        let routes = router(Arc::new(App::for_test(Db::open(":memory:").unwrap())));
+        let make_req = |method: &str, uri: &str, len: usize, site: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, len)
+                .header("sec-fetch-site", site)
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
+                .body(axum::body::Body::from(vec![b' '; len]))
+                .unwrap()
+        };
+        let call = |method: &str, uri: &str, len: usize, site: &str| {
+            let fut = routes.clone().oneshot(make_req(method, uri, len, site));
+            async move {
+                let resp = fut.await.unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (st, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        assert_eq!(
+            call("POST", "/api/auth/login", 65 * 1024, "same-origin").await,
+            (StatusCode::PAYLOAD_TOO_LARGE, "提交的内容过大".to_owned())
+        );
+        assert_eq!(
+            call("POST", "/api/auth/login", 1024, "same-site").await,
+            (StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝".to_owned())
+        );
+        assert_eq!(call("GET", "/api/badge/summary.svg", 0, "none").await.0, StatusCode::OK);
+        assert_eq!(call("GET", "/api/incidents", 0, "none").await.0, StatusCode::OK);
+        assert_eq!(call("GET", "/api/metrics", 0, "same-origin").await.0, StatusCode::UNAUTHORIZED);
+
+        for path in ["/api/db/restore", "/api/themes"] {
+            assert_eq!(call("POST", path, 65 * 1024, "same-origin").await.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(call("POST", path, api::MAX_CHUNK + 1, "same-origin").await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        let health = routes.clone().oneshot(make_req("GET", "/healthz", 0, "none")).await.unwrap();
+        assert_eq!(health.status(), StatusCode::NO_CONTENT);
+        assert_eq!(health.headers()[header::CACHE_CONTROL], "no-store");
+
+        let mut sh_req = make_req("GET", "/install.sh", 0, "none");
+        sh_req.headers_mut().insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let sh_resp = routes.clone().oneshot(sh_req).await.unwrap();
+        assert_eq!(sh_resp.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
+    }
+
+    #[test]
+    fn billing_rollover_and_quarter_hour_schedule() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        assert_eq!(roll_expiry(d("2026-01-31"), "monthly", d("2026-02-01")), Some(d("2026-02-28")));
+        assert_eq!(roll_expiry(d("2026-03-10"), "60m", d("2026-08-28")), Some(d("2031-03-10")));
+        assert_eq!(roll_expiry(d("2026-08-28"), "monthly", d("2026-08-28")), None);
+        assert_eq!(roll_expiry(d("2020-01-01"), "once", d("2026-08-28")), None);
+
+        let app = mk_app("");
+        let yesterday = (Local::now().date_naive() - chrono::Days::new(1)).to_string();
+        let up_id = app.db.create_node(&db::Node { name: "up".into(), billing_cycle: "monthly".into(), ..Default::default() }, "u").unwrap();
+        let dn_id = app.db.create_node(&db::Node { name: "dn".into(), billing_cycle: "monthly".into(), ..Default::default() }, "d").unwrap();
+        app.db.set_expiry(up_id, &yesterday).unwrap();
+        app.db.set_expiry(dn_id, &yesterday).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        app.agents.write().unwrap().insert(up_id, Agent::new(1, tx));
+        renew_online_nodes(&app).unwrap();
+        assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
+        assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);
+
+        let nepal = chrono::FixedOffset::east_opt(5 * 3_600 + 45 * 60).unwrap();
+        let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
+        assert_eq!(next_quarter_delay(dt).as_secs(), 30);
+    }
+
+    #[test]
+    fn compression_cookie_and_exposure_guards() {
+        let mut resp = Response::new(axum::body::Body::from("a".repeat(1024)));
+        resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert!(compressible().should_compress(&resp));
+        resp.headers_mut().insert(header::CACHE_CONTROL, "no-store, no-transform".parse().unwrap());
+        assert!(!compressible().should_compress(&resp));
+
+        assert!(!is_plain_http_exposed("http://127.0.0.1:28080"));
+        assert!(is_plain_http_exposed("http://127.0.0.1.nip.io"));
+        assert!(is_plain_http_exposed("http://127.0.0.1:28080@hub.example.com"));
+        assert!(!is_plain_http_exposed("https://hub.example.com"));
+
+        let app = mk_app("");
+        init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
+        let hash = app.db.get("admin_password_hash").unwrap();
+        assert!(hash.starts_with("$argon2"));
+        init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
+        assert_eq!(app.db.get("admin_password_hash").unwrap(), hash);
+        rotate_emergency_password(&app.db).unwrap();
+        assert_ne!(app.db.get("admin_password_hash").unwrap(), hash);
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_rejects_unknown_api_and_stale_assets() {
+        let app = Arc::new(mk_app("http://localhost:8080"));
+        let hit = |p: &str| frontend::serve(axum::extract::State(app.clone()), HeaderMap::new(), p.parse::<Uri>().unwrap());
+        assert_eq!(hit("/api/missing").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hit("/assets/missing-hash.js").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hit("/admin/nodes").await.status(), StatusCode::OK);
+        assert_eq!(hit("/").await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_http1_connection_times_out() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Router::new()));
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut sink = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(31), conn.read_to_end(&mut sink)).await;
+        assert!(matches!(closed, Ok(Ok(_))));
+    }
+}
