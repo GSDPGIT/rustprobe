@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use super::models::{weighted_median, weighted_percentile, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::rolled_watermark;
-use super::{let_waiters_in, Db, DETAIL_DAYS, MAX_RETENTION_DAYS, PING_HOURS, PING_ROWS};
+use super::{let_waiters_in, read_rows, Db, DETAIL_DAYS, MAX_RETENTION_DAYS, PING_HOURS, PING_ROWS};
 
 pub(super) struct ProbeSample { pub answered: i64, pub lost: i64, pub median: Option<i64>, pub lo: Option<i64>, pub hi: Option<i64> }
 
@@ -159,6 +159,38 @@ impl ProbeWindow {
     }
 }
 
+const LINK: &str = "INSERT OR IGNORE INTO ping_node (task_id, node_id) VALUES (?1, ?2)";
+const UNLINK: &str = "DELETE FROM ping_node WHERE task_id = ?1 AND node_id = ?2";
+const TASK_REMOVED: &str = "有监控已被删除，刷新后重试";
+
+// Apply only the changes made since the editor opened. Assignments added by
+// another editor in the meantime must survive a save from either perspective.
+fn reconcile_assignments(
+    tx: &Transaction<'_>,
+    base: &[i64],
+    selected: &[i64],
+    pair: impl Fn(i64) -> [i64; 2],
+    missing: &str,
+) -> Result<()> {
+    let difference = |statement: &str, source: &[i64], exclude: &[i64]| -> Result<()> {
+        let exclude: HashSet<_> = exclude.iter().copied().collect();
+        let mut query = tx.prepare_cached(statement)?;
+        for &id in source {
+            if !exclude.contains(&id) {
+                query.execute(pair(id))?;
+            }
+        }
+        Ok(())
+    };
+    difference(UNLINK, base, selected)?;
+    difference(LINK, selected, base).map_err(|error| {
+        match error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code) {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => error.context(crate::Shown(missing.to_owned())),
+            _ => error,
+        }
+    })
+}
+
 impl Db {
     pub const MAX_PROBES_PER_NODE: i64 = 64;
     pub const MIN_PROBE_INTERVAL: i64 = 5;
@@ -168,7 +200,7 @@ impl Db {
         let conn = self.conn();
         let sql = "SELECT id, name, target, interval, auto_join, kind, expect_code, expect_keyword, \
                    last_cert_days, last_status, last_jitter, card_pin, chain FROM ping_task ORDER BY sort, id";
-        let tasks: Vec<PingTask> = conn.prepare(sql)?.query_map([], |r| {
+        let mut tasks = read_rows(&conn, sql, [], |r| {
             Ok(PingTask {
                 id: r.get(0)?, name: r.get(1)?, target: r.get(2)?, interval: r.get(3)?,
                 nodes: Vec::new(), auto_join: r.get(4)?, kind: r.get(5)?,
@@ -176,12 +208,19 @@ impl Db {
                 last_cert_days: r.get(8)?, last_status: r.get(9)?, last_jitter: r.get(10)?,
                 card_pin: r.get::<_, i64>(11)? != 0, chain: r.get(12)?, base: None,
             })
-        })?.collect::<Result<_, _>>()?;
-        let mut node_q = conn.prepare("SELECT node_id FROM ping_node WHERE task_id = ?1")?;
-        tasks.into_iter().map(|mut t| {
-            t.nodes = node_q.query_map([t.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            Ok(t)
-        }).collect()
+        })?;
+        if !tasks.is_empty() {
+            let mut associations = HashMap::<i64, Vec<i64>>::new();
+            let mut stmt = conn.prepare_cached("SELECT task_id, node_id FROM ping_node ORDER BY task_id, node_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                associations.entry(row.get(0)?).or_default().push(row.get(1)?);
+            }
+            for task in &mut tasks {
+                task.nodes = associations.remove(&task.id).unwrap_or_default();
+            }
+        }
+        Ok(tasks)
     }
 
     pub fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
@@ -199,48 +238,34 @@ impl Db {
     pub(crate) fn save_ping_task_in(tx: &Transaction<'_>, task: &PingTask) -> Result<i64> {
         let kind = if task.kind.is_empty() { "tcp" } else { task.kind.as_str() };
         let pin = i64::from(task.card_pin);
-        let id = if task.id > 0 {
-            let changed = tx.execute(
-                "UPDATE ping_task SET last_cert_days = CASE WHEN target = ?3 AND kind = ?6 THEN last_cert_days ELSE NULL END, \
-                 last_status = CASE WHEN target = ?3 AND kind = ?6 THEN last_status ELSE NULL END, \
-                 last_jitter = CASE WHEN target = ?3 AND kind = ?6 THEN last_jitter ELSE NULL END, \
-                 name = ?2, target = ?3, interval = ?4, auto_join = ?5, kind = ?6, \
-                 expect_code = ?7, expect_keyword = ?8, card_pin = ?9, chain = ?10 WHERE id = ?1",
-                params![task.id, task.name, task.target, task.interval, task.auto_join, kind, task.expect_code, task.expect_keyword, pin, task.chain],
-            )?;
-            if changed == 0 { refuse!("监控不存在，可能已被删除"); }
-            task.id
+        let (id, sql) = if task.id > 0 {
+            (task.id, "UPDATE ping_task SET
+                last_cert_days = CASE WHEN target = ?3 AND kind = ?6 THEN last_cert_days END,
+                last_status = CASE WHEN target = ?3 AND kind = ?6 THEN last_status END,
+                last_jitter = CASE WHEN target = ?3 AND kind = ?6 THEN last_jitter END,
+                name = ?2, target = ?3, interval = ?4, auto_join = ?5, kind = ?6,
+                expect_code = ?7, expect_keyword = ?8, card_pin = ?9, chain = ?10 WHERE id = ?1")
         } else {
-            let new_id = next_id(tx, "ping_task")?;
-            tx.execute(
-                "INSERT INTO ping_task (id, name, target, interval, auto_join, sort, kind, expect_code, expect_keyword, card_pin, chain) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(sort), -1) + 1 FROM ping_task), ?6, ?7, ?8, ?9, ?10)",
-                params![new_id, task.name, task.target, task.interval, task.auto_join, kind, task.expect_code, task.expect_keyword, pin, task.chain],
-            )?;
-            new_id
+            (next_id(tx, "ping_task")?, "INSERT INTO ping_task
+                (id, name, target, interval, auto_join, kind, expect_code, expect_keyword, card_pin, chain, sort)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, (SELECT COALESCE(MAX(sort), -1) + 1 FROM ping_task))")
         };
-
-        let to_insert: Vec<i64> = match &task.base {
-            Some(base) if task.id > 0 => {
-                for &node in base.iter().filter(|n| !task.nodes.contains(n)) {
-                    tx.execute("DELETE FROM ping_node WHERE task_id = ?1 AND node_id = ?2", params![id, node])?;
-                }
-                task.nodes.iter().filter(|n| !base.contains(n)).copied().collect()
-            }
-            _ => {
-                tx.execute("DELETE FROM ping_node WHERE task_id = ?1", [id])?;
-                task.nodes.clone()
-            }
-        };
-
-        for node_id in to_insert {
-            tx.execute("INSERT OR IGNORE INTO ping_node (task_id, node_id) VALUES (?1, ?2)", params![id, node_id])
-                .map_err(|err| match err.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown(Self::DELETED_TICKED.to_owned())),
-                    _ => err.into(),
-                })?;
+        let changed = tx.execute(sql, params![
+            id, task.name, task.target, task.interval, task.auto_join, kind,
+            task.expect_code, task.expect_keyword, pin, task.chain,
+        ])?;
+        if task.id > 0 && changed == 0 {
+            refuse!("监控不存在，可能已被删除");
         }
 
+        let base = match task.base.as_deref() {
+            Some(original) if task.id > 0 => original,
+            _ => {
+                tx.execute("DELETE FROM ping_node WHERE task_id = ?1", [id])?;
+                &[]
+            }
+        };
+        reconcile_assignments(tx, base, &task.nodes, |node| [id, node], Self::DELETED_TICKED)?;
         Self::check_node_probe_cap(tx, None)?;
         let auto_count: i64 = tx.query_row("SELECT COUNT(*) FROM ping_task WHERE auto_join", [], |r| r.get(0))?;
         if auto_count > Self::MAX_PROBES_PER_NODE {
@@ -271,21 +296,10 @@ impl Db {
     pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if tx.query_row("SELECT 1 FROM node WHERE id = ?1", [node], |_| Ok(())).optional()?.is_none() {
+        if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
             return Ok(false);
         }
-        for &task_id in base.iter().filter(|t| !tasks.contains(t)) {
-            tx.execute("DELETE FROM ping_node WHERE task_id = ?1 AND node_id = ?2", params![task_id, node])?;
-        }
-        for &task_id in tasks.iter().filter(|t| !base.contains(t)) {
-            tx.execute("INSERT OR IGNORE INTO ping_node (task_id, node_id) VALUES (?1, ?2)", params![task_id, node])
-                .map_err(|err| match err.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                        anyhow::Error::from(err).context(crate::Shown("有监控已被删除，刷新后重试".to_owned()))
-                    }
-                    _ => err.into(),
-                })?;
-        }
+        reconcile_assignments(&tx, base, tasks, |task| [task, node], TASK_REMOVED)?;
         Self::check_node_probe_cap(&tx, Some(node))?;
         tx.commit()?;
         Ok(true)
@@ -294,34 +308,28 @@ impl Db {
     pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for &nid in node_ids {
-            if tx.query_row("SELECT 1 FROM node WHERE id = ?1", [nid], |_| Ok(())).optional()?.is_none() {
-                return Err(anyhow::Error::msg(crate::Shown("有节点已被删除，刷新后重试".to_owned())));
+        let require = |sql, ids: &[i64], message: &str| -> Result<()> {
+            let mut query = tx.prepare_cached(sql)?;
+            for &id in ids {
+                if !query.exists([id])? {
+                    refuse!("{message}");
+                }
             }
-        }
-        let mut affected = 0usize;
+            Ok(())
+        };
+        require("SELECT 1 FROM node WHERE id = ?1", node_ids, "有节点已被删除，刷新后重试")?;
         if bind {
-            for &tid in task_ids {
-                if tx.query_row("SELECT 1 FROM ping_task WHERE id = ?1", [tid], |_| Ok(())).optional()?.is_none() {
-                    return Err(anyhow::Error::msg(crate::Shown("有监控已被删除，刷新后重试".to_owned())));
+            require("SELECT 1 FROM ping_task WHERE id = ?1", task_ids, TASK_REMOVED)?;
+        }
+        let mut affected = 0;
+        {
+            let mut statement = tx.prepare_cached(if bind { LINK } else { UNLINK })?;
+            for &node in node_ids {
+                for &task in task_ids {
+                    affected += statement.execute([task, node])?;
                 }
-            }
-            for &nid in node_ids {
-                for &tid in task_ids {
-                    affected += tx.execute(
-                        "INSERT OR IGNORE INTO ping_node (task_id, node_id) VALUES (?1, ?2)",
-                        params![tid, nid],
-                    )?;
-                }
-                Self::check_node_probe_cap(&tx, Some(nid))?;
-            }
-        } else {
-            for &nid in node_ids {
-                for &tid in task_ids {
-                    affected += tx.execute(
-                        "DELETE FROM ping_node WHERE task_id = ?1 AND node_id = ?2",
-                        params![tid, nid],
-                    )?;
+                if bind {
+                    Self::check_node_probe_cap(&tx, Some(node))?;
                 }
             }
         }
@@ -333,11 +341,7 @@ impl Db {
         let node_ids: Vec<i64> = {
             let conn = self.conn();
             conn.execute("DELETE FROM ping_task WHERE id = ?1", [id])?;
-            let ids = conn
-                .prepare_cached("SELECT id FROM node")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<i64>>>()?;
-            ids
+            read_rows(&conn, "SELECT id FROM node", [], |row| row.get(0))?
         };
         for (idx, nid) in node_ids.iter().enumerate() {
             {
@@ -354,23 +358,19 @@ impl Db {
     }
 
     pub fn ping_tasks_for(&self, node_id: i64) -> Result<Vec<Value>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.target, t.interval, t.kind, t.expect_code, t.expect_keyword
-             FROM ping_task t JOIN ping_node n ON n.task_id = t.id
-             WHERE n.node_id = ?1 ORDER BY t.id",
-        )?;
-        let rows = stmt.query_map([node_id], |r| {
+        let sql = "SELECT t.id, t.target, t.interval, t.kind, t.expect_code, t.expect_keyword
+                   FROM ping_task t JOIN ping_node n ON n.task_id = t.id
+                   WHERE n.node_id = ?1 ORDER BY t.id";
+        read_rows(&self.conn(), sql, [node_id], |row| {
             Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "target": r.get::<_, String>(1)?,
-                "interval": r.get::<_, i64>(2)?,
-                "kind": r.get::<_, String>(3)?,
-                "expect_code": r.get::<_, i64>(4)?,
-                "expect_keyword": r.get::<_, String>(5)?,
+                "id": row.get::<_, i64>(0)?,
+                "target": row.get::<_, String>(1)?,
+                "interval": row.get::<_, i64>(2)?,
+                "kind": row.get::<_, String>(3)?,
+                "expect_code": row.get::<_, i64>(4)?,
+                "expect_keyword": row.get::<_, String>(5)?,
             }))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     pub fn update_ping_task_meta(
@@ -950,6 +950,27 @@ impl Db {
 mod tests {
     use super::*;
     use crate::db::{Node, PushMonitorInput};
+
+    #[test]
+    fn edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets() -> Result<()> {
+        let db = Db::open(":memory:")?;
+        let a = db.create_node(&Node::default(), "a")?;
+        let b = db.create_node(&Node::default(), "b")?;
+        let mut task = PingTask { name: "first".into(), nodes: vec![a], ..Default::default() };
+        task.id = db.save_ping_task(&task)?;
+        let other = db.save_ping_task(&PingTask::default())?;
+        assert_eq!(db.batch_bind_ping_tasks(&[b], &[other, task.id], true)?, 2);
+        task.base = Some(vec![a]);
+        task.nodes.clear();
+        db.save_ping_task(&task)?;
+        assert_eq!(db.ping_tasks()?[0].nodes, [b]);
+        assert!(db.set_node_ping_tasks(b, &[999], &[other]).is_err());
+        assert!(db.set_node_ping_tasks(b, &[], &[task.id])?);
+        let tasks = db.ping_tasks()?;
+        assert!(tasks[0].nodes.is_empty());
+        assert_eq!(tasks[1].nodes, [b]);
+        Ok(())
+    }
 
     #[test]
     fn loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows() {

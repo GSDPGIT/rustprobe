@@ -1,12 +1,9 @@
 //! Pure-Rust RFC 8949 CBOR codec for WebSocket binary frames (`0xD9, 0xD9, 0xF7`
 //! self-described CBOR tag `55799` + compact integer-interned `CBOR_KEY_DICT`).
 
-use anyhow::{anyhow, bail, Result};
-use serde_json::{Map, Number, Value};
-
-use wire_codec::{decode_f16, CBOR_KEY_DICT, SELF_DESCRIBED_CBOR_PREFIX};
-
-const MAX_DECODE_DEPTH: u8 = 16;
+use anyhow::{bail, Result};
+use serde_json::Value;
+use wire_codec::CBOR_KEY_DICT;
 
 #[cfg(test)]
 pub fn encode(value: &Value) -> Vec<u8> {
@@ -16,18 +13,10 @@ pub fn encode(value: &Value) -> Vec<u8> {
 /// Decodes a CBOR binary frame (with or without the `0xD9, 0xD9, 0xF7` tag) into
 /// a `serde_json::Value`.
 pub fn decode(bytes: &[u8]) -> Result<Value> {
-    if bytes.is_empty() {
-        bail!("empty CBOR frame");
-    }
     if bytes.len() > crate::api::MAX_FRAME {
         bail!("CBOR frame exceeds {} bytes", crate::api::MAX_FRAME);
     }
-    let body = bytes.strip_prefix(&SELF_DESCRIBED_CBOR_PREFIX).unwrap_or(bytes);
-    let mut reader = Decoder(body);
-    let mut val = reader.read_val(0)?;
-    if !reader.0.is_empty() {
-        bail!("trailing {} bytes after CBOR payload", reader.0.len());
-    }
+    let mut val = wire_codec::decode(bytes, wire_codec::Receiver::Hub)?;
     // If an encoder interned top-level JSON-RPC `method` as a dictionary index,
     // resolve it to the canonical method string without altering numeric metrics.
     if let Value::Object(obj) = &mut val {
@@ -46,205 +35,23 @@ pub fn decode_to_json_string(bytes: &[u8]) -> Result<String> {
     serde_json::to_string(&val).map_err(Into::into)
 }
 
-struct Decoder<'a>(&'a [u8]);
-
-impl<'a> Decoder<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.0.first().copied()
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.0.len() < n {
-            bail!("unexpected EOF in CBOR frame (needed {n}, left {})", self.0.len());
-        }
-        let (head, tail) = self.0.split_at(n);
-        self.0 = tail;
-        Ok(head)
-    }
-
-    fn read_arg(&mut self, info: u8) -> Result<u64> {
-        match info {
-            0..=23 => Ok(u64::from(info)),
-            24 => Ok(u64::from(self.take(1)?[0])),
-            25 => {
-                let b = self.take(2)?;
-                Ok(u64::from(u16::from_be_bytes([b[0], b[1]])))
-            }
-            26 => {
-                let b = self.take(4)?;
-                Ok(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            27 => {
-                let b = self.take(8)?;
-                Ok(u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-            }
-            _ => bail!("unsupported CBOR additional info {info}"),
-        }
-    }
-
-    fn read_key(&mut self) -> Result<String> {
-        let first = self.take(1)?[0];
-        let major = first >> 5;
-        let info = first & 0x1f;
-        match major {
-            0 => {
-                let idx = usize::try_from(self.read_arg(info)?)
-                    .map_err(|_| anyhow!("CBOR key index overflow"))?;
-                CBOR_KEY_DICT
-                    .get(idx)
-                    .map(|&s| s.to_owned())
-                    .ok_or_else(|| anyhow!("unknown CBOR dictionary key index {idx}"))
-            }
-            3 => {
-                let len = usize::try_from(self.read_arg(info)?)
-                    .map_err(|_| anyhow!("CBOR text key length overflow"))?;
-                let raw = self.take(len)?;
-                let s = std::str::from_utf8(raw).map_err(|_| anyhow!("invalid UTF-8 in CBOR map key"))?;
-                Ok(s.to_owned())
-            }
-            _ => bail!("unsupported CBOR map key major type {major}"),
-        }
-    }
-
-    fn read_val(&mut self, depth: u8) -> Result<Value> {
-        if depth > MAX_DECODE_DEPTH {
-            bail!("CBOR nesting exceeds max depth {MAX_DECODE_DEPTH}");
-        }
-        let first = self.take(1)?[0];
-        let major = first >> 5;
-        let info = first & 0x1f;
-        match major {
-            0 => {
-                let u = self.read_arg(info)?;
-                Ok(Value::Number(Number::from(u)))
-            }
-            1 => {
-                let arg = self.read_arg(info)?;
-                if arg <= i64::MAX as u64 {
-                    let neg = -1i64 - (arg as i64);
-                    Ok(Value::Number(Number::from(neg)))
-                } else {
-                    bail!("CBOR negative integer below i64::MIN")
-                }
-            }
-            2 => {
-                let len = usize::try_from(self.read_arg(info)?)
-                    .map_err(|_| anyhow!("CBOR byte string length overflow"))?;
-                let bytes = self.take(len)?;
-                use base64::Engine as _;
-                Ok(Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)))
-            }
-            3 => {
-                if info == 31 {
-                    let mut out = String::new();
-                    loop {
-                        if self.peek() == Some(0xFF) {
-                            let _ = self.take(1)?;
-                            break;
-                        }
-                        match self.read_val(depth + 1)? {
-                            Value::String(chunk) => out.push_str(&chunk),
-                            _ => bail!("non-text chunk inside indefinite CBOR text"),
-                        }
-                    }
-                    Ok(Value::String(out))
-                } else {
-                    let len = usize::try_from(self.read_arg(info)?)
-                        .map_err(|_| anyhow!("CBOR text length overflow"))?;
-                    let s = std::str::from_utf8(self.take(len)?)
-                        .map_err(|_| anyhow!("invalid UTF-8 in CBOR text string"))?;
-                    Ok(Value::String(s.to_owned()))
-                }
-            }
-            4 => {
-                if info == 31 {
-                    let mut arr = Vec::new();
-                    loop {
-                        if self.peek() == Some(0xFF) {
-                            let _ = self.take(1)?;
-                            break;
-                        }
-                        arr.push(self.read_val(depth + 1)?);
-                    }
-                    Ok(Value::Array(arr))
-                } else {
-                    let len = usize::try_from(self.read_arg(info)?)
-                        .map_err(|_| anyhow!("CBOR array length overflow"))?;
-                    if len > self.0.len() {
-                        bail!("CBOR array length {len} exceeds remaining bytes {}", self.0.len());
-                    }
-                    let mut arr = Vec::with_capacity(len.min(256));
-                    for _ in 0..len {
-                        arr.push(self.read_val(depth + 1)?);
-                    }
-                    Ok(Value::Array(arr))
-                }
-            }
-            5 => {
-                if info == 31 {
-                    let mut map = Map::new();
-                    loop {
-                        if self.peek() == Some(0xFF) {
-                            let _ = self.take(1)?;
-                            break;
-                        }
-                        let k = self.read_key()?;
-                        let v = self.read_val(depth + 1)?;
-                        map.insert(k, v);
-                    }
-                    Ok(Value::Object(map))
-                } else {
-                    let len = usize::try_from(self.read_arg(info)?)
-                        .map_err(|_| anyhow!("CBOR map length overflow"))?;
-                    if len.saturating_mul(2) > self.0.len() {
-                        bail!("CBOR map length {len} exceeds remaining bytes {}", self.0.len());
-                    }
-                    let mut map = Map::with_capacity(len.min(128));
-                    for _ in 0..len {
-                        let k = self.read_key()?;
-                        let v = self.read_val(depth + 1)?;
-                        map.insert(k, v);
-                    }
-                    Ok(Value::Object(map))
-                }
-            }
-            6 => {
-                let _tag = self.read_arg(info)?;
-                self.read_val(depth + 1)
-            }
-            7 => match info {
-                20 => Ok(Value::Bool(false)),
-                21 => Ok(Value::Bool(true)),
-                22 | 23 => Ok(Value::Null),
-                25 => {
-                    let b = self.take(2)?;
-                    let f = decode_f16(u16::from_be_bytes([b[0], b[1]]));
-                    let num = Number::from_f64(f).ok_or_else(|| anyhow!("non-finite f16 in CBOR"))?;
-                    Ok(Value::Number(num))
-                }
-                26 => {
-                    let b = self.take(4)?;
-                    let f = f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                    let num = Number::from_f64(f).ok_or_else(|| anyhow!("non-finite f32 in CBOR"))?;
-                    Ok(Value::Number(num))
-                }
-                27 => {
-                    let b = self.take(8)?;
-                    let f = f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                    let num = Number::from_f64(f).ok_or_else(|| anyhow!("non-finite f64 in CBOR"))?;
-                    Ok(Value::Number(num))
-                }
-                _ => bail!("unsupported CBOR simple/float info {info}"),
-            },
-            _ => bail!("invalid CBOR major type {major}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use wire_codec::SELF_DESCRIBED_CBOR_PREFIX;
+
+    #[test]
+    fn hub_checks_frame_size_and_expands_only_root_method() -> Result<()> {
+        let frame = [0xa3, 1, 3, 2, 0xa1, 1, 3, 10, 0x42, 0xff, 0x00];
+        assert_eq!(decode(&frame)?, json!({"method": "report", "params": {"method": 3}, "cpu": "/wA="}));
+        let oversized = vec![0; crate::api::MAX_FRAME + 1];
+        assert_eq!(
+            decode(&oversized).expect_err("oversized frame").to_string(),
+            format!("CBOR frame exceeds {} bytes", crate::api::MAX_FRAME)
+        );
+        Ok(())
+    }
 
     #[test]
     fn cbor_dictionary_has_48_unique_entries_and_self_described_prefix() {

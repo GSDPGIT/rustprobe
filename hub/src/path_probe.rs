@@ -79,7 +79,7 @@ pub(crate) fn advertise(app: &App, peer: Peer, capability: Capability) {
     if !capability.valid() {
         return;
     }
-    let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+    let mut agents = app.agents_mut();
     if !agents.get(&peer.0).is_some_and(|a| a.session == peer.1 && a.path.is_none()) {
         return;
     }
@@ -365,7 +365,7 @@ pub async fn list(Admin(app): Admin) -> Response {
         Ok(nodes) => nodes,
         Err(err) => return fail(err),
     };
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     let counts = aliases(&agents);
     let nodes: Vec<_> = nodes
         .into_iter()
@@ -395,7 +395,7 @@ pub async fn run(
         return answer(StatusCode::BAD_REQUEST, "请选择 1 到 4 个不同的节点和有效目标");
     }
     let mut request = {
-        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let agents = app.agents();
         let counts = aliases(&agents);
         let mut route = Vec::with_capacity(req.nodes.len());
         let mut caps = Vec::with_capacity(req.nodes.len());
@@ -432,7 +432,7 @@ pub async fn run(
             if !crate::auth::authed(&app, &headers) {
                 return answer(StatusCode::UNAUTHORIZED, "探测完成前管理员会话已失效");
             }
-            let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+            let agents = app.agents();
             let counts = aliases(&agents);
             if !request.route.iter().all(|&(id, session)| {
                 agents

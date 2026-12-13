@@ -98,6 +98,7 @@ impl Agent {
         Self { cmd_tx: Some(cmd_tx), ..Self::new(session, tx) }
     }
 
+    #[cfg(test)]
     pub fn metrics_json(&self) -> Value {
         self.metrics.as_ref().map_or(Value::Null, |m| json!(m))
     }
@@ -293,9 +294,7 @@ fn register_session(
     cmd_tx: mpsc::Sender<String>,
 ) -> Option<u64> {
     let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    app.agents
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
+    app.agents_mut()
         .insert(node_id, Agent::with_cmd(sid, tx, cmd_tx));
     match app.db.node_by_token(token) {
         Ok(Some(id)) if id == node_id => return Some(sid),
@@ -309,7 +308,7 @@ fn register_session(
 }
 
 fn unregister_session(app: &App, node_id: i64, sid: u64) -> Option<Agent> {
-    let mut map = app.agents.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = app.agents_mut();
     if !map.get(&node_id).is_some_and(|a| a.session == sid) {
         return None;
     }
@@ -320,13 +319,7 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     if let Some(sid) = state.session_id {
         crate::db::lock(&app.ops_waiters).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
     }
-    if dropped.is_none()
-        && !app
-            .agents
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&node_id)
-    {
+    if dropped.is_none() && !app.agents().contains_key(&node_id) {
         return;
     }
     if let Err(err) = state.flush_pings(app, node_id) {
@@ -337,7 +330,8 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     };
     book_held(app, Some(node_id));
     if agent.last_seen > 0 {
-        if let Err(err) = app.db.touch_seen(node_id, agent.last_seen, &agent.metrics_json()) {
+        let capacity = agent.metrics.as_ref().map(Report::capacities).unwrap_or_default();
+        if let Err(err) = app.db.touch_seen(node_id, agent.last_seen, capacity) {
             warn!("node {node_id}: recording when it was last seen failed: {err:#}");
         }
     }
@@ -419,38 +413,30 @@ async fn run_session(
                 },
                 msg = ws.recv() => {
                     last_activity = Instant::now();
-                    match msg {
-                        Some(Ok(Message::Text(txt))) => {
-                            let arrival = Arrival::now();
-                            match handle_frame(&app, node_id, &conn_ip, &txt, &mut state, arrival) {
-                                Ok(Some(addr)) => {
-                                    schedule_locate(app.clone(), node_id, addr.clone());
-                                    pending_geo = Some(addr);
-                                }
-                                Ok(None) => {}
-                                Err(err) => state.note_issue(node_id, format_args!("unusable message: {err:#}")),
-                            }
+                    let Some(message) = msg.transpose()? else { break Ok(()) };
+                    let arrival = Arrival::now();
+                    let binary = matches!(message, Message::Binary(_));
+                    let received = match message {
+                        Message::Close(_) => break Ok(()),
+                        Message::Text(text) => handle_frame(&app, node_id, &conn_ip, &text, &mut state, arrival),
+                        Message::Binary(bin) if bin.len() > crate::api::MAX_FRAME => {
+                            state.note_issue(node_id, format_args!("oversized CBOR frame ({} bytes)", bin.len()));
+                            Ok(None)
                         }
-                        Some(Ok(Message::Binary(bin))) => {
-                            if bin.len() > crate::api::MAX_FRAME {
-                                state.note_issue(node_id, format_args!("oversized CBOR frame ({} bytes)", bin.len()));
-                            } else {
-                                let arrival = Arrival::now();
-                                let res = crate::cbor_wire::decode_to_json_string(&bin)
-                                    .and_then(|txt| handle_frame(&app, node_id, &conn_ip, &txt, &mut state, arrival));
-                                match res {
-                                    Ok(Some(addr)) => {
-                                        schedule_locate(app.clone(), node_id, addr.clone());
-                                        pending_geo = Some(addr);
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => state.note_issue(node_id, format_args!("unusable CBOR message: {err:#}")),
-                                }
-                            }
+                        Message::Binary(bin) => crate::cbor_wire::decode_to_json_string(&bin)
+                            .and_then(|text| handle_frame(&app, node_id, &conn_ip, &text, &mut state, arrival)),
+                        _ => Ok(None),
+                    };
+                    match received {
+                        Ok(Some(addr)) => {
+                            schedule_locate(app.clone(), node_id, addr.clone());
+                            pending_geo = Some(addr);
                         }
-                        Some(Ok(Message::Close(_))) | None => break Ok(()),
-                        Some(Ok(_)) => {}
-                        Some(Err(err)) => break Err(err.into()),
+                        Ok(None) => {}
+                        Err(err) => {
+                            let kind = if binary { "CBOR " } else { "" };
+                            state.note_issue(node_id, format_args!("unusable {kind}message: {err:#}"));
+                        }
                     }
                 },
             }
@@ -584,7 +570,7 @@ fn handle_frame(
                 s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             };
             if valid_b64(&ident.node) && valid_b64(&ident.deployment) {
-                let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+                let mut agents = app.agents_mut();
                 if let Some(a) = agents
                     .get_mut(&node_id)
                     .filter(|a| Some(a.session) == state.session_id)
@@ -626,18 +612,12 @@ fn handle_ping_result(
     }
     state.buffered_pings.push((task_id, arrival.at.timestamp(), latency));
 
-    let status_code = params
-        .get("status_code")
-        .and_then(Value::as_i64)
-        .filter(|&c| (0..=999).contains(&c));
-    let cert_days = params
-        .get("cert_days")
-        .and_then(Value::as_i64)
-        .filter(|&d| (-36_500..=36_500).contains(&d));
-    let jitter_ms = params
-        .get("jitter_ms")
-        .and_then(Value::as_i64)
-        .filter(|&j| (0..=60_000).contains(&j));
+    let bounded = |field: &str, limits: std::ops::RangeInclusive<i64>| {
+        params.get(field)?.as_i64().filter(|n| limits.contains(n))
+    };
+    let status_code = bounded("status_code", 0..=999);
+    let cert_days = bounded("cert_days", -36_500..=36_500);
+    let jitter_ms = bounded("jitter_ms", 0..=60_000);
     if status_code.is_some() || cert_days.is_some() || jitter_ms.is_some() {
         if let Err(err) = run_blocking(|| {
             app.db
@@ -817,7 +797,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     }
 
     let min_slot = arrival.minute_slot();
-    let mut agents = app.agents.write().unwrap_or_else(|e| e.into_inner());
+    let mut agents = app.agents_mut();
     let Some(entry) = agents.get_mut(&node_id) else {
         return Ok(());
     };
@@ -826,7 +806,8 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         verify_contract(node_id, &rep);
     }
 
-    let emit_row = *entry.last_minute.get_or_insert(min_slot) != min_slot;
+    let previous = entry.last_minute.replace(min_slot);
+    let emit_row = previous.is_some_and(|slot| slot != min_slot);
     entry.last_seen = arrival.at.timestamp();
     entry.cadence = Some(match entry.cadence {
         Some((first, _, n)) => (first, arrival.tick, n + 1),
@@ -835,24 +816,15 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     entry.rollup.fold(&rep);
 
     let history_row = emit_row.then(|| {
-        let mut row = json!(&rep);
-        entry.rollup.apply(&mut row);
-        if let (Some((epoch, (rx, tx))), Some(anchor), Some(map)) =
-            (&span_info, &entry.anchor, row.as_object_mut())
-        {
-            if anchor.epoch == *epoch {
-                let dt = arrival
-                    .tick
-                    .saturating_duration_since(anchor.tick)
-                    .as_secs_f64()
-                    .max(1.0);
-                map.insert("net_rx".into(), json!(((rx - anchor.counters.0).max(0) as f64 / dt) as i64));
-                map.insert("net_tx".into(), json!(((tx - anchor.counters.1).max(0) as f64 / dt) as i64));
+        let rates = match (&span_info, &entry.anchor) {
+            (Some((epoch, (rx, tx))), Some(anchor)) if *epoch == anchor.epoch => {
+                let seconds = arrival.tick.saturating_duration_since(anchor.tick).as_secs_f64().max(1.0);
+                let rate = |delta: i64| (delta.max(0) as f64 / seconds) as i64;
+                (rate(rx - anchor.counters.0), rate(tx - anchor.counters.1))
             }
-        }
-        entry.last_minute = Some(min_slot);
-        entry.rollup = MinuteRollup::default();
-        row
+            _ => rep.instantaneous_rates(),
+        };
+        std::mem::take(&mut entry.rollup).finish(min_slot * 60, rates)
     });
 
     if let Some((epoch, counters)) = span_info {
@@ -865,14 +837,14 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         }
     }
 
-    let seen_payload = (history_row.is_some() || is_first).then(|| json!(&rep));
+    let capacities = (emit_row || is_first).then(|| rep.capacities());
     entry.metrics = Some(rep);
     drop(agents);
 
     if let Some(row) = &history_row {
-        run_blocking(|| app.db.insert_metric(node_id, min_slot * 60, row))?;
+        run_blocking(|| app.db.insert_metric(node_id, row))?;
     }
-    if let Some(seen) = &seen_payload {
+    if let Some(seen) = capacities {
         run_blocking(|| app.db.touch_seen(node_id, arrival.at.timestamp(), seen))?;
     }
     if !ssh_ip.is_empty() {
@@ -946,7 +918,7 @@ async fn deliver_ping_tasks(
 }
 
 pub fn push_ping_tasks(app: &App, only: Option<i64>) {
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     for (&id, agent) in agents.iter() {
         if only.is_none_or(|want| want == id) {
             let _ = agent.tx.try_send(());
@@ -954,25 +926,23 @@ pub fn push_ping_tasks(app: &App, only: Option<i64>) {
     }
 }
 
-fn build_node_config_frame(app: &App, node_id: i64) -> Result<Option<String>> {
-    let Some(node) = app.db.node(node_id)? else {
+fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Option<String>> {
+    let Some((raw_targets, flags)) = app.db.probe_config(node_id)? else {
         return Ok(None);
     };
-    let targets: Vec<&str> = node
-        .watch_targets
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let targets: Vec<_> = raw_targets.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     let mut params = json!({
         "watch_targets": targets,
-        "enable_route_check": (node.probe_extra & 1) != 0,
-        "enable_unlock_check": (node.probe_extra & 2) != 0,
-        "enable_ssh_audit": (node.probe_extra & 4) != 0,
-        "enable_homelab": (node.probe_extra & 8) != 0,
+        "enable_route_check": (flags & 1) != 0,
+        "enable_unlock_check": (flags & 2) != 0,
+        "enable_ssh_audit": (flags & 4) != 0,
+        "enable_homelab": (flags & 8) != 0,
     });
     let rev = crate::auth::sha256(&params.to_string());
-    params["revision"] = json!(rev);
+    if rev == acknowledged {
+        return Ok(None);
+    }
+    params["revision"] = Value::String(rev);
     Ok(Some(
         json!({"jsonrpc": "2.0", "method": "node_config", "params": params}).to_string(),
     ))
@@ -984,40 +954,29 @@ async fn deliver_node_config(
     ws: &mut WebSocket,
     acked_rev: &str,
 ) -> Result<()> {
-    match run_blocking(|| build_node_config_frame(app, node_id)) {
-        Ok(Some(frame)) => {
-            let parsed: Value = serde_json::from_str(&frame)?;
-            if parsed["params"]["revision"].as_str() != Some(acked_rev) {
-                ws.send(Message::Text(frame.into())).await?;
-            }
-        }
+    match run_blocking(|| pending_node_config(app, node_id, acked_rev)) {
+        Ok(Some(frame)) => ws.send(Message::Text(frame.into())).await?,
         Ok(None) => {}
         Err(err) => warn!("node {node_id}: reading node_config failed: {err:#}"),
     }
     Ok(())
 }
 
+fn enqueue_commands(app: &App, ids: &[i64], message: &str) -> usize {
+    let agents = app.agents();
+    ids.iter()
+        .filter_map(|node| agents.get(node)?.cmd_tx.as_ref())
+        .filter(|queue| queue.try_send(message.to_owned()).is_ok())
+        .count()
+}
+
 pub fn push_reprobe(app: &App, ids: &[i64]) -> usize {
     let frame = json!({"jsonrpc": "2.0", "method": "reprobe", "params": {}}).to_string();
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
-    let mut count = 0usize;
-    for id in ids {
-        if let Some(tx) = agents.get(id).and_then(|a| a.cmd_tx.as_ref()) {
-            if tx.try_send(frame.clone()).is_ok() {
-                count += 1;
-            }
-        }
-    }
-    count
+    enqueue_commands(app, ids, &frame)
 }
 
 pub fn push_node_config(app: &App, ids: &[i64]) {
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
-    for id in ids {
-        if let Some(tx) = agents.get(id).and_then(|a| a.cmd_tx.as_ref()) {
-            let _ = tx.try_send(CONFIG_DIRTY_SIGNAL.to_owned());
-        }
-    }
+    enqueue_commands(app, ids, CONFIG_DIRTY_SIGNAL);
 }
 
 pub fn send_ops_exec(
@@ -1038,7 +997,7 @@ pub fn send_ops_exec(
         }
     })
     .to_string();
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     agents
         .get(&node_id)
         .filter(|a| a.session == session)
@@ -1236,6 +1195,62 @@ mod tests {
         numeric.sort_unstable();
         expected.sort_unstable();
         assert_eq!(numeric, expected);
+    }
+
+    #[test]
+    fn typed_minutes_keep_sparse_means_peaks_and_latest_live_values() -> Result<()> {
+        let app = test_app();
+        let (node, _rx) = connect_node(&app);
+        let mut state = ConnState::default();
+        for (second, params) in [
+            (0, json!({"cpu": 30, "mem_used": 12, "mem_total": 42, "net_rx": 800})),
+            (30, json!({"temp": 42, "cpu_steal": 4, "net_tx": 700})),
+            (60, json!({"cpu": 12, "mem_used": 15, "net_rx": 55, "net_tx": 88})),
+        ] {
+            let frame = json!({"method": "report", "params": params});
+            feed(&app, node, &mut state, second, &frame.to_string())?;
+        }
+        app.db.commit_batch();
+        let rows = app.db.metrics(node, Span::minutes(0, 60))?;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["cpu"], 21.0);
+        assert_eq!(row["cpu_max"], 30.0);
+        assert_eq!(row["mem_used"], 14);
+        assert_eq!(row["cpu_steal"], 4.0);
+        assert_eq!(row["temp"], 42.0);
+        assert_eq!(row["net_rx"], 55);
+        assert_eq!(row["net_tx"], 88);
+        assert_eq!(row["net_rx_max"], 800);
+        assert_eq!(row["net_tx_max"], 700);
+        assert_eq!(app.db.node(node)?.unwrap().mem_total, 42);
+        assert_eq!(app.agents()[&node].metrics_json()["cpu"], 12);
+        Ok(())
+    }
+
+    #[test]
+    fn config_ack_suppresses_only_the_matching_revision() -> Result<()> {
+        let app = test_app();
+        let node = add_node(&app);
+        let update = |flags| app.db.update_node(node, &NodePatch {
+            watch_targets: Some("dns, , http ".into()),
+            probe_extra: Some(flags),
+            ..Default::default()
+        });
+        assert!(update(5)?);
+        let raw = pending_node_config(&app, node, "")?.unwrap();
+        let frame: Value = serde_json::from_str(&raw)?;
+        let params = &frame["params"];
+        assert_eq!(params["watch_targets"], json!(["dns", "http"]));
+        assert_eq!(params["enable_route_check"], true);
+        assert_eq!(params["enable_unlock_check"], false);
+        assert_eq!(params["enable_ssh_audit"], true);
+        assert_eq!(params["enable_homelab"], false);
+        let ack = params["revision"].as_str().unwrap();
+        assert!(pending_node_config(&app, node, ack)?.is_none());
+        assert!(update(13)?);
+        assert!(pending_node_config(&app, node, ack)?.is_some());
+        Ok(())
     }
 
     #[test]

@@ -67,6 +67,14 @@ pub struct App {
 }
 
 impl App {
+    pub(crate) fn agents(&self) -> std::sync::RwLockReadGuard<'_, HashMap<i64, Agent>> {
+        self.agents.read().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn agents_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<i64, Agent>> {
+        self.agents.write().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     pub(crate) fn new_for_site(db: Db, site: String, themes: PathBuf, notes: tokio::sync::mpsc::Sender<notify::Note>) -> Self {
         let (live_tick, _) = tokio::sync::watch::channel(0_u64);
         let http = reqwest::Client::builder()

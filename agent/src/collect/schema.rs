@@ -2,6 +2,7 @@
 //! shared across all RustProbe agent platform collectors.
 
 use serde::{Serialize, Serializer};
+pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
 /// Scale factor used for two-decimal-place telemetry rounding.
 const HUNDREDTHS: f64 = 100.0;
@@ -102,31 +103,6 @@ pub struct SmartInfo {
     pub wear_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_hours: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RouteInfo {
-    pub carrier: String,
-    pub detail: String,
-    pub line: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ServiceStatus {
-    pub detail: String,
-    pub kind: String,
-    pub name: String,
-    pub ok: bool,
-    pub target: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnlockInfo {
-    pub region: String,
-    pub service: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

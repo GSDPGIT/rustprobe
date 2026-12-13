@@ -212,7 +212,7 @@ pub async fn badge_node(
         .unwrap_or(&default_lbl);
 
     let (online, cpu, mem) = {
-        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let agents = app.agents();
         match agents.get(&id) {
             Some(agent) => {
                 let cpu_pct = agent
@@ -380,7 +380,7 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
     }
 
     {
-        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let agents = app.agents();
         let zero = Traffic::default();
         for node in &nodes {
             let cc = if node.country_pin.is_empty() { &node.country } else { &node.country_pin };
@@ -505,7 +505,7 @@ pub async fn fleet_overview(State(app): State<Shared>, headers: HeaderMap) -> Re
     let incidents = app.db.public_incidents(None, now_ts).unwrap_or_default();
 
     let (rendered, online_count, fleet_sla_30d) = {
-        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let agents = app.agents();
         let zero = Traffic::default();
         let mut out = Vec::with_capacity(nodes.len());
         let mut online = 0_usize;
@@ -569,7 +569,7 @@ pub async fn widget_overview(State(app): State<Shared>, headers: HeaderMap) -> R
         Ok(list) => list,
         Err(err) => return fail(err),
     };
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     let online = nodes.iter().filter(|n| agents.contains_key(&n.id)).count();
     let sample: Vec<Value> = nodes
         .iter()
@@ -729,10 +729,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
         status: status.to_owned(),
         data: Value::Null,
     };
-    let session = app
-        .agents
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+    let session = app.agents()
         .get(&node_id)
         .and_then(|agent| {
             if agent.ops_identity.as_ref() == Some(&verified.identity) {
@@ -782,10 +779,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
 }
 
 pub async fn ops_identity(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let identity = app
-        .agents
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+    let identity = app.agents()
         .get(&id)
         .and_then(|a| a.ops_identity.clone());
     match identity {

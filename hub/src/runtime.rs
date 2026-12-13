@@ -68,10 +68,7 @@ fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<Naiv
 pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let hub_zone = app.db.hub_zone();
     let now = Utc::now();
-    let connected: Vec<i64> = app
-        .agents
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+    let connected: Vec<i64> = app.agents()
         .keys()
         .copied()
         .collect();
@@ -542,7 +539,8 @@ mod tests {
         };
         tokio::spawn(commit_batches(app.clone()));
         tokio::time::sleep(db::BATCH / 2).await;
-        app.db.insert_metric(nid, 60, &serde_json::json!({ "cpu": 2.5 })).unwrap();
+        let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
+        app.db.insert_metric(nid, &sample).unwrap();
         assert_eq!(count_rows(), 0);
         tokio::time::sleep(db::BATCH).await;
         assert_eq!(count_rows(), 1);

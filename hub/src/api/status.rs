@@ -139,7 +139,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
     let sla_map = cached_sla(&app, now, &hub_zone);
 
     let (nodes_json, selected_ids, fleet_sla_30d) = {
-        let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+        let agents = app.agents();
         let zero = Traffic::default();
         let mut rendered = Vec::new();
         let mut ids = HashSet::new();

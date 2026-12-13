@@ -279,7 +279,7 @@ fn call_tool(app: &App, name: &str, arguments: &Value) -> Result<Value, String> 
 
 fn list_nodes(app: &App) -> Result<Value, String> {
     let nodes = app.db.nodes().map_err(|_| "Node query failed".to_owned())?;
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     Ok(Value::Array(
         nodes
             .iter()
@@ -313,7 +313,7 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
         .node(id)
         .map_err(|_| "Node query failed".to_owned())?
         .ok_or_else(|| format!("Node {id} not found"))?;
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     let agent = agents.get(&id);
     let report = agent.and_then(|agent| agent.metrics.as_ref());
     Ok(json!({
@@ -359,7 +359,7 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
 
 fn get_unlock_status(app: &App) -> Result<Value, String> {
     let nodes = app.db.nodes().map_err(|_| "Node query failed".to_owned())?;
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
+    let agents = app.agents();
     Ok(Value::Array(
         nodes
             .iter()
