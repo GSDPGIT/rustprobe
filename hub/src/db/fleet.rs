@@ -62,17 +62,59 @@ pub fn next_reset(at: DateTime<Utc>, reset_day: u32, reset_time: u32, zone: &Zon
     zone.instant(clamp_day_in_month(ny, nm, reset_day).and_time(cutoff))
 }
 
+// All readers use the same seven adjacent counters. A display read skips
+// expired buckets; an accounting read keeps them for the rollover decision.
+impl Traffic {
+    fn read(row: &rusqlite::Row<'_>, base: usize, active: Option<(String, &str)>) -> rusqlite::Result<Self> {
+        let stored: String = row.get(base + 4)?;
+        let pair = |index: usize, current: bool| -> rusqlite::Result<(i64, i64)> {
+            if current {
+                Ok((row.get(index)?, row.get(index + 1)?))
+            } else {
+                Ok((0, 0))
+            }
+        };
+        let (month_start, same_month, same_day) = match active {
+            None => (stored, true, true),
+            Some((period, today)) => {
+                let same = period == stored;
+                (period, same, row.get::<_, String>(base + 7)? == today)
+            }
+        };
+        let (month_rx, month_tx) = pair(base + 2, same_month)?;
+        let (day_rx, day_tx) = pair(base + 5, same_day)?;
+        Ok(Self {
+            total_rx: row.get(base)?,
+            total_tx: row.get(base + 1)?,
+            month_rx,
+            month_tx,
+            month_start,
+            day_rx,
+            day_tx,
+            next_reset: 0,
+        })
+    }
+
+    fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
+        let add = |previous: i64, amount: i64, current| {
+            if current { previous.saturating_add(amount) } else { amount }
+        };
+        self.total_rx = self.total_rx.saturating_add(rx);
+        self.total_tx = self.total_tx.saturating_add(tx);
+        let same_month = period == self.month_start;
+        self.month_rx = add(self.month_rx, rx, same_month);
+        self.month_tx = add(self.month_tx, tx, same_month);
+        self.day_rx = add(self.day_rx, rx, same_day);
+        self.day_tx = add(self.day_tx, tx, same_day);
+        self.month_start = period;
+    }
+}
+
 struct TrafficRowState {
     prev_boot: String,
     last_rx: i64,
     last_tx: i64,
-    total_rx: i64,
-    total_tx: i64,
-    month_rx: i64,
-    month_tx: i64,
-    month_start: String,
-    day_rx: i64,
-    day_tx: i64,
+    counters: Traffic,
     day_start: String,
     reset_day: u32,
     last_seen: i64,
@@ -92,8 +134,8 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
         .query_row([node_id], |r| {
             Ok(TrafficRowState {
                 prev_boot: r.get(0)?, last_rx: r.get(1)?, last_tx: r.get(2)?,
-                total_rx: r.get(3)?, total_tx: r.get(4)?, month_rx: r.get(5)?, month_tx: r.get(6)?,
-                month_start: r.get(7)?, day_rx: r.get(8)?, day_tx: r.get(9)?, day_start: r.get(10)?,
+                counters: Traffic::read(r, 3, None)?,
+                day_start: r.get(10)?,
                 reset_day: r.get(11)?, last_seen: r.get(12)?, reset_time: r.get(13)?,
                 billing_tz: r.get(14)?, hub_tz: r.get(15)?,
             })
@@ -109,8 +151,10 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
     conn.prepare_cached("INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)")?.execute([node_id])?;
     warn!("node {node_id}: healed missing traffic row");
     Ok(TrafficRowState {
-        prev_boot: String::new(), last_rx: 0, last_tx: 0, total_rx: 0, total_tx: 0,
-        month_rx: 0, month_tx: 0, month_start: String::new(), day_rx: 0, day_tx: 0,
+        prev_boot: String::new(),
+        last_rx: 0,
+        last_tx: 0,
+        counters: Traffic::default(),
         day_start: String::new(), reset_day, last_seen, reset_time, billing_tz, hub_tz,
     })
 }
@@ -296,6 +340,7 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
         self.update_nodes(&[id], patch)
     }
@@ -376,20 +421,20 @@ impl Db {
         if distinct.len() != ids.len() {
             refuse!("排序里有重复的条目");
         }
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let total: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-        if total as usize != ids.len() {
-            refuse!("列表已在别处改动，刷新后再排序");
-        }
-        let sql = format!("UPDATE {table} SET sort = ?2 WHERE id = ?1");
-        for (order, &id) in ids.iter().enumerate() {
-            if tx.execute(&sql, params![id, order as i64])? != 1 {
+        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+            let total: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            if total as usize != ids.len() {
                 refuse!("列表已在别处改动，刷新后再排序");
             }
-        }
-        tx.commit()?;
-        Ok(())
+            let sql = format!("UPDATE {table} SET sort = ?2 WHERE id = ?1");
+            let mut reorder = tx.prepare_cached(&sql)?;
+            for (order, &id) in ids.iter().enumerate() {
+                if reorder.execute([id, order as i64])? != 1 {
+                    refuse!("列表已在别处改动，刷新后再排序");
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn delete_node(&self, id: i64) -> Result<bool> {
@@ -397,21 +442,20 @@ impl Db {
     }
 
     pub fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
-        let mut writer = self.conn();
-        let tx = writer.transaction()?;
-        let mut removed = 0;
-        {
-            let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
-            let mut unbind = tx.prepare_cached("UPDATE push_monitor SET node_id = NULL WHERE node_id = ?1")?;
-            let mut delete = tx.prepare_cached("DELETE FROM node WHERE id = ?1")?;
-            for id in ids {
-                history.execute([id])?;
-                unbind.execute([id])?;
-                removed += delete.execute([id])?;
+        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+            let mut removed = 0;
+            {
+                let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
+                let mut unbind = tx.prepare_cached("UPDATE push_monitor SET node_id = NULL WHERE node_id = ?1")?;
+                let mut delete = tx.prepare_cached("DELETE FROM node WHERE id = ?1")?;
+                for id in ids {
+                    history.execute([id])?;
+                    unbind.execute([id])?;
+                    removed += delete.execute([id])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(removed)
+            Ok(removed)
+        })
     }
 
     pub fn reset_token(&self, id: i64, token: &str) -> Result<bool> {
@@ -526,31 +570,8 @@ impl Db {
             let billing_zone = Zone::billing(&r.get::<_, String>(11)?, &hub);
             let active_period =
                 period_start(billing_date(now, r.get(10)?, &billing_zone), r.get(9)?).to_string();
-            let stored_month: String = r.get(5)?;
-            let stored_day: String = r.get(8)?;
-            let (month_rx, month_tx) = if stored_month == active_period {
-                (r.get(3)?, r.get(4)?)
-            } else {
-                (0, 0)
-            };
-            let (day_rx, day_tx) = if stored_day == today_str {
-                (r.get(6)?, r.get(7)?)
-            } else {
-                (0, 0)
-            };
-            Ok((
-                r.get::<_, i64>(0)?,
-                Traffic {
-                    total_rx: r.get(1)?,
-                    total_tx: r.get(2)?,
-                    month_rx,
-                    month_tx,
-                    month_start: active_period,
-                    day_rx,
-                    day_tx,
-                    next_reset: 0,
-                },
-            ))
+            let counters = Traffic::read(r, 1, Some((active_period, &today_str)))?;
+            Ok((r.get::<_, i64>(0)?, counters))
         });
         rows.map(|iter| iter.flatten().collect()).unwrap_or_default()
     }
@@ -562,18 +583,7 @@ impl Db {
                 "SELECT total_rx, total_tx, month_rx, month_tx, month_start, day_rx, day_tx
                  FROM traffic WHERE node_id = ?1",
                 [node_id],
-                |r| {
-                    Ok(Traffic {
-                        total_rx: r.get(0)?,
-                        total_tx: r.get(1)?,
-                        month_rx: r.get(2)?,
-                        month_tx: r.get(3)?,
-                        month_start: r.get(4)?,
-                        day_rx: r.get(5)?,
-                        day_tx: r.get(6)?,
-                        next_reset: 0,
-                    })
-                },
+                |row| Traffic::read(row, 0, None),
             )
             .expect("traffic row exists")
     }
@@ -588,7 +598,7 @@ impl Db {
     ) -> Result<Traffic> {
         let at_utc = at.with_timezone(&Utc);
         let conn = self.batched()?;
-        let mut st = load_or_heal_traffic_state(&conn, node_id)?;
+        let st = load_or_heal_traffic_state(&conn, node_id)?;
         let hub = Zone::hub(st.hub_tz.as_deref());
         let billing_zone = Zone::billing(&st.billing_tz, &hub);
 
@@ -607,13 +617,7 @@ impl Db {
             (rx.saturating_sub(st.last_rx).max(0), tx.saturating_sub(st.last_tx).max(0))
         };
 
-        st.total_rx = st.total_rx.saturating_add(delta_rx);
-        st.total_tx = st.total_tx.saturating_add(delta_tx);
-        st.month_rx = st.month_rx.saturating_add(delta_rx);
-        st.month_tx = st.month_tx.saturating_add(delta_tx);
-        st.day_rx = st.day_rx.saturating_add(delta_rx);
-        st.day_tx = st.day_tx.saturating_add(delta_tx);
-
+        let mut totals = st.counters;
         let now = Utc::now();
         let clamp_period_date = |stored: &str, sample_date: NaiveDate, today: NaiveDate| {
             stored
@@ -623,20 +627,13 @@ impl Db {
                 .map_or(sample_date, |d| d.max(sample_date))
         };
         let billed_day = clamp_period_date(
-            &st.month_start,
+            &totals.month_start,
             billing_date(at_utc, st.reset_time, &billing_zone),
             billing_date(now, st.reset_time, &billing_zone),
         );
         let period_str = period_start(billed_day, st.reset_day).to_string();
-        if st.month_start != period_str {
-            st.month_rx = delta_rx;
-            st.month_tx = delta_tx;
-        }
         let day_str = clamp_period_date(&st.day_start, hub.date(at_utc), hub.date(now)).to_string();
-        if st.day_start != day_str {
-            st.day_rx = delta_rx;
-            st.day_tx = delta_tx;
-        }
+        totals.book((delta_rx, delta_tx), period_str, st.day_start == day_str);
 
         conn.prepare_cached(
             "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4, total_rx = ?5, total_tx = ?6,
@@ -649,25 +646,17 @@ impl Db {
             boot_id,
             rx,
             tx,
-            st.total_rx,
-            st.total_tx,
-            st.month_rx,
-            st.month_tx,
-            period_str,
-            st.day_rx,
-            st.day_tx,
+            totals.total_rx,
+            totals.total_tx,
+            totals.month_rx,
+            totals.month_tx,
+            totals.month_start,
+            totals.day_rx,
+            totals.day_tx,
             day_str,
         ])?;
-        Ok(Traffic {
-            total_rx: st.total_rx,
-            total_tx: st.total_tx,
-            month_rx: st.month_rx,
-            month_tx: st.month_tx,
-            month_start: period_str,
-            day_rx: st.day_rx,
-            day_tx: st.day_tx,
-            next_reset: next_reset(at_utc, st.reset_day, st.reset_time, &billing_zone).timestamp(),
-        })
+        totals.next_reset = next_reset(at_utc, st.reset_day, st.reset_time, &billing_zone).timestamp();
+        Ok(totals)
     }
 
     pub fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {

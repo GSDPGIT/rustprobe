@@ -198,17 +198,7 @@ impl Db {
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.conn();
-        let sql = "SELECT id, name, target, interval, auto_join, kind, expect_code, expect_keyword, \
-                   last_cert_days, last_status, last_jitter, card_pin, chain FROM ping_task ORDER BY sort, id";
-        let mut tasks = read_rows(&conn, sql, [], |r| {
-            Ok(PingTask {
-                id: r.get(0)?, name: r.get(1)?, target: r.get(2)?, interval: r.get(3)?,
-                nodes: Vec::new(), auto_join: r.get(4)?, kind: r.get(5)?,
-                expect_code: r.get(6)?, expect_keyword: r.get(7)?,
-                last_cert_days: r.get(8)?, last_status: r.get(9)?, last_jitter: r.get(10)?,
-                card_pin: r.get::<_, i64>(11)? != 0, chain: r.get(12)?, base: None,
-            })
-        })?;
+        let mut tasks = read_rows(&conn, PingTask::LIST, [], PingTask::decode)?;
         if !tasks.is_empty() {
             let mut associations = HashMap::<i64, Vec<i64>>::new();
             let mut stmt = conn.prepare_cached("SELECT task_id, node_id FROM ping_node ORDER BY task_id, node_id")?;
@@ -306,35 +296,34 @@ impl Db {
     }
 
     pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let require = |sql, ids: &[i64], message: &str| -> Result<()> {
-            let mut query = tx.prepare_cached(sql)?;
-            for &id in ids {
-                if !query.exists([id])? {
-                    refuse!("{message}");
+        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+            let require = |sql, ids: &[i64], message: &str| -> Result<()> {
+                let mut query = tx.prepare_cached(sql)?;
+                for &id in ids {
+                    if !query.exists([id])? {
+                        refuse!("{message}");
+                    }
+                }
+                Ok(())
+            };
+            require("SELECT 1 FROM node WHERE id = ?1", node_ids, "有节点已被删除，刷新后重试")?;
+            if bind {
+                require("SELECT 1 FROM ping_task WHERE id = ?1", task_ids, TASK_REMOVED)?;
+            }
+            let mut affected = 0;
+            {
+                let mut statement = tx.prepare_cached(if bind { LINK } else { UNLINK })?;
+                for &node in node_ids {
+                    for &task in task_ids {
+                        affected += statement.execute([task, node])?;
+                    }
+                    if bind {
+                        Self::check_node_probe_cap(tx, Some(node))?;
+                    }
                 }
             }
-            Ok(())
-        };
-        require("SELECT 1 FROM node WHERE id = ?1", node_ids, "有节点已被删除，刷新后重试")?;
-        if bind {
-            require("SELECT 1 FROM ping_task WHERE id = ?1", task_ids, TASK_REMOVED)?;
-        }
-        let mut affected = 0;
-        {
-            let mut statement = tx.prepare_cached(if bind { LINK } else { UNLINK })?;
-            for &node in node_ids {
-                for &task in task_ids {
-                    affected += statement.execute([task, node])?;
-                }
-                if bind {
-                    Self::check_node_probe_cap(&tx, Some(node))?;
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(affected)
+            Ok(affected)
+        })
     }
 
     pub fn delete_ping_task(&self, id: i64) -> Result<()> {

@@ -11,15 +11,17 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::Path;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::api::{answer, err, BodyResult, Shared};
+use crate::api::{reply, answer, err, BodyResult, Shared};
 use crate::auth::Admin;
 use crate::db::{DomainWatchCheckResult, DomainWatchInput, DomainWatchRow, Node, ProbeDiagSummary};
 
@@ -707,7 +709,7 @@ fn default_alert_days() -> i64 {
     14
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct DomainWatchBody {
     pub name: String,
     pub domain: String,
@@ -759,10 +761,7 @@ fn validate_domain_watch_body(b: DomainWatchBody) -> Result<DomainWatchInput, Re
 }
 
 pub async fn list_domain_watches(Admin(app): Admin) -> Response {
-    match app.db.domain_watches() {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => err(e),
-    }
+    reply::json(app.db.domain_watches())
 }
 
 pub async fn save_domain_watch(
@@ -794,7 +793,7 @@ pub async fn save_domain_watch(
     });
     match row {
         Some(r) => Json(r).into_response(),
-        None => Json(serde_json::json!({ "id": id, "ok": true })).into_response(),
+        None => reply::record(id),
     }
 }
 
@@ -808,10 +807,7 @@ pub async fn check_domain_watch_now(Admin(app): Admin, Path(id): Path<i64>) -> R
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return err(e),
     };
-    match check_and_record_watch(&app, &w).await {
-        Ok(updated) => Json(updated).into_response(),
-        Err(e) => err(e),
-    }
+    reply::json(check_and_record_watch(&app, &w).await)
 }
 
 pub async fn check_node_rbl_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {

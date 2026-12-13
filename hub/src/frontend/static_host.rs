@@ -1,7 +1,7 @@
 //! HTTP asset delivery, ETag revalidation, icon stamping, and CSP sandboxing.
 
+use std::borrow::Cow;
 use std::io::Read;
-use std::path::Path;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use rust_embed::RustEmbed;
 use sha2::{Digest, Sha256};
 
-use super::theme_pkg::{external_theme_dist, file_inside_exists, read_inside};
+use super::theme_pkg::{external_theme_dist, ThemeDir};
 use crate::api::answer;
 use crate::{App, Shared};
 
@@ -38,24 +38,7 @@ mod packed {
     include!(concat!(env!("OUT_DIR"), "/packed.rs"));
 }
 
-const SANDBOX_SHIM: &str = concat!(
-    "<script>(function(){",
-    "function m(){var s=Object.create(null);return{",
-    "getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null},",
-    "setItem:function(k,v){s[String(k)]=String(v)},",
-    "removeItem:function(k){delete s[k]},",
-    "clear:function(){s=Object.create(null)},",
-    "key:function(i){var a=Object.keys(s);return i>=0&&i<a.length?a[i]:null},",
-    "get length(){return Object.keys(s).length}};}",
-    "[\"localStorage\",\"sessionStorage\"].forEach(function(n){",
-    "try{var x=window[n];x.getItem(\"_\")}catch(_){",
-    "try{Object.defineProperty(window,n,{value:m(),configurable:true})}catch(_){}}});",
-    "[\"pushState\",\"replaceState\"].forEach(function(k){",
-    "var f=history[k];if(typeof f===\"function\")history[k]=function(a,b,u){",
-    "try{return f.apply(this,arguments)}catch(_){",
-    "if(u!=null){var h=String(u);if(h.charAt(0)===\"#\")try{location.hash=h}catch(_){}}}}});",
-    "})();</script>",
-);
+const SANDBOX_SHIM: &str = concat!("<script>", include_str!("sandbox.js"), "</script>");
 
 const CSP_SANDBOX_DOC: &str = "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'";
 const CSP_SANDBOX_SUB: &str = "sandbox; frame-ancestors 'none'";
@@ -155,41 +138,29 @@ fn extract_host_domain(headers: &HeaderMap) -> Option<String> {
 }
 
 fn insert_after_head_tag(html: Vec<u8>, snippet: &str, script_fallback: bool) -> Vec<u8> {
-    let text = match String::from_utf8(html) {
+    let mut text = match String::from_utf8(html) {
         Ok(s) => s,
         Err(err) => return err.into_bytes(),
     };
-    let lower = text.to_ascii_lowercase();
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find("<head") {
-        let start = pos + found;
-        let next = lower.as_bytes().get(start + 5).copied();
-        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
-            if let Some(end_off) = lower[start + 5..].find('>') {
-                let idx = start + 5 + end_off + 1;
-                let mut out = String::with_capacity(text.len() + snippet.len());
-                out.push_str(&text[..idx]);
-                out.push_str(snippet);
-                out.push_str(&text[idx..]);
-                return out.into_bytes();
-            }
+    // Only inspect possible tag starts. Keep the original UTF-8 bytes and
+    // remember the first script in case the document has no usable head.
+    let mut fallback = (!script_fallback).then_some(0);
+    let head = text.match_indices('<').find_map(|(idx, _)| {
+        let tail = &text.as_bytes()[idx..];
+        if fallback.is_none() && tail.get(..7).is_some_and(|s| s.eq_ignore_ascii_case(b"<script")) {
+            fallback = Some(idx);
         }
-        pos = start + 5;
+        if tail.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"<head"))
+            && matches!(tail.get(5).copied(), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return tail.iter().position(|&b| b == b'>').map(|end| idx + end + 1);
+        }
+        None
+    });
+    if let Some(idx) = head.or(fallback) {
+        text.insert_str(idx, snippet);
     }
-    if script_fallback {
-        let Some(idx) = lower.find("<script") else {
-            return text.into_bytes();
-        };
-        let mut out = String::with_capacity(text.len() + snippet.len());
-        out.push_str(&text[..idx]);
-        out.push_str(snippet);
-        out.push_str(&text[idx..]);
-        return out.into_bytes();
-    }
-    let mut out = String::with_capacity(snippet.len() + text.len());
-    out.push_str(snippet);
-    out.push_str(&text);
-    out.into_bytes()
+    text.into_bytes()
 }
 
 fn attach_status_slug(slug: &str, html: Vec<u8>) -> Vec<u8> {
@@ -203,37 +174,32 @@ fn attach_status_slug(slug: &str, html: Vec<u8>) -> Vec<u8> {
     insert_after_head_tag(html, &tag, false)
 }
 
-fn apply_trusted_headers(mut res: Response, cors: bool) -> Response {
-    let hdrs = res.headers_mut();
-    hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    hdrs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if !hdrs.contains_key(header::CONTENT_SECURITY_POLICY) {
-        hdrs.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CSP_TRUSTED),
-        );
-    }
-    if cors {
-        hdrs.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
-    }
-    res
+enum AssetPolicy {
+    Admin,
+    Public,
+    Sandbox { document: bool },
+    Icon,
 }
 
-fn apply_sandbox_headers(mut res: Response, is_doc: bool) -> Response {
+fn asset_headers(mut res: Response, policy: AssetPolicy) -> Response {
     let hdrs = res.headers_mut();
     hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     hdrs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    hdrs.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    hdrs.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(if is_doc { CSP_SANDBOX_DOC } else { CSP_SANDBOX_SUB }),
-    );
+    if !matches!(policy, AssetPolicy::Admin) {
+        hdrs.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    let csp = match policy {
+        AssetPolicy::Sandbox { document: true } => CSP_SANDBOX_DOC,
+        AssetPolicy::Sandbox { document: false } => CSP_SANDBOX_SUB,
+        AssetPolicy::Icon => CSP_ICON,
+        AssetPolicy::Admin | AssetPolicy::Public => {
+            if hdrs.contains_key(header::CONTENT_SECURITY_POLICY) {
+                return res;
+            }
+            CSP_TRUSTED
+        }
+    };
+    hdrs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
     res
 }
 
@@ -263,13 +229,20 @@ fn render_manifest(app: &App) -> Response {
         doc.to_string(),
     )
         .into_response();
-    apply_trusted_headers(res, true)
+    asset_headers(res, AssetPolicy::Public)
+}
+
+fn embedded_bytes(bytes: Cow<'static, [u8]>) -> Bytes {
+    match bytes {
+        Cow::Borrowed(raw) => Bytes::from_static(raw),
+        Cow::Owned(raw) => Bytes::from(raw),
+    }
 }
 
 fn render_service_worker() -> Response {
     let script = ThemeBundle::get("sw.js")
-        .map(|f| f.data.into_owned())
-        .unwrap_or_else(|| FALLBACK_SW.as_bytes().to_vec());
+        .map(|f| embedded_bytes(f.data))
+        .unwrap_or_else(|| Bytes::from_static(FALLBACK_SW.as_bytes()));
     let res = (
         [
             (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
@@ -279,7 +252,7 @@ fn render_service_worker() -> Response {
         script,
     )
         .into_response();
-    apply_trusted_headers(res, true)
+    asset_headers(res, AssetPolicy::Public)
 }
 
 fn route_request(
@@ -319,7 +292,7 @@ fn route_request(
             Some(q) => format!("/admin/nodes?{q}"),
             None => "/admin/nodes".to_owned(),
         };
-        return apply_trusted_headers(Redirect::to(&dest).into_response(), false);
+        return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Admin);
     }
     if let Some(sub) = path.strip_prefix("admin/") {
         let res = serve_embedded::<AdminBundle>(
@@ -330,53 +303,33 @@ fn route_request(
             req_headers,
             rewrite,
         );
-        return apply_trusted_headers(res, false);
+        return asset_headers(res, AssetPolicy::Admin);
     }
 
-    if (path == "s" || path.starts_with("s/")) && !path.contains('.') {
+    let builtin = |requested: &str, rewrite: HtmlRewriter| {
         let res = serve_embedded::<ThemeBundle>(
-            "index.html",
+            requested,
             "默认主题没有构建，在 web-theme/ 下运行 npm run build",
             if_none_match,
             packed::THEME,
             req_headers,
             rewrite,
         );
-        return apply_trusted_headers(res, true);
+        asset_headers(res, AssetPolicy::Public)
+    };
+    if (path == "s" || path.starts_with("s/")) && !path.contains('.') {
+        return builtin("index.html", rewrite);
     }
-
     if let Some(sp) = extract_host_domain(req_headers)
         .and_then(|h| app.db.status_page_by_domain(&h).ok().flatten())
     {
-        let slug = sp.slug;
-        let slug_writer = |html: Vec<u8>| attach_status_slug(&slug, rewrite(html));
-        let res = serve_embedded::<ThemeBundle>(
-            path,
-            "默认主题没有构建，在 web-theme/ 下运行 npm run build",
-            if_none_match,
-            packed::THEME,
-            req_headers,
-            &slug_writer,
-        );
-        return apply_trusted_headers(res, true);
+        return builtin(path, &|html| attach_status_slug(&sp.slug, rewrite(html)));
     }
 
     let selected = app.db.get("theme").unwrap_or_default();
-    if let Some(dist_dir) = external_theme_dist(&app.themes, &selected) {
-        if let Some(res) = serve_disk_theme(&dist_dir, path, if_none_match, req_headers, rewrite) {
-            return res;
-        }
-    }
-
-    let res = serve_embedded::<ThemeBundle>(
-        path,
-        "默认主题没有构建，在 web-theme/ 下运行 npm run build",
-        if_none_match,
-        packed::THEME,
-        req_headers,
-        rewrite,
-    );
-    apply_trusted_headers(res, true)
+    external_theme_dist(&app.themes, &selected)
+        .and_then(|dir| serve_disk_theme(&dir, path, if_none_match, req_headers, rewrite))
+        .unwrap_or_else(|| builtin(path, rewrite))
 }
 
 fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
@@ -403,13 +356,8 @@ fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
 
 fn icon_response(path: &str, mime: &'static str, data: Vec<u8>, known: Option<&str>) -> Response {
     let mut res = build_file_response(path, data, known);
-    let hdrs = res.headers_mut();
-    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    hdrs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    hdrs.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    hdrs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP_ICON));
-    res
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    asset_headers(res, AssetPolicy::Icon)
 }
 
 fn is_hashed_asset(path: &str) -> bool {
@@ -417,8 +365,9 @@ fn is_hashed_asset(path: &str) -> bool {
 }
 
 fn is_html_doc(path: &str) -> bool {
-    let lc = path.to_ascii_lowercase();
-    lc == "index.html" || lc.ends_with(".html") || lc.ends_with(".htm")
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+    })
 }
 
 fn serve_embedded<B: RustEmbed>(
@@ -433,18 +382,22 @@ fn serve_embedded<B: RustEmbed>(
     if let Some(res) = serve_precompressed(table, path, req_headers) {
         return res;
     }
-    if let Some(file) = B::get(path) {
-        let bytes = file.data.into_owned();
-        let body = if path == "index.html" { rewrite(bytes) } else { bytes };
-        return build_file_response(path, body, known);
-    }
-    if is_hashed_asset(path) {
-        return answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}"));
-    }
-    match B::get("index.html") {
-        Some(idx) => build_file_response("index.html", rewrite(idx.data.into_owned()), known),
-        None => answer(StatusCode::NOT_FOUND, missing_msg),
-    }
+    let (path, file) = match B::get(path) {
+        Some(file) => (path, file),
+        None if is_hashed_asset(path) => {
+            return answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}"));
+        }
+        None => match B::get("index.html") {
+            Some(index) => ("index.html", index),
+            None => return answer(StatusCode::NOT_FOUND, missing_msg),
+        },
+    };
+    let body = if path == "index.html" {
+        Bytes::from(rewrite(file.data.into_owned()))
+    } else {
+        embedded_bytes(file.data)
+    };
+    build_file_response(path, body, known)
 }
 
 fn serve_precompressed(
@@ -467,17 +420,22 @@ fn serve_precompressed(
             (Bytes::from(inflated), None)
         }
     };
+    Some(negotiated_response(path, payload, enc))
+}
+
+// Identity also varies by Accept-Encoding when the resource has a sidecar.
+fn negotiated_response(path: &str, payload: impl Into<Bytes>, encoding: Option<&'static str>) -> Response {
     let mut res = build_file_response(path, payload, None);
     let hdrs = res.headers_mut();
-    if let Some(coding) = enc {
+    if let Some(coding) = encoding {
         hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
     }
     hdrs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    Some(res)
+    res
 }
 
 fn serve_disk_theme(
-    dist: &Path,
+    dist: &ThemeDir,
     requested: &str,
     known: Option<&str>,
     req_headers: &HeaderMap,
@@ -485,51 +443,33 @@ fn serve_disk_theme(
 ) -> Option<Response> {
     let path = if requested.is_empty() { "index.html" } else { requested };
     if is_hashed_asset(path) && !path.ends_with(".gz") {
-        if !file_inside_exists(dist, path) {
-            return None;
-        }
-        let gz_rel = format!("{path}.gz");
-        if crate::api::accepts(req_headers, "gzip") {
-            if let Some(gz_bytes) = read_inside(dist, &gz_rel) {
-                let mut res = build_file_response(path, gz_bytes, None);
-                res.headers_mut()
-                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                res.headers_mut()
-                    .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-                return Some(apply_sandbox_headers(res, false));
-            }
-        }
-        let raw = read_inside(dist, path)?;
-        let mut res = build_file_response(path, raw, known);
-        if file_inside_exists(dist, &gz_rel) {
-            res.headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-        }
-        return Some(apply_sandbox_headers(res, false));
-    }
-
-    if let Some(raw) = read_inside(dist, path) {
-        let html = is_html_doc(path);
-        let body = if path == "index.html" {
-            insert_after_head_tag(rewrite(raw), SANDBOX_SHIM, true)
-        } else if html {
-            insert_after_head_tag(raw, SANDBOX_SHIM, true)
-        } else {
-            raw
+        // A sidecar never stands in for a missing or out-of-root original.
+        let raw = dist.file(path)?;
+        let sidecar = dist.file(&format!("{path}.gz"));
+        let gzip = sidecar.as_ref()
+            .filter(|_| crate::api::accepts(req_headers, "gzip"))
+            .and_then(|file| std::fs::read(file).ok());
+        let res = match gzip {
+            Some(data) => negotiated_response(path, data, Some("gzip")),
+            None if sidecar.is_some() => negotiated_response(path, std::fs::read(raw).ok()?, None),
+            None => build_file_response(path, std::fs::read(raw).ok()?, known),
         };
-        return Some(apply_sandbox_headers(build_file_response(path, body, known), html));
+        return Some(asset_headers(res, AssetPolicy::Sandbox { document: false }));
     }
 
-    if is_hashed_asset(path) || ICON_MAP.iter().any(|&(icon, _)| icon == path) {
-        return None;
-    }
-
-    let index_bytes = read_inside(dist, "index.html")?;
-    let body = insert_after_head_tag(rewrite(index_bytes), SANDBOX_SHIM, true);
-    Some(apply_sandbox_headers(
-        build_file_response("index.html", body, known),
-        true,
-    ))
+    let (path, raw) = match dist.read(path) {
+        Some(raw) => (path, raw),
+        None if is_hashed_asset(path) || ICON_MAP.iter().any(|&(icon, _)| icon == path) => return None,
+        None => ("index.html", dist.read("index.html")?),
+    };
+    let document = is_html_doc(path);
+    let body = if document {
+        let html = if path == "index.html" { rewrite(raw) } else { raw };
+        insert_after_head_tag(html, SANDBOX_SHIM, true)
+    } else {
+        raw
+    };
+    Some(asset_headers(build_file_response(path, body, known), AssetPolicy::Sandbox { document }))
 }
 
 fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
@@ -545,8 +485,8 @@ fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) 
         )
             .into_response();
     }
-    let digest = hex::encode(Sha256::digest(&body));
-    let etag = format!("\"{}\"", &digest[..32]);
+    let digest = Sha256::digest(&body);
+    let etag = format!("\"{}\"", hex::encode(&digest[..16]));
     let hdrs = [
         (header::CONTENT_TYPE, mime.as_ref()),
         (header::CACHE_CONTROL, "no-cache"),
@@ -564,6 +504,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use crate::frontend::fixture::Package;
     use crate::frontend::theme_pkg::{install, themes};
 
     fn run_sync<F: std::future::Future>(fut: F) -> F::Output {
@@ -621,21 +562,15 @@ mod tests {
         let html = b"<!doctype html><html><head><title>Aurora</title></head><body>ok</body></html>";
         let js = b"console.log('aurora theme bundle');".repeat(32);
 
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
+        let mut archive = Package::new();
         for (name, bytes) in [
             ("theme.json", manifest.as_bytes()),
             ("dist/index.html", &html[..]),
             ("dist/assets/app-123.js", &js[..]),
         ] {
-            let mut hdr = tar::Header::new_gnu();
-            hdr.set_size(bytes.len() as u64);
-            hdr.set_mode(0o644);
-            builder.append_data(&mut hdr, name, bytes).unwrap();
+            archive.file(name, bytes, 0o644);
         }
-        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let archive = archive.finish();
         install(&base, &archive[..], None).unwrap();
         assert!(base.join("aurora/dist/assets/app-123.js.gz").is_file());
 

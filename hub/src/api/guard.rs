@@ -68,11 +68,11 @@ impl FromRequestParts<Shared> for Admin {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
-        match session_user(state, &parts.headers) {
-            Some(meta) if meta.role == "admin" => Ok(Self(state.clone())),
-            Some(_) => Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）")),
-            None => Err(answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")),
+        let ViewerUser(session) = ViewerUser::from_request_parts(parts, state).await?;
+        if session.role != "admin" {
+            return Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）"));
         }
+        Ok(Self(state.clone()))
     }
 }
 
@@ -83,11 +83,11 @@ impl FromRequestParts<Shared> for OperatorUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
-        match session_user(state, &parts.headers) {
-            Some(meta) if matches!(meta.role.as_str(), "admin" | "operator") => Ok(Self(meta)),
-            Some(_) => Err(answer(StatusCode::FORBIDDEN, "只读账号无权执行此操作")),
-            None => Err(answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")),
+        let ViewerUser(session) = ViewerUser::from_request_parts(parts, state).await?;
+        if !matches!(session.role.as_str(), "admin" | "operator") {
+            return Err(answer(StatusCode::FORBIDDEN, "只读账号无权执行此操作"));
         }
+        Ok(Self(session))
     }
 }
 
@@ -217,9 +217,7 @@ pub(crate) fn no_such_node() -> Response {
     answer(StatusCode::NOT_FOUND, "节点不存在，可能已被删除")
 }
 
-pub(crate) fn saved(id: i64) -> Response {
-    Json(serde_json::json!({ "ok": true, "id": id })).into_response()
-}
+pub(crate) use super::reply::record as saved;
 
 pub(crate) fn updated(result: anyhow::Result<bool>, id: i64, missing: &str) -> Response {
     match result {
@@ -232,7 +230,7 @@ pub(crate) fn updated(result: anyhow::Result<bool>, id: i64, missing: &str) -> R
 /// Keep explicit resource-specific messages on endpoints that have them.
 pub(crate) fn changed(result: anyhow::Result<bool>, missing: Option<&str>) -> Response {
     match result {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(true) => super::reply::ok(),
         Ok(false) => match missing {
             Some(message) => answer(StatusCode::NOT_FOUND, message),
             None => StatusCode::NOT_FOUND.into_response(),

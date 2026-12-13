@@ -29,8 +29,9 @@ mod unix;
 pub use unix::Collector;
 
 pub use network::{is_public, Ifaces};
+pub use crate::sticky::Metrics;
 pub use schema::{
-    round2, round2_f64, ContainerInfo, DiskMount, Facts, GpuInfo, Metrics, PveInfo, RouteInfo,
+    round2, round2_f64, ContainerInfo, DiskMount, Facts, GpuInfo, PveInfo, RouteInfo,
     ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
@@ -46,6 +47,94 @@ const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum per-mount rows included in a single telemetry snapshot.
 const MAX_DISK_MOUNTS: usize = 16;
 
+impl Default for Collector {
+    fn default() -> Self {
+        Self::new(Ifaces::default())
+    }
+}
+
+/// Stable host attributes. Hostname and addresses are refreshed for each hello.
+struct HostInfo {
+    os: String,
+    kernel: String,
+    virt: String,
+    cpu_name: String,
+    cpu_cores: u32,
+}
+
+impl HostInfo {
+    fn facts(&self, (ipv4, ipv6): (String, String), hostname: String) -> Facts {
+        Facts {
+            hostname,
+            os: self.os.clone(),
+            kernel: self.kernel.clone(),
+            arch: std::env::consts::ARCH.into(),
+            virt: self.virt.clone(),
+            cpu_name: self.cpu_name.clone(),
+            cpu_cores: self.cpu_cores,
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            ipv4,
+            ipv6,
+        }
+    }
+}
+
+impl Metrics {
+    /// Use the native samplers' tuple order. Collectors fill platform-specific
+    /// fields on top; unsupported probes stay absent on the wire.
+    fn from_host(
+        ifaces: &Ifaces,
+        (mem_total, mem_used, mem_cached): (u64, u64, Option<u64>),
+        (swap_total, swap_used): (u64, u64),
+        (disk_total, disk_used, disks): (u64, u64, Vec<DiskMount>),
+        (boot_id, net_rx_total, net_tx_total, net_rx, net_tx): (String, u64, u64, u64, u64),
+        (tcp, udp): (u32, u32),
+    ) -> Self {
+        Self {
+            boot_id,
+            iface: ifaces.spec.clone(),
+            mem_total,
+            mem_used,
+            mem_cached,
+            swap_total,
+            swap_used,
+            disk_total,
+            disk_used,
+            disks,
+            net_rx_total,
+            net_tx_total,
+            net_rx,
+            net_tx,
+            tcp,
+            udp,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "freebsd", test))]
+struct CpuSample {
+    total: u64,
+    idle: u64,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "freebsd", test))]
+fn cpu_percent(previous: &mut Option<CpuSample>, sample: Option<CpuSample>) -> f32 {
+    let Some(now) = sample else {
+        return 0.0;
+    };
+    let percent = match previous.as_ref() {
+        Some(prev) if now.total > prev.total => {
+            let dt = (now.total - prev.total) as f32;
+            let di = now.idle.saturating_sub(prev.idle) as f32;
+            ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
+        }
+        _ => 0.0,
+    };
+    *previous = Some(now);
+    percent
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -55,60 +144,30 @@ mod tests {
     use super::network::valid_iface_name;
     use super::*;
 
-    fn empty_metrics() -> Metrics {
-        Metrics {
-            boot_id: String::new(),
-            iface: String::new(),
-            uptime: 0,
-            cpu: 0.0,
-            cpu_steal: None,
-            cpu_iowait: None,
-            load: [0.0; 3],
-            mem_total: 0,
-            mem_used: 0,
-            mem_cached: None,
-            swap_total: 0,
-            swap_used: 0,
-            disk_total: 0,
-            disk_used: 0,
-            disk_read: None,
-            disk_write: None,
-            disks: Vec::new(),
-            net_rx_total: 0,
-            net_tx_total: 0,
-            net_rx: 0,
-            net_tx: 0,
-            tcp: 0,
-            udp: 0,
-            procs: 0,
-            temp: None,
-            containers_running: None,
-            containers_total: None,
-            containers: Vec::new(),
-            gpus: Vec::new(),
-            smart: Vec::new(),
-            oom_kills: None,
-            routes: Vec::new(),
-            services: Vec::new(),
-            unlocks: Vec::new(),
-            pve: None,
-            ssh_failed: None,
-            ssh_status: None,
-            ups: None,
-            zfs: Vec::new(),
-        }
+    #[test]
+    fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
+        let mut previous = None;
+        let sample = |total, idle| Some(CpuSample { total, idle });
+        assert_eq!(cpu_percent(&mut previous, sample(100, 25)), 0.0);
+        assert_eq!(cpu_percent(&mut previous, None), 0.0);
+        assert_eq!(cpu_percent(&mut previous, sample(200, 50)), 75.0);
+        assert_eq!(cpu_percent(&mut previous, sample(10, 5)), 0.0);
+        assert_eq!(cpu_percent(&mut previous, sample(110, 55)), 50.0);
+        assert_eq!(cpu_percent(&mut previous, sample(210, 205)), 0.0);
     }
 
     #[test]
     fn metrics_json_rounds_floats_and_skips_absent_keys() {
-        let mut base = empty_metrics();
-        base.cpu = 1.995;
-        base.cpu_steal = Some(0.456);
-        base.cpu_iowait = Some(2.104);
-        base.load = [0.15, 0.12, 7.0];
-        base.mem_total = 1024;
-        base.mem_used = 512;
-        base.mem_cached = Some(256);
+        let mut base = Metrics {
+            cpu: 1.995,
+            cpu_steal: Some(0.456),
+            cpu_iowait: Some(2.104),
+            load: [0.15, 0.12, 7.0],
+            mem_total: 1024,
+            mem_used: 512,
+            mem_cached: Some(256),
+            ..Metrics::default()
+        };
 
         let serialized = serde_json::to_value(&base).unwrap().to_string();
         for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {

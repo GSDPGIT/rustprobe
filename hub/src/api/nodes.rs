@@ -4,16 +4,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{ConnectInfo, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
 
+use super::reply;
 use super::guard::{answer, bad, check_provisioning, fail, no_such_node, Admin, OperatorUser};
 use super::views::invalidate_snapshot;
 use crate::agent_ws;
@@ -223,7 +225,7 @@ pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
 pub async fn create_node(
     Admin(app): Admin,
     headers: HeaderMap,
-    body: Result<Json<Node>, JsonRejection>,
+    body: super::BodyResult<Node>,
 ) -> Response {
     if let Err(msg) = check_provisioning(&app, &headers) {
         return answer(StatusCode::FORBIDDEN, msg);
@@ -353,28 +355,20 @@ pub async fn close_register(Admin(app): Admin) -> Response {
     }
 }
 
+// Comparing to a minimal patch also denies newly introduced writable fields
+// to operators, including the explicit null form of expires_at.
 fn is_mute_only(patch: &NodePatch) -> bool {
-    matches!(
-        patch,
-        NodePatch {
-            mute_until: Some(_),
-            name: None, public: None, price: None, currency: None, billing_cycle: None,
-            expires_at: None, remark: None, public_remark: None, traffic_limit: None,
-            traffic_base: None, traffic_mode: None, traffic_reset_day: None,
-            traffic_reset_time: None, billing_timezone: None, notify: None,
-            country_pin: None, ipv4_pin: None, ipv6_pin: None, group: None,
-            watch_targets: None, probe_extra: None,
-        }
-    )
+    patch.mute_until.is_some()
+        && *patch == NodePatch { mute_until: patch.mute_until, ..NodePatch::default() }
 }
 
 pub async fn update_node_as(
     actor: OperatorUser,
     State(app): State<Shared>,
     Path(id): Path<i64>,
-    body: Result<Json<NodePatch>, JsonRejection>,
+    body: super::BodyResult<NodePatch>,
 ) -> Response {
-    let Ok(Json(mut patch)) = body else {
+    let Ok(Json(patch)) = body else {
         return bad("节点数据格式不对");
     };
     if actor.0.role != "admin" {
@@ -383,21 +377,7 @@ pub async fn update_node_as(
         }
         return operator_mute(&app, &actor, &[id], patch.mute_until, false);
     }
-    if let Some(msg) = patch_error(&mut patch) {
-        return bad(msg);
-    }
-    let notify_agent = patch.watch_targets.is_some() || patch.probe_extra.is_some();
-    match app.db.update_node(id, &patch) {
-        Ok(true) => {
-            if notify_agent {
-                agent_ws::push_node_config(&app, &[id]);
-            }
-            invalidate_snapshot(&app);
-            Json(json!({ "ok": true })).into_response()
-        }
-        Ok(false) => no_such_node(),
-        Err(err) => fail(err),
-    }
+    save_patch(&app, &[id], patch, PatchReply::Single)
 }
 
 const MISSING_BATCH_NODE: &str = "有节点已被删除，没有做任何修改；刷新后重新选择";
@@ -441,7 +421,13 @@ fn normalize_selection(ids: &mut Vec<i64>) -> bool {
     !ids.is_empty()
 }
 
-fn save_batch_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, reply: serde_json::Value) -> Response {
+enum PatchReply {
+    Single,
+    Updated,
+    Affected,
+}
+
+fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchReply) -> Response {
     if let Some(msg) = patch_error(&mut patch) {
         return bad(msg);
     }
@@ -451,8 +437,13 @@ fn save_batch_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, reply: serd
                 agent_ws::push_node_config(app, ids);
             }
             invalidate_snapshot(app);
-            Json(reply).into_response()
+            match format {
+                PatchReply::Single => reply::ok(),
+                PatchReply::Updated => Json(json!({ "updated": ids.len() })).into_response(),
+                PatchReply::Affected => Json(json!({ "ok": true, "affected": ids.len() })).into_response(),
+            }
         }
+        Ok(false) if matches!(format, PatchReply::Single) => no_such_node(),
         Ok(false) => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
         Err(err) => fail(err),
     }
@@ -474,7 +465,7 @@ pub struct NodeBatch {
 
 pub async fn update_nodes(
     Admin(app): Admin,
-    body: Result<Json<NodeBatch>, JsonRejection>,
+    body: super::BodyResult<NodeBatch>,
 ) -> Response {
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
         return bad("批量修改只支持分组和通知");
@@ -487,7 +478,7 @@ pub async fn update_nodes(
         notify: patch.notify,
         ..Default::default()
     };
-    save_batch_patch(&app, &ids, changes, json!({ "updated": ids.len() }))
+    save_patch(&app, &ids, changes, PatchReply::Updated)
 }
 
 #[derive(Deserialize, Default)]
@@ -534,12 +525,17 @@ fn forget_nodes(app: &Shared, ids: &[i64]) {
     invalidate_snapshot(app);
 }
 
+async fn db_task<T: Send + 'static>(
+    app: &Shared,
+    work: impl FnOnce(&db::Db) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let state = app.clone();
+    tokio::task::spawn_blocking(move || work(&state.db)).await?
+}
+
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
-    let hub = app.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        hub.db.delete_nodes(&ids).map(|count| (ids, count))
-    }).await;
-    match res.map_err(anyhow::Error::from).and_then(|r| r) {
+    let deleted = db_task(&app, move |db| db.delete_nodes(&ids).map(|count| (ids, count))).await;
+    match deleted {
         Ok((ids, affected)) => {
             forget_nodes(&app, &ids);
             Json(json!({ "ok": true, "affected": affected })).into_response()
@@ -552,12 +548,7 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
     if ids.len() > 64 {
         return bad("单次最多同时重测 64 台节点");
     }
-    let hub_check = app.clone();
-    let present_ids = match tokio::task::spawn_blocking(move || hub_check.db.present_nodes(&ids))
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|r| r)
-    {
+    let present_ids = match db_task(&app, move |db| db.present_nodes(&ids)).await {
         Ok(list) if !list.is_empty() => list,
         Ok(_) => return answer(StatusCode::NOT_FOUND, "选中的节点不存在或已被删除"),
         Err(err) => return fail(err),
@@ -596,7 +587,7 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
 pub async fn batch_nodes_as(
     actor: OperatorUser,
     State(app): State<Shared>,
-    body: Result<Json<BatchActionRequest>, JsonRejection>,
+    body: super::BodyResult<BatchActionRequest>,
 ) -> Response {
     let Ok(Json(mut req)) = body else {
         return bad("批量操作请求格式不对");
@@ -622,9 +613,8 @@ pub async fn batch_nodes_as(
             if !normalize_selection(&mut task_ids) || task_ids.len() > 256 {
                 return bad("请选择 1 到 256 个探测任务");
             }
-            let (db_ids, hub) = (req.ids, app.clone());
-            let res = tokio::task::spawn_blocking(move || hub.db.batch_bind_ping_tasks(&db_ids, &task_ids, bind)).await;
-            return match res.map_err(anyhow::Error::from).and_then(|r| r) {
+            let changes = db_task(&app, move |db| db.batch_bind_ping_tasks(&req.ids, &task_ids, bind)).await;
+            return match changes {
                 Ok(affected) => {
                     agent_ws::push_ping_tasks(&app, None);
                     invalidate_snapshot(&app);
@@ -675,7 +665,7 @@ pub async fn batch_nodes_as(
         _ => return bad("不支持的批量操作"),
     };
 
-    save_batch_patch(&app, &req.ids, patch, json!({ "ok": true, "affected": req.ids.len() }))
+    save_patch(&app, &req.ids, patch, PatchReply::Affected)
 }
 
 #[derive(Deserialize)]
@@ -687,7 +677,7 @@ pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Respo
     match app.db.reorder_nodes(&order.ids) {
         Ok(()) => {
             invalidate_snapshot(&app);
-            Json(json!({ "ok": true })).into_response()
+            reply::ok()
         }
         Err(err) => fail(err),
     }
@@ -700,7 +690,7 @@ pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         Err(err) => return fail(err),
     }
     forget_nodes(&app, &[id]);
-    Json(json!({ "ok": true })).into_response()
+    reply::ok()
 }
 
 pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -742,7 +732,7 @@ pub async fn patch_traffic(
     match app.db.set_traffic(id, &patch) {
         Ok(true) => {
             invalidate_snapshot(&app);
-            Json(json!({ "ok": true })).into_response()
+            reply::ok()
         }
         Ok(false) => no_such_node(),
         Err(err) => fail(err),

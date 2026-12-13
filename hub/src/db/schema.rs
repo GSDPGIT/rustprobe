@@ -19,17 +19,17 @@ pub const ENCRYPTED_SETTINGS: [&str; 12] = [
     "backup_s3_secret_key", "backup_webdav_password", "backup_telegram_token", "backup_passphrase",
 ];
 
-/// Complete set of managed tables in the current schema.
-pub(super) const TABLES: [&str; 26] = [
+/// Minimum set required before migration of a v1 backup.
+pub(super) const V1_TABLES: [&str; 8] = [
     "setting", "node", "traffic", "metric", "ping_task", "ping_node", "ping_record", "session",
-    "metric_hour", "ping_hour", "notify_channel", "passkey", "alert_log", "status_page",
-    "incident", "api_key", "metric_chunk", "domain_watch", "push_monitor", "push_sample",
-    "panel_user", "status_subscriber", "ddns_rule", "webpush_sub", "webpush_subscription",
-    "agent_event",
 ];
 
+pub(super) fn managed_tables() -> impl Iterator<Item = &'static str> {
+    V1_TABLES.into_iter().chain(ADDED_TABLES)
+}
+
 /// Tables introduced after v1.0.0 so legacy backups missing them remain restorable.
-pub(super) const ADDED_TABLES: [&str; 18] = [
+const ADDED_TABLES: [&str; 18] = [
     "metric_hour", "ping_hour", "notify_channel", "passkey", "alert_log", "status_page",
     "incident", "api_key", "metric_chunk", "domain_watch", "push_monitor", "push_sample",
     "panel_user", "status_subscriber", "ddns_rule", "webpush_sub", "webpush_subscription",
@@ -846,7 +846,7 @@ mod tests {
         let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
 
-        for table in TABLES {
+        for table in managed_tables() {
             assert_eq!(
                 columns_of(&upgraded_conn, table).unwrap(),
                 columns_of(&fresh_conn, table).unwrap(),

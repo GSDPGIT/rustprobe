@@ -3,15 +3,18 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
 use super::uploads::{
     accept_chunk, ChunkOutcome, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
@@ -72,10 +75,12 @@ pub async fn versions(Admin(app): Admin) -> Json<Value> {
         cached
     } else {
         let (hub_repo, agent_repo) = (crate::hub_repo(), crate::agent_repo());
-        let (hub_ver, agent_ver) = tokio::join!(
-            fetch_latest_version(&app, &hub_repo),
-            fetch_latest_version(&app, &agent_repo),
-        );
+        let (hub_ver, agent_ver) = if hub_repo == agent_repo {
+            let latest = fetch_latest_version(&app, &hub_repo).await;
+            (latest.clone(), latest)
+        } else {
+            tokio::join!(fetch_latest_version(&app, &hub_repo), fetch_latest_version(&app, &agent_repo))
+        };
         let refreshed = crate::Releases {
             read_at: Utc::now().timestamp(),
             hub: hub_ver.unwrap_or_default(),
@@ -227,14 +232,11 @@ pub async fn upload_theme(
     })
     .await;
 
-    match installed.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(theme) => Json(json!({ "theme": theme })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("theme", installed.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r))
 }
 
 async fn run_theme_update(app: &App, short: &str) -> anyhow::Result<(bool, String)> {
-    let Some(installed) = crate::frontend::themes(app)?.into_iter().find(|t| t.short == short) else {
+    let Some(installed) = crate::frontend::installed_theme(app, short)? else {
         refuse!("没有这个主题");
     };
     let Some((owner, repo)) = parse_github_repo(&installed.url) else {
@@ -258,22 +260,15 @@ pub async fn update_theme(Admin(app): Admin, Path(short): Path<String>) -> Respo
 
 pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> Response {
     let raw = body.url.trim();
-    let full_url = if raw.starts_with("github.com/") {
-        format!("https://{raw}")
-    } else {
-        raw.to_owned()
-    };
-    let Some((owner, repo)) = parse_github_repo(&full_url) else {
+    let full_url = raw.starts_with("github.com/").then(|| format!("https://{raw}"));
+    let Some((owner, repo)) = parse_github_repo(full_url.as_deref().unwrap_or(raw)) else {
         return bad("填主题的 GitHub 仓库地址，形如 https://github.com/作者/仓库");
     };
     let release = match resolve_theme_release(&app, owner, repo).await {
         Ok(rel) => rel,
         Err(err) => return fail(err),
     };
-    match download_and_install_theme(&app, owner, repo, &release, None).await {
-        Ok(theme) => Json(json!({ "theme": theme })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("theme", download_and_install_theme(&app, owner, repo, &release, None).await)
 }
 
 pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
@@ -338,13 +333,5 @@ pub async fn save_theme_config(
 }
 
 pub async fn themes(Admin(app): Admin) -> Response {
-    match crate::frontend::themes(&app) {
-        Ok(mut list) => {
-            for item in &mut list {
-                item.preview = crate::frontend::preview(&app.themes, &item.short).is_some();
-            }
-            Json(json!({ "themes": list })).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    reply::field("themes", crate::frontend::themes(&app))
 }

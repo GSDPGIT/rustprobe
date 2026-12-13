@@ -4,10 +4,12 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
 use chrono::Utc;
@@ -18,7 +20,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde::Deserialize;
 
-use crate::api::{answer, err, BodyResult, Shared};
+use crate::api::{reply, answer, err, BodyResult, Shared};
 use crate::auth::{self, Admin};
 use crate::db::{Db, WebPushSubRow};
 
@@ -411,10 +413,7 @@ pub async fn subscribe(
             session.as_deref(),
         ),
     };
-    match result {
-        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
-        Err(e) => err(e),
-    }
+    result.map_or_else(crate::api::fail, reply::record)
 }
 
 #[derive(Deserialize)]
@@ -453,10 +452,7 @@ pub async fn subscription(
     } else {
         app.db.webpush_subscription_active(&scope, &req.endpoint, session.as_deref(), &auth)
     };
-    match result {
-        Ok(active) => Json(serde_json::json!({ "active": active })).into_response(),
-        Err(e) => err(e),
-    }
+    reply::field("active", result)
 }
 
 pub async fn test_webpush(Admin(app): Admin) -> Response {

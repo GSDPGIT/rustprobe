@@ -6,6 +6,7 @@ mod live_ws;
 mod nodes;
 mod probes;
 mod push;
+pub(crate) mod reply;
 mod settings;
 mod status;
 mod themes;

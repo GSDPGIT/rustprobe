@@ -55,39 +55,30 @@ impl Db {
     pub(crate) fn create_status_page_in(tx: &Transaction<'_>, input: &StatusPageInput) -> Result<i64> {
         let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         let domain = input.custom_domain.trim().to_ascii_lowercase();
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM status_page", [], |r| r.get(0))?;
-        if count >= Self::MAX_STATUS_PAGES {
-            refuse!("状态页最多创建 {} 个", Self::MAX_STATUS_PAGES);
-        }
-        if !domain.is_empty() {
-            let taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM status_page WHERE custom_domain = ?1)",
-                [&domain],
-                |r| r.get(0),
-            )?;
-            if taken {
-                refuse!("该自定义域名已被其他状态页绑定");
-            }
-        }
+        super::check_capacity(tx, "status_page", Self::MAX_STATUS_PAGES, |cap| format!("状态页最多创建 {cap} 个"))?;
+        Self::ensure_domain_available(tx, &domain, None)?;
         let id = next_id(tx, "status_page")?;
         tx.execute(
             "INSERT INTO status_page (id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix, custom_domain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, Utc::now().timestamp()],
         )
-        .map_err(|err| match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown("该状态页路径 slug 已被占用".to_owned())),
-            _ => err.into(),
-        })?;
+        .map_err(super::constraint("该状态页路径 slug 已被占用"))?;
         Ok(id)
     }
 
     pub fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ok = Self::update_status_page_in(&tx, id, input)?;
-        tx.commit()?;
-        Ok(ok)
+        self.write(TransactionBehavior::Immediate, |tx| Self::update_status_page_in(tx, id, input))
+    }
+
+    fn ensure_domain_available(conn: &Connection, domain: &str, owner: Option<i64>) -> Result<()> {
+        if !domain.is_empty() {
+            let sql = "SELECT 1 FROM status_page WHERE custom_domain = ?1 AND (?2 IS NULL OR id <> ?2)";
+            if conn.prepare_cached(sql)?.exists(params![domain, owner])? {
+                refuse!("该自定义域名已被其他状态页绑定");
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn update_status_page_in(tx: &Connection, id: i64, input: &StatusPageInput) -> Result<bool> {
@@ -98,26 +89,14 @@ impl Db {
         else {
             return Ok(false);
         };
-        if !domain.is_empty() {
-            let taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM status_page WHERE custom_domain = ?1 AND id <> ?2)",
-                params![&domain, id],
-                |r| r.get(0),
-            )?;
-            if taken {
-                refuse!("该自定义域名已被其他状态页绑定");
-            }
-        }
+        Self::ensure_domain_available(tx, &domain, Some(id))?;
         let changed = tx
             .execute(
                 "UPDATE status_page SET slug = ?2, title = ?3, subtitle = ?4, logo_url = ?5, groups = COALESCE(?6, groups), \
                  node_ids = COALESCE(?7, node_ids), show_hardware = ?8, show_matrix = ?9, custom_domain = ?10 WHERE id = ?1",
                 params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups, node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain],
             )
-            .map_err(|err| match err.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown("该状态页路径 slug 已被占用".to_owned())),
-                _ => err.into(),
-            })?;
+            .map_err(super::constraint("该状态页路径 slug 已被占用"))?;
         if prev_slug != input.slug {
             Self::purge_status_subscriptions(tx, &prev_slug)?;
         }
@@ -171,22 +150,22 @@ impl Db {
         let now = Utc::now().timestamp();
         let resolved_at = if input.status == "resolved" { now } else { 0 };
         let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM incident", [], |r| r.get(0))?;
-        if count >= Self::MAX_INCIDENTS {
+        self.create_record("incident", |tx| {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM incident", [], |r| r.get(0))?;
+            if count >= Self::MAX_INCIDENTS {
+                tx.execute(
+                    "DELETE FROM incident WHERE id NOT IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
+                    [Self::MAX_INCIDENTS - 1],
+                )?;
+            }
+            let id = next_id(tx, "incident")?;
             tx.execute(
-                "DELETE FROM incident WHERE id NOT IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
-                [Self::MAX_INCIDENTS - 1],
+                "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
             )?;
-        }
-        let id = next_id(&tx, "incident")?;
-        tx.execute(
-            "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
-        )?;
-        self.commit_issued(tx, "incident", id)
+            Ok(id)
+        })
     }
 
     pub fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
@@ -519,23 +498,22 @@ impl Db {
         session: Option<&str>,
         current_auth: &str,
     ) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT id, auth FROM webpush_subscription
-                 WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
-                params![scope, endpoint, session.unwrap_or_default()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, enc)) = found {
-            if crate::auth::constant_eq(self.keyring.open(&enc).as_bytes(), current_auth.as_bytes()) {
-                tx.execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
+        self.write(rusqlite::TransactionBehavior::Immediate, |tx| {
+            let found: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, auth FROM webpush_subscription
+                     WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
+                    params![scope, endpoint, session.unwrap_or_default()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, enc)) = found {
+                if crate::auth::constant_eq(self.keyring.open(&enc).as_bytes(), current_auth.as_bytes()) {
+                    tx.execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn delete_webpush_sub(&self, id: i64) -> Result<bool> {

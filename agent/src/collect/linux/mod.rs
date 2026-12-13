@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::linux_ext::ExtCollector;
-use super::{skip_iface, Facts, Ifaces, Metrics, NetRateTracker};
+use super::{skip_iface, Facts, HostInfo, Ifaces, Metrics, NetRateTracker};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -61,12 +61,8 @@ struct DiskIoState {
 pub struct Collector {
     ifaces: Ifaces,
     boot_uuid: String,
-    os_label: String,
-    kernel_release: String,
-    virt_label: String,
+    host: HostInfo,
     in_container: bool,
-    cpu_model: String,
-    cpu_cores: u32,
     temp_primary: Vec<PathBuf>,
     temp_secondary: Vec<PathBuf>,
     scratch: String,
@@ -78,12 +74,6 @@ pub struct Collector {
     disk_history: HashMap<String, DiskIoState>,
     phys_disk_cache: HashMap<String, bool>,
     ext: ExtCollector,
-}
-
-impl Default for Collector {
-    fn default() -> Self {
-        Self::new(Ifaces::default())
-    }
 }
 
 impl Collector {
@@ -116,12 +106,14 @@ impl Collector {
         Self {
             ifaces,
             boot_uuid,
-            os_label,
-            kernel_release,
-            virt_label,
+            host: HostInfo {
+                os: os_label,
+                kernel: kernel_release,
+                virt: virt_label,
+                cpu_name: cpu_model,
+                cpu_cores,
+            },
             in_container,
-            cpu_model,
-            cpu_cores,
             temp_primary,
             temp_secondary,
             scratch,
@@ -168,20 +160,10 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        let (ipv4, ipv6) = collect_host_addresses();
-        Facts {
-            hostname: read_trim("/proc/sys/kernel/hostname")
-                .unwrap_or_else(|| "unknown".to_string()),
-            os: self.os_label.clone(),
-            kernel: self.kernel_release.clone(),
-            arch: std::env::consts::ARCH.to_string(),
-            virt: self.virt_label.clone(),
-            cpu_name: self.cpu_model.clone(),
-            cpu_cores: self.cpu_cores,
-            agent_version: env!("CARGO_PKG_VERSION").to_string(),
-            ipv4,
-            ipv6,
-        }
+        self.host.facts(
+            collect_host_addresses(),
+            read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string()),
+        )
     }
 
     pub fn collect(&mut self) -> Metrics {
@@ -212,17 +194,17 @@ impl Collector {
             (mem_total, mem_used, cached_bytes) =
                 apply_cgroup_memory((mem_total, mem_used, cached_bytes), max_raw, cur_raw, stat_raw);
         }
-        let mem_cached = (mem_total > 0).then_some(cached_bytes);
-        let (swap_total, swap_used) = compute_swap_stats(&mem);
+        let memory = (mem_total, mem_used, (mem_total > 0).then_some(cached_bytes));
+        let swap = compute_swap_stats(&mem);
 
-        let (disk_total, disk_used, disks) = if read_into("/proc/self/mounts", &mut self.scratch) {
+        let disks = if read_into("/proc/self/mounts", &mut self.scratch) {
             scan_disks(&self.scratch, Path::new(SYS_BTRFS))
         } else {
             (0, 0, Vec::new())
         };
         let (disk_read, disk_write) = self.sample_disk_io(now);
-        let (boot_id, net_rx_total, net_tx_total, net_rx, net_tx) = self.sample_network(now);
-        let (tcp, udp) = read_socket_totals();
+        let network = self.sample_network(now);
+        let sockets = read_socket_totals();
         let (cpu, cpu_iowait, cpu_steal) = self.sample_cpu();
         let (containers_running, containers_total, containers, gpus, smart) = self.ext.sample(now);
         let oom_kills = if read_into("/proc/vmstat", &mut self.scratch) {
@@ -232,29 +214,13 @@ impl Collector {
         };
 
         Metrics {
-            boot_id,
-            iface: self.ifaces.spec.clone(),
             uptime: read_uptime_secs(),
             cpu,
             cpu_steal,
             cpu_iowait,
             load: read_loadavg(),
-            mem_total,
-            mem_used,
-            mem_cached,
-            swap_total,
-            swap_used,
-            disk_total,
-            disk_used,
             disk_read,
             disk_write,
-            disks,
-            net_rx_total,
-            net_tx_total,
-            net_rx,
-            net_tx,
-            tcp,
-            udp,
             procs: count_running_procs(),
             temp: sample_temperature(&self.temp_primary, &self.temp_secondary),
             containers_running,
@@ -263,14 +229,7 @@ impl Collector {
             gpus,
             smart,
             oom_kills,
-            routes: Vec::new(),
-            services: Vec::new(),
-            unlocks: Vec::new(),
-            pve: None,
-            ssh_failed: None,
-            ssh_status: None,
-            ups: None,
-            zfs: Vec::new(),
+            ..Metrics::from_host(&self.ifaces, memory, swap, disks, network, sockets)
         }
     }
 

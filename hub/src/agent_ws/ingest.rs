@@ -1022,6 +1022,23 @@ mod tests {
         App::for_test(Db::open(":memory:").unwrap())
     }
 
+    #[test]
+    fn bounded_reports_validate_discarded_items_and_preserve_clear_semantics() -> Result<()> {
+        let disk = json!({"mount": "/", "fs": "ext4", "used": 1, "total": 2});
+        let mut disks = vec![disk; MAX_DISKS + 1];
+        let report = Report::parse(&json!({"disks": disks}).to_string())?;
+        assert_eq!(report.disks().unwrap().len(), MAX_DISKS);
+        disks[MAX_DISKS]["used"] = json!("wrong type");
+        assert!(Report::parse(&json!({"disks": disks}).to_string()).is_err());
+
+        let cleared = Report::parse(r#"{"disks":[],"routes":[],"zfs":null}"#)?;
+        assert!(cleared.disks().unwrap().is_empty());
+        assert!(cleared.routes().is_none() && cleared.zfs().is_none());
+        assert!(Report::parse("{}")?.disks().is_none());
+        assert!(Report::parse(r#"{"disks":null}"#).is_err());
+        Ok(())
+    }
+
     fn add_node(app: &App) -> i64 {
         app.db
             .create_node(

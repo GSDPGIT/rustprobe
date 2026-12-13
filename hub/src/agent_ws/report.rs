@@ -127,9 +127,38 @@ fn de_ssh_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String
         .map(str::to_owned))
 }
 
+// Keep at most the contract limit in memory, while still type-checking
+// every element. A malformed tail invalidates the report just as before.
+struct Limited<T, const MAX: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Limited<T, MAX> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Items<T, const N: usize>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Items<T, N> {
+            type Value = Limited<T, N>;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
+                let mut retained = Vec::with_capacity(source.size_hint().unwrap_or_default().min(N));
+                while let Some(item) = source.next_element::<T>()? {
+                    if retained.len() < N {
+                        retained.push(item);
+                    }
+                }
+                Ok(Limited(retained))
+            }
+        }
+
+        de.deserialize_seq(Items::<T, MAX>(std::marker::PhantomData))
+    }
+}
+
 fn de_disks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<DiskMount>>, D::Error> {
-    let mut items = Vec::<DiskMount>::deserialize(d)?;
-    items.truncate(MAX_DISKS);
+    let Limited(mut items) = Limited::<DiskMount, MAX_DISKS>::deserialize(d)?;
     for entry in &mut items {
         entry.mount = crate::db::reported_text(&entry.mount, 256);
         entry.fs = crate::db::reported_text(&entry.fs, 64);
@@ -137,11 +166,8 @@ fn de_disks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<DiskMou
     Ok(Some(items))
 }
 
-fn de_containers<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<ContainerInfo>>, D::Error> {
-    let mut items = Vec::<ContainerInfo>::deserialize(d)?;
-    items.truncate(MAX_CONTAINERS);
+fn de_containers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ContainerInfo>>, D::Error> {
+    let Limited(mut items) = Limited::<ContainerInfo, MAX_CONTAINERS>::deserialize(d)?;
     for c in &mut items {
         c.name = crate::db::reported_text(&c.name, 128);
         c.image = crate::db::reported_text(&c.image, 256);
@@ -152,8 +178,7 @@ fn de_containers<'de, D: serde::Deserializer<'de>>(
 }
 
 fn de_gpus<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<GpuInfo>>, D::Error> {
-    let mut items = Vec::<GpuInfo>::deserialize(d)?;
-    items.truncate(MAX_GPUS);
+    let Limited(mut items) = Limited::<GpuInfo, MAX_GPUS>::deserialize(d)?;
     for g in &mut items {
         g.name = crate::db::reported_text(&g.name, 128);
         g.util = g.util.clamp(0.0, 100.0);
@@ -162,8 +187,7 @@ fn de_gpus<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<GpuInfo>
 }
 
 fn de_smart<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<SmartInfo>>, D::Error> {
-    let mut items = Vec::<SmartInfo>::deserialize(d)?;
-    items.truncate(MAX_SMART);
+    let Limited(mut items) = Limited::<SmartInfo, MAX_SMART>::deserialize(d)?;
     for s in &mut items {
         s.device = crate::db::reported_text(&s.device, 64);
         s.model = crate::db::reported_text(&s.model, 128);
@@ -173,8 +197,7 @@ fn de_smart<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<SmartIn
 }
 
 fn de_routes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<RouteInfo>>, D::Error> {
-    let mut items = Vec::<RouteInfo>::deserialize(d)?;
-    items.truncate(MAX_ROUTES);
+    let Limited(mut items) = Limited::<RouteInfo, MAX_ROUTES>::deserialize(d)?;
     for r in &mut items {
         r.carrier = crate::db::reported_text(&r.carrier, 16);
         r.detail = crate::db::reported_text(&r.detail, 128);
@@ -183,11 +206,8 @@ fn de_routes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<RouteI
     Ok((!items.is_empty()).then_some(items))
 }
 
-fn de_services<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<ServiceStatus>>, D::Error> {
-    let mut items = Vec::<ServiceStatus>::deserialize(d)?;
-    items.truncate(MAX_SERVICES);
+fn de_services<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ServiceStatus>>, D::Error> {
+    let Limited(mut items) = Limited::<ServiceStatus, MAX_SERVICES>::deserialize(d)?;
     for s in &mut items {
         s.detail = crate::db::reported_text(&s.detail, 128);
         s.kind = crate::db::reported_text(&s.kind, 16);
@@ -197,11 +217,8 @@ fn de_services<'de, D: serde::Deserializer<'de>>(
     Ok((!items.is_empty()).then_some(items))
 }
 
-fn de_unlocks<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<UnlockInfo>>, D::Error> {
-    let mut items = Vec::<UnlockInfo>::deserialize(d)?;
-    items.truncate(MAX_UNLOCKS);
+fn de_unlocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<UnlockInfo>>, D::Error> {
+    let Limited(mut items) = Limited::<UnlockInfo, MAX_UNLOCKS>::deserialize(d)?;
     for u in &mut items {
         u.region = crate::db::reported_text(&u.region, 16);
         u.service = crate::db::reported_text(&u.service, 32);
@@ -237,10 +254,9 @@ fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::
 }
 
 fn de_zfs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ZfsPool>>, D::Error> {
-    let Some(mut pools) = Option::<Vec<ZfsPool>>::deserialize(d)? else {
+    let Some(Limited(mut pools)) = Option::<Limited<ZfsPool, MAX_ZFS_POOLS>>::deserialize(d)? else {
         return Ok(None);
     };
-    pools.truncate(MAX_ZFS_POOLS);
     for pool in &mut pools {
         pool.name = crate::db::reported_text(&pool.name, 64);
         pool.health = crate::db::reported_text(&pool.health, 24);
@@ -250,7 +266,10 @@ fn de_zfs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ZfsPool>>
 }
 
 macro_rules! define_report {
-    ($($field:ident),* $(,)?) => {
+    (
+        views: { $($view:ident: $ty:ty => $borrow:ident,)+ }
+        numbers: [$($field:ident),+ $(,)?]
+    ) => {
         #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
         #[serde(default)]
         pub struct Report {
@@ -273,6 +292,20 @@ macro_rules! define_report {
         }
 
         impl Report {
+            $(
+                pub(crate) fn $view(&self) -> Option<&$ty> {
+                    self.$view.$borrow()
+                }
+            )+
+
+            pub(super) fn carries(&self, key: &str) -> bool {
+                match key {
+                    "boot_id" => self.boot_id.as_ref().is_some_and(|v| !v.is_null() && *v != ""),
+                    $(stringify!($view) => self.$view.is_some(),)+
+                    _ => self.figure(key).is_some(),
+                }
+            }
+
             pub(super) fn numeric_entries(&self) -> [(&'static str, &Option<Number>); [$(stringify!($field)),*].len()] {
                 [$((stringify!($field), &self.$field)),*]
             }
@@ -284,11 +317,28 @@ macro_rules! define_report {
     };
 }
 
-define_report!(
-    uptime, cpu, cpu_steal, cpu_iowait, mem_total, mem_used, mem_cached, swap_total, swap_used,
-    disk_total, disk_used, disk_read, disk_write, net_rx_total, net_tx_total, net_rx, net_tx,
-    tcp, udp, procs, temp, containers_running, containers_total, oom_kills, ssh_failed,
-);
+define_report! {
+    views: {
+        load: [Number; 3] => as_ref,
+        iface: str => as_deref,
+        disks: [DiskMount] => as_deref,
+        containers: [ContainerInfo] => as_deref,
+        gpus: [GpuInfo] => as_deref,
+        smart: [SmartInfo] => as_deref,
+        routes: [RouteInfo] => as_deref,
+        services: [ServiceStatus] => as_deref,
+        unlocks: [UnlockInfo] => as_deref,
+        pve: PveInfo => as_ref,
+        ssh_status: str => as_deref,
+        ups: UpsInfo => as_ref,
+        zfs: [ZfsPool] => as_deref,
+    }
+    numbers: [
+        uptime, cpu, cpu_steal, cpu_iowait, mem_total, mem_used, mem_cached, swap_total, swap_used,
+        disk_total, disk_used, disk_read, disk_write, net_rx_total, net_tx_total, net_rx, net_tx,
+        tcp, udp, procs, temp, containers_running, containers_total, oom_kills, ssh_failed,
+    ]
+}
 
 impl Report {
     pub(super) fn parse(raw: &str) -> Result<Self> {
@@ -324,70 +374,11 @@ impl Report {
         })
     }
 
-    pub(crate) fn load(&self) -> Option<&[Number; 3]> {
-        self.load.as_ref()
-    }
-    pub(crate) fn iface(&self) -> Option<&str> {
-        self.iface.as_deref()
-    }
-    pub(crate) fn disks(&self) -> Option<&[DiskMount]> {
-        self.disks.as_deref()
-    }
-    pub(crate) fn containers(&self) -> Option<&[ContainerInfo]> {
-        self.containers.as_deref()
-    }
-    pub(crate) fn gpus(&self) -> Option<&[GpuInfo]> {
-        self.gpus.as_deref()
-    }
-    pub(crate) fn smart(&self) -> Option<&[SmartInfo]> {
-        self.smart.as_deref()
-    }
-    pub(crate) fn routes(&self) -> Option<&[RouteInfo]> {
-        self.routes.as_deref()
-    }
-    pub(crate) fn services(&self) -> Option<&[ServiceStatus]> {
-        self.services.as_deref()
-    }
-    pub(crate) fn unlocks(&self) -> Option<&[UnlockInfo]> {
-        self.unlocks.as_deref()
-    }
-    pub(crate) fn pve(&self) -> Option<&PveInfo> {
-        self.pve.as_ref()
-    }
-    pub(crate) fn ssh_status(&self) -> Option<&str> {
-        self.ssh_status.as_deref()
-    }
-    pub(crate) fn ups(&self) -> Option<&UpsInfo> {
-        self.ups.as_ref()
-    }
-    pub(crate) fn zfs(&self) -> Option<&[ZfsPool]> {
-        self.zfs.as_deref()
-    }
     pub(crate) fn boot_id_str(&self) -> Option<&str> {
         self.boot_id
             .as_ref()
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-    }
-
-    pub(super) fn carries(&self, key: &str) -> bool {
-        match key {
-            "boot_id" => self.boot_id.as_ref().is_some_and(|v| !v.is_null() && *v != ""),
-            "iface" => self.iface.is_some(),
-            "load" => self.load.is_some(),
-            "disks" => self.disks.is_some(),
-            "containers" => self.containers.is_some(),
-            "gpus" => self.gpus.is_some(),
-            "smart" => self.smart.is_some(),
-            "routes" => self.routes.is_some(),
-            "services" => self.services.is_some(),
-            "unlocks" => self.unlocks.is_some(),
-            "ssh_status" => self.ssh_status.is_some(),
-            "pve" => self.pve.is_some(),
-            "ups" => self.ups.is_some(),
-            "zfs" => self.zfs.is_some(),
-            _ => self.figure(key).is_some(),
-        }
     }
 
     pub(super) fn sync_sticky(&mut self, cache: &mut Self) {

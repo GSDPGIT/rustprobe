@@ -10,12 +10,13 @@ use std::{
 };
 
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio::runtime::RuntimeFlavor;
 
 use crate::{crypto::Keyring, recurring::Recurring, zone::Zone};
 
 pub(crate) use fleet::MuteResult;
+pub(crate) use models::defaults;
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -69,6 +70,31 @@ pub(crate) fn halted() -> bool {
 /// Extracts the underlying SQLite error code from anywhere in an `anyhow::Error` chain.
 pub fn error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
     err.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+}
+
+// Report a domain-specific message only for constraint failures. All other
+// database errors retain their original type for internal diagnostics.
+fn constraint(message: &'static str) -> impl FnOnce(rusqlite::Error) -> anyhow::Error {
+    move |error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation) => {
+            anyhow::Error::from(error).context(crate::Shown(message.to_owned()))
+        }
+        _ => error.into(),
+    }
+}
+
+fn check_capacity(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    limit: i64,
+    message: impl FnOnce(i64) -> String,
+) -> Result<()> {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let count: i64 = tx.prepare_cached(&sql)?.query_row([], |row| row.get(0))?;
+    if count >= limit {
+        refuse!("{}", message(limit));
+    }
+    Ok(())
 }
 
 /// Sanitizes untrusted agent-reported text by stripping control and HTML/attribute metacharacters.
@@ -314,6 +340,37 @@ impl Db {
         self.commit_issued(tx, table, id)
     }
 
+    // These inserts have no secondary cache to update after commit.
+    fn create_limited(
+        &self,
+        table: &'static str,
+        limit: i64,
+        message: impl FnOnce(i64) -> String,
+        insert: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<i64> {
+        self.create_record(table, |tx| {
+            check_capacity(tx, table, limit, message)?;
+            let allocated = schema::next_id(tx, table)?;
+            insert(tx, allocated)?;
+            Ok(allocated)
+        })
+    }
+
+    // The closure may return an error at any point; SQLite then rolls the
+    // entire change back. Leave conditional commits and cache publication to
+    // their callers, which must keep the writer guard until publication.
+    fn write<T>(
+        &self,
+        mode: TransactionBehavior,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.conn();
+        let transaction = guard.transaction_with_behavior(mode)?;
+        let value = operation(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+
     pub(crate) fn current(&self) -> MutexGuard<'_, Connection> {
         lock(&self.conn)
     }
@@ -372,32 +429,40 @@ impl Db {
     }
 
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
-        if self.readers.is_empty() {
+        let count = self.readers.len();
+        if count == 0 {
             return self.conn();
         }
+        if let Ok(pending) = self.conn.try_lock() {
+            self.settle(&pending);
+        }
+        const CHECKPOINT_AT: i64 = 4 << 20;
+        if !self.wal_path.is_empty() && file_bytes(&self.wal_path) > CHECKPOINT_AT {
+            if let Some(first) = self.checkpoint_readers() {
+                return first;
+            }
+        }
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % count;
+        let (before, after) = self.readers.split_at(start);
+        after.iter().chain(before)
+            .find_map(|slot| slot.try_lock().ok())
+            .unwrap_or_else(|| lock(&after[0]))
+    }
+
+    fn checkpoint_readers(&self) -> Option<MutexGuard<'_, Connection>> {
+        // Never wait for a reader while holding the writer. Use the first
+        // reader for the caller and only park the others during the checkpoint.
+        drop(self.conn.try_lock().ok()?);
+        let (head, rest) = self.readers.split_first()?;
+        let first = lock(head);
+        let _parked: Vec<_> = rest.iter().map(lock).collect();
         if let Ok(writer) = self.conn.try_lock() {
             self.settle(&writer);
+            let _ = writer.busy_timeout(Duration::ZERO);
+            let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let _ = writer.busy_timeout(Duration::from_secs(5));
         }
-        if !self.wal_path.is_empty() && file_bytes(&self.wal_path) > (4 << 20) && self.conn.try_lock().is_ok() {
-            let mut held: Vec<MutexGuard<'_, Connection>> = self.readers.iter().map(lock).collect();
-            if let Ok(writer) = self.conn.try_lock() {
-                self.settle(&writer);
-                let _ = writer.busy_timeout(Duration::ZERO);
-                let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-                let _ = writer.busy_timeout(Duration::from_secs(5));
-            }
-            let first = held.swap_remove(0);
-            drop(held);
-            return first;
-        }
-        let n = self.readers.len();
-        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % n;
-        for step in 0..n {
-            if let Ok(guard) = self.readers[(start + step) % n].try_lock() {
-                return guard;
-            }
-        }
-        lock(&self.readers[start])
+        Some(first)
     }
 
     pub(crate) fn reload_caches(&self, conn: &Connection) -> Result<()> {

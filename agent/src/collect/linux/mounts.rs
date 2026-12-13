@@ -7,13 +7,6 @@ use std::path::Path;
 
 use super::super::{DiskMount, MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES};
 
-const IGNORED_FSTYPES: &[&str] = &[
-    "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs",
-    "debugfs", "tracefs", "securityfs", "pstore", "bpf", "configfs", "fusectl", "binfmt_misc",
-    "autofs", "squashfs", "ramfs", "efivarfs", "nsfs", "overlay", "ecryptfs", "fuse", "rpc_pipefs",
-    "nfs", "nfs4", "cifs", "smb3", "ceph", "glusterfs", "9p",
-];
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VolumeStat {
     pub total: u64,
@@ -30,9 +23,45 @@ struct ZfsPoolAcc {
 }
 
 pub(super) fn is_ignored_fs(fs: &str) -> bool {
-    IGNORED_FSTYPES
-        .iter()
-        .any(|skip| fs == *skip || fs.strip_prefix(skip).is_some_and(|tail| tail.starts_with('.')))
+    // Subtypes such as fuse.sshfs follow their base filesystem, not a
+    // partial prefix (e.g. nfs4foo). Split at most once per mount.
+    let base = fs.split_once('.').map_or(fs, |(kind, _)| kind);
+    matches!(
+        base,
+        "tmpfs"
+            | "devtmpfs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "devpts"
+            | "mqueue"
+            | "hugetlbfs"
+            | "debugfs"
+            | "tracefs"
+            | "securityfs"
+            | "pstore"
+            | "bpf"
+            | "configfs"
+            | "fusectl"
+            | "binfmt_misc"
+            | "autofs"
+            | "squashfs"
+            | "ramfs"
+            | "efivarfs"
+            | "nsfs"
+            | "overlay"
+            | "ecryptfs"
+            | "fuse"
+            | "rpc_pipefs"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "ceph"
+            | "glusterfs"
+            | "9p"
+    )
 }
 
 pub(super) fn iter_mount_entries(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
