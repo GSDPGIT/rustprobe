@@ -1,51 +1,21 @@
 //! Passive heartbeat push monitors CRUD, public summaries, history, and check-in endpoint.
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser, HISTORY_GATE};
 use crate::db::PushMonitorInput;
 use crate::Shared;
 
-#[derive(Deserialize)]
-pub struct PushMonitorBody {
-    name: String,
-    #[serde(default)]
-    group_name: String,
-    #[serde(default = "default_interval")]
-    interval_secs: i64,
-    #[serde(default = "default_grace")]
-    grace_secs: i64,
-    #[serde(default = "default_enabled")]
-    notify: bool,
-    #[serde(default)]
-    public: bool,
-    node_id: Option<i64>,
-    #[serde(default)]
-    chain: String,
-    #[serde(default = "default_alert_streak")]
-    alert_after: i64,
-}
-
-fn default_interval() -> i64 {
-    300
-}
-fn default_grace() -> i64 {
-    60
-}
-fn default_enabled() -> bool {
-    true
-}
-fn default_alert_streak() -> i64 {
-    3
-}
-
-fn validate_push_monitor(raw: PushMonitorBody) -> Result<PushMonitorInput, Response> {
+fn validate_push_monitor(raw: PushMonitorInput) -> Result<PushMonitorInput, Response> {
     let name = raw.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err(bad("监控名称不能为空，最多 80 个字，不能含控制字符"));
@@ -58,22 +28,10 @@ fn validate_push_monitor(raw: PushMonitorBody) -> Result<PushMonitorInput, Respo
     if chain.chars().count() > 200 || chain.chars().any(char::is_control) {
         return Err(bad("链路说明最多 200 个字，不能含控制字符"));
     }
-    let node_id = match raw.node_id {
-        None => None,
-        Some(id) if id > 0 => Some(id),
-        Some(_) => return Err(bad("关联节点 ID 无效")),
-    };
-    Ok(PushMonitorInput {
-        name,
-        group_name,
-        interval_secs: raw.interval_secs.clamp(15, 30 * 86_400),
-        grace_secs: raw.grace_secs.clamp(5, 86_400),
-        notify: raw.notify,
-        public: raw.public,
-        node_id,
-        chain,
-        alert_after: raw.alert_after.clamp(1, 20),
-    })
+    if raw.node_id.is_some_and(|id| id <= 0) {
+        return Err(bad("关联节点 ID 无效"));
+    }
+    Ok(PushMonitorInput { name, group_name, chain, ..raw }.bounded())
 }
 
 #[derive(Deserialize, Default)]
@@ -110,7 +68,7 @@ pub async fn list_push_monitors(viewer: ViewerUser, State(app): State<Shared>) -
 pub async fn save_push_monitor(
     Admin(app): Admin,
     target: Option<Path<i64>>,
-    body: super::BodyResult<PushMonitorBody>,
+    body: super::BodyResult<PushMonitorInput>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("被动心跳监控参数格式不对");
@@ -156,18 +114,11 @@ pub async fn public_push_monitors(State(app): State<Shared>, headers: HeaderMap)
     };
     let now_ts = Utc::now().timestamp();
     let job = tokio::task::spawn_blocking(move || {
-        let full = viewer.is_some();
-        let scope = match &viewer {
-            Some(ViewerUser(meta)) if meta.role != "admin" => Some(meta),
-            _ => None,
-        };
-        app.db.public_push_monitors(now_ts, full, scope)
+        let scope = viewer.as_ref().map(|viewer| &viewer.0).filter(|meta| meta.role != "admin");
+        app.db.public_push_monitors(now_ts, authed, scope)
     })
     .await;
-    let resp = match job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(monitors) => Json(json!({ "monitors": monitors })).into_response(),
-        Err(err) => fail(err),
-    };
+    let resp = reply::field("monitors", job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r));
     if authed { resp } else { with_public_cors(resp) }
 }
 

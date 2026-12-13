@@ -16,7 +16,8 @@ use serde_json::{Map, Value};
 
 use crate::api::{answer, err, BodyResult, Shared};
 use crate::auth::Admin;
-use crate::db::{Db, Node, NodePatch, PingTask, PushMonitorInput};
+use crate::db::{defaults, Db, Node, NodePatch, PingTask, PushMonitorInput};
+pub use crate::netdiag::DomainWatchBody as GitOpsDomainWatch;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
@@ -166,47 +167,8 @@ fn sanitize_theme_config(raw: &Map<String, Value>, strict: bool) -> Result<Map<S
 fn default_version() -> String {
     "5.0".into()
 }
-fn yes() -> bool {
-    true
-}
-fn default_currency() -> String {
-    "USD".into()
-}
-fn default_cycle() -> String {
-    "monthly".into()
-}
-fn default_base() -> u32 {
-    1024
-}
-fn default_mode() -> String {
-    "sum".into()
-}
-fn default_day() -> u32 {
-    1
-}
-fn default_tcp() -> String {
-    "tcp".into()
-}
 fn default_interval() -> i64 {
     60
-}
-fn default_https_port() -> u16 {
-    443
-}
-fn default_watch_interval() -> i64 {
-    3600
-}
-fn default_alert_days() -> i64 {
-    14
-}
-fn default_push_interval() -> i64 {
-    300
-}
-fn default_push_grace() -> i64 {
-    60
-}
-fn default_alert_after() -> i64 {
-    3
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -218,20 +180,20 @@ pub struct GitOpsNode {
     pub public: Option<bool>,
     #[serde(default)]
     pub price: f64,
-    #[serde(default = "default_currency")]
+    #[serde(default = "defaults::currency")]
     pub currency: String,
-    #[serde(default = "default_cycle")]
+    #[serde(default = "defaults::cycle")]
     pub billing_cycle: String,
     pub expires_at: Option<String>,
     #[serde(default)]
     pub public_remark: String,
     #[serde(default)]
     pub traffic_limit: i64,
-    #[serde(default = "default_base")]
+    #[serde(default = "defaults::base")]
     pub traffic_base: u32,
-    #[serde(default = "default_mode")]
+    #[serde(default = "defaults::mode")]
     pub traffic_mode: String,
-    #[serde(default = "default_day")]
+    #[serde(default = "defaults::reset_day")]
     pub traffic_reset_day: u32,
     #[serde(default)]
     pub notify: bool,
@@ -245,7 +207,7 @@ pub struct GitOpsNode {
 pub struct GitOpsPingTask {
     pub name: String,
     pub target: String,
-    #[serde(default = "default_tcp")]
+    #[serde(default = "defaults::protocol")]
     pub kind: String,
     #[serde(default = "default_interval")]
     pub interval: i64,
@@ -264,29 +226,15 @@ pub struct GitOpsPingTask {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsDomainWatch {
-    pub name: String,
-    pub domain: String,
-    #[serde(default = "default_https_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub expect_dns: String,
-    #[serde(default = "default_watch_interval", alias = "check_interval")]
-    pub interval_secs: i64,
-    #[serde(default = "default_alert_days")]
-    pub alert_days: i64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GitOpsPushMonitor {
     pub name: String,
     #[serde(default)]
     pub group_name: String,
-    #[serde(default = "default_push_interval", alias = "interval_s")]
+    #[serde(default = "defaults::push_interval", alias = "interval_s")]
     pub interval_secs: i64,
-    #[serde(default = "default_push_grace", alias = "grace_s")]
+    #[serde(default = "defaults::push_grace", alias = "grace_s")]
     pub grace_secs: i64,
-    #[serde(default = "yes")]
+    #[serde(default = "defaults::enabled")]
     pub notify: bool,
     #[serde(default)]
     pub public: bool,
@@ -294,7 +242,7 @@ pub struct GitOpsPushMonitor {
     pub node_name: String,
     #[serde(default)]
     pub chain: String,
-    #[serde(default = "default_alert_after")]
+    #[serde(default = "defaults::alert_after")]
     pub alert_after: i64,
 }
 
@@ -312,7 +260,7 @@ pub struct GitOpsStatusPage {
     pub nodes: Vec<String>,
     #[serde(default)]
     pub show_hardware: bool,
-    #[serde(default = "yes")]
+    #[serde(default = "defaults::enabled")]
     pub show_matrix: bool,
     #[serde(default)]
     pub custom_domain: String,
@@ -769,27 +717,34 @@ pub fn parse_yaml_or_json(format_hint: &str, content: &str) -> Result<GitOpsConf
 
 // ---- Export / Import Engine ----
 
+fn active_theme_name(db: &Db) -> String {
+    db.get("theme")
+        .filter(|name| crate::frontend::valid_short(name))
+        .unwrap_or_else(|| "default".into())
+}
+
 pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
     let nodes = app.db.nodes()?;
-    let id_to_name: HashMap<i64, String> = nodes.iter().map(|n| (n.id, n.name.clone())).collect();
+    let names: HashMap<_, _> = nodes.iter().map(|node| (node.id, node.name.clone())).collect();
+    let linked = |ids: Vec<i64>| ids.into_iter().filter_map(|id| names.get(&id).cloned()).collect();
 
     let git_nodes = nodes
-        .iter()
+        .into_iter()
         .map(|n| GitOpsNode {
-            name: n.name.clone(),
-            group: n.group.clone(),
+            name: n.name,
+            group: n.group,
             public: Some(n.public),
             price: n.price,
-            currency: n.currency.clone(),
-            billing_cycle: n.billing_cycle.clone(),
-            expires_at: n.expires_at.clone(),
-            public_remark: n.public_remark.clone(),
+            currency: n.currency,
+            billing_cycle: n.billing_cycle,
+            expires_at: n.expires_at,
+            public_remark: n.public_remark,
             traffic_limit: n.traffic_limit,
             traffic_base: n.traffic_base,
-            traffic_mode: n.traffic_mode.clone(),
+            traffic_mode: n.traffic_mode,
             traffic_reset_day: n.traffic_reset_day,
             notify: n.notify,
-            watch_targets: n.watch_targets.clone(),
+            watch_targets: n.watch_targets,
             probe_extra: n.probe_extra,
         })
         .collect();
@@ -808,7 +763,7 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
             expect_keyword: t.expect_keyword,
             card_pin: t.card_pin,
             chain: t.chain,
-            nodes: t.nodes.into_iter().filter_map(|nid| id_to_name.get(&nid).cloned()).collect(),
+            nodes: linked(t.nodes),
         })
         .collect();
 
@@ -837,7 +792,7 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
             grace_secs: p.grace_secs,
             notify: p.notify,
             public: p.public,
-            node_name: p.node_id.and_then(|nid| id_to_name.get(&nid).cloned()).unwrap_or_default(),
+            node_name: p.node_id.and_then(|nid| names.get(&nid).cloned()).unwrap_or_default(),
             chain: p.chain,
             alert_after: p.alert_after,
         })
@@ -853,18 +808,14 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
             subtitle: sp.subtitle,
             logo_url: sp.logo_url,
             groups: sp.groups,
-            nodes: sp.node_ids.into_iter().filter_map(|nid| id_to_name.get(&nid).cloned()).collect(),
+            nodes: linked(sp.node_ids),
             show_hardware: sp.show_hardware,
             show_matrix: sp.show_matrix,
             custom_domain: sp.custom_domain,
         })
         .collect();
 
-    let active_theme = app
-        .db
-        .get("theme")
-        .filter(|s| !s.is_empty() && crate::frontend::valid_short(s))
-        .unwrap_or_else(|| "default".into());
+    let active_theme = active_theme_name(&app.db);
     let theme_config = app
         .db
         .lookup(&format!("theme_config:{active_theme}"))?
@@ -873,7 +824,7 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
         .filter(|clean| !clean.is_empty());
 
     Ok(GitOpsConfig {
-        version: "5.0".into(),
+        version: default_version(),
         theme_config,
         nodes: git_nodes,
         ping_tasks,
@@ -894,16 +845,12 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
     }
 
     let has_ping_tasks = !cfg.ping_tasks.is_empty();
-    let active_theme = app
-        .db
-        .get("theme")
-        .filter(|s| !s.is_empty() && crate::frontend::valid_short(s))
-        .unwrap_or_else(|| "default".into());
+    let active_theme = active_theme_name(&app.db);
     let mut changed_nodes = Vec::new();
     let result = app.db.apply_configuration(|tx| {
         let mut name_to_node_id = config_ids(tx, "node", "name")?;
 
-        let mut applied_nodes = 0usize;
+        let applied_nodes = cfg.nodes.len();
         for gn in cfg.nodes {
             let name = gn.name.trim().to_owned();
             if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -949,11 +896,14 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 bail!("GitOps 节点更新失败");
             }
             changed_nodes.push(id);
-            applied_nodes += 1;
         }
 
+        let resolve_node = |raw: &str| {
+            name_to_node_id.get(raw.trim()).copied().ok_or_else(|| anyhow!("未知节点：{raw}"))
+        };
+        let resolve_all = |list: &[String]| list.iter().map(|n| resolve_node(n)).collect::<Result<Vec<_>>>();
         let mut existing_tasks = config_ids(tx, "ping_task", "name")?;
-        let mut applied_pings = 0usize;
+        let applied_pings = cfg.ping_tasks.len();
         for pt in cfg.ping_tasks {
             let name = pt.name.trim().to_owned();
             if name.is_empty() || name.chars().count() > 64 {
@@ -971,11 +921,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 bail!("探测任务 {name} 链路说明不合法");
             }
             let interval = pt.interval.clamp(5, 3600);
-            let node_ids: Vec<i64> = pt
-                .nodes
-                .iter()
-                .map(|n| name_to_node_id.get(n.trim()).copied().ok_or_else(|| anyhow!("未知节点：{n}")))
-                .collect::<Result<_>>()?;
+            let node_ids = resolve_all(&pt.nodes)?;
             let existing_id = existing_tasks.get(&name).copied().unwrap_or(0);
             let assigned = Db::save_ping_task_in(
                 tx,
@@ -995,32 +941,23 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 },
             )?;
             existing_tasks.insert(name, assigned);
-            applied_pings += 1;
         }
 
         let mut existing_watches = config_ids(tx, "domain_watch", "name")?;
-        let mut applied_watches = 0usize;
+        let applied_watches = cfg.domain_watches.len();
         for dw in cfg.domain_watches {
-            let input = crate::netdiag::validate_domain_watch(crate::netdiag::DomainWatchBody {
-                name: dw.name,
-                domain: dw.domain,
-                port: dw.port,
-                expect_dns: dw.expect_dns,
-                interval_secs: dw.interval_secs,
-                alert_days: dw.alert_days,
-            })
-            .map_err(|msg| anyhow!("域名监控配置不合法: {msg}"))?;
+            let input = crate::netdiag::validate_domain_watch(dw)
+                .map_err(|msg| anyhow!("域名监控配置不合法: {msg}"))?;
             if let Some(&id) = existing_watches.get(&input.name) {
                 Db::update_domain_watch_in(tx, id, &input)?;
             } else {
                 let id = Db::create_domain_watch_in(tx, &input)?;
                 existing_watches.insert(input.name, id);
             }
-            applied_watches += 1;
         }
 
         let mut existing_pms = config_ids(tx, "push_monitor", "name")?;
-        let mut applied_pms = 0usize;
+        let applied_pms = cfg.push_monitors.len();
         for pm in cfg.push_monitors {
             let name = pm.name.trim().to_owned();
             if name.is_empty() || name.chars().count() > 64 {
@@ -1030,44 +967,32 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             if chain.chars().count() > 200 || chain.chars().any(char::is_control) {
                 bail!("被动心跳监控 {name} 链路说明不合法");
             }
-            let node_id = if pm.node_name.trim().is_empty() {
-                None
-            } else {
-                Some(
-                    name_to_node_id
-                        .get(pm.node_name.trim())
-                        .copied()
-                        .ok_or_else(|| anyhow!("未知节点：{}", pm.node_name))?,
-                )
-            };
+            let node_id = (!pm.node_name.trim().is_empty())
+                .then(|| resolve_node(&pm.node_name))
+                .transpose()?;
             let input = PushMonitorInput {
                 name: name.clone(),
                 group_name: pm.group_name.trim().to_owned(),
-                interval_secs: pm.interval_secs.clamp(15, 30 * 86_400),
-                grace_secs: pm.grace_secs.clamp(5, 86_400),
+                interval_secs: pm.interval_secs,
+                grace_secs: pm.grace_secs,
                 notify: pm.notify,
                 public: pm.public,
                 node_id,
                 chain,
-                alert_after: pm.alert_after.clamp(1, 20),
-            };
+                alert_after: pm.alert_after,
+            }.bounded();
             if let Some(&id) = existing_pms.get(&name) {
                 Db::update_push_monitor_in(tx, id, &input)?;
             } else {
                 let id = app.db.create_push_monitor_in(tx, &input)?.0;
                 existing_pms.insert(name, id);
             }
-            applied_pms += 1;
         }
 
         let mut existing_sps = config_ids(tx, "status_page", "slug")?;
-        let mut applied_sps = 0usize;
+        let applied_sps = cfg.status_pages.len();
         for sp in cfg.status_pages {
-            let node_ids: Vec<i64> = sp
-                .nodes
-                .iter()
-                .map(|n| name_to_node_id.get(n.trim()).copied().ok_or_else(|| anyhow!("未知节点：{n}")))
-                .collect::<Result<_>>()?;
+            let node_ids = resolve_all(&sp.nodes)?;
             let input = crate::api::validate_status_page(crate::api::StatusPageBody {
                 slug: sp.slug,
                 title: sp.title,
@@ -1089,7 +1014,6 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 let id = Db::create_status_page_in(tx, &input)?;
                 existing_sps.insert(input.slug, id);
             }
-            applied_sps += 1;
         }
 
         let applied_theme = if let Some(raw_theme) = cfg.theme_config {

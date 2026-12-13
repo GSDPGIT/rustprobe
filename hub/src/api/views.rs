@@ -64,7 +64,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn fresh(&self, now_ms: i64) -> bool {
+    pub(super) fn fresh(&self, now_ms: i64) -> bool {
         (0..SNAPSHOT_TTL_MS).contains(&now_ms.saturating_sub(self.at))
     }
 
@@ -131,70 +131,108 @@ impl Serialize for MetricsView<'_> {
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct NodeView<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) addresses: Option<Vec<Address<'a>>>,
-    pub(crate) agent_version: &'a str,
-    pub(crate) arch: &'a str,
-    pub(crate) billing_cycle: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) billing_timezone: Option<&'a str>,
-    pub(crate) country: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) country_auto: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) country_pin: Option<&'a str>,
-    pub(crate) cpu_cores: i64,
-    pub(crate) cpu_name: &'a str,
-    pub(crate) currency: &'a str,
-    pub(crate) day_rx: i64,
-    pub(crate) day_tx: i64,
-    pub(crate) disk_total: i64,
-    pub(crate) expires_at: Option<&'a str>,
-    pub(crate) expires_in: Option<i64>,
-    pub(crate) group: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) hostname: Option<&'a str>,
-    pub(crate) id: i64,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) interval: Option<Option<u64>>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ip: Option<&'a str>,
-    #[serde(skip_serializing_if = "str::is_empty")] pub(crate) ip_rir_country: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv4: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv4_auto: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv4_pin: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv6: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv6_auto: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) ipv6_pin: Option<&'a str>,
-    pub(crate) kernel: &'a str,
-    pub(crate) last_seen: i64,
-    pub(crate) last_seen_ago: Option<i64>,
-    pub(crate) mem_total: i64,
-    pub(crate) metrics: Option<MetricsView<'a>>,
-    pub(crate) month_rx: i64,
-    pub(crate) month_start: &'a str,
-    pub(crate) month_tx: i64,
-    pub(crate) month_used: i64,
-    pub(crate) mute_until: i64,
-    pub(crate) name: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")] pub(crate) net_diag: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) notify: Option<bool>,
-    pub(crate) online: bool,
-    pub(crate) os: &'a str,
-    pub(crate) price: f64,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) probe_extra: Option<i64>,
-    pub(crate) public: bool,
-    pub(crate) public_remark: &'a str,
-    #[serde(skip_serializing_if = "Vec::is_empty")] pub(crate) rbl_hits: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) remark: Option<&'a str>,
-    pub(crate) sla_30d: Option<f64>,
-    pub(crate) sort: i64,
-    pub(crate) swap_total: i64,
-    pub(crate) total_rx: i64,
-    pub(crate) total_tx: i64,
-    pub(crate) traffic_base: u32,
-    pub(crate) traffic_limit: i64,
-    pub(crate) traffic_mode: &'a str,
-    pub(crate) traffic_reset_day: u32,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) traffic_reset_time: Option<u32>,
-    pub(crate) uptime_bars: Option<[u8; 30]>,
-    pub(crate) virt: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")] pub(crate) watch_targets: Option<&'a str>,
+// A field has one place in the wire order. The metadata fingerprint must
+// include even empty/absent metadata, but never fast counters or last_seen_ago.
+// Admin fields are already masked at construction. Null expiry and missing
+// admin-only fields are distinct on the wire.
+macro_rules! node_fields {
+    ($($policy:ident $name:ident: $ty:ty,)+) => {
+        pub(crate) struct NodeView<'a> {
+            $(pub(crate) $name: $ty,)+
+        }
+
+        impl NodeView<'_> {
+            pub(super) fn write_fields<M: serde::ser::SerializeMap>(
+                &self,
+                out: &mut M,
+                metadata: bool,
+            ) -> Result<(), M::Error> {
+                $(
+                    if node_fields!(@include $policy, metadata, self.$name) {
+                        out.serialize_entry(stringify!($name), &self.$name)?;
+                    }
+                )+
+                Ok(())
+            }
+        }
+    };
+    (@include shared, $meta:expr, $value:expr) => { true };
+    (@include live, $meta:expr, $value:expr) => { !$meta };
+    (@include admin, $meta:expr, $value:expr) => { $meta || $value.is_some() };
+    (@include sparse, $meta:expr, $value:expr) => { $meta || !$value.is_empty() };
+}
+
+node_fields! {
+    admin addresses: Option<Vec<Address<'a>>>,
+    shared agent_version: &'a str,
+    shared arch: &'a str,
+    shared billing_cycle: &'a str,
+    admin billing_timezone: Option<&'a str>,
+    shared country: &'a str,
+    admin country_auto: Option<&'a str>,
+    admin country_pin: Option<&'a str>,
+    shared cpu_cores: i64,
+    shared cpu_name: &'a str,
+    shared currency: &'a str,
+    live day_rx: i64,
+    live day_tx: i64,
+    shared disk_total: i64,
+    shared expires_at: Option<&'a str>,
+    shared expires_in: Option<i64>,
+    shared group: &'a str,
+    admin hostname: Option<&'a str>,
+    shared id: i64,
+    admin interval: Option<Option<u64>>,
+    admin ip: Option<&'a str>,
+    sparse ip_rir_country: &'a str,
+    admin ipv4: Option<&'a str>,
+    admin ipv4_auto: Option<&'a str>,
+    admin ipv4_pin: Option<&'a str>,
+    admin ipv6: Option<&'a str>,
+    admin ipv6_auto: Option<&'a str>,
+    admin ipv6_pin: Option<&'a str>,
+    shared kernel: &'a str,
+    live last_seen: i64,
+    live last_seen_ago: Option<i64>,
+    shared mem_total: i64,
+    live metrics: Option<MetricsView<'a>>,
+    live month_rx: i64,
+    shared month_start: &'a str,
+    live month_tx: i64,
+    live month_used: i64,
+    shared mute_until: i64,
+    shared name: &'a str,
+    sparse net_diag: &'a str,
+    admin notify: Option<bool>,
+    shared online: bool,
+    shared os: &'a str,
+    shared price: f64,
+    admin probe_extra: Option<i64>,
+    shared public: bool,
+    shared public_remark: &'a str,
+    sparse rbl_hits: Vec<String>,
+    admin remark: Option<&'a str>,
+    shared sla_30d: Option<f64>,
+    shared sort: i64,
+    shared swap_total: i64,
+    live total_rx: i64,
+    live total_tx: i64,
+    shared traffic_base: u32,
+    shared traffic_limit: i64,
+    shared traffic_mode: &'a str,
+    shared traffic_reset_day: u32,
+    admin traffic_reset_time: Option<u32>,
+    shared uptime_bars: Option<[u8; 30]>,
+    shared virt: &'a str,
+    admin watch_targets: Option<&'a str>,
+}
+
+impl Serialize for NodeView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        self.write_fields(&mut map, false)?;
+        serde::ser::SerializeMap::end(map)
+    }
 }
 
 // Resolve each family once. The preview for one family ignores only its own
@@ -458,7 +496,7 @@ pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
     parts.join(",")
 }
 
-fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
+pub(super) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(raw).ok()?;
     enc.finish().ok().map(Into::into)
@@ -785,39 +823,65 @@ async fn probe_response(app: Shared, headers: HeaderMap, query: ProbeQuery) -> R
 
 const FX_LIVE_TTL_SECS: i64 = 12 * 3_600;
 const FX_FALLBACK_TTL_SECS: i64 = 600;
-const FX_CODES: [&str; 6] = ["USD", "CNY", "EUR", "HKD", "JPY", "GBP"];
+const FX_PAIRS: [(&str, f64); 6] = [
+    ("USD", 1.0),
+    ("CNY", 7.25),
+    ("EUR", 0.92),
+    ("HKD", 7.78),
+    ("JPY", 154.0),
+    ("GBP", 0.79),
+];
 
-fn static_fx_rates() -> HashMap<String, f64> {
-    HashMap::from([
-        ("USD".to_owned(), 1.0),
-        ("CNY".to_owned(), 7.25),
-        ("EUR".to_owned(), 0.92),
-        ("HKD".to_owned(), 7.78),
-        ("JPY".to_owned(), 154.0),
-        ("GBP".to_owned(), 0.79),
-    ])
+type ExchangeRates = HashMap<String, f64>;
+
+fn parse_fx_rates(node: Option<&Value>) -> Option<ExchangeRates> {
+    let published = node?.as_object()?;
+    FX_PAIRS.iter().map(|&(currency, _)| {
+        let amount = published.get(currency)?.as_f64()?;
+        (amount.is_finite() && amount > 0.0).then(|| (currency.to_owned(), amount))
+    }).collect()
 }
 
-fn parse_fx_rates(node: Option<&Value>) -> Option<HashMap<String, f64>> {
-    let map = node?.as_object()?;
-    let mut rates = HashMap::with_capacity(FX_CODES.len());
-    for code in FX_CODES {
-        let rate = map.get(code).and_then(Value::as_f64)?;
-        if !rate.is_finite() || rate <= 0.0 {
+impl crate::FxRatesCache {
+    fn payload(&self) -> Value {
+        json!({
+            "base": "USD",
+            "updated_at": self.fetched_at,
+            "source": self.source,
+            "rates": self.rates,
+        })
+    }
+
+    fn recent(&self, now: i64) -> bool {
+        let fresh = match self.source.as_str() {
+            "live" => now.saturating_sub(self.fetched_at) < FX_LIVE_TTL_SECS,
+            _ => now < self.next_retry_at,
+        };
+        fresh && !self.rates.is_empty()
+    }
+
+    fn load(app: &App, now: i64) -> Option<Self> {
+        let saved: Value = serde_json::from_str(&app.db.get("fx_rates_json")?).ok()?;
+        let fetched_at = saved["updated_at"].as_i64().unwrap_or(0);
+        if now.saturating_sub(fetched_at) >= FX_LIVE_TTL_SECS {
             return None;
         }
-        rates.insert(code.to_owned(), rate);
+        Some(Self {
+            fetched_at,
+            next_retry_at: fetched_at.saturating_add(FX_LIVE_TTL_SECS),
+            source: saved["source"].as_str().unwrap_or("live").to_owned(),
+            rates: parse_fx_rates(saved.get("rates"))?,
+        })
     }
-    Some(rates)
-}
 
-fn fx_response(updated_at: i64, source: &str, rates: &HashMap<String, f64>) -> Response {
-    with_public_cors(Json(json!({
-        "base": "USD",
-        "updated_at": updated_at,
-        "source": source,
-        "rates": rates,
-    })))
+    fn publish(self, app: &App, persist: bool) -> Response {
+        let data = self.payload();
+        if persist {
+            let _ = app.db.set("fx_rates_json", &data.to_string());
+        }
+        *db::lock(&app.fx_rates) = self;
+        with_public_cors(Json(data))
+    }
 }
 
 async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
@@ -854,71 +918,34 @@ pub async fn fx_rates(State(app): State<Shared>, headers: HeaderMap) -> Response
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    let check_cache = |now_ts: i64| -> Option<Response> {
-        let guard = app.fx_rates.lock().unwrap_or_else(|e| e.into_inner());
-        let valid = !guard.rates.is_empty()
-            && ((guard.source == "live" && now_ts.saturating_sub(guard.fetched_at) < FX_LIVE_TTL_SECS)
-                || (guard.source != "live" && now_ts < guard.next_retry_at));
-        if valid {
-            Some(fx_response(guard.fetched_at, &guard.source, &guard.rates))
-        } else {
-            None
+    let cached = || {
+        let cache = db::lock(&app.fx_rates);
+        cache.recent(Utc::now().timestamp()).then(|| with_public_cors(Json(cache.payload())))
+    };
+    if let Some(response) = cached() {
+        return response;
+    }
+    let _singleflight = app.fx_fetch_lock.lock().await;
+    if let Some(response) = cached() {
+        return response;
+    }
+    let now = Utc::now().timestamp();
+    if let Some(saved) = crate::FxRatesCache::load(&app, now) {
+        return saved.publish(&app, false);
+    }
+    let (source, rates, ttl) = match fetch_upstream_fx(&app).await {
+        Some(values) => ("live", values, FX_LIVE_TTL_SECS),
+        None => {
+            let fallback = FX_PAIRS.into_iter().map(|(name, rate)| (name.to_owned(), rate)).collect();
+            ("fallback", fallback, FX_FALLBACK_TTL_SECS)
         }
     };
-
-    let now_ts = Utc::now().timestamp();
-    if let Some(hit) = check_cache(now_ts) {
-        return hit;
-    }
-
-    let _singleflight = app.fx_fetch_lock.lock().await;
-    let now_ts = Utc::now().timestamp();
-    if let Some(hit) = check_cache(now_ts) {
-        return hit;
-    }
-
-    if let Some(saved) = app
-        .db
-        .get("fx_rates_json")
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    {
-        let updated_at = saved.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
-        if now_ts.saturating_sub(updated_at) < FX_LIVE_TTL_SECS {
-            if let Some(rates) = parse_fx_rates(saved.get("rates")) {
-                let source = saved.get("source").and_then(Value::as_str).unwrap_or("live").to_owned();
-                let mut guard = app.fx_rates.lock().unwrap_or_else(|e| e.into_inner());
-                guard.fetched_at = updated_at;
-                guard.next_retry_at = updated_at.saturating_add(FX_LIVE_TTL_SECS);
-                guard.source = source.clone();
-                guard.rates = rates.clone();
-                return fx_response(updated_at, &source, &rates);
-            }
-        }
-    }
-
-    if let Some(rates) = fetch_upstream_fx(&app).await {
-        let payload = json!({
-            "base": "USD",
-            "updated_at": now_ts,
-            "source": "live",
-            "rates": rates,
-        });
-        let _ = app.db.set("fx_rates_json", &payload.to_string());
-        let mut guard = app.fx_rates.lock().unwrap_or_else(|e| e.into_inner());
-        guard.fetched_at = now_ts;
-        guard.next_retry_at = now_ts.saturating_add(FX_LIVE_TTL_SECS);
-        guard.source = "live".to_owned();
-        guard.rates = rates;
-        return with_public_cors(Json(payload));
-    }
-
-    let rates = static_fx_rates();
-    let mut guard = app.fx_rates.lock().unwrap_or_else(|e| e.into_inner());
-    guard.fetched_at = now_ts;
-    guard.next_retry_at = now_ts.saturating_add(FX_FALLBACK_TTL_SECS);
-    guard.source = "fallback".to_owned();
-    guard.rates = rates.clone();
-    fx_response(now_ts, "fallback", &rates)
+    crate::FxRatesCache {
+        fetched_at: now,
+        next_retry_at: now.saturating_add(ttl),
+        source: source.into(),
+        rates,
+    }.publish(&app, source == "live")
 }
 
 #[cfg(test)]

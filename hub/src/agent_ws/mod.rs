@@ -10,7 +10,4 @@ pub(crate) use ingest::{
     bearer, book_held, echo, handler, push_node_config, push_ping_tasks, push_reprobe,
     send_ops_exec, Agent, Reading, INJECTED,
 };
-pub(crate) use report::{
-    ContainerInfo, DiskMount, GpuInfo, OpsIdentity, OpsReply, PveInfo, Report, RouteInfo,
-    ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool, MAX_SERVICES,
-};
+pub(crate) use report::{ContainerInfo, OpsIdentity, OpsReply, Report, SmartInfo, MAX_SERVICES};

@@ -1,10 +1,12 @@
 //! Notification settings validation, channel definitions, HMAC signing,
 //! template rendering, and `/api/notify-channels` CRUD handlers.
 
-use axum::extract::Path;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -12,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::dispatch::{format_clock, Note};
-use crate::api::{answer, fail, Admin};
+use crate::api::{reply, answer, fail, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
 use crate::zone::Zone;
 use crate::App;
@@ -644,10 +646,7 @@ pub async fn save_channel(
     if let Some((id, _)) = existing {
         return crate::api::updated(app.db.update_notify_channel(id, &input), id, "通知通道不存在");
     }
-    match app.db.create_notify_channel(&input) {
-        Ok(id) => Json(json!({ "id": id })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("id", app.db.create_notify_channel(&input))
 }
 
 pub async fn delete_channel(

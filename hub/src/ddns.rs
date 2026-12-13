@@ -9,17 +9,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::Path;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use chrono::Utc;
 use ring::hmac;
 use serde::Deserialize;
 
-use crate::api::{answer, err, App, BodyResult, Shared};
+use crate::api::{reply, answer, err, App, BodyResult, Shared};
 use crate::auth::Admin;
 use crate::db::{DdnsRuleInput, DdnsRuleRow, Node};
 use crate::netdiag::{is_public_ip, is_public_ipv4};
@@ -711,10 +713,7 @@ fn validate_ddns_body(b: DdnsRuleBody, is_create: bool) -> Result<DdnsRuleInput,
 }
 
 pub async fn list_ddns_rules(Admin(app): Admin) -> Response {
-    match app.db.ddns_rules() {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => err(e),
-    }
+    reply::json(app.db.ddns_rules())
 }
 
 pub async fn save_ddns_rule(
@@ -751,7 +750,7 @@ pub async fn save_ddns_rule(
     }
     match row {
         Some(r) => Json(r).into_response(),
-        None => Json(serde_json::json!({ "id": id, "ok": true })).into_response(),
+        None => reply::record(id),
     }
 }
 

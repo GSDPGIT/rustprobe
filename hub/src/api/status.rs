@@ -4,15 +4,17 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{ConnectInfo, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::reply;
 use super::guard::{
     answer, bad, fail, is_foreign_origin, parse_host_port, with_public_cors, Admin, ViewerUser,
     HISTORY_GATE,
@@ -86,10 +88,6 @@ fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<i6
     ids.sort_unstable();
     ids.dedup();
     Ok(Some(ids))
-}
-
-fn default_show_matrix() -> bool {
-    true
 }
 
 pub async fn public_incidents(State(app): State<Shared>, headers: HeaderMap) -> Response {
@@ -352,7 +350,7 @@ pub struct StatusPageBody {
     pub(crate) node_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub(crate) show_hardware: bool,
-    #[serde(default = "default_show_matrix")]
+    #[serde(default = "crate::db::defaults::enabled")]
     pub(crate) show_matrix: bool,
 }
 
@@ -431,10 +429,7 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
 }
 
 pub async fn admin_list_status_pages(Admin(app): Admin) -> Response {
-    match app.db.status_pages() {
-        Ok(pages) => Json(json!({ "pages": pages })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("pages", app.db.status_pages())
 }
 
 pub async fn admin_save_status_page(
@@ -529,10 +524,7 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
 }
 
 pub async fn admin_list_incidents(Admin(app): Admin) -> Response {
-    match app.db.incidents() {
-        Ok(list) => Json(json!({ "incidents": list })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("incidents", app.db.incidents())
 }
 
 pub async fn admin_save_incident(
@@ -606,7 +598,7 @@ pub async fn subscribe_status_page(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(raw_slug): Path<String>,
-    body: Result<Json<StatusSubscribeBody>, JsonRejection>,
+    body: super::BodyResult<StatusSubscribeBody>,
 ) -> Response {
     let slug = raw_slug.trim().to_ascii_lowercase();
     if !is_valid_slug(&slug) {
@@ -640,10 +632,7 @@ pub async fn subscribe_status_page(
 }
 
 pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {
-    match app.db.status_subscribers(None) {
-        Ok(list) => Json(json!({ "subscribers": list })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("subscribers", app.db.status_subscribers(None))
 }
 
 pub async fn admin_delete_status_subscriber(

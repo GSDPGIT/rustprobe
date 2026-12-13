@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 use super::windows_ext::{collect_in_background, WindowsResources};
 use super::{
-    pick, DiskMount, Facts, Ifaces, Metrics, NetRateTracker, MAX_DISK_MOUNTS,
-    MIN_DISK_MOUNT_BYTES,
+    cpu_percent, pick, CpuSample, DiskMount, Facts, HostInfo, Ifaces, Metrics, NetRateTracker,
+    MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
 };
 
 /// Win32 `DRIVE_FIXED` constant (`winbase.h`).
@@ -44,29 +44,13 @@ const IF_OPER_STATUS_UP: i32 = 1;
 /// Bit 1 (`0x02`) of `MIB_IF_ROW2.InterfaceAndOperStatusFlags`: `FilterInterface`.
 const FILTER_INTERFACE_BIT: u8 = 0x02;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WinCpuSample {
-    total: u64,
-    idle: u64,
-}
-
 pub struct Collector {
     ifaces: Ifaces,
     raw_boot_id: String,
-    os: String,
-    kernel: String,
-    virt: String,
-    cpu_name: String,
-    cpu_cores: u32,
-    prev_cpu: Option<WinCpuSample>,
+    host: HostInfo,
+    prev_cpu: Option<CpuSample>,
     net_tracker: NetRateTracker,
     resources: Arc<Mutex<WindowsResources>>,
-}
-
-impl Default for Collector {
-    fn default() -> Self {
-        Self::new(Ifaces::default())
-    }
 }
 
 impl Collector {
@@ -80,11 +64,7 @@ impl Collector {
         Self {
             ifaces,
             raw_boot_id,
-            os,
-            kernel,
-            virt,
-            cpu_name,
-            cpu_cores,
+            host: HostInfo { os, kernel, virt, cpu_name, cpu_cores },
             prev_cpu: None,
             net_tracker: NetRateTracker::default(),
             resources: collect_in_background(),
@@ -108,97 +88,42 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        let (ipv4, ipv6) = windows_addresses();
-        Facts {
-            hostname: windows_hostname(),
-            os: self.os.clone(),
-            kernel: self.kernel.clone(),
-            arch: std::env::consts::ARCH.into(),
-            virt: self.virt.clone(),
-            cpu_name: self.cpu_name.clone(),
-            cpu_cores: self.cpu_cores,
-            agent_version: env!("CARGO_PKG_VERSION").into(),
-            ipv4,
-            ipv6,
-        }
+        self.host.facts(windows_addresses(), windows_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
-        let cpu = self.cpu_percent();
+        let cpu = cpu_percent(&mut self.prev_cpu, read_system_times());
         let (mem_total, mem_used, mem_cached, swap_total, swap_used, procs) = memory_and_procs();
         let resources = self.resources.lock().map(|r| r.clone()).unwrap_or_default();
-        let (disk_total, disk_used, disks) = resources.disks.unwrap_or_default();
+        let disks = resources.disks.unwrap_or_default();
 
         let iface_rows = query_net_interfaces(&self.ifaces);
         let borrowed = iface_rows.as_ref().map(|rows| {
             rows.iter().map(|(n, rx, tx)| (n.as_str(), *rx, *tx)).collect::<Vec<_>>()
         });
-        let (boot_id, net_rx_total, net_tx_total, net_rx, net_tx) =
-            self.net_tracker.report(&self.raw_boot_id, borrowed.as_deref(), now);
-
-        let (tcp, udp) = socket_counts();
+        let network = self.net_tracker.report(&self.raw_boot_id, borrowed.as_deref(), now);
+        let sockets = socket_counts();
         // `GetTickCount64` returns milliseconds since boot; clamp at 1s once booted.
         let uptime = (unsafe { GetTickCount64() } / 1000).max(1);
         let WindowsResources { gpus, smart, temp, .. } = resources;
 
         Metrics {
-            boot_id,
-            iface: self.ifaces.spec.clone(),
             uptime,
             cpu,
-            cpu_steal: None,
-            cpu_iowait: None,
-            load: [0.0; 3],
-            mem_total,
-            mem_used,
-            mem_cached,
-            swap_total,
-            swap_used,
-            disk_total,
-            disk_used,
-            disk_read: None,
-            disk_write: None,
-            disks,
-            net_rx_total,
-            net_tx_total,
-            net_rx,
-            net_tx,
-            tcp,
-            udp,
             procs,
             temp,
-            containers_running: None,
-            containers_total: None,
-            containers: Vec::new(),
             gpus,
             smart,
-            oom_kills: None,
-            routes: Vec::new(),
-            services: Vec::new(),
-            unlocks: Vec::new(),
-            pve: None,
-            ssh_failed: None,
-            ssh_status: None,
-            ups: None,
-            zfs: Vec::new(),
+            ..Metrics::from_host(
+                &self.ifaces,
+                (mem_total, mem_used, mem_cached),
+                (swap_total, swap_used),
+                disks,
+                network,
+                sockets,
+            )
         }
-    }
-
-    fn cpu_percent(&mut self) -> f32 {
-        let Some(now) = read_system_times() else {
-            return 0.0;
-        };
-        let pct = match self.prev_cpu {
-            Some(prev) if now.total > prev.total => {
-                let dt = (now.total - prev.total) as f32;
-                let di = now.idle.saturating_sub(prev.idle) as f32;
-                ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
-            }
-            _ => 0.0,
-        };
-        self.prev_cpu = Some(now);
-        pct
     }
 }
 
@@ -206,7 +131,7 @@ fn filetime_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
-fn read_system_times() -> Option<WinCpuSample> {
+fn read_system_times() -> Option<CpuSample> {
     let mut idle: FILETIME = unsafe { std::mem::zeroed() };
     let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
     let mut user: FILETIME = unsafe { std::mem::zeroed() };
@@ -217,7 +142,7 @@ fn read_system_times() -> Option<WinCpuSample> {
     // On Windows, `lpKernelTime` includes `lpIdleTime`.
     let idle_ticks = filetime_u64(idle);
     let total_ticks = filetime_u64(kernel).saturating_add(filetime_u64(user));
-    Some(WinCpuSample { total: total_ticks, idle: idle_ticks })
+    Some(CpuSample { total: total_ticks, idle: idle_ticks })
 }
 
 fn memory_and_procs() -> (u64, u64, Option<u64>, u64, u64, u32) {

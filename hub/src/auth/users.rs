@@ -1,13 +1,15 @@
 //! RBAC panel sub-account CRUD handlers (`/api/users`).
 
-use axum::extract::Path;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::Response,
+    Json,
+};
 use serde::Deserialize;
 
 use super::session::hash_password;
-use crate::api::{answer, fail, Admin, BodyResult};
+use crate::api::{reply, answer, fail, Admin, BodyResult};
 use crate::db::PanelUserInput;
 
 fn viewer_default() -> String {
@@ -68,10 +70,7 @@ fn check_password_len(pw: &str) -> Result<(), Response> {
 }
 
 pub async fn list_users(Admin(app): Admin) -> Response {
-    match app.db.panel_users() {
-        Ok(list) => Json(list).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::json(app.db.panel_users())
 }
 
 pub async fn save_user(

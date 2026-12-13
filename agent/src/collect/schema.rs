@@ -20,21 +20,6 @@ pub fn round2_f64(raw: f64) -> f64 {
     }
 }
 
-fn ser_f32_2dp<S: Serializer>(val: &f32, ser: S) -> Result<S::Ok, S::Error> {
-    ser.serialize_f64(round2(*val))
-}
-
-fn ser_opt_f32_2dp<S: Serializer>(val: &Option<f32>, ser: S) -> Result<S::Ok, S::Error> {
-    match val {
-        Some(inner) => ser.serialize_f64(round2(*inner)),
-        None => ser.serialize_none(),
-    }
-}
-
-fn ser_load_2dp<S: Serializer>(triple: &[f32; 3], ser: S) -> Result<S::Ok, S::Error> {
-    [round2(triple[0]), round2(triple[1]), round2(triple[2])].serialize(ser)
-}
-
 fn ser_f64_2dp<S: Serializer>(val: &f64, ser: S) -> Result<S::Ok, S::Error> {
     ser.serialize_f64(round2_f64(*val))
 }
@@ -132,70 +117,4 @@ pub struct ZfsPool {
     pub health: String,
     pub name: String,
     pub size: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Metrics {
-    pub boot_id: String,
-    pub iface: String,
-    pub uptime: u64,
-    #[serde(serialize_with = "ser_f32_2dp")]
-    pub cpu: f32,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f32_2dp")]
-    pub cpu_steal: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f32_2dp")]
-    pub cpu_iowait: Option<f32>,
-    #[serde(serialize_with = "ser_load_2dp")]
-    pub load: [f32; 3],
-    pub mem_total: u64,
-    pub mem_used: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mem_cached: Option<u64>,
-    pub swap_total: u64,
-    pub swap_used: u64,
-    pub disk_total: u64,
-    pub disk_used: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_read: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_write: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub disks: Vec<DiskMount>,
-    pub net_rx_total: u64,
-    pub net_tx_total: u64,
-    pub net_rx: u64,
-    pub net_tx: u64,
-    pub tcp: u32,
-    pub udp: u32,
-    pub procs: u32,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f32_2dp")]
-    pub temp: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub containers_running: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub containers_total: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub containers: Vec<ContainerInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub gpus: Vec<GpuInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub smart: Vec<SmartInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub oom_kills: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<RouteInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub services: Vec<ServiceStatus>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unlocks: Vec<UnlockInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pve: Option<PveInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ssh_failed: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ssh_status: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ups: Option<UpsInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub zfs: Vec<ZfsPool>,
 }

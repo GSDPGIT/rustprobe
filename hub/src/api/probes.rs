@@ -3,13 +3,15 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{Path, State},
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::reply;
 use super::guard::{bad, fail, no_such_node, Admin, ViewerUser};
 use super::live_ws::MAX_FRAME;
 use super::nodes::{Order, MAX_NAME_CHARS};
@@ -141,10 +143,7 @@ pub async fn ping_tasks_view(viewer: ViewerUser, State(app): State<Shared>) -> R
 }
 
 pub async fn reorder_ping_tasks(Admin(app): Admin, Json(order): Json<Order>) -> Response {
-    match app.db.reorder_ping_tasks(&order.ids) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::acknowledge(app.db.reorder_ping_tasks(&order.ids))
 }
 
 pub async fn save_ping_task(Admin(app): Admin, Json(mut task): Json<PingTask>) -> Response {
@@ -251,7 +250,7 @@ pub async fn reprobe_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 pub async fn set_node_ping_tasks(
     Admin(app): Admin,
     Path(id): Path<i64>,
-    body: Result<Json<NodeProbes>, JsonRejection>,
+    body: super::BodyResult<NodeProbes>,
 ) -> Response {
     let Ok(Json(probes)) = body else {
         return bad("监控列表格式不对");
@@ -259,7 +258,7 @@ pub async fn set_node_ping_tasks(
     match app.db.set_node_ping_tasks(id, &probes.tasks, &probes.base) {
         Ok(true) => {
             agent_ws::push_ping_tasks(&app, Some(id));
-            Json(json!({ "ok": true })).into_response()
+            reply::ok()
         }
         Ok(false) => no_such_node(),
         Err(err) => fail(err),
@@ -272,7 +271,7 @@ pub async fn delete_ping_task(Admin(app): Admin, Path(id): Path<i64>) -> Respons
     match res.map_err(anyhow::Error::from).and_then(|r| r) {
         Ok(()) => {
             agent_ws::push_ping_tasks(&app, None);
-            Json(json!({ "ok": true })).into_response()
+            reply::ok()
         }
         Err(err) => fail(err),
     }

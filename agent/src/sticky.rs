@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::cbor_wire;
 use crate::collect::{
-    self, ContainerInfo, DiskMount, GpuInfo, Metrics, PveInfo, RouteInfo, ServiceStatus,
+    self, ContainerInfo, DiskMount, GpuInfo, PveInfo, RouteInfo, ServiceStatus,
     SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
@@ -119,15 +119,59 @@ macro_rules! field_value {
     };
 }
 
+// The sampled value and the comparison cache differ for rounded and
+// optional numbers. All other inputs use the cache type directly.
+macro_rules! input_type {
+    (rounded, $t:ty) => { f32 };
+    (optional_round, $t:ty) => { Option<f32> };
+    (load, $t:ty) => { [f32; 3] };
+    (positive, $t:ty) => { Option<$t> };
+    (optional, $t:ty) => { Option<$t> };
+    ($kind:ident, $t:ty) => { $t };
+}
+
+// Complete snapshots retain explicit zero counters, unlike a sticky update.
+macro_rules! snapshot_field {
+    (rounded, $v:expr) => { Some(collect::round2($v)) };
+    (optional_round, $v:expr) => { $v.map(collect::round2) };
+    (load, $v:expr) => { Some($v.map(collect::round2)) };
+    (slice, $v:expr) => { (!$v.is_empty()).then_some($v.as_slice()) };
+    (copy, $v:expr) => { Some($v) };
+    (text, $v:expr) => { Some($v.as_str()) };
+    ($kind:ident, $v:expr) => { $v.as_ref() };
+}
+
 macro_rules! define_sticky_codec {
-    (
-        sticky: [
-            $( ($bit:expr, $field:ident, $store:ty, $view:ty, $kind:ident) ),+ $(,)?
-        ],
-        passthrough: [
-            $( ($pfield:ident, $pview:ty) ),* $(,)?
-        ]
-    ) => {
+    ($(
+        ($bit:expr, $field:ident, $store:ty, $view:ty, $kind:ident)
+        $(with $extra:ident: $plain:ty)?,
+    )+) => {
+        #[derive(Debug, Clone, Default)]
+        pub struct Metrics {
+            $(
+                pub $field: input_type!($kind, $store),
+                $(pub $extra: Option<$plain>,)?
+            )+
+        }
+
+        impl Serialize for Metrics {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(None)?;
+                $(
+                    if let Some(value) = snapshot_field!($kind, self.$field) {
+                        map.serialize_entry(stringify!($field), &value)?;
+                    }
+                    $(
+                        if let Some(value) = self.$extra {
+                            map.serialize_entry(stringify!($extra), &value)?;
+                        }
+                    )?
+                )+
+                map.end()
+            }
+        }
+
         fn bit_for_key(key: &str) -> u64 {
             match key {
                 $( stringify!($field) => 1u64 << $bit, )+
@@ -146,10 +190,11 @@ macro_rules! define_sticky_codec {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 $field: Option<$view>,
             )+
-            $(
+            // Non-sticky observations go last in the delta envelope.
+            $($(
                 #[serde(skip_serializing_if = "Option::is_none")]
-                $pfield: Option<$pview>,
-            )*
+                $extra: Option<$plain>,
+            )?)+
         }
 
         impl StickyEncoder {
@@ -157,7 +202,7 @@ macro_rules! define_sticky_codec {
                 let mut s = StickyBit { mask: self.mask, sent: &mut self.sent };
                 DeltaReport {
                     $( $field: field_value!($kind, s, 1u64 << $bit, &mut self.cache.$field, m.$field), )+
-                    $( $pfield: m.$pfield, )*
+                    $( $( $extra: m.$extra, )? )+
                 }
             }
         }
@@ -165,49 +210,44 @@ macro_rules! define_sticky_codec {
 }
 
 define_sticky_codec! {
-    sticky: [
-        (0, boot_id, String, &'a str, text),
-        (1, iface, String, &'a str, text),
-        (2, uptime, u64, u64, copy),
-        (3, cpu, f64, f64, rounded),
-        (4, cpu_steal, f64, f64, optional_round),
-        (5, cpu_iowait, f64, f64, optional_round),
-        (6, load, [f64; 3], [f64; 3], load),
-        (7, mem_total, u64, u64, copy),
-        (8, mem_used, u64, u64, copy),
-        (9, mem_cached, u64, u64, optional),
-        (10, swap_total, u64, u64, copy),
-        (11, swap_used, u64, u64, copy),
-        (12, disk_total, u64, u64, copy),
-        (13, disk_used, u64, u64, copy),
-        (14, disk_read, u64, u64, optional),
-        (15, disk_write, u64, u64, optional),
-        (16, disks, Vec<DiskMount>, &'a [DiskMount], slice),
-        (17, net_rx_total, u64, u64, copy),
-        (18, net_tx_total, u64, u64, copy),
-        (19, net_rx, u64, u64, copy),
-        (20, net_tx, u64, u64, copy),
-        (21, tcp, u32, u32, copy),
-        (22, udp, u32, u32, copy),
-        (23, procs, u32, u32, copy),
-        (24, temp, f64, f64, optional_round),
-        (25, containers_running, u64, u64, optional),
-        (26, containers_total, u64, u64, optional),
-        (27, containers, Vec<ContainerInfo>, &'a [ContainerInfo], slice),
-        (28, gpus, Vec<GpuInfo>, &'a [GpuInfo], slice),
-        (29, smart, Vec<SmartInfo>, &'a [SmartInfo], slice),
-        (30, oom_kills, u64, u64, optional),
-        (31, routes, Vec<RouteInfo>, &'a [RouteInfo], slice),
-        (32, services, Vec<ServiceStatus>, &'a [ServiceStatus], slice),
-        (33, unlocks, Vec<UnlockInfo>, &'a [UnlockInfo], slice),
-        (34, pve, Option<PveInfo>, &'a PveInfo, reference),
-        (35, ssh_failed, u64, u64, positive),
-        (36, ups, Option<UpsInfo>, &'a UpsInfo, reference),
-        (37, zfs, Vec<ZfsPool>, &'a [ZfsPool], slice),
-    ],
-    passthrough: [
-        (ssh_status, &'a str),
-    ]
+    (0, boot_id, String, &'a str, text),
+    (1, iface, String, &'a str, text),
+    (2, uptime, u64, u64, copy),
+    (3, cpu, f64, f64, rounded),
+    (4, cpu_steal, f64, f64, optional_round),
+    (5, cpu_iowait, f64, f64, optional_round),
+    (6, load, [f64; 3], [f64; 3], load),
+    (7, mem_total, u64, u64, copy),
+    (8, mem_used, u64, u64, copy),
+    (9, mem_cached, u64, u64, optional),
+    (10, swap_total, u64, u64, copy),
+    (11, swap_used, u64, u64, copy),
+    (12, disk_total, u64, u64, copy),
+    (13, disk_used, u64, u64, copy),
+    (14, disk_read, u64, u64, optional),
+    (15, disk_write, u64, u64, optional),
+    (16, disks, Vec<DiskMount>, &'a [DiskMount], slice),
+    (17, net_rx_total, u64, u64, copy),
+    (18, net_tx_total, u64, u64, copy),
+    (19, net_rx, u64, u64, copy),
+    (20, net_tx, u64, u64, copy),
+    (21, tcp, u32, u32, copy),
+    (22, udp, u32, u32, copy),
+    (23, procs, u32, u32, copy),
+    (24, temp, f64, f64, optional_round),
+    (25, containers_running, u64, u64, optional),
+    (26, containers_total, u64, u64, optional),
+    (27, containers, Vec<ContainerInfo>, &'a [ContainerInfo], slice),
+    (28, gpus, Vec<GpuInfo>, &'a [GpuInfo], slice),
+    (29, smart, Vec<SmartInfo>, &'a [SmartInfo], slice),
+    (30, oom_kills, u64, u64, optional),
+    (31, routes, Vec<RouteInfo>, &'a [RouteInfo], slice),
+    (32, services, Vec<ServiceStatus>, &'a [ServiceStatus], slice),
+    (33, unlocks, Vec<UnlockInfo>, &'a [UnlockInfo], slice),
+    (34, pve, Option<PveInfo>, &'a PveInfo, reference),
+    (35, ssh_failed, u64, u64, positive) with ssh_status: &'static str,
+    (36, ups, Option<UpsInfo>, &'a UpsInfo, reference),
+    (37, zfs, Vec<ZfsPool>, &'a [ZfsPool], slice),
 }
 
 #[derive(Default)]
@@ -238,4 +278,34 @@ impl StickyEncoder {
         let utf8 = std::str::from_utf8(scratch).context("report utf8")?;
         Ok(Message::Text(utf8.into()))
     }
+}
+
+#[test]
+fn full_and_delta_keep_their_distinct_zero_and_order_policies() {
+    let sample = Metrics {
+        cpu: 12.346,
+        ssh_failed: Some(0),
+        ssh_status: Some("file"),
+        ups: Some(UpsInfo {
+            charge_pct: Some(99),
+            load_pct: None,
+            power_w: None,
+            runtime_secs: None,
+            status: "online".into(),
+        }),
+        ..Metrics::default()
+    };
+    let full = serde_json::to_string(&sample).unwrap();
+    let mut encoder = StickyEncoder::from_keys(vec!["cpu".into(), "ups".into()]);
+    let first = serde_json::to_string(&encoder.delta(&sample)).unwrap();
+    for raw in [&full, &first] {
+        assert!(raw.contains(r#""cpu":12.35"#));
+        assert!(raw.contains(r#""ups":{"charge_pct":99,"status":"online"}"#));
+    }
+    assert!(full.contains(r#""ssh_failed":0,"ssh_status":"file","ups":"#));
+    assert!(!first.contains("ssh_failed"));
+    assert!(first.ends_with(r#""ssh_status":"file"}"#));
+    let later = serde_json::to_value(encoder.delta(&sample)).unwrap();
+    assert!(later.get("cpu").is_none() && later.get("ups").is_none());
+    assert_eq!(later["ssh_status"], "file");
 }

@@ -2,17 +2,19 @@
 
 use std::time::Duration;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use base64::Engine;
 use chrono::Utc;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::reply;
 use super::guard::{
     answer, bad, decode_b64_flexible, decode_ed25519_pubkey, decode_ed25519_sig, fail, is_foreign_origin,
     json_answer, no_such_node, with_public_cors, Admin,
@@ -282,15 +284,12 @@ pub struct CreateApiKeyBody {
 }
 
 pub async fn list_api_keys(Admin(app): Admin) -> Response {
-    match app.db.api_keys() {
-        Ok(keys) => Json(json!({ "keys": keys })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("keys", app.db.api_keys())
 }
 
 pub async fn create_api_key(
     Admin(app): Admin,
-    body: Result<Json<CreateApiKeyBody>, JsonRejection>,
+    body: super::BodyResult<CreateApiKeyBody>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("API Key 参数格式不对");
@@ -313,10 +312,7 @@ pub async fn create_api_key(
         scopes.push("metrics".to_owned());
         scopes.push("read".to_owned());
     }
-    match app.db.create_api_key(name, &scopes.join(",")) {
-        Ok(created) => Json(created).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::json(app.db.create_api_key(name, &scopes.join(",")))
 }
 
 pub async fn delete_api_key(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -791,7 +787,7 @@ pub async fn ops_identity(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 pub async fn exec_node_ops(
     Admin(app): Admin,
     Path(id): Path<i64>,
-    body: Result<Json<OpsRequest>, JsonRejection>,
+    body: super::BodyResult<OpsRequest>,
 ) -> Response {
     let Ok(Json(req)) = body else {
         return bad("远程运维请求格式不对");
@@ -822,7 +818,7 @@ pub async fn exec_node_ops(
 
 pub async fn exec_batch_ops(
     Admin(app): Admin,
-    body: Result<Json<BatchOpsRequest>, JsonRejection>,
+    body: super::BodyResult<BatchOpsRequest>,
 ) -> Response {
     let Ok(Json(req)) = body else {
         return bad("批量远程运维请求格式不对");

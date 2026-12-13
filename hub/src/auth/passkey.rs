@@ -6,10 +6,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::{ConnectInfo, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -20,7 +22,7 @@ use super::session::{
     client_ip, configured_site, constant_eq, fresh_session_pair, is_loopback, make_session_cookie,
     sha256, with_cookies, Throttle,
 };
-use crate::api::{answer, fail, Admin};
+use crate::api::{reply, answer, fail, Admin};
 use crate::db::PasskeyRecord;
 use crate::{App, Shared, Shown};
 
@@ -494,17 +496,11 @@ pub async fn passkey_register_finish(
     Admin(app): Admin,
     Json(body): Json<PasskeyRegisterFinishBody>,
 ) -> Response {
-    match complete_registration(&app, body) {
-        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
-        Err(err) => fail(err),
-    }
+    complete_registration(&app, body).map_or_else(crate::api::fail, reply::record)
 }
 
 pub async fn list_passkeys(Admin(app): Admin) -> Response {
-    match app.db.passkeys() {
-        Ok(list) => Json(serde_json::json!({ "passkeys": list })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("passkeys", app.db.passkeys())
 }
 
 pub async fn delete_passkey(Admin(app): Admin, Path(id): Path<i64>) -> Response {

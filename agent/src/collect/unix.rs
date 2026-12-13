@@ -11,8 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::MacExtCollector;
 use super::{
-    lends_address, pick, DiskMount, Facts, Ifaces, Metrics, NetRateTracker, MAX_DISK_MOUNTS,
-    MIN_DISK_MOUNT_BYTES,
+    cpu_percent, lends_address, pick, CpuSample, DiskMount, Facts, HostInfo, Ifaces, Metrics,
+    NetRateTracker, MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
 };
 
 /// Virtual / pseudo interface prefixes skipped on Darwin & FreeBSD when `--iface` is unset.
@@ -58,23 +58,13 @@ const BSD_SKIP_FSTYPES: &[&str] = &[
     "fusefs",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UnixCpuSample {
-    total: u64,
-    idle: u64,
-}
-
 pub struct Collector {
     ifaces: Ifaces,
     raw_boot_id: String,
     boot_sec: u64,
-    os: String,
-    kernel: String,
-    virt: String,
-    cpu_name: String,
-    cpu_cores: u32,
+    host: HostInfo,
     page_size: u64,
-    prev_cpu: Option<UnixCpuSample>,
+    prev_cpu: Option<CpuSample>,
     net_tracker: NetRateTracker,
     /// Cached Mach host port so `mach_host_self()` is acquired once instead of leaking send rights.
     #[cfg(target_os = "macos")]
@@ -85,12 +75,6 @@ pub struct Collector {
     wrap_counters: HashMap<String, (u32, u32, u64, u64)>,
     #[cfg(target_os = "macos")]
     ext: MacExtCollector,
-}
-
-impl Default for Collector {
-    fn default() -> Self {
-        Self::new(Ifaces::default())
-    }
 }
 
 impl Collector {
@@ -109,11 +93,7 @@ impl Collector {
             ifaces,
             raw_boot_id,
             boot_sec,
-            os,
-            kernel,
-            virt,
-            cpu_name,
-            cpu_cores,
+            host: HostInfo { os, kernel, virt, cpu_name, cpu_cores },
             page_size,
             prev_cpu: None,
             net_tracker: NetRateTracker::default(),
@@ -141,39 +121,29 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        let (ipv4, ipv6) = bsd_addresses();
-        Facts {
-            hostname: bsd_hostname(),
-            os: self.os.clone(),
-            kernel: self.kernel.clone(),
-            arch: std::env::consts::ARCH.into(),
-            virt: self.virt.clone(),
-            cpu_name: self.cpu_name.clone(),
-            cpu_cores: self.cpu_cores,
-            agent_version: env!("CARGO_PKG_VERSION").into(),
-            ipv4,
-            ipv6,
-        }
+        self.host.facts(bsd_addresses(), bsd_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
-        let cpu = self.cpu_percent();
+        #[cfg(target_os = "macos")]
+        let ticks = read_cpu_ticks(self.mach_host);
+        #[cfg(target_os = "freebsd")]
+        let ticks = read_cpu_ticks();
+        let cpu = cpu_percent(&mut self.prev_cpu, ticks);
         let load = read_loadavg();
         #[cfg(target_os = "macos")]
-        let (mem_total, mem_used, mem_cached) = read_memory(self.mach_host, self.page_size);
+        let memory = read_memory(self.mach_host, self.page_size);
         #[cfg(target_os = "freebsd")]
-        let (mem_total, mem_used, mem_cached) = read_memory(self.page_size);
-        let (swap_total, swap_used) = read_swap();
-        let (disk_total, disk_used, disks) = scan_bsd_mounts();
+        let memory = read_memory(self.page_size);
+        let swap = read_swap();
+        let disks = scan_bsd_mounts();
 
         let iface_rows = self.monotonic_link_counters();
         let borrowed: Vec<(&str, u64, u64)> =
             iface_rows.iter().map(|(n, rx, tx)| (n.as_str(), *rx, *tx)).collect();
-        let (boot_id, net_rx_total, net_tx_total, net_rx, net_tx) =
-            self.net_tracker.report(&self.raw_boot_id, Some(&borrowed), now);
-
-        let (tcp, udp) = bsd_socket_counts();
+        let network = self.net_tracker.report(&self.raw_boot_id, Some(&borrowed), now);
+        let sockets = bsd_socket_counts();
         let procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let uptime = now_unix.saturating_sub(self.boot_sec).max(1);
@@ -181,69 +151,18 @@ impl Collector {
         #[cfg(target_os = "macos")]
         let (gpus, smart, temp) = self.ext.sample(now);
         #[cfg(target_os = "freebsd")]
-        let (gpus, smart, temp) = (Vec::new(), Vec::new(), None);
+        let (gpus, smart, temp) = Default::default();
 
         Metrics {
-            boot_id,
-            iface: self.ifaces.spec.clone(),
             uptime,
             cpu,
-            cpu_steal: None,
-            cpu_iowait: None,
             load,
-            mem_total,
-            mem_used,
-            mem_cached,
-            swap_total,
-            swap_used,
-            disk_total,
-            disk_used,
-            disk_read: None,
-            disk_write: None,
-            disks,
-            net_rx_total,
-            net_tx_total,
-            net_rx,
-            net_tx,
-            tcp,
-            udp,
             procs,
             temp,
-            containers_running: None,
-            containers_total: None,
-            containers: Vec::new(),
             gpus,
             smart,
-            oom_kills: None,
-            routes: Vec::new(),
-            services: Vec::new(),
-            unlocks: Vec::new(),
-            pve: None,
-            ssh_failed: None,
-            ssh_status: None,
-            ups: None,
-            zfs: Vec::new(),
+            ..Metrics::from_host(&self.ifaces, memory, swap, disks, network, sockets)
         }
-    }
-
-    fn cpu_percent(&mut self) -> f32 {
-        #[cfg(target_os = "macos")]
-        let tick_opt = read_cpu_ticks(self.mach_host);
-        #[cfg(target_os = "freebsd")]
-        let tick_opt = read_cpu_ticks();
-        let Some(now) = tick_opt else {
-            return 0.0;
-        };
-        let pct = match self.prev_cpu {
-            Some(prev) if now.total > prev.total => {
-                let dt = (now.total - prev.total) as f32;
-                let di = now.idle.saturating_sub(prev.idle) as f32;
-                ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
-            }
-            _ => 0.0,
-        };
-        self.prev_cpu = Some(now);
-        pct
     }
 
     #[cfg(target_os = "macos")]
@@ -389,7 +308,7 @@ impl Drop for Collector {
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<UnixCpuSample> {
+fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
     // Prefer per-CPU `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` over
     // `host_statistics(HOST_CPU_LOAD_INFO)`: XNU caches the latter for 1s
     // (`HOST_STATISTICS_TIME_WINDOW`) for unprivileged callers, causing
@@ -443,7 +362,7 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<UnixCpuSample> {
                     .saturating_add(nice);
                 idle = idle.saturating_add(cpu_idle);
             }
-            Some(UnixCpuSample { total, idle })
+            Some(CpuSample { total, idle })
         } else {
             None
         };
@@ -475,11 +394,11 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<UnixCpuSample> {
     let idle = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_IDLE as usize]);
     let nice = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_NICE as usize]);
     let total = user.saturating_add(sys).saturating_add(idle).saturating_add(nice);
-    Some(UnixCpuSample { total, idle })
+    Some(CpuSample { total, idle })
 }
 
 #[cfg(target_os = "freebsd")]
-fn read_cpu_ticks() -> Option<UnixCpuSample> {
+fn read_cpu_ticks() -> Option<CpuSample> {
     let mut times = [0 as libc::c_long; 5];
     let mut len: libc::size_t = std::mem::size_of_val(&times);
     let rc = unsafe {
@@ -497,7 +416,7 @@ fn read_cpu_ticks() -> Option<UnixCpuSample> {
     let vals: [u64; 5] = times.map(|v| u64::try_from(v).unwrap_or(0));
     let total = vals.iter().copied().fold(0u64, u64::saturating_add);
     let idle = vals[4];
-    Some(UnixCpuSample { total, idle })
+    Some(CpuSample { total, idle })
 }
 
 #[cfg(target_os = "macos")]

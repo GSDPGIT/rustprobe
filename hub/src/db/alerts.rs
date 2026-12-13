@@ -6,7 +6,6 @@ use rusqlite::{params, Row};
 
 use super::{read_optional, read_rows};
 use super::models::{map_alert_log_row, AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
-use super::schema::next_id;
 use super::Db;
 use crate::crypto::Keyring;
 
@@ -48,29 +47,29 @@ impl Db {
     pub fn create_notify_channel(&self, input: &NotifyChannelInput) -> Result<i64> {
         let target_enc = self.keyring.seal(&input.target)?;
         let secret_enc = self.keyring.seal(&input.secret)?;
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let existing: i64 = tx.query_row("SELECT COUNT(*) FROM notify_channel", [], |r| r.get(0))?;
-        if existing >= Self::MAX_NOTIFY_CHANNELS {
-            refuse!("通知通道最多创建 {} 个", Self::MAX_NOTIFY_CHANNELS);
-        }
-        let id = next_id(&tx, "notify_channel")?;
-        tx.execute(
-            "INSERT INTO notify_channel (id, name, kind, target, secret, groups, events, enabled, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                input.name,
-                input.kind,
-                target_enc,
-                secret_enc,
-                input.groups,
-                input.events,
-                i64::from(input.enabled),
-                Utc::now().timestamp(),
-            ],
-        )?;
-        self.commit_issued(tx, "notify_channel", id)
+        self.create_limited(
+            "notify_channel",
+            Self::MAX_NOTIFY_CHANNELS,
+            |cap| format!("通知通道最多创建 {cap} 个"),
+            |tx, id| {
+                tx.execute(
+                    "INSERT INTO notify_channel (id, name, kind, target, secret, groups, events, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        input.name,
+                        input.kind,
+                        target_enc,
+                        secret_enc,
+                        input.groups,
+                        input.events,
+                        i64::from(input.enabled),
+                        Utc::now().timestamp(),
+                    ],
+                )?;
+                Ok(())
+            },
+        )
     }
 
     pub fn update_notify_channel(&self, id: i64, input: &NotifyChannelInput) -> Result<bool> {

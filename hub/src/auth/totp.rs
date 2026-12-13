@@ -2,14 +2,16 @@
 //! with single-use recovery codes and replay prevention.
 
 use anyhow::Result;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::Utc;
 use serde::Deserialize;
 
 use super::session::{constant_eq, percent_encode, sha256};
-use crate::api::{answer, fail, Admin};
+use crate::api::{reply, answer, fail, Admin};
 use crate::App;
 
 pub const TOTP_SECRET: &str = "totp_secret";
@@ -205,10 +207,7 @@ pub async fn totp_disable(Admin(app): Admin) -> Response {
         .set(TOTP_SECRET, "")
         .and_then(|()| app.db.set(TOTP_RECOVERY, ""))
         .and_then(|()| app.db.set(TOTP_LAST_STEP, ""));
-    match cleared {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::acknowledge(cleared)
 }
 
 #[cfg(test)]

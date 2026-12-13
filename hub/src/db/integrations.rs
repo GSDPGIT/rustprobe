@@ -52,10 +52,7 @@ impl Db {
     }
 
     pub(crate) fn create_domain_watch_in(tx: &Transaction<'_>, input: &DomainWatchInput) -> Result<i64> {
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM domain_watch", [], |r| r.get(0))?;
-        if count >= Self::MAX_DOMAIN_WATCHES {
-            refuse!("域名监控最多创建 {} 个", Self::MAX_DOMAIN_WATCHES);
-        }
+        super::check_capacity(tx, "domain_watch", Self::MAX_DOMAIN_WATCHES, |cap| format!("域名监控最多创建 {cap} 个"))?;
         let id = next_id(tx, "domain_watch")?;
         tx.execute(
             "INSERT INTO domain_watch (id, name, domain, port, expect_dns, interval_secs, alert_days, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -131,10 +128,7 @@ impl Db {
         let token = format!("pm_{}", hex::encode(rand::random::<[u8; 20]>()));
         let digest = sha256_hex(&token);
         let sealed = self.keyring.seal(&token)?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM push_monitor", [], |r| r.get(0))?;
-        if count >= Self::MAX_PUSH_MONITORS {
-            refuse!("被动心跳监控最多创建 {} 个", Self::MAX_PUSH_MONITORS);
-        }
+        super::check_capacity(tx, "push_monitor", Self::MAX_PUSH_MONITORS, |cap| format!("被动心跳监控最多创建 {cap} 个"))?;
         let id = next_id(tx, "push_monitor")?;
         tx.execute(
             "INSERT INTO push_monitor (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
@@ -505,35 +499,30 @@ impl Db {
 
     pub fn create_ddns_rule(&self, input: &DdnsRuleInput) -> Result<i64> {
         let sealed = self.keyring.seal(&input.token)?;
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM ddns_rule", [], |r| r.get(0))?;
-        if count >= Self::MAX_DDNS_RULES {
-            refuse!("DDNS 规则最多创建 {} 条", Self::MAX_DDNS_RULES);
-        }
-        let id = next_id(&tx, "ddns_rule")?;
-        tx.execute(
-            "INSERT INTO ddns_rule (id, node_id, provider, zone_id, record_name, token_enc, ip_mode, enabled, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                input.node_id,
-                input.provider,
-                input.zone_id,
-                input.record_name,
-                sealed,
-                input.ip_mode,
-                i64::from(input.enabled),
-                Utc::now().timestamp(),
-            ],
+        self.create_limited(
+            "ddns_rule",
+            Self::MAX_DDNS_RULES,
+            |cap| format!("DDNS 规则最多创建 {cap} 条"),
+            |tx, id| {
+                tx.execute(
+                    "INSERT INTO ddns_rule (id, node_id, provider, zone_id, record_name, token_enc, ip_mode, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        input.node_id,
+                        input.provider,
+                        input.zone_id,
+                        input.record_name,
+                        sealed,
+                        input.ip_mode,
+                        i64::from(input.enabled),
+                        Utc::now().timestamp(),
+                    ],
+                )
+                .map_err(super::constraint("绑定的节点不存在"))?;
+                Ok(())
+            },
         )
-        .map_err(|err| match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                anyhow::Error::from(err).context(crate::Shown("绑定的节点不存在".to_owned()))
-            }
-            _ => err.into(),
-        })?;
-        self.commit_issued(tx, "ddns_rule", id)
     }
 
     pub fn update_ddns_rule(&self, id: i64, input: &DdnsRuleInput) -> Result<bool> {
@@ -559,12 +548,7 @@ impl Db {
                     i64::from(input.enabled),
                 ],
             )
-            .map_err(|err| match err.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                    anyhow::Error::from(err).context(crate::Shown("绑定的节点不存在".to_owned()))
-                }
-                _ => err.into(),
-            })?;
+            .map_err(super::constraint("绑定的节点不存在"))?;
         Ok(changed > 0)
     }
 

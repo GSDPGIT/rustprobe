@@ -5,10 +5,12 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::Path;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use chrono::{TimeZone, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value};
@@ -20,7 +22,7 @@ use super::channels::{
     render_template, resolve_targets, sign_dingtalk_url, sign_feishu, Target,
 };
 use super::sweep::build_fleet_digest;
-use crate::api::{answer, fail, Admin};
+use crate::api::{reply, answer, fail, Admin};
 use crate::db::AlertLogInput;
 use crate::zone::Zone;
 use crate::{App, Shared};
@@ -542,23 +544,17 @@ pub async fn digest_test(Admin(app): Admin) -> Response {
         return answer(StatusCode::BAD_REQUEST, "还没有配置通知渠道");
     }
     match send_direct_batch(&app, &targets, &note).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => reply::ok(),
         Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
     }
 }
 
 pub async fn list_logs(Admin(app): Admin) -> Response {
-    match db_blocking(|| app.db.alert_logs(500)) {
-        Ok(logs) => Json(json!({ "logs": logs })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::field("logs", db_blocking(|| app.db.alert_logs(500)))
 }
 
 pub async fn clear_logs(Admin(app): Admin) -> Response {
-    match db_blocking(|| app.db.clear_alert_logs()) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => fail(err),
-    }
+    reply::acknowledge(db_blocking(|| app.db.clear_alert_logs()))
 }
 
 pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -600,7 +596,7 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         return answer(StatusCode::BAD_REQUEST, "没有找到可重试的通知渠道");
     }
     match send_direct_batch(&app, &targets, &note).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => reply::ok(),
         Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
     }
 }

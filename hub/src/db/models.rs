@@ -33,13 +33,20 @@ impl Span {
     }
 }
 
-fn default_true() -> bool { true }
-fn default_usd() -> String { "USD".to_owned() }
-fn default_monthly() -> String { "monthly".to_owned() }
-fn default_sum() -> String { "sum".to_owned() }
-fn default_reset_day() -> u32 { 1 }
-fn default_binary_base() -> u32 { 1024 }
-fn default_tcp_kind() -> String { "tcp".to_owned() }
+/// Shared input defaults for REST, GitOps and direct record creation. Node's
+/// Rust Default remains deliberately private, unlike its REST public flag.
+pub(crate) mod defaults {
+    pub fn enabled() -> bool { true }
+    pub fn currency() -> String { "USD".to_owned() }
+    pub fn cycle() -> String { "monthly".to_owned() }
+    pub fn mode() -> String { "sum".to_owned() }
+    pub fn reset_day() -> u32 { 1 }
+    pub fn base() -> u32 { 1024 }
+    pub fn protocol() -> String { "tcp".to_owned() }
+    pub fn push_interval() -> i64 { 300 }
+    pub fn push_grace() -> i64 { 60 }
+    pub fn alert_after() -> i64 { 3 }
+}
 
 fn decode_optional_expiry<'de, D: serde::Deserializer<'de>>(
     de: D,
@@ -90,18 +97,18 @@ macro_rules! node_projection {
 node_projection! {
     row, vault;
     name: String,
-    #[serde(default = "default_true")] public: bool => row.next().unwrap_or(true),
+    #[serde(default = "defaults::enabled")] public: bool => row.next().unwrap_or(true),
     #[serde(default)] sort: i64,
     #[serde(default)] price: f64,
-    #[serde(default = "default_usd")] currency: String,
-    #[serde(default = "default_monthly")] billing_cycle: String,
+    #[serde(default = "defaults::currency")] currency: String,
+    #[serde(default = "defaults::cycle")] billing_cycle: String,
     expires_at: Option<String>,
     #[serde(default)] remark: String,
     #[serde(default)] public_remark: String,
     #[serde(default)] traffic_limit: i64,
-    #[serde(default = "default_binary_base")] traffic_base: u32 => if row.next::<i64>().ok() == Some(1000) { 1000 } else { 1024 },
-    #[serde(default = "default_sum")] traffic_mode: String,
-    #[serde(default = "default_reset_day")] traffic_reset_day: u32 => row.next::<i64>().unwrap_or_default() as u32,
+    #[serde(default = "defaults::base")] traffic_base: u32 => if row.next::<i64>().ok() == Some(1000) { 1000 } else { 1024 },
+    #[serde(default = "defaults::mode")] traffic_mode: String,
+    #[serde(default = "defaults::reset_day")] traffic_reset_day: u32 => row.next::<i64>().unwrap_or_default() as u32,
     #[serde(default)] traffic_reset_time: u32 => row.next::<i64>().unwrap_or_default() as u32,
     #[serde(default)] billing_timezone: String,
     #[serde(default)] hostname: String,
@@ -140,7 +147,7 @@ node_projection! {
 // their bind parameters prevents column drift when adding a setting.
 macro_rules! node_changes {
     ($($field:ident: $ty:ty $(as $col:ident)?,)+) => {
-        #[derive(Deserialize, Default)]
+        #[derive(Deserialize, Default, PartialEq)]
         #[serde(default)]
         pub struct NodePatch {
             /// Omission preserves the expiry; an explicit null clears it.
@@ -230,34 +237,77 @@ impl Traffic {
     }
 }
 
-/// Scheduled latency/HTTP/ICMP probe task distributed to assigned agents.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PingTask {
-    #[serde(default)] pub id: i64,
-    pub name: String,
-    pub target: String,
-    #[serde(default)] pub interval: i64,
-    #[serde(default)] pub nodes: Vec<i64>,
-    #[serde(default)] pub auto_join: bool,
-    #[serde(default = "default_tcp_kind")] pub kind: String,
-    #[serde(default)] pub expect_code: i64,
-    #[serde(default)] pub expect_keyword: String,
-    #[serde(default, skip_deserializing)] pub last_cert_days: Option<i64>,
-    #[serde(default, skip_deserializing)] pub last_status: Option<i64>,
-    #[serde(default, skip_deserializing)] pub last_jitter: Option<i64>,
-    #[serde(default)] pub card_pin: bool,
-    #[serde(default)] pub chain: String,
-    #[serde(default, skip_serializing)] pub base: Option<Vec<i64>>,
+// Nodes and the edit baseline are request fields, not SQLite columns. Keep
+// their JSON positions while deriving the ordered projection and its reader.
+macro_rules! probe_task {
+    (
+        before_nodes: { $($(#[$head_attr:meta])* $head:ident: $head_ty:ty,)+ }
+        after_nodes: { $($(#[$tail_attr:meta])* $tail:ident: $tail_ty:ty,)+ }
+    ) => {
+        #[derive(Serialize, Deserialize, Debug, Clone)]
+        pub struct PingTask {
+            #[serde(default)]
+            pub id: i64,
+            $($(#[$head_attr])* pub $head: $head_ty,)+
+            #[serde(default)]
+            pub nodes: Vec<i64>,
+            $($(#[$tail_attr])* pub $tail: $tail_ty,)+
+            #[serde(default, skip_serializing)]
+            pub base: Option<Vec<i64>>,
+        }
+
+        impl PingTask {
+            pub(super) const LIST: &'static str = concat!(
+                "SELECT id",
+                $(", ", stringify!($head),)+
+                $(", ", stringify!($tail),)+
+                " FROM ping_task ORDER BY sort, id"
+            );
+
+            pub(super) fn decode(row: &Row<'_>) -> rusqlite::Result<Self> {
+                let mut fields = StrictCursor(row, 0);
+                Ok(Self {
+                    id: fields.next()?,
+                    $($head: fields.next()?,)+
+                    nodes: Vec::new(),
+                    $($tail: fields.next()?,)+
+                    base: None,
+                })
+            }
+        }
+
+        impl Default for PingTask {
+            fn default() -> Self {
+                Self {
+                    id: 0,
+                    $($head: Default::default(),)+
+                    nodes: Vec::new(),
+                    $($tail: probe_task!(@default $tail),)+
+                    base: None,
+                }
+            }
+        }
+    };
+    (@default kind) => { defaults::protocol() };
+    (@default $other:ident) => { Default::default() };
 }
 
-impl Default for PingTask {
-    fn default() -> Self {
-        Self {
-            id: 0, name: String::new(), target: String::new(), interval: 0, nodes: Vec::new(),
-            auto_join: false, kind: default_tcp_kind(), expect_code: 0, expect_keyword: String::new(),
-            last_cert_days: None, last_status: None, last_jitter: None,
-            card_pin: false, chain: String::new(), base: None,
-        }
+probe_task! {
+    before_nodes: {
+        name: String,
+        target: String,
+        #[serde(default)] interval: i64,
+    }
+    after_nodes: {
+        #[serde(default)] auto_join: bool,
+        #[serde(default = "defaults::protocol")] kind: String,
+        #[serde(default)] expect_code: i64,
+        #[serde(default)] expect_keyword: String,
+        #[serde(default, skip_deserializing)] last_cert_days: Option<i64>,
+        #[serde(default, skip_deserializing)] last_status: Option<i64>,
+        #[serde(default, skip_deserializing)] last_jitter: Option<i64>,
+        #[serde(default)] card_pin: bool,
+        #[serde(default)] chain: String,
     }
 }
 
@@ -366,15 +416,48 @@ pub struct PushMonitorRow {
     pub chain: String, pub fail_streak: i64, pub alert_after: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PushMonitorInput {
-    pub name: String, pub group_name: String, pub interval_secs: i64, pub grace_secs: i64,
-    pub notify: bool, pub public: bool, pub node_id: Option<i64>, pub chain: String, pub alert_after: i64,
+    pub name: String,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default = "defaults::push_interval")]
+    pub interval_secs: i64,
+    #[serde(default = "defaults::push_grace")]
+    pub grace_secs: i64,
+    #[serde(default = "defaults::enabled")]
+    pub notify: bool,
+    #[serde(default)]
+    pub public: bool,
+    pub node_id: Option<i64>,
+    #[serde(default)]
+    pub chain: String,
+    #[serde(default = "defaults::alert_after")]
+    pub alert_after: i64,
 }
 
 impl Default for PushMonitorInput {
     fn default() -> Self {
-        Self { name: String::new(), group_name: String::new(), interval_secs: 300, grace_secs: 60, notify: true, public: false, node_id: None, chain: String::new(), alert_after: 3 }
+        Self {
+            name: String::new(),
+            group_name: String::new(),
+            interval_secs: defaults::push_interval(),
+            grace_secs: defaults::push_grace(),
+            notify: defaults::enabled(),
+            public: false,
+            node_id: None,
+            chain: String::new(),
+            alert_after: defaults::alert_after(),
+        }
+    }
+}
+
+impl PushMonitorInput {
+    pub(crate) fn bounded(mut self) -> Self {
+        self.interval_secs = self.interval_secs.clamp(15, 30 * 86_400);
+        self.grace_secs = self.grace_secs.clamp(5, 86_400);
+        self.alert_after = self.alert_after.clamp(1, 20);
+        self
     }
 }
 

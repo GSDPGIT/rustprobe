@@ -5,14 +5,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Instant;
 
-/// Loopback, virtual container, bridge, and tunnel interface prefixes ignored
-/// by default so traffic and host IP identity are not double-counted.
-pub(in crate::collect) const SKIP_IFACES: &[&str] = &[
-    "lo", "docker", "veth", "br-", "virbr", "tap", "tun", "utun", "mihomo", "clash", "wg",
-    "tailscale", "cni", "flannel", "podman", "fwbr", "fwpr", "fwln", "ifb", "gretap", "erspan",
-    "kube", "cali", "nerdctl", "lxc", "cilium", "zt",
-];
-
 /// Cloudflare WARP `/32` IPv6 prefix excluded from host identity addresses.
 const WARP_V6_PREFIX: [u16; 2] = [0x2606, 0x4700];
 
@@ -76,7 +68,31 @@ pub fn is_public(addr: IpAddr) -> bool {
 }
 
 pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
-    iface.eq_ignore_ascii_case("meta") || SKIP_IFACES.iter().any(|pfx| iface.starts_with(pfx))
+    if iface.eq_ignore_ascii_case("meta") {
+        return true;
+    }
+    // Only compare virtual-interface prefixes sharing the first byte. This
+    // keeps a short path for common physical eth/en/wlan device names.
+    match iface.as_bytes().first() {
+        Some(b'b') => iface.starts_with("br-"),
+        Some(b'c') => iface.starts_with("clash") || iface.starts_with("cni") || iface.starts_with("cali") || iface.starts_with("cilium"),
+        Some(b'd') => iface.starts_with("docker"),
+        Some(b'e') => iface.starts_with("erspan"),
+        Some(b'f') => iface.starts_with("flannel") || iface.starts_with("fwbr") || iface.starts_with("fwpr") || iface.starts_with("fwln"),
+        Some(b'g') => iface.starts_with("gretap"),
+        Some(b'i') => iface.starts_with("ifb"),
+        Some(b'k') => iface.starts_with("kube"),
+        Some(b'l') => iface.starts_with("lo") || iface.starts_with("lxc"),
+        Some(b'm') => iface.starts_with("mihomo"),
+        Some(b'n') => iface.starts_with("nerdctl"),
+        Some(b'p') => iface.starts_with("podman"),
+        Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
+        Some(b'u') => iface.starts_with("utun"),
+        Some(b'v') => iface.starts_with("veth") || iface.starts_with("virbr"),
+        Some(b'w') => iface.starts_with("wg"),
+        Some(b'z') => iface.starts_with("zt"),
+        _ => false,
+    }
 }
 
 pub(in crate::collect) fn lends_address(iface: &str, addr: IpAddr) -> bool {
@@ -92,19 +108,20 @@ pub(in crate::collect) fn lends_address(iface: &str, addr: IpAddr) -> bool {
 }
 
 pub(in crate::collect) fn pick(candidates: &[IpAddr], transient_v6: &[Ipv6Addr]) -> (String, String) {
-    let choose = |want_v6: bool| -> String {
-        candidates
-            .iter()
-            .copied()
-            .filter(|addr| addr.is_ipv6() == want_v6)
-            .min_by_key(|addr| {
-                let is_temp = matches!(addr, IpAddr::V6(v6) if transient_v6.contains(v6));
-                (!is_public(*addr), is_temp)
-            })
-            .map(|addr| addr.to_string())
-            .unwrap_or_default()
+    let priority = |candidate: &IpAddr| {
+        let temporary = matches!(candidate, IpAddr::V6(ip) if transient_v6.contains(ip));
+        (!is_public(*candidate), temporary)
     };
-    (choose(false), choose(true))
+    let mut best = [None, None];
+    for address in candidates {
+        let slot = &mut best[usize::from(address.is_ipv6())];
+        let score = priority(address);
+        if slot.is_none_or(|(current, _)| score < current) {
+            *slot = Some((score, address));
+        }
+    }
+    let [ipv4, ipv6] = best.map(|item| item.map_or_else(String::new, |(_, ip)| ip.to_string()));
+    (ipv4, ipv6)
 }
 
 pub(in crate::collect) fn epoch<'a>(

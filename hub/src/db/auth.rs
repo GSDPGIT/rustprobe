@@ -77,25 +77,24 @@ impl Db {
         expected_name: &str,
         expected_hash: &str,
     ) -> Result<Option<SessionMeta>> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx.execute(
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
-             SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
-             FROM panel_user WHERE id = ?3 AND username = ?4 AND password_hash = ?5",
-            params![token_hash, expires_at, user_id, expected_name, expected_hash],
-        )?;
-        let meta = if inserted > 0 {
-            Some(tx.query_row(
-                "SELECT expires_at, user_id, username, role, allowed_groups FROM session WHERE token_hash = ?1",
-                [token_hash],
-                decode_session_meta,
-            )?)
-        } else {
-            None
-        };
-        tx.commit()?;
-        Ok(meta)
+        self.write(rusqlite::TransactionBehavior::Immediate, |tx| {
+            let inserted = tx.execute(
+                "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
+                 SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
+                 FROM panel_user WHERE id = ?3 AND username = ?4 AND password_hash = ?5",
+                params![token_hash, expires_at, user_id, expected_name, expected_hash],
+            )?;
+            let meta = if inserted > 0 {
+                Some(tx.query_row(
+                    "SELECT expires_at, user_id, username, role, allowed_groups FROM session WHERE token_hash = ?1",
+                    [token_hash],
+                    decode_session_meta,
+                )?)
+            } else {
+                None
+            };
+            Ok(meta)
+        })
     }
 
     pub fn create_sso_session(
@@ -220,18 +219,13 @@ impl Db {
     pub fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if tx.query_row("SELECT COUNT(*) FROM passkey", [], |r| r.get::<_, i64>(0))? >= Self::MAX_PASSKEYS {
-            refuse!("Passkey 最多绑定 {} 把", Self::MAX_PASSKEYS);
-        }
+        super::check_capacity(&tx, "passkey", Self::MAX_PASSKEYS, |cap| format!("Passkey 最多绑定 {cap} 把"))?;
         let id = next_id(&tx, "passkey")?;
         tx.execute(
             "INSERT INTO passkey (id, name, cred_id, alg, public_key, sign_count, created_at, last_used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
             params![id, name, cred_id, alg, public_key, sign_count, Utc::now().timestamp()],
         )
-        .map_err(|err| match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown("这把安全密钥已经绑定过了".to_owned())),
-            _ => err.into(),
-        })?;
+        .map_err(super::constraint("这把安全密钥已经绑定过了"))?;
         self.commit_issued(tx, "passkey", id)?;
         self.has_passkeys.store(true, Ordering::Relaxed);
         Ok(id)
@@ -249,27 +243,35 @@ impl Db {
     }
 
     pub fn api_keys(&self) -> Result<Vec<ApiKeyInfo>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached("SELECT id, name, prefix, scopes, created_at, last_used_at FROM api_key ORDER BY id DESC")?;
-        let rows = stmt.query_map([], |r| Ok(ApiKeyInfo { id: r.get(0)?, name: r.get(1)?, prefix: r.get(2)?, scopes: r.get(3)?, created_at: r.get(4)?, last_used_at: r.get(5)? }))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = "SELECT id, name, prefix, scopes, created_at, last_used_at FROM api_key ORDER BY id DESC";
+        read_rows(&self.reader(), sql, [], |row| {
+            Ok(ApiKeyInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                prefix: row.get(2)?,
+                scopes: row.get(3)?,
+                created_at: row.get(4)?,
+                last_used_at: row.get(5)?,
+            })
+        })
     }
 
     pub fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
         let key_plain = format!("lp_{}", hex::encode(rand::random::<[u8; 24]>()));
         let prefix: String = key_plain.chars().take(11).collect();
         let digest = sha256_hex(&key_plain);
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if tx.query_row("SELECT COUNT(*) FROM api_key", [], |r| r.get::<_, i64>(0))? >= Self::MAX_API_KEYS {
-            refuse!("API Key 最多创建 {} 个", Self::MAX_API_KEYS);
-        }
-        let id = next_id(&tx, "api_key")?;
-        tx.execute(
-            "INSERT INTO api_key (id, name, prefix, key_hash, scopes, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-            params![id, name, &prefix, &digest, scopes, Utc::now().timestamp()],
+        let id = self.create_limited(
+            "api_key",
+            Self::MAX_API_KEYS,
+            |cap| format!("API Key 最多创建 {cap} 个"),
+            |tx, id| {
+                tx.execute(
+                    "INSERT INTO api_key (id, name, prefix, key_hash, scopes, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                    params![id, name, &prefix, &digest, scopes, Utc::now().timestamp()],
+                )?;
+                Ok(())
+            },
         )?;
-        self.commit_issued(tx, "api_key", id)?;
         Ok(CreatedApiKey { id, name: name.to_owned(), prefix, scopes: scopes.to_owned(), key: key_plain })
     }
 
@@ -335,25 +337,20 @@ impl Db {
         allowed_groups: &str,
     ) -> Result<i64> {
         let norm = username.trim().to_ascii_lowercase();
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM panel_user", [], |r| r.get(0))?;
-        if count >= Self::MAX_PANEL_USERS {
-            refuse!("子账号最多创建 {} 个", Self::MAX_PANEL_USERS);
-        }
-        let id = next_id(&tx, "panel_user")?;
-        tx.execute(
-            "INSERT INTO panel_user (id, username, password_hash, role, allowed_groups, created_at, last_login_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-            params![id, norm, password_hash, role, allowed_groups, Utc::now().timestamp()],
+        self.create_limited(
+            "panel_user",
+            Self::MAX_PANEL_USERS,
+            |cap| format!("子账号最多创建 {cap} 个"),
+            |tx, id| {
+                tx.execute(
+                    "INSERT INTO panel_user (id, username, password_hash, role, allowed_groups, created_at, last_login_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                    params![id, norm, password_hash, role, allowed_groups, Utc::now().timestamp()],
+                )
+                .map_err(super::constraint("该用户名已存在"))?;
+                Ok(())
+            },
         )
-        .map_err(|err| match err.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                anyhow::Error::from(err).context(crate::Shown("该用户名已存在".to_owned()))
-            }
-            _ => err.into(),
-        })?;
-        self.commit_issued(tx, "panel_user", id)
     }
 
     pub fn update_panel_user(&self, id: i64, input: &PanelUserInput) -> Result<bool> {
@@ -371,12 +368,7 @@ impl Db {
                  WHERE id = ?1",
                 params![id, norm, rotating_pw, pw_hash, input.role, input.allowed_groups],
             )
-            .map_err(|err| match err.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::ConstraintViolation) => {
-                    anyhow::Error::from(err).context(crate::Shown("该用户名已存在".to_owned()))
-                }
-                _ => err.into(),
-            })?;
+            .map_err(super::constraint("该用户名已存在"))?;
         if changed == 0 {
             return Ok(false);
         }
@@ -399,18 +391,37 @@ impl Db {
     }
 
     pub fn delete_panel_user(&self, id: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
-        let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(removed > 0)
+        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+            tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+            let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
+            Ok(removed > 0)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_user_inserts_never_publish_or_consume_a_sequence_number() -> Result<()> {
+        let db = Db::open(":memory:")?;
+        let create = |name: &str| db.create_panel_user(name, "hash", "viewer", "group");
+        let first = create("Reader")?;
+        assert_eq!(create(" reader ").unwrap_err().to_string(), "该用户名已存在");
+        for offset in 1..Db::MAX_PANEL_USERS {
+            assert_eq!(create(&format!("reader-{offset}"))?, first + offset);
+        }
+        let issued = db.get("panel_user_id_issued");
+        let error = create("next").unwrap_err();
+        assert_eq!(error.to_string(), format!("子账号最多创建 {} 个", Db::MAX_PANEL_USERS));
+        assert_eq!(db.get("panel_user_id_issued"), issued);
+        assert!(db.panel_user_by_username("next")?.is_none());
+        assert!(db.delete_panel_user(first)?);
+        assert_eq!(create("next")?, first + Db::MAX_PANEL_USERS);
+        assert_eq!(db.panel_users()?.len() as i64, Db::MAX_PANEL_USERS);
+        Ok(())
+    }
 
     #[test]
     fn external_password_reset_invalidates_sessions_across_instances() {

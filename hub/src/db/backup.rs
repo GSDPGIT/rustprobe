@@ -10,8 +10,8 @@ use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
 use super::schema::{
-    check_encrypted_credentials, columns_of, issued, migrate, put_setting, ADDED_TABLES, ID_TABLES,
-    SCHEMA, SCHEMA_VERSION, TABLES,
+    check_encrypted_credentials, columns_of, issued, managed_tables, migrate, put_setting, ID_TABLES,
+    SCHEMA, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
 use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only, Db};
@@ -41,7 +41,7 @@ impl Db {
 
         let mut rows = Map::new();
         let mut metric_chunks = 0i64;
-        for table in TABLES {
+        for table in managed_tables() {
             let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
             if table == "metric_chunk" {
                 metric_chunks = count;
@@ -116,14 +116,14 @@ impl Db {
             refuse!("文件里有视图或触发器，不是 hub 导出的备份");
         }
 
-        for table in TABLES.iter().filter(|t| !ADDED_TABLES.contains(t)) {
-            let exists: i64 = candidate.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
-                |r| r.get(0),
+        {
+            let mut present = candidate.prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             )?;
-            if exists == 0 {
-                refuse!("{INVALID_MSG}：缺少 {table} 表");
+            for required in V1_TABLES {
+                if !present.exists([required])? {
+                    refuse!("{INVALID_MSG}：缺少 {required} 表");
+                }
             }
         }
 
@@ -147,7 +147,7 @@ impl Db {
         reference.execute_batch(SCHEMA)?;
         let ref_keyring = Keyring::from_bytes([0u8; 32])?;
         migrate(&reference, SCHEMA_VERSION, &ref_keyring)?;
-        for table in TABLES {
+        for table in managed_tables() {
             let want = columns_of(&reference, table)?;
             let got = columns_of(&candidate, table)?;
             let mut missing: Vec<&str> = want.difference(&got).map(String::as_str).collect();
