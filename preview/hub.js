@@ -252,7 +252,7 @@
       ...(entry.id === 3 ? { net_diag: "ip_blocked" } : {}),
       metrics, country, group, public_remark: remark, ...sla, os, kernel, arch, virt,
       cpu_name: entry.id % 2 === 0 ? "AMD EPYC 9654 96-Core Processor" : "Intel(R) Xeon(R) Gold 6430",
-      cpu_cores: 2 + (entry.id % 8), mem_total: memCap, swap_total: GB, disk_total: diskCap, agent_version: "5.9.0",
+      cpu_cores: 2 + (entry.id % 8), mem_total: memCap, swap_total: GB, disk_total: diskCap, agent_version: "0.1.0",
       ...(state === "fresh" ? { last_seen: 0, last_seen_ago: null } : { last_seen: up ? now : now - DOWN_SEC, last_seen_ago: up ? 0 : DOWN_SEC }),
       billing_cycle: cycle, currency, price, expires_at: expires === null ? null : isoDate(expires), expires_in: expires,
       traffic_limit: entry.id === 12 ? 0 : base === 1000 ? 1e12 : 1024 * GB,
@@ -598,7 +598,7 @@
       if (target) return respondJson(historyPayload(target, url))
     }
     if (/^\/api\/themes\/[^/]+\/config$/.test(p)) {
-      return respondJson({ show_summary: true, default_view: "grid", show_billing: true, target_currency: "CNY", wallpaper_url: "", wallpaper_blur: 16, card_opacity: 0.82, notice: "RustProbe v5.9.0 旗舰预览：支持 Web Worker 独立流解码、三语动态切换 (中/EN/JP)、毛玻璃壁纸工坊、Homelab 宿主机深采 (PVE/UPS/ZFS)、跨境网络诊断/RBL 信誉与状态页故障通知订阅！" })
+      return respondJson({ show_summary: true, default_view: "grid", show_billing: true, target_currency: "CNY", wallpaper_url: "", wallpaper_blur: 16, card_opacity: 0.82, notice: "RustProbe v0.1.0 旗舰预览：支持 Web Worker 独立流解码、三语动态切换 (中/EN/JP)、毛玻璃壁纸工坊、Homelab 宿主机深采 (PVE/UPS/ZFS)、跨境网络诊断/RBL 信誉与状态页故障通知订阅！" })
     }
     return respondText(404, "主题预览站没有这个接口")
   }

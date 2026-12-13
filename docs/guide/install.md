@@ -6,12 +6,14 @@
 
 ## 1. 部署 Hub 服务端
 
+> v0.1.0 是独立发行通道。5.x 用户请先按[迁移说明](../releases/v0.1.0.md)备份，在独立环境验证后切换；下列命令面向新装或同通道升级。
+
 ### 方式 A：Linux `systemd` 签名一键安装（推荐）
 
 准备 `systemd`、`curl`、`openssl`（OpenSSL 3）、`coreutils`、`util-linux`，保存官方发行公钥 `rustprobe-release.pem` 后执行（将 `VERSION` 替换为 [GitHub Releases](https://github.com/GSDPGIT/rustprobe/releases) 最新版本号）：
 
 ```bash
-VERSION=v5.9.0
+VERSION=v0.1.0
 BASE="https://github.com/GSDPGIT/rustprobe/releases/download/$VERSION"
 cat >rustprobe-release.pem <<'PEM'
 -----BEGIN PUBLIC KEY-----
@@ -100,7 +102,7 @@ server {
 验证目标版本的 `install-hub.sh` 签名后执行：
 
 ```bash
-sudo sh ./install-hub.sh --version v5.3.7 --yes
+sudo sh ./install-hub.sh --version v0.1.0 --yes
 ```
 
 安装器会自动复用已有端口与站点配置、创建检查点并等待健康检查通过。若启动失败会自动还原。

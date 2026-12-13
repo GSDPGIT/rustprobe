@@ -1,5 +1,7 @@
 <h1 align="center">RustProbe</h1>
 
+> **v0.1.0 新通道**：从 5.x 手动迁移，保留签名验证和防降级保护。切换前请阅读[备份、迁移与回退说明](docs/releases/v0.1.0.md)。
+
 <p align="center">
   <strong>轻到无感，天生只读。</strong><br />
   Rust 静态单文件服务器探针 · 低内存无终端 · 原生只读 MCP

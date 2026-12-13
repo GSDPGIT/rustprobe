@@ -1,6 +1,6 @@
 [package]
 name = "monitor-agent"
-version = "5.9.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Cross-platform monitoring agent for RustProbe"

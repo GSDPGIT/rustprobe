@@ -225,7 +225,13 @@ jobs:
       - name: Publish signed release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" bin/* --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+        run: |
+          notes=(--generate-notes)
+          if [[ "$GITHUB_REF_NAME" == v0.1.0 ]]; then
+            # The new history has no earlier release to diff against.
+            notes=(--notes-file docs/releases/v0.1.0.md --latest)
+          fi
+          gh release create "$GITHUB_REF_NAME" bin/* --verify-tag "${notes[@]}" --repo "$GITHUB_REPOSITORY"
       - name: Publish registry image
         env:
           GH_TOKEN: ${{ github.token }}

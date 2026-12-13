@@ -298,7 +298,7 @@ export function buildDemoPreviewNodes(): Node[] {
       mem_total: memTotal,
       swap_total: 2 * giB,
       disk_total: diskTotal,
-      agent_version: "5.9.0",
+      agent_version: "0.1.0",
       price: s.price,
       currency: s.cur,
       billing_cycle: s.cycle,

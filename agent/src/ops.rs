@@ -898,7 +898,7 @@ async fn perform_signed_self_upgrade(ctx: &UpgradeContext, target: &str) -> Resu
 
     let wanted = target.trim();
     if !wanted.is_empty() {
-        let wanted_ver = parse_semver(wanted).ok_or_else(|| "期望目标版本号格式无效（应为如 5.7.0）".to_owned())?;
+        let wanted_ver = parse_semver(wanted).ok_or_else(|| "期望目标版本号格式无效（应为如 0.1.0）".to_owned())?;
         if wanted_ver != new_semver {
             let wanted_clean = wanted.strip_prefix('v').unwrap_or(wanted);
             return Err(format!(

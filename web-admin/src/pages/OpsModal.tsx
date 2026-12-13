@@ -205,10 +205,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
             </Stack>
             <TextField
               label="期望目标版本（可选）"
-              hint="留空表示升级到 Hub 当前中继的最新签名版，填写如 5.7.0 可锁定版本"
+              hint="留空表示升级到 Hub 当前中继的最新签名版，填写如 0.1.0 可锁定版本"
               value={targetVer}
               onValue={setTargetVer}
-              placeholder="留空默认最新签名版（如 5.7.0）"
+              placeholder="留空默认最新签名版（如 0.1.0）"
               className="bg-background font-mono text-xs"
             />
             <div>

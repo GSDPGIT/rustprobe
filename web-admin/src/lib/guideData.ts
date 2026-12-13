@@ -184,7 +184,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         type: "code",
         title: "systemd 升级 / 回滚 / 验收命令",
         lang: "bash",
-        code: `# 升级到指定签名版本（复用已有配置并自动建检查点）\nsudo sh ./install-hub.sh --version v5.3.7 --yes\n\n# 如需回滚到升级前的检查点（含数据库）\nsudo sh ./install-hub.sh --rollback --yes\n\n# 验收服务状态与健康检查（正常返回 204）\nsystemctl is-active monitor-hub\n/opt/monitor/monitor-hub --version\ncurl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:28080/healthz`,
+        code: `# 升级到指定签名版本（复用已有配置并自动建检查点）\nsudo sh ./install-hub.sh --version v0.1.0 --yes\n\n# 如需回滚到升级前的检查点（含数据库）\nsudo sh ./install-hub.sh --rollback --yes\n\n# 验收服务状态与健康检查（正常返回 204）\nsystemctl is-active monitor-hub\n/opt/monitor/monitor-hub --version\ncurl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:28080/healthz`,
       },
       {
         type: "callout",
