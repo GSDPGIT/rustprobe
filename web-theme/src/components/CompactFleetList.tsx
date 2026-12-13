@@ -1,3 +1,4 @@
+import { Row, Split, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/memo"
 import type { Node } from "@/lib/api"
 import type { TargetCurrency } from "@/lib/config"
@@ -20,8 +21,8 @@ export function CompactFleetList({ nodes, showBilling, targetCurrency, onOpen, o
     <div className="surface divide-y divide-border/70 overflow-hidden">
       <div className={cn("hidden items-center gap-x-3 bg-muted/35 px-3.5 py-2 text-[11px] font-semibold tracking-wide text-muted-foreground lg:grid", cols)}>
         <span>{isEn ? "Node" : isJa ? "ノード" : "节点"}</span>
-        <div className="grid grid-cols-4 gap-1.5 text-center"><span>CPU</span><span>{t("mem")}</span><span>{t("storage")}</span><span>{t("monthTraffic")}</span></div>
-        <div className="grid grid-cols-2 gap-1.5 text-right"><span>↓ RX</span><span>↑ TX</span></div>
+        <Tiles columns={4} gap={1.5} className="text-center"><span>CPU</span><span>{t("mem")}</span><span>{t("storage")}</span><span>{t("monthTraffic")}</span></Tiles>
+        <Tiles gap={1.5} className="text-right"><span>↓ RX</span><span>↑ TX</span></Tiles>
         <span className="text-right">30d SLA</span>
         {showBilling && <span className="text-right">{t("sortValue")}</span>}
       </div>
@@ -47,25 +48,25 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
   return (
     <div role="button" tabIndex={0} onPointerEnter={onWarmDetail} onClick={openNode} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), openNode())}
       className={cn("grid cursor-pointer items-center gap-x-3 gap-y-2 px-3.5 py-2.5 transition-colors hover:bg-accent/55", cols, offline && (muted ? "bg-maint/[0.03] hover:bg-maint/[0.06]" : "bg-danger/[0.03] hover:bg-danger/[0.06]"))}>
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <Split shrinkable>
+        <Row shrinkable className="flex-1">
           <span title={dotTitle} className={cn("size-2 shrink-0 rounded-full", dotCls)} />
           <CountryFlag code={node.country} /><OsIcon os={node.os} />
           <span className="min-w-0 truncate text-[13px] font-medium text-foreground" title={node.name}>{node.name}</span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        </Row>
+        <Row gap={1.5} className="shrink-0">
           {muted && <span className="rounded bg-maint/14 px-1 py-0.5 text-[10px] font-medium text-maint ring-1 ring-inset ring-maint/30">{pick("Maint", "保守", "维护中")}</span>}
           <WorkloadBadges node={node} compact /><EdgeTelemetryPills node={node} compact />
           {live?.temp && <TempBadge temp={live.temp} />}
           {live && (live.routes?.length || live.unlocks?.length)
             ? <div className="hidden 2xl:block"><RouteUnlockPills routes={live.routes} unlocks={live.unlocks} compact /></div>
             : leadRemark && <span title={leadRemark} className="hidden max-w-26 truncate rounded-md bg-brand/8 px-1.5 py-0.5 text-[10px] font-medium text-brand ring-1 ring-inset ring-brand/18 2xl:inline-block dark:bg-brand/12 dark:ring-brand/25">{leadRemark}</span>}
-          <div className="tnum flex items-center gap-2 text-[11px] font-medium lg:hidden">
+          <Row className="tnum text-[11px] font-medium lg:hidden">
             <span className="text-online">↓{live ? compactRate(live.net_rx) : "—"}</span>
             <span className="text-brand">↑{live ? compactRate(live.net_tx) : "—"}</span>
-          </div>
-        </div>
-      </div>
+          </Row>
+        </Row>
+      </Split>
 
       <div className={cn("grid grid-cols-4 gap-1.5", offline && "opacity-45")}>
         <MiniBar pct={live ? live.cpu : null} label={live ? `${live.cpu.toFixed(0)}%` : "—"} tooltip={`CPU (${node.cpu_cores}C)`} />
@@ -79,10 +80,10 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
         <span className="inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-foreground/85"><IconArrowUp className="size-3 shrink-0 text-brand" />{live ? compactRate(live.net_tx) : "—"}</span>
       </div>
 
-      <div className="flex items-center justify-between lg:justify-end">
+      <Split gap={0} className="lg:justify-end">
         <UptimeBars bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
         {showBilling && <div className="lg:hidden"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
-      </div>
+      </Split>
       {showBilling && <div className="hidden items-center justify-end whitespace-nowrap lg:flex"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
     </div>
   )

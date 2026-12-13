@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, Field, Segments, TextField } from "@/components/common"
-import { Badge, Button, Columns, Input, Row, Stack } from "@/components/ui"
+import { Badge, Button, Cluster, Columns, Input, Row, Stack, Toolbar } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/api"
+import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
@@ -15,13 +16,14 @@ const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string 
 function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial: Partial<PanelUser>; knownGroups: string[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
   const [username, setUsername] = useState(initial.username ?? ""), [password, setPassword] = useState("")
-  const [role, setRole] = useState<UserRole>(initial.role ?? "viewer"), [groupText, setGroupText] = useState(() => normalizeGroupsCsv(initial.allowed_groups)), [busy, setBusy] = useState(false)
+  const [role, setRole] = useState<UserRole>(initial.role ?? "viewer"), [groupText, setGroupText] = useState(() => normalizeGroupsCsv(initial.allowed_groups))
+  const [busy, save] = useDialogSave()
   const picked = normalizeGroupsCsv(groupText).split(",").filter(Boolean)
   const roleInfo = ROLES.find((r) => r.key === role) ?? ROLES[2]
 
   const toggleGroup = (g: string) => { const s = new Set(picked); if (s.has(g)) s.delete(g); else s.add(g); setGroupText([...s].join(", ")) }
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault()
     const clean = username.trim()
     if (!clean) return void toast.error("请填写子账号用户名")
@@ -29,12 +31,11 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
     if (!editing && password.length < 10) return void toast.error("子账号初始密码至少需要 10 位")
     if (editing && password !== "" && password.length < 10) return void toast.error("新密码至少需要 10 位（留空则保持不变）")
     const allowed_groups = role === "admin" ? "" : normalizeGroupsCsv(groupText)
-    setBusy(true)
-    try {
+    return save(async () => {
       if (editing) { await updateUser(initial.id!, { username: clean, role, allowed_groups, ...(password ? { password } : {}) }); toast.success(`子账号「${clean}」已更新`) }
       else { await createUser({ username: clean, password, role, allowed_groups }); toast.success(`子账号「${clean}」已创建`) }
       onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (
@@ -65,13 +66,13 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
         <Field label="允许访问的节点分组 (allowed_groups)" hint="逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）">
           <Input value={groupText} onChange={(e) => setGroupText(e.target.value)} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
           {knownGroups.length > 0 && (
-            <Row wrap gap={1.5} className="pt-1">
+            <Cluster gap={1.5} className="pt-1">
               <span className="text-[11px] text-muted-foreground">点选现有分组：</span>
               {knownGroups.map((g) => (
                 <button key={g} type="button" onClick={() => toggleGroup(g)}
                   className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${picked.includes(g) ? "border-primary bg-primary text-primary-foreground font-medium" : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"}`}>{g}</button>
               ))}
-            </Row>
+            </Cluster>
           )}
         </Field>
       )}
@@ -82,43 +83,41 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
 export function RbacUsersFold() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
   const [accounts, setAccounts] = useState<PanelUser[]>([]), [draft, setDraft] = useState<Partial<PanelUser> | null>(null)
-  const [toDelete, setToDelete] = useState<PanelUser | null>(null), [deleteBusy, setDeleteBusy] = useState(false)
   const refresh = useCallback(() => { listUsers().then(setAccounts).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  async function confirmDelete() {
-    if (!toDelete) return
-    setDeleteBusy(true)
-    try { await deleteUser(toDelete.id); toast.success(`已删除子账号「${toDelete.username}」`); setToDelete(null); refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setDeleteBusy(false) }
-  }
+  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PanelUser>(
+    deleteUser,
+    (user) => `已删除子账号「${user.username}」`,
+    refresh,
+  )
 
   return (
     <AdvancedFold title="多用户分权与分组隔离 (RBAC)" summary="为团队运维或外部客户签发 Admin / Operator / Viewer 子账号，按节点分组隔离可见范围" onOpen={refresh}
       badge={<Badge variant={accounts.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{accounts.length > 0 ? `${accounts.length} 个子账号` : "仅主控"}</Badge>}>
-      <Row wrap split>
+      <Toolbar>
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-3.5 shrink-0" /><span>Operator 可执行计划维护静默，Admin 可执行签名轻运维，Viewer 可查看授权分组节点。</span></p>
         <Button size="sm" onClick={() => setDraft({ role: "viewer", allowed_groups: "" })}><Plus className="size-4" /> 添加子账号</Button>
-      </Row>
+      </Toolbar>
       {accounts.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {accounts.map((acct) => {
             const meta = ROLES.find((r) => r.key === acct.role) ?? ROLES[2], grps = normalizeGroupsCsv(acct.allowed_groups).split(",").filter(Boolean)
             return (
-              <Row key={acct.id} wrap split gap={3} className="py-2.5 text-xs">
+              <Toolbar key={acct.id} gap={3} className="py-2.5 text-xs">
                 <Stack space={1} className="min-w-0">
-                  <Row wrap>
+                  <Cluster>
                     <span className="text-sm font-medium">{acct.username}</span>
                     <Badge variant="outline" className={`px-1.5 py-0 text-[10px] font-normal ${meta.cls}`}>{meta.label}</Badge>
                     {acct.role === "admin" || !grps.length ? <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">全部分组</Badge> : grps.map((g) => <Badge key={g} variant="outline" className="px-1.5 py-0 text-[10px] font-normal">分组: {g}</Badge>)}
-                  </Row>
+                  </Cluster>
                   <div className="tnum text-muted-foreground">创建于 {new Date(acct.created_at * 1000).toLocaleString("zh-CN")} · {acct.last_login_at ? `最近登录 ${new Date(acct.last_login_at * 1000).toLocaleString("zh-CN")}` : "尚未登录"}</div>
                 </Stack>
                 <Row gap={1}>
                   <Button size="icon" variant="ghost" title="编辑子账号" aria-label="编辑子账号" onClick={() => setDraft(acct)}><Pencil className="size-3.5" /></Button>
                   <Button size="icon" variant="ghost" title="删除子账号" aria-label="删除子账号" onClick={() => setToDelete(acct)}><Trash2 className="size-3.5 text-destructive" /></Button>
                 </Row>
-              </Row>
+              </Toolbar>
             )
           })}
         </div>

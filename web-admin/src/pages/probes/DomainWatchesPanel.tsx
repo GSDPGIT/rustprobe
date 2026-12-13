@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, TextField } from "@/components/common"
-import { Badge, Button, Columns, Row, Stack } from "@/components/ui"
+import { Badge, Button, Cluster, Columns, Row, Stack, Toolbar } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/api"
+import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
@@ -23,9 +24,10 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
   const editing = typeof initial.id === "number"
   const [name, setName] = useState(initial.name ?? ""), [domain, setDomain] = useState(initial.domain ?? ""), [portStr, setPortStr] = useState(String(initial.port ?? 443))
   const [dnsTarget, setDnsTarget] = useState(initial.expect_dns ?? ""), [everyStr, setEveryStr] = useState(String(initial.interval_secs ?? 3600))
-  const [warnDaysStr, setWarnDaysStr] = useState(String(initial.alert_days ?? 14)), [busy, setBusy] = useState(false)
+  const [warnDaysStr, setWarnDaysStr] = useState(String(initial.alert_days ?? 14))
+  const [busy, save] = useDialogSave()
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault()
     const cleanName = name.trim(), cleanHost = domain.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
     const portNum = Number(portStr), iv = Number(everyStr), days = Number(warnDaysStr)
@@ -34,12 +36,11 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
     if (!Number.isInteger(iv) || iv < 60 || iv > 86400) return void toast.error("巡检间隔请填 60–86400 秒之间的整数")
     if (!Number.isInteger(days) || days < 1 || days > 365) return void toast.error("提前预警天数请填 1–365 之间的整数")
     const body = { name: cleanName, domain: cleanHost, port: portNum, expect_dns: dnsTarget.trim(), interval_secs: iv, alert_days: days }
-    setBusy(true)
-    try {
+    return save(async () => {
       if (editing) { await updateDomainWatch(initial.id!, body); toast.success(`域名监控「${cleanName}」已更新`) }
       else { await createDomainWatch(body); toast.success(`域名监控「${cleanName}」已添加`) }
       onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (
@@ -85,54 +86,53 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
 
 export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
   const [rows, setRows] = useState<DomainWatch[]>([]), [draft, setDraft] = useState<Partial<DomainWatch> | null>(null)
-  const [toDelete, setToDelete] = useState<DomainWatch | null>(null), [probingId, setProbingId] = useState<number | null>(null), [deleteBusy, setDeleteBusy] = useState(false)
+  const [probingId, runProbe] = usePendingAction<number | null>(null)
   const refresh = useCallback(() => { listDomainWatches().then(setRows).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  async function probe(item: DomainWatch) {
-    setProbingId(item.id)
-    try { await checkDomainWatch(item.id); toast.success(`已完成「${item.domain}」即时巡检`); refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setProbingId(null) }
-  }
-  async function confirmDelete() {
-    if (!toDelete) return
-    setDeleteBusy(true)
-    try { await deleteDomainWatch(toDelete.id); toast.success(`已删除域名监控「${toDelete.name}」`); setToDelete(null); refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setDeleteBusy(false) }
-  }
+  const probe = (item: DomainWatch) => runProbe(item.id, async () => {
+    await checkDomainWatch(item.id)
+    toast.success(`已完成「${item.domain}」即时巡检`)
+    refresh()
+  })
+  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<DomainWatch>(
+    deleteDomainWatch,
+    (item) => `已删除域名监控「${item.name}」`,
+    refresh,
+  )
 
   const warnCnt = rows.filter((w) => w.chain_ok === false || w.chain_ok === 0 || w.dns_ok === false || w.dns_ok === 0 || (typeof w.domain_days === "number" && w.domain_days <= w.alert_days) || (typeof w.cert_days === "number" && w.cert_days <= w.alert_days)).length
   return (
     <AdvancedFold title="域名到期 (RDAP) · DNS 防劫持 · 证书链监控" summary="由 Hub 定期巡检域名注册到期天数、SSL 证书及中间证书链完整性与权威 DNS 解析一致性" onOpen={refresh}
       badge={<Row gap={1.5}>{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></Row>}>
-      <Row wrap split>
+      <Toolbar>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><GlobeLock className="size-3.5 shrink-0" /><span>防止因忘记续费域名、缺少中间证书导致移动端报错或上游 DNS 污染劫持。</span></span>
         {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", domain: "", port: 443, expect_dns: "", interval_secs: 3600, alert_days: 14 })}><Plus className="size-4" /> 添加域名监控</Button>}
-      </Row>
+      </Toolbar>
       {rows.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {rows.map((item) => {
             const hasDom = typeof item.domain_days === "number", hasCert = typeof item.cert_days === "number"
             return (
-              <Row key={item.id} wrap split gap={3} className="py-3 text-xs">
+              <Toolbar key={item.id} gap={3} className="py-3 text-xs">
                 <Stack space={1.5} className="min-w-0 flex-1">
-                  <Row wrap>
+                  <Cluster>
                     <span className="text-sm font-medium">{item.name}</span>
                     <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.domain}:{item.port}</code>
                     {item.expect_dns && <span className="tnum text-muted-foreground">期望 IP: {item.expect_dns}</span>}
-                  </Row>
-                  <Row wrap gap={1.5}>
+                  </Cluster>
+                  <Cluster gap={1.5}>
                     {hasDom && <DomainDaysTag days={item.domain_days!} alertDays={item.alert_days} />}
                     {hasCert && <CertDaysBadge days={item.cert_days!} />}
                     <FlagCheckTag value={item.chain_ok} okText="证书链完整" failText="证书链缺失/异常" />
                     <FlagCheckTag value={item.dns_ok} okText="DNS 正常" failText="DNS 偏离/劫持" />
                     {!hasDom && !hasCert && item.chain_ok == null && item.dns_ok == null && <span className="text-muted-foreground">等待首次检测</span>}
-                  </Row>
+                  </Cluster>
                   {(item.resolved_ips || item.last_error) && (
-                    <Row wrap className="tnum text-[11px] text-muted-foreground">
+                    <Cluster className="tnum text-[11px] text-muted-foreground">
                       {item.resolved_ips && <span>解析结果: {item.resolved_ips}</span>}
                       {item.last_error && <span className="text-over">异常: {item.last_error}</span>}
-                    </Row>
+                    </Cluster>
                   )}
                 </Stack>
                 {isAdmin && (
@@ -142,7 +142,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
                     <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
                   </Row>
                 )}
-              </Row>
+              </Toolbar>
             )
           })}
         </div>

@@ -1,3 +1,4 @@
+import type { MetricPoint } from "@/lib/api"
 import { bytes } from "@/lib/format"
 
 const MAX_UNIT_INDEX = 5
@@ -81,6 +82,34 @@ export function axisTop(peak: number, minFloor: number, ceiling: number): number
 }
 
 export const quarters = (upper: number): number[] => [0, 0.25, 0.5, 0.75, 1].map((ratio) => upper * ratio)
+
+export type ResourceRow = MetricPoint & {
+  rxLift: number; txLift: number; rxMaxLift: number; txMaxLift: number; drLift: number; dwLift: number
+}
+
+const liftRate = (value: number) => Math.max(value || 0, RATE_FLOOR)
+
+// Availability follows the full history, even while zoomed into an idle interval.
+export function prepareResources(points: MetricPoint[]) {
+  let hasDiskIo = false, hasExtended = false
+  const rows = points.map((p): ResourceRow => {
+    hasDiskIo ||= (p.disk_read ?? 0) > 0 || (p.disk_write ?? 0) > 0
+    hasExtended ||= p.tcp !== undefined || p.udp !== undefined || p.procs !== undefined ||
+      (p.swap_used ?? 0) > 0 || (p.temp ?? 0) > 0
+    return {
+      ...p, ts: p.ts * 1000, rxLift: liftRate(p.net_rx), txLift: liftRate(p.net_tx),
+      rxMaxLift: liftRate(p.net_rx_max ?? p.net_rx), txMaxLift: liftRate(p.net_tx_max ?? p.net_tx),
+      drLift: liftRate(p.disk_read ?? 0), dwLift: liftRate(p.disk_write ?? 0),
+    }
+  })
+  return { rows, hasDiskIo, hasExtended }
+}
+
+export function clipWindow<T extends { ts: number }>(rows: T[], zoom: [number, number] | null): T[] {
+  if (!zoom) return rows
+  const inside = rows.filter((r) => r.ts >= zoom[0] && r.ts <= zoom[1])
+  return inside.length >= 2 ? inside : rows
+}
 
 export function withGaps<T extends { ts: number }>(series: T[]): (T | { ts: number; gap: true })[] {
   if (series.length < 2) return series

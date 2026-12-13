@@ -1,3 +1,4 @@
+import { Cluster, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { memo } from "@/lib/memo"
 import { useEffect, useMemo, useState } from "preact/hooks"
 import { fetchNodeHistory, fetchPushMonitorHistory, type HistoryResponse, type PublicPushMonitor, type PushMonitorSample } from "@/lib/api"
@@ -53,12 +54,12 @@ function E2EPanel({ monitors, hours, refreshSeq }: { monitors: PublicPushMonitor
   const failTone = summary.failRate <= 0 ? "text-online" : summary.failRate < 5 ? "text-warn" : "text-danger"
 
   return (
-    <div className="surface space-y-3.5 p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+    <Stack space={3.5} className="surface p-4">
+      <Toolbar>
+        <Cluster>
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
           {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
-        </div>
+        </Cluster>
         {monitors.length > 1 && (
           <div className="inline-flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
             {monitors.map((pm) => (
@@ -67,20 +68,20 @@ function E2EPanel({ monitors, hours, refreshSeq }: { monitors: PublicPushMonitor
             ))}
           </div>
         )}
-      </div>
-      <div className="tnum grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+      </Toolbar>
+      <Tiles gap={2.5} className="tnum sm:grid-cols-4">
         <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
         <E2EKpiTile label="请求失败率" value={`${summary.failRate.toFixed(2)}%`} valueClass={failTone} />
         <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
         <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
-      </div>
-      <div className="tnum flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
+      </Tiles>
+      <Cluster gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
         <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
         {loading && <span className="text-brand">· 正在同步历史…</span>}
-      </div>
+      </Cluster>
       <E2EChart samples={samples} hours={hours} name={target.name} />
-    </div>
+    </Stack>
   )
 }
 
@@ -114,7 +115,6 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
   }, [reqKey, nodeId, hours, seriesKind, tab])
 
   const loading = tab !== "e2e" && resp.key !== reqKey, data = resp.key === reqKey ? resp.data : null, err = resp.key === reqKey ? resp.err : ""
-  const hasExtended = Boolean(data?.metrics.some((p) => p.tcp !== undefined || p.udp !== undefined || p.procs !== undefined || (p.swap_used ?? 0) > 0 || (p.temp ?? 0) > 0))
   const tabItems: { key: DetailTab; label: string }[] = [
     { key: "all", label: "全景视图" }, { key: "system", label: "系统遥测 (4图联动)" }, { key: "ping", label: "三网延迟与丢包" },
     ...(nodePushMonitors.length ? [{ key: "e2e" as const, label: "端到端响应 (E2E)" }] : []),
@@ -123,45 +123,49 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
 
   return (
     <section className="space-y-3.5 pt-1">
-      <div className="surface flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
+      <Toolbar gap={2.5} className="surface px-4 py-2.5">
         <div className="inline-flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
           {tabItems.map((item) => (
             <button key={item.key} type="button" onClick={() => setTab(item.key)}
               className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === item.key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{item.label}</button>
           ))}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
+        <Cluster gap={1.5}>
+          <Cluster align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
             {ranges.map((r) => (
               <button key={r.hours} type="button" onClick={() => setHours(r.hours)}
                 className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</button>
             ))}
-          </div>
+          </Cluster>
           <button type="button" onClick={refresh} title="刷新历史图表" className="inline-flex size-7 items-center justify-center rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></button>
-        </div>
-      </div>
+        </Cluster>
+      </Toolbar>
 
       {tab === "e2e" ? <E2EPanel monitors={nodePushMonitors} hours={hours} refreshSeq={reloadTick} />
         : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-52 animate-pulse bg-muted/40" />)}</div>
         : err ? <div className="surface py-12 text-center text-sm text-danger">读取历史监控数据失败：{err}<button type="button" onClick={refresh} className="ml-2 underline">重试</button></div>
         : data ? (
-          <div className="space-y-4">
+          <Stack>
             {tab === "all" && nodePushMonitors.length > 0 && <E2EPanel monitors={nodePushMonitors} hours={hours} refreshSeq={reloadTick} />}
             {tab !== "ping" && (data.metrics.length > 0 ? (
-              <div className="space-y-3.5">
-                <ResourceCharts points={data.metrics} hours={hours} memTotal={memTotal} diskTotal={diskTotal} syncTs={syncTs} onSyncTsChange={setSyncTs} zoomRange={zoomRange} onZoomRangeChange={setZoomRange} connectGaps={connectGaps} onConnectGapsChange={setConnectGaps} />
-                {hasExtended && (
-                  <div className="space-y-3">
-                    <button type="button" onClick={() => setShowExtended((v) => !v)} className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
-                      {showExtended ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}<span>扩展遥测历史 (TCP/UDP 连接 · 进程数 · Swap / 温度)</span>
-                    </button>
-                    {showExtended && <ExtendedResourceCharts points={data.metrics} hours={hours} swapTotal={swapTotal} syncTs={syncTs} onSyncTsChange={setSyncTs} zoomRange={zoomRange} onZoomRangeChange={setZoomRange} connectGaps={connectGaps} />}
-                  </div>
-                )}
-              </div>
+              <Stack space={3.5}>
+                <ResourceCharts
+                  points={data.metrics} hours={hours} memTotal={memTotal} diskTotal={diskTotal}
+                  syncTs={syncTs} onSyncTsChange={setSyncTs} zoomRange={zoomRange} onZoomRangeChange={setZoomRange}
+                  connectGaps={connectGaps} onConnectGapsChange={setConnectGaps}
+                  renderExtended={(window) => (
+                    <Stack space={3}>
+                      <button type="button" onClick={() => setShowExtended((v) => !v)} className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                        {showExtended ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}<span>扩展遥测历史 (TCP/UDP 连接 · 进程数 · Swap / 温度)</span>
+                      </button>
+                      {showExtended && <ExtendedResourceCharts window={window} swapTotal={swapTotal} />}
+                    </Stack>
+                  )}
+                />
+              </Stack>
             ) : <div className="surface py-12 text-center text-sm text-muted-foreground">该时间窗口暂无系统资源采样记录</div>)}
             {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
-          </div>
+          </Stack>
         ) : null}
     </section>
   )

@@ -3,8 +3,21 @@ import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 }
 import { toast } from "sonner"
 import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, TextField } from "@/components/common"
 import { CountryBadge } from "@/components/Flag"
-import { Badge, Button, Choice, Input, Row, SelectItem, Stack, Switch } from "@/components/ui"
+import {
+  Badge,
+  Button,
+  Choice,
+  Cluster,
+  Input,
+  Row,
+  SelectItem,
+  Stack,
+  Switch,
+  Tiles,
+  Toolbar,
+} from "@/components/ui"
 import { createPushMonitor, deletePushMonitor, listPushMonitors, pushMonitorCurl, pushMonitorE2EScript, updatePushMonitor, type Node, type PushMonitor } from "@/lib/api"
+import { useDialogSave } from "@/lib/useDialogSave"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
 
@@ -34,23 +47,23 @@ function SnippetPanel({ origin, monitor, defaultMode = "curl" }: { origin: strin
   const snippet = tab === "curl" ? pushMonitorCurl(origin, monitor) : pushMonitorE2EScript(origin, tokenOrUrl, probeUrl)
   return (
     <Stack space={2.5} className="rounded-lg border bg-background/80 p-3 text-xs">
-      <Row wrap split>
+      <Toolbar>
         <Segments label="上报脚本模式" value={tab} onPick={setTab} options={[{ key: "curl", label: "一行 curl 心跳" }, { key: "e2e", label: "家庭→中转→落地 E2E 探测脚本" }]} />
         <Button size="xs" variant="outline" onClick={() => copy(snippet, tab === "curl" ? "已复制打卡 curl 命令" : "已复制 E2E 探测脚本")}><Copy className="size-3" /> {tab === "curl" ? "一键复制 curl" : "一键复制 E2E 脚本"}</Button>
-      </Row>
+      </Toolbar>
       {tab === "e2e" && (
         <Stack space={2}>
-          <Row wrap>
+          <Cluster>
             <span className="shrink-0 text-muted-foreground">探测目标 URL：</span>
             <Input value={probeUrl} onChange={(e) => setProbeUrl(e.target.value)} spellCheck={false} className="h-7 min-w-48 flex-1 font-mono text-xs" placeholder="https://cp.cloudflare.com/generate_204" />
-          </Row>
-          <Row wrap gap={1.5}>
+          </Cluster>
+          <Cluster gap={1.5}>
             <span className="text-[11px] text-muted-foreground">常用预设：</span>
             {HTTP_PROBE_PRESETS.map((p) => (
               <button key={p.url} type="button" onClick={() => setProbeUrl(p.url)}
                 className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${probeUrl.trim() === p.url ? "border-primary bg-primary/10 font-medium text-primary" : "border-border bg-muted/35 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{p.label}</button>
             ))}
-          </Row>
+          </Cluster>
         </Stack>
       )}
       <Command className="max-h-64 bg-muted/35 font-mono">{snippet}</Command>
@@ -64,9 +77,10 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
   const [graceStr, setGraceStr] = useState(String(initial.grace_secs ?? 60)), [thresholdStr, setThresholdStr] = useState(String(initial.alert_after ?? 3))
   const [visiblePublic, setVisiblePublic] = useState(editing ? Boolean(initial.public) : true)
   const [placement, setPlacement] = useState<PlaceKind>(initPlace.mode), [exitTag, setExitTag] = useState(initPlace.exitTag)
-  const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null), [chain, setChain] = useState(initial.chain ?? ""), [busy, setBusy] = useState(false)
+  const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null), [chain, setChain] = useState(initial.chain ?? "")
+  const [busy, save] = useDialogSave()
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault()
     const cleanName = name.trim(), iv = Number(intervalStr), gr = Number(graceStr), th = Number(thresholdStr)
     if (!cleanName) return void toast.error("请填写看门狗任务名称")
@@ -78,8 +92,7 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
 
     const groupName = formatPlace(placement, exitTag), cleanChain = chain.trim()
     const payload = { name: cleanName, group_name: groupName, interval_secs: iv, grace_secs: gr, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: th }
-    setBusy(true)
-    try {
+    return save(async () => {
       if (editing) {
         await updatePushMonitor(initial.id!, { ...payload, ...(initial.notify !== undefined ? { notify: initial.notify } : {}) })
         toast.success(`心跳监控「${cleanName}」已更新`); onClose(); onSaved()
@@ -88,7 +101,7 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
         toast.success(`被动心跳「${cleanName}」已创建`); onClose()
         onSaved({ ...payload, ...created, name: created.name || cleanName, group_name: created.group_name ?? groupName, last_push_at: created.last_push_at ?? 0, last_status: created.last_status ?? "pending" })
       }
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (
@@ -102,7 +115,7 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
         onValue={setName}
         placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron"
       />
-      <div className="grid grid-cols-2 gap-4">
+      <Tiles gap={4}>
         <TextField
           label="期望周期（秒）"
           hint="如 60 = 每分钟，300 = 每 5 分钟"
@@ -123,7 +136,7 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
           value={graceStr}
           onValue={setGraceStr}
         />
-      </div>
+      </Tiles>
       <TextField
         label="连续失败告警阈值（次）"
         hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"
@@ -176,20 +189,20 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
   const origin = (site || location.origin).replace(/\/$/, "")
   const [rows, setRows] = useState<PushMonitor[]>([]), [draft, setDraft] = useState<Partial<PushMonitor> | null>(null)
   const [freshIssued, setFreshIssued] = useState<PushMonitor | null>(null), [issuedCache, setIssuedCache] = useState<Record<number, PushMonitor>>({})
-  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null), [toDelete, setToDelete] = useState<PushMonitor | null>(null), [deleteBusy, setDeleteBusy] = useState(false)
+  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null), [toDelete, setToDelete] = useState<PushMonitor | null>(null)
+  const [deleteBusy, remove] = useDialogSave()
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const refresh = useCallback(() => { listPushMonitors().then(setRows).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  async function confirmDelete() {
+  function confirmDelete() {
     if (!toDelete) return
-    setDeleteBusy(true)
-    try {
+    return remove(async () => {
       await deletePushMonitor(toDelete.id); toast.success(`已删除心跳看门狗「${toDelete.name}」`)
       if (freshIssued?.id === toDelete.id) setFreshIssued(null)
       if (openSnippetId === toDelete.id) setOpenSnippetId(null)
       setToDelete(null); refresh()
-    } catch (err) { toast.error((err as Error).message) } finally { setDeleteBusy(false) }
+    })
   }
 
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
@@ -213,13 +226,13 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
         </div>
       </div>
 
-      <Row wrap split>
+      <Toolbar>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
         <Row>
           <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
           {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", interval_secs: 60, grace_secs: 60, alert_after: 3, public: false, node_id: null, chain: "" })}><Plus className="size-4" /> 新建心跳看门狗</Button>}
         </Row>
-      </Row>
+      </Toolbar>
 
       {freshIssued && (
         <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
@@ -237,9 +250,9 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
             const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
             return (
               <Stack key={item.id} space={2.5} className="py-3 text-xs">
-                <Row wrap split gap={3}>
+                <Toolbar gap={3}>
                   <Stack space={1} className="min-w-0 flex-1">
-                    <Row wrap gap={1.5}>
+                    <Cluster gap={1.5}>
                       <span className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">#{item.id}</span>
                       <span className="text-sm font-medium">{item.name}</span>
                       <StatusPill tone={ok ? "ok" : down ? "crit" : "neutral"} className="px-2 py-0.5 text-xs">{ok ? "正常在线" : down ? "超时/失败" : "等待首次打卡"}</StatusPill>
@@ -248,13 +261,13 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
                       <Badge variant="outline" className="tnum font-normal text-muted-foreground">失败阈值 {typeof item.alert_after === "number" && item.alert_after > 0 ? item.alert_after : 3} 次</Badge>
                       {typeof item.fail_streak === "number" && item.fail_streak > 0 && <StatusPill tone="warn" className="tnum px-2 py-0.5 text-xs">连败 {item.fail_streak} 次</StatusPill>}
                       <span className="tnum text-muted-foreground">周期 {item.interval_secs}s（宽限 +{item.grace_secs}s）</span>
-                    </Row>
+                    </Cluster>
                     {item.chain && <div className="truncate text-xs text-muted-foreground" title={item.chain}>链路: {item.chain}</div>}
-                    <Row wrap className="tnum text-muted-foreground">
+                    <Cluster className="tnum text-muted-foreground">
                       <span>{item.last_push_at > 0 ? `最近打卡 ${new Date(item.last_push_at * 1000).toLocaleString("zh-CN")}` : "尚未收到打卡请求"}</span>
                       {typeof item.last_ping_ms === "number" && <span>· 耗时 {item.last_ping_ms} ms</span>}
                       {item.last_msg && <span>· 备注: {item.last_msg}</span>}
-                    </Row>
+                    </Cluster>
                   </Stack>
                   {isAdmin && (
                     <Row gap={1} className="shrink-0">
@@ -264,7 +277,7 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
                       <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
                     </Row>
                   )}
-                </Row>
+                </Toolbar>
                 {isAdmin && open && <SnippetPanel origin={origin} monitor={item} defaultMode="e2e" />}
               </Stack>
             )

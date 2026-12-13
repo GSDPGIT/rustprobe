@@ -5,9 +5,11 @@ import {
   Badge,
   Button,
   Card,
+  Cluster,
   Columns,
   Input,
   Row,
+  Split,
   Stack,
   Table,
   TableBody,
@@ -15,6 +17,7 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Toolbar,
 } from "@/components/ui"
 import type { UserRole } from "@/lib/api"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
@@ -40,12 +43,12 @@ function CodeBlock({ title, lang, code, site }: { title?: string; lang?: string;
   }
   return (
     <div className="overflow-hidden rounded-lg border bg-muted/40">
-      <Row split className="border-b bg-muted/60 px-3 py-1.5 text-xs">
+      <Split className="border-b bg-muted/60 px-3 py-1.5 text-xs">
         <span className="font-medium text-foreground/85">{title || lang || "命令"}</span>
         <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copy}>
           {copied ? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3.5" />}{copied ? "已复制" : "复制"}
         </Button>
-      </Row>
+      </Split>
       <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-foreground"><code>{rendered}</code></pre>
     </div>
   )
@@ -113,7 +116,7 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
         {b.items.map((item, i) => (
           <div key={i} className="flex flex-col justify-between gap-2.5 rounded-lg border bg-card/70 p-3.5 transition-colors hover:bg-muted/30 sm:flex-row sm:items-center">
             <Stack space={1} className="min-w-0">
-              <Row wrap><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</Row>
+              <Cluster><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</Cluster>
               <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">入口：</span>{item.location}</div>
               <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">要点：</span>{item.keySetting}</div>
             </Stack>
@@ -126,13 +129,13 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
 
   return (
     <Stack space={5}>
-      <Row wrap split gap={3}>
+      <Toolbar gap={3}>
         <Stack space={1}>
           <Row><BookOpen className="size-5 text-primary" /><h1 className="text-xl font-semibold tracking-tight">使用指南与功能地图</h1><Badge variant="secondary" className="font-normal">离线内置 · 与 GitHub 同步</Badge></Row>
           <p className="text-sm text-muted-foreground">按场景分章整理的完整中文操作手册，支持关键词秒搜、一键复制命令与直达对应后台配置页。</p>
         </Stack>
         <Button variant="outline" size="sm" asChild><a href={`${GITHUB_GUIDE_BASE}/${section.githubFile}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" />在 GitHub 查看本章</a></Button>
-      </Row>
+      </Toolbar>
 
       <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
         <aside className="space-y-3 lg:sticky lg:top-20 lg:w-64 lg:shrink-0">
@@ -141,12 +144,12 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
             <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜功能：回程、解锁、卡片…" className="h-9 pr-8 pl-8 text-sm" aria-label="搜索使用指南" />
             {query && <button type="button" onClick={() => setQuery("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索"><X className="size-3.5" /></button>}
           </div>
-          <Row wrap align="stretch" gap={1.5}>
+          <Cluster align="stretch" gap={1.5}>
             {HOT_TERMS.map((kw) => (
               <button key={kw} type="button" onClick={() => setQuery(query === kw ? "" : kw)}
                 className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${query === kw ? "border-primary bg-primary/10 font-medium text-primary" : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{kw}</button>
             ))}
-          </Row>
+          </Cluster>
           <Card className="gap-0 py-3">
             <Stack className="px-2.5">
               {!filtered.length ? (
@@ -178,15 +181,15 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
         <Stack className="min-w-0 flex-1">
           <Card className="gap-0 py-0">
             <Stack space={3} className="border-b px-6 py-5">
-              <Row wrap>
+              <Cluster>
                 <Badge variant="outline" className="font-normal">{section.group}</Badge>
                 {section.entryBreadcrumbs?.map((crumb) => <span key={crumb} className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"><Compass className="size-3 text-primary" />{crumb}</span>)}
-              </Row>
+              </Cluster>
               <Stack space={1}><h2 className="text-lg font-semibold leading-tight tracking-tight">{section.title}</h2><p className="text-sm leading-relaxed text-muted-foreground">{section.summary}</p></Stack>
               {section.primaryActions && section.primaryActions.length > 0 && (
-                <Row wrap align="stretch" className="pt-1">
+                <Cluster align="stretch" className="pt-1">
                   {section.primaryActions.filter((a) => !a.adminOnly || isAdmin).map((a) => <Button key={a.path} size="sm" className="h-8 gap-1.5" onClick={() => runAction(a)}>{a.label}<ArrowRight className="size-3.5" /></Button>)}
-                </Row>
+                </Cluster>
               )}
             </Stack>
             <Stack className="px-6 py-5">{section.blocks.map(renderBlock)}</Stack>

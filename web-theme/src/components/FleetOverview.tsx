@@ -1,3 +1,4 @@
+import { Cluster, Columns, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useId } from "preact/hooks"
 import { speedHistory, type Node } from "@/lib/api"
@@ -41,10 +42,10 @@ const KpiTile = ({ shellClass, icon, title, badge, editorial, children }: {
   shellClass: string; icon: ComponentChildren; title: string; badge?: ComponentChildren; editorial: boolean; children: ComponentChildren
 }) => (
   <div className={shellClass}>
-    <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+    <Split className="text-xs text-muted-foreground">
       <span className={cn("inline-flex items-center gap-1.5 font-medium", editorial && "text-[10.5px] uppercase tracking-wider")}>{!editorial && icon}{title}</span>
       {badge}
-    </div>
+    </Split>
     {children}
   </div>
 )
@@ -94,54 +95,54 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
       className={cn(isEditorial ? "grid grid-cols-2 gap-px overflow-hidden rounded-[4px] border border-border bg-border" : "grid grid-cols-2 gap-3", hasCostTile ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
       <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconServer className="size-3.5 text-brand" />} title={isTerminal ? "[HEALTH]" : t("healthTitle")}
         badge={meanSla !== null && <span className="tnum rounded-full bg-online/10 px-1.5 py-0.5 text-[10px] font-medium text-online">SLA {meanSla.toFixed(2)}%</span>}>
-        <div className="mt-2 flex items-center justify-between gap-2">
+        <Split className="mt-2">
           <div>
             <div className="tnum text-xl font-semibold tracking-tight text-foreground">{liveNodes.length} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></div>
-            <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">{statusChips.map((chip, idx) => <span key={chip}>{idx > 0 && " · "}{chip}</span>)}</div>
+            <Cluster gap={1} className="mt-1 text-[11px] text-muted-foreground">{statusChips.map((chip, idx) => <span key={chip}>{idx > 0 && " · "}{chip}</span>)}</Cluster>
           </div>
           <HealthGauge pct={onlineRatio} />
-        </div>
+        </Split>
       </KpiTile>
 
       <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconGauge className="size-3.5 text-online" />} title={isTerminal ? "[NET·IO]" : t("bandwidthTitle")}>
-        <div className="tnum mt-1.5 grid grid-cols-1 gap-0.5 text-xs font-semibold sm:grid-cols-2">
+        <Columns gap={0.5} className="tnum mt-1.5 grid-cols-1 text-xs font-semibold">
           <span className="inline-flex items-center gap-1 text-foreground"><IconArrowDown className="size-3 text-online" />{rate(currentIo.rx)}</span>
           <span className="inline-flex items-center gap-1 text-foreground/85"><IconArrowUp className="size-3 text-brand" />{rate(currentIo.tx)}</span>
-        </div>
+        </Columns>
         <div className="mt-1.5"><BandwidthSpark samples={samples} /></div>
       </KpiTile>
 
       <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconActivity className="size-3.5 text-brand" />} title={isTerminal ? "[TRAFFIC]" : t("trafficTitle")}
         badge={<span className="tnum text-[10px] text-muted-foreground">{t("todayPrefix")} {bytes(dayBytes)}</span>}>
         <div className="tnum mt-1.5 text-lg font-semibold tracking-tight text-foreground">{bytes(monthRx + monthTx)}</div>
-        <div className="tnum mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
+        <Toolbar gap={1} className="tnum mt-1.5 text-[11px] text-muted-foreground">
           <span>↓ {bytes(monthRx)} · ↑ {bytes(monthTx)}</span><span>{t("totalPrefix")} {bytes(allTimeBytes)}</span>
-        </div>
+        </Toolbar>
       </KpiTile>
 
       <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconCpu className="size-3.5 text-brand" />} title={isTerminal ? "[COMPUTE]" : t("computeTitle")}
         badge={<span className="tnum font-medium text-foreground">{coresTotal} {t("coresUnit")}</span>}>
-        <div className="tnum mt-1.5 space-y-1 text-xs">
-          <div className="flex items-center justify-between gap-2"><span className="text-muted-foreground">{t("mem")}</span><span className="font-medium text-foreground">{pair(memUsed, memTotal)}</span></div>
-          <div className="flex items-center justify-between gap-2"><span className="text-muted-foreground">{t("storage")}</span><span className="font-medium text-foreground">{pair(diskUsed, diskTotal)}</span></div>
-        </div>
-        <div className="mt-1.5 flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground">
+        <Stack space={1} className="tnum mt-1.5 text-xs">
+          <Split><span className="text-muted-foreground">{t("mem")}</span><span className="font-medium text-foreground">{pair(memUsed, memTotal)}</span></Split>
+          <Split><span className="text-muted-foreground">{t("storage")}</span><span className="font-medium text-foreground">{pair(diskUsed, diskTotal)}</span></Split>
+        </Stack>
+        <Row shrinkable gap={1} className="mt-1.5 text-[11px] text-muted-foreground">
           {peakNode ? (<><span className="shrink-0">{t("peakLoad")}</span><span className="truncate font-medium text-foreground/85" title={peakNode.name}>{peakNode.name}</span><span className="tnum shrink-0 font-medium text-foreground">({peakNode.metrics!.cpu.toFixed(1)}%)</span></>) : <span className="truncate">{t("noOnlineLoad")}</span>}
-        </div>
+        </Row>
       </KpiTile>
 
       {hasCostTile && costSummary && (
         <KpiTile shellClass={tileShell("col-span-2 lg:col-span-1")} editorial={isEditorial} icon={<IconWallet className="size-3.5 text-online" />} title={isTerminal ? "[ASSETS]" : t("billingTitle")}
           badge={<span title={fxHint} className="inline-flex cursor-help items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{fxState.source === "live" && <span className="size-1.5 rounded-full bg-online" />}{targetCurrency}</span>}>
-          <div className="mt-1.5 flex items-baseline justify-between gap-2">
+          <Split align="baseline" className="mt-1.5">
             <div className="tnum text-lg font-semibold tracking-tight text-online">{t("remPrefix")} {shortMoney(costSummary.remaining, targetCurrency)}</div>
             {costSummary.expiringSoon > 0 && <span className="tnum shrink-0 rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">{costSummary.expiringSoon} {t("expiringCountSuffix")}</span>}
-          </div>
-          <div className="tnum mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-muted-foreground">
+          </Split>
+          <Cluster gap={0} className="tnum mt-1.5 gap-x-2 gap-y-0.5 text-[10.5px] text-muted-foreground">
             <span>{isEn ? "Yr" : isJa ? "年額" : "年费"} {shortMoney(costSummary.annual, targetCurrency)}</span>
             <span className="opacity-45">·</span><span>{t("monthlyPrefix")} {shortMoney(costSummary.monthly, targetCurrency)}</span>
             <span className="opacity-45">·</span><span>{isEn ? "Day" : isJa ? "日額" : "日均"} {shortMoney(costSummary.daily, targetCurrency)}</span>
-          </div>
+          </Cluster>
         </KpiTile>
       )}
     </section>

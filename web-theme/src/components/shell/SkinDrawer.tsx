@@ -1,3 +1,4 @@
+import { Row, Split, Stack } from "@/components/Layout"
 import { useEffect, useMemo, useState } from "preact/hooks"
 import { getStudioSkin, resolveStudioSkin, STUDIO_SKINS, type LayoutId } from "@/lib/config"
 import { IconPalette, IconX } from "@/components/Glyphs"
@@ -58,35 +59,35 @@ export function SkinDrawerPanel({ open, setOpen, activeLayout, defaultLayout, is
       <div aria-hidden="true" onClick={() => setOpen(false)} className="fixed inset-0 z-[48] bg-transparent" />
       <aside role="dialog" aria-label={en ? "Curated Theme Switcher" : "右侧精选皮肤切换栏"}
         className="fixed inset-y-0 right-0 z-50 flex h-[100dvh] w-[min(22rem,92vw)] flex-col border-l border-border/80 shadow-[-12px_0_32px_rgba(0,0,0,0.14)]" style={{ backgroundColor: "var(--popover)" }}>
-        <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-3">
-          <div className="flex min-w-0 items-center gap-2">
+        <Split className="border-b border-border/70 px-3.5 py-3">
+          <Row shrinkable>
             <IconPalette className="size-4 shrink-0 text-brand" />
             <div className="min-w-0">
               <div className="truncate text-xs font-bold text-foreground">{en ? `Curated Themes · ${CURATED_LIST.length}` : `精选皮肤 · ${CURATED_LIST.length} 套`}</div>
               <div className="truncate text-[10px] text-muted-foreground">{en ? current.nameEn : current.shortName}</div>
             </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
+          </Row>
+          <Row gap={1} className="shrink-0">
             {([[-1, "←", en ? "Previous theme" : "上一套皮肤"], [1, "→", en ? "Next theme" : "下一套皮肤"]] as const).map(([step, glyph, tip]) => (
               <button key={glyph} type="button" onClick={() => cycleSkin(step)} title={tip} className="inline-flex h-6 items-center justify-center rounded-md border border-border/70 bg-card/70 px-1.5 text-[11px] text-foreground hover:bg-accent">{glyph}</button>
             ))}
             <button type="button" onClick={() => setOpen(false)} aria-label={en ? "Close theme drawer" : "收起皮肤栏"} className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"><IconX className="size-3.5" /></button>
-          </div>
-        </div>
+          </Row>
+        </Split>
 
-        <div className="space-y-2 border-b border-border/70 px-3 py-2.5">
+        <Stack space={2} className="border-b border-border/70 px-3 py-2.5">
           <input type="text" value={query} onInput={(e) => setQuery((e.target as HTMLInputElement).value)} placeholder={en ? "Search theme name or layout…" : "搜索皮肤名称或风格…"}
             className="w-full rounded-lg border border-border/70 bg-card/70 px-2.5 py-1.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground focus:border-brand" />
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1 text-[10px]">
+          <Split>
+            <Row gap={1} className="text-[10px]">
               {chips.map(([key, label]) => (
                 <button key={key} type="button" onClick={() => setFilterMode(key)}
                   className={cn("rounded-full border px-2 py-0.5 font-medium transition-colors", filterMode === key ? "border-brand bg-brand/15 text-brand" : "border-border/70 bg-card/50 text-muted-foreground hover:text-foreground")}>{label}</button>
               ))}
-            </div>
+            </Row>
             {isCustom && <button type="button" onClick={onReset} className="text-[10.5px] font-medium text-brand hover:underline">{t("skinReset")}</button>}
-          </div>
-        </div>
+          </Split>
+        </Stack>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
           <div className="grid grid-cols-1 gap-1.5">

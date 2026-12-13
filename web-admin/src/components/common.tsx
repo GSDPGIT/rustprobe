@@ -2,6 +2,7 @@ import { useId, useState, type ComponentProps, type ReactNode } from "react"
 import {
   Button,
   Card,
+  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -10,6 +11,7 @@ import {
   Label,
   Modal,
   Row,
+  Split,
   Stack,
   Switch,
   Tooltip,
@@ -36,7 +38,7 @@ export function copy(text: string, done = "已复制") {
 
 export function Segments<K extends string>({ label, options, value, onPick }: { label: string; options: { key: K; label: ReactNode }[]; value: K; onPick: (key: K) => void }) {
   return (
-    <Row role="group" aria-label={label} wrap align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
+    <Cluster role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
       {options.map(({ key, label: caption }) => {
         const selected = value === key
         return (
@@ -45,7 +47,7 @@ export function Segments<K extends string>({ label, options, value, onPick }: { 
           </button>
         )
       })}
-    </Row>
+    </Cluster>
   )
 }
 
@@ -81,7 +83,7 @@ export function Field({ label, hint, help, helpWidth, action, className = "", ch
   const titleNode = <Row gap={1.5}><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</Row>
   return (
     <div className={`space-y-2 ${className}`}>
-      {action ? <Row split gap={0}>{titleNode}{action}</Row> : titleNode}
+      {action ? <Split gap={0}>{titleNode}{action}</Split> : titleNode}
       {children}
       {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
     </div>

@@ -1,3 +1,4 @@
+import { Columns, Row, Split, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
 import { api, bucketBy, fetchFocusProbes, fetchPublicPushMonitors, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushMonitor } from "@/lib/api"
@@ -237,12 +238,12 @@ export function App() {
   const incKey = useMemo(() => liveInc.map((i) => `${i.id}:${i.status}:${i.updated_at ?? ""}`).join("|"), [liveInc])
 
   if (slug) {
-    return StatusView ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} /> : <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground"><div className="flex items-center gap-2.5"><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("spLoading")}</span></div></div>
+    return StatusView ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} /> : <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground"><Row gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("spLoading")}</span></Row></div>
   }
   if (!me) {
     return (
       <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {meErr ? <div className="surface space-y-3 p-6 text-center"><p role="alert" className="text-danger">{meErr}</p><button type="button" onClick={fetchMe} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{t("retry")}</button></div> : <div className="flex items-center gap-2.5"><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("connecting")}</span></div>}
+        {meErr ? <Stack space={3} className="surface p-6 text-center"><p role="alert" className="text-danger">{meErr}</p><button type="button" onClick={fetchMe} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{t("retry")}</button></Stack> : <Row gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("connecting")}</span></Row>}
       </div>
     )
   }
@@ -268,19 +269,19 @@ export function App() {
       const secs = [...byReg.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1].length - a[1].length || a[0].localeCompare(b[0])))
       if (secs.length >= 2) {
         return (
-          <div className="space-y-5">
+          <Stack space={5}>
             {secs.map(([cc, list]) => (
               <section key={`sec=${cc}`} className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2 px-1">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <Split className="px-1">
+                  <Row className="text-xs font-semibold text-foreground">
                     {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
                     <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
-                  </div>
-                </div>
+                  </Row>
+                </Split>
                 {cardsOf(list)}
               </section>
             ))}
-          </div>
+          </Stack>
         )
       }
     }
@@ -302,11 +303,11 @@ export function App() {
         <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-4 pt-4 sm:px-6">
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => { setMutedInc(incKey); savePref("sessionStorage", "dismissed_incidents", incKey) }} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) { setMutedNotice(cfg.notice); savePref("sessionStorage", "dismissed_notice", cfg.notice) } }} />
           {nodeId !== null ? (
-            !nodes || !cfg ? <div className="space-y-4"><div className="surface h-20 animate-pulse bg-muted/40" /><div className="surface h-80 animate-pulse bg-muted/40" /></div>
-              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushMonitors={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <div className="space-y-4"><div className="surface h-24 animate-pulse bg-muted/40" /><div className="grid gap-4 lg:grid-cols-2"><div className="surface h-52 animate-pulse bg-muted/40" /><div className="surface h-52 animate-pulse bg-muted/40" /></div></div>)
+            !nodes || !cfg ? <Stack><div className="surface h-20 animate-pulse bg-muted/40" /><div className="surface h-80 animate-pulse bg-muted/40" /></Stack>
+              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushMonitors={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><div className="surface h-24 animate-pulse bg-muted/40" /><div className="grid gap-4 lg:grid-cols-2"><div className="surface h-52 animate-pulse bg-muted/40" /><div className="surface h-52 animate-pulse bg-muted/40" /></div></Stack>)
               : <div className="surface py-16 text-center text-sm text-muted-foreground">节点不存在或未公开显示。<button type="button" onClick={() => openNode(null)} className="ml-2 text-brand underline">返回节点列表</button></div>
           ) : !nodes || !cfg ? (
-            <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-64 animate-pulse bg-muted/40" />)}</div>
+            <Columns gap={3.5} className="lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-64 animate-pulse bg-muted/40" />)}</Columns>
           ) : (
             <>
               <LinkHealthStrip monitors={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />

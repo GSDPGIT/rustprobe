@@ -10,6 +10,7 @@ import {
   type LayoutId,
   type PaletteId,
   type SkinId,
+  type StudioSkinDef,
 } from "@/lib/config"
 
 export type ThemePref = "light" | "dark" | "system"
@@ -82,44 +83,35 @@ export function useThemePreference() {
   return [pref, updatePref, isDark] as const
 }
 
-const TOKEN_PAIRS = (studio: NonNullable<ReturnType<typeof resolveStudioSkin>>): readonly [string, string][] => [
-  ["--background", studio.pageBg],
-  ["--foreground", studio.fg],
-  ["--card", studio.cardSolid],
-  ["--card-foreground", studio.fg],
-  ["--popover", studio.cardSolid],
-  ["--primary", studio.accent],
-  ["--primary-foreground", studio.dark ? "#090b10" : "#ffffff"],
-  ["--secondary", studio.subBg],
-  ["--secondary-foreground", studio.fg],
-  ["--muted", studio.subBg],
-  ["--muted-foreground", studio.muted],
-  ["--accent", studio.subBg],
-  ["--accent-foreground", studio.fg],
-  ["--border", studio.border],
-  ["--ring", studio.accent],
-  ["--brand", studio.accent],
-  ["--online", studio.okHex],
-  ["--maint", studio.dark ? "#38bdf8" : "#0284c7"],
-  ["--offline", studio.muted],
-  ["--warn", studio.dark ? "#fbbf24" : "#d97706"],
-  ["--danger", studio.offHex],
-  ["--bar-track", studio.trackBg],
-  ["--radius", studio.sharp ? "0.375rem" : studio.glass ? "1.125rem" : "0.875rem"],
-  ["--studio-bg", studio.bgCss],
-  ["--studio-card", studio.cardBg],
-  ["--studio-border", studio.border],
-  ["--studio-sub", studio.subBg],
+const STUDIO_TOKENS: readonly [`--${string}`, (skin: StudioSkinDef) => string][] = [
+  ["--background", (skin) => skin.pageBg],
+  ["--foreground", (skin) => skin.fg],
+  ["--card", (skin) => skin.cardSolid],
+  ["--card-foreground", (skin) => skin.fg],
+  ["--popover", (skin) => skin.cardSolid],
+  ["--primary", (skin) => skin.accent],
+  ["--primary-foreground", (skin) => skin.dark ? "#090b10" : "#ffffff"],
+  ["--secondary", (skin) => skin.subBg],
+  ["--secondary-foreground", (skin) => skin.fg],
+  ["--muted", (skin) => skin.subBg],
+  ["--muted-foreground", (skin) => skin.muted],
+  ["--accent", (skin) => skin.subBg],
+  ["--accent-foreground", (skin) => skin.fg],
+  ["--border", (skin) => skin.border],
+  ["--ring", (skin) => skin.accent],
+  ["--brand", (skin) => skin.accent],
+  ["--online", (skin) => skin.okHex],
+  ["--maint", (skin) => skin.dark ? "#38bdf8" : "#0284c7"],
+  ["--offline", (skin) => skin.muted],
+  ["--warn", (skin) => skin.dark ? "#fbbf24" : "#d97706"],
+  ["--danger", (skin) => skin.offHex],
+  ["--bar-track", (skin) => skin.trackBg],
+  ["--radius", (skin) => skin.sharp ? "0.375rem" : skin.glass ? "1.125rem" : "0.875rem"],
+  ["--studio-bg", (skin) => skin.bgCss],
+  ["--studio-card", (skin) => skin.cardBg],
+  ["--studio-border", (skin) => skin.border],
+  ["--studio-sub", (skin) => skin.subBg],
 ]
-
-const CLEARABLE_VARS = [
-  "--background", "--foreground", "--card", "--card-foreground", "--popover",
-  "--primary", "--primary-foreground", "--secondary", "--secondary-foreground",
-  "--muted", "--muted-foreground", "--accent", "--accent-foreground",
-  "--border", "--ring", "--brand", "--online", "--maint", "--offline",
-  "--warn", "--danger", "--bar-track", "--radius",
-  "--studio-bg", "--studio-card", "--studio-border", "--studio-sub",
-] as const
 
 export function syncAppearanceDom(layout: LayoutId, palette: PaletteId, isDark: boolean) {
   const el = document.documentElement
@@ -131,14 +123,14 @@ export function syncAppearanceDom(layout: LayoutId, palette: PaletteId, isDark: 
   if (!skin) {
     delete el.dataset.studio
     delete el.dataset.studioTone
-    for (const key of CLEARABLE_VARS) el.style.removeProperty(key)
+    for (const [key] of STUDIO_TOKENS) el.style.removeProperty(key)
     return
   }
 
   el.dataset.studio = "1"
   el.dataset.studioTone = skin.dark ? "dark" : "light"
   el.classList.toggle("dark", skin.dark)
-  for (const [k, v] of TOKEN_PAIRS(skin)) el.style.setProperty(k, v)
+  for (const [key, value] of STUDIO_TOKENS) el.style.setProperty(key, value(skin))
 }
 
 export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId, isDark: boolean) {

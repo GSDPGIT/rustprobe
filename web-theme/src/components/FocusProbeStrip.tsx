@@ -1,3 +1,4 @@
+import { Row, Split, Stack } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { FocusProbeItem, PublicPushMonitor } from "@/lib/api"
 import type { PlaceholderColor, ProbePlaceholderConfig } from "@/lib/config"
@@ -133,8 +134,8 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
           : "left-1/2 -translate-x-1/2"
 
   return (
-    <div
-      className="relative space-y-1"
+    <Stack
+      space={1} className="relative"
       onPointerLeave={() => setHoveredIdx(null)}
     >
       {/* Floating crisp tooltip right above strip; pointer-events-none so card remains 100% clickable */}
@@ -145,12 +146,12 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
             alignClass,
           )}
         >
-          <div className="tnum flex items-center justify-between gap-2.5 whitespace-nowrap">
+          <Split gap={2.5} className="tnum whitespace-nowrap">
             <span className="text-muted-foreground">{HHMMSS.format(toMsTs(hovered.ts))}</span>
             <span className={cn("font-semibold", hovered.ok ? latencyToneText(hovered.ms, false) : "text-danger")}>
               {hovered.ok ? (hovered.ms !== null ? `${Math.round(hovered.ms)} ms` : (isEn ? "OK" : "正常")) : (isEn ? "Failed" : "请求失败")}
             </span>
-          </div>
+          </Split>
           {hovered.msg && (
             <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{hovered.msg}</div>
           )}
@@ -163,8 +164,8 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
       )}
 
       {/* Header row: Title + latest ms on left, failure/loss rate on right */}
-      <div className="tnum flex items-center justify-between gap-2 text-[10.5px]">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <Split className="tnum text-[10.5px]">
+        <Row shrinkable gap={1.5}>
           <span
             className={cn(
               "size-1.5 shrink-0 rounded-full",
@@ -189,7 +190,7 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
                     ? (isEn ? "OK" : "正常")
                     : "—"}
           </span>
-        </div>
+        </Row>
         <span
           className={cn(
             "shrink-0 font-medium",
@@ -202,7 +203,7 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
         >
           {strip.failLabel} {strip.failRate.toFixed(1)}%
         </span>
-      </div>
+      </Split>
 
       {/* Anti-aliased SVG vector strip: exact proportional bar & gap widths across all widths & Windows DPI */}
       <svg
@@ -248,7 +249,7 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
           })
         })()}
       </svg>
-    </div>
+    </Stack>
   )
 }
 
@@ -268,16 +269,16 @@ function PlaceholderProbeStrip({
   const safeLabel = label.trim() || "关闭"
 
   return (
-    <div className="space-y-1" title={`${safeTitle} · ${safeLabel}`}>
-      <div className="tnum flex items-center justify-between gap-2 text-[10.5px]">
-        <div className="flex min-w-0 items-center gap-1.5">
+    <Stack space={1} title={`${safeTitle} · ${safeLabel}`}>
+      <Split className="tnum text-[10.5px]">
+        <Row shrinkable gap={1.5}>
           <span className={cn("size-1.5 shrink-0 rounded-full", tone.dot)} />
           <span className="truncate font-medium text-foreground/90">{safeTitle}</span>
-        </div>
+        </Row>
         <span className={cn("shrink-0 rounded px-1.5 py-px text-[9.5px] font-medium", tone.badge)}>
           {safeLabel}
         </span>
-      </div>
+      </Split>
 
       <svg
         viewBox={`0 0 ${STRIP_VB_W} ${STRIP_VB_H}`}
@@ -304,7 +305,7 @@ function PlaceholderProbeStrip({
           ))
         })()}
       </svg>
-    </div>
+    </Stack>
   )
 }
 

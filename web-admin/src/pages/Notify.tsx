@@ -3,8 +3,20 @@ import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/common"
 import { NodePicker } from "@/components/pickers"
-import { Badge, Button, Card, Columns, Input, Row, Stack, Switch } from "@/components/ui"
+import {
+  Badge,
+  Button,
+  Card,
+  Cluster,
+  Columns,
+  Input,
+  Row,
+  Stack,
+  Switch,
+  Toolbar,
+} from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes, type Node } from "@/lib/api"
+import { useDialogSave } from "@/lib/useDialogSave"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, useSettings } from "@/lib/settings"
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
 import { MultiChannelMatrix, splitCsvList } from "./alerts/ChannelMatrixPanel"
@@ -69,7 +81,7 @@ const LegacyFold = ({ title, active, children }: { title: string; active: boolea
 function NodeNotifyMatrix() {
   const { nodes, refresh } = useStaticNodes()
   const [edits, setEdits] = useState<Map<number, boolean>>(() => new Map())
-  const [saving, setSaving] = useState(false)
+  const [saving, save] = useDialogSave()
 
   const flagOf = (n: Node) => edits.get(n.id) ?? Boolean(n.notify)
   const onIds = nodes.filter((n) => flagOf(n) && !n.notify).map((n) => n.id)
@@ -77,14 +89,11 @@ function NodeNotifyMatrix() {
   const dirty = onIds.length + offIds.length > 0
   if (edits.size && !dirty && !saving) setEdits(new Map())
 
-  const commit = async () => {
-    setSaving(true)
-    try {
-      if (onIds.length) await batchNodes({ ids: onIds, action: "set_notify", notify: true })
-      if (offIds.length) await batchNodes({ ids: offIds, action: "set_notify", notify: false })
-      toast.success("节点告警开关已保存")
-    } catch (e) { toast.error((e as Error).message) } finally { refresh(); setSaving(false) }
-  }
+  const commit = () => save(async () => {
+    if (onIds.length) await batchNodes({ ids: onIds, action: "set_notify", notify: true })
+    if (offIds.length) await batchNodes({ ids: offIds, action: "set_notify", notify: false })
+    toast.success("节点告警开关已保存")
+  }, { onSettled: refresh })
 
   const diffNotes = [onIds.length && `打开 ${onIds.length} 台`, offIds.length && `关闭 ${offIds.length} 台`].filter(Boolean)
 
@@ -111,8 +120,8 @@ export function Notify() {
   const { nodes } = useStaticNodes()
   const allGroups = useMemo(() => groupsOf(nodes), [nodes])
   const [view, setView] = useState<"config" | "logs">("config")
-  const [testing, setTesting] = useState(false)
-  const [digestTesting, setDigestTesting] = useState(false)
+  const [testing, testNotification] = useDialogSave()
+  const [digestTesting, testDigest] = useDialogSave()
   if (!s) return null
 
   const get = (k: string, def = "") => String(s[k] ?? def)
@@ -121,10 +130,14 @@ export function Notify() {
   const digestSched = (["off", "daily", "weekly"].includes(get("digest_schedule")) ? get("digest_schedule") : "off") as "off" | "daily" | "weekly"
   const pickedGroups = splitCsvList(get("notify_groups"))
 
-  const runTest = async (url: string, setFlag: (b: boolean) => void, onOk: (res: unknown) => void, body?: string) => {
-    setFlag(true)
-    try { onOk(await api(url, { method: "POST", body })) } catch (e) { toast.error((e as Error).message) } finally { setFlag(false) }
-  }
+  const sendDigestTest = () => testDigest(async () => {
+    await api("/notify/digest-test", { method: "POST", body: "{}" })
+    toast.success("测试简报已触发投递，可在「投递审计日志」查看详情")
+  })
+  const sendNotificationTest = () => testNotification(async () => {
+    const result = await api<{ sent: string[] }>("/notify/test", { method: "POST" })
+    toast.success(`全站测试通知已发送：${result.sent.join("、")}`)
+  })
 
   const saveDigest = () => {
     const raw = get("digest_hour", "9").trim()
@@ -151,23 +164,23 @@ export function Notify() {
 
   return (
     <Stack>
-      <Row wrap split>
+      <Toolbar>
         <Segments label="通知中心视图" value={view} onPick={setView} options={[{ key: "config", label: "通知路由与告警规则" }, { key: "logs", label: <span className="inline-flex items-center gap-1"><FileText className="size-3.5" /> 告警投递审计日志</span> }]} />
-      </Row>
+      </Toolbar>
       {view === "logs" ? <AlertLogsPanel /> : (
         <>
           <MultiChannelMatrix />
           <WebPushFold />
           <Card variant="panel">
-            <Row wrap split align="start" gap={3}>
+            <Toolbar align="start" gap={3}>
               <div>
                 <Row><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></Row>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。</p>
               </div>
-              <Button size="sm" variant="secondary" disabled={digestTesting} onClick={() => void runTest("/notify/digest-test", setDigestTesting, () => toast.success("测试简报已触发投递，可在「投递审计日志」查看详情"), "{}")}>
+              <Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
                 <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
               </Button>
-            </Row>
+            </Toolbar>
             <div className="grid items-end gap-4 sm:grid-cols-[auto_10rem_1fr]">
               <Field label="简报推送频率"><Segments label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} /></Field>
               <TextField
@@ -255,7 +268,7 @@ export function Notify() {
               <Stack space={2}>
                 <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
                 {allGroups.length > 0 && (
-                  <Row wrap align="stretch" gap={1.5}>
+                  <Cluster align="stretch" gap={1.5}>
                     {allGroups.map((g) => {
                       const on = pickedGroups.some((x) => x.toLowerCase() === g.toLowerCase())
                       return (
@@ -265,7 +278,7 @@ export function Notify() {
                       )
                     })}
                     {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
-                  </Row>
+                  </Cluster>
                 )}
               </Stack>
             </Field>
@@ -285,12 +298,12 @@ export function Notify() {
           </Card>
 
           <Stack space={3} className="pt-2">
-            <Row wrap split className="px-1">
+            <Toolbar className="px-1">
               <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
-              <Button size="xs" variant="outline" disabled={testing} onClick={() => void runTest("/notify/test", setTesting, (r) => toast.success(`全站测试通知已发送：${(r as { sent: string[] }).sent.join("、")}`))}>
+              <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}>
                 <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
               </Button>
-            </Row>
+            </Toolbar>
             <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
               <Columns>
                 <TextField

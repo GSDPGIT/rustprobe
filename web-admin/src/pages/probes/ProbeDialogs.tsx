@@ -8,7 +8,8 @@ import {
   Badge,
   Button,
   Card,
-  Row,
+  Cluster,
+  Split,
   Stack,
   Switch,
   Table,
@@ -19,6 +20,7 @@ import {
   TableRow,
 } from "@/components/ui"
 import { api, inGroup, isDomesticOrHkNode, type Node, type PingKind, type PingTask } from "@/lib/api"
+import { useDialogSave } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 export interface HttpProbePreset { label: string; name: string; url: string; expectCode: number; chain: string }
@@ -76,7 +78,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
   const kind: PingKind = draft.kind === "http" ? "http" : draft.kind === "icmp" ? "icmp" : "tcp"
   const [intervalStr, setIntervalStr] = useState(String(task.interval ?? 60))
   const [codeStr, setCodeStr] = useState(task.expect_code ? String(task.expect_code) : "")
-  const [busy, setBusy] = useState(false)
+  const [busy, save] = useDialogSave()
   const baseNodesRef = useRef(task.nodes ?? []), knownIdsRef = useRef(new Set(nodes.map((n) => n.id)))
 
   useEffect(() => {
@@ -101,7 +103,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
     return { ...prev, nodes: [...next] }
   })
 
-  async function handleSave(e: React.FormEvent) {
+  function handleSave(e: React.FormEvent) {
     e.preventDefault()
     const title = draft.name?.trim() ?? "", rawTarget = draft.target?.trim() ?? ""
     const target = kind === "icmp" ? stripHostPort(rawTarget) : rawTarget
@@ -113,8 +115,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
     if (kind === "http" && (!Number.isInteger(expectedCode) || (expectedCode !== 0 && (expectedCode < 100 || expectedCode > 599)))) {
       return void toast.error("期望状态码请填 0（或留空）表示 2xx/3xx，或 100–599 之间的 HTTP 状态码")
     }
-    setBusy(true)
-    try {
+    return save(async () => {
       await api("/ping-tasks", {
         method: "POST",
         body: JSON.stringify({
@@ -125,7 +126,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
         }),
       })
       toast.success("已保存，正在向节点下发"); onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (
@@ -165,7 +166,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
 
         <Stack space={1.5}>
           <div className="text-[11px] font-medium text-muted-foreground">常见探测地址一键填入（也可在上方输入框自由自定义）：</div>
-          <Row wrap align="stretch" gap={1.5}>
+          <Cluster align="stretch" gap={1.5}>
             {kind === "http" ? HTTP_PROBE_PRESETS.map((p) => (
               <button key={p.url} type="button" onClick={() => { setDraft((prev) => ({ ...prev, target: p.url, name: prev.name?.trim() ? prev.name : p.name, chain: prev.chain?.trim() ? prev.chain : p.chain })); setCodeStr(String(p.expectCode)) }}
                 className={chipCls((draft.target ?? "").trim() === p.url)}>{p.label}</button>
@@ -173,7 +174,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
               const dest = kind === "icmp" ? p.icmp : p.tcp
               return <button key={p.tcp} type="button" onClick={() => setDraft((prev) => ({ ...prev, target: dest, name: prev.name?.trim() ? prev.name : p.name }))} className={chipCls((draft.target ?? "").trim() === dest)}>{p.label}</button>
             })}
-          </Row>
+          </Cluster>
         </Stack>
 
         {kind === "http" && (
@@ -212,15 +213,15 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
         />
 
         <section className="space-y-3 border-t pt-4">
-          <Row split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Row>
+          <Split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Split>
           <Stack space={1.5}>
-            <Row wrap gap={1.5}>
+            <Cluster gap={1.5}>
               <span className="text-[11px] font-medium text-muted-foreground">按区域快选：</span>
               <button type="button" disabled={!overseasIds.length} title="排除中国大陆 / 香港 / 澳门及尚未识别地区的节点" onClick={() => setDraft((p) => ({ ...p, nodes: overseasIds }))} className={chipCls(overseasIds.length > 0 && samePick(overseasIds))}>仅海外节点 ({overseasIds.length})</button>
               <button type="button" disabled={!domesticIds.length} onClick={() => setDraft((p) => ({ ...p, nodes: domesticIds }))} className={chipCls(domesticIds.length > 0 && samePick(domesticIds))}>仅国内/港澳 ({domesticIds.length})</button>
               <button type="button" disabled={!nodes.length} onClick={() => setDraft((p) => ({ ...p, nodes: nodes.map((n) => n.id) }))} className={chipCls(nodes.length > 0 && selectedIds.length === nodes.length)}>全选</button>
               <button type="button" disabled={!selectedIds.length} onClick={() => setDraft((p) => ({ ...p, nodes: [] }))} className={chipCls(false)}>清空</button>
-            </Row>
+            </Cluster>
             {unknownCount > 0 && <p className="text-[11px] text-near">另有 {unknownCount} 台尚未识别地区的节点未自动勾选，请手动确认</p>}
             <p className="text-[11px] text-muted-foreground">未勾选探测的节点在前台卡片将自动显示主题中配置的占位微条（如「OpenAI 响应 · 关闭」），可在「外观 → 主题设置」自定义文案与颜色。</p>
           </Stack>
@@ -236,7 +237,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
 function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks: PingTask[]; onClose: () => void; onSaved: () => void }) {
   const [initialIds] = useState(() => tasks.filter((t) => t.nodes.includes(node.id)).map((t) => t.id))
   const [pickedSet, setPickedSet] = useState(() => new Set(initialIds))
-  const [busy, setBusy] = useState(false)
+  const [busy, save] = useDialogSave()
   const selectedIds = tasks.filter((t) => pickedSet.has(t.id)).map((t) => t.id)
 
   const toggleTasks = (subset: PingTask[], on: boolean) => setPickedSet((prev) => {
@@ -245,18 +246,18 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
     return next
   })
 
-  async function handleSave(e: React.FormEvent) {
-    e.preventDefault(); setBusy(true)
-    try {
+  function handleSave(e: React.FormEvent) {
+    e.preventDefault()
+    return save(async () => {
       await api(`/nodes/${node.id}/ping-tasks`, { method: "PUT", body: JSON.stringify({ tasks: selectedIds, base: initialIds }) })
       toast.success("已保存，正在下发"); onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (
     <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} maxWidth="sm:max-w-xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
       <section className="min-w-0 space-y-3">
-        <Row split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {tasks.length}</span></Row>
+        <Split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {tasks.length}</span></Split>
         <ProbePicker tasks={tasks} chosen={pickedSet} onPick={toggleTasks} />
       </section>
     </DialogFormShell>

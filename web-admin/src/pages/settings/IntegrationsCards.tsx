@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/common"
-import { Badge, Button, Card, Row, Stack } from "@/components/ui"
+import { Badge, Button, Card, Cluster, Row, Split, Stack, Toolbar } from "@/components/ui"
 import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem } from "@/lib/api"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
@@ -32,10 +32,10 @@ export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey
         onValue={onChangePubkey}
         placeholder="例如：8f3a19c204b1e7d0...（64 位十六进制公钥）"
       />
-      <Row wrap>
+      <Cluster>
         <Button size="sm" disabled={saving} onClick={() => void saveKey()}>保存运维公钥</Button>
         {pubkey.trim() && <Button size="sm" variant="ghost" disabled={saving} onClick={() => { onChangePubkey(""); void onSavePubkey("") }}>清除公钥</Button>}
-      </Row>
+      </Cluster>
     </Card>
   )
 }
@@ -110,20 +110,20 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
 
       {issued && (
         <Stack space={3} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 text-xs">
-          <Row wrap split>
+          <Toolbar>
             <span className="font-medium text-emerald-700 dark:text-emerald-300">新密钥「{issued.name}」已生成（仅显示此一次，数据库仅存哈希）：</span>
             <Button size="xs" variant="outline" onClick={() => copy(issued.key, "已复制 API 密钥")}><Copy className="size-3" /> 复制令牌</Button>
-          </Row>
+          </Toolbar>
           <Command className="bg-background font-mono">{issued.key}</Command>
           {issued.scopes.includes("metrics") && (
             <Stack space={1}>
-              <Row split gap={0} className="text-muted-foreground"><span>prometheus.yml 抓取配置示例：</span><button type="button" onClick={() => copy(promYaml, "已复制 prometheus.yml 配置片段")} className="text-foreground hover:underline">复制配置</button></Row>
+              <Split gap={0} className="text-muted-foreground"><span>prometheus.yml 抓取配置示例：</span><button type="button" onClick={() => copy(promYaml, "已复制 prometheus.yml 配置片段")} className="text-foreground hover:underline">复制配置</button></Split>
               <Command className="bg-background">{promYaml}</Command>
             </Stack>
           )}
           {issued.scopes.includes("read") && (
             <Stack space={1}>
-              <Row split gap={0} className="text-muted-foreground"><span>只读舰队 JSON OpenAPI 调用示例：</span><button type="button" onClick={() => copy(fleetCurl, "已复制 curl 示例命令")} className="text-foreground hover:underline">复制命令</button></Row>
+              <Split gap={0} className="text-muted-foreground"><span>只读舰队 JSON OpenAPI 调用示例：</span><button type="button" onClick={() => copy(fleetCurl, "已复制 curl 示例命令")} className="text-foreground hover:underline">复制命令</button></Split>
               <Command className="bg-background">{fleetCurl}</Command>
             </Stack>
           )}
@@ -133,17 +133,17 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
       {keys && keys.length > 0 && (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {keys.map((item) => (
-            <Row key={item.id} split gap={3} className="py-2.5 text-xs">
+            <Split key={item.id} gap={3} className="py-2.5 text-xs">
               <Stack space={0.5} className="min-w-0">
-                <Row wrap>
+                <Cluster>
                   <span className="text-sm font-medium">{item.name}</span>
                   <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.prefix}…</code>
                   {item.scopes.split(",").filter(Boolean).map((sc) => <Badge key={sc} variant="outline" className="px-1.5 py-0 text-[10px] font-normal">{sc}</Badge>)}
-                </Row>
+                </Cluster>
                 <div className="tnum text-muted-foreground">创建于 {new Date(item.created_at * 1000).toLocaleString("zh-CN")} · {item.last_used_at ? `最近调用 ${new Date(item.last_used_at * 1000).toLocaleString("zh-CN")}` : "尚未调用"}</div>
               </Stack>
               <Button size="icon" variant="ghost" title="吊销此密钥" aria-label="吊销此密钥" onClick={() => setPendingDelete(item)}><Trash2 className="size-4 text-destructive" /></Button>
-            </Row>
+            </Split>
           ))}
         </div>
       )}
@@ -168,14 +168,14 @@ export function ScriptableWidgetFold({ site, initialKey }: { site: string; initi
           onValue={setToken}
           placeholder="lp_..."
         />
-        <Row wrap split>
+        <Toolbar>
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Smartphone className="size-3.5 shrink-0" /><span>打开 iOS Scriptable → 右上角 <code>+</code> → 粘贴以下完整代码 → 桌面长按添加 Scriptable 小组件。</span></span>
-          <Row wrap gap={1.5}>
+          <Cluster gap={1.5}>
             <Button size="xs" onClick={() => copy(script, "已复制完整 iOS Scriptable 小组件脚本")}><Copy className="size-3" /> 一键复制脚本</Button>
             <Button size="xs" variant="outline" onClick={() => downloadBlobFile("rustprobe-scriptable.js", script, "application/javascript;charset=utf-8")}><Download className="size-3" /> 下载 .js</Button>
             <Button size="xs" variant="ghost" onClick={() => copy(templateUrl, "已复制 /api/v1/scriptable.js 直链")}>复制无密钥模板链接</Button>
-          </Row>
-        </Row>
+          </Cluster>
+        </Toolbar>
         <Command className="max-h-60">{script}</Command>
       </Stack>
     </AdvancedFold>

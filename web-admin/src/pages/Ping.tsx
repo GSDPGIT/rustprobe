@@ -7,6 +7,7 @@ import {
   Badge,
   Button,
   Card,
+  Cluster,
   Columns,
   Row,
   Skeleton,
@@ -17,8 +18,10 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Toolbar,
 } from "@/components/ui"
 import { api, fetchLatencyMatrix, summarizeLatencyHealth, type LatencyMatrixResponse, type Node, type PingTask, type UserRole } from "@/lib/api"
+import { useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
 import { CertDaysBadge, JitterBadge, PingByNode, PingForm, StatusBadge } from "./probes/ProbeDialogs"
 import { PushMonitorsFold } from "./probes/PushMonitorsPanel"
@@ -40,8 +43,6 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
   const [matrix, setMatrix] = useState<LatencyMatrixResponse | null>(null)
   const [spinning, setSpinning] = useState(false)
   const [editing, setEditing] = useState<Partial<PingTask> | null>(null)
-  const [removing, setRemoving] = useState<PingTask | null>(null)
-  const [delBusy, setDelBusy] = useState(false)
   const [mode, setMode] = useState<"task" | "node">("task")
   const revRef = useRef(0)
 
@@ -69,21 +70,20 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
   const health = useMemo(() => summarizeLatencyHealth(nodes, matrix), [nodes, matrix])
   const drag = useDragOrder(tasks ?? [], "ping-tasks", reload)
 
-  const doDelete = async () => {
-    if (!removing) return
-    setDelBusy(true)
-    try { await api(`/ping-tasks/${removing.id}`, { method: "DELETE" }); toast.success("监控已删除"); setRemoving(null); void reload() }
-    catch (e) { toast.error((e as Error).message) } finally { setDelBusy(false) }
-  }
+  const [removing, setRemoving, delBusy, doDelete] = useConfirmDelete<PingTask>(
+    (id) => api(`/ping-tasks/${id}`, { method: "DELETE" }),
+    () => "监控已删除",
+    () => void reload(),
+  )
 
   if (!isAdmin && !tasks) return null
 
   return (
     <Stack>
       {isAdmin && (
-        <Row wrap split>
+        <Toolbar>
           <Segments label="探测模块" value={tab} onPick={pickTab} options={[{ key: "probe", label: "主动拨测" }, { key: "path", label: "链路测速" }]} />
-        </Row>
+        </Toolbar>
       )}
       {isAdmin && tab === "path" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" aria-label="加载链路测速" />}><LazyPathProbes /></Suspense>
@@ -91,43 +91,43 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
         <>
           {tasks.length > 0 && health.items.length > 0 && health.fleetAvgScore !== null && (
             <Card className="gap-3 p-4">
-              <Row wrap split>
+              <Toolbar>
                 <Row>
                   <HeartPulse className="size-4 text-primary" />
                   <h3 className="text-sm font-medium">24h 线路健康评分与劣化预警</h3>
                   <Badge variant="secondary" className={`tnum font-semibold ${scoreTone(health.fleetAvgScore)}`}>全网均分 {health.fleetAvgScore}</Badge>
                 </Row>
-                <Row wrap gap={1} title="各节点 24h 健康热力条（点击切换按节点查看）">
+                <Cluster gap={1} title="各节点 24h 健康热力条（点击切换按节点查看）">
                   {health.items.map(({ node, health: h }) => (
                     <button key={node.id} type="button" onClick={() => setMode("node")} title={`${node.name} · 健康分 ${h.score}/100${h.avgMs !== null ? ` · 均延迟 ${Math.round(h.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(h.avgJitter)}ms · 丢包 ${h.avgLoss.toFixed(1)}%`} className={`h-4 w-2.5 rounded-[3px] transition-transform hover:scale-125 ${scoreTone(h.score, true)}`} aria-label={`${node.name} 健康分 ${h.score}`} />
                   ))}
-                </Row>
-              </Row>
+                </Cluster>
+              </Toolbar>
               {(health.lowestScore.length > 0 || health.topJitter.length > 0 || health.topLoss.length > 0) && (
                 <Columns columns={3} gap={2} className="border-t pt-2.5 text-xs">
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">健康分最低 Top 3</div>
-                    {health.lowestScore.length ? <Row wrap align="stretch" gap={1.5}>{health.lowestScore.map(({ node, health: h }) => <Badge key={`low-${node.id}`} variant="secondary" className="tnum font-normal">{node.name} · {h.score}分</Badge>)}</Row> : <span className="text-[11px] text-emerald-600 dark:text-emerald-400">全部节点表现良好 (≥85)</span>}
+                    {health.lowestScore.length ? <Cluster align="stretch" gap={1.5}>{health.lowestScore.map(({ node, health: h }) => <Badge key={`low-${node.id}`} variant="secondary" className="tnum font-normal">{node.name} · {h.score}分</Badge>)}</Cluster> : <span className="text-[11px] text-emerald-600 dark:text-emerald-400">全部节点表现良好 (≥85)</span>}
                   </Stack>
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">抖动最大 Top 3</div>
-                    {health.topJitter.length ? <Row wrap align="stretch" gap={1.5}>{health.topJitter.map(({ node, health: h }) => <Badge key={`jit-${node.id}`} variant="secondary" className="tnum bg-amber-500/12 font-normal text-amber-700 dark:text-amber-300">{node.name} · ±{Math.round(h.avgJitter)}ms</Badge>)}</Row> : <span className="text-[11px] text-muted-foreground">暂无明显抖动 (&lt;5ms)</span>}
+                    {health.topJitter.length ? <Cluster align="stretch" gap={1.5}>{health.topJitter.map(({ node, health: h }) => <Badge key={`jit-${node.id}`} variant="secondary" className="tnum bg-amber-500/12 font-normal text-amber-700 dark:text-amber-300">{node.name} · ±{Math.round(h.avgJitter)}ms</Badge>)}</Cluster> : <span className="text-[11px] text-muted-foreground">暂无明显抖动 (&lt;5ms)</span>}
                   </Stack>
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">丢包偏高 Top 3</div>
-                    {health.topLoss.length ? <Row wrap align="stretch" gap={1.5}>{health.topLoss.map(({ node, health: h }) => <Badge key={`loss-${node.id}`} variant="secondary" className="tnum bg-destructive/12 font-normal text-destructive">{node.name} · {h.avgLoss.toFixed(1)}%</Badge>)}</Row> : <span className="text-[11px] text-muted-foreground">暂无异常丢包 (&lt;0.5%)</span>}
+                    {health.topLoss.length ? <Cluster align="stretch" gap={1.5}>{health.topLoss.map(({ node, health: h }) => <Badge key={`loss-${node.id}`} variant="secondary" className="tnum bg-destructive/12 font-normal text-destructive">{node.name} · {h.avgLoss.toFixed(1)}%</Badge>)}</Cluster> : <span className="text-[11px] text-muted-foreground">暂无异常丢包 (&lt;0.5%)</span>}
                   </Stack>
                 </Columns>
               )}
             </Card>
           )}
-          <Row wrap split>
+          <Toolbar>
             <Segments label="视图" value={mode} onPick={setMode} options={[{ key: "task", label: "按探测任务" }, { key: "node", label: "按节点分配" }]} />
             <Row>
               <Button variant="outline" size="icon" disabled={spinning} onClick={() => { setSpinning(true); void reload() }} title="刷新状态与证书天数" aria-label="刷新状态与证书天数"><RefreshCw className={`size-4 ${spinning ? "animate-spin" : ""}`} /></Button>
               {isAdmin && <Button onClick={() => setEditing({ name: "", target: "", interval: 60, kind: "tcp", expect_code: 0, expect_keyword: "", nodes: nodes.map((n) => n.id), auto_join: true, card_pin: false, chain: "" })}><Plus /> 添加监控</Button>}
             </Row>
-          </Row>
+          </Toolbar>
           {mode === "node" ? <PingByNode nodes={nodes} tasks={tasks} isAdmin={isAdmin} reload={() => void reload()} /> : (
             <Card variant="table">
               <Table>
@@ -145,27 +145,27 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
                     return (
                       <TableRow key={t.id} {...(isAdmin ? drag.row(t.id) : {})}>
                         <TableCell className="font-medium whitespace-normal">
-                          <Row wrap gap={1.5}>
+                          <Cluster gap={1.5}>
                             {isAdmin && <DragHandle {...drag.handle(t.id)} name={t.name} />}
                             <span className="text-balance break-keep">{t.name}</span>
                             {t.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
-                          </Row>
+                          </Cluster>
                           {t.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={t.chain}>{t.chain}</div>}
                         </TableCell>
                         <TableCell className="whitespace-normal">
-                          <Row wrap gap={1.5}>
+                          <Cluster gap={1.5}>
                             <Badge variant={http ? "secondary" : "outline"} className={`px-1.5 py-0 text-[11px] font-medium uppercase ${icmp ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300" : ""}`}>{http ? "HTTP" : icmp ? "ICMP" : "TCP"}</Badge>
                             <span className="tnum text-sm break-all">{t.target}</span>
-                          </Row>
+                          </Cluster>
                           {rules.length > 0 && <div className="tnum mt-0.5 text-xs text-muted-foreground">{rules.join(" · ")}</div>}
                         </TableCell>
                         <TableCell>
                           {t.last_status != null || t.last_cert_days != null || t.last_jitter != null ? (
-                            <Row wrap gap={1.5}>
+                            <Cluster gap={1.5}>
                               {http && t.last_status != null && <StatusBadge code={t.last_status} expectCode={t.expect_code} />}
                               {http && t.last_cert_days != null && <CertDaysBadge days={t.last_cert_days} />}
                               {t.last_jitter != null && <JitterBadge ms={t.last_jitter} />}
-                            </Row>
+                            </Cluster>
                           ) : <span className="text-xs text-muted-foreground">{http ? "等待上报" : icmp ? "ICMP 真 Ping" : "TCP 握手测速"}</span>}
                         </TableCell>
                         <TableCell className="tnum text-sm">{t.interval}s</TableCell>

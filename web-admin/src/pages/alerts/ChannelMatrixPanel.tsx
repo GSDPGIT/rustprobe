@@ -2,8 +2,23 @@ import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/common"
-import { Badge, Button, Card, Choice, Columns, Input, Row, SelectItem, Stack, Switch } from "@/components/ui"
+import {
+  Badge,
+  Button,
+  Card,
+  Choice,
+  Cluster,
+  Columns,
+  Input,
+  Row,
+  SelectItem,
+  Split,
+  Stack,
+  Switch,
+  Toolbar,
+} from "@/components/ui"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/api"
+import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 interface PlatformSpec {
@@ -35,14 +50,15 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
   const [name, setName] = useState(initial.name ?? ""), [kind, setKind] = useState<NotifyChannelKind>(initial.kind ?? "feishu")
   const [target, setTarget] = useState(initial.target ?? ""), [secret, setSecret] = useState(""), [dropSecret, setDropSecret] = useState(false)
   const [enabled, setEnabled] = useState(initial.enabled ?? true), [groups, setGroups] = useState<string[]>(() => splitCsvList(initial.groups ?? ""))
-  const [extraGroup, setExtraGroup] = useState(""), [events, setEvents] = useState<string[]>(() => splitCsvList(initial.events ?? "")), [busy, setBusy] = useState(false)
+  const [extraGroup, setExtraGroup] = useState(""), [events, setEvents] = useState<string[]>(() => splitCsvList(initial.events ?? ""))
+  const [busy, saveChannel] = useDialogSave()
 
   const spec = PLATFORMS[kind], groupPool = [...new Set([...knownGroups, ...groups])]
   const toggleGroup = (g: string) => setGroups((p) => (p.includes(g) ? p.filter((x) => x !== g) : [...p, g]))
   const addGroup = () => { const c = extraGroup.trim(); if (c) { setGroups((p) => (p.includes(c) ? p : [...p, c])); setExtraGroup("") } }
   const toggleEvent = (k: string) => setEvents((p) => { const n = p.includes(k) ? p.filter((x) => x !== k) : [...p, k]; return n.length === EVENTS.length ? [] : n })
 
-  async function save(e: React.FormEvent) {
+  function save(e: React.FormEvent) {
     e.preventDefault()
     if (!name.trim()) return void toast.error("请填写通知通道名称")
     if (!target.trim()) return void toast.error(`请填写 ${spec.targetLbl}`)
@@ -51,11 +67,10 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
       name: name.trim(), kind, target: target.trim(), groups: groups.join(","), events: events.length === EVENTS.length ? "" : events.join(","), enabled,
       ...(secret.trim() ? { secret: secret.trim() } : {}), ...(editing && dropSecret && !secret.trim() ? { clear_secret: true } : {}),
     }
-    setBusy(true)
-    try {
+    return saveChannel(async () => {
       await api(editing ? `/notify-channels/${initial.id}` : "/notify-channels", { method: editing ? "PUT" : "POST", body: JSON.stringify(body) })
       toast.success(editing ? `通道「${body.name}」已更新` : `通道「${body.name}」已创建`); onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setBusy(false) }
+    })
   }
 
   const secretPh = editing && initial.secret_set && !dropSecret ? "••••••••" : spec.secretPh
@@ -96,10 +111,10 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
       )}
       <Field label="绑定节点分组" hint={groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警`}>
         <Stack space={2} className="rounded-xl border bg-muted/20 p-3">
-          <Row wrap align="stretch" gap={1.5}>
+          <Cluster align="stretch" gap={1.5}>
             <button type="button" onClick={() => setGroups([])} className={pillCls(groups.length === 0)}>全站所有节点</button>
             {groupPool.map((g) => <button key={g} type="button" onClick={() => toggleGroup(g)} className={pillCls(groups.includes(g))}>{g}</button>)}
-          </Row>
+          </Cluster>
           <Row className="pt-1">
             <Input maxLength={13} value={extraGroup} onChange={(e) => setExtraGroup(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addGroup() } }} placeholder="输入新分组名按回车预绑定…" className="h-7 bg-background text-xs" />
             <Button type="button" size="xs" variant="outline" disabled={!extraGroup.trim()} onClick={addGroup}>添加分组</Button>
@@ -107,10 +122,10 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
         </Stack>
       </Field>
       <Field label="订阅事件类别" hint={events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`}>
-        <Row wrap align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
+        <Cluster align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
           <button type="button" onClick={() => setEvents([])} className={pillCls(events.length === 0)}>全部事件</button>
           {EVENTS.map(([k, lbl]) => <button key={k} type="button" onClick={() => toggleEvent(k)} className={pillCls(events.includes(k))}>{lbl}</button>)}
-        </Row>
+        </Cluster>
       </Field>
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" toggle><Switch checked={enabled} onCheckedChange={setEnabled} /></OptionRow>
     </DialogFormShell>
@@ -120,35 +135,36 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
 export function MultiChannelMatrix() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
   const [channels, setChannels] = useState<NotifyChannel[] | null>(null), [draft, setDraft] = useState<Partial<NotifyChannel> | null>(null)
-  const [toDelete, setToDelete] = useState<NotifyChannel | null>(null), [testingId, setTestingId] = useState<number | null>(null), [busyId, setBusyId] = useState<number | null>(null)
+  const [toDelete, setToDelete] = useState<NotifyChannel | null>(null)
+  const [testingId, runTest] = usePendingAction<number | null>(null)
+  const [busyId, mutateChannel] = usePendingAction<number | null>(null)
 
   const refresh = useCallback(() => {
     api<{ channels: NotifyChannel[] }>("/notify-channels").then((r) => setChannels(Array.isArray(r.channels) ? r.channels : [])).catch((err: Error) => { toast.error(err.message); setChannels((p) => p ?? []) })
   }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  async function toggleChannel(ch: NotifyChannel, enabled: boolean) {
-    setBusyId(ch.id)
-    try {
-      await api(`/notify-channels/${ch.id}`, { method: "PUT", body: JSON.stringify({ name: ch.name, kind: ch.kind, target: ch.target, groups: ch.groups, events: ch.events, enabled }) })
-      setChannels((p) => p?.map((r) => (r.id === ch.id ? { ...r, enabled } : r)) ?? null)
-    } catch (err) { toast.error((err as Error).message) } finally { setBusyId(null) }
-  }
-  async function sendProbe(ch: NotifyChannel) {
-    setTestingId(ch.id)
-    try { await api(`/notify-channels/${ch.id}/test`, { method: "POST", body: "{}" }); toast.success(`测试通知已发往「${ch.name}」`) }
-    catch (err) { toast.error((err as Error).message) } finally { setTestingId(null) }
-  }
-  async function confirmDelete() {
+  const toggleChannel = (ch: NotifyChannel, enabled: boolean) => mutateChannel(ch.id, async () => {
+    await api(`/notify-channels/${ch.id}`, { method: "PUT", body: JSON.stringify({ name: ch.name, kind: ch.kind, target: ch.target, groups: ch.groups, events: ch.events, enabled }) })
+    setChannels((p) => p?.map((r) => (r.id === ch.id ? { ...r, enabled } : r)) ?? null)
+  })
+  const sendProbe = (ch: NotifyChannel) => runTest(ch.id, async () => {
+    await api(`/notify-channels/${ch.id}/test`, { method: "POST", body: "{}" })
+    toast.success(`测试通知已发往「${ch.name}」`)
+  })
+  function confirmDelete() {
     if (!toDelete) return
-    setBusyId(toDelete.id)
-    try { await api(`/notify-channels/${toDelete.id}`, { method: "DELETE" }); toast.success(`已删除通道「${toDelete.name}」`); setToDelete(null); refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setBusyId(null) }
+    return mutateChannel(toDelete.id, async () => {
+      await api(`/notify-channels/${toDelete.id}`, { method: "DELETE" })
+      toast.success(`已删除通道「${toDelete.name}」`)
+      setToDelete(null)
+      refresh()
+    })
   }
 
   return (
     <Card variant="panel">
-      <Row wrap split align="start" gap={3}>
+      <Toolbar align="start" gap={3}>
         <div className="min-w-0 flex-1">
           <Row>
             <Route className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">多通道分组告警路由</h3>
@@ -157,7 +173,7 @@ export function MultiChannelMatrix() {
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。</p>
         </div>
         <Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>
-      </Row>
+      </Toolbar>
 
       {channels && channels.length > 0 ? (
         <Columns gap={3}>
@@ -166,17 +182,17 @@ export function MultiChannelMatrix() {
             return (
               <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
                 <Stack space={2.5}>
-                  <Row split align="start">
+                  <Split align="start">
                     <Stack space={1} className="min-w-0">
-                      <Row wrap gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Row>
+                      <Cluster gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Cluster>
                       <p className="tnum truncate font-mono text-[11px] text-muted-foreground" title={ch.target}>{ch.target}</p>
                     </Stack>
                     <Switch checked={ch.enabled} disabled={busyId === ch.id} aria-label={`启用 ${ch.name}`} onCheckedChange={(v) => toggleChannel(ch, v)} />
-                  </Row>
-                  <Row wrap align="stretch" gap={1} className="text-[11px]">
+                  </Split>
+                  <Cluster align="stretch" gap={1} className="text-[11px]">
                     {grps.length ? grps.map((g) => <Badge key={g} variant="secondary" className="font-normal">分组: {g}</Badge>) : <Badge variant="secondary" className="font-normal">全站节点</Badge>}
                     {evLabels.length ? evLabels.map((lbl) => <Badge key={lbl} variant="outline" className="font-normal text-muted-foreground">{lbl}</Badge>) : <Badge variant="outline" className="font-normal text-muted-foreground">全部事件</Badge>}
-                  </Row>
+                  </Cluster>
                 </Stack>
                 <Row gap={1} className="justify-end border-t pt-2.5">
                   <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>

@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 @source "../index.html";
 @source "../src";
+@source "../../web-shared";
 
 @custom-variant dark (&:is(.dark:not([data-studio-tone="light"]) *, [data-studio-tone="dark"] *));
 

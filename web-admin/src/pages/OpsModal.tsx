@@ -7,6 +7,7 @@ import {
   Badge,
   Button,
   Choice,
+  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -22,6 +23,7 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  Toolbar,
 } from "@/components/ui"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/api"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
@@ -110,10 +112,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
         )}
         {idError && <p role="alert" className="text-xs text-destructive">{idError}</p>}
 
-        <Row wrap split>
+        <Toolbar>
           <Segments label="轻运维动作" value={tab} onPick={(next) => { setTab(next); setErrMsg(""); setOkMsg("") }} options={[{ key: "inspect", label: "Top 15 进程 & 端口" }, { key: "restart", label: "重启容器 / 服务" }, { key: "upgrade", label: "升级 Agent" }]} />
           {tab === "inspect" && <Button size="sm" disabled={!canRun} onClick={() => runSigned("inspect_top")}><RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{procs ? "刷新实时快照" : "签名抓取快照"}</Button>}
-        </Row>
+        </Toolbar>
 
         {!node.online && <p className="rounded-md bg-near/15 px-3 py-2 text-xs text-near">该节点当前处于离线状态，需等节点重新连接 Hub 后才能下发实时轻运维指令。</p>}
         {errMsg && <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2.5 text-xs leading-relaxed text-destructive">{errMsg}</div>}
@@ -136,10 +138,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                   </div>
                 </Stack>
                 <Stack space={2}>
-                  <Row wrap split>
+                  <Toolbar>
                     <h4 className="text-xs font-medium">监听端口列表 ({visiblePorts.length})</h4>
                     <Input value={portQuery} onChange={(e) => setPortQuery(e.target.value)} placeholder="按端口号或进程名过滤…" className="h-7 w-48 text-xs" />
-                  </Row>
+                  </Toolbar>
                   <div className="max-h-60 overflow-y-auto rounded-xl border [scrollbar-gutter:stable]">
                     <Table>
                       <TableHeader><TableRow><TableHead className="w-20">协议</TableHead><TableHead>监听地址</TableHead><TableHead className="w-24">PID</TableHead><TableHead>所属进程</TableHead></TableRow></TableHeader>
@@ -160,9 +162,9 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
             {discoveredUnits.length > 0 && (
               <Stack space={1.5}>
                 <div className="text-xs text-muted-foreground">点击自动填充节点上已发现的容器或守护服务：</div>
-                <Row wrap align="stretch" gap={1.5}>
+                <Cluster align="stretch" gap={1.5}>
                   {discoveredUnits.map((u) => <button key={u.label} type="button" onClick={() => { setSvcKind(u.kind); setSvcName(u.name) }} className="rounded-md border bg-background px-2 py-1 font-mono text-xs hover:bg-accent">{u.label}</button>)}
-                </Row>
+                </Cluster>
               </Stack>
             )}
             <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
@@ -287,7 +289,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
           {nodes.map((node) => {
             const id = identities[node.id], st = rowStates[node.id]
             return (
-              <Row key={node.id} wrap split className="px-3 py-2">
+              <Toolbar key={node.id} className="px-3 py-2">
                 <div className="min-w-0">
                   <Row><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Row>
                   {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
@@ -298,7 +300,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
                     : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
                     : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
                 </div>
-              </Row>
+              </Toolbar>
             )
           })}
         </div>

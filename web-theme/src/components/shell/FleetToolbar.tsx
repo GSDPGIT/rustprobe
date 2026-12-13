@@ -1,3 +1,4 @@
+import { Cluster } from "@/components/Layout"
 import type { RefObject } from "preact"
 import type { ViewMode } from "@/lib/config"
 import { CountryFlag } from "@/components/Badges"
@@ -38,7 +39,7 @@ export function FleetToolbar({
 
   return (
     <div className="surface flex flex-col gap-2.5 px-3.5 py-2.5 lg:flex-row lg:items-center lg:justify-between">
-      <div className="flex flex-wrap items-center gap-1.5">
+      <Cluster gap={1.5}>
         {totalCount > 0 && (
           <div role="group" aria-label="分组维度" className="mr-1 inline-flex h-8 items-center rounded-lg border bg-muted/50 p-0.5 text-[11px]">
             {([["group", t("groupByGroup")], ["region", t("groupByRegion")]] as const).map(([k, lbl]) => (
@@ -53,9 +54,9 @@ export function FleetToolbar({
             {regionEntries.map(([code, count]) => <FilterPill key={`r=${code}`} active={validRegion === code} count={count} flagCode={code || undefined} label={code ? countryDisplayName(code, lang) : t("unknownRegion")} onClick={() => onSelectRegion(code)} />)}
           </>
         ) : groupChips.map(([val, label, count]) => <FilterPill key={val === null ? "*" : `=${val}`} active={validGroup === val} count={count} label={label} onClick={() => onSelectGroup(val)} />)}
-      </div>
+      </Cluster>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <Cluster>
         <div className="relative flex-1 sm:w-60 sm:flex-initial">
           <IconSearch className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <input ref={searchInputRef} type="text" value={query} onInput={(e) => onQueryChange((e.target as HTMLInputElement).value)}
@@ -87,7 +88,7 @@ export function FleetToolbar({
             )}
           </div>
         )}
-      </div>
+      </Cluster>
     </div>
   )
 }

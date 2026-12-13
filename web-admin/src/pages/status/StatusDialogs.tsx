@@ -3,8 +3,20 @@ import { BellRing, Clock, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/common"
 import { NodePicker } from "@/components/pickers"
-import { Badge, Button, Choice, Columns, Row, SelectItem, Stack, Switch } from "@/components/ui"
+import {
+  Badge,
+  Button,
+  Choice,
+  Cluster,
+  Columns,
+  SelectItem,
+  Split,
+  Stack,
+  Switch,
+  Toolbar,
+} from "@/components/ui"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/api"
+import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { EmptyBox, FormModal, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
 const GLOBAL_KEY = "__all__", SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/, RESERVED = new Set(["api", "admin"])
@@ -26,7 +38,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   const [logoUrl, setLogoUrl] = useState(initial.logo_url ?? ""), [domain, setDomain] = useState(initial.custom_domain ?? "")
   const [pickedSet, setPickedSet] = useState<Set<number>>(() => new Set(extractPageNodeIds(initial)))
   const [showHardware, setShowHardware] = useState(initial.show_hardware ?? false), [showMatrix, setShowMatrix] = useState(initial.show_matrix ?? true)
-  const [saving, setSaving] = useState(false)
+  const [saving, save] = useDialogSave()
   const selectedIds = [...pickedSet]
 
   const toggleNodes = (batch: Node[], on: boolean) => setPickedSet((prev) => {
@@ -35,7 +47,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
     return next
   })
 
-  async function handleSubmit(e: FormEvent) {
+  function handleSubmit(e: FormEvent) {
     e.preventDefault()
     const cleanSlug = slug.trim().toLowerCase()
     if (!SLUG_RE.test(cleanSlug)) return void toast.error("路径标识 (slug) 需以小写字母或数字开头，仅含小写字母、数字和连字符")
@@ -46,12 +58,11 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
       custom_domain: domain.trim().toLowerCase().replace(/^https?:\/\//i, "").replace(/\/.*$/, ""),
       node_ids: selectedIds, show_hardware: showHardware, show_matrix: showMatrix,
     }
-    setSaving(true)
-    try {
+    return save(async () => {
       await saveStatusPage(initial, payload)
       toast.success(editing ? `分身状态页「${payload.title}」已保存` : `分身状态页 /s/${cleanSlug} 已创建`)
       onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setSaving(false) }
+    })
   }
 
   return (
@@ -92,7 +103,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
         />
       </Columns>
       <section className="space-y-2.5">
-        <Row split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Row>
+        <Split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Split>
         <NodePicker nodes={nodes} chosen={pickedSet} onPick={toggleNodes} />
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
       </section>
@@ -109,7 +120,8 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
   const [scope, setScope] = useState(initial.page_slug || GLOBAL_KEY), [title, setTitle] = useState(initial.title ?? "")
   const [severity, setSeverity] = useState<IncidentSeverity>(initial.severity ?? "warning")
   const [status, setStatus] = useState<IncidentStatus>((initial.status as string | undefined) === "maintenance" ? "scheduled" : initial.status ?? "investigating")
-  const [body, setBody] = useState(initial.body ?? ""), [saving, setSaving] = useState(false)
+  const [body, setBody] = useState(initial.body ?? "")
+  const [saving, save] = useDialogSave()
 
   const insertStamp = () => {
     const dt = new Date(), p = (n: number) => String(n).padStart(2, "0")
@@ -117,15 +129,14 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
     setBody((prev) => (prev.trim() ? `${prev.trimEnd()}\n${stamp}` : stamp))
   }
 
-  async function handleSubmit(e: FormEvent) {
+  function handleSubmit(e: FormEvent) {
     e.preventDefault()
     if (!title.trim()) return void toast.error("请填写故障或维护公告标题")
     const payload = { page_slug: scope === GLOBAL_KEY ? "" : scope, title: title.trim(), severity, status, body: body.trim() }
-    setSaving(true)
-    try {
+    return save(async () => {
       await saveIncident(initial, payload)
       toast.success(editing ? "公告时间轴已更新" : "公告已发布"); onClose(); onSaved()
-    } catch (err) { toast.error((err as Error).message) } finally { setSaving(false) }
+    })
   }
 
   return (
@@ -166,16 +177,15 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
 }
 
 export function StatusSubscribersFold() {
-  const [items, setItems] = useState<StatusSubscriber[]>([]), [pending, setPending] = useState<StatusSubscriber | null>(null), [removing, setRemoving] = useState(false)
+  const [items, setItems] = useState<StatusSubscriber[]>([])
   const refresh = useCallback(() => { listStatusSubscribers().then(setItems).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  async function doRemove() {
-    if (!pending) return
-    setRemoving(true)
-    try { await deleteStatusSubscriber(pending.id); toast.success("已移除该访客故障订阅"); setPending(null); refresh() }
-    catch (err) { toast.error((err as Error).message) } finally { setRemoving(false) }
-  }
+  const [pending, setPending, removing, doRemove] = useConfirmDelete<StatusSubscriber>(
+    deleteStatusSubscriber,
+    () => "已移除该访客故障订阅",
+    refresh,
+  )
 
   return (
     <AdvancedFold title="访客故障订阅列表" summary="查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）"
@@ -183,18 +193,18 @@ export function StatusSubscribersFold() {
       {items.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {items.map((sub) => (
-            <Row key={sub.id} wrap split gap={3} className="py-2.5 text-xs">
+            <Toolbar key={sub.id} gap={3} className="py-2.5 text-xs">
               <Stack space={0.5} className="min-w-0">
-                <Row wrap>
+                <Cluster>
                   <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
                   <Badge variant="secondary" className="font-mono text-[10px] font-normal">{sub.page_slug ? `/s/${sub.page_slug}` : "全局状态页"}</Badge>
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
                   <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
-                </Row>
+                </Cluster>
                 <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
               </Stack>
               <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
-            </Row>
+            </Toolbar>
           ))}
         </div>
       ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
