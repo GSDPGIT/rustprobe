@@ -188,11 +188,12 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let id = Self::save_ping_task_in(&tx, task)?;
-        tx.commit()?;
         if task.id <= 0 {
-            self.settings.write().unwrap_or_else(|e| e.into_inner()).insert("ping_task_id_issued".to_owned(), id.to_string());
+            self.commit_issued(tx, "ping_task", id)
+        } else {
+            tx.commit()?;
+            Ok(id)
         }
-        Ok(id)
     }
 
     pub(crate) fn save_ping_task_in(tx: &Transaction<'_>, task: &PingTask) -> Result<i64> {

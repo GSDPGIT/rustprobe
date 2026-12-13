@@ -2,8 +2,9 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Row};
 
+use super::{read_optional, read_rows};
 use super::models::{map_alert_log_row, AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
 use super::schema::next_id;
 use super::Db;
@@ -25,29 +26,23 @@ fn decode_notify_channel(row: &Row<'_>, keyring: &Keyring) -> rusqlite::Result<N
     })
 }
 
+const LOG_SELECT: &str = "SELECT id, created_at, event, node_name, channel_id, channel_name,
+    channel_kind, title, message, status, http_code, error_msg FROM alert_log";
+const CHANNEL_SELECT: &str =
+    "SELECT id, name, kind, target, secret, groups, events, enabled, created_at FROM notify_channel";
+
 impl Db {
     pub const MAX_NOTIFY_CHANNELS: i64 = 64;
     pub const MAX_ALERT_LOGS: i64 = 500;
 
     pub fn notify_channels(&self) -> Result<Vec<NotifyChannelRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, name, kind, target, secret, groups, events, enabled, created_at
-             FROM notify_channel ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |r| decode_notify_channel(r, &self.keyring))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("{CHANNEL_SELECT} ORDER BY id");
+        read_rows(&self.conn(), &sql, [], |row| decode_notify_channel(row, &self.keyring))
     }
 
     pub fn notify_channel(&self, id: i64) -> Result<Option<NotifyChannelRow>> {
-        Ok(self
-            .conn()
-            .prepare_cached(
-                "SELECT id, name, kind, target, secret, groups, events, enabled, created_at
-                 FROM notify_channel WHERE id = ?1",
-            )?
-            .query_row([id], |r| decode_notify_channel(r, &self.keyring))
-            .optional()?)
+        let sql = format!("{CHANNEL_SELECT} WHERE id = ?1");
+        read_optional(&self.conn(), &sql, [id], |row| decode_notify_channel(row, &self.keyring))
     }
 
     pub fn create_notify_channel(&self, input: &NotifyChannelInput) -> Result<i64> {
@@ -75,12 +70,7 @@ impl Db {
                 Utc::now().timestamp(),
             ],
         )?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("notify_channel_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.commit_issued(tx, "notify_channel", id)
     }
 
     pub fn update_notify_channel(&self, id: i64, input: &NotifyChannelInput) -> Result<bool> {
@@ -143,26 +133,13 @@ impl Db {
 
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {
         let cap = limit.clamp(1, Self::MAX_ALERT_LOGS as usize) as i64;
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, created_at, event, node_name, channel_id, channel_name, channel_kind,
-                    title, message, status, http_code, error_msg
-             FROM alert_log ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([cap], map_alert_log_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("{LOG_SELECT} ORDER BY id DESC LIMIT ?1");
+        read_rows(&self.reader(), &sql, [cap], map_alert_log_row)
     }
 
     pub fn alert_log(&self, id: i64) -> Result<Option<AlertLogRow>> {
-        Ok(self
-            .conn()
-            .prepare_cached(
-                "SELECT id, created_at, event, node_name, channel_id, channel_name, channel_kind,
-                        title, message, status, http_code, error_msg
-                 FROM alert_log WHERE id = ?1",
-            )?
-            .query_row([id], map_alert_log_row)
-            .optional()?)
+        let sql = format!("{LOG_SELECT} WHERE id = ?1");
+        read_optional(&self.conn(), &sql, [id], map_alert_log_row)
     }
 
     pub fn clear_alert_logs(&self) -> Result<()> {

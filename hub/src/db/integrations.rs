@@ -7,6 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+use super::{read_optional, read_rows};
 use super::models::{
     map_ddns_rule_row, map_domain_watch_row, map_push_monitor_row, push_sample_stats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
@@ -37,30 +38,17 @@ impl Db {
     pub const MAX_DDNS_RULES: i64 = 128;
 
     pub fn domain_watches(&self) -> Result<Vec<DomainWatchRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(&format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch ORDER BY id"))?;
-        let rows = stmt.query_map([], map_domain_watch_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch ORDER BY id");
+        read_rows(&self.reader(), &sql, [], map_domain_watch_row)
     }
 
     pub fn domain_watch(&self, id: i64) -> Result<Option<DomainWatchRow>> {
-        Ok(self
-            .reader()
-            .prepare_cached(&format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch WHERE id = ?1"))?
-            .query_row([id], map_domain_watch_row)
-            .optional()?)
+        let sql = format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch WHERE id = ?1");
+        read_optional(&self.reader(), &sql, [id], map_domain_watch_row)
     }
 
     pub fn create_domain_watch(&self, input: &DomainWatchInput) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id = Self::create_domain_watch_in(&tx, input)?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("domain_watch_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.create_record("domain_watch", |tx| Self::create_domain_watch_in(tx, input))
     }
 
     pub(crate) fn create_domain_watch_in(tx: &Transaction<'_>, input: &DomainWatchInput) -> Result<i64> {
@@ -105,10 +93,10 @@ impl Db {
     }
 
     pub fn push_monitors(&self, reveal_token: bool) -> Result<Vec<PushMonitorRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(&format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor ORDER BY id"))?;
-        let rows = stmt.query_map([], |r| map_push_monitor_row(r, &self.keyring, reveal_token))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor ORDER BY id");
+        read_rows(&self.reader(), &sql, [], |row| {
+            map_push_monitor_row(row, &self.keyring, reveal_token)
+        })
     }
 
     pub fn push_monitor(&self, id: i64, reveal_token: bool) -> Result<Option<PushMonitorRow>> {
@@ -121,21 +109,17 @@ impl Db {
         id: i64,
         reveal_token: bool,
     ) -> Result<Option<PushMonitorRow>> {
-        Ok(conn
-            .prepare_cached(&format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE id = ?1"))?
-            .query_row([id], |r| map_push_monitor_row(r, &self.keyring, reveal_token))
-            .optional()?)
+        let sql = format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE id = ?1");
+        read_optional(conn, &sql, [id], |row| {
+            map_push_monitor_row(row, &self.keyring, reveal_token)
+        })
     }
 
     pub fn create_push_monitor(&self, input: &PushMonitorInput) -> Result<(i64, String)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let (id, token) = self.create_push_monitor_in(&tx, input)?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("push_monitor_id_issued".to_owned(), id.to_string());
+        self.commit_issued(tx, "push_monitor", id)?;
         Ok((id, token))
     }
 
@@ -503,27 +487,20 @@ impl Db {
     }
 
     pub fn ddns_rules(&self) -> Result<Vec<DdnsRuleRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(&format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule ORDER BY id"))?;
-        let rows = stmt.query_map([], |r| map_ddns_rule_row(r, &self.keyring))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule ORDER BY id");
+        read_rows(&self.reader(), &sql, [], |row| map_ddns_rule_row(row, &self.keyring))
     }
 
     pub fn ddns_rules_for_node(&self, node_id: i64) -> Result<Vec<DdnsRuleRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(&format!(
+        let sql = format!(
             "SELECT {DDNS_RULE_SELECT} FROM ddns_rule WHERE node_id = ?1 AND enabled <> 0 ORDER BY id"
-        ))?;
-        let rows = stmt.query_map([node_id], |r| map_ddns_rule_row(r, &self.keyring))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        );
+        read_rows(&self.reader(), &sql, [node_id], |row| map_ddns_rule_row(row, &self.keyring))
     }
 
     pub fn ddns_rule(&self, id: i64) -> Result<Option<DdnsRuleRow>> {
-        Ok(self
-            .reader()
-            .prepare_cached(&format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule WHERE id = ?1"))?
-            .query_row([id], |r| map_ddns_rule_row(r, &self.keyring))
-            .optional()?)
+        let sql = format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule WHERE id = ?1");
+        read_optional(&self.reader(), &sql, [id], |row| map_ddns_rule_row(row, &self.keyring))
     }
 
     pub fn create_ddns_rule(&self, input: &DdnsRuleInput) -> Result<i64> {
@@ -556,12 +533,7 @@ impl Db {
             }
             _ => err.into(),
         })?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("ddns_rule_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.commit_issued(tx, "ddns_rule", id)
     }
 
     pub fn update_ddns_rule(&self, id: i64, input: &DdnsRuleInput) -> Result<bool> {

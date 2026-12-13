@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -488,7 +488,7 @@ async fn send_direct_batch(app: &App, targets: &[Target], note: &Note) -> Result
     }
 }
 
-pub async fn test(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn test(Admin(app): Admin) -> Response {
     let note = Note {
         event: "test",
         title: "✅ 测试通知".into(),
@@ -506,7 +506,7 @@ pub async fn test(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
-pub async fn test_channel(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn test_channel(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let row = match app.db.notify_channel(id) {
         Ok(Some(r)) => r,
         Ok(None) => return answer(StatusCode::NOT_FOUND, "通知通道不存在"),
@@ -528,7 +528,7 @@ pub async fn test_channel(_: Admin, State(app): State<Shared>, Path(id): Path<i6
     }
 }
 
-pub async fn digest_test(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn digest_test(Admin(app): Admin) -> Response {
     let note = match db_blocking(|| build_fleet_digest(&app, Utc::now())) {
         Ok(n) => n,
         Err(err) => return fail(err),
@@ -547,21 +547,21 @@ pub async fn digest_test(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
-pub async fn list_logs(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_logs(Admin(app): Admin) -> Response {
     match db_blocking(|| app.db.alert_logs(500)) {
         Ok(logs) => Json(json!({ "logs": logs })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn clear_logs(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn clear_logs(Admin(app): Admin) -> Response {
     match db_blocking(|| app.db.clear_alert_logs()) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn retry_log(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let row = match db_blocking(|| app.db.alert_log(id)) {
         Ok(Some(l)) => l,
         Ok(None) => return answer(StatusCode::NOT_FOUND, "告警记录不存在"),

@@ -271,9 +271,9 @@ pub(super) fn issue_sso_session(
 
 #[derive(Deserialize)]
 pub struct LoginBody {
-    #[serde(default)] pub username: Option<String>,
+    pub username: Option<String>,
     pub(super) password: String,
-    #[serde(default)] pub(super) totp_code: Option<String>,
+    pub(super) totp_code: Option<String>,
 }
 
 pub async fn login(

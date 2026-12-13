@@ -13,7 +13,7 @@ mod uploads;
 mod views;
 
 pub(crate) use guard::{
-    accepts, answer, fail, fail as err, https_domain, json_answer, INTERNAL,
+    accepts, answer, changed, fail, fail as err, https_domain, json_answer, saved, updated, INTERNAL,
 };
 pub use guard::{plain_errors, same_origin_writes, Admin, BodyResult};
 
@@ -34,16 +34,15 @@ pub use probes::{
     set_node_ping_tasks, update_ping_task,
 };
 pub use push::{
-    create_push_monitor, delete_push_monitor, list_push_monitors, public_push_monitors,
-    push_heartbeat, push_monitor_history, update_push_monitor,
+    delete_push_monitor, list_push_monitors, public_push_monitors, push_heartbeat,
+    push_monitor_history, save_push_monitor,
 };
 pub use settings::{delete_session, save_settings, sessions, settings};
 pub(crate) use status::validate_status_page;
 pub use status::{
-    admin_create_incident, admin_create_status_page, admin_delete_incident,
-    admin_delete_status_page, admin_delete_status_subscriber, admin_list_incidents,
-    admin_list_status_pages, admin_list_status_subscribers, admin_update_incident,
-    admin_update_status_page, public_incidents, public_status_page, status_page_by_host,
+    admin_delete_incident, admin_delete_status_page, admin_delete_status_subscriber,
+    admin_list_incidents, admin_list_status_pages, admin_list_status_subscribers,
+    admin_save_incident, admin_save_status_page, public_incidents, public_status_page, status_page_by_host,
     status_page_rss, subscribe_status_page, subscribe_status_page_preflight, StatusPageBody,
 };
 pub use themes::{
@@ -94,7 +93,7 @@ mod tests {
         let input: StatusPageBody = serde_json::from_value(json!({
             "slug": "demo", "title": "Before", "groups": "one", "node_ids": []
         })).unwrap();
-        let res = admin_create_status_page(Admin, State(app.clone()), Ok(Json(input))).await;
+        let res = admin_save_status_page(Admin(app.clone()), None, Ok(Json(input))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let page = app.db.status_page_by_slug("demo").unwrap().unwrap();
         let count = |app: Shared| async move {
@@ -107,7 +106,7 @@ mod tests {
             "slug": "demo", "title": "After", "subtitle": "", "logo_url": "", "custom_domain": "",
             "node_ids": [], "nodes": [], "show_hardware": false, "show_matrix": true
         })).unwrap();
-        let save = admin_update_status_page(Admin, State(app.clone()), Path(page.id), Ok(Json(body))).await;
+        let save = admin_save_status_page(Admin(app.clone()), Some(Path(page.id)), Ok(Json(body))).await;
         assert_eq!(save.status(), StatusCode::OK);
         let after = count(app.clone()).await;
         let updated = app.db.status_page_by_slug("demo").unwrap().unwrap();
@@ -116,7 +115,7 @@ mod tests {
         let clear = serde_json::from_value(json!({
             "slug": "demo", "title": "All public", "groups": [], "node_ids": []
         })).unwrap();
-        let save = admin_update_status_page(Admin, State(app.clone()), Path(page.id), Ok(Json(clear))).await;
+        let save = admin_save_status_page(Admin(app.clone()), Some(Path(page.id)), Ok(Json(clear))).await;
         assert_eq!(save.status(), StatusCode::OK);
         assert_eq!(count(app).await, 2);
     }
@@ -127,7 +126,7 @@ mod tests {
         let input = serde_json::from_value(json!({
             "title": "Investigate", "node_ids": [3, 7]
         })).unwrap();
-        let res = admin_create_incident(Admin, State(app.clone()), Ok(Json(input))).await;
+        let res = admin_save_incident(Admin(app.clone()), None, Ok(Json(input))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let id = app.db.incidents().unwrap()[0].id;
         for (payload, expected) in [
@@ -136,7 +135,7 @@ mod tests {
             (json!({"title":"Cleared", "node_ids":[]}), vec![]),
         ] {
             let body = serde_json::from_value(payload).unwrap();
-            let res = admin_update_incident(Admin, State(app.clone()), Path(id), Ok(Json(body))).await;
+            let res = admin_save_incident(Admin(app.clone()), Some(Path(id)), Ok(Json(body))).await;
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(app.db.incidents().unwrap()[0].node_ids, expected);
         }
@@ -151,7 +150,7 @@ mod tests {
         app.db.set("retention_days", "30").unwrap();
         app.db.execute_for_test("CREATE TEMP TRIGGER stop_test BEFORE INSERT ON setting
           WHEN NEW.key='retention_days' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
-        let res = save_settings(Admin, State(app.clone()), HeaderMap::new(),
+        let res = save_settings(Admin(app.clone()), HeaderMap::new(),
             Json(json!({"admin_password": "test-settings-rollback", "public_page": "off", "retention_days": "7"}))).await;
         let cached = app.db.get("public_page").unwrap();
         app.db.execute_for_test("DROP TRIGGER stop_test");
@@ -168,12 +167,12 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'fixture session failure'); END;",
         );
         let change = || Json(json!({"admin_password": "replacement-fixture", "retention_days": "7"}));
-        let failed = save_settings(Admin, State(app.clone()), HeaderMap::new(), change()).await;
+        let failed = save_settings(Admin(app.clone()), HeaderMap::new(), change()).await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(app.db.auth_setting("retention_days").unwrap().as_deref(), Some("30"));
         assert_eq!(app.db.sessions().unwrap()[0].0, "existing");
         app.db.execute_for_test("DROP TRIGGER stop_session");
-        let success = save_settings(Admin, State(app.clone()), HeaderMap::new(), change()).await;
+        let success = save_settings(Admin(app.clone()), HeaderMap::new(), change()).await;
         assert_eq!(success.status(), StatusCode::OK);
         assert!(success.headers().contains_key(header::SET_COOKIE));
         assert_eq!(app.db.get("retention_days").as_deref(), Some("7"));
@@ -283,8 +282,7 @@ mod tests {
 
         let app = test_app();
         let ok = save_ping_task(
-            Admin,
-            State(app.clone()),
+            Admin(app.clone()),
             Json(PingTask {
                 id: 0,
                 name: " Edge ".into(),
@@ -301,16 +299,14 @@ mod tests {
 
         let too_long = format!("{}:443", "a".repeat(MAX_TARGET_BYTES));
         let bad_resp = save_ping_task(
-            Admin,
-            State(app.clone()),
+            Admin(app.clone()),
             Json(PingTask { name: "x".into(), target: too_long, interval: 60, ..Default::default() }),
         )
         .await;
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
         let bad_interval = save_ping_task(
-            Admin,
-            State(app),
+            Admin(app),
             Json(PingTask { name: "x".into(), target: "1.1.1.1:443".into(), interval: 0, ..Default::default() }),
         )
         .await;

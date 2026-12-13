@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -189,7 +189,7 @@ fn temp_beside_db(app: &App, tag: &str) -> String {
     format!("{}.{tag}-{}.tmp", app.db.file(), &random_token()[..16])
 }
 
-pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn db_stats(Admin(app): Admin) -> Response {
     match tokio::task::spawn_blocking(move || app.db.stats()).await {
         Ok(Ok(stats)) => Json(stats).into_response(),
         Ok(Err(err)) => fail(err),
@@ -197,7 +197,7 @@ pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
-pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn db_backup(Admin(app): Admin) -> Response {
     let tmp = temp_beside_db(&app, "backup");
     let stamp = app.db.hub_zone().local(Utc::now()).format("%Y%m%d-%H%M%S");
     let job = tokio::task::spawn_blocking(move || {
@@ -260,8 +260,7 @@ async fn apply_staged_restore(
 }
 
 pub async fn db_restore(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Query(query): Query<ChunkRequest>,
     headers: HeaderMap,
     body: Body,
@@ -286,7 +285,7 @@ pub async fn db_restore(
     }
 }
 
-pub async fn db_vacuum(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn db_vacuum(Admin(app): Admin) -> Response {
     let keep_days = app.db.retention_days();
     let hub = app.clone();
     let job = tokio::task::spawn_blocking(move || {

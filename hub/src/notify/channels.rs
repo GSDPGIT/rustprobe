@@ -1,7 +1,7 @@
 //! Notification settings validation, channel definitions, HMAC signing,
 //! template rendering, and `/api/notify-channels` CRUD handlers.
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -15,7 +15,7 @@ use super::dispatch::{format_clock, Note};
 use crate::api::{answer, fail, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
 use crate::zone::Zone;
-use crate::{App, Shared};
+use crate::App;
 
 pub const DEFAULT_BODY: &str =
     r#"{"event":"{{event}}","node":"{{node}}","title":"{{title}}","message":"{{message}}"}"#;
@@ -614,7 +614,7 @@ fn channel_to_json(row: &NotifyChannelRow) -> Value {
     })
 }
 
-pub async fn list_channels(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_channels(Admin(app): Admin) -> Response {
     match app.db.notify_channels() {
         Ok(rows) => {
             let views: Vec<Value> = rows.iter().map(channel_to_json).collect();
@@ -624,51 +624,35 @@ pub async fn list_channels(_: Admin, State(app): State<Shared>) -> Response {
     }
 }
 
-pub async fn create_channel(
-    _: Admin,
-    State(app): State<Shared>,
-    Json(body): Json<ChannelWriteBody>,
+pub async fn save_channel(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
+    body: Json<ChannelWriteBody>,
 ) -> Response {
-    let input = match validate_channel(&body, false) {
-        Ok(v) => v,
+    let existing = match target {
+        Some(Path(id)) => match app.db.notify_channel(id) {
+            Ok(Some(row)) => Some((id, !row.secret.is_empty())),
+            Ok(None) => return answer(StatusCode::NOT_FOUND, "通知通道不存在"),
+            Err(err) => return fail(err),
+        },
+        None => None,
+    };
+    let input = match validate_channel(&body.0, existing.is_some_and(|(_, has_secret)| has_secret)) {
+        Ok(input) => input,
         Err(msg) => return answer(StatusCode::BAD_REQUEST, msg),
     };
+    if let Some((id, _)) = existing {
+        return crate::api::updated(app.db.update_notify_channel(id, &input), id, "通知通道不存在");
+    }
     match app.db.create_notify_channel(&input) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn update_channel(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    Json(body): Json<ChannelWriteBody>,
-) -> Response {
-    let existing = match app.db.notify_channel(id) {
-        Ok(Some(row)) => row,
-        Ok(None) => return answer(StatusCode::NOT_FOUND, "通知通道不存在"),
-        Err(err) => return fail(err),
-    };
-    let input = match validate_channel(&body, !existing.secret.is_empty()) {
-        Ok(v) => v,
-        Err(msg) => return answer(StatusCode::BAD_REQUEST, msg),
-    };
-    match app.db.update_notify_channel(id, &input) {
-        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "通知通道不存在"),
-        Err(err) => fail(err),
-    }
-}
-
 pub async fn delete_channel(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
 ) -> Response {
-    match app.db.delete_notify_channel(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "通知通道不存在"),
-        Err(err) => fail(err),
-    }
+    crate::api::changed(app.db.delete_notify_channel(id), Some("通知通道不存在"))
 }

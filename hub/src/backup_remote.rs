@@ -8,7 +8,6 @@ use std::time::Duration;
 mod format;
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -460,7 +459,7 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
     .await?
 }
 
-pub async fn trigger_backup_remote(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn trigger_backup_remote(Admin(app): Admin) -> Response {
     match run_remote_backup(&app).await {
         Ok(receipt) => Json(serde_json::json!({
             "ok": true,

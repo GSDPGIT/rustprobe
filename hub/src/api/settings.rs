@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,7 +16,7 @@ use crate::auth::{
 };
 use crate::db;
 use crate::zone::Zone;
-use crate::{App, Shared};
+use crate::App;
 
 const PUBLIC_SETTING_KEYS: &[&str] = &[
     "site_name",
@@ -64,7 +64,7 @@ const WRITE_ONLY_SECRETS: &[&str] = &[
     "backup_passphrase",
 ];
 
-pub async fn sessions(_: Admin, State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn sessions(Admin(app): Admin, headers: HeaderMap) -> Response {
     let active_hash = current_session(&headers);
     match app.db.sessions() {
         Ok(rows) => {
@@ -84,7 +84,7 @@ pub async fn sessions(_: Admin, State(app): State<Shared>, headers: HeaderMap) -
     }
 }
 
-pub async fn delete_session(_: Admin, State(app): State<Shared>, Path(id): Path<String>) -> Response {
+pub async fn delete_session(Admin(app): Admin, Path(id): Path<String>) -> Response {
     match app.db.drop_session(&id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => fail(err),
@@ -92,8 +92,7 @@ pub async fn delete_session(_: Admin, State(app): State<Shared>, Path(id): Path<
 }
 
 pub async fn settings(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Json<Value> {
@@ -273,8 +272,7 @@ fn validate_setting(app: &App, key: &str, raw: &Value) -> Option<String> {
 }
 
 pub async fn save_settings(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {

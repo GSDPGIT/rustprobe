@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,20 +19,16 @@ use crate::auth::Admin;
 use crate::db::{Db, Node, NodePatch, PingTask, PushMonitorInput};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct GitOpsConfig {
     #[serde(default = "default_version")]
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_config: Option<Map<String, Value>>,
-    #[serde(default)]
     pub nodes: Vec<GitOpsNode>,
-    #[serde(default)]
     pub ping_tasks: Vec<GitOpsPingTask>,
-    #[serde(default)]
     pub domain_watches: Vec<GitOpsDomainWatch>,
-    #[serde(default)]
     pub push_monitors: Vec<GitOpsPushMonitor>,
-    #[serde(default)]
     pub status_pages: Vec<GitOpsStatusPage>,
 }
 
@@ -226,7 +222,6 @@ pub struct GitOpsNode {
     pub currency: String,
     #[serde(default = "default_cycle")]
     pub billing_cycle: String,
-    #[serde(default)]
     pub expires_at: Option<String>,
     #[serde(default)]
     pub public_remark: String,
@@ -1151,7 +1146,7 @@ pub struct ExportQuery {
     pub format: String,
 }
 
-pub async fn export_gitops(_: Admin, State(app): State<Shared>, Query(q): Query<ExportQuery>) -> Response {
+pub async fn export_gitops(Admin(app): Admin, Query(q): Query<ExportQuery>) -> Response {
     let cfg = match build_export_config(&app) {
         Ok(c) => c,
         Err(e) => return err(e),
@@ -1189,8 +1184,7 @@ pub struct ImportGitOpsBody {
 }
 
 pub async fn import_gitops(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     body: BodyResult<ImportGitOpsBody>,
 ) -> Response {
     let Json(b) = match body {

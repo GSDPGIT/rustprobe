@@ -61,14 +61,15 @@ impl SessionMeta {
     }
 }
 
-pub struct Admin;
+/// Only expose the shared application after checking the current session.
+pub struct Admin(pub Shared);
 
 impl FromRequestParts<Shared> for Admin {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
         match session_user(state, &parts.headers) {
-            Some(meta) if meta.role == "admin" => Ok(Self),
+            Some(meta) if meta.role == "admin" => Ok(Self(state.clone())),
             Some(_) => Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）")),
             None => Err(answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")),
         }
@@ -214,6 +215,30 @@ pub(crate) fn bad(message: &str) -> Response {
 
 pub(crate) fn no_such_node() -> Response {
     answer(StatusCode::NOT_FOUND, "节点不存在，可能已被删除")
+}
+
+pub(crate) fn saved(id: i64) -> Response {
+    Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+}
+
+pub(crate) fn updated(result: anyhow::Result<bool>, id: i64, missing: &str) -> Response {
+    match result {
+        Ok(true) => saved(id),
+        other => changed(other, Some(missing)),
+    }
+}
+
+/// Older endpoints rely on plain_errors to supply the text of a bare 404.
+/// Keep explicit resource-specific messages on endpoints that have them.
+pub(crate) fn changed(result: anyhow::Result<bool>, missing: Option<&str>) -> Response {
+    match result {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => match missing {
+            Some(message) => answer(StatusCode::NOT_FOUND, message),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(error) => fail(error),
+    }
 }
 
 pub async fn plain_errors(response: Response) -> Response {

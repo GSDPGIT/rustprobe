@@ -459,7 +459,7 @@ pub async fn subscription(
     }
 }
 
-pub async fn test_webpush(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn test_webpush(Admin(app): Admin) -> Response {
     let subs = match app.db.webpush_subs("admin") {
         Ok(s) => s,
         Err(e) => return err(e),
