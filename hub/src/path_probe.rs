@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::api::{answer, fail, Admin, BodyResult};
 use crate::db::lock;
-use crate::{App, Shared};
+use crate::App;
 
 const MAX_HOPS: usize = 4;
 const MAX_TARGETS: usize = 14;
@@ -361,7 +360,7 @@ fn aliases(agents: &HashMap<i64, crate::agent_ws::Agent>) -> HashMap<&str, usize
     aliases
 }
 
-pub async fn list(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list(Admin(app): Admin) -> Response {
     let nodes = match app.db.nodes() {
         Ok(nodes) => nodes,
         Err(err) => return fail(err),
@@ -387,8 +386,7 @@ fn unavailable() -> Response {
 }
 
 pub async fn run(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     headers: HeaderMap,
     body: BodyResult<RunRequest>,
 ) -> Response {
@@ -463,6 +461,7 @@ mod tests {
 
     use crate::agent_ws::Agent;
     use crate::db::{Db, Node};
+    use crate::Shared;
 
     fn app() -> Shared {
         Arc::new(App::for_test(Db::open(":memory:").unwrap()))

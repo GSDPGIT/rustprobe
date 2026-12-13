@@ -11,7 +11,7 @@ use super::models::{
     PasskeyRecord, SessionMeta,
 };
 use super::schema::{is_encrypted_setting, next_id, setting, sha256_hex};
-use super::Db;
+use super::{read_optional, read_rows, Db};
 
 fn decode_session_meta(row: &Row<'_>) -> rusqlite::Result<SessionMeta> {
     Ok(SessionMeta { expires_at: row.get(0)?, user_id: row.get(1)?, username: row.get(2)?, role: row.get(3)?, allowed_groups: row.get(4)? })
@@ -189,25 +189,32 @@ impl Db {
     }
 
     pub fn passkeys(&self) -> Result<Vec<PasskeyInfo>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT id, name, created_at, last_used FROM passkey ORDER BY id")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(PasskeyInfo { id: r.get(0)?, name: r.get(1)?, created_at: r.get(2)?, last_used: r.get(3)? })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = "SELECT id, name, created_at, last_used FROM passkey ORDER BY id";
+        read_rows(&self.conn(), sql, [], |r| {
+            Ok(PasskeyInfo {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+                last_used: r.get(3)?,
+            })
+        })
     }
 
     pub fn passkey_cred_ids(&self) -> Result<Vec<String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT cred_id FROM passkey ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        read_rows(&self.conn(), "SELECT cred_id FROM passkey ORDER BY id", [], |row| row.get(0))
     }
 
     pub fn passkey_by_cred_id(&self, cred_id: &str) -> Result<Option<PasskeyRecord>> {
-        Ok(self.conn().prepare_cached("SELECT id, name, alg, public_key, sign_count FROM passkey WHERE cred_id = ?1")?
-            .query_row([cred_id], |r| Ok(PasskeyRecord { id: r.get(0)?, name: r.get(1)?, alg: r.get(2)?, public_key: r.get(3)?, sign_count: r.get(4)? }))
-            .optional()?)
+        let sql = "SELECT id, name, alg, public_key, sign_count FROM passkey WHERE cred_id = ?1";
+        read_optional(&self.conn(), sql, [cred_id], |row| {
+            Ok(PasskeyRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                alg: row.get(2)?,
+                public_key: row.get(3)?,
+                sign_count: row.get(4)?,
+            })
+        })
     }
 
     pub fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
@@ -225,8 +232,7 @@ impl Db {
             Some(rusqlite::ErrorCode::ConstraintViolation) => anyhow::Error::from(err).context(crate::Shown("这把安全密钥已经绑定过了".to_owned())),
             _ => err.into(),
         })?;
-        tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).insert("passkey_id_issued".to_owned(), id.to_string());
+        self.commit_issued(tx, "passkey", id)?;
         self.has_passkeys.store(true, Ordering::Relaxed);
         Ok(id)
     }
@@ -263,8 +269,7 @@ impl Db {
             "INSERT INTO api_key (id, name, prefix, key_hash, scopes, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
             params![id, name, &prefix, &digest, scopes, Utc::now().timestamp()],
         )?;
-        tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).insert("api_key_id_issued".to_owned(), id.to_string());
+        self.commit_issued(tx, "api_key", id)?;
         Ok(CreatedApiKey { id, name: name.to_owned(), prefix, scopes: scopes.to_owned(), key: key_plain })
     }
 
@@ -348,12 +353,7 @@ impl Db {
             }
             _ => err.into(),
         })?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("panel_user_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.commit_issued(tx, "panel_user", id)
     }
 
     pub fn update_panel_user(&self, id: i64, input: &PanelUserInput) -> Result<bool> {

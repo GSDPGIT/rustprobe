@@ -1,6 +1,5 @@
 //! Passive heartbeat push monitors CRUD, public summaries, history, and check-in endpoint.
 
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,7 +25,6 @@ pub struct PushMonitorBody {
     notify: bool,
     #[serde(default)]
     public: bool,
-    #[serde(default)]
     node_id: Option<i64>,
     #[serde(default)]
     chain: String,
@@ -78,17 +76,13 @@ fn validate_push_monitor(raw: PushMonitorBody) -> Result<PushMonitorInput, Respo
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct PushPingQuery {
-    #[serde(default)]
     status: String,
-    #[serde(default)]
     ping: Option<i64>,
-    #[serde(default)]
     msg: String,
-    #[serde(default)]
     node: String,
-    #[serde(default)]
     title: String,
 }
 
@@ -113,10 +107,10 @@ pub async fn list_push_monitors(viewer: ViewerUser, State(app): State<Shared>) -
     }
 }
 
-pub async fn create_push_monitor(
-    _: Admin,
-    State(app): State<Shared>,
-    body: Result<Json<PushMonitorBody>, JsonRejection>,
+pub async fn save_push_monitor(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
+    body: super::BodyResult<PushMonitorBody>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("被动心跳监控参数格式不对");
@@ -131,6 +125,9 @@ pub async fn create_push_monitor(
             Ok(None) => return bad("关联节点不存在"),
             Err(err) => return fail(err),
         }
+    }
+    if let Some(Path(id)) = target {
+        return super::updated(app.db.update_push_monitor(id, &input), id, "被动心跳监控不存在");
     }
     match app.db.create_push_monitor(&input) {
         Ok((id, token)) => Json(json!({
@@ -144,39 +141,8 @@ pub async fn create_push_monitor(
     }
 }
 
-pub async fn update_push_monitor(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: Result<Json<PushMonitorBody>, JsonRejection>,
-) -> Response {
-    let Ok(Json(raw)) = body else {
-        return bad("被动心跳监控参数格式不对");
-    };
-    let input = match validate_push_monitor(raw) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    if let Some(nid) = input.node_id {
-        match app.db.node(nid) {
-            Ok(Some(_)) => {}
-            Ok(None) => return bad("关联节点不存在"),
-            Err(err) => return fail(err),
-        }
-    }
-    match app.db.update_push_monitor(id, &input) {
-        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
-        Err(err) => fail(err),
-    }
-}
-
-pub async fn delete_push_monitor(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.delete_push_monitor(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
-        Err(err) => fail(err),
-    }
+pub async fn delete_push_monitor(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_push_monitor(id), Some("被动心跳监控不存在"))
 }
 
 pub async fn public_push_monitors(State(app): State<Shared>, headers: HeaderMap) -> Response {

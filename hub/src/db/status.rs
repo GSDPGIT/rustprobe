@@ -7,12 +7,18 @@ use chrono::Utc;
 use ring::hmac;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use super::{read_optional, read_rows};
 use super::models::{
     format_id_csv, map_incident_row, map_status_page_row, mask_subscriber_target, IncidentInput,
     IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, WebPushSubRow,
 };
 use super::schema::next_id;
 use super::Db;
+
+const PAGE_SELECT: &str = "SELECT id, slug, title, subtitle, logo_url, groups, node_ids,
+    show_hardware, show_matrix, custom_domain, created_at FROM status_page";
+const INCIDENT_SELECT: &str = "SELECT id, title, body, severity, status, page_slug, node_ids,
+    created_at, updated_at, resolved_at FROM incident";
 
 impl Db {
     pub const MAX_STATUS_PAGES: i64 = 32;
@@ -24,54 +30,26 @@ impl Db {
     pub const MAX_WEBPUSH_SUBS_PER_SOURCE: i64 = 10;
 
     pub fn status_pages(&self) -> Result<Vec<StatusPageRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix,
-                    custom_domain, created_at
-             FROM status_page ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], map_status_page_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("{PAGE_SELECT} ORDER BY id");
+        read_rows(&self.reader(), &sql, [], map_status_page_row)
     }
 
     pub fn status_page_by_slug(&self, slug: &str) -> Result<Option<StatusPageRow>> {
-        Ok(self
-            .reader()
-            .prepare_cached(
-                "SELECT id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix,
-                        custom_domain, created_at
-                 FROM status_page WHERE slug = ?1",
-            )?
-            .query_row([slug], map_status_page_row)
-            .optional()?)
+        let sql = format!("{PAGE_SELECT} WHERE slug = ?1");
+        read_optional(&self.reader(), &sql, [slug], map_status_page_row)
     }
 
     pub fn status_page_by_domain(&self, domain: &str) -> Result<Option<StatusPageRow>> {
-        let norm = domain.trim().to_ascii_lowercase();
-        if norm.is_empty() {
+        let domain = domain.trim().to_ascii_lowercase();
+        if domain.is_empty() {
             return Ok(None);
         }
-        Ok(self
-            .reader()
-            .prepare_cached(
-                "SELECT id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix,
-                        custom_domain, created_at
-                 FROM status_page WHERE custom_domain = ?1 LIMIT 1",
-            )?
-            .query_row([norm], map_status_page_row)
-            .optional()?)
+        let sql = format!("{PAGE_SELECT} WHERE custom_domain = ?1 LIMIT 1");
+        read_optional(&self.reader(), &sql, [domain], map_status_page_row)
     }
 
     pub fn create_status_page(&self, input: &StatusPageInput) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id = Self::create_status_page_in(&tx, input)?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("status_page_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.create_record("status_page", |tx| Self::create_status_page_in(tx, input))
     }
 
     pub(crate) fn create_status_page_in(tx: &Transaction<'_>, input: &StatusPageInput) -> Result<i64> {
@@ -168,35 +146,25 @@ impl Db {
     }
 
     pub fn incidents(&self) -> Result<Vec<IncidentRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at
-             FROM incident ORDER BY created_at DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([], map_incident_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("{INCIDENT_SELECT} ORDER BY created_at DESC, id DESC");
+        read_rows(&self.reader(), &sql, [], map_incident_row)
     }
 
     pub fn public_incidents(&self, slug: Option<&str>, now: i64) -> Result<Vec<IncidentRow>> {
-        let conn = self.reader();
-        if let Some(s) = slug {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at
-                 FROM incident WHERE page_slug = '' OR page_slug = ?1
-                 ORDER BY created_at DESC, id DESC LIMIT 50",
-            )?;
-            let rows = stmt.query_map([s], map_incident_row)?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        } else {
-            let cutoff = now.saturating_sub(86_400);
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at
-                 FROM incident WHERE page_slug = '' AND (status <> 'resolved' OR resolved_at >= ?1)
-                 ORDER BY created_at DESC, id DESC LIMIT 20",
-            )?;
-            let rows = stmt.query_map([cutoff], map_incident_row)?;
-            Ok(rows.collect::<Result<_, _>>()?)
+        let snapshot = self.reader();
+        if let Some(page) = slug {
+            let sql = format!(
+                "{INCIDENT_SELECT} WHERE page_slug = '' OR page_slug = ?1
+                 ORDER BY created_at DESC, id DESC LIMIT 50"
+            );
+            return read_rows(&snapshot, &sql, [page], map_incident_row);
         }
+        let cutoff = now.saturating_sub(86_400);
+        let sql = format!(
+            "{INCIDENT_SELECT} WHERE page_slug = '' AND (status <> 'resolved' OR resolved_at >= ?1)
+             ORDER BY created_at DESC, id DESC LIMIT 20"
+        );
+        read_rows(&snapshot, &sql, [cutoff], map_incident_row)
     }
 
     pub fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
@@ -218,9 +186,7 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
         )?;
-        tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).insert("incident_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.commit_issued(tx, "incident", id)
     }
 
     pub fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
@@ -255,21 +221,12 @@ impl Db {
                 created_at: r.get(5)?,
             })
         };
+        let sql = "SELECT id, page_slug, kind, target_enc, target_mask, created_at FROM status_subscriber";
         if let Some(slug) = page_slug {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, page_slug, kind, target_enc, target_mask, created_at
-                 FROM status_subscriber WHERE page_slug = ?1 OR page_slug = '' ORDER BY id DESC",
-            )?;
-            let rows = stmt.query_map([slug], decode)?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        } else {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, page_slug, kind, target_enc, target_mask, created_at
-                 FROM status_subscriber ORDER BY id DESC",
-            )?;
-            let rows = stmt.query_map([], decode)?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let filtered = format!("{sql} WHERE page_slug = ?1 OR page_slug = '' ORDER BY id DESC");
+            return read_rows(&conn, &filtered, [slug], decode);
         }
+        read_rows(&conn, &format!("{sql} ORDER BY id DESC"), [], decode)
     }
 
     fn hmac_source_bucket(&self, purpose: &str, ip: IpAddr) -> String {
@@ -359,12 +316,7 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, page_slug, kind, sealed, mask, source_hash, Utc::now().timestamp()],
         )?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("status_subscriber_id_issued".to_owned(), id.to_string());
-        Ok(id)
+        self.commit_issued(tx, "status_subscriber", id)
     }
 
     pub fn delete_status_subscriber(&self, id: i64) -> Result<bool> {

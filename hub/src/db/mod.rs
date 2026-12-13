@@ -226,6 +226,30 @@ pub struct Db {
 
 impl Drop for Db { fn drop(&mut self) { self.commit_batch(); } }
 
+// The caller chooses a read snapshot or the writer (which flushes pending
+// telemetry). Keep that decision explicit even for single-statement reads.
+fn read_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map(params, decode)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_optional<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    use rusqlite::OptionalExtension;
+    let mut statement = conn.prepare_cached(sql)?;
+    Ok(statement.query_row(params, decode).optional()?)
+}
+
 impl Db {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -266,6 +290,28 @@ impl Db {
         let guard = lock(&self.conn);
         self.settle(&guard);
         guard
+    }
+
+    /// Publish the high-water mark under the writer lock, and only after
+    /// SQLite has accepted the same transaction that allocated the ID.
+    fn commit_issued(&self, tx: rusqlite::Transaction<'_>, table: &str, id: i64) -> Result<i64> {
+        tx.commit()?;
+        self.settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("{table}_id_issued"), id.to_string());
+        Ok(id)
+    }
+
+    fn create_record(
+        &self,
+        table: &str,
+        insert: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<i64>,
+    ) -> Result<i64> {
+        let mut writer = self.conn();
+        let tx = writer.transaction()?;
+        let id = insert(&tx)?;
+        self.commit_issued(tx, table, id)
     }
 
     pub(crate) fn current(&self) -> MutexGuard<'_, Connection> {

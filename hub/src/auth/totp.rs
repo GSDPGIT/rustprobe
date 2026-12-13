@@ -2,7 +2,6 @@
 //! with single-use recovery codes and replay prevention.
 
 use anyhow::Result;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,7 +10,7 @@ use serde::Deserialize;
 
 use super::session::{constant_eq, percent_encode, sha256};
 use crate::api::{answer, fail, Admin};
-use crate::{App, Shared};
+use crate::App;
 
 pub const TOTP_SECRET: &str = "totp_secret";
 pub const TOTP_RECOVERY: &str = "totp_recovery_hashes";
@@ -155,7 +154,7 @@ pub(super) fn consume_recovery_code(app: &App, raw: &str) -> Result<bool> {
     Ok(found)
 }
 
-pub async fn totp_setup(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn totp_setup(Admin(app): Admin) -> Response {
     let secret = encode_base32(&rand::random::<[u8; 20]>());
     let issuer = app
         .db
@@ -176,8 +175,7 @@ pub struct TotpEnableBody {
 }
 
 pub async fn totp_enable(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Json(body): Json<TotpEnableBody>,
 ) -> Response {
     let Some(secret_bytes) = decode_base32(&body.secret).filter(|b| (10..=64).contains(&b.len())) else {
@@ -200,7 +198,7 @@ pub async fn totp_enable(
     }
 }
 
-pub async fn totp_disable(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn totp_disable(Admin(app): Admin) -> Response {
     let _lock = crate::db::lock(&app.totp_step_lock);
     let cleared = app
         .db

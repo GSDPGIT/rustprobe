@@ -22,7 +22,7 @@ pub(crate) use session::{
     sha256, with_cookies, Throttle,
 };
 pub(crate) use totp::{totp_disable, totp_enable, totp_enabled, totp_setup};
-pub(crate) use users::{create_user, delete_user, list_users, update_user};
+pub(crate) use users::{delete_user, list_users, save_user};
 
 #[cfg(test)]
 pub(crate) use session::COOKIE;

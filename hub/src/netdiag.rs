@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -758,16 +758,16 @@ fn validate_domain_watch_body(b: DomainWatchBody) -> Result<DomainWatchInput, Re
     validate_domain_watch(b).map_err(|msg| answer(StatusCode::BAD_REQUEST, msg))
 }
 
-pub async fn list_domain_watches(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_domain_watches(Admin(app): Admin) -> Response {
     match app.db.domain_watches() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(e),
     }
 }
 
-pub async fn create_domain_watch(
-    _: Admin,
-    State(app): State<Shared>,
+pub async fn save_domain_watch(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
     body: BodyResult<DomainWatchBody>,
 ) -> Response {
     let Json(b) = match body {
@@ -778,6 +778,9 @@ pub async fn create_domain_watch(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(Path(id)) = target {
+        return crate::api::changed(app.db.update_domain_watch(id, &input), None);
+    }
     let id = match app.db.create_domain_watch(&input) {
         Ok(id) => id,
         Err(e) => return err(e),
@@ -795,36 +798,11 @@ pub async fn create_domain_watch(
     }
 }
 
-pub async fn update_domain_watch(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: BodyResult<DomainWatchBody>,
-) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
-    let input = match validate_domain_watch_body(b) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    match app.db.update_domain_watch(id, &input) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => err(e),
-    }
+pub async fn delete_domain_watch(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_domain_watch(id), None)
 }
 
-pub async fn delete_domain_watch(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.delete_domain_watch(id) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => err(e),
-    }
-}
-
-pub async fn check_domain_watch_now(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn check_domain_watch_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let w = match app.db.domain_watch(id) {
         Ok(Some(w)) => w,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -836,7 +814,7 @@ pub async fn check_domain_watch_now(_: Admin, State(app): State<Shared>, Path(id
     }
 }
 
-pub async fn check_node_rbl_now(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn check_node_rbl_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let node = match app.db.node(id) {
         Ok(Some(n)) => n,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),

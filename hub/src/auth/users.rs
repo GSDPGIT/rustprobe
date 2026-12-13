@@ -1,6 +1,6 @@
 //! RBAC panel sub-account CRUD handlers (`/api/users`).
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -9,7 +9,6 @@ use serde::Deserialize;
 use super::session::hash_password;
 use crate::api::{answer, fail, Admin, BodyResult};
 use crate::db::PanelUserInput;
-use crate::Shared;
 
 fn viewer_default() -> String {
     "viewer".to_owned()
@@ -68,16 +67,16 @@ fn check_password_len(pw: &str) -> Result<(), Response> {
     Ok(())
 }
 
-pub async fn list_users(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_users(Admin(app): Admin) -> Response {
     match app.db.panel_users() {
         Ok(list) => Json(list).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn create_user(
-    _: Admin,
-    State(app): State<Shared>,
+pub async fn save_user(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
     body: BodyResult<PanelUserBody>,
 ) -> Response {
     let Json(input) = match body {
@@ -88,36 +87,7 @@ pub async fn create_user(
         Ok(v) => v,
         Err(res) => return res,
     };
-    if let Err(res) = check_password_len(&input.password) {
-        return res;
-    }
-    let pw = input.password;
-    let hashed = match tokio::task::spawn_blocking(move || hash_password(&pw)).await {
-        Ok(Ok(h)) => h,
-        Ok(Err(err)) => return fail(err),
-        Err(err) => return fail(err),
-    };
-    match app.db.create_panel_user(&uname, &hashed, &role, &groups) {
-        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
-        Err(err) => fail(err),
-    }
-}
-
-pub async fn update_user(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: BodyResult<PanelUserBody>,
-) -> Response {
-    let Json(input) = match body {
-        Ok(v) => v,
-        Err(err) => return answer(StatusCode::BAD_REQUEST, err.body_text()),
-    };
-    let (uname, role, groups) = match check_user_fields(&input.username, &input.role, &input.allowed_groups) {
-        Ok(v) => v,
-        Err(res) => return res,
-    };
-    let pw_hash = if input.password.is_empty() {
+    let pw_hash = if target.is_some() && input.password.is_empty() {
         None
     } else {
         if let Err(res) = check_password_len(&input.password) {
@@ -130,32 +100,31 @@ pub async fn update_user(
             Err(err) => return fail(err),
         }
     };
-    match app.db.update_panel_user(
-        id,
-        &PanelUserInput {
+    if let Some(Path(id)) = target {
+        let patch = PanelUserInput {
             username: uname,
             password_hash: pw_hash,
             role,
             allowed_groups: groups,
-        },
-    ) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        };
+        return crate::api::changed(app.db.update_panel_user(id, &patch), None);
+    }
+    let Some(hashed) = pw_hash else {
+        return answer(StatusCode::BAD_REQUEST, "请填写密码");
+    };
+    match app.db.create_panel_user(&uname, &hashed, &role, &groups) {
+        Ok(id) => crate::api::saved(id),
         Err(err) => fail(err),
     }
 }
 
-pub async fn delete_user(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.delete_panel_user(id) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(err) => fail(err),
-    }
+pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_panel_user(id), None)
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::ConnectInfo;
+    use axum::extract::{ConnectInfo, State};
     use axum::http::{header, HeaderMap};
 
     use super::*;
@@ -165,9 +134,9 @@ mod tests {
     async fn rbac_user_creation_and_scoped_login() {
         let _guard = GATE_LOCK.lock().await;
         let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::open(":memory:").unwrap()));
-        let res = create_user(
-            Admin,
-            State(app.clone()),
+        let res = save_user(
+            Admin(app.clone()),
+            None,
             Ok(Json(PanelUserBody {
                 username: "Ops_Alice".into(),
                 password: "operator-password-123".into(),

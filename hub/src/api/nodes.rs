@@ -221,8 +221,7 @@ pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
 }
 
 pub async fn create_node(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     headers: HeaderMap,
     body: Result<Json<Node>, JsonRejection>,
 ) -> Response {
@@ -331,7 +330,7 @@ pub async fn agent_register(
     }
 }
 
-pub async fn open_register(_: Admin, State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> Response {
     if let Err(msg) = check_provisioning(&app, &headers) {
         return answer(StatusCode::FORBIDDEN, msg);
     }
@@ -347,7 +346,7 @@ pub async fn open_register(_: Admin, State(app): State<Shared>, headers: HeaderM
     }
 }
 
-pub async fn close_register(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn close_register(Admin(app): Admin) -> Response {
     match app.db.set_registration_window("", 0) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => fail(err),
@@ -474,8 +473,7 @@ pub struct NodeBatch {
 }
 
 pub async fn update_nodes(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     body: Result<Json<NodeBatch>, JsonRejection>,
 ) -> Response {
     let Ok(Json(NodeBatch { mut ids, patch })) = body else {
@@ -685,7 +683,7 @@ pub struct Order {
     pub(crate) ids: Vec<i64>,
 }
 
-pub async fn reorder_nodes(_: Admin, State(app): State<Shared>, Json(order): Json<Order>) -> Response {
+pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {
     match app.db.reorder_nodes(&order.ids) {
         Ok(()) => {
             invalidate_snapshot(&app);
@@ -695,7 +693,7 @@ pub async fn reorder_nodes(_: Admin, State(app): State<Shared>, Json(order): Jso
     }
 }
 
-pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     match app.db.delete_node(id) {
         Ok(true) => {}
         Ok(false) => return no_such_node(),
@@ -705,7 +703,7 @@ pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64
     Json(json!({ "ok": true })).into_response()
 }
 
-pub async fn reset_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let token = random_token();
     match app.db.reset_token(id, &token) {
         Ok(true) => {}
@@ -717,7 +715,7 @@ pub async fn reset_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64
     Json(json!({ "token": token })).into_response()
 }
 
-pub async fn node_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn node_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     match app.db.node(id) {
         Ok(Some(node)) => (
             [(header::CACHE_CONTROL, "no-store")],
@@ -730,8 +728,7 @@ pub async fn node_token(_: Admin, State(app): State<Shared>, Path(id): Path<i64>
 }
 
 pub async fn patch_traffic(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
     Json(patch): Json<TrafficPatch>,
 ) -> Response {

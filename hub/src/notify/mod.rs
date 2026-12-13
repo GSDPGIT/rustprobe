@@ -5,8 +5,8 @@ mod dispatch;
 mod sweep;
 
 pub(crate) use channels::{
-    create_channel, delete_channel, list_channels, setting_error, settings, stored,
-    unpin_default_text, update_channel,
+    delete_channel, list_channels, save_channel, setting_error, settings, stored,
+    unpin_default_text,
 };
 pub(crate) use dispatch::{
     clear_logs, deliver, digest_test, emit, fanout_incident, list_logs, push_transition, retry_log, send,

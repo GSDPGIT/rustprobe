@@ -34,13 +34,9 @@ const OIDC_MAX_PENDING: usize = 1024;
 
 #[derive(Deserialize, Default)]
 pub struct Callback {
-    #[serde(default)]
     code: Option<String>,
-    #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
     error_description: Option<String>,
 }
 

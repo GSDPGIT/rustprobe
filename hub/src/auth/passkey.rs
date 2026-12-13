@@ -389,8 +389,7 @@ fn verify_sig(alg: i64, pubkey: &[u8], payload: &[u8], sig: &[u8]) -> bool {
 // ---- HTTP Handlers ----
 
 pub async fn passkey_register_start(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     headers: HeaderMap,
 ) -> Response {
     let origin = match resolve_origin(&app, &headers) {
@@ -425,13 +424,11 @@ pub struct PasskeyRegisterFinishBody {
     pub name: String,
     pub credential_id: String,
     pub client_data_json: String,
-    #[serde(default)]
     pub attestation_object: Option<String>,
     #[serde(default, alias = "public_key_spki")]
     pub public_key: Option<String>,
     #[serde(default, alias = "alg")]
     pub public_key_alg: Option<i64>,
-    #[serde(default)]
     pub authenticator_data: Option<String>,
 }
 
@@ -494,8 +491,7 @@ fn complete_registration(app: &App, body: PasskeyRegisterFinishBody) -> Result<i
 }
 
 pub async fn passkey_register_finish(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Json(body): Json<PasskeyRegisterFinishBody>,
 ) -> Response {
     match complete_registration(&app, body) {
@@ -504,19 +500,15 @@ pub async fn passkey_register_finish(
     }
 }
 
-pub async fn list_passkeys(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_passkeys(Admin(app): Admin) -> Response {
     match app.db.passkeys() {
         Ok(list) => Json(serde_json::json!({ "passkeys": list })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn delete_passkey(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.delete_passkey(id) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "Passkey 不存在"),
-        Err(err) => fail(err),
-    }
+pub async fn delete_passkey(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_passkey(id), Some("Passkey 不存在"))
 }
 
 pub async fn passkey_login_start(
@@ -644,12 +636,12 @@ mod tests {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(header::HOST, "probe.example.com".parse().unwrap());
         assert_eq!(
-            passkey_register_start(Admin, State(app.clone()), hdrs.clone()).await.status(),
+            passkey_register_start(Admin(app.clone()), hdrs.clone()).await.status(),
             StatusCode::BAD_REQUEST
         );
         app.db.set("site_url", "https://probe.example.com").unwrap();
 
-        let start = passkey_register_start(Admin, State(app.clone()), hdrs.clone()).await;
+        let start = passkey_register_start(Admin(app.clone()), hdrs.clone()).await;
         assert_eq!(start.status(), StatusCode::OK);
         let start_val: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(start.into_body(), 4096).await.unwrap()).unwrap();
@@ -684,8 +676,7 @@ mod tests {
         })
         .to_string();
         let fin = passkey_register_finish(
-            Admin,
-            State(app.clone()),
+            Admin(app.clone()),
             Json(PasskeyRegisterFinishBody {
                 name: "Key".into(),
                 credential_id: cred_b64.clone(),

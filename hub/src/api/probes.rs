@@ -140,14 +140,14 @@ pub async fn ping_tasks_view(viewer: ViewerUser, State(app): State<Shared>) -> R
     Json(json!({ "tasks": tasks })).into_response()
 }
 
-pub async fn reorder_ping_tasks(_: Admin, State(app): State<Shared>, Json(order): Json<Order>) -> Response {
+pub async fn reorder_ping_tasks(Admin(app): Admin, Json(order): Json<Order>) -> Response {
     match app.db.reorder_ping_tasks(&order.ids) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task): Json<PingTask>) -> Response {
+pub async fn save_ping_task(Admin(app): Admin, Json(mut task): Json<PingTask>) -> Response {
     task.name = task.name.trim().to_owned();
     task.target = task.target.trim().to_owned();
     task.chain = task.chain.trim().to_owned();
@@ -218,12 +218,11 @@ pub async fn save_ping_task(_: Admin, State(app): State<Shared>, Json(mut task):
 
 pub async fn update_ping_task(
     admin: Admin,
-    state: State<Shared>,
     Path(id): Path<i64>,
     Json(mut task): Json<PingTask>,
 ) -> Response {
     task.id = id;
-    save_ping_task(admin, state, Json(task)).await
+    save_ping_task(admin, Json(task)).await
 }
 
 #[derive(Deserialize)]
@@ -232,7 +231,7 @@ pub struct NodeProbes {
     base: Vec<i64>,
 }
 
-pub async fn reprobe_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn reprobe_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     match app.db.node(id) {
         Ok(Some(_)) => {}
         Ok(None) => return no_such_node(),
@@ -250,8 +249,7 @@ pub async fn reprobe_node(_: Admin, State(app): State<Shared>, Path(id): Path<i6
 }
 
 pub async fn set_node_ping_tasks(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
     body: Result<Json<NodeProbes>, JsonRejection>,
 ) -> Response {
@@ -268,7 +266,7 @@ pub async fn set_node_ping_tasks(
     }
 }
 
-pub async fn delete_ping_task(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn delete_ping_task(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let hub = app.clone();
     let res = tokio::task::spawn_blocking(move || hub.db.delete_ping_task(id)).await;
     match res.map_err(anyhow::Error::from).and_then(|r| r) {

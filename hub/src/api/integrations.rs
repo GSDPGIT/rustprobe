@@ -28,9 +28,7 @@ use crate::{App, Shared};
 
 #[derive(Deserialize, Default)]
 pub struct BadgeQuery {
-    #[serde(default)]
     pub(crate) theme: Option<String>,
-    #[serde(default)]
     pub(crate) label: Option<String>,
 }
 
@@ -283,7 +281,7 @@ pub struct CreateApiKeyBody {
     scopes: String,
 }
 
-pub async fn list_api_keys(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_api_keys(Admin(app): Admin) -> Response {
     match app.db.api_keys() {
         Ok(keys) => Json(json!({ "keys": keys })).into_response(),
         Err(err) => fail(err),
@@ -291,8 +289,7 @@ pub async fn list_api_keys(_: Admin, State(app): State<Shared>) -> Response {
 }
 
 pub async fn create_api_key(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     body: Result<Json<CreateApiKeyBody>, JsonRejection>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
@@ -322,12 +319,8 @@ pub async fn create_api_key(
     }
 }
 
-pub async fn delete_api_key(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
-    match app.db.delete_api_key(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "API Key 不存在"),
-        Err(err) => fail(err),
-    }
+pub async fn delete_api_key(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_api_key(id), Some("API Key 不存在"))
 }
 
 fn escape_prom_label(raw: &str) -> String {
@@ -624,17 +617,13 @@ pub struct BatchOpsItem {
     pubkey_b64: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct BatchOpsRequest {
-    #[serde(default)]
     items: Vec<BatchOpsItem>,
-    #[serde(default)]
     node_ids: Vec<i64>,
-    #[serde(default)]
     payload_b64: String,
-    #[serde(default)]
     sig_b64: String,
-    #[serde(default)]
     pubkey_b64: String,
 }
 
@@ -792,7 +781,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
     }
 }
 
-pub async fn ops_identity(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn ops_identity(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let identity = app
         .agents
         .read()
@@ -806,8 +795,7 @@ pub async fn ops_identity(_: Admin, State(app): State<Shared>, Path(id): Path<i6
 }
 
 pub async fn exec_node_ops(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
     body: Result<Json<OpsRequest>, JsonRejection>,
 ) -> Response {
@@ -839,8 +827,7 @@ pub async fn exec_node_ops(
 }
 
 pub async fn exec_batch_ops(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     body: Result<Json<BatchOpsRequest>, JsonRejection>,
 ) -> Response {
     let Ok(Json(req)) = body else {

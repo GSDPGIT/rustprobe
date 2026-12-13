@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -710,26 +710,37 @@ fn validate_ddns_body(b: DdnsRuleBody, is_create: bool) -> Result<DdnsRuleInput,
     })
 }
 
-pub async fn list_ddns_rules(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn list_ddns_rules(Admin(app): Admin) -> Response {
     match app.db.ddns_rules() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(e),
     }
 }
 
-pub async fn create_ddns_rule(
-    _: Admin,
-    State(app): State<Shared>,
+pub async fn save_ddns_rule(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
     body: BodyResult<DdnsRuleBody>,
 ) -> Response {
     let Json(b) = match body {
         Ok(v) => v,
         Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    let input = match validate_ddns_body(b, true) {
+    let input = match validate_ddns_body(b, target.is_none()) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(Path(id)) = target {
+        let Ok(Ok(permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
+            return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
+        };
+        let changed = app.db.update_ddns_rule(id, &input);
+        drop(permit);
+        if input.enabled && matches!(changed, Ok(true)) {
+            trigger_for_node(app, input.node_id);
+        }
+        return crate::api::changed(changed, None);
+    }
     let id = match app.db.create_ddns_rule(&input) {
         Ok(id) => id,
         Err(e) => return err(e),
@@ -744,48 +755,14 @@ pub async fn create_ddns_rule(
     }
 }
 
-pub async fn update_ddns_rule(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: BodyResult<DdnsRuleBody>,
-) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
-    let input = match validate_ddns_body(b, false) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let Ok(Ok(permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
-        return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
-    };
-    match app.db.update_ddns_rule(id, &input) {
-        Ok(true) => {
-            drop(permit);
-            if input.enabled {
-                trigger_for_node(app, input.node_id);
-            }
-            Json(serde_json::json!({ "ok": true })).into_response()
-        }
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => err(e),
-    }
-}
-
-pub async fn delete_ddns_rule(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn delete_ddns_rule(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let Ok(Ok(_permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
         return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
     };
-    match app.db.delete_ddns_rule(id) {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => err(e),
-    }
+    crate::api::changed(app.db.delete_ddns_rule(id), None)
 }
 
-pub async fn sync_ddns_rule_now(_: Admin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+pub async fn sync_ddns_rule_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let Ok(Ok(_permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
         return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
     };

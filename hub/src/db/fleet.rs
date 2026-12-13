@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 use tracing::{info, warn};
 
+use super::{read_optional, read_rows};
 use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, NODE_SELECT_COLS};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Db, Registration, SessionMeta};
@@ -187,27 +188,17 @@ impl Db {
     }
 
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_SELECT_COLS} FROM node ORDER BY sort, id"))?;
-        let rows = stmt.query_map([], |r| Ok(map_node_row(r, &self.keyring)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let sql = format!("SELECT {NODE_SELECT_COLS} FROM node ORDER BY sort, id");
+        read_rows(&self.conn(), &sql, [], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
-        Ok(self
-            .conn()
-            .prepare_cached(&format!("SELECT {NODE_SELECT_COLS} FROM node WHERE id = ?1"))?
-            .query_row([id], |r| Ok(map_node_row(r, &self.keyring)))
-            .optional()?)
+        let sql = format!("SELECT {NODE_SELECT_COLS} FROM node WHERE id = ?1");
+        read_optional(&self.conn(), &sql, [id], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
     pub fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id = self.insert_node(&tx, node, token)?;
-        tx.commit()?;
-        self.remember_node_id(id);
-        Ok(id)
+        self.create_record("node", |tx| self.insert_node(tx, node, token))
     }
 
     pub(crate) fn insert_node(&self, tx: &Transaction<'_>, node: &Node, token: &str) -> Result<i64> {
@@ -250,13 +241,6 @@ impl Db {
         Ok(id)
     }
 
-    fn remember_node_id(&self, id: i64) {
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert("node_id_issued".to_owned(), id.to_string());
-    }
-
     pub fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
         let sealed = self.keyring.seal(key)?;
         let digest = if key.is_empty() { String::new() } else { sha256_hex(key) };
@@ -289,8 +273,7 @@ impl Db {
         }
         let id = self.insert_node(&tx, node, token)?;
         put_setting(&tx, "register_used", &(used + 1).to_string())?;
-        tx.commit()?;
-        self.remember_node_id(id);
+        self.commit_issued(tx, "node", id)?;
         Ok(Registration::Created)
     }
 
@@ -740,6 +723,24 @@ mod tests {
 
     fn mem() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn unsuccessful_insert_does_not_publish_an_allocation() {
+        let db = Db::open(":memory:").unwrap();
+        let first = db.create_node(&Node::default(), "first").unwrap();
+        db.execute_for_test(
+            "CREATE TEMP TRIGGER cancel_traffic BEFORE INSERT ON traffic
+             BEGIN SELECT RAISE(ABORT, 'allocation interrupted'); END;",
+        );
+        assert!(db.create_node(&Node::default(), "second").is_err());
+        assert_eq!(db.get("node_id_issued"), Some(first.to_string()));
+        assert_eq!(db.auth_setting("node_id_issued").unwrap(), Some(first.to_string()));
+        assert_eq!(db.nodes().unwrap().len(), 1);
+        db.execute_for_test("DROP TRIGGER cancel_traffic");
+        let next = db.create_node(&Node::default(), "second").unwrap();
+        assert_eq!(next, first + 1);
+        assert_eq!(db.get("node_id_issued"), Some(next.to_string()));
     }
 
     #[test]

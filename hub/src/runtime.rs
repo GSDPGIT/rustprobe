@@ -229,8 +229,8 @@ pub(crate) fn router(app: Shared) -> Router {
         "/api/auth/passkeys/{id}" => delete(auth::delete_passkey),
         "/api/auth/passkey/login/start" => post(auth::passkey_login_start),
         "/api/auth/passkey/login/finish" => post(auth::passkey_login_finish),
-        "/api/users" => get(auth::list_users).post(auth::create_user),
-        "/api/users/{id}" => put(auth::update_user).delete(auth::delete_user),
+        "/api/users" => get(auth::list_users).post(auth::save_user),
+        "/api/users/{id}" => put(auth::save_user).delete(auth::delete_user),
         "/api/path-probes" => get(path_probe::list).post(path_probe::run),
         "/api/register-window" => post(api::open_register).delete(api::close_register),
         "/api/nodes/order" => put(api::reorder_nodes),
@@ -246,20 +246,20 @@ pub(crate) fn router(app: Shared) -> Router {
         "/api/ping-tasks" => get(api::ping_tasks_view).post(api::save_ping_task).put(api::save_ping_task),
         "/api/ping-tasks/order" => put(api::reorder_ping_tasks),
         "/api/ping-tasks/{id}" => put(api::update_ping_task).delete(api::delete_ping_task),
-        "/api/domain-watches" => get(netdiag::list_domain_watches).post(netdiag::create_domain_watch),
-        "/api/domain-watches/{id}" => put(netdiag::update_domain_watch).delete(netdiag::delete_domain_watch),
+        "/api/domain-watches" => get(netdiag::list_domain_watches).post(netdiag::save_domain_watch),
+        "/api/domain-watches/{id}" => put(netdiag::save_domain_watch).delete(netdiag::delete_domain_watch),
         "/api/domain-watches/{id}/check" => post(netdiag::check_domain_watch_now),
-        "/api/push-monitors" => get(api::list_push_monitors).post(api::create_push_monitor),
-        "/api/push-monitors/{id}" => put(api::update_push_monitor).delete(api::delete_push_monitor),
-        "/api/ddns-rules" => get(ddns::list_ddns_rules).post(ddns::create_ddns_rule),
-        "/api/ddns-rules/{id}" => put(ddns::update_ddns_rule).delete(ddns::delete_ddns_rule),
+        "/api/push-monitors" => get(api::list_push_monitors).post(api::save_push_monitor),
+        "/api/push-monitors/{id}" => put(api::save_push_monitor).delete(api::delete_push_monitor),
+        "/api/ddns-rules" => get(ddns::list_ddns_rules).post(ddns::save_ddns_rule),
+        "/api/ddns-rules/{id}" => put(ddns::save_ddns_rule).delete(ddns::delete_ddns_rule),
         "/api/ddns-rules/{id}/sync" => post(ddns::sync_ddns_rule_now),
-        "/api/admin/status-pages" => get(api::admin_list_status_pages).post(api::admin_create_status_page),
-        "/api/admin/status-pages/{id}" => put(api::admin_update_status_page).delete(api::admin_delete_status_page),
+        "/api/admin/status-pages" => get(api::admin_list_status_pages).post(api::admin_save_status_page),
+        "/api/admin/status-pages/{id}" => put(api::admin_save_status_page).delete(api::admin_delete_status_page),
         "/api/admin/status-subscribers" => get(api::admin_list_status_subscribers),
         "/api/admin/status-subscribers/{id}" => delete(api::admin_delete_status_subscriber),
-        "/api/admin/incidents" => get(api::admin_list_incidents).post(api::admin_create_incident),
-        "/api/admin/incidents/{id}" => put(api::admin_update_incident).delete(api::admin_delete_incident),
+        "/api/admin/incidents" => get(api::admin_list_incidents).post(api::admin_save_incident),
+        "/api/admin/incidents/{id}" => put(api::admin_save_incident).delete(api::admin_delete_incident),
         "/api/admin/gitops/export" => get(gitops::export_gitops),
         "/api/api-keys" => get(api::list_api_keys).post(api::create_api_key),
         "/api/api-keys/{id}" => delete(api::delete_api_key),
@@ -271,8 +271,8 @@ pub(crate) fn router(app: Shared) -> Router {
         "/api/notify/digest-test" => post(notify::digest_test),
         "/api/notify-logs" => get(notify::list_logs).delete(notify::clear_logs),
         "/api/notify-logs/{id}/retry" => post(notify::retry_log),
-        "/api/notify-channels" => get(notify::list_channels).post(notify::create_channel),
-        "/api/notify-channels/{id}" => put(notify::update_channel).delete(notify::delete_channel),
+        "/api/notify-channels" => get(notify::list_channels).post(notify::save_channel),
+        "/api/notify-channels/{id}" => put(notify::save_channel).delete(notify::delete_channel),
         "/api/notify-channels/{id}/test" => post(notify::test_channel),
         "/api/themes" => get(api::themes),
         "/api/themes/{short}" => delete(api::delete_theme),
@@ -546,6 +546,56 @@ mod tests {
         assert_eq!(count_rows(), 0);
         tokio::time::sleep(db::BATCH).await;
         assert_eq!(count_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids() {
+        let app = Arc::new(App::for_test(Db::open(":memory:").unwrap()));
+        let routes = router(app.clone());
+        let staff = crate::auth::sha256("staff");
+        let manager = crate::auth::sha256("manager");
+        app.db.create_user_session(&staff, i64::MAX, 3, "test", "operator", "").unwrap();
+        app.db.create_session(&manager, i64::MAX).unwrap();
+        let request = |method: &str, path: &str, session: &str, body: &'static str| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
+                .header("sec-fetch-site", "same-origin")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            routes.clone().oneshot(req)
+        };
+        let collection = "/api/admin/incidents";
+        let payload = r#"{"title":"test incident","node_ids":[2]}"#;
+        for (session, expected) in [("expired", 401), ("staff", 403)] {
+            let response = request("POST", collection, session, payload).await.unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        assert!(app.db.incidents().unwrap().is_empty());
+        let created = request("POST", collection, "manager", payload).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(created.into_body(), 1024).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let id = app.db.incidents().unwrap()[0].id;
+        assert_eq!(reply, serde_json::json!({"ok": true, "id": id}));
+
+        for (suffix, expected) in [("xyz", 400), ("999", 404)] {
+            let url = format!("{collection}/{suffix}");
+            let response = request("PUT", &url, "manager", payload).await.unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+        }
+        let url = format!("{collection}/{id}");
+        let edit = request("PUT", &url, "manager", r#"{"title":"updated"}"#).await.unwrap();
+        assert_eq!(edit.status(), StatusCode::OK);
+        let items = app.db.incidents().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "updated");
+        assert_eq!(items[0].node_ids, vec![2]);
+        let removed = request("DELETE", &url, "manager", "").await.unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(app.db.incidents().unwrap().is_empty());
     }
 
     #[tokio::test]

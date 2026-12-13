@@ -430,17 +430,17 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
     })
 }
 
-pub async fn admin_list_status_pages(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn admin_list_status_pages(Admin(app): Admin) -> Response {
     match app.db.status_pages() {
         Ok(pages) => Json(json!({ "pages": pages })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn admin_create_status_page(
-    _: Admin,
-    State(app): State<Shared>,
-    body: Result<Json<StatusPageBody>, JsonRejection>,
+pub async fn admin_save_status_page(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
+    body: super::BodyResult<StatusPageBody>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("状态页参数格式不对");
@@ -449,42 +449,20 @@ pub async fn admin_create_status_page(
         Ok(v) => v,
         Err(msg) => return bad(msg),
     };
-    match app.db.create_status_page(&input) {
-        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Err(err) => fail(err),
+    if let Some(Path(id)) = target {
+        return super::updated(app.db.update_status_page(id, &input), id, "状态页不存在");
     }
-}
-
-pub async fn admin_update_status_page(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: Result<Json<StatusPageBody>, JsonRejection>,
-) -> Response {
-    let Ok(Json(raw)) = body else {
-        return bad("状态页参数格式不对");
-    };
-    let input = match validate_status_page(raw) {
-        Ok(v) => v,
-        Err(msg) => return bad(msg),
-    };
-    match app.db.update_status_page(id, &input) {
-        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "状态页不存在"),
+    match app.db.create_status_page(&input) {
+        Ok(id) => super::saved(id),
         Err(err) => fail(err),
     }
 }
 
 pub async fn admin_delete_status_page(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
 ) -> Response {
-    match app.db.delete_status_page(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "状态页不存在"),
-        Err(err) => fail(err),
-    }
+    crate::api::changed(app.db.delete_status_page(id), Some("状态页不存在"))
 }
 
 #[derive(Deserialize)]
@@ -550,17 +528,17 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
     })
 }
 
-pub async fn admin_list_incidents(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn admin_list_incidents(Admin(app): Admin) -> Response {
     match app.db.incidents() {
         Ok(list) => Json(json!({ "incidents": list })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn admin_create_incident(
-    _: Admin,
-    State(app): State<Shared>,
-    body: Result<Json<IncidentBody>, JsonRejection>,
+pub async fn admin_save_incident(
+    Admin(app): Admin,
+    target: Option<Path<i64>>,
+    body: super::BodyResult<IncidentBody>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("事件参数格式不对");
@@ -569,62 +547,33 @@ pub async fn admin_create_incident(
         Ok(v) => v,
         Err(msg) => return bad(msg),
     };
-    match app.db.create_incident(&input) {
-        Ok(id) => {
-            crate::notify::fanout_incident(
-                app.clone(),
-                input.page_slug,
-                input.title,
-                input.status,
-                input.severity,
-                input.body,
-            );
-            Json(json!({ "ok": true, "id": id })).into_response()
-        }
-        Err(err) => fail(err),
-    }
-}
-
-pub async fn admin_update_incident(
-    _: Admin,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
-    body: Result<Json<IncidentBody>, JsonRejection>,
-) -> Response {
-    let Ok(Json(raw)) = body else {
-        return bad("事件参数格式不对");
+    let id = match target {
+        Some(Path(id)) => match app.db.update_incident(id, &input) {
+            Ok(true) => id,
+            Ok(false) => return answer(StatusCode::NOT_FOUND, "事件不存在"),
+            Err(error) => return fail(error),
+        },
+        None => match app.db.create_incident(&input) {
+            Ok(id) => id,
+            Err(error) => return fail(error),
+        },
     };
-    let input = match validate_incident(raw) {
-        Ok(v) => v,
-        Err(msg) => return bad(msg),
-    };
-    match app.db.update_incident(id, &input) {
-        Ok(true) => {
-            crate::notify::fanout_incident(
-                app.clone(),
-                input.page_slug,
-                input.title,
-                input.status,
-                input.severity,
-                input.body,
-            );
-            Json(json!({ "ok": true, "id": id })).into_response()
-        }
-        Ok(false) => answer(StatusCode::NOT_FOUND, "事件不存在"),
-        Err(err) => fail(err),
-    }
+    crate::notify::fanout_incident(
+        app,
+        input.page_slug,
+        input.title,
+        input.status,
+        input.severity,
+        input.body,
+    );
+    super::saved(id)
 }
 
 pub async fn admin_delete_incident(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
 ) -> Response {
-    match app.db.delete_incident(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "事件不存在"),
-        Err(err) => fail(err),
-    }
+    crate::api::changed(app.db.delete_incident(id), Some("事件不存在"))
 }
 
 #[derive(Deserialize)]
@@ -690,7 +639,7 @@ pub async fn subscribe_status_page(
     }
 }
 
-pub async fn admin_list_status_subscribers(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {
     match app.db.status_subscribers(None) {
         Ok(list) => Json(json!({ "subscribers": list })).into_response(),
         Err(err) => fail(err),
@@ -698,13 +647,8 @@ pub async fn admin_list_status_subscribers(_: Admin, State(app): State<Shared>) 
 }
 
 pub async fn admin_delete_status_subscriber(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(id): Path<i64>,
 ) -> Response {
-    match app.db.delete_status_subscriber(id) {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, "订阅记录不存在"),
-        Err(err) => fail(err),
-    }
+    crate::api::changed(app.db.delete_status_subscriber(id), Some("订阅记录不存在"))
 }

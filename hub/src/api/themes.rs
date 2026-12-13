@@ -65,7 +65,7 @@ async fn fetch_latest_version(app: &App, slug: &str) -> Option<String> {
     Some(tag.strip_prefix('v').unwrap_or(&tag).to_owned())
 }
 
-pub async fn versions(_: Admin, State(app): State<Shared>) -> Json<Value> {
+pub async fn versions(Admin(app): Admin) -> Json<Value> {
     let cached = app.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let now_ts = Utc::now().timestamp();
     let current = if is_release_fresh(&cached, now_ts) {
@@ -193,8 +193,7 @@ async fn download_and_install_theme(
 }
 
 pub async fn upload_theme(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Query(query): Query<ChunkRequest>,
     headers: HeaderMap,
     body: Body,
@@ -250,14 +249,14 @@ async fn run_theme_update(app: &App, short: &str) -> anyhow::Result<(bool, Strin
     Ok((true, updated.version))
 }
 
-pub async fn update_theme(_: Admin, State(app): State<Shared>, Path(short): Path<String>) -> Response {
+pub async fn update_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
     match run_theme_update(&app, &short).await {
         Ok((updated, version)) => Json(json!({ "updated": updated, "version": version })).into_response(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn install_theme(_: Admin, State(app): State<Shared>, Json(body): Json<Repository>) -> Response {
+pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> Response {
     let raw = body.url.trim();
     let full_url = if raw.starts_with("github.com/") {
         format!("https://{raw}")
@@ -277,7 +276,7 @@ pub async fn install_theme(_: Admin, State(app): State<Shared>, Json(body): Json
     }
 }
 
-pub async fn theme_preview(_: Admin, State(app): State<Shared>, Path(short): Path<String>) -> Response {
+pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
     match crate::frontend::preview(&app.themes, &short) {
         Some(png) => (
             [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")],
@@ -288,7 +287,7 @@ pub async fn theme_preview(_: Admin, State(app): State<Shared>, Path(short): Pat
     }
 }
 
-pub async fn delete_theme(_: Admin, State(app): State<Shared>, Path(short): Path<String>) -> Response {
+pub async fn delete_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
     let Ok(_permit) = THEME_APPLY.try_acquire() else {
         return answer(StatusCode::CONFLICT, "另一项主题安装正在应用");
     };
@@ -325,8 +324,7 @@ pub async fn theme_config(
 }
 
 pub async fn save_theme_config(
-    _: Admin,
-    State(app): State<Shared>,
+    Admin(app): Admin,
     Path(short): Path<String>,
     Json(values): Json<serde_json::Map<String, Value>>,
 ) -> Response {
@@ -339,7 +337,7 @@ pub async fn save_theme_config(
     }
 }
 
-pub async fn themes(_: Admin, State(app): State<Shared>) -> Response {
+pub async fn themes(Admin(app): Admin) -> Response {
     match crate::frontend::themes(&app) {
         Ok(mut list) => {
             for item in &mut list {
