@@ -19,8 +19,8 @@ pub(super) use sysfs::{read_into, read_small_str, read_trim};
 
 use mounts::scan_disks;
 use sysfs::{
-    apply_cgroup_memory, collect_host_addresses, compute_cpu_deltas, compute_mem_stats,
-    compute_swap_stats, count_running_procs, detect_container, is_counted_elsewhere,
+    apply_cgroup_memory, collect_host_addresses, compute_cpu_deltas,
+    count_running_procs, detect_container, is_counted_elsewhere,
     is_counted_elsewhere_cached, is_physical_disk, is_stacked_iface, iter_diskstats, iter_net_dev,
     locate_cgroup_dir, parse_cgroup_cpu_quota, parse_meminfo, parse_oom_kills,
     parse_zfs_arc_shrinkable, read_cpu_counters, read_cpu_model_and_cores, read_loadavg,
@@ -49,7 +49,7 @@ impl Ifaces {
 }
 
 pub struct Collector {
-    host: Host<CpuCounters>,
+    pub(super) host: Host<CpuCounters>,
     in_container: bool,
     temp_primary: Vec<PathBuf>,
     temp_secondary: Vec<PathBuf>,
@@ -117,7 +117,7 @@ impl Collector {
         } else {
             read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch).map_or(0, parse_zfs_arc_shrinkable)
         };
-        let host = compute_mem_stats(&mem, arc);
+        let host = mem.usage(arc);
         let (total, used, cache) = match self.in_container.then(locate_cgroup_dir).flatten() {
             Some(dir) => {
                 let mut max = [0; 64];
@@ -134,7 +134,7 @@ impl Collector {
             .unwrap_or_default();
         Storage {
             memory: (total, used, (total > 0).then_some(cache)),
-            swap: compute_swap_stats(&mem),
+            swap: mem.swap(),
             disks,
         }
     }
@@ -146,10 +146,7 @@ impl Collector {
         )
     }
 
-    pub fn collect(&mut self) -> Metrics {
-        let now = Instant::now();
-
-        let mut frame = self.host.frame();
+    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
         frame.set_storage(self.storage());
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
         frame.set_links(self.sample_network(now));
@@ -167,7 +164,6 @@ impl Collector {
         frame.load = read_loadavg();
         frame.procs = count_running_procs();
         frame.temp = sample_temperature(&self.temp_primary, &self.temp_secondary);
-        frame
     }
 
     fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {
@@ -233,7 +229,7 @@ mod tests {
     use super::super::tests::ScopedTempDir;
 
     fn mem_pair(snap: &MemSnapshot) -> (u64, u64) {
-        let (tot, used, _) = compute_mem_stats(snap, 0);
+        let (tot, used, _) = snap.usage(0);
         (tot, used)
     }
 
@@ -244,12 +240,12 @@ mod tests {
              Buffers: 129100 kB\nCached: 2351560 kB\nSReclaimable: 154008 kB\n\
              Shmem: 2176 kB\nSwapTotal: 1048572 kB\nSwapFree: 987264 kB\n",
         );
-        let (tot, used, cached) = compute_mem_stats(&snap, 0);
+        let (tot, used, cached) = snap.usage(0);
         assert_eq!(tot, 4_008_884 * 1024);
         assert_eq!(used, (4_008_884 - 2_947_484) * 1024);
         assert_eq!(cached, (129_100 + 2_351_560 + 154_008 - 2_176) * 1024);
         assert!(used + cached <= tot);
-        assert_eq!(compute_swap_stats(&snap), (1_048_572 * 1024, (1_048_572 - 987_264) * 1024));
+        assert_eq!(snap.swap(), (1_048_572 * 1024, (1_048_572 - 987_264) * 1024));
 
         let no_avail = parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 100 kB\nCached: 300 kB\n");
         assert_eq!(mem_pair(&no_avail), (1000 * 1024, 400 * 1024));
@@ -276,7 +272,7 @@ mod tests {
             9 * gib_kib + 512 * 1024,
             2 * gib_kib
         ));
-        let (tot, used, cached) = compute_mem_stats(&snap, arc);
+        let (tot, used, cached) = snap.usage(arc);
         assert_eq!(tot, 32 * 1024 * 1024 * 1024);
         assert_eq!(used, (7 * 1024 + 512) * 1024 * 1024);
         assert_eq!(cached, 17 * 1024 * 1024 * 1024);

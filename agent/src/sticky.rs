@@ -34,68 +34,47 @@ struct StickyBit<'a> {
 }
 
 impl StickyBit<'_> {
-    fn copy<T: Copy + PartialEq>(&mut self, bit: u64, slot: &mut T, val: T) -> Option<T> {
-        if self.mask & bit == 0 {
-            return Some(val);
-        }
-        if *self.sent & bit != 0 && *slot == val {
-            return None;
-        }
-        *slot = val;
-        *self.sent |= bit;
-        Some(val)
-    }
-
-    fn text<'a>(&mut self, bit: u64, slot: &mut String, val: &'a str) -> Option<&'a str> {
-        if self.mask & bit == 0 {
-            return Some(val);
-        }
-        if *self.sent & bit != 0 && slot == val {
-            return None;
-        }
-        slot.clear();
-        slot.push_str(val);
-        *self.sent |= bit;
-        Some(val)
-    }
-
-    fn slice<'a, T: Clone + PartialEq>(
+    // Compare the borrowed form for text, slices and plain counters alike.
+    // clone_into reuses the existing buffer and runs only after a change.
+    fn project<'a, T: ToOwned + PartialEq + ?Sized>(
         &mut self,
         bit: u64,
-        slot: &mut Vec<T>,
-        val: &'a [T],
-    ) -> Option<&'a [T]> {
-        if val.is_empty() {
-            return None;
-        }
+        slot: &mut T::Owned,
+        value: &'a T,
+    ) -> Option<&'a T> {
         if self.mask & bit == 0 {
-            return Some(val);
+            return Some(value);
         }
-        if *self.sent & bit != 0 && slot.as_slice() == val {
+        if *self.sent & bit != 0 && value == std::borrow::Borrow::<T>::borrow(slot) {
             return None;
         }
-        slot.clear();
-        slot.extend_from_slice(val);
+        value.clone_into(slot);
         *self.sent |= bit;
-        Some(val)
+        Some(value)
+    }
+
+    fn copy<T: Copy + PartialEq>(&mut self, bit: u64, slot: &mut T, value: T) -> Option<T> {
+        self.project(bit, slot, &value).copied()
     }
 
     fn opt_ref<'a, T: Clone + PartialEq>(
         &mut self,
         bit: u64,
         slot: &mut Option<T>,
-        val: Option<&'a T>,
+        value: Option<&'a T>,
     ) -> Option<&'a T> {
-        let item = val?;
+        let item = value?;
         if self.mask & bit == 0 {
             return Some(item);
         }
-        if *self.sent & bit != 0 && slot.as_ref() == Some(item) {
-            return None;
+        match slot {
+            Some(cached) => self.project(bit, cached, item),
+            None => {
+                *slot = Some(item.clone());
+                *self.sent |= bit;
+                Some(item)
+            }
         }
-        *slot = Some(item.clone());
-        *self.sent |= bit;
-        Some(item)
     }
 }
 
@@ -103,8 +82,10 @@ impl StickyBit<'_> {
 // with its cache. The registry below owns the wire name, order and bit.
 macro_rules! field_value {
     (copy, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, $v) };
-    (text, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.text($b, $c, &$v) };
-    (slice, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.slice($b, $c, &$v) };
+    (text, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.project($b, $c, $v.as_str()) };
+    (slice, $s:ident, $b:expr, $c:expr, $v:expr) => {
+        if $v.is_empty() { None } else { $s.project($b, $c, $v.as_slice()) }
+    };
     (reference, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.opt_ref($b, $c, $v.as_ref()) };
     (rounded, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, collect::round2($v)) };
     (load, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, $v.map(collect::round2)) };
@@ -282,7 +263,7 @@ impl StickyEncoder {
 
 #[test]
 fn full_and_delta_keep_their_distinct_zero_and_order_policies() {
-    let sample = Metrics {
+    let mut sample = Metrics {
         cpu: 12.346,
         ssh_failed: Some(0),
         ssh_status: Some("file"),
@@ -308,4 +289,12 @@ fn full_and_delta_keep_their_distinct_zero_and_order_policies() {
     let later = serde_json::to_value(encoder.delta(&sample)).unwrap();
     assert!(later.get("cpu").is_none() && later.get("ups").is_none());
     assert_eq!(later["ssh_status"], "file");
+
+    // Missing optional fields do not invalidate the last delivered value.
+    let mut device = sample.ups.take().unwrap();
+    assert!(encoder.delta(&sample).ups.is_none());
+    device.charge_pct = Some(75);
+    sample.ups = Some(device);
+    assert_eq!(encoder.delta(&sample).ups.unwrap().charge_pct, Some(75));
+    assert!(encoder.delta(&sample).ups.is_none());
 }

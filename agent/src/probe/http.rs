@@ -1,14 +1,10 @@
 //! HTTP/HTTPS endpoint probe with status code, chunked-aware keyword matching,
 //! and TLS leaf expiry + certificate chain completeness reporting.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::transport::*;
+use std::time::Instant;
 
-use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::collect;
 
@@ -85,7 +81,7 @@ pub(super) fn parse_target_url(raw: &str) -> Option<TargetUrl> {
 pub(super) async fn run_http_probe(
     task: &PingTask,
     allow_private: bool,
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
 ) -> Option<PingResult> {
     let Some(url) = parse_target_url(&task.target) else {
         return Some(PingResult::failed(task.id));
@@ -147,7 +143,7 @@ async fn probe_endpoint(
     url: &TargetUrl,
     addr: SocketAddr,
     request: &[u8],
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
 ) -> Option<PingResult> {
     let t0 = Instant::now();
     let mut tcp = TcpStream::connect(addr).await.ok()?;

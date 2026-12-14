@@ -179,11 +179,16 @@ impl<C> Host<C> {
     ) -> (String, u64, u64, u64, u64) {
         self.network.report(&self.boot, rows, at)
     }
+}
 
-    /// Build one wire frame in sampling order. Drivers fill their native fields
-    /// directly, without reconstructing the whole frame for each data source.
-    fn frame(&self) -> Metrics {
-        Metrics { iface: self.ifaces.spec.clone(), ..Metrics::default() }
+impl Collector {
+    /// Take the clock and interface snapshot once before calling a native
+    /// driver. All rates in a frame use that same monotonic timestamp.
+    pub fn collect(&mut self) -> Metrics {
+        let now = Instant::now();
+        let mut frame = Metrics { iface: self.host.ifaces.spec.clone(), ..Metrics::default() };
+        self.sample_into(now, &mut frame);
+        frame
     }
 }
 

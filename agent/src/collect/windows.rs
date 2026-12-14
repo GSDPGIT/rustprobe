@@ -47,7 +47,7 @@ const FILTER_INTERFACE_BIT: u8 = 0x02;
 type Drives = (u64, u64, Vec<DiskMount>);
 
 pub struct Collector {
-    host: Host<CpuSample>,
+    pub(super) host: Host<CpuSample>,
     devices: DeviceFeed,
     drives: Background<Option<Drives>>,
 }
@@ -92,9 +92,7 @@ impl Collector {
         self.host.identity.current(windows_addresses(), windows_hostname())
     }
 
-    pub fn collect(&mut self) -> Metrics {
-        let now = Instant::now();
-        let mut frame = self.host.frame();
+    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
         frame.cpu = cpu_percent(&mut self.host.cpu, read_system_times());
         (
             frame.mem_total,
@@ -111,7 +109,6 @@ impl Collector {
         frame.set_links(self.host.links(rows.as_deref(), now));
         (frame.tcp, frame.udp) = socket_counts();
         frame.uptime = (unsafe { GetTickCount64() } / 1000).max(1);
-        frame
     }
 }
 

@@ -8,25 +8,20 @@
 //!   records an operation before executing it and answers retries by request ID.
 //! - The agent can inspect processes or restart a resource on its local allowlist.
 
+use crate::transport::*;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
-use rustls::pki_types::ServerName;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio_rustls::TlsConnector;
 
 const JOURNAL_LIMIT: usize = 4096;
 const JOURNAL_RETENTION_SECS: i64 = 86_400;
@@ -49,7 +44,7 @@ pub struct UpgradeContext {
     pub port: u16,
     pub is_tls: bool,
     pub base_path: String,
-    pub tls_cfg: Arc<rustls::ClientConfig>,
+    pub tls_cfg: ClientTls,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

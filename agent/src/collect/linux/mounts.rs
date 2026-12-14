@@ -15,8 +15,8 @@ pub(super) struct VolumeStat {
     pub fsid: u64,
 }
 
-struct ZfsPoolAcc {
-    pool: String,
+struct ZfsPoolAcc<'a> {
+    pool: &'a str,
     shortest_mount: String,
     used: u64,
     max_avail: u64,
@@ -201,16 +201,16 @@ pub(super) fn scan_disks_with(
         HashMap::new()
     };
 
-    let mut seen_devs: HashSet<String> = HashSet::new();
+    let mut seen_devs = HashSet::new();
     let mut seen_btrfs_ids: HashSet<u64> = HashSet::new();
     let mut seen_zfs_sets: HashSet<&str> = HashSet::new();
-    let mut zfs_acc: Vec<ZfsPoolAcc> = Vec::new();
+    let mut zfs_acc: Vec<ZfsPoolAcc<'_>> = Vec::new();
     let mut volumes = DiskInventory::default();
 
-    for (idx, &(dev, raw_mp, fs)) in entries.iter().enumerate() {
-        if topmost.get(raw_mp) != Some(&idx) || !is_eligible_mount(dev, fs) {
-            continue;
-        }
+    let eligible = entries.iter().copied().enumerate().filter(|(index, (dev, mp, fs))| {
+        topmost.get(mp) == Some(index) && is_eligible_mount(dev, fs)
+    });
+    for (_, (dev, raw_mp, fs)) in eligible {
         let mount = decode_mount_path(raw_mp);
         if fs == "zfs" {
             if !seen_zfs_sets.insert(dev) {
@@ -226,7 +226,7 @@ pub(super) fn scan_disks_with(
                 }
             } else {
                 zfs_acc.push(ZfsPoolAcc {
-                    pool: pool_name.to_string(),
+                    pool: pool_name,
                     shortest_mount: mount,
                     used: vol.used,
                     max_avail: vol.avail,
@@ -243,7 +243,7 @@ pub(super) fn scan_disks_with(
         if fs == "btrfs" && vol.fsid != 0 && !seen_btrfs_ids.insert(vol.fsid) {
             continue;
         }
-        seen_devs.insert(dev_key.to_string());
+        seen_devs.insert(dev_key);
         volumes.record(mount, vol.total, vol.used, || fs.to_owned());
     }
 

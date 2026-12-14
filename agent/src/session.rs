@@ -1,16 +1,13 @@
 //! Hub WebSocket lifecycle, dual-stack address glimpse, backoff dialing,
 //! probe worker scheduling, and inbound RPC command dispatch.
 
+use crate::transport::*;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{Sink, SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -62,7 +59,7 @@ pub struct ProbeRunnerCtx {
     pub reply_method: &'static str,
     pub allow_private: bool,
     pub use_cbor: bool,
-    pub tls_cfg: Arc<rustls::ClientConfig>,
+    pub tls_cfg: ClientTls,
 }
 
 struct SessionServices<'a> {

@@ -1,16 +1,12 @@
 //! Terminal-only ICMP and download measurements for explicitly configured targets.
 
+use crate::transport::*;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::net::Ipv6Addr;
 
 use anyhow::Result;
-use rustls::pki_types::ServerName;
 use serde::de::{Deserializer, MapAccess, Visitor};
-use serde::Deserialize;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::path_probe::{valid_id, Reply, TargetCapability, MAX_DOWNLOAD_BYTES};
 

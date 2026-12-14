@@ -1,9 +1,9 @@
 //! Agent CLI parsing, env-file loader, WebSocket URL policy, and TLS root setup.
 
+use crate::transport::*;
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -180,8 +180,8 @@ pub fn parse_cli(argv: Vec<String>) -> Result<AgentConfig> {
     })
 }
 
-pub fn shared_tls_config() -> Arc<rustls::ClientConfig> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+pub fn shared_tls_config() -> ClientTls {
+    static TLS: OnceLock<ClientTls> = OnceLock::new();
     Arc::clone(TLS.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut store = rustls::RootCertStore::empty();

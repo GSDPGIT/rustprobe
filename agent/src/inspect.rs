@@ -3,17 +3,11 @@
 //! 2. Carrier return-route ASN/hop fingerprinting (`routes`, opt-in every 12h)
 //! 3. Non-intrusive Streaming & AI region unlock checks (`unlocks`, opt-in every 12h)
 
-use std::net::IpAddr;
+use crate::transport::*;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
-use rustls::pki_types::ServerName;
-use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio_rustls::TlsConnector;
 
 use crate::collect::{RouteInfo, ServiceStatus, UnlockInfo};
 
@@ -57,7 +51,7 @@ pub fn respawn_inspector(
     handles: &mut tokio::task::JoinSet<()>,
     cfg: &NodeConfig,
     shared: &SharedInspector,
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
     immediate: bool,
 ) {
     *handles = tokio::task::JoinSet::new();
@@ -750,7 +744,7 @@ const AI_BLOCKED_REGIONS: &[&str] = &["CN", "HK", "MO", "RU", "BY", "IR", "KP", 
 const TIKTOK_BLOCKED_REGIONS: &[&str] = &["CN", "HK", "MO", "IN", "RU", "IR", "KP", "SY"];
 const DISNEY_BLOCKED_REGIONS: &[&str] = &["CN", "RU", "BY", "IR", "KP", "SY", "CU"];
 
-async fn probe_unlocks(tls_cfg: &Arc<rustls::ClientConfig>) -> Vec<UnlockInfo> {
+async fn probe_unlocks(tls_cfg: &ClientTls) -> Vec<UnlockInfo> {
     let (nf, disney, yt, tiktok, spotify, prime, gpt, claude, gemini, grok, bili, bahamut) = tokio::join!(
         check_netflix(tls_cfg),
         check_disney(tls_cfg),
@@ -812,7 +806,7 @@ async fn probe_unlocks(tls_cfg: &Arc<rustls::ClientConfig>) -> Vec<UnlockInfo> {
 }
 
 async fn https_fetch_limited(
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
     host: &str,
     path: &str,
     max_bytes: usize,
@@ -894,7 +888,7 @@ fn extract_json_region(body: &str, key: &str) -> String {
     String::new()
 }
 
-async fn check_netflix(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
+async fn check_netflix(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     // `81280792` = non-original licensed title, `80018499` = Netflix Original test title.
     let (code, hdr, body) = https_fetch_limited(tls_cfg, "www.netflix.com", "/title/81280792", 16384).await?;
     let mut region = extract_header_region(&hdr);
@@ -924,11 +918,19 @@ async fn check_netflix(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo
     }
 }
 
-async fn check_disney(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, hdr, body) = https_fetch_limited(tls_cfg, "www.disneyplus.com", "/", 24576).await?;
-    if code >= 500 {
-        return None;
-    }
+// Transient server failures must not be reported as a service decision.
+// The two-title check has its own fallback and keeps the raw response.
+async fn service_response(
+    tls: &ClientTls,
+    host: &str,
+    path: &str,
+    limit: usize,
+) -> Option<(u16, String, String)> {
+    https_fetch_limited(tls, host, path, limit).await.filter(|(status, ..)| *status < 500)
+}
+
+async fn check_disney(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, hdr, body) = service_response(tls_cfg, "www.disneyplus.com", "/", 24576).await?;
     let lower_hdr = hdr.to_ascii_lowercase();
     let lower_body = body.to_ascii_lowercase();
     let blocked = code == 403
@@ -947,14 +949,11 @@ async fn check_disney(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo>
 }
 
 async fn check_cf_trace_unlock(
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
     service: &str,
     host: &str,
 ) -> Option<UnlockInfo> {
-    let (code, _, body) = https_fetch_limited(tls_cfg, host, "/cdn-cgi/trace", 4096).await?;
-    if code >= 500 {
-        return None;
-    }
+    let (code, _, body) = service_response(tls_cfg, host, "/cdn-cgi/trace", 4096).await?;
     let mut loc = String::new();
     for line in body.lines() {
         if let Some(v) = line.strip_prefix("loc=") {
@@ -973,11 +972,8 @@ async fn check_cf_trace_unlock(
     })
 }
 
-async fn check_youtube(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, _, body) = https_fetch_limited(tls_cfg, "www.youtube.com", "/premium", 163_840).await?;
-    if code >= 500 {
-        return None;
-    }
+async fn check_youtube(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (_, _, body) = service_response(tls_cfg, "www.youtube.com", "/premium", 163_840).await?;
     let restricted = body.contains("YouTube Premium is not available in your country");
     let mut region = extract_json_region(&body, "INNERTUBE_CONTEXT_GL");
     if region.is_empty() {
@@ -993,11 +989,8 @@ async fn check_youtube(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo
     })
 }
 
-async fn check_tiktok(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, _, body) = https_fetch_limited(tls_cfg, "www.tiktok.com", "/", 163_840).await?;
-    if code >= 500 {
-        return None;
-    }
+async fn check_tiktok(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, _, body) = service_response(tls_cfg, "www.tiktok.com", "/", 163_840).await?;
     let region = extract_json_region(&body, "region");
     let blocked = code == 403 || code == 451 || TIKTOK_BLOCKED_REGIONS.contains(&region.as_str());
     Some(UnlockInfo {
@@ -1007,11 +1000,8 @@ async fn check_tiktok(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo>
     })
 }
 
-async fn check_spotify(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, hdr, body) = https_fetch_limited(tls_cfg, "open.spotify.com", "/", 16384).await?;
-    if code >= 500 {
-        return None;
-    }
+async fn check_spotify(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, hdr, body) = service_response(tls_cfg, "open.spotify.com", "/", 16384).await?;
     let blocked = code == 403
         || code == 451
         || body.to_ascii_lowercase().contains("spotify is currently not available in your country");
@@ -1023,11 +1013,8 @@ async fn check_spotify(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo
     })
 }
 
-async fn check_prime_video(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, hdr, body) = https_fetch_limited(tls_cfg, "www.primevideo.com", "/", 65536).await?;
-    if code >= 500 {
-        return None;
-    }
+async fn check_prime_video(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, hdr, body) = service_response(tls_cfg, "www.primevideo.com", "/", 65536).await?;
     let lower = body.to_ascii_lowercase();
     let blocked = code == 403
         || code == 451
@@ -1044,11 +1031,8 @@ async fn check_prime_video(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<Unlock
     })
 }
 
-async fn check_gemini(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, hdr, body) = https_fetch_limited(tls_cfg, "gemini.google.com", "/app", 32768).await?;
-    if code >= 500 {
-        return None;
-    }
+async fn check_gemini(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, hdr, body) = service_response(tls_cfg, "gemini.google.com", "/app", 32768).await?;
     let lower_hdr = hdr.to_ascii_lowercase();
     let lower_body = body.to_ascii_lowercase();
     let blocked = code == 403
@@ -1063,17 +1047,14 @@ async fn check_gemini(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo>
     })
 }
 
-async fn check_bilibili_hktw(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, _, body) = https_fetch_limited(
+async fn check_bilibili_hktw(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (_, _, body) = service_response(
         tls_cfg,
         "api.bilibili.com",
         "/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi",
         4096,
     )
     .await?;
-    if code >= 500 {
-        return None;
-    }
     let ok = body.contains("\"code\":0");
     Some(UnlockInfo {
         region: if ok { "HKTW".into() } else { String::new() },
@@ -1082,17 +1063,14 @@ async fn check_bilibili_hktw(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<Unlo
     })
 }
 
-async fn check_bahamut(tls_cfg: &Arc<rustls::ClientConfig>) -> Option<UnlockInfo> {
-    let (code, _, body) = https_fetch_limited(
+async fn check_bahamut(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
+    let (code, _, body) = service_response(
         tls_cfg,
         "ani.gamer.com.tw",
         "/ajax/token.php?adID=89422&sn=14667",
         4096,
     )
     .await?;
-    if code >= 500 {
-        return None;
-    }
     let ok = code == 200 && body.contains("\"animeSn\"");
     Some(UnlockInfo {
         region: if ok { "TW".into() } else { String::new() },

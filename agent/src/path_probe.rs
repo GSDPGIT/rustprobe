@@ -1,20 +1,18 @@
 //! Opt-in measurements across locally configured Agent peers. The wire accepts
 //! a finite probe operation and forwards timing plus generated sample bytes.
+use crate::transport::*;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use ring::rand::SecureRandom;
 use ring::{hmac, rand};
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use serde::Deserializer;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};

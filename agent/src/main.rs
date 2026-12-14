@@ -14,6 +14,7 @@ mod probe;
 mod service_win;
 mod session;
 mod sticky;
+mod transport;
 
 use std::path::Path;
 

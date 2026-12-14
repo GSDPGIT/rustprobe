@@ -5,12 +5,8 @@ mod http;
 mod icmp;
 mod x509;
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use crate::transport::*;
+use std::time::Instant;
 
 use crate::collect;
 
@@ -91,7 +87,7 @@ impl JitterEstimator {
 pub async fn execute_probe(
     task: &PingTask,
     allow_private: bool,
-    tls_cfg: &Arc<rustls::ClientConfig>,
+    tls_cfg: &ClientTls,
 ) -> Option<PingResult> {
     let kind = task.kind.as_str();
     if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https") {

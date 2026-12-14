@@ -1,25 +1,20 @@
 //! v5.0 Opt-in SSH Brute-Force Audit & Homelab Deep Telemetry (PVE, UPS, ZFS).
 //! Evaluated on a low-frequency 60s background loop controlled by `node_config`.
 
+use crate::transport::*;
 use std::collections::VecDeque;
 use std::fs;
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
-#[cfg(any(unix, test))]
-use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(any(unix, test))]
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::process::Command;
 

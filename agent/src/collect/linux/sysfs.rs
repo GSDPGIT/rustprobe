@@ -38,7 +38,7 @@ pub(in crate::collect) fn read_small_str(path: impl AsRef<Path>, scratch: &mut [
 pub(in crate::collect) use hw_parsers::read_trimmed as read_trim;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CpuCounters {
+pub(in crate::collect) struct CpuCounters {
     ticks: CpuSample,
     pub iowait: u64,
     pub steal: Option<u64>,
@@ -46,25 +46,22 @@ pub(super) struct CpuCounters {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MemSnapshot {
-    pub total: u64,
-    pub free: u64,
-    pub available: Option<u64>,
-    pub buffers: u64,
-    pub cached: u64,
-    pub sreclaimable: u64,
-    pub shmem: u64,
-    pub swap_total: u64,
-    pub swap_free: u64,
+    total: u64,
+    free: u64,
+    available: Option<u64>,
+    buffers: u64,
+    cached: u64,
+    sreclaimable: u64,
+    shmem: u64,
+    swap_total: u64,
+    swap_free: u64,
 }
 
 pub(super) fn read_loadavg() -> [f32; 3] {
     let mut scratch = [0u8; 128];
-    let Some(content) = read_small_str("/proc/loadavg", &mut scratch) else {
-        return [0.0; 3];
-    };
-    let mut cols = content.split_ascii_whitespace();
-    let mut grab = || cols.next().and_then(|tok| tok.parse::<f32>().ok()).unwrap_or(0.0);
-    [grab(), grab(), grab()]
+    let text = read_small_str("/proc/loadavg", &mut scratch).unwrap_or_default();
+    let mut columns = text.split_ascii_whitespace();
+    std::array::from_fn(|_| columns.next().and_then(|value| value.parse().ok()).unwrap_or_default())
 }
 
 pub(super) fn read_uptime_secs() -> u64 {
@@ -124,34 +121,31 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
     cur_size.saturating_sub(min_floor)
 }
 
-pub(super) fn compute_mem_stats(snap: &MemSnapshot, zfs_arc: u64) -> (u64, u64, u64) {
-    if snap.total == 0 {
-        return (0, 0, 0);
+impl MemSnapshot {
+    pub(super) fn usage(&self, arc: u64) -> (u64, u64, u64) {
+        let fallback = self.free.saturating_add(self.buffers).saturating_add(self.cached);
+        // Only a valid kernel estimate can already include reclaimable ARC.
+        let (available, credit) = match self.available {
+            Some(bytes) if bytes <= self.total => {
+                let pool = fallback.saturating_add(self.sreclaimable);
+                (bytes, bytes.saturating_sub(pool))
+            }
+            Some(_) => (self.free, 0),
+            None if fallback > self.total => (self.free, 0),
+            None => (fallback, 0),
+        };
+        let used = self.total.saturating_sub(available).saturating_sub(arc.saturating_sub(credit));
+        let page_cache = self.buffers
+            .saturating_add(self.cached)
+            .saturating_add(self.sreclaimable)
+            .saturating_sub(self.shmem);
+        let cached = page_cache.saturating_add(arc).min(self.total - used);
+        (self.total, used, cached)
     }
-    let fallback = snap.free.saturating_add(snap.buffers).saturating_add(snap.cached);
-    let raw_avail = snap.available.unwrap_or(fallback);
-    let avail = if raw_avail > snap.total { snap.free } else { raw_avail };
-    let gross_used = snap.total.saturating_sub(avail);
 
-    let reclaim_pool = fallback.saturating_add(snap.sreclaimable);
-    let kernel_arc_credit = if snap.available.is_some() && raw_avail <= snap.total {
-        avail.saturating_sub(reclaim_pool)
-    } else {
-        0
-    };
-    let used = gross_used.saturating_sub(zfs_arc.saturating_sub(kernel_arc_credit));
-
-    let page_cache = snap
-        .buffers
-        .saturating_add(snap.cached)
-        .saturating_add(snap.sreclaimable)
-        .saturating_sub(snap.shmem);
-    let cached = page_cache.saturating_add(zfs_arc).min(snap.total.saturating_sub(used));
-    (snap.total, used, cached)
-}
-
-pub(super) fn compute_swap_stats(snap: &MemSnapshot) -> (u64, u64) {
-    (snap.swap_total, snap.swap_total.saturating_sub(snap.swap_free))
+    pub(super) fn swap(&self) -> (u64, u64) {
+        (self.swap_total, self.swap_total.saturating_sub(self.swap_free))
+    }
 }
 
 pub(super) fn locate_cgroup_dir() -> Option<PathBuf> {
@@ -179,21 +173,17 @@ pub(super) fn apply_cgroup_memory(
     cur_raw: &str,
     stat_raw: &str,
 ) -> (u64, u64, u64) {
-    let (host_tot, host_used, host_cache) = host;
-    let Ok(cap) = max_raw.trim().parse::<u64>() else {
-        return host;
+    let limit = max_raw.trim().parse::<u64>().ok().filter(|cap| (1..host.0).contains(cap));
+    let Some(cap) = limit else { return host };
+    let (usage, cache) = match cur_raw.trim().parse::<u64>() {
+        Ok(current) => {
+            let reclaim = hw_parsers::parse_cgroup_mem_stat(stat_raw);
+            (current.saturating_sub(reclaim), reclaim)
+        }
+        Err(_) => (host.1, host.2),
     };
-    if cap == 0 || cap >= host_tot {
-        return host;
-    }
-    let Ok(cur) = cur_raw.trim().parse::<u64>() else {
-        let clamped_used = host_used.min(cap);
-        return (cap, clamped_used, host_cache.min(cap.saturating_sub(clamped_used)));
-    };
-    let reclaim = hw_parsers::parse_cgroup_mem_stat(stat_raw);
-    let used = cur.saturating_sub(reclaim).min(cap);
-    let cached = reclaim.min(cap.saturating_sub(used));
-    (cap, used, cached)
+    let used = usage.min(cap);
+    (cap, used, cache.min(cap - used))
 }
 
 pub(super) fn parse_cgroup_cpu_quota(raw: &str, host_cores: u32) -> u32 {

@@ -58,7 +58,7 @@ const BSD_SKIP_FSTYPES: &[&str] = &[
 ];
 
 pub struct Collector {
-    host: Host<CpuSample>,
+    pub(super) host: Host<CpuSample>,
     boot_sec: u64,
     page_size: u64,
     /// Cached Mach host port so `mach_host_self()` is acquired once instead of leaking send rights.
@@ -118,13 +118,11 @@ impl Collector {
         self.host.identity.current(bsd_addresses(), bsd_hostname())
     }
 
-    pub fn collect(&mut self) -> Metrics {
-        let now = Instant::now();
+    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
         #[cfg(target_os = "macos")]
         let ticks = read_cpu_ticks(self.mach_host);
         #[cfg(target_os = "freebsd")]
         let ticks = read_cpu_ticks();
-        let mut frame = self.host.frame();
         frame.cpu = cpu_percent(&mut self.host.cpu, ticks);
         frame.load = read_loadavg();
         frame.set_storage(self.storage());
@@ -139,7 +137,6 @@ impl Collector {
         {
             (frame.gpus, frame.smart, frame.temp) = self.ext.read();
         }
-        frame
     }
 
     #[cfg(target_os = "macos")]
