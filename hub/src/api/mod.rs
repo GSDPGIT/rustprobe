@@ -51,7 +51,7 @@ pub use themes::{
     update_theme, upload_theme, versions,
 };
 pub use uploads::{db_backup, db_restore, db_stats, db_vacuum, MAX_CHUNK, MAX_RESTORE};
-pub(crate) use views::{invalidate_snapshot, PUBLIC_METRICS};
+pub(crate) use views::{invalidate_snapshot, report_contract};
 pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, SlaCache};
 pub use crate::{App, Shared};
 

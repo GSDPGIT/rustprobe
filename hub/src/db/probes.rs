@@ -382,42 +382,41 @@ impl Db {
         Ok(written != 0)
     }
 
-    pub fn ping_task_names(&self, node_id: i64) -> Result<Value> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare(
-            "SELECT id, name FROM ping_task WHERE id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)",
-        )?;
-        let mut names = Map::new();
-        for row in stmt.query_map([node_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, name) = row?;
-            names.insert(id.to_string(), json!(name));
-        }
-        Ok(Value::Object(names))
-    }
-
-    pub fn ping_task_meta(&self, node_id: i64) -> Result<Value> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, chain, interval, card_pin FROM ping_task
+    // Read both maps from one snapshot. A malformed metadata field should
+    // not hide valid names (or vice versa), as with the two legacy queries.
+    pub fn ping_labels(&self, node: i64) -> Result<(Map<String, Value>, Map<String, Value>)> {
+        let reader = self.reader();
+        let mut query = reader.prepare_cached(
+            "SELECT id, name, kind, chain, interval, card_pin FROM ping_task
              WHERE id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)",
         )?;
-        let mut out = Map::new();
-        for row in stmt.query_map([node_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)? != 0,
-            ))
-        })? {
-            let (id, kind, chain, interval, card_pin) = row?;
-            out.insert(
-                id.to_string(),
-                json!({ "kind": kind, "chain": chain, "interval": interval, "card_pin": card_pin }),
-            );
+        let mut rows = query.query([node])?;
+        let mut names = Some(Map::new());
+        let mut meta = Some(Map::new());
+        while let Some(row) = rows.next()? {
+            let key = row.get::<_, i64>(0)?.to_string();
+            let details = || -> rusqlite::Result<Value> {
+                Ok(json!({
+                    "kind": row.get::<_, String>(2)?,
+                    "chain": row.get::<_, String>(3)?,
+                    "interval": row.get::<_, i64>(4)?,
+                    "card_pin": row.get::<_, i64>(5)? != 0,
+                }))
+            };
+            if let Some(map) = &mut names {
+                match row.get(1) {
+                    Ok(name) => { map.insert(key.clone(), Value::String(name)); }
+                    Err(_) => names = None,
+                }
+            }
+            if let Some(map) = &mut meta {
+                match details() {
+                    Ok(data) => { map.insert(key, data); }
+                    Err(_) => meta = None,
+                }
+            }
         }
-        Ok(Value::Object(out))
+        Ok((names.unwrap_or_default(), meta.unwrap_or_default()))
     }
 
     pub fn focus_probes(&self, full: bool, limit: usize, only_nodes: Option<&HashSet<i64>>) -> Result<Value> {

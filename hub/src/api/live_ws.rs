@@ -17,7 +17,7 @@ use serde::{ser::SerializeMap, Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{
-    guard::{answer, is_foreign_origin, lock_sync, with_public_cors},
+    guard::{answer, is_foreign_origin, with_public_cors},
     views::{
         gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
         with_scoped_nodes, with_visible_nodes, write_snapshot, NodeView, SNAPSHOT_GEN, SNAPSHOT_TTL_MS,
@@ -235,14 +235,14 @@ struct FastMetrics<'a>(&'a agent_ws::Report);
 impl Serialize for FastMetrics<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        for key in [
-            "cpu", "disk_used", "mem_used", "net_rx", "net_tx", "procs",
-            "swap_used", "tcp", "temp", "udp", "uptime",
-        ] {
-            if let Some(number) = self.0.figure(key) {
-                map.serialize_entry(key, number)?;
-            }
+        macro_rules! send_numbers {
+            ($($field:ident),+) => {
+                $(if let Some(number) = self.0.$field() {
+                    map.serialize_entry(stringify!($field), number)?;
+                })+
+            };
         }
+        send_numbers!(cpu, disk_used, mem_used, net_rx, net_tx, procs, swap_used, tcp, temp, udp, uptime);
         map.end()
     }
 }
@@ -255,27 +255,18 @@ impl Serialize for SlowMetrics<'_> {
         let mv = self.0;
         let r = mv.report;
         out.serialize_entry("iface", &if mv.full { r.iface() } else { None })?;
-        out.serialize_entry("load", &r.load())?;
-        out.serialize_entry("disks", &r.disks())?;
-        out.serialize_entry("containers", &r.containers())?;
-        out.serialize_entry("containers_running", &r.figure("containers_running"))?;
-        out.serialize_entry("containers_total", &r.figure("containers_total"))?;
-        out.serialize_entry("cpu_iowait", &r.figure("cpu_iowait"))?;
-        out.serialize_entry("cpu_steal", &r.figure("cpu_steal"))?;
-        out.serialize_entry("disk_read", &r.figure("disk_read"))?;
-        out.serialize_entry("disk_write", &r.figure("disk_write"))?;
-        out.serialize_entry("gpus", &r.gpus())?;
-        out.serialize_entry("mem_cached", &r.figure("mem_cached"))?;
-        out.serialize_entry("oom_kills", &r.figure("oom_kills"))?;
-        out.serialize_entry("pve", &r.pve())?;
-        out.serialize_entry("routes", &r.routes())?;
-        out.serialize_entry("services", &r.services())?;
-        out.serialize_entry("smart", &r.smart())?;
-        out.serialize_entry("ssh_failed", &r.figure("ssh_failed"))?;
+        macro_rules! send_fields {
+            ($($field:ident),+) => {
+                $(out.serialize_entry(stringify!($field), &r.$field())?;)+
+            };
+        }
+        send_fields!(
+            load, disks, containers, containers_running, containers_total, cpu_iowait,
+            cpu_steal, disk_read, disk_write, gpus, mem_cached, oom_kills, pve,
+            routes, services, smart, ssh_failed
+        );
         out.serialize_entry("ssh_status", &if mv.full { r.ssh_status() } else { None })?;
-        out.serialize_entry("unlocks", &r.unlocks())?;
-        out.serialize_entry("ups", &r.ups())?;
-        out.serialize_entry("zfs", &r.zfs())?;
+        send_fields!(unlocks, ups, zfs);
         out.end()
     }
 }
@@ -519,7 +510,7 @@ impl DeltaSlot<'_> {
         if let Some(hit) = self.cached(app, Utc::now().timestamp_millis()) {
             return hit;
         }
-        let _guard = lock_sync(self.build_lock());
+        let _guard = crate::db::lock(self.build_lock());
         let build = || {
             let generation = SNAPSHOT_GEN.load(Ordering::Acquire);
             let at = Utc::now().timestamp_millis();

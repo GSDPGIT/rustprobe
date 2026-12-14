@@ -264,8 +264,14 @@ macro_rules! define_report {
                 [$((stringify!($field), &self.$field)),*]
             }
 
+            $(
+                pub(crate) fn $field(&self) -> Option<&Number> {
+                    self.$field.as_ref()
+                }
+            )+
+
             pub(crate) fn figure(&self, key: &str) -> Option<&Number> {
-                match key { $(stringify!($field) => self.$field.as_ref(),)* _ => None }
+                match key { $(stringify!($field) => self.$field(),)* _ => None }
             }
         }
     };

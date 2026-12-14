@@ -117,11 +117,19 @@ pub fn temp_files_beside(database: &str) -> Result<()> {
 
 /// Acquires `mutex`, yielding the Tokio multi-threaded worker slot if contention forces blocking.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.try_lock() {
+    acquire(mutex.try_lock(), || mutex.lock())
+}
+
+/// Shared contention path for mutexes and both modes of a snapshot RwLock.
+pub(crate) fn acquire<G>(
+    attempt: std::sync::TryLockResult<G>,
+    wait: impl FnOnce() -> std::sync::LockResult<G>,
+) -> G {
+    match attempt {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            let acquire = || mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+            let acquire = || wait().unwrap_or_else(|poison| poison.into_inner());
             match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
                 Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
                 _ => acquire(),

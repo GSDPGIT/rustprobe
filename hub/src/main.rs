@@ -54,7 +54,7 @@ pub struct App {
     pub db: Db, pub ddns_peers: Mutex<HashMap<i64, ddns::ObservedPeer>>,
     pub agents: RwLock<HashMap<i64, Agent>>, pub readings: Mutex<HashMap<i64, agent_ws::Reading>>,
     pub snapshot: RwLock<[api::Frame; 2]>, pub scoped_frames: RwLock<HashMap<String, api::Frame>>,
-    pub sla_cache: RwLock<api::SlaCache>, pub live_tick: tokio::sync::watch::Sender<u64>,
+    pub sla_cache: api::SlaCache, pub live_tick: tokio::sync::watch::Sender<u64>,
     pub live_running: AtomicBool, pub throttle: auth::Throttle, pub challenges: auth::Challenges,
     pub totp_step_lock: Mutex<()>,
     pub ops_waiters: Mutex<HashMap<(i64, u64, String), tokio::sync::oneshot::Sender<agent_ws::OpsReply>>>,
@@ -93,7 +93,7 @@ impl App {
 
         Self {
             db, ddns_peers: Mutex::default(), agents: RwLock::default(), readings: Mutex::default(),
-            snapshot: RwLock::default(), scoped_frames: RwLock::default(), sla_cache: RwLock::default(),
+            snapshot: RwLock::default(), scoped_frames: RwLock::default(), sla_cache: api::SlaCache::default(),
             live_tick, live_running: AtomicBool::new(false), throttle: auth::Throttle::default(),
             challenges: auth::Challenges::default(), totp_step_lock: Mutex::default(),
             ops_waiters: Mutex::default(), path_probes: Arc::default(),

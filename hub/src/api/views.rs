@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     net::IpAddr,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLockReadGuard, RwLockWriteGuard, TryLockError},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use axum::{
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 use super::{
-    guard::{accepts, answer, can_read_node, fail, lock_sync, with_public_cors, ViewerUser, HISTORY_GATE},
+    guard::{accepts, answer, can_read_node, fail, with_public_cors, ViewerUser, HISTORY_GATE},
     live_ws::DeltaSnapshot,
 };
 use crate::{
@@ -29,30 +29,25 @@ use crate::{
     App, Shared,
 };
 
-// Keep the injected names shared with the agent contract while dispatching
-// their values directly in the same pass as the report fields.
-const TOTAL_RX: &str = agent_ws::INJECTED[0];
-const TOTAL_TX: &str = agent_ws::INJECTED[1];
-const MONTH_RX: &str = agent_ws::INJECTED[2];
-const MONTH_TX: &str = agent_ws::INJECTED[3];
-
-pub(crate) const PUBLIC_METRICS: [&str; 38] = [
-    "containers", "containers_running", "containers_total", "cpu", "cpu_iowait", "cpu_steal",
-    "disk_read", "disk_total", "disk_used", "disk_write", "disks", "gpus", "load", "mem_cached",
-    "mem_total", "mem_used", MONTH_RX, MONTH_TX, "net_rx", "net_tx", "oom_kills", "procs",
-    "pve", "routes", "services", "smart", "ssh_failed", "swap_total", "swap_used", "tcp", "temp",
-    TOTAL_RX, TOTAL_TX, "udp", "unlocks", "ups", "uptime", "zfs",
-];
-
 pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
 pub(crate) static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct SlaCache {
-    pub(crate) at_sec: i64,
-    pub(crate) by_node: Arc<HashMap<i64, db::NodeSla>>,
-    pub(crate) diag_at_sec: i64,
-    pub(crate) diag_by_node: Arc<HashMap<i64, db::ProbeDiagSummary>>,
+    availability: Summary<db::NodeSla>,
+    diagnostics: Summary<db::ProbeDiagSummary>,
+}
+
+#[derive(Default)]
+struct Summary<T> {
+    latest: RwLock<TimedMap<T>>,
+    rebuild: Mutex<()>,
+}
+
+#[derive(Default)]
+struct TimedMap<T> {
+    at: i64,
+    values: Arc<HashMap<i64, T>>,
 }
 
 #[derive(Clone, Default)]
@@ -86,49 +81,90 @@ pub(crate) struct MetricsView<'a> {
     pub(crate) strip_hardware: bool,
 }
 
-impl Serialize for MetricsView<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        macro_rules! emit_opt {
-            ($m:expr, $k:expr, $v:expr) => {
-                if let Some(val) = $v { $m.serialize_entry($k, val)?; }
-            };
+// The projection is ordered, including the two admin-only fields. Derive the
+// agent contract from it, but never ask agents to send hub traffic totals.
+macro_rules! emit_group {
+    ($view:ident, $out:ident, Traffic: $($key:ident),+) => {
+        $($out.serialize_entry(stringify!($key), &$view.traffic.$key)?;)+
+    };
+    ($view:ident, $out:ident, $kind:ident: $($key:ident),+) => {
+        if Source::$kind.visible($view) {
+            $(if let Some(value) = $view.report.$key() {
+                $out.serialize_entry(stringify!($key), value)?;
+            })+
+        }
+    };
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Required,
+    Optional,
+    Hardware,
+    Admin,
+    Traffic,
+}
+
+impl Source {
+    fn visible(self, view: &MetricsView<'_>) -> bool {
+        match self {
+            Self::Hardware => !view.strip_hardware,
+            Self::Admin => view.full,
+            _ => true,
+        }
+    }
+}
+
+macro_rules! metric_projection {
+    ($($kind:ident: $($key:ident),+;)+) => {
+        pub(crate) fn report_contract() -> impl Iterator<Item = (&'static str, bool)> {
+            const FIELDS: &[(&str, Source)] = &[$($((stringify!($key), Source::$kind),)+)+];
+            FIELDS.iter().filter_map(|&(key, group)| match group {
+                Source::Admin | Source::Traffic => None,
+                Source::Required => Some((key, true)),
+                Source::Hardware | Source::Optional => Some((key, false)),
+            })
         }
 
-        let mut map = serializer.serialize_map(None)?;
-        for &key in &PUBLIC_METRICS {
-            match key {
-                "containers" | "containers_running" | "containers_total" | "disks" |
-                "gpus" | "pve" | "smart" | "ups" | "zfs" if self.strip_hardware => continue,
-                TOTAL_RX => map.serialize_entry(key, &self.traffic.total_rx)?,
-                TOTAL_TX => map.serialize_entry(key, &self.traffic.total_tx)?,
-                MONTH_RX => map.serialize_entry(key, &self.traffic.month_rx)?,
-                MONTH_TX => map.serialize_entry(key, &self.traffic.month_tx)?,
-                // Preserve the wire order of the admin-only fields, including
-                // reports where the adjacent public field is absent.
-                "load" => {
-                    if self.full { emit_opt!(map, "iface", self.report.iface()); }
-                    emit_opt!(map, key, self.report.load());
-                }
-                "disks" => emit_opt!(map, key, self.report.disks()),
-                "containers" => emit_opt!(map, key, self.report.containers()),
-                "gpus" => emit_opt!(map, key, self.report.gpus()),
-                "pve" => emit_opt!(map, key, self.report.pve()),
-                "routes" => emit_opt!(map, key, self.report.routes()),
-                "services" => emit_opt!(map, key, self.report.services()),
-                "smart" => emit_opt!(map, key, self.report.smart()),
-                "unlocks" => emit_opt!(map, key, self.report.unlocks()),
-                "ups" => emit_opt!(map, key, self.report.ups()),
-                "zfs" => emit_opt!(map, key, self.report.zfs()),
-                "ssh_failed" => {
-                    emit_opt!(map, key, self.report.figure(key));
-                    if self.full { emit_opt!(map, "ssh_status", self.report.ssh_status()); }
-                }
-                _ => emit_opt!(map, key, self.report.figure(key)),
+        impl Serialize for MetricsView<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut out = serializer.serialize_map(None)?;
+                $(emit_group!(self, out, $kind: $($key),+);)+
+                out.end()
             }
         }
-        map.end()
-    }
+    };
+}
+
+metric_projection! {
+    Hardware: containers, containers_running, containers_total;
+    Required: cpu;
+    Optional: cpu_iowait, cpu_steal, disk_read;
+    Required: disk_total, disk_used;
+    Optional: disk_write;
+    Hardware: disks, gpus;
+    Admin: iface;
+    Required: load;
+    Optional: mem_cached;
+    Required: mem_total, mem_used;
+    Traffic: month_rx, month_tx;
+    Required: net_rx, net_tx;
+    Optional: oom_kills;
+    Required: procs;
+    Hardware: pve;
+    Optional: routes, services;
+    Hardware: smart;
+    Optional: ssh_failed;
+    Admin: ssh_status;
+    Required: swap_total, swap_used, tcp;
+    Optional: temp;
+    Traffic: total_rx, total_tx;
+    Required: udp;
+    Optional: unlocks;
+    Hardware: ups;
+    Required: uptime;
+    Hardware: zfs;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -435,55 +471,41 @@ pub(super) fn export_fleet<'a>(
 
 // Readers keep an immutable map across serialization without holding the
 // cache lock or copying the entire fleet for each audience.
-fn cached_summary<T>(
-    app: &App,
-    rebuild: &Mutex<()>,
-    hit: impl Fn(&SlaCache) -> Option<Arc<T>>,
-    load: impl FnOnce() -> T,
-    publish: impl FnOnce(&mut SlaCache, Arc<T>),
-) -> Arc<T> {
-    let lookup = || app.sla_cache.read().ok().and_then(|cache| hit(&cache));
-    if let Some(data) = lookup() {
-        return data;
+impl<T> Summary<T> {
+    fn get(&self, now: i64, ttl: i64, load: impl FnOnce() -> HashMap<i64, T>) -> Arc<HashMap<i64, T>> {
+        let lookup = || {
+            let entry = self.latest.read().ok()?;
+            (entry.at != 0 && (0..ttl).contains(&(now - entry.at))).then(|| entry.values.clone())
+        };
+        if let Some(hit) = lookup() {
+            return hit;
+        }
+        let _guard = db::lock(&self.rebuild);
+        if let Some(hit) = lookup() {
+            return hit;
+        }
+        let values = Arc::new(load());
+        if let Ok(mut slot) = self.latest.write() {
+            *slot = TimedMap { at: now, values: values.clone() };
+        }
+        values
     }
-    let _guard = lock_sync(rebuild);
-    if let Some(data) = lookup() {
-        return data;
+
+    fn expire(&self) {
+        if let Ok(mut entry) = self.latest.write() {
+            entry.at = 0;
+        }
     }
-    let fresh = Arc::new(load());
-    if let Ok(mut cache) = app.sla_cache.write() {
-        publish(&mut cache, fresh.clone());
-    }
-    fresh
 }
 
 pub(crate) fn cached_sla(app: &App, now: DateTime<Utc>, hub_zone: &Zone) -> Arc<HashMap<i64, db::NodeSla>> {
-    static REBUILD_LOCK: Mutex<()> = Mutex::new(());
-    let now_sec = now.timestamp();
-    cached_summary(
-        app,
-        &REBUILD_LOCK,
-        |cache| (cache.at_sec != 0 && (0..60).contains(&(now_sec - cache.at_sec))).then(|| cache.by_node.clone()),
-        || app.db.sla_summary(now, hub_zone).unwrap_or_default(),
-        |cache, data| {
-            cache.at_sec = now_sec;
-            cache.by_node = data;
-        },
-    )
+    app.sla_cache.availability.get(now.timestamp(), 60, || {
+        app.db.sla_summary(now, hub_zone).unwrap_or_default()
+    })
 }
 
-fn cached_diag(app: &App, now_sec: i64) -> Arc<HashMap<i64, db::ProbeDiagSummary>> {
-    static DIAG_LOCK: Mutex<()> = Mutex::new(());
-    cached_summary(
-        app,
-        &DIAG_LOCK,
-        |cache| (cache.diag_at_sec != 0 && (0..15).contains(&(now_sec - cache.diag_at_sec))).then(|| cache.diag_by_node.clone()),
-        || app.db.probe_diag_summary(now_sec).unwrap_or_default(),
-        |cache, data| {
-            cache.diag_at_sec = now_sec;
-            cache.diag_by_node = data;
-        },
-    )
+fn cached_diag(app: &App, now: i64) -> Arc<HashMap<i64, db::ProbeDiagSummary>> {
+    app.sla_cache.diagnostics.get(now, 15, || app.db.probe_diag_summary(now).unwrap_or_default())
 }
 
 fn render_filtered_views<T>(
@@ -520,29 +542,12 @@ pub(crate) fn with_scoped_nodes<T>(
     render_filtered_views(app, false, |n| meta.allows_group(&n.group), visit)
 }
 
-fn snapshot_lock<G>(
-    attempt: std::sync::TryLockResult<G>,
-    acquire: impl FnOnce() -> std::sync::LockResult<G>,
-) -> G {
-    match attempt {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(err)) => err.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let wait = || acquire().unwrap_or_else(|e| e.into_inner());
-            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
-                _ => wait(),
-            }
-        }
-    }
-}
-
 pub(crate) fn read_snapshot(app: &App) -> RwLockReadGuard<'_, [Frame; 2]> {
-    snapshot_lock(app.snapshot.try_read(), || app.snapshot.read())
+    db::acquire(app.snapshot.try_read(), || app.snapshot.read())
 }
 
 pub(crate) fn write_snapshot(app: &App) -> RwLockWriteGuard<'_, [Frame; 2]> {
-    snapshot_lock(app.snapshot.try_write(), || app.snapshot.write())
+    db::acquire(app.snapshot.try_write(), || app.snapshot.write())
 }
 
 pub(crate) fn invalidate_snapshot(app: &App) {
@@ -554,10 +559,8 @@ pub(crate) fn invalidate_snapshot(app: &App) {
         slot.at = 0;
         slot.delta = None;
     }
-    if let Ok(mut sla) = app.sla_cache.write() {
-        sla.at_sec = 0;
-        sla.diag_at_sec = 0;
-    }
+    app.sla_cache.availability.expire();
+    app.sla_cache.diagnostics.expire();
 }
 
 pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
@@ -628,7 +631,7 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
             return project(frame);
         }
     }
-    let _build_guard = lock_sync(&BUILD_LOCKS[idx]);
+    let _build_guard = db::lock(&BUILD_LOCKS[idx]);
     let mut retried = false;
     loop {
         let gen_mark = SNAPSHOT_GEN.load(Ordering::Acquire);
@@ -705,38 +708,25 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    let json_type = (header::CONTENT_TYPE, "application/json");
     if let Some(ViewerUser(meta)) = ViewerUser::from_headers(&app, &headers) {
-        let json = if meta.role == "admin" {
-            live_snapshot(&app, true)
-        } else {
-            scoped_snapshot(&app, &meta, false).json
+        let body = match meta.role.as_str() {
+            "admin" => live_snapshot(&app, true),
+            _ => scoped_snapshot(&app, &meta, false).json,
         };
-        return (
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "no-store, no-transform"),
-            ],
-            Bytes::from(json),
-        )
-            .into_response();
+        let private = (header::CACHE_CONTROL, "no-store, no-transform");
+        return ([json_type, private], Bytes::from(body)).into_response();
     }
     if !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
     if accepts(&headers, "gzip") {
-        return with_public_cors((
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONTENT_ENCODING, "gzip"),
-                (header::VARY, "accept-encoding"),
-            ],
-            live_gzip_for(&app, false),
-        ));
+        let encoding = (header::CONTENT_ENCODING, "gzip");
+        let vary = (header::VARY, "accept-encoding");
+        with_public_cors(([json_type, encoding, vary], live_gzip_for(&app, false)))
+    } else {
+        with_public_cors(([json_type], Bytes::from(live_snapshot(&app, false))))
     }
-    with_public_cors((
-        [(header::CONTENT_TYPE, "application/json")],
-        Bytes::from(live_snapshot(&app, false)),
-    ))
 }
 
 #[derive(Deserialize)]
@@ -767,9 +757,9 @@ fn compute_span(hours: i64, points: Option<i64>, now: i64) -> db::Span {
 
 // Keep the permit through serialization. Large histories should neither block
 // the async worker nor be converted into a second tree of JSON values.
-async fn history_query(
+async fn history_query<T: Serialize>(
     public_cors: bool,
-    query: impl FnOnce(i64) -> anyhow::Result<Value> + Send + 'static,
+    query: impl FnOnce(i64) -> anyhow::Result<T> + Send + 'static,
 ) -> Response {
     let Ok(_permit) = HISTORY_GATE.try_acquire() else {
         return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
@@ -782,6 +772,17 @@ async fn history_query(
         Err(err) => fail(err),
     };
     if public_cors { with_public_cors(resp) } else { resp }
+}
+
+// Serialize directly in the existing wire order without an intermediate JSON map.
+#[derive(Serialize)]
+struct History {
+    loss: Value,
+    metrics: Vec<Value>,
+    ping: Vec<Value>,
+    probe_meta: serde_json::Map<String, Value>,
+    probes: serde_json::Map<String, Value>,
+    step: i64,
 }
 
 pub async fn metrics(
@@ -797,30 +798,23 @@ pub async fn metrics(
     history_query(viewer.is_none(), move |now| {
         let hours = window.hours.clamp(1, app.db.retention_days() * 24);
         let span = compute_span(hours, window.points, now);
-        let include_metrics = window.series.as_deref().is_none_or(|s| s == "metrics");
-        let include_ping = window.series.as_deref().is_none_or(|s| s == "ping");
+        let series = window.series.as_deref();
+        let include_ping = matches!(series, None | Some("ping"));
         let (probes, probe_meta) = if include_ping {
-            (
-                app.db.ping_task_names(id).unwrap_or_else(|_| json!({})),
-                app.db.ping_task_meta(id).unwrap_or_else(|_| json!({})),
-            )
+            app.db.ping_labels(id).unwrap_or_default()
         } else {
-            (json!({}), json!({}))
+            Default::default()
         };
-        let metrics = if include_metrics { app.db.metrics(id, span)? } else { Vec::new() };
+        let metrics = match series {
+            None | Some("metrics") => app.db.metrics(id, span)?,
+            _ => Vec::new(),
+        };
         let (ping, loss) = if include_ping {
             app.db.ping_records(id, span)?
         } else {
             (Vec::new(), json!({}))
         };
-        Ok(Value::Object([
-            ("metrics".into(), Value::Array(metrics)),
-            ("ping".into(), Value::Array(ping)),
-            ("probes".into(), probes),
-            ("probe_meta".into(), probe_meta),
-            ("loss".into(), loss),
-            ("step".into(), span.step.into()),
-        ].into_iter().collect()))
+        Ok(History { loss, metrics, ping, probe_meta, probes, step: span.step })
     })
     .await
 }
@@ -1030,6 +1024,13 @@ mod tests {
 
     #[test]
     fn metrics_preserve_admin_order_and_public_hardware_filter() {
+        let required: Vec<_> = report_contract()
+            .filter_map(|(name, required)| required.then_some(name))
+            .collect();
+        assert_eq!(required, [
+            "cpu", "disk_total", "disk_used", "load", "mem_total", "mem_used", "net_rx",
+            "net_tx", "procs", "swap_total", "swap_used", "tcp", "udp", "uptime",
+        ]);
         let report = serde_json::from_value(json!({
             "iface": "eth1", "containers_running": 2, "ssh_status": "file"
         })).unwrap();
@@ -1074,5 +1075,9 @@ mod tests {
         assert!(!Arc::ptr_eq(&first_diag, &diag(15)));
         assert!(Arc::ptr_eq(&first_sla, &sla(59)));
         assert!(!Arc::ptr_eq(&first_sla, &sla(60)));
+        let (uptime, probes) = (sla(61), diag(61));
+        invalidate_snapshot(&app);
+        assert!(!Arc::ptr_eq(&uptime, &sla(61)));
+        assert!(!Arc::ptr_eq(&probes, &diag(61)));
     }
 }

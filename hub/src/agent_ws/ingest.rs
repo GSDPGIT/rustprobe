@@ -27,8 +27,6 @@ use super::{
 };
 use crate::{auth::node_ip, db::Db, App, Shared};
 
-pub(crate) const INJECTED: [&str; 4] = ["total_rx", "total_tx", "month_rx", "month_tx"];
-
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
 const REPORT_MIN_GAP: Duration = Duration::from_millis(500);
@@ -36,12 +34,6 @@ const HELLO_MIN_GAP: Duration = Duration::from_secs(30);
 const PROBE_WINDOW: Duration = Duration::from_secs(Db::MIN_PROBE_INTERVAL as u64);
 const PROBE_CAP: u32 = 2 * Db::MAX_PROBES_PER_NODE as u32;
 const CONFIG_DIRTY_SIGNAL: &str = "node_config_changed";
-
-const OPTIONAL_FIELDS: [&str; 21] = [
-    "containers", "containers_running", "containers_total", "cpu_iowait", "cpu_steal",
-    "disk_read", "disk_write", "disks", "gpus", "mem_cached", "oom_kills", "pve",
-    "routes", "services", "smart", "ssh_failed", "ssh_status", "temp", "unlocks", "ups", "zfs",
-];
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -643,18 +635,14 @@ fn persist_facts(app: &App, node_id: i64, conn_ip: &str, facts: &Value) -> Resul
     Ok(app.db.save_facts(node_id, facts, conn_ip, &src)?.then_some(src))
 }
 
-fn contract_fields() -> impl Iterator<Item = &'static str> {
-    ["boot_id", "net_rx_total", "net_tx_total"].into_iter().chain(
-        crate::api::PUBLIC_METRICS
-            .iter()
-            .copied()
-            .filter(|k| !INJECTED.contains(k)),
-    )
+fn contract_fields() -> impl Iterator<Item = (&'static str, bool)> {
+    let internal = [("boot_id", true), ("net_rx_total", true), ("net_tx_total", true)];
+    internal.into_iter().chain(crate::api::report_contract())
 }
 
 fn verify_contract(node_id: i64, rep: &Report) {
-    let absent: Vec<&str> = contract_fields()
-        .filter(|k| !OPTIONAL_FIELDS.contains(k) && !rep.carries(k))
+    let absent: Vec<_> = contract_fields()
+        .filter_map(|(key, required)| (required && !rep.carries(key)).then_some(key))
         .collect();
     if !absent.is_empty() {
         // E2E smoke test asserts against the "reports without" substring.
@@ -778,11 +766,12 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     let ssh_ip = rep.ssh_alert_ip.take().unwrap_or_default();
 
     rep.check_numbers()?;
-    let counter = |key| rep.figure(key).and_then(Number::as_i64);
-    let totals = counter("net_rx_total").zip(counter("net_tx_total"));
+    let rx = rep.net_rx_total().and_then(Number::as_i64);
+    let tx = rep.net_tx_total().and_then(Number::as_i64);
+    let totals = rx.zip(tx);
     let span_info = rep.boot_id_str().zip(totals);
     if let Some((boot, counters)) = span_info {
-        let uptime = counter("uptime").filter(|seconds| *seconds > 0);
+        let uptime = rep.uptime().and_then(Number::as_i64).filter(|seconds| *seconds > 0);
         let booted_at = uptime.map(|seconds| arrival.at.timestamp() - seconds);
         record_reading(app, node_id, boot, counters, arrival, booted_at)?;
     }
@@ -1196,7 +1185,7 @@ mod tests {
         assert_eq!(rx_total(&app, id), i64::MAX);
 
         // Contract check matches Report numeric fields
-        let fields: Vec<&str> = contract_fields().collect();
+        let fields: Vec<_> = contract_fields().map(|(key, _)| key).collect();
         for req in ["uptime", "mem_total", "swap_total", "disk_total", "boot_id", "net_rx_total"] {
             assert!(fields.contains(&req));
         }

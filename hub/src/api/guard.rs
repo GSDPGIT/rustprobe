@@ -1,7 +1,6 @@
 //! Request guards, RBAC extractors, origin enforcement, and response builders.
 
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Request};
@@ -327,20 +326,6 @@ pub(crate) fn check_provisioning(app: &App, headers: &HeaderMap) -> Result<(), &
         return Err(PROVISIONING_REFUSED);
     }
     Ok(())
-}
-
-pub(crate) fn lock_sync<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(err)) => err.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let acquire = || mutex.lock().unwrap_or_else(|e| e.into_inner());
-            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
-                _ => acquire(),
-            }
-        }
-    }
 }
 
 pub(crate) fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
