@@ -4,22 +4,15 @@
 //! DNSPod, Aliyun DNS (RFC 3986 + HMAC-SHA1 RPC signature), or custom HTTPS
 //! Webhooks whenever an agent connects or changes exit/interface IP.
 
+use crate::api::endpoint::*;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::{
-    extract::Path,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
-use chrono::Utc;
 use ring::hmac;
-use serde::Deserialize;
 
 use crate::api::{reply, answer, err, App, BodyResult, Shared};
 use crate::auth::Admin;

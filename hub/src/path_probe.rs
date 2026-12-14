@@ -1,21 +1,16 @@
 //! One-shot telemetry for explicitly configured path-capable agents.
 
+use crate::api::endpoint::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::api::{answer, fail, Admin, BodyResult};
 use crate::db::lock;
-use crate::App;
 
 const MAX_HOPS: usize = 4;
 const MAX_TARGETS: usize = 14;
@@ -460,18 +455,15 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::agent_ws::Agent;
-    use crate::db::{Db, Node};
+    use crate::db::Db;
     use crate::Shared;
 
     fn app() -> Shared {
-        Arc::new(App::for_test(Db::open(":memory:").unwrap()))
+        Arc::new(App::for_test(Db::memory()))
     }
 
     fn attach(app: &App, alias: &str, session: u64, download: bool) -> (Peer, mpsc::Receiver<String>) {
-        let id = app
-            .db
-            .create_node(&Node { name: alias.to_owned(), ..Node::default() }, &format!("token-{session}"))
-            .unwrap();
+        let id = app.db.seed_node(alias, false, &format!("token-{session}"));
         let (tx, _) = mpsc::channel(1);
         let (cmd_tx, rx) = mpsc::channel(2);
         app.agents.write().unwrap().insert(id, Agent::with_cmd(session, tx, cmd_tx));

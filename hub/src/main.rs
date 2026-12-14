@@ -67,6 +67,16 @@ pub struct App {
 }
 
 impl App {
+    // Queue SQLite work outside async workers and keep the owner alive until
+    // the job completes. A task failure follows the same path as a DB error.
+    pub(crate) async fn db_task<T: Send + 'static>(
+        self: &Shared,
+        work: impl FnOnce(&Db) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let owner = self.clone();
+        tokio::task::spawn_blocking(move || work(&owner.db)).await?
+    }
+
     pub(crate) fn agents(&self) -> std::sync::RwLockReadGuard<'_, HashMap<i64, Agent>> {
         self.agents.read().unwrap_or_else(|poison| poison.into_inner())
     }

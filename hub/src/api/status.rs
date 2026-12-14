@@ -1,18 +1,10 @@
 //! Public status pages, custom-domain resolution, RSS feeds, incidents, and webhook subscribers.
 
+use crate::api::endpoint::*;
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::OnceLock;
 
-use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use chrono::DateTime;
 
 use super::reply;
 use super::guard::{
@@ -22,7 +14,6 @@ use super::guard::{
 use super::views::export_fleet;
 use crate::auth::client_ip;
 use crate::db::{IncidentInput, IncidentRow, StatusPageInput};
-use crate::{App, Shared};
 
 fn is_valid_slug(slug: &str) -> bool {
     let raw = slug.as_bytes();
@@ -90,7 +81,7 @@ fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<i6
     Ok(Some(ids))
 }
 
-pub async fn public_incidents(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     let authed_same_origin = !is_foreign_origin(&headers) && ViewerUser::from_headers(&app, &headers).is_some();
     if !authed_same_origin && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
@@ -215,7 +206,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
     }))
 }
 
-pub async fn status_page_by_host(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn status_page_by_host((State(app), headers): SiteRequest) -> Response {
     let raw = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let (host, _) = parse_host_port(raw);
     let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -230,8 +221,7 @@ pub async fn status_page_by_host(State(app): State<Shared>, headers: HeaderMap) 
 }
 
 pub async fn status_page_rss(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Path(raw_slug): Path<String>,
 ) -> Response {
     let slug = raw_slug.trim().to_ascii_lowercase();
@@ -556,9 +546,7 @@ pub async fn subscribe_status_page_preflight() -> Response {
 }
 
 pub async fn subscribe_status_page(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     Path(raw_slug): Path<String>,
     body: super::BodyResult<StatusSubscribeBody>,
 ) -> Response {

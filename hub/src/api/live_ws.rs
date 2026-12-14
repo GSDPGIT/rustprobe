@@ -1,5 +1,6 @@
 //! Live browser WebSocket streaming (full snapshot and incremental delta protocol).
 
+use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
     io::Write,
@@ -7,13 +8,8 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
-use chrono::Utc;
-use serde::{ser::SerializeMap, Deserialize, Serialize};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use serde::ser::SerializeMap;
 use serde_json::value::RawValue;
 
 use super::{
@@ -23,7 +19,9 @@ use super::{
         with_visible_nodes, write_snapshot, FleetRows, NodeView, SNAPSHOT_GEN, SNAPSHOT_TTL_MS,
     },
 };
-use crate::{agent_ws, auth::current_session, db::{self, IncidentRow, SessionMeta}, App, Shared};
+use crate::agent_ws;
+use crate::auth::current_session;
+use crate::db::{self, IncidentRow, SessionMeta};
 
 pub const SOCKET_BUFFER: usize = 4 * 1024;
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -107,8 +105,7 @@ fn resolve_audience(app: &App, session: Option<&str>) -> Option<Audience> {
 }
 
 pub async fn live_ws(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Query(query): Query<Stream>,
     upgrade: WebSocketUpgrade,
 ) -> Response {

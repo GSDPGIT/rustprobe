@@ -1,13 +1,7 @@
 //! Panel sessions and hub-wide settings read/write endpoints.
 
+use crate::api::endpoint::*;
 use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, Path};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use chrono::Utc;
-use serde_json::{json, Value};
 
 use super::guard::{bad, decode_ed25519_pubkey, fail, Admin};
 use super::nodes::{register_left, unresolved_zones, zone_missing_or};
@@ -16,7 +10,6 @@ use crate::auth::{
 };
 use crate::db;
 use crate::calendar_zone::Zone;
-use crate::App;
 
 const PUBLIC_SETTING_KEYS: &[&str] = &[
     "site_name",

@@ -1,18 +1,11 @@
 //! RFC 6238 TOTP two-factor authentication (HMAC-SHA1, 6 digits, 30s period)
 //! with single-use recovery codes and replay prevention.
 
+use crate::api::endpoint::*;
 use anyhow::Result;
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::Utc;
-use serde::Deserialize;
 
 use super::session::{constant_eq, percent_encode, sha256};
 use crate::api::{reply, answer, fail, Admin};
-use crate::App;
 
 pub const TOTP_SECRET: &str = "totp_secret";
 pub const TOTP_RECOVERY: &str = "totp_recovery_hashes";
@@ -235,7 +228,7 @@ mod tests {
             assert!(verify_totp_step(seed, &s, ts + 90, None).is_none());
         }
 
-        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        let app = App::for_test(crate::db::Db::memory());
         app.db.set(TOTP_RECOVERY, &sha256("ABCD2345")).unwrap();
         assert!(consume_recovery_code(&app, "abcd-2345").unwrap());
         assert!(!consume_recovery_code(&app, "abcd-2345").unwrap());

@@ -1,12 +1,11 @@
 //! Storage statistics, online `VACUUM INTO` export, compaction, validation, and atomic restore.
 
+use super::sql::*;
 use std::fs::OpenOptions;
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use chrono::Utc;
-use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use anyhow::Context;
+use serde_json::Map;
 use tracing::{info, warn};
 
 use super::schema::{
@@ -14,7 +13,7 @@ use super::schema::{
     initialize, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
-use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only, Db};
+use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only};
 use crate::crypto::Keyring;
 
 impl Db {
@@ -183,7 +182,6 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Node;
 
     #[test]
     fn offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup() -> Result<()> {
@@ -206,11 +204,11 @@ mod tests {
         let live_path = dir.0.join("live.db");
         let snap_path = dir.0.join("snap.db");
         let db = Db::open(live_path.to_str().unwrap()).unwrap();
-        let n1 = db.create_node(&Node { name: "alpha".into(), ..Default::default() }, "tok-a").unwrap();
+        let n1 = db.seed_node("alpha", false, "tok-a");
         db.backup_into(snap_path.to_str().unwrap()).unwrap();
 
         // Advance ID mark after snapshot.
-        let n2 = db.create_node(&Node { name: "beta".into(), ..Default::default() }, "tok-b").unwrap();
+        let n2 = db.seed_node("beta", false, "tok-b");
         assert!(n2 > n1);
 
         db.check_backup(snap_path.to_str().unwrap()).unwrap();
@@ -220,7 +218,7 @@ mod tests {
         assert_eq!(nodes[0].name, "alpha");
 
         // Next allocated ID must still exceed n2.
-        let n3 = db.create_node(&Node { name: "gamma".into(), ..Default::default() }, "tok-c").unwrap();
+        let n3 = db.seed_node("gamma", false, "tok-c");
         assert!(n3 > n2);
     }
 

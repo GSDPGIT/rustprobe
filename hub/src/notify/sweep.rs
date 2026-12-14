@@ -1023,7 +1023,7 @@ mod tests {
     };
 
     fn test_app() -> App {
-        App::for_test(Db::open(":memory:").unwrap())
+        App::for_test(Db::memory())
     }
 
     fn mk_node(app: &App, name: &str, notify: bool, seen: i64) -> i64 {

@@ -1,21 +1,20 @@
 //! Signed installer delivery, GitHub proxy routing, SSRF redirect guard, and metered agent binary relay.
 
+use crate::api::endpoint::*;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderName, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderName;
 use base64::Engine;
 use futures_core::Stream;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::{agent_ws, api, egress, App, Shared};
+use crate::{agent_ws, api, egress};
 
 pub const AGENT_REPO: &str = "GSDPGIT/rustprobe";
 pub const HUB_REPO: &str = "GSDPGIT/rustprobe";
@@ -412,7 +411,7 @@ mod tests {
 
     #[test]
     fn proxy_and_redirect_policy_enforce_public_https() {
-        let app = App::for_test(Db::open(":memory:").unwrap());
+        let app = App::for_test(Db::memory());
         let asset = asset_for_arch("x86_64").unwrap();
         let direct = latest_asset_url(&app, asset);
         assert!(direct.starts_with("https://github.com/GSDPGIT/rustprobe/releases/"));

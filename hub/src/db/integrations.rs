@@ -1,20 +1,15 @@
 //! External domain watches, passive push checks with history downsampling, and native DDNS bindings.
 
+use super::sql::*;
 use std::collections::HashSet;
 
-use anyhow::Result;
-use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::{json, Value};
-
-use super::{read_optional, read_rows};
 use super::models::{
     map_ddns_rule_row, map_push_check_row, push_sample_stats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
     PushCheckInput, PushCheckRow, SessionMeta,
 };
 use super::schema::{next_id, sha256_hex};
-use super::{reported_text, Db};
+use super::reported_text;
 
 const PUSH_CHECK_SELECT: &str = "id, name, token_enc, group_name, interval_secs, grace_secs, \
     last_push_at, last_status, last_ping_ms, last_msg, down_since, notify, created_at, \
@@ -187,39 +182,37 @@ impl Db {
             return Ok(None);
         }
         let want = sha256_hex(token);
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let found: Option<(PushCheckRow, String)> = tx
-            .prepare_cached(&format!(
-                "SELECT {PUSH_CHECK_SELECT}, token_hash FROM push_check WHERE token_hash = ?1"
-            ))?
-            .query_row([&want], |r| {
-                let row = map_push_check_row(r, &self.keyring, false)?;
-                Ok((row, r.get(18)?))
-            })
-            .optional()?;
-        let Some((mut row, stored_hash)) = found else {
-            return Ok(None);
-        };
-        if !crate::auth::constant_eq(stored_hash.as_bytes(), want.as_bytes()) {
-            return Ok(None);
-        }
+        self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
+            let found: Option<(PushCheckRow, String)> = tx
+                .prepare_cached(&format!(
+                    "SELECT {PUSH_CHECK_SELECT}, token_hash FROM push_check WHERE token_hash = ?1"
+                ))?
+                .query_row([&want], |r| {
+                    let row = map_push_check_row(r, &self.keyring, false)?;
+                    Ok((row, r.get(18)?))
+                })
+                .optional()?;
+            let Some((mut row, stored_hash)) = found else {
+                return Ok(None);
+            };
+            if !crate::auth::constant_eq(stored_hash.as_bytes(), want.as_bytes()) {
+                return Ok(None);
+            }
 
-        row.node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(n) if n.eq_ignore_ascii_case("none") || n == "-" => None,
-            Some(n) => tx
-                .prepare_cached("SELECT id FROM node WHERE lower(name) = lower(?1) ORDER BY id ASC LIMIT 1")?
-                .query_row([n], |r| r.get(0))
-                .optional()?
-                .or(row.node_id),
-            None => row.node_id,
-        };
-        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
-            row.name = reported_text(t, 80);
-        }
-        let update = Self::record_push_sample(&tx, row, status, latency, msg, now)?;
-        tx.commit()?;
-        Ok(Some(update))
+            row.node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(n) if n.eq_ignore_ascii_case("none") || n == "-" => None,
+                Some(n) => tx
+                    .prepare_cached("SELECT id FROM node WHERE lower(name) = lower(?1) ORDER BY id ASC LIMIT 1")?
+                    .query_row([n], |r| r.get(0))
+                    .optional()?
+                    .or(row.node_id),
+                None => row.node_id,
+            };
+            if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+                row.name = reported_text(t, 80);
+            }
+            Self::record_push_sample(tx, row, status, latency, msg, now).map(Some)
+        })
     }
 
     pub(super) fn record_push_sample(
@@ -286,62 +279,62 @@ impl Db {
         full: bool,
         allowed_groups: Option<&SessionMeta>,
     ) -> Result<Vec<Value>> {
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let public_nodes: HashSet<i64> = if full {
-            HashSet::new()
-        } else {
-            conn.prepare_cached("SELECT id FROM node WHERE public != 0")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let checks: Vec<PushCheckRow> = conn
-            .prepare_cached(&format!(
-                "SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE public != 0 ORDER BY id"
-            ))?
-            .query_map([], |r| map_push_check_row(r, &self.keyring, false))?
-            .collect::<rusqlite::Result<_>>()?;
+        self.snapshot(|conn| {
+            let public_nodes: HashSet<i64> = if full {
+                HashSet::new()
+            } else {
+                conn.prepare_cached("SELECT id FROM node WHERE public != 0")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let checks: Vec<PushCheckRow> = conn
+                .prepare_cached(&format!(
+                    "SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE public != 0 ORDER BY id"
+                ))?
+                .query_map([], |r| map_push_check_row(r, &self.keyring, false))?
+                .collect::<rusqlite::Result<_>>()?;
 
-        let mut recent_q = conn.prepare_cached(
-            "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE check_id = ?1 ORDER BY ts DESC LIMIT 60",
-        )?;
-        let mut hour_q = conn.prepare_cached(
-            "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 3600",
-        )?;
-        let since_1h = now.saturating_sub(3_600);
+            let mut recent_q = conn.prepare_cached(
+                "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE check_id = ?1 ORDER BY ts DESC LIMIT 60",
+            )?;
+            let mut hour_q = conn.prepare_cached(
+                "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 3600",
+            )?;
+            let since_1h = now.saturating_sub(3_600);
 
-        let mut out = Vec::new();
-        for m in checks {
-            if allowed_groups.is_some_and(|meta| !meta.allows_group(&m.group_name)) {
-                continue;
+            let mut out = Vec::new();
+            for m in checks {
+                if allowed_groups.is_some_and(|meta| !meta.allows_group(&m.group_name)) {
+                    continue;
+                }
+                let mut recent: Vec<(i64, bool, Option<i64>, String)> = recent_q
+                    .query_map([m.id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                recent.reverse();
+
+                let hour_pts: Vec<(bool, Option<i64>)> = hour_q
+                    .query_map(params![m.id, since_1h], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let (fail_rate_1h, avg_ms_1h, p99_ms_1h, _, _) = push_sample_stats(&hour_pts);
+                let stale = m.last_push_at > 0
+                    && now.saturating_sub(m.last_push_at) > m.interval_secs.saturating_add(m.grace_secs);
+                let visible_node_id = m.node_id.filter(|nid| full || public_nodes.contains(nid));
+                let samples: Vec<Value> = recent
+                    .into_iter()
+                    .map(|(ts, ok, ping_ms, msg)| json!({ "ts": ts, "ok": ok, "ping_ms": ping_ms, "msg": msg }))
+                    .collect();
+
+                out.push(json!({
+                    "id": m.id, "name": m.name, "group_name": m.group_name, "node_id": visible_node_id,
+                    "chain": m.chain, "interval_secs": m.interval_secs, "grace_secs": m.grace_secs,
+                    "last_push_at": m.last_push_at, "last_status": m.last_status, "last_ping_ms": m.last_ping_ms,
+                    "last_msg": m.last_msg, "down_since": m.down_since, "fail_streak": m.fail_streak,
+                    "alert_after": m.alert_after, "stale": stale, "fail_rate_1h": fail_rate_1h,
+                    "avg_ms_1h": avg_ms_1h, "p99_ms_1h": p99_ms_1h, "samples": samples,
+                }));
             }
-            let mut recent: Vec<(i64, bool, Option<i64>, String)> = recent_q
-                .query_map([m.id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            recent.reverse();
-
-            let hour_pts: Vec<(bool, Option<i64>)> = hour_q
-                .query_map(params![m.id, since_1h], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let (fail_rate_1h, avg_ms_1h, p99_ms_1h, _, _) = push_sample_stats(&hour_pts);
-            let stale = m.last_push_at > 0
-                && now.saturating_sub(m.last_push_at) > m.interval_secs.saturating_add(m.grace_secs);
-            let visible_node_id = m.node_id.filter(|nid| full || public_nodes.contains(nid));
-            let samples: Vec<Value> = recent
-                .into_iter()
-                .map(|(ts, ok, ping_ms, msg)| json!({ "ts": ts, "ok": ok, "ping_ms": ping_ms, "msg": msg }))
-                .collect();
-
-            out.push(json!({
-                "id": m.id, "name": m.name, "group_name": m.group_name, "node_id": visible_node_id,
-                "chain": m.chain, "interval_secs": m.interval_secs, "grace_secs": m.grace_secs,
-                "last_push_at": m.last_push_at, "last_status": m.last_status, "last_ping_ms": m.last_ping_ms,
-                "last_msg": m.last_msg, "down_since": m.down_since, "fail_streak": m.fail_streak,
-                "alert_after": m.alert_after, "stale": stale, "fail_rate_1h": fail_rate_1h,
-                "avg_ms_1h": avg_ms_1h, "p99_ms_1h": p99_ms_1h, "samples": samples,
-            }));
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn push_check_history(
@@ -568,13 +561,12 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Node;
 
     #[test]
     fn push_check_rebinds_nodes_tracks_streak_and_computes_history_stats() {
-        let db = Db::open(":memory:").unwrap();
-        let a = db.create_node(&Node { name: "PO0-HK".into(), public: true, ..Default::default() }, "t-a").unwrap();
-        let b = db.create_node(&Node { name: "PO0-JP".into(), public: true, ..Default::default() }, "t-b").unwrap();
+        let db = Db::memory();
+        let a = db.seed_node("PO0-HK", true, "t-a");
+        let b = db.seed_node("PO0-JP", true, "t-b");
         let (pm_id, tok) = db
             .create_push_check(&PushCheckInput {
                 name: "Home->Exit".into(),

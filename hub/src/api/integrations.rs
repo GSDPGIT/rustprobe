@@ -1,18 +1,10 @@
 //! Dynamic SVG badges, scoped API keys, Prometheus export, fleet/widget APIs, and signed remote ops.
 
+use crate::api::endpoint::*;
 use std::time::Duration;
 
-use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
 use base64::Engine;
-use chrono::Utc;
 use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use super::reply;
 use super::guard::{
@@ -24,7 +16,6 @@ use super::views::{cached_sla, export_fleet, with_visible_nodes};
 use crate::agent_ws;
 use crate::auth::authed;
 use crate::db::{self, Traffic};
-use crate::{App, Shared};
 
 // ---- SVG Status Badges ----
 
@@ -197,7 +188,7 @@ pub async fn badge_node(
     let now = Utc::now();
     let hub_zone = app.db.hub_zone();
     let sla_val = cached_sla(&app, now, &hub_zone).get(&id).and_then(|s| s.0);
-    let cc = if node.country_pin.is_empty() { &node.country } else { &node.country_pin };
+    let cc = node.region();
     let default_lbl = if cc.is_empty() {
         node.name.clone()
     } else {
@@ -348,7 +339,7 @@ const PROM_HEADERS: &[(&str, &str, &str)] = &[
     ("rustprobe_domain_cert_days_remaining", "Remaining TLS certificate validity in days.", "gauge"),
 ];
 
-pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "metrics") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 API Key (metrics) 或管理员登录");
     }
@@ -375,7 +366,7 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
         let agents = app.agents();
         let zero = Traffic::default();
         for node in &nodes {
-            let cc = if node.country_pin.is_empty() { &node.country } else { &node.country_pin };
+            let cc = node.region();
             let lbl = format!(
                 "id=\"{}\",name=\"{}\",group=\"{}\",country=\"{}\"",
                 node.id,
@@ -478,7 +469,7 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
         .into_response()
 }
 
-pub async fn fleet_overview(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "read") {
         return with_public_cors(answer(
             StatusCode::UNAUTHORIZED,
@@ -520,7 +511,7 @@ pub async fn fleet_overview(State(app): State<Shared>, headers: HeaderMap) -> Re
     ))
 }
 
-pub async fn widget_overview(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "widget") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 widget API Key 或管理员登录");
     }

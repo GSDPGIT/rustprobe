@@ -1,18 +1,13 @@
 //! Stateless, read-only MCP HTTP endpoint.
 
+use crate::api::endpoint::*;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::agent_ws::Report;
 use crate::db::Node;
-use crate::{App, Shared};
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL_VERSION];
@@ -36,7 +31,7 @@ impl Config {
     }
 }
 
-pub async fn handle(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response {
     if !app.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -289,7 +284,7 @@ fn list_nodes(app: &App) -> Result<Value, String> {
                 json!({
                     "id": node.id,
                     "name": node.name,
-                    "region": region(node),
+                    "region": node.region(),
                     "online": agent.is_some(),
                     "cpu": figure(report, "cpu"),
                     "mem": {"used": figure(report, "mem_used"), "total": figure(report, "mem_total").as_i64().unwrap_or(node.mem_total)},
@@ -319,7 +314,7 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
     Ok(json!({
         "id": node.id,
         "name": node.name,
-        "region": region(&node),
+        "region": node.region(),
         "online": agent.is_some(),
         "hardware": {
             "os": node.os,
@@ -372,7 +367,7 @@ fn get_unlock_status(app: &App) -> Result<Value, String> {
                 json!({
                     "node_id": node.id,
                     "name": node.name,
-                    "region": region(node),
+                    "region": node.region(),
                     "ip_origin": ip_origin(node),
                     "unlocks": unlocks,
                 })
@@ -381,16 +376,8 @@ fn get_unlock_status(app: &App) -> Result<Value, String> {
     ))
 }
 
-fn region(node: &Node) -> &str {
-    if node.country_pin.is_empty() {
-        &node.country
-    } else {
-        &node.country_pin
-    }
-}
-
 fn ip_origin(node: &Node) -> Value {
-    let country = region(node).to_ascii_uppercase();
+    let country = node.region().to_ascii_uppercase();
     let rir_country = node.ip_rir_country.trim().to_ascii_uppercase();
     let kind = if country == "CN" {
         "domestic"
@@ -421,7 +408,7 @@ mod tests {
     const TOKEN: &str = "mcp-test-token";
 
     fn app(enabled: bool) -> Shared {
-        let mut app = crate::App::for_test(crate::db::Db::open(":memory:").unwrap());
+        let mut app = crate::App::for_test(crate::db::Db::memory());
         app.mcp = Config { enabled, token_hash: Some(Sha256::digest(TOKEN.as_bytes()).into()) };
         std::sync::Arc::new(app)
     }
@@ -599,10 +586,7 @@ mod tests {
     #[tokio::test]
     async fn tools_call_returns_node_data_without_credentials_or_addresses() {
         let app = app(true);
-        let id = app
-            .db
-            .create_node(&Node { name: "fixture-node".into(), ..Default::default() }, "private-node-token")
-            .unwrap();
+        let id = app.db.seed_node("fixture-node", false, "private-node-token");
         app.db
             .update_node(id, &crate::db::NodePatch { country_pin: Some("JP".into()), ..Default::default() })
             .unwrap();
@@ -623,10 +607,7 @@ mod tests {
     #[tokio::test]
     async fn tools_call_supports_fleet_ping_unlock_and_bounded_alert_queries() {
         let app = app(true);
-        let id = app
-            .db
-            .create_node(&Node { name: "fixture-node".into(), ..Default::default() }, "private-node-token")
-            .unwrap();
+        let id = app.db.seed_node("fixture-node", false, "private-node-token");
         app.db
             .update_node(id, &crate::db::NodePatch { country_pin: Some("JP".into()), ..Default::default() })
             .unwrap();

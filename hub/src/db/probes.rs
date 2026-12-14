@@ -1,15 +1,14 @@
 //! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, and blockage diagnosis.
 
+use super::sql::*;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
-use rusqlite::{params, OptionalExtension, Transaction};
-use serde_json::{json, Map, Value};
+use serde_json::Map;
 
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::rolled_watermark;
-use super::{let_waiters_in, read_optional, read_rows, Db, DETAIL_DAYS, PING_HOURS, PING_ROWS};
+use super::{let_waiters_in, DETAIL_DAYS, PING_HOURS, PING_ROWS};
 
 pub(super) struct ProbeSample { pub answered: i64, pub lost: i64, pub median: Option<i64>, pub lo: Option<i64>, pub hi: Option<i64> }
 
@@ -253,7 +252,7 @@ impl Db {
     }
 
     pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
-        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+        self.write(TransactionBehavior::Deferred, |tx| {
             if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
                 return Ok(false);
             }
@@ -264,7 +263,7 @@ impl Db {
     }
 
     pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
-        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+        self.write(TransactionBehavior::Deferred, |tx| {
             let require = |sql, ids: &[i64], message: &str| -> Result<()> {
                 let mut query = tx.prepare_cached(sql)?;
                 for &id in ids {
@@ -621,46 +620,46 @@ impl Db {
     ) -> Result<()> {
         let low = minimum.clamp(60, 1_800);
         let high = low.max(900);
-        let mut reader = self.reader();
-        let snapshot = reader.transaction()?;
-        let all;
-        let nodes = match selection {
-            Some(ids) => ids,
-            None => {
-                all = snapshot
-                    .prepare_cached("SELECT DISTINCT node_id FROM ping_node")?
-                    .query_map([], |r| r.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                &all
-            }
-        };
-        let mut query = snapshot.prepare_cached(
-            "SELECT t.id, t.name, t.kind = 'icmp', t.interval FROM ping_node pn
-             JOIN ping_task t ON t.id = pn.task_id WHERE pn.node_id = ?1 ORDER BY pn.task_id",
-        )?;
-        let mut tasks = Vec::new();
-        for &node in nodes {
-            let mut assignments = query.query([node])?;
-            while let Some(row) = assignments.next()? {
-                let interval = row.get::<_, i64>(3)?;
-                let window = interval.saturating_mul(3).clamp(low, high);
-                tasks.push(ProbeWindow {
-                    task: row.get(0)?,
-                    name: row.get(1)?,
-                    icmp: row.get(2)?,
-                    since: now.saturating_sub(window),
-                    samples: 0,
-                    losses: 0,
-                });
-            }
-            if !tasks.is_empty() {
-                ProbeWindow::count(&snapshot, node, &mut tasks)?;
-                for task in tasks.drain(..) {
-                    visit(node, task);
+        self.snapshot(|snapshot| {
+            let all;
+            let nodes = match selection {
+                Some(ids) => ids,
+                None => {
+                    all = snapshot
+                        .prepare_cached("SELECT DISTINCT node_id FROM ping_node")?
+                        .query_map([], |r| r.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    &all
+                }
+            };
+            let mut query = snapshot.prepare_cached(
+                "SELECT t.id, t.name, t.kind = 'icmp', t.interval FROM ping_node pn
+                 JOIN ping_task t ON t.id = pn.task_id WHERE pn.node_id = ?1 ORDER BY pn.task_id",
+            )?;
+            let mut tasks = Vec::new();
+            for &node in nodes {
+                let mut assignments = query.query([node])?;
+                while let Some(row) = assignments.next()? {
+                    let interval = row.get::<_, i64>(3)?;
+                    let window = interval.saturating_mul(3).clamp(low, high);
+                    tasks.push(ProbeWindow {
+                        task: row.get(0)?,
+                        name: row.get(1)?,
+                        icmp: row.get(2)?,
+                        since: now.saturating_sub(window),
+                        samples: 0,
+                        losses: 0,
+                    });
+                }
+                if !tasks.is_empty() {
+                    ProbeWindow::count(snapshot, node, &mut tasks)?;
+                    for task in tasks.drain(..) {
+                        visit(node, task);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn recent_ping_loss(&self, ids: &[i64], now: i64) -> Result<HashMap<i64, (String, f64)>> {
@@ -753,7 +752,7 @@ mod tests {
     #[test]
     fn loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows() {
         for tasks in [4, 25, 64] {
-            let db = Db::open(":memory:").unwrap();
+            let db = Db::memory();
             let src = db.create_node(&Node::default(), "test-node").unwrap();
             let add_task = |index: usize, kind: &str, interval| {
                 let task = PingTask::fixture(src, &format!("task-{index}"), "example.test", kind, interval);
@@ -794,9 +793,9 @@ mod tests {
 
     #[test]
     fn ping_relay_feeds_push_check_and_stays_hidden_from_matrix() {
-        let db = Db::open(":memory:").unwrap();
-        let src = db.create_node(&Node { name: "SRC".into(), public: true, ..Default::default() }, "t1").unwrap();
-        let dst = db.create_node(&Node { name: "DST".into(), public: true, ..Default::default() }, "t2").unwrap();
+        let db = Db::memory();
+        let src = db.seed_node("SRC", true, "t1");
+        let dst = db.seed_node("DST", true, "t2");
         let (pm_id, _) = db
             .create_push_check(&PushCheckInput {
                 name: "Relay".into(),
@@ -858,7 +857,7 @@ mod tests {
 
     #[test]
     fn explicit_batch_commit_reports_deferred_failure_once() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         db.execute_for_test(
             "PRAGMA foreign_keys = ON;
              CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);

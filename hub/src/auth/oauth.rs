@@ -1,17 +1,14 @@
 //! GitHub OAuth2 and generic OpenID Connect (PKCE + RS256 JWKS) single sign-on.
 
+use crate::api::endpoint::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Redirect, Response};
+use axum::response::Redirect;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::Utc;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -22,7 +19,7 @@ use super::session::{
     with_cookies, Throttle,
 };
 use crate::api::answer;
-use crate::{App, Shared, Shown};
+use crate::Shown;
 
 pub const GITHUB_IDS: &str = "github_user_ids";
 
@@ -80,7 +77,7 @@ pub fn github_enabled(app: &App) -> bool {
             .any(|item| github_id(item).is_some() || bound_id(&bindings, item).is_some())
 }
 
-pub async fn github_start(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn github_start((State(app), headers): SiteRequest) -> Response {
     if !github_enabled(&app) {
         return answer(
             StatusCode::PRECONDITION_FAILED,
@@ -202,9 +199,7 @@ async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<(String, Str
 }
 
 pub async fn github_callback(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     Query(q): Query<Callback>,
 ) -> Response {
     if let Some(err_code) = &q.error {
@@ -399,9 +394,7 @@ fn redirect_oidc_failure(app: &App, headers: &HeaderMap, err: &anyhow::Error) ->
 }
 
 pub async fn oidc_start(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
 ) -> Response {
     static START_LIMIT: OnceLock<Throttle> = OnceLock::new();
     static START_GATE: Semaphore = Semaphore::const_new(4);
@@ -574,9 +567,7 @@ fn verify_id_token(
 }
 
 pub async fn oidc_callback(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     Query(q): Query<Callback>,
 ) -> Response {
     let outcome: Result<(String, String)> = async {
@@ -674,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn github_callback_guards_and_account_admission() {
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::open(":memory:").unwrap()));
+        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
         let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
 
         app.db.set("github_allowed_users", "Alice,bob,id:2121").unwrap();
@@ -687,7 +678,7 @@ mod tests {
 
         // Missing or mismatched OAuth state never issues session cookie
         let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
-        let res = github_callback(State(app.clone()), peer, HeaderMap::new(), Query(q)).await;
+        let res = github_callback((State(app.clone()), peer, HeaderMap::new()), Query(q)).await;
         assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
         let cookies: Vec<_> = res
             .headers()
@@ -702,7 +693,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, format!("{GH_STATE_COOKIE}=abc").parse().unwrap());
         let denied = Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
-        let res = github_callback(State(app), peer, h, Query(denied)).await;
+        let res = github_callback((State(app), peer, h), Query(denied)).await;
         let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
         assert!(res
             .headers()

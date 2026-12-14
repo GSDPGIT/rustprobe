@@ -3,6 +3,17 @@
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 
+// Shared storage vocabulary for domain queries. Keep individual models and
+// domain-specific operations explicit in the owning module.
+mod sql {
+    pub(super) use anyhow::Result;
+    pub(super) use chrono::Utc;
+    pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+    pub(super) use serde_json::{json, Value};
+
+    pub(super) use super::{read_optional, read_rows, Db};
+}
+
 use std::{
     collections::HashMap,
     sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Mutex, MutexGuard, RwLock, TryLockError},
@@ -284,6 +295,20 @@ fn read_optional<T>(
     Ok(statement.query_row(params, decode).optional()?)
 }
 
+#[cfg(test)]
+impl Db {
+    #[track_caller]
+    pub(crate) fn memory() -> Self {
+        Self::open(":memory:").expect("initialize isolated test database")
+    }
+
+    #[track_caller]
+    pub(crate) fn seed_node(&self, name: &str, public: bool, token: &str) -> i64 {
+        let node = Node { name: name.to_owned(), public, ..Node::default() };
+        self.create_node(&node, token).expect("insert fixture node")
+    }
+}
+
 impl Db {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -367,19 +392,36 @@ impl Db {
         })
     }
 
-    // The closure may return an error at any point; SQLite then rolls the
-    // entire change back. Leave conditional commits and cache publication to
-    // their callers, which must keep the writer guard until publication.
     fn write<T>(
         &self,
         mode: TransactionBehavior,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.commit_if(mode, |_| true, operation)
+    }
+
+    // A logical rejection may follow partial SQL changes. Drop the transaction
+    // without committing even on Ok if the domain outcome rejects the change.
+    // Operations publishing caches under the lock own their commit separately.
+    fn commit_if<T>(
+        &self,
+        mode: TransactionBehavior,
+        accepted: impl FnOnce(&T) -> bool,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut guard = self.conn();
         let transaction = guard.transaction_with_behavior(mode)?;
-        let value = operation(&transaction)?;
-        transaction.commit()?;
-        Ok(value)
+        let outcome = operation(&transaction)?;
+        if accepted(&outcome) {
+            transaction.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    fn snapshot<T>(&self, read: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut reader = self.reader();
+        let view = reader.transaction()?;
+        read(&view)
     }
 
     pub(crate) fn current(&self) -> MutexGuard<'_, Connection> {

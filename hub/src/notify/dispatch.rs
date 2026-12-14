@@ -1,20 +1,14 @@
 //! Async alert queue, multi-channel HTTP delivery with retries, incident fan-out,
 //! and test / log retry HTTP endpoints.
 
+use crate::api::endpoint::*;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::{
-    body::Bytes,
-    extract::Path,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::{TimeZone, Utc};
+use axum::body::Bytes;
+use chrono::TimeZone;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
-use serde_json::{json, Value};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
 
@@ -26,7 +20,6 @@ use super::sweep::build_fleet_digest;
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::AlertLogInput;
 use crate::calendar_zone::Zone;
-use crate::{App, Shared};
 
 pub const QUEUE: usize = 64;
 const MAX_ATTEMPTS: u32 = 3;

@@ -1,12 +1,7 @@
 //! Named notification channels and bounded alert delivery audit log storage.
 
-use anyhow::Result;
-use chrono::Utc;
-use rusqlite::{params, Row};
-
-use super::{read_optional, read_rows};
+use super::sql::*;
 use super::models::{AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
-use super::Db;
 use crate::crypto::Keyring;
 
 fn decode_notify_channel(row: &Row<'_>, keyring: &Keyring) -> rusqlite::Result<NotifyChannelRow> {

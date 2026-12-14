@@ -1,17 +1,13 @@
 //! Session management, password rotation, WebAuthn passkeys, scoped API keys, and RBAC sub-accounts.
 
+use super::sql::*;
 use std::sync::atomic::Ordering;
-
-use anyhow::Result;
-use chrono::Utc;
-use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 
 use super::models::{
     ApiKeyInfo, CreatedApiKey, PanelUserInput, PanelUserRecord, PanelUserRow, PasskeyInfo,
     PasskeyRecord, SessionMeta,
 };
 use super::schema::{is_encrypted_setting, next_id, setting, sha256_hex};
-use super::{read_optional, read_rows, Db};
 
 fn decode_session_meta(row: &Row<'_>) -> rusqlite::Result<SessionMeta> {
     Ok(SessionMeta { expires_at: row.get(0)?, user_id: row.get(1)?, username: row.get(2)?, role: row.get(3)?, allowed_groups: row.get(4)? })
@@ -77,7 +73,7 @@ impl Db {
         expected_name: &str,
         expected_hash: &str,
     ) -> Result<Option<SessionMeta>> {
-        self.write(rusqlite::TransactionBehavior::Immediate, |tx| {
+        self.write(TransactionBehavior::Immediate, |tx| {
             let inserted = tx.execute(
                 "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
                  SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
@@ -122,23 +118,22 @@ impl Db {
         public_key: &[u8],
         sign_count: i64,
     ) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let matched = tx.execute(
-            "UPDATE passkey SET sign_count = ?2, last_used = ?3
-             WHERE id = ?1 AND public_key = ?4 AND ((sign_count = 0 AND ?2 = 0) OR sign_count < ?2)",
-            params![id, sign_count, Utc::now().timestamp(), public_key],
-        )?;
-        if matched == 0 {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
-             VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
-            params![token_hash, expires_at, id.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(true)
+        self.commit_if(TransactionBehavior::Immediate, |&created| created, |tx| {
+            let matched = tx.execute(
+                "UPDATE passkey SET sign_count = ?2, last_used = ?3
+                 WHERE id = ?1 AND public_key = ?4 AND ((sign_count = 0 AND ?2 = 0) OR sign_count < ?2)",
+                params![id, sign_count, Utc::now().timestamp(), public_key],
+            )?;
+            if matched == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
+                 VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
+                params![token_hash, expires_at, id.to_string()],
+            )?;
+            Ok(true)
+        })
     }
 
     pub fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
@@ -359,31 +354,30 @@ impl Db {
         let norm = input.username.trim().to_ascii_lowercase();
         let rotating_pw = input.password_hash.is_some();
         let pw_hash = input.password_hash.as_deref().unwrap_or("");
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let changed = tx
-            .execute(
-                "UPDATE panel_user
-                 SET username = ?2,
-                     password_hash = CASE WHEN ?3 THEN ?4 ELSE password_hash END,
-                     role = ?5, allowed_groups = ?6
-                 WHERE id = ?1",
-                params![id, norm, rotating_pw, pw_hash, input.role, input.allowed_groups],
-            )
-            .map_err(super::constraint("该用户名已存在"))?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        if rotating_pw {
-            tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
-        } else {
-            tx.execute(
-                "UPDATE session SET username = ?2, role = ?3, allowed_groups = ?4 WHERE user_id = ?1",
-                params![id, norm, input.role, input.allowed_groups],
-            )?;
-        }
-        tx.commit()?;
-        Ok(true)
+        self.commit_if(TransactionBehavior::Deferred, |&changed| changed, |tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE panel_user
+                     SET username = ?2,
+                         password_hash = CASE WHEN ?3 THEN ?4 ELSE password_hash END,
+                         role = ?5, allowed_groups = ?6
+                     WHERE id = ?1",
+                    params![id, norm, rotating_pw, pw_hash, input.role, input.allowed_groups],
+                )
+                .map_err(super::constraint("该用户名已存在"))?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            if rotating_pw {
+                tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+            } else {
+                tx.execute(
+                    "UPDATE session SET username = ?2, role = ?3, allowed_groups = ?4 WHERE user_id = ?1",
+                    params![id, norm, input.role, input.allowed_groups],
+                )?;
+            }
+            Ok(true)
+        })
     }
 
     pub fn touch_panel_user_login(&self, id: i64, now: i64) -> Result<()> {
@@ -393,7 +387,7 @@ impl Db {
     }
 
     pub fn delete_panel_user(&self, id: i64) -> Result<bool> {
-        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+        self.write(TransactionBehavior::Deferred, |tx| {
             tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
             let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
             Ok(removed > 0)
@@ -445,7 +439,7 @@ mod tests {
 
     #[test]
     fn scoped_api_key_and_passkey_lifecycle() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let created = db.create_api_key("grafana", "metrics,read").unwrap();
         assert!(db.verify_api_key(&created.key, "metrics").unwrap());
         assert!(!db.verify_api_key(&created.key, "admin").unwrap());

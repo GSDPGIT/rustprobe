@@ -123,89 +123,42 @@ pub(super) fn schedule_locate(app: Shared, node_id: i64, addr: String) {
     });
 }
 
-pub(crate) async fn backfill_rir_countries(app: Shared) {
-    let pending: Vec<(i64, String)> = match tokio::task::spawn_blocking({
-        let hub = app.clone();
-        move || {
-            let list = hub.db.nodes()?;
-            let mut work = Vec::new();
-            for node in list {
-                if !node.ip_rir_country.is_empty() {
-                    continue;
-                }
-                let eff = if node.country_pin.is_empty() {
-                    &node.country
-                } else {
-                    &node.country_pin
-                };
-                if eff.eq_ignore_ascii_case("CN") {
-                    continue;
-                }
-                if let Some(ip) = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6) {
-                    work.push((node.id, ip.to_string()));
-                }
-            }
-            anyhow::Ok(work)
-        }
-    })
-    .await
-    {
-        Ok(Ok(items)) => items,
-        _ => return,
-    };
+async fn lookup_country(app: &Shared, source: &str) -> Option<String> {
+    let url = format!("https://stat.ripe.net/data/whois/data.json?resource={source}");
+    let response = app.http.get(url).send().await.ok()?.error_for_status().ok()?;
+    parse_ripestat_whois_country(&response.text().await.ok()?)
+}
 
-    for (node_id, source) in pending {
-        let url = format!("https://stat.ripe.net/data/whois/data.json?resource={source}");
-        if let Ok(resp) = app.http.get(url).send().await {
-            if let Ok(ok) = resp.error_for_status() {
-                if let Ok(body) = ok.text().await {
-                    if let Some(cc) = parse_ripestat_whois_country(&body) {
-                        let _ = app.db.set_ip_rir_country(node_id, &cc, &source);
-                    }
-                }
-            }
+pub(crate) async fn backfill_rir_countries(app: Shared) {
+    let pending = app.db_task(|db| {
+        let work = db.nodes()?.into_iter()
+            .filter(|node| node.ip_rir_country.is_empty() && !node.region().eq_ignore_ascii_case("CN"))
+            .filter_map(|node| {
+                let ip = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6)?;
+                Some((node.id, ip.to_string()))
+            })
+            .collect::<Vec<_>>();
+        Ok(work)
+    }).await;
+    let Ok(nodes) = pending else { return };
+    for (id, source) in nodes {
+        if let Some(cc) = lookup_country(&app, &source).await {
+            let _ = app.db_task(move |db| db.set_ip_rir_country(id, &cc, &source)).await;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
 pub async fn refresh_node_rir_country(app: &Shared, node_id: i64) -> Option<String> {
-    let hub = app.clone();
-    let node = tokio::task::spawn_blocking(move || hub.db.node(node_id))
-        .await
-        .ok()?
-        .ok()??;
-    let eff = if node.country_pin.is_empty() {
-        &node.country
-    } else {
-        &node.country_pin
-    };
-    if eff.eq_ignore_ascii_case("CN") {
-        let hub = app.clone();
-        let _ = tokio::task::spawn_blocking(move || hub.db.clear_ip_rir_country(node_id)).await;
+    let node = app.db_task(move |db| db.node(node_id)).await.ok()??;
+    if node.region().eq_ignore_ascii_case("CN") {
+        let _ = app.db_task(move |db| db.clear_ip_rir_country(node_id)).await;
         return Some("CN".to_owned());
     }
     let source = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6)?.to_string();
-    let url = format!("https://stat.ripe.net/data/whois/data.json?resource={source}");
-    let body = app
-        .http
-        .get(url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
-        .await
-        .ok()?;
-    let cc = parse_ripestat_whois_country(&body)?;
-    let hub = app.clone();
-    let saved = cc.clone();
-    let changed = tokio::task::spawn_blocking(move || {
-        hub.db.force_set_ip_rir_country(node_id, &saved, &source)
-    })
-    .await
-    .ok()?
-    .ok()?;
-    changed.then_some(cc)
+    let cc = lookup_country(app, &source).await?;
+    app.db_task(move |db| {
+        let changed = db.force_set_ip_rir_country(node_id, &cc, &source)?;
+        Ok(changed.then_some(cc))
+    }).await.ok()?
 }

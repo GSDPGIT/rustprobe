@@ -1,23 +1,15 @@
 //! Notification settings validation, channel definitions, HMAC signing,
 //! template rendering, and `/api/notify-channels` CRUD handlers.
 
-use axum::{
-    extract::Path,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use crate::api::endpoint::*;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
-use serde::Deserialize;
-use serde_json::{json, Value};
 
 use super::dispatch::{format_clock, Note};
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
 use crate::calendar_zone::Zone;
-use crate::App;
 
 pub const DEFAULT_BODY: &str =
     r#"{"event":"{{event}}","node":"{{node}}","title":"{{title}}","message":"{{message}}"}"#;

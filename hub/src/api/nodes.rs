@@ -1,18 +1,10 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
-use std::net::{IpAddr, SocketAddr};
+use crate::api::endpoint::*;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::Utc;
-use serde::Deserialize;
-use serde_json::json;
 use tracing::warn;
 
 use super::reply;
@@ -22,7 +14,6 @@ use crate::agent_ws;
 use crate::auth::{client_ip, random_token};
 use crate::db::{self, Node, NodePatch, TrafficPatch};
 use crate::calendar_zone::Zone;
-use crate::{App, Shared};
 
 pub(crate) const MAX_NAME_CHARS: usize = 64;
 const MAX_GROUP_CHARS: usize = 13;
@@ -253,9 +244,7 @@ fn script_error(err: impl Into<anyhow::Error>) -> Response {
 }
 
 pub async fn agent_register(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     raw_name: String,
 ) -> Response {
     let ip = client_ip(&app, &headers, peer.ip());
@@ -537,16 +526,8 @@ fn forget_nodes(app: &Shared, ids: &[i64]) {
     invalidate_snapshot(app);
 }
 
-async fn db_task<T: Send + 'static>(
-    app: &Shared,
-    work: impl FnOnce(&db::Db) -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<T> {
-    let state = app.clone();
-    tokio::task::spawn_blocking(move || work(&state.db)).await?
-}
-
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
-    let deleted = db_task(&app, move |db| db.delete_nodes(&ids).map(|count| (ids, count))).await;
+    let deleted = app.db_task(move |db| db.delete_nodes(&ids).map(|count| (ids, count))).await;
     match deleted {
         Ok((ids, affected)) => {
             forget_nodes(&app, &ids);
@@ -560,7 +541,7 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
     if ids.len() > 64 {
         return bad("单次最多同时重测 64 台节点");
     }
-    let present_ids = match db_task(&app, move |db| db.present_nodes(&ids)).await {
+    let present_ids = match app.db_task(move |db| db.present_nodes(&ids)).await {
         Ok(list) if !list.is_empty() => list,
         Ok(_) => return answer(StatusCode::NOT_FOUND, "选中的节点不存在或已被删除"),
         Err(err) => return fail(err),
@@ -625,7 +606,7 @@ pub async fn batch_nodes_as(
             if !normalize_selection(&mut task_ids) || task_ids.len() > 256 {
                 return bad("请选择 1 到 256 个探测任务");
             }
-            let changes = db_task(&app, move |db| db.batch_bind_ping_tasks(&req.ids, &task_ids, bind)).await;
+            let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&req.ids, &task_ids, bind)).await;
             return match changes {
                 Ok(affected) => {
                     agent_ws::push_ping_tasks(&app, None);

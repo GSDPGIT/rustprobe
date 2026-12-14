@@ -1,15 +1,13 @@
 //! Build both latency views from the same SQLite snapshot and the same cell statistics.
 
+use super::sql::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::Result;
-use rusqlite::{params, Transaction};
 use serde::Serialize;
-use serde_json::{json, Value};
 
 use super::models::{weighted_median, weighted_percentile};
 use super::telemetry::rolled_watermark;
-use super::{Db, DETAIL_DAYS, MAX_RETENTION_DAYS};
+use super::{DETAIL_DAYS, MAX_RETENTION_DAYS};
 
 #[derive(Default)]
 struct Distribution {
@@ -158,72 +156,72 @@ impl Db {
     ) -> Result<Value> {
         let hours = hours.clamp(1, MAX_RETENTION_DAYS * 24);
         let start = now.saturating_sub(hours * 3600);
-        let mut reader = self.reader();
-        let snapshot = reader.transaction()?;
-        let rolled_until = rolled_watermark(&snapshot)?.unwrap_or(i64::MIN);
-        let mut roster = snapshot
-            .prepare_cached("SELECT id, name, country FROM node WHERE ?1 OR public != 0 ORDER BY sort, id")?;
-        let candidates = roster.query_map([full || only_nodes.is_some()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        let mut selected = Vec::new();
-        for candidate in candidates {
-            let node = candidate?;
-            if only_nodes.is_none_or(|scope| scope.contains(&node.0)) {
-                selected.push(node);
+        self.snapshot(|snapshot| {
+            let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);
+            let mut roster = snapshot
+                .prepare_cached("SELECT id, name, country FROM node WHERE ?1 OR public != 0 ORDER BY sort, id")?;
+            let candidates = roster.query_map([full || only_nodes.is_some()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?;
+            let mut selected = Vec::new();
+            for candidate in candidates {
+                let node = candidate?;
+                if only_nodes.is_none_or(|scope| scope.contains(&node.0)) {
+                    selected.push(node);
+                }
             }
-        }
-        let audience = (!full).then(|| selected.iter().map(|entry| entry.0).collect());
-        let catalog = Catalog::read(&snapshot, audience.as_ref())?;
-        let mut latest = snapshot.prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?;
-        let mut hours_query = snapshot.prepare_cached(HOURLY)?;
-        let mut detail_query = snapshot.prepare_cached(DETAIL)?;
-        let mut nodes = Vec::with_capacity(selected.len());
-        let mut cells = Vec::new();
-        for (id, name, country) in selected {
-            let mut distributions = BTreeMap::<i64, Distribution>::new();
-            let mut boundary = start;
-            if hours > DETAIL_DAYS * 24 {
-                let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
-                boundary = start.max(rolled_until).max(last.unwrap_or(0).saturating_sub(DETAIL_DAYS * 86400));
-            }
-            if boundary > start {
-                let mut rollups = hours_query.query(params![id, start, boundary])?;
-                while let Some(row) = rollups.next()? {
-                    let key = row.get(0)?;
-                    if catalog.jitter.contains_key(&key) {
-                        let count = |col: usize| row.get::<_, i64>(col).map(|v| v.max(0) as u64);
-                        distributions.entry(key).or_default().hour(
-                            count(1)?,
-                            count(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        );
+            let audience = (!full).then(|| selected.iter().map(|entry| entry.0).collect());
+            let catalog = Catalog::read(snapshot, audience.as_ref())?;
+            let mut latest = snapshot.prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?;
+            let mut hours_query = snapshot.prepare_cached(HOURLY)?;
+            let mut detail_query = snapshot.prepare_cached(DETAIL)?;
+            let mut nodes = Vec::with_capacity(selected.len());
+            let mut cells = Vec::new();
+            for (id, name, country) in selected {
+                let mut distributions = BTreeMap::<i64, Distribution>::new();
+                let mut boundary = start;
+                if hours > DETAIL_DAYS * 24 {
+                    let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
+                    boundary = start.max(rolled_until).max(last.unwrap_or(0).saturating_sub(DETAIL_DAYS * 86400));
+                }
+                if boundary > start {
+                    let mut rollups = hours_query.query(params![id, start, boundary])?;
+                    while let Some(row) = rollups.next()? {
+                        let key = row.get(0)?;
+                        if catalog.jitter.contains_key(&key) {
+                            let count = |col: usize| row.get::<_, i64>(col).map(|v| v.max(0) as u64);
+                            distributions.entry(key).or_default().hour(
+                                count(1)?,
+                                count(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            );
+                        }
                     }
                 }
-            }
-            let mut detail = detail_query.query([id, boundary])?;
-            while let Some(row) = detail.next()? {
-                let key = row.get(0)?;
-                if catalog.jitter.contains_key(&key) {
-                    distributions.entry(key).or_default().sample(row.get(1)?);
+                let mut detail = detail_query.query([id, boundary])?;
+                while let Some(row) = detail.next()? {
+                    let key = row.get(0)?;
+                    if catalog.jitter.contains_key(&key) {
+                        distributions.entry(key).or_default().sample(row.get(1)?);
+                    }
                 }
-            }
-            let mut index = serde_json::Map::new();
-            for (task, data) in distributions {
-                if let Some(stats) = data.finish(catalog.jitter[&task]) {
-                    let mut flat = serde_json::to_value(&stats)?;
-                    let mut nested = flat.clone();
-                    nested["loss"] = stats.loss_pct.into();
-                    index.insert(task.to_string(), nested);
-                    flat["node_id"] = id.into();
-                    flat["task_id"] = task.into();
-                    cells.push(flat);
+                let mut index = serde_json::Map::new();
+                for (task, data) in distributions {
+                    if let Some(stats) = data.finish(catalog.jitter[&task]) {
+                        let mut flat = serde_json::to_value(&stats)?;
+                        let mut nested = flat.clone();
+                        nested["loss"] = stats.loss_pct.into();
+                        index.insert(task.to_string(), nested);
+                        flat["node_id"] = id.into();
+                        flat["task_id"] = task.into();
+                        cells.push(flat);
+                    }
                 }
+                nodes.push(json!({ "id": id, "node_id": id, "name": name, "country": country, "cells": index }));
             }
-            nodes.push(json!({ "id": id, "node_id": id, "name": name, "country": country, "cells": index }));
-        }
-        Ok(json!({ "hours": hours, "nodes": nodes, "tasks": catalog.tasks, "cells": cells }))
+            Ok(json!({ "hours": hours, "nodes": nodes, "tasks": catalog.tasks, "cells": cells }))
+        })
     }
 }
 

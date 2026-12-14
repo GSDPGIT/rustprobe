@@ -1,24 +1,17 @@
 //! Browser-native Web Push (`RFC 8292` VAPID ES256 + `RFC 8291` `aes128gcm`
 //! ECDH-P256 payload encryption) and iOS Scriptable widget generator (v5.0 D13).
 
+use crate::api::endpoint::*;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::{
-    extract::{ConnectInfo, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
-use chrono::Utc;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
-use serde::Deserialize;
 
 use crate::api::{reply, answer, err, BodyResult, Shared};
 use crate::auth::{self, Admin};
@@ -357,9 +350,7 @@ fn subscription_scope(app: &Shared, scope: &str, headers: &HeaderMap) -> Result<
 }
 
 pub async fn subscribe(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     body: BodyResult<SubscribeBody>,
 ) -> Response {
     let Json(b) = match body {
@@ -426,8 +417,7 @@ pub struct SubscriptionRequest {
 }
 
 pub async fn subscription(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Json(req): Json<SubscriptionRequest>,
 ) -> Response {
     let scope = status_push_scope(&req.scope);
@@ -480,8 +470,7 @@ pub async fn test_webpush(Admin(app): Admin) -> Response {
 // ---- iOS Scriptable Desktop Widget Generator ----
 
 pub async fn scriptable_widget(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
 ) -> Response {
     let site_title = app
         .db
@@ -596,7 +585,7 @@ mod tests {
 
     #[test]
     fn vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
         let pub_raw = B64_URL.decode(pub_b64.as_bytes()).unwrap();
         assert_eq!(pub_raw.len(), 65);

@@ -1,20 +1,19 @@
 //! Password hashing, session cookies, per-IP/64 throttling, proxy IP attestation,
 //! and local/sub-account login & logout handlers.
 
+use crate::api::endpoint::*;
 use std::{collections::HashMap, net::IpAddr, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 use anyhow::Result;
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
-use axum::{extract::{ConnectInfo, State}, http::{header, HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
-use chrono::Utc;
 use ring::hmac;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::totp::{consume_recovery_code, decode_base32, verify_totp_step, TOTP_LAST_STEP, TOTP_SECRET};
-use crate::{api::{answer, fail, json_answer}, db::SessionMeta, App, Shared};
+use crate::api::{answer, fail, json_answer};
+use crate::db::SessionMeta;
 
 pub const COOKIE: &str = "rustprobe_session";
 pub(super) const FAILURE_COOKIE: &str = "rustprobe_login_error";
@@ -277,9 +276,7 @@ pub struct LoginBody {
 }
 
 pub async fn login(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     Json(body): Json<LoginBody>,
 ) -> Response {
     let ip = client_ip(&app, &headers, peer.ip());
@@ -425,7 +422,7 @@ async fn login_sub_account(
     )
 }
 
-pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn logout((State(app), headers): SiteRequest) -> Response {
     if let Some(tok) = read_cookie(&headers, COOKIE) {
         let _ = app.db.drop_session(&sha256(&tok));
     }
@@ -629,7 +626,7 @@ mod tests {
         assert!(!v6_t.locked("2001:db8:1:3::1".parse().unwrap()));
 
         // Proxy IP attestation: IPv4/IPv6, duplicate, mixed and invalid signatures.
-        let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        let mut app = App::for_test(crate::db::Db::memory());
         let sec = "proxy-attestation-key-with-at-least-32-bytes";
         app.proxy_ip_secret = Some(sec.into());
         app.db.set("origin_cdn_only", "on").unwrap();
@@ -666,23 +663,19 @@ mod tests {
     #[tokio::test]
     async fn password_login_and_logout_roundtrip() {
         let _guard = GATE_LOCK.lock().await;
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::open(":memory:").unwrap()));
+        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
         app.db.replace_password(&hash_password("right-pass").unwrap()).unwrap();
         let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
 
         let bad = login(
-            State(app.clone()),
-            peer,
-            HeaderMap::new(),
+            (State(app.clone()), peer, HeaderMap::new()),
             Json(LoginBody { username: None, password: "nope".into(), totp_code: None }),
         )
         .await;
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
         let ok = login(
-            State(app.clone()),
-            peer,
-            HeaderMap::new(),
+            (State(app.clone()), peer, HeaderMap::new()),
             Json(LoginBody { username: None, password: "right-pass".into(), totp_code: None }),
         )
         .await;
@@ -693,7 +686,7 @@ mod tests {
 
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, format!("{COOKIE}={tok}").parse().unwrap());
-        logout(State(app.clone()), h).await;
+        logout((State(app.clone()), h)).await;
         assert!(!app.db.session_valid(&sha256(tok)));
     }
 }

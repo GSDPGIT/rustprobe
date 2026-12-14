@@ -496,7 +496,7 @@ mod tests {
 
     fn mk_app(site: &str) -> App {
         App::new_for_site(
-            Db::open(":memory:").unwrap(),
+            Db::memory(),
             site.to_owned(),
             PathBuf::from("themes"),
             tokio::sync::mpsc::channel(1).0,
@@ -508,7 +508,7 @@ mod tests {
         let dir = TempDir::new("rt-batch");
         let path = dir.0.join("hub.db").to_string_lossy().into_owned();
         let app = Arc::new(App::for_test(Db::open(&path).unwrap()));
-        let nid = app.db.create_node(&db::Node { name: "n1".into(), ..Default::default() }, "tok").unwrap();
+        let nid = app.db.seed_node("n1", false, "tok");
         let count_rows = || {
             rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap()
@@ -526,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids() {
-        let app = Arc::new(App::for_test(Db::open(":memory:").unwrap()));
+        let app = Arc::new(App::for_test(Db::memory()));
         let routes = router(app.clone());
         let staff = crate::auth::sha256("staff");
         let manager = crate::auth::sha256("manager");
@@ -576,7 +576,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_applies_body_limits_csrf_and_compression_correctly() {
-        let routes = router(Arc::new(App::for_test(Db::open(":memory:").unwrap())));
+        let routes = router(Arc::new(App::for_test(Db::memory())));
         let make_req = |method: &str, uri: &str, len: usize, site: &str| {
             axum::http::Request::builder()
                 .method(method)
@@ -680,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn spa_fallback_rejects_unknown_api_and_stale_assets() {
         let app = Arc::new(mk_app("http://localhost:8080"));
-        let hit = |p: &str| frontend::serve(axum::extract::State(app.clone()), HeaderMap::new(), p.parse::<Uri>().unwrap());
+        let hit = |p: &str| frontend::serve((axum::extract::State(app.clone()), HeaderMap::new()), p.parse::<Uri>().unwrap());
         assert_eq!(hit("/api/missing").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(hit("/assets/missing-hash.js").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(hit("/admin/nodes").await.status(), StatusCode::OK);

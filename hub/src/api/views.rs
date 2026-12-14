@@ -1,5 +1,6 @@
 //! Public & authenticated read views, snapshot caching, history queries, and FX rates.
 
+use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
     io::Write,
@@ -7,27 +8,18 @@ use std::{
     sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use axum::{
-    body::Bytes,
-    extract::{ws::Utf8Bytes, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+use axum::body::Bytes;
+use axum::extract::ws::Utf8Bytes;
+use chrono::DateTime;
+use serde_json::value::RawValue;
 
 use super::{
     guard::{accepts, answer, can_read_node, fail, with_public_cors, ViewerUser, HISTORY_GATE},
     live_ws::DeltaSnapshot,
 };
-use crate::{
-    agent_ws::{self, Agent},
-    db::{self, Node, SessionMeta, Traffic},
-    calendar_zone::Zone,
-    App, Shared,
-};
+use crate::agent_ws::{self, Agent};
+use crate::db::{self, Node, SessionMeta, Traffic};
+use crate::calendar_zone::Zone;
 
 pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
 pub(crate) static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -250,7 +242,7 @@ impl<'a> NodeView<'a> {
         field!(arch, node.arch);
         field!(billing_cycle, detail(&node.billing_cycle));
         field!(admin billing_timezone, node.billing_timezone);
-        field!(country, if node.country_pin.is_empty() { &node.country } else { &node.country_pin });
+        field!(country, node.region());
         field!(admin country_auto, node.country);
         field!(admin country_pin, node.country_pin);
         field!(cpu_cores, node.cpu_cores);
@@ -686,7 +678,7 @@ pub(crate) fn live_gzip_for(app: &App, full: bool) -> Bytes {
     ensure_fresh_frame(app, full, true, |f| f.gzip.clone().unwrap_or_default())
 }
 
-pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn me((State(app), headers): SiteRequest) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     let authed_now = viewer.is_some();
     let (role, username, allowed_groups) = match &viewer {
@@ -713,7 +705,7 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if authed_now { payload.into_response() } else { with_public_cors(payload) }
 }
 
-pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn nodes((State(app), headers): SiteRequest) -> Response {
     let json_type = (header::CONTENT_TYPE, "application/json");
     if let Some(ViewerUser(meta)) = ViewerUser::from_headers(&app, &headers) {
         let body = match meta.role.as_str() {
@@ -792,8 +784,7 @@ struct History {
 }
 
 pub async fn metrics(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Path(id): Path<i64>,
     Query(window): Query<Window>,
 ) -> Response {
@@ -831,11 +822,10 @@ fn default_matrix_hours() -> i64 {
 }
 
 pub async fn latency_matrix(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    request: SiteRequest,
     Query(window): Query<MatrixWindow>,
 ) -> Response {
-    probe_response(app, headers, ProbeQuery::Matrix(window.hours)).await
+    probe_response(request, ProbeQuery::Matrix(window.hours)).await
 }
 
 #[derive(Deserialize)]
@@ -849,11 +839,10 @@ fn default_focus_limit() -> usize {
 }
 
 pub async fn focus_probes(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    request: SiteRequest,
     Query(query): Query<FocusProbesQuery>,
 ) -> Response {
-    probe_response(app, headers, ProbeQuery::Focus(query.limit)).await
+    probe_response(request, ProbeQuery::Focus(query.limit)).await
 }
 
 enum ProbeQuery {
@@ -861,7 +850,7 @@ enum ProbeQuery {
     Focus(usize),
 }
 
-async fn probe_response(app: Shared, headers: HeaderMap, query: ProbeQuery) -> Response {
+async fn probe_response((State(app), headers): SiteRequest, query: ProbeQuery) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
@@ -978,7 +967,7 @@ async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
     parse_fx_rates(parsed.get("rates"))
 }
 
-pub async fn fx_rates(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn fx_rates((State(app), headers): SiteRequest) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
@@ -1060,7 +1049,7 @@ mod tests {
 
     #[test]
     fn summary_hits_share_maps_until_their_independent_deadlines() {
-        let app = App::for_test(db::Db::open(":memory:").unwrap());
+        let app = App::for_test(db::Db::memory());
         let now = Utc::now();
         let zone = app.db.hub_zone();
         let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);

@@ -1,19 +1,9 @@
 //! Passive heartbeat push checks CRUD, public summaries, history, and check-in endpoint.
 
-use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::Utc;
-use serde::Deserialize;
-use serde_json::json;
-
+use crate::api::endpoint::*;
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser, HISTORY_GATE};
 use crate::db::PushCheckInput;
-use crate::Shared;
 
 fn validate_push_check(raw: PushCheckInput) -> Result<PushCheckInput, Response> {
     let name = raw.name.trim().to_owned();
@@ -103,7 +93,7 @@ pub async fn delete_push_check(Admin(app): Admin, Path(id): Path<i64>) -> Respon
     crate::api::changed(app.db.delete_push_check(id), Some("被动心跳监控不存在"))
 }
 
-pub async fn public_push_checks(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn public_push_checks((State(app), headers): SiteRequest) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
@@ -113,18 +103,17 @@ pub async fn public_push_checks(State(app): State<Shared>, headers: HeaderMap) -
         return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询状态的请求太多，稍后再试"));
     };
     let now_ts = Utc::now().timestamp();
-    let job = tokio::task::spawn_blocking(move || {
+    let job = app.db_task(move |db| {
         let scope = viewer.as_ref().map(|viewer| &viewer.0).filter(|meta| meta.role != "admin");
-        app.db.public_push_checks(now_ts, authed, scope)
+        db.public_push_checks(now_ts, authed, scope)
     })
     .await;
-    let resp = reply::field("checks", job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r));
+    let resp = reply::field("checks", job);
     if authed { resp } else { with_public_cors(resp) }
 }
 
 pub async fn push_check_history(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Path(id): Path<i64>,
     Query(query): Query<PushHistoryQuery>,
 ) -> Response {
@@ -138,11 +127,11 @@ pub async fn push_check_history(
     };
     let hours = query.hours.clamp(1, 168);
     let now_ts = Utc::now().timestamp();
-    let job = tokio::task::spawn_blocking(move || {
+    let job = app.db_task(move |db| {
         let allow_private = match &viewer {
             Some(ViewerUser(meta)) if meta.role == "admin" => true,
             Some(ViewerUser(meta)) => {
-                let Some(mon) = app.db.push_check(id, false)? else {
+                let Some(mon) = db.push_check(id, false)? else {
                     return anyhow::Ok(None);
                 };
                 if !meta.allows_group(&mon.group_name) {
@@ -152,10 +141,10 @@ pub async fn push_check_history(
             }
             None => false,
         };
-        app.db.push_check_history(id, hours, now_ts, allow_private)
+        db.push_check_history(id, hours, now_ts, allow_private)
     })
     .await;
-    let resp = match job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
+    let resp = match job {
         Ok(Some(payload)) => Json(payload).into_response(),
         Ok(None) => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
         Err(err) => fail(err),
@@ -179,17 +168,12 @@ pub async fn push_heartbeat(
     let clean_title: String = query.title.trim().chars().filter(|c| !c.is_control()).take(80).collect();
     let now_ts = Utc::now().timestamp();
 
-    let hub = app.clone();
     let tok = token.trim().to_owned();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let node_opt = if clean_node.is_empty() { None } else { Some(clean_node.as_str()) };
-        let title_opt = if clean_title.is_empty() { None } else { Some(clean_title.as_str()) };
-        hub.db
-            .record_push_ping_with_options(&tok, status, ping_ms, &clean_msg, node_opt, title_opt, now_ts)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!(e))
-    .and_then(|r| r);
+    let outcome = app.db_task(move |db| {
+        let node = (!clean_node.is_empty()).then_some(clean_node.as_str());
+        let title = (!clean_title.is_empty()).then_some(clean_title.as_str());
+        db.record_push_ping_with_options(&tok, status, ping_ms, &clean_msg, node, title, now_ts)
+    }).await;
 
     match outcome {
         Ok(Some((mon, prev_down, _))) => {

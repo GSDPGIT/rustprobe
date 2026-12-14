@@ -1,13 +1,6 @@
 //! RBAC panel sub-account CRUD handlers (`/api/users`).
 
-use axum::{
-    extract::Path,
-    http::StatusCode,
-    response::Response,
-    Json,
-};
-use serde::Deserialize;
-
+use crate::api::endpoint::*;
 use super::session::hash_password;
 use crate::api::{reply, answer, fail, Admin, BodyResult};
 use crate::db::PanelUserInput;
@@ -132,7 +125,7 @@ mod tests {
     #[tokio::test]
     async fn rbac_user_creation_and_scoped_login() {
         let _guard = GATE_LOCK.lock().await;
-        let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::open(":memory:").unwrap()));
+        let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::memory()));
         let res = save_user(
             Admin(app.clone()),
             None,
@@ -148,9 +141,7 @@ mod tests {
 
         let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
         let ok = login(
-            State(app.clone()),
-            peer,
-            HeaderMap::new(),
+            (State(app.clone()), peer, HeaderMap::new()),
             Json(LoginBody {
                 username: Some("ops_alice".into()),
                 password: "operator-password-123".into(),

@@ -1,24 +1,17 @@
 //! Chunked upload transport and database maintenance endpoints (stats, backup, restore, vacuum).
 
+use crate::api::endpoint::*;
 use std::io::Write;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::body::Body;
-use axum::extract::Query;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use chrono::Utc;
-use serde::Deserialize;
-use serde_json::json;
 use tracing::info;
 
 use super::guard::{answer, bad, fail, Admin};
 use super::views::invalidate_snapshot;
 use crate::auth::{current_session, random_token};
-use crate::{App, Shared};
 
 pub const MAX_CHUNK: usize = 8 * 1024 * 1024;
 pub const MAX_RESTORE: u64 = 1024 * 1024 * 1024;
@@ -190,18 +183,14 @@ fn temp_beside_db(app: &App, tag: &str) -> String {
 }
 
 pub async fn db_stats(Admin(app): Admin) -> Response {
-    match tokio::task::spawn_blocking(move || app.db.stats()).await {
-        Ok(Ok(stats)) => Json(stats).into_response(),
-        Ok(Err(err)) => fail(err),
-        Err(err) => fail(anyhow::anyhow!(err)),
-    }
+    super::reply::json(app.db_task(crate::db::Db::stats).await)
 }
 
 pub async fn db_backup(Admin(app): Admin) -> Response {
     let tmp = temp_beside_db(&app, "backup");
     let stamp = app.db.hub_zone().local(Utc::now()).format("%Y%m%d-%H%M%S");
-    let job = tokio::task::spawn_blocking(move || {
-        let opened = app.db.backup_into(&tmp).and_then(|()| Ok(std::fs::File::open(&tmp)?));
+    let job = app.db_task(move |db| {
+        let opened = db.backup_into(&tmp).and_then(|()| Ok(std::fs::File::open(&tmp)?));
         let _ = std::fs::remove_file(&tmp);
         let file = opened?;
         let len = file.metadata()?.len();
@@ -209,7 +198,7 @@ pub async fn db_backup(Admin(app): Admin) -> Response {
     })
     .await;
 
-    match job.map_err(anyhow::Error::from).and_then(|r| r) {
+    match job {
         Ok((file, len)) => (
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
@@ -287,14 +276,9 @@ pub async fn db_restore(
 
 pub async fn db_vacuum(Admin(app): Admin) -> Response {
     let keep_days = app.db.retention_days();
-    let hub = app.clone();
-    let job = tokio::task::spawn_blocking(move || {
-        let pruned = hub.db.prune(keep_days)?;
-        hub.db.vacuum().map(|freed| json!({ "pruned": pruned, "freed": freed }))
-    })
-    .await;
-    match job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {
-        Ok(summary) => Json(summary).into_response(),
-        Err(err) => fail(err),
-    }
+    let summary = app.db_task(move |db| {
+        let pruned = db.prune(keep_days)?;
+        db.vacuum().map(|freed| json!({ "pruned": pruned, "freed": freed }))
+    }).await;
+    super::reply::json(summary)
 }

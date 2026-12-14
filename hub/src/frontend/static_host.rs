@@ -1,18 +1,17 @@
 //! HTTP asset delivery, ETag revalidation, icon stamping, and CSP sandboxing.
 
+use crate::api::endpoint::*;
 use std::borrow::Cow;
 use std::io::Read;
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderValue, Uri};
+use axum::response::Redirect;
 use rust_embed::RustEmbed;
 use sha2::{Digest, Sha256};
 
 use super::theme_pkg::{external_theme_dist, ThemeDir};
 use crate::api::answer;
-use crate::{App, Shared};
 
 #[derive(RustEmbed)]
 #[folder = "../web-admin/dist"]
@@ -83,7 +82,7 @@ const STAMP_TARGETS: [&str; 4] = [
 const MAX_ICON_BYTES: usize = 20 * 1024;
 type HtmlRewriter<'a> = &'a dyn Fn(Vec<u8>) -> Vec<u8>;
 
-pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> Response {
+pub async fn serve((State(app), headers): SiteRequest, uri: Uri) -> Response {
     let etag = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     let rel = uri.path().trim_start_matches('/');
     route_request(&app, rel, uri.query(), etag, &headers, &|doc| stamp_icons(&app, doc))
@@ -579,7 +578,7 @@ mod tests {
 
         let shared = app_at(&base);
         shared.db.set("theme", "sample").unwrap();
-        let get = |path: &str, headers| serve(State(shared.clone()), headers, path.parse().unwrap());
+        let get = |path: &str, headers| serve((State(shared.clone()), headers), path.parse().unwrap());
         let doc_res = get("/", HeaderMap::new()).await;
         let csp = doc_res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("sandbox allow-scripts") && !csp.contains("allow-same-origin"));
@@ -632,7 +631,7 @@ mod tests {
         assert!(site_icon(&data_url("png", b"<html><script>")).is_err());
         assert!(site_icon(&data_url("png", &[png.as_slice(), &[0; MAX_ICON_BYTES]].concat())).is_err());
 
-        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        let app = App::for_test(crate::db::Db::memory());
         let tpl = br#"<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#;
         let render = || String::from_utf8(stamp_icons(&app, tpl.to_vec())).unwrap();
         let before = render();
@@ -679,7 +678,7 @@ mod tests {
         let shared = app_at(&base);
         let rt = runtime();
         let fetch = |path: &str| {
-            let request = serve(State(shared.clone()), HeaderMap::new(), path.parse().unwrap());
+            let request = serve((State(shared.clone()), HeaderMap::new()), path.parse().unwrap());
             let response = rt.block_on(request);
             let st = response.status();
             let b = rt.block_on(response_bytes(response));

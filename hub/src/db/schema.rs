@@ -1,9 +1,8 @@
 //! SQLite DDL, incremental schema migrations (v1..v26), credential encryption audit, and monotonic ID issuance.
 
+use super::sql::*;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
@@ -748,7 +747,7 @@ mod tests {
         drop(legacy);
 
         let upgraded = Db::open(path_str).unwrap();
-        let fresh = Db::open(":memory:").unwrap();
+        let fresh = Db::memory();
 
         let upgraded_conn = upgraded.conn();
         let fresh_conn = fresh.conn();

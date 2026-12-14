@@ -1,5 +1,6 @@
 //! Modular HTTP & WebSocket API surface for the RustProbe Hub.
 
+pub(crate) mod endpoint;
 mod guard;
 mod integrations;
 mod live_ws;
@@ -81,7 +82,7 @@ mod tests {
     use crate::db::{Db, Node, NodePatch, PingTask, StatusPageInput};
 
     fn test_app() -> Arc<App> {
-        Arc::new(App::for_test(Db::open(":memory:").unwrap()))
+        Arc::new(App::for_test(Db::memory()))
     }
 
     #[tokio::test]
@@ -217,7 +218,7 @@ mod tests {
     }
 
     fn site_app(site: &str) -> Arc<App> {
-        let mut app = App::for_test(Db::open(":memory:").unwrap());
+        let mut app = App::for_test(Db::memory());
         app.site = site.to_owned();
         Arc::new(app)
     }
@@ -344,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn delta_stream_emits_snapshot_then_minimal_delta_and_removal() {
         let app = test_app();
-        let id = app.db.create_node(&Node { name: "hk-1".into(), public: true, ..Default::default() }, "tok-1").unwrap();
+        let id = app.db.seed_node("hk-1", true, "tok-1");
         let mut st = DeltaState::default();
         let snap: Value = serde_json::from_str(&next_delta_frame(&app, false, &mut st)).unwrap();
         assert_eq!(snap["type"], "snapshot");
@@ -369,9 +370,7 @@ mod tests {
         let peer = ConnectInfo(SocketAddr::from(([198, 51, 100, 77], 40000)));
         let call = |target: &str| {
             subscribe_status_page(
-                State(app.clone()),
-                peer,
-                HeaderMap::new(),
+                (State(app.clone()), peer, HeaderMap::new()),
                 Path("edge".into()),
                 Ok(Json(StatusSubscribeBody { kind: "webhook".into(), target: target.into() })),
             )

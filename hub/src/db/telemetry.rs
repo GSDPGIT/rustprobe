@@ -1,17 +1,15 @@
 //! Metric ingestion, Gorilla TSDB chunking & compaction, hourly rollups, retention pruning, and 30-day SLA math.
 
+use super::sql::*;
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
-use chrono::{DateTime, NaiveTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Value};
+use chrono::{DateTime, NaiveTime};
 use tracing::warn;
 
 use super::models::{NodeSla, Span};
 use super::schema::{put_setting, setting};
 use super::probes::{ProbeSample, ProbeTally};
-use super::{halted, let_waiters_in, read_rows, Db, DETAIL_DAYS, LATE, ROLLED};
+use super::{halted, let_waiters_in, DETAIL_DAYS, LATE, ROLLED};
 use crate::tsdb::{decode_chunk, encode_chunk, MetricSample};
 use crate::calendar_zone::Zone;
 
@@ -310,24 +308,24 @@ fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
 
 impl Db {
     pub fn metrics(&self, node_id: i64, span: Span) -> Result<Vec<Value>> {
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        if span.hourly {
-            let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-            let args = [node_id, span.since, span.step, mark, DETAIL_DAYS * 86_400];
-            return read_rows(&conn, HOURLY_CHART, args, map_chart_row);
-        }
+        self.snapshot(|conn| {
+            if span.hourly {
+                let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
+                let args = [node_id, span.since, span.step, mark, DETAIL_DAYS * 86_400];
+                return read_rows(conn, HOURLY_CHART, args, map_chart_row);
+            }
 
-        let chunked: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
-            [node_id, span.since.saturating_sub(3599)],
-            |row| row.get(0),
-        )?;
-        if chunked {
-            Self::metrics_combined_chunks(&conn, node_id, span)
-        } else {
-            read_rows(&conn, MINUTE_CHART, [node_id, span.since, span.step], map_chart_row)
-        }
+            let chunked: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
+                [node_id, span.since.saturating_sub(3599)],
+                |row| row.get(0),
+            )?;
+            if chunked {
+                Self::metrics_combined_chunks(conn, node_id, span)
+            } else {
+                read_rows(conn, MINUTE_CHART, [node_id, span.since, span.step], map_chart_row)
+            }
+        })
     }
 
     fn metrics_combined_chunks(conn: &Connection, node_id: i64, span: Span) -> Result<Vec<Value>> {
@@ -704,8 +702,8 @@ mod tests {
 
     #[test]
     fn rollup_compaction_and_chunked_metric_queries_stay_consistent() {
-        let db = Db::open(":memory:").unwrap();
-        let node = db.create_node(&Node { name: "tsdb".into(), ..Default::default() }, "tok-tsdb").unwrap();
+        let db = Db::memory();
+        let node = db.seed_node("tsdb", false, "tok-tsdb");
         let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
         for m in 0..5 {
             let sample = MetricSample {
@@ -741,8 +739,8 @@ mod tests {
 
     #[test]
     fn a_late_correction_survives_compaction_even_when_the_row_count_is_unchanged() {
-        let db = Db::open(":memory:").unwrap();
-        let id = db.create_node(&Node { name: "corrected".into(), ..Default::default() }, "late").unwrap();
+        let db = Db::memory();
+        let id = db.seed_node("corrected", false, "late");
         let hour = 490_000 * 3600;
         for minute in 0..5 {
             db.insert_metric(id, &MetricSample {
@@ -831,9 +829,9 @@ mod tests {
     }
 
     fn check_restart_window(now: DateTime<Utc>, expected_today: u8) {
-        let db = Db::open(":memory:").unwrap();
-        let node = db.create_node(&Node { name: "sla".into(), ..Default::default() }, "tok-sla").unwrap();
-        let outage = db.create_node(&Node { name: "down".into(), ..Default::default() }, "down").unwrap();
+        let db = Db::memory();
+        let node = db.seed_node("sla", false, "tok-sla");
+        let outage = db.seed_node("down", false, "down");
         let base = now.timestamp() - 600;
         db.execute_for_test(&format!("UPDATE node SET created_at = {base}"));
         for i in 0..5 {

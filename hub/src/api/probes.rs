@@ -1,15 +1,8 @@
 //! Ping / HTTP / ICMP probe task management and per-node assignment handlers.
 
+use crate::api::endpoint::*;
 use std::collections::HashSet;
 use std::net::IpAddr;
-
-use axum::{
-    extract::{Path, State},
-    response::{IntoResponse, Response},
-    Json,
-};
-use serde::Deserialize;
-use serde_json::json;
 
 use super::reply;
 use super::guard::{bad, fail, no_such_node, Admin, ViewerUser};
@@ -18,7 +11,6 @@ use super::nodes::{Order, MAX_NAME_CHARS};
 use super::views::invalidate_snapshot;
 use crate::agent_ws;
 use crate::db::{Db, PingTask};
-use crate::Shared;
 
 pub(crate) const MAX_TARGET_BYTES: usize = 260;
 const _: () = assert!(Db::MAX_PROBES_PER_NODE as usize * (2 * MAX_TARGET_BYTES + 64) <= MAX_FRAME);
@@ -266,9 +258,7 @@ pub async fn set_node_ping_tasks(
 }
 
 pub async fn delete_ping_task(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let hub = app.clone();
-    let res = tokio::task::spawn_blocking(move || hub.db.delete_ping_task(id)).await;
-    match res.map_err(anyhow::Error::from).and_then(|r| r) {
+    match app.db_task(move |db| db.delete_ping_task(id)).await {
         Ok(()) => {
             agent_ws::push_ping_tasks(&app, None);
             reply::ok()

@@ -1,20 +1,24 @@
 //! Fleet inventory CRUD, anonymous registration window, host facts/GeoIP updates, and traffic billing counters.
 
+use super::sql::*;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
-use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, TimeZone, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde_json::Value;
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, TimeZone};
 use tracing::{info, warn};
 
-use super::{read_optional, read_rows};
 use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, NODE_SELECT_COLS};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
-use super::{reported_text, Db, Registration, SessionMeta};
+use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
 
 impl Node {
+    pub(crate) fn region(&self) -> &str {
+        match self.country_pin.as_str() {
+            "" => &self.country,
+            pinned => pinned,
+        }
+    }
+
     // Renewal, alerts and both API projections use the same billing day.
     pub(crate) fn expiry_dates(&self, at: DateTime<Utc>, hub: &Zone) -> Option<(NaiveDate, NaiveDate)> {
         let end = self.expires_at.as_deref()?.parse().ok()?;
@@ -192,32 +196,31 @@ impl Db {
         ids: &[i64],
         until: Option<i64>,
     ) -> Result<MuteResult> {
-        let mut writer = self.conn();
-        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut group = tx.prepare_cached("SELECT group_name FROM node WHERE id = ?1")?;
-            for id in ids {
-                let name: Option<String> = group.query_row([id], |row| row.get(0)).optional()?;
-                let Some(name) = name else { return Ok(MuteResult::NotFound) };
-                if !actor.allows_group(&name) {
-                    return Ok(MuteResult::OutsideScope);
+        self.commit_if(TransactionBehavior::Immediate, |result| matches!(result, MuteResult::Updated), |tx| {
+            {
+                let mut group = tx.prepare_cached("SELECT group_name FROM node WHERE id = ?1")?;
+                for id in ids {
+                    let name: Option<String> = group.query_row([id], |row| row.get(0)).optional()?;
+                    let Some(name) = name else { return Ok(MuteResult::NotFound) };
+                    if !actor.allows_group(&name) {
+                        return Ok(MuteResult::OutsideScope);
+                    }
                 }
             }
-        }
-        let Some(until) = until else { return Ok(MuteResult::MissingTime) };
-        if until < 0 {
-            return Ok(MuteResult::NegativeTime);
-        }
-        {
-            let mut update = tx.prepare_cached("UPDATE node SET mute_until = ?2 WHERE id = ?1")?;
-            for id in ids {
-                if update.execute([*id, until])? != 1 {
-                    return Ok(MuteResult::NotFound);
+            let Some(until) = until else { return Ok(MuteResult::MissingTime) };
+            if until < 0 {
+                return Ok(MuteResult::NegativeTime);
+            }
+            {
+                let mut update = tx.prepare_cached("UPDATE node SET mute_until = ?2 WHERE id = ?1")?;
+                for id in ids {
+                    if update.execute([*id, until])? != 1 {
+                        return Ok(MuteResult::NotFound);
+                    }
                 }
             }
-        }
-        tx.commit()?;
-        Ok(MuteResult::Updated)
+            Ok(MuteResult::Updated)
+        })
     }
 
     pub(crate) fn present_nodes(&self, ids: &[i64]) -> Result<Vec<i64>> {
@@ -311,7 +314,7 @@ impl Db {
         let sealed = self.keyring.seal(key)?;
         let digest = if key.is_empty() { String::new() } else { sha256_hex(key) };
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         put_setting(&tx, "register_key", &sealed)?;
         put_setting(&tx, "register_key_hash", &digest)?;
         put_setting(&tx, "register_until", &until.to_string())?;
@@ -329,7 +332,7 @@ impl Db {
             return Ok(early);
         }
         let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(outcome) = check_registration_gate(&tx, &digest)? {
             return Ok(outcome);
         }
@@ -357,13 +360,9 @@ impl Db {
     }
 
     pub fn update_nodes(&self, ids: &[i64], patch: &NodePatch) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if !Self::update_nodes_in(&tx, ids, patch)? {
-            return Ok(false);
-        }
-        tx.commit()?;
-        Ok(true)
+        self.commit_if(TransactionBehavior::Deferred, |&changed| changed, |tx| {
+            Self::update_nodes_in(tx, ids, patch)
+        })
     }
 
     pub(crate) fn update_nodes_in(tx: &Transaction<'_>, ids: &[i64], patch: &NodePatch) -> Result<bool> {
@@ -443,7 +442,7 @@ impl Db {
         if distinct.len() != ids.len() {
             refuse!("排序里有重复的条目");
         }
-        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+        self.write(TransactionBehavior::Deferred, |tx| {
             let total: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
             if total as usize != ids.len() {
                 refuse!("列表已在别处改动，刷新后再排序");
@@ -464,7 +463,7 @@ impl Db {
     }
 
     pub fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
-        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+        self.write(TransactionBehavior::Deferred, |tx| {
             let mut removed = 0;
             {
                 let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
@@ -679,13 +678,21 @@ mod tests {
     use super::*;
     use chrono::Local;
 
-    fn mem() -> Db {
-        Db::open(":memory:").unwrap()
+    #[test]
+    fn missing_batch_member_rolls_back_earlier_edits() -> Result<()> {
+        let db = Db::memory();
+        let id = db.seed_node("original", false, "batch-rollback");
+        let patch = NodePatch { name: Some("renamed".into()), ..NodePatch::default() };
+        assert!(!db.update_nodes(&[id, id + 1], &patch)?);
+        assert_eq!(db.node(id)?.unwrap().name, "original");
+        assert!(db.update_nodes(&[id], &patch)?);
+        assert_eq!(db.node(id)?.unwrap().name, "renamed");
+        Ok(())
     }
 
     #[test]
     fn editable_node_columns_round_trip_without_overwriting_host_facts() -> Result<()> {
-        let db = mem();
+        let db = Db::memory();
         let id = db.create_node(&Node::default(), "persisted")?;
         let data = serde_json::json!({
             "name": "east", "public": true, "price": 22.5, "currency": "EUR",
@@ -713,7 +720,7 @@ mod tests {
 
     #[test]
     fn unsuccessful_insert_does_not_publish_an_allocation() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let first = db.create_node(&Node::default(), "first").unwrap();
         db.execute_for_test(
             "CREATE TEMP TRIGGER cancel_traffic BEFORE INSERT ON traffic
@@ -731,9 +738,9 @@ mod tests {
 
     #[test]
     fn failed_batch_deletion_keeps_nodes_and_ping_history() {
-        let db = Db::open(":memory:").unwrap();
-        let a = db.create_node(&Node { name: "first".into(), ..Default::default() }, "one").unwrap();
-        let b = db.create_node(&Node { name: "last".into(), ..Default::default() }, "two").unwrap();
+        let db = Db::memory();
+        let a = db.seed_node("first", false, "one");
+        let b = db.seed_node("last", false, "two");
         db.execute_for_test(&format!(
             "INSERT INTO ping_record VALUES ({a}, 7, 180, 5);
              CREATE TEMP TRIGGER interrupt BEFORE DELETE ON node
@@ -769,8 +776,8 @@ mod tests {
 
     #[test]
     fn traffic_accumulates_handles_reboots_and_billing_rollover() {
-        let db = mem();
-        let id = db.create_node(&Node { name: "vps".into(), ..Default::default() }, "tok-1").unwrap();
+        let db = Db::memory();
+        let id = db.seed_node("vps", false, "tok-1");
         let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 10, 0, 0).unwrap();
         let first = db.accumulate(id, "bootA", (1_000, 500), t0, None).unwrap();
         assert_eq!((first.total_rx, first.total_tx), (0, 0));
@@ -792,8 +799,8 @@ mod tests {
 
     #[test]
     fn node_facts_cache_previous_country_and_token_lookup_is_constant_time() {
-        let db = mem();
-        let id = db.create_node(&Node { name: "hk".into(), ..Default::default() }, "secret-token").unwrap();
+        let db = Db::memory();
+        let id = db.seed_node("hk", false, "secret-token");
         assert_eq!(db.node_by_token("secret-token").unwrap(), Some(id));
         assert_eq!(db.node_by_token("wrong").unwrap(), None);
 

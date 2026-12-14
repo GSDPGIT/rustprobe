@@ -6,19 +6,13 @@
 //! validity timestamps, and queries `https://rdap.org/domain/<domain>` for
 //! registrar expiration dates.
 
+use crate::api::endpoint::*;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use axum::{
-    extract::Path,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDateTime, TimeZone};
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::api::{reply, answer, err, BodyResult, Shared};

@@ -4,15 +4,11 @@
 //! Includes a self-contained, zero-dependency indentation-aware YAML serializer
 //! and parser tailored to `serde_json::Value` so `hub/Cargo.toml` stays lean.
 
+use crate::api::endpoint::*;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
-use axum::extract::Query;
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Map;
 
 use crate::api::{answer, err, BodyResult, Shared};
 use crate::auth::Admin;
@@ -1132,12 +1128,9 @@ mod tests {
 
     #[test]
     fn failed_import_leaves_existing_privacy_and_nodes_intact() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let app = std::sync::Arc::new(crate::App::for_test(db));
-        let existing = app
-            .db
-            .create_node(&Node { name: "private".into(), public: false, ..Default::default() }, "token")
-            .unwrap();
+        let existing = app.db.seed_node("private", false, "token");
         let cfg: GitOpsConfig = serde_json::from_value(serde_json::json!({
             "nodes": [{"name":"private"}, {"name":"second"}],
             "domain_watches": [{"name":"invalid", "domain":"localhost"}]
@@ -1246,7 +1239,7 @@ mod tests {
 
     #[test]
     fn gitops_theme_config_sanitizes_secrets_and_rejects_xss() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let app = std::sync::Arc::new(crate::App::for_test(db));
 
         // Unknown / secret keys are stripped on export & import
@@ -1293,7 +1286,7 @@ mod tests {
 
     #[test]
     fn gitops_rejects_dangerous_logo_url_bad_price_and_invalid_domain_watch() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let app = std::sync::Arc::new(crate::App::for_test(db));
 
         for bad_logo in [

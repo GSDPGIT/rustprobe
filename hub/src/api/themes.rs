@@ -1,18 +1,10 @@
 //! Theme package management, GitHub release updater, theme config store, and version check.
 
+use crate::api::endpoint::*;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::{
-    body::Body,
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use chrono::Utc;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use axum::body::Body;
 
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
@@ -20,7 +12,6 @@ use super::uploads::{
     accept_chunk, ChunkOutcome, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
 };
 use crate::auth::random_token;
-use crate::{App, Shared};
 
 const THEME_ARCHIVE: &str = "theme.tar.gz";
 const RELEASE_CACHE_SECS: i64 = 6 * 3_600;
@@ -297,8 +288,7 @@ fn config_storage_key(short: &str) -> String {
 }
 
 pub async fn theme_config(
-    State(app): State<Shared>,
-    headers: HeaderMap,
+    (State(app), headers): SiteRequest,
     Path(short): Path<String>,
 ) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);

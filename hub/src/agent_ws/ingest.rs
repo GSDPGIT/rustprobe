@@ -1,6 +1,7 @@
 //! Live agent session registry, JSON-RPC/CBOR frame dispatch, traffic booking,
 //! and outbound push helpers.
 
+use crate::api::endpoint::*;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -10,14 +11,10 @@ use std::{
 };
 
 use anyhow::Result;
-use axum::{
-    extract::{ws::{Message, WebSocket, WebSocketUpgrade}, ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
-use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use serde_json::{json, value::RawValue, Number, Value};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use chrono::DateTime;
+use serde_json::value::RawValue;
+use serde_json::Number;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -25,7 +22,8 @@ use super::{
     geo::{pick_lookup_ip, public, schedule_locate},
     report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
-use crate::{auth::node_ip, db::Db, App, Shared};
+use crate::auth::node_ip;
+use crate::db::Db;
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
@@ -230,9 +228,7 @@ fn verify_bearer<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str)
 }
 
 pub async fn upgrade_agent<const ECHO_ONLY: bool>(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let (node_id, token) = match verify_bearer(&app, &headers) {
@@ -986,7 +982,7 @@ mod tests {
     use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
 
     fn test_app() -> App {
-        App::for_test(Db::open(":memory:").unwrap())
+        App::for_test(Db::memory())
     }
 
     #[test]
@@ -1104,10 +1100,7 @@ mod tests {
     fn auth_enlist_release_and_bearer_rules() {
         let app = test_app();
         let tok = crate::auth::random_token();
-        let id = app
-            .db
-            .create_node(&Node { name: "n".into(), ..Default::default() }, &tok)
-            .unwrap();
+        let id = app.db.seed_node("n", false, &tok);
 
         let mk_hdr = |val: &str| {
             let mut h = HeaderMap::new();

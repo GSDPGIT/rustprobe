@@ -1,20 +1,14 @@
 //! Native WebAuthn Passkeys (ES256 & Ed25519) with inline CBOR decoding,
 //! strict origin/UV verification, and sign-count clone detection.
 
+use crate::api::endpoint::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -24,7 +18,7 @@ use super::session::{
 };
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::PasskeyRecord;
-use crate::{App, Shared, Shown};
+use crate::Shown;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const LOGIN_CAP: usize = 1024;
@@ -508,9 +502,7 @@ pub async fn delete_passkey(Admin(app): Admin, Path(id): Path<i64>) -> Response 
 }
 
 pub async fn passkey_login_start(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
 ) -> Response {
     static START_LIMIT: OnceLock<Throttle> = OnceLock::new();
     let ip = client_ip(&app, &headers, peer.ip());
@@ -577,9 +569,7 @@ fn verify_assertion(app: &App, body: &PasskeyLoginFinishBody) -> Result<(Passkey
 }
 
 pub async fn passkey_login_finish(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    (State(app), ConnectInfo(peer), headers): PeerRequest,
     Json(body): Json<PasskeyLoginFinishBody>,
 ) -> Response {
     let ip = client_ip(&app, &headers, peer.ip());
@@ -621,7 +611,7 @@ mod tests {
         use ring::rand::SystemRandom;
         use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::open(":memory:").unwrap()));
+        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
         let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
@@ -687,7 +677,7 @@ mod tests {
         assert_eq!(fin.status(), StatusCode::OK);
 
         // Login with incremented signCount
-        let ls = passkey_login_start(State(app.clone()), peer, hdrs.clone()).await;
+        let ls = passkey_login_start((State(app.clone()), peer, hdrs.clone())).await;
         let lch = serde_json::from_slice::<serde_json::Value>(
             &axum::body::to_bytes(ls.into_body(), 4096).await.unwrap(),
         )
@@ -705,9 +695,7 @@ mod tests {
         let sig = kp.sign(&rng, &msg).unwrap();
 
         let lf = passkey_login_finish(
-            State(app.clone()),
-            peer,
-            hdrs.clone(),
+            (State(app.clone()), peer, hdrs.clone()),
             Json(PasskeyLoginFinishBody {
                 credential_id: cred_b64.clone(),
                 authenticator_data: URL_SAFE_NO_PAD.encode(&assert_ad),
@@ -719,7 +707,7 @@ mod tests {
         assert_eq!(lf.status(), StatusCode::OK);
 
         // Cloned / rolled-back signCount rejected
-        let ls2 = passkey_login_start(State(app.clone()), peer, hdrs.clone()).await;
+        let ls2 = passkey_login_start((State(app.clone()), peer, hdrs.clone())).await;
         let lch2 = serde_json::from_slice::<serde_json::Value>(
             &axum::body::to_bytes(ls2.into_body(), 4096).await.unwrap(),
         )
@@ -732,9 +720,7 @@ mod tests {
         msg2.extend_from_slice(&Sha256::digest(lcd2.as_bytes()));
         let sig2 = kp.sign(&rng, &msg2).unwrap();
         let clone_res = passkey_login_finish(
-            State(app),
-            peer,
-            hdrs,
+            (State(app), peer, hdrs),
             Json(PasskeyLoginFinishBody {
                 credential_id: cred_b64,
                 authenticator_data: URL_SAFE_NO_PAD.encode(&assert_ad),

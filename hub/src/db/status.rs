@@ -1,19 +1,15 @@
 //! Public status pages, incidents, visitor webhook subscribers, and VAPID Web Push subscriptions.
 
+use super::sql::*;
 use std::net::{IpAddr, Ipv6Addr};
 
-use anyhow::Result;
-use chrono::Utc;
 use ring::hmac;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{read_optional, read_rows};
 use super::models::{
     format_id_csv, map_incident_row, mask_subscriber_target, IncidentInput,
     IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, WebPushSubRow,
 };
 use super::schema::next_id;
-use super::Db;
 
 const INCIDENT_SELECT: &str = "SELECT id, title, body, severity, status, page_slug, node_ids,
     created_at, updated_at, resolved_at FROM incident";
@@ -496,7 +492,7 @@ impl Db {
         session: Option<&str>,
         current_auth: &str,
     ) -> Result<()> {
-        self.write(rusqlite::TransactionBehavior::Immediate, |tx| {
+        self.write(TransactionBehavior::Immediate, |tx| {
             let found: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT id, auth FROM webpush_subscription
@@ -525,7 +521,7 @@ mod tests {
 
     #[test]
     fn status_page_rename_and_delete_purge_scoped_subscriptions() {
-        let db = Db::open(":memory:").unwrap();
+        let db = Db::memory();
         let sp_id = db
             .create_status_page(&StatusPageInput {
                 slug: "vip".into(),
