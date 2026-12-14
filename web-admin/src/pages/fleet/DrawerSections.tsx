@@ -27,24 +27,30 @@ export function UptimeStrip({ sla, bars }: { sla?: number | null; bars?: number[
   )
 }
 
+type GridProps = React.ComponentProps<typeof SectionHeader> & React.PropsWithChildren<{ gap?: 2 | 2.5 }>
+
+const MetricGrid = ({ gap = 2, children, ...header }: GridProps) => (
+  <section className="space-y-2.5">
+    <SectionHeader {...header} />
+    <Columns gap={gap}>{children}</Columns>
+  </section>
+)
+
 export function ServicesSection({ services }: { services?: ServiceStatus[] }) {
   if (!services?.length) return null
   return (
-    <section className="space-y-2.5">
-      <SectionHeader icon={<CheckCircle2 className="size-3.5" />} title="关键服务 / 进程 / 端口守护"
-        right={<span className="tnum text-xs text-muted-foreground">正常 <span className="font-medium text-foreground">{services.filter((s) => s.ok).length}</span> / {services.length}</span>} />
-      <Columns gap={2}>
-        {services.map((svc) => (
-          <InfoCard key={svc.target} className="flex items-center justify-between gap-2 py-2">
-            <div className="min-w-0">
-              <Row gap={1.5}><StatusPill className="px-1 uppercase">{svc.kind}</StatusPill><code className="truncate font-mono font-medium">{svc.name}</code></Row>
-              {svc.detail && <div className="truncate text-[11px] text-muted-foreground">{svc.detail}</div>}
-            </div>
-            <StatusPill tone={svc.ok ? "ok" : "crit"} className="shrink-0">{svc.ok ? "正常" : "异常"}</StatusPill>
-          </InfoCard>
-        ))}
-      </Columns>
-    </section>
+    <MetricGrid icon={<CheckCircle2 className="size-3.5" />} title="关键服务 / 进程 / 端口守护"
+        right={<span className="tnum text-xs text-muted-foreground">正常 <span className="font-medium text-foreground">{services.filter((s) => s.ok).length}</span> / {services.length}</span>}>
+      {services.map((svc) => (
+        <InfoCard key={svc.target} className="flex items-center justify-between gap-2 py-2">
+          <div className="min-w-0">
+            <Row gap={1.5}><StatusPill className="px-1 uppercase">{svc.kind}</StatusPill><code className="truncate font-mono font-medium">{svc.name}</code></Row>
+            {svc.detail && <div className="truncate text-[11px] text-muted-foreground">{svc.detail}</div>}
+          </div>
+          <StatusPill tone={svc.ok ? "ok" : "crit"} className="shrink-0">{svc.ok ? "正常" : "异常"}</StatusPill>
+        </InfoCard>
+      ))}
+    </MetricGrid>
   )
 }
 
@@ -67,33 +73,30 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
   const showPve = Boolean(pve && (pve.lxc_total > 0 || pve.qemu_total > 0)), showZfs = Boolean(zfs?.length)
   if (!showPve && !showZfs && !ups) return null
   return (
-    <section className="space-y-2.5">
-      <SectionHeader icon={<MemoryStick className="size-3.5" />} title="Homelab 宿主机遥测 (PVE / ZFS / UPS)" />
-      <Columns gap={2.5}>
-        {showPve && pve && (
-          <InfoCard className="space-y-1">
-            <div className="font-medium">Proxmox VE 虚拟化</div>
-            <div className="tnum text-muted-foreground">QEMU 虚拟机：<span className="font-medium text-foreground">{pve.qemu_running}</span> / {pve.qemu_total} · LXC 容器：<span className="font-medium text-foreground">{pve.lxc_running}</span> / {pve.lxc_total}</div>
+    <MetricGrid icon={<MemoryStick className="size-3.5" />} gap={2.5} title="Homelab 宿主机遥测 (PVE / ZFS / UPS)">
+      {showPve && pve && (
+        <InfoCard className="space-y-1">
+          <div className="font-medium">Proxmox VE 虚拟化</div>
+          <div className="tnum text-muted-foreground">QEMU 虚拟机：<span className="font-medium text-foreground">{pve.qemu_running}</span> / {pve.qemu_total} · LXC 容器：<span className="font-medium text-foreground">{pve.lxc_running}</span> / {pve.lxc_total}</div>
+        </InfoCard>
+      )}
+      {ups && (
+        <InfoCard className="space-y-1">
+          <Split><span className="font-medium">UPS 不间断电源</span><StatusPill tone={ups.status.startsWith("OL") ? "ok" : "crit"}>{ups.status}</StatusPill></Split>
+          <div className="tnum text-muted-foreground">电量 {ups.charge_pct}% · 负载 {ups.load_pct}%{ups.power_w > 0 ? ` (${ups.power_w}W)` : ""}{ups.runtime_secs > 0 ? ` · 续航 ${uptime(ups.runtime_secs)}` : ""}</div>
+        </InfoCard>
+      )}
+      {showZfs && zfs!.map((pool) => {
+        const pct = pool.size > 0 ? Math.min(100, (pool.alloc / pool.size) * 100) : 0
+        return (
+          <InfoCard key={pool.name} className="space-y-1.5">
+            <Split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Split>
+            <UsageBar percent={pct} warn={80} crit={90} />
+            <div className="tnum text-[11px] text-muted-foreground">{bytes(pool.alloc)} / {bytes(pool.size)} ({pct.toFixed(1)}%)</div>
           </InfoCard>
-        )}
-        {ups && (
-          <InfoCard className="space-y-1">
-            <Split><span className="font-medium">UPS 不间断电源</span><StatusPill tone={ups.status.startsWith("OL") ? "ok" : "crit"}>{ups.status}</StatusPill></Split>
-            <div className="tnum text-muted-foreground">电量 {ups.charge_pct}% · 负载 {ups.load_pct}%{ups.power_w > 0 ? ` (${ups.power_w}W)` : ""}{ups.runtime_secs > 0 ? ` · 续航 ${uptime(ups.runtime_secs)}` : ""}</div>
-          </InfoCard>
-        )}
-        {showZfs && zfs!.map((pool) => {
-          const pct = pool.size > 0 ? Math.min(100, (pool.alloc / pool.size) * 100) : 0
-          return (
-            <InfoCard key={pool.name} className="space-y-1.5">
-              <Split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Split>
-              <UsageBar percent={pct} warn={80} crit={90} />
-              <div className="tnum text-[11px] text-muted-foreground">{bytes(pool.alloc)} / {bytes(pool.size)} ({pct.toFixed(1)}%)</div>
-            </InfoCard>
-          )
-        })}
-      </Columns>
-    </section>
+        )
+      })}
+    </MetricGrid>
   )
 }
 
@@ -134,38 +137,41 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
   )
 }
 
+function GpuMeter({ label, percent }: { label: string; percent: number }) {
+  return (
+    <Stack space={1}>
+      <Split align="stretch" gap={0} className="tnum text-[11px]">
+        <span className="text-muted-foreground">{label}</span>
+        <span className={`font-medium ${levelTextClass(percent, 85, 95)}`}>{percent.toFixed(1)}%</span>
+      </Split>
+      <UsageBar percent={percent} warn={85} crit={95} />
+    </Stack>
+  )
+}
+
 export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
   if (!gpus?.length) return null
   return (
-    <section className="space-y-2.5">
-      <SectionHeader icon={<Gauge className="size-3.5" />} title={`GPU 算力与显存状态 (${gpus.length})`} />
-      <Columns gap={2.5}>
-        {gpus.map((gpu, idx) => {
-          const vramPct = gpu.mem_total > 0 ? Math.min(100, (gpu.mem_used / gpu.mem_total) * 100) : 0
-          return (
-            <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
-              <Split>
-                <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
-                <Row className="tnum shrink-0 text-[11px] text-muted-foreground">
-                  {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
-                  {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
-                </Row>
-              </Split>
-              <Stack space={1}>
-                <Split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">核心利用率</span><span className={`font-medium ${levelTextClass(gpu.util, 85, 95)}`}>{gpu.util.toFixed(1)}%</span></Split>
-                <UsageBar percent={gpu.util} warn={85} crit={95} />
-              </Stack>
-              {gpu.mem_total > 0 && (
-                <Stack space={1}>
-                  <Split align="stretch" gap={0} className="tnum text-[11px]"><span className="text-muted-foreground">显存 {bytes(gpu.mem_used)} / {bytes(gpu.mem_total)}</span><span className={`font-medium ${levelTextClass(vramPct, 85, 95)}`}>{vramPct.toFixed(1)}%</span></Split>
-                  <UsageBar percent={vramPct} warn={85} crit={95} />
-                </Stack>
-              )}
-            </InfoCard>
-          )
-        })}
-      </Columns>
-    </section>
+    <MetricGrid icon={<Gauge className="size-3.5" />} gap={2.5} title={`GPU 算力与显存状态 (${gpus.length})`}>
+      {gpus.map((gpu, idx) => {
+        const vramPct = gpu.mem_total > 0 ? Math.min(100, (gpu.mem_used / gpu.mem_total) * 100) : 0
+        return (
+          <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
+            <Split>
+              <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
+              <Row className="tnum shrink-0 text-[11px] text-muted-foreground">
+                {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
+                {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
+              </Row>
+            </Split>
+            <GpuMeter label="核心利用率" percent={gpu.util} />
+            {gpu.mem_total > 0 && (
+              <GpuMeter label={`显存 ${bytes(gpu.mem_used)} / ${bytes(gpu.mem_total)}`} percent={vramPct} />
+            )}
+          </InfoCard>
+        )
+      })}
+    </MetricGrid>
   )
 }
 
@@ -173,54 +179,48 @@ export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[];
   const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "/", fs: "总磁盘", total: totalSize, used: totalUsed }] : []
   if (!rows.length) return null
   return (
-    <section className="space-y-2.5">
-      <SectionHeader icon={<HardDrive className="size-3.5" />} title={`磁盘与挂载分区 (${rows.length})`} right={totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span>} />
-      <Columns gap={2}>
-        {rows.map((disk) => {
-          const pct = disk.total > 0 ? Math.min(100, (disk.used / disk.total) * 100) : 0
-          return (
-            <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
-              <Split>
-                <Row gap={1.5} className="min-w-0"><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Row>
-                <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
-              </Split>
-              <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
-              <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
-            </InfoCard>
-          )
-        })}
-      </Columns>
-    </section>
+    <MetricGrid icon={<HardDrive className="size-3.5" />} title={`磁盘与挂载分区 (${rows.length})`} right={totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span>}>
+      {rows.map((disk) => {
+        const pct = disk.total > 0 ? Math.min(100, (disk.used / disk.total) * 100) : 0
+        return (
+          <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
+            <Split>
+              <Row gap={1.5} className="min-w-0"><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Row>
+              <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
+            </Split>
+            <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
+            <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
+          </InfoCard>
+        )
+      })}
+    </MetricGrid>
   )
 }
 
 export function SmartSection({ smart }: { smart?: SmartInfo[] }) {
   if (!smart?.length) return null
   return (
-    <section className="space-y-2.5">
-      <SectionHeader icon={<Disc className="size-3.5" />} title={`硬盘 S.M.A.R.T. 健康与磨损寿命 (${smart.length})`} />
-      <Columns gap={2}>
-        {smart.map((dev) => {
-          const meta = SMART_TONES[dev.health ?? ""] ?? { tone: "neutral" as PillTone, label: "未知" }
-          const remain = dev.wear_pct !== undefined ? Math.max(0, 100 - dev.wear_pct) : null
-          const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
-          return (
-            <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
-              <Split>
-                <div className="min-w-0"><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</div>
-                <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
-              </Split>
-              <Cluster gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
-                {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
-                {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
-              </Cluster>
-              {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
-            </InfoCard>
-          )
-        })}
-      </Columns>
-    </section>
+    <MetricGrid icon={<Disc className="size-3.5" />} title={`硬盘 S.M.A.R.T. 健康与磨损寿命 (${smart.length})`}>
+      {smart.map((dev) => {
+        const meta = SMART_TONES[dev.health ?? ""] ?? { tone: "neutral" as PillTone, label: "未知" }
+        const remain = dev.wear_pct !== undefined ? Math.max(0, 100 - dev.wear_pct) : null
+        const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
+        return (
+          <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
+            <Split>
+              <div className="min-w-0"><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</div>
+              <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
+            </Split>
+            <Cluster gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+              {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
+              {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
+              {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
+            </Cluster>
+            {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
+          </InfoCard>
+        )
+      })}
+    </MetricGrid>
   )
 }
 

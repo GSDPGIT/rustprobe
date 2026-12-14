@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import {
@@ -17,7 +16,7 @@ import {
   Toolbar,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { useConfirmDelete, useFormSave, useIntegerField } from "@/lib/useDialogSave"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
 
@@ -73,36 +72,33 @@ function SnippetPanel({ origin, check, defaultMode = "curl" }: { origin: string;
 
 function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Partial<PushCheck>; nodes: Node[]; onClose: () => void; onSaved: (created?: PushCheck) => void }) {
   const editing = typeof initial.id === "number", initPlace = parsePlace(initial.group_name)
-  const [name, setName] = useState(initial.name ?? ""), [intervalStr, setIntervalStr] = useState(String(initial.interval_secs ?? 60))
-  const [graceStr, setGraceStr] = useState(String(initial.grace_secs ?? 60)), [thresholdStr, setThresholdStr] = useState(String(initial.alert_after ?? 3))
+  const [name, setName] = useState(initial.name ?? "")
+  const period = useIntegerField(initial.interval_secs ?? 60, 15, 604800, "期望打卡周期需填 15–604800 秒之间的整数")
+  const grace = useIntegerField(initial.grace_secs ?? 60, 5, 86400, "超时宽限期需填 5–86400 秒之间的整数")
+  const threshold = useIntegerField(initial.alert_after ?? 3, 1, 20, "连续失败告警阈值需填 1–20 之间的整数")
   const [visiblePublic, setVisiblePublic] = useState(editing ? Boolean(initial.public) : true)
   const [placement, setPlacement] = useState<PlaceKind>(initPlace.mode), [exitTag, setExitTag] = useState(initPlace.exitTag)
   const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null), [chain, setChain] = useState(initial.chain ?? "")
-  const [busy, save] = useDialogSave()
-
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
-    const cleanName = name.trim(), iv = Number(intervalStr), gr = Number(graceStr), th = Number(thresholdStr)
-    if (!cleanName) return void toast.error("请填写看门狗任务名称")
-    if (!Number.isInteger(iv) || iv < 15 || iv > 604800) return void toast.error("期望打卡周期需填 15–604800 秒之间的整数")
-    if (!Number.isInteger(gr) || gr < 5 || gr > 86400) return void toast.error("超时宽限期需填 5–86400 秒之间的整数")
-    if (!Number.isInteger(th) || th < 1 || th > 20) return void toast.error("连续失败告警阈值需填 1–20 之间的整数")
-    if (placement === "card" && boundNodeId === null) return void toast.error("「仅节点卡片展示」模式必须选择一个关联节点")
-    if (placement === "exit" && !exitTag.trim()) return void toast.error("「顶栏备用出口」模式请填写出口匹配标签（如 PO0-HK 或 DMIT-MALIBU）")
+  const [busy, submit] = useFormSave(onClose, (commit) => {
+    const cleanName = name.trim()
+    if (!cleanName) return "请填写看门狗任务名称"
+    const error = period.error || grace.error || threshold.error
+    if (error) return error
+    if (placement === "card" && boundNodeId === null) return "「仅节点卡片展示」模式必须选择一个关联节点"
+    if (placement === "exit" && !exitTag.trim()) return "「顶栏备用出口」模式请填写出口匹配标签（如 PO0-HK 或 DMIT-MALIBU）"
 
     const groupName = formatPlace(placement, exitTag), cleanChain = chain.trim()
-    const payload = { name: cleanName, group_name: groupName, interval_secs: iv, grace_secs: gr, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: th }
-    return save(async () => {
-      if (editing) {
-        await updatePushCheck(initial.id!, { ...payload, ...(initial.notify !== undefined ? { notify: initial.notify } : {}) })
-        toast.success(`心跳监控「${cleanName}」已更新`); onClose(); onSaved()
-      } else {
-        const created = await createPushCheck(payload)
-        toast.success(`被动心跳「${cleanName}」已创建`); onClose()
-        onSaved({ ...payload, ...created, name: created.name || cleanName, group_name: created.group_name ?? groupName, last_push_at: created.last_push_at ?? 0, last_status: created.last_status ?? "pending" })
-      }
-    })
-  }
+    const payload = { name: cleanName, group_name: groupName, interval_secs: period.number, grace_secs: grace.number, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: threshold.number }
+    if (editing) {
+      const fields = initial.notify === undefined ? payload : { ...payload, notify: initial.notify }
+      return commit(() => updatePushCheck(initial.id!, fields), `心跳监控「${cleanName}」已更新`, () => onSaved())
+    }
+    return commit(
+      () => createPushCheck(payload),
+      `被动心跳「${cleanName}」已创建`,
+      (created) => onSaved({ ...payload, ...created, name: created.name || cleanName, group_name: created.group_name ?? groupName, last_push_at: created.last_push_at ?? 0, last_status: created.last_status ?? "pending" }),
+    )
+  })
 
   return (
     <DialogFormShell title={editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控"} description="生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。"
@@ -119,33 +115,18 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         <TextField
           label="期望周期（秒）"
           hint="如 60 = 每分钟，300 = 每 5 分钟"
-          type="number"
-          min={15}
-          max={604800}
-          className="tnum"
-          value={intervalStr}
-          onValue={setIntervalStr}
+          {...period.input}
         />
         <TextField
           label="宽限缓冲（秒）"
           hint="超出周期+缓冲判为失联"
-          type="number"
-          min={5}
-          max={86400}
-          className="tnum"
-          value={graceStr}
-          onValue={setGraceStr}
+          {...grace.input}
         />
       </Tiles>
       <TextField
         label="连续失败告警阈值（次）"
         hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"
-        type="number"
-        min={1}
-        max={20}
-        className="tnum"
-        value={thresholdStr}
-        onValue={setThresholdStr}
+        {...threshold.input}
       />
       <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" toggle><Switch checked={visiblePublic} onCheckedChange={setVisiblePublic} /></OptionRow>
       <Field label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重">
@@ -189,21 +170,20 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
   const origin = (site || location.origin).replace(/\/$/, "")
   const [rows, setRows] = useState<PushCheck[]>([]), [draft, setDraft] = useState<Partial<PushCheck> | null>(null)
   const [freshIssued, setFreshIssued] = useState<PushCheck | null>(null), [issuedCache, setIssuedCache] = useState<Record<number, PushCheck>>({})
-  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null), [toDelete, setToDelete] = useState<PushCheck | null>(null)
-  const [deleteBusy, remove] = useDialogSave()
+  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null)
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const refresh = useCallback(() => { listPushChecks().then(setRows).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
-  function confirmDelete() {
-    if (!toDelete) return
-    return remove(async () => {
-      await deletePushCheck(toDelete.id); toast.success(`已删除心跳看门狗「${toDelete.name}」`)
-      if (freshIssued?.id === toDelete.id) setFreshIssued(null)
-      if (openSnippetId === toDelete.id) setOpenSnippetId(null)
-      setToDelete(null); refresh()
-    })
-  }
+  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PushCheck>(
+    deletePushCheck,
+    (item) => `已删除心跳看门狗「${item.name}」`,
+    refresh,
+    ({ id }) => {
+      if (freshIssued?.id === id) setFreshIssued(null)
+      if (openSnippetId === id) setOpenSnippetId(null)
+    },
+  )
 
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
   return (

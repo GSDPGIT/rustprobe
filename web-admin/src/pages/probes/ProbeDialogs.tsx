@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
-import { toast } from "sonner"
 import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
@@ -19,10 +18,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui"
-import { api, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
-import { editProbe, prepareProbe, regionChoices } from "@/lib/probeDraft"
+import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
+import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { useFormSave } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 export interface HttpProbePreset { label: string; name: string; url: string; expectCode: number; chain: string }
@@ -71,60 +70,53 @@ export const StatusBadge = ({ code, expectCode = 0 }: { code: number; expectCode
 export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<PingTask>; nodes: Node[]; onClose: () => void; onSaved: () => void }) {
   const [draft, setDraft] = useState(() => editProbe(task))
   const { kind } = draft
-  const [busy, save] = useDialogSave()
   const selection = useAssignment(nodes, () => task.nodes ?? [], Boolean(task.auto_join))
   const { ids: selectedIds, chosen } = selection
   const { domesticIds, overseasIds, unknownCount } = useMemo(() => regionChoices(nodes), [nodes])
   const samePick = (ids: number[]) => ids.length === selectedIds.length && ids.every((id) => chosen.has(id))
   const update = (fields: Partial<typeof draft>) => setDraft((current) => ({ ...current, ...fields }))
 
-  const text = (key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain") => ({
-    value: draft[key],
-    onValue: (value: string) => update({ [key]: value }),
-  })
+  const field = (
+    key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain",
+    props: Omit<React.ComponentProps<typeof TextField>, "value" | "onValue">,
+  ) => <TextField {...props} value={draft[key]} onValue={(value) => update({ [key]: value })} />
 
-  function handleSave(event: React.FormEvent) {
-    event.preventDefault()
+  const [busy, handleSave] = useFormSave(onClose, (commit) => {
     const result = prepareProbe(draft, selection)
-    if ("error" in result) return void toast.error(result.error)
-    return save(async () => {
-      await api("/ping-tasks", { method: "POST", body: JSON.stringify(result.body) })
-      toast.success("已保存，正在向节点下发")
-      onClose()
-      onSaved()
-    })
-  }
+    if (!result.body) return result.error
+    return commit(
+      () => api("/ping-tasks", jsonInit("POST", result.body)),
+      "已保存，正在向节点下发",
+      () => onSaved(),
+    )
+  })
 
   return (
     <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
       <Stack space={5}>
         <Field label="探测协议"><Segments label="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} /></Field>
         <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
-          <TextField
-            label="名称"
-            fieldClassName="col-span-full sm:col-span-1"
-            autoFocus={!task.id}
-            maxLength={64}
-            {...text("name")}
-            placeholder={kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信"}
-          />
-          <TextField
-            label={kind === "http" ? "请求 URL" : kind === "icmp" ? "目标主机 (IP / 域名)" : "目标地址"}
-            hint={kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速"}
-            maxLength={260}
-            spellCheck={false}
-            {...text("target")}
-            placeholder={kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443"}
-          />
-          <TextField
-            label="间隔（秒）"
-            hint="5–3600"
-            type="number"
-            min="5"
-            max="3600"
-            className="tnum"
-            {...text("interval")}
-          />
+          {field("name", {
+            label: "名称",
+            fieldClassName: "col-span-full sm:col-span-1",
+            autoFocus: !task.id,
+            maxLength: 64,
+            placeholder: kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信",
+          })}
+          {field("target", {
+            label: kind === "http" ? "请求 URL" : kind === "icmp" ? "目标主机 (IP / 域名)" : "目标地址",
+            hint: kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速",
+            placeholder: kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443",
+            maxLength: 260,
+            spellCheck: false,
+          })}
+          {field("interval", {
+            label: "间隔（秒）",
+            hint: `${INTERVAL_SECONDS.min}–${INTERVAL_SECONDS.max}`,
+            type: "number",
+            className: "tnum",
+            ...INTERVAL_SECONDS,
+          })}
         </section>
 
         <Stack space={1.5}>
@@ -151,35 +143,32 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
 
         {kind === "http" && (
           <section className="grid gap-4 rounded-xl border bg-muted/25 p-4 sm:grid-cols-2">
-            <TextField
-              label="期望状态码"
-              hint="留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配"
-              type="number"
-              min="0"
-              max="599"
-              className="tnum bg-background"
-              {...text("code")}
-              placeholder="0（2xx / 3xx 均通过）"
-            />
-            <TextField
-              label="响应关键词断言"
-              hint="非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败"
-              maxLength={128}
-              spellCheck={false}
-              className="bg-background"
-              {...text("expect_keyword")}
-              placeholder="可选，例如 ok 或 healthy"
-            />
+            {field("code", {
+              label: "期望状态码",
+              hint: "留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配",
+              type: "number",
+              min: 0,
+              max: HTTP_STATUS.max,
+              className: "tnum bg-background",
+              placeholder: "0（2xx / 3xx 均通过）",
+            })}
+            {field("expect_keyword", {
+              label: "响应关键词断言",
+              hint: "非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败",
+              maxLength: 128,
+              spellCheck: false,
+              className: "bg-background",
+              placeholder: "可选，例如 ok 或 healthy",
+            })}
           </section>
         )}
 
-        <TextField
-          label="链路说明（可选）"
-          hint="可选，用于首页卡片悬停说明与详情页 Ping 顶部链路注解"
-          maxLength={200}
-          {...text("chain")}
-          placeholder="OVH → PROWEE → ATT5 → OpenAI API"
-        />
+        {field("chain", {
+          label: "链路说明（可选）",
+          hint: "可选，用于首页卡片悬停说明与详情页 Ping 顶部链路注解",
+          maxLength: 200,
+          placeholder: "OVH → PROWEE → ATT5 → OpenAI API",
+        })}
 
         <section className="space-y-3 border-t pt-4">
           <Split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Split>
@@ -207,20 +196,12 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
   const { base, ids, chosen, toggle } = useAssignment(tasks, () =>
     tasks.filter((task) => task.nodes.includes(node.id)).map((task) => task.id),
   )
-  const [busy, save] = useDialogSave()
 
-  function handleSave(event: React.FormEvent) {
-    event.preventDefault()
-    return save(async () => {
-      await api("/nodes/" + node.id + "/ping-tasks", {
-        method: "PUT",
-        body: JSON.stringify({ tasks: ids, base }),
-      })
-      toast.success("已保存，正在下发")
-      onClose()
-      onSaved()
-    })
-  }
+  const [busy, handleSave] = useFormSave(onClose, (commit) => commit(
+    () => api(`/nodes/${node.id}/ping-tasks`, jsonInit("PUT", { tasks: ids, base })),
+    "已保存，正在下发",
+    () => onSaved(),
+  ))
 
   return (
     <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} maxWidth="sm:max-w-xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
@@ -229,6 +210,46 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
         <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />
       </section>
     </DialogFormShell>
+  )
+}
+
+const TABLE_COLUMNS = {
+  node: [["节点", "w-[32%]"], ["探测任务", undefined]],
+  task: [
+    ["名称", "w-[19%]"], ["协议 / 目标", "w-[29%]"], ["状态 / 抖动 / 证书", "w-[22%]"],
+    ["间隔", "w-[9%]"], ["运行节点", "w-[13%]"],
+  ],
+} as const
+
+export function ProbeTable({ view, isAdmin, empty, children }: {
+  view: keyof typeof TABLE_COLUMNS
+  isAdmin: boolean
+  empty: string | false
+  children: React.ReactNode
+}) {
+  const columns = TABLE_COLUMNS[view]
+  const actions = view === "node" ? "w-13 text-right" : "text-right"
+  return (
+    <Card variant="table">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            {columns.map(([label, width]) => <TableHead key={label} className={width}>{label}</TableHead>)}
+            {isAdmin && <TableHead className={actions}>操作</TableHead>}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {children}
+          {empty && (
+            <TableRow>
+              <TableCell colSpan={columns.length + Number(isAdmin)} className="py-10 text-center text-sm text-muted-foreground">
+                {empty}
+              </TableCell>
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
+    </Card>
   )
 }
 
@@ -253,29 +274,23 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
       <div className="flex gap-2">
         <ScopeFields scope={scope} className="min-w-0 flex-1 sm:w-64 sm:flex-none" />
       </div>
-      <Card variant="table">
-        <Table>
-          <TableHeader><TableRow><TableHead className="w-[32%]">节点</TableHead><TableHead>探测任务</TableHead>{isAdmin && <TableHead className="w-13 text-right">操作</TableHead>}</TableRow></TableHeader>
-          <TableBody>
-            {filtered.map((node) => {
-              const assigned = byNode.get(node.id) ?? [], labelList = assigned.join("、")
-              return (
-                <TableRow key={node.id}>
-                  <TableCell className="whitespace-normal">
-                    <div className="font-medium text-balance break-keep">{nameText(node.name)}{node.country && "\u2007"}{node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}</div>
-                    {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
-                  </TableCell>
-                  <TableCell className="max-w-0 text-sm">
-                    {assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>}
-                  </TableCell>
-                  {isAdmin && <TableCell className="text-right"><Button variant="ghost" size="icon" onClick={() => setActiveNode(node)} title="选择监控" aria-label="选择监控"><Pencil /></Button></TableCell>}
-                </TableRow>
-              )
-            })}
-            {!filtered.length && <TableRow><TableCell colSpan={isAdmin ? 3 : 2} className="py-10 text-center text-sm text-muted-foreground">{nodes.length ? "没有匹配的节点" : "还没有节点"}</TableCell></TableRow>}
-          </TableBody>
-        </Table>
-      </Card>
+      <ProbeTable view="node" isAdmin={isAdmin} empty={!filtered.length && (nodes.length ? "没有匹配的节点" : "还没有节点")}>
+        {filtered.map((node) => {
+          const assigned = byNode.get(node.id) ?? [], labelList = assigned.join("、")
+          return (
+            <TableRow key={node.id}>
+              <TableCell className="whitespace-normal">
+                <div className="font-medium text-balance break-keep">{nameText(node.name)}{node.country && "\u2007"}{node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}</div>
+                {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
+              </TableCell>
+              <TableCell className="max-w-0 text-sm">
+                {assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>}
+              </TableCell>
+              {isAdmin && <TableCell className="text-right"><Button variant="ghost" size="icon" onClick={() => setActiveNode(node)} title="选择监控" aria-label="选择监控"><Pencil /></Button></TableCell>}
+            </TableRow>
+          )
+        })}
+      </ProbeTable>
       {isAdmin && activeNode && <NodeProbesDialog node={activeNode} tasks={tasks} onClose={() => setActiveNode(null)} onSaved={reload} />}
     </>
   )

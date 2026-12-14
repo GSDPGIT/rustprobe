@@ -34,11 +34,47 @@ export function useDialogSave() {
   return [busy, save] as const
 }
 
+// Keep editing text (including a blank input) separate from the validated
+// numeric payload, with identical bounds in the control and on submit.
+export function useIntegerField(initial: number, min: number, max: number, message: string) {
+  const [value, onValue] = useState(String(initial))
+  const number = Number(value)
+  const error = Number.isInteger(number) && number >= min && number <= max ? "" : message
+  return { number, error, input: { value, onValue, type: "number", className: "tnum", min, max } }
+}
+
+type Commit = <T>(
+  write: () => Promise<T>,
+  notice: string | ((result: T) => string),
+  saved?: (result: T) => void,
+  onError?: () => void,
+) => Promise<void>
+
+// Validation runs before the busy state. A successful write must notify,
+// dismiss and only then refresh the caller's selection.
+export function useFormSave(close: () => void, prepare: (commit: Commit) => string | Promise<void>) {
+  const [busy, save] = useDialogSave()
+  const commit: Commit = (write, notice, saved, onError) => save(async () => {
+    const result = await write()
+    toast.success(typeof notice === "string" ? notice : notice(result))
+    close()
+    saved?.(result)
+  }, { onError })
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault()
+    const outcome = prepare(commit)
+    if (typeof outcome === "string") return void toast.error(outcome)
+    return outcome
+  }
+  return [busy, submit] as const
+}
+
 // Keep the confirmation open on failure. Refresh only after the success toast and close.
 export function useConfirmDelete<T extends { id: number }>(
   remove: (id: number) => Promise<unknown>,
   message: (target: T) => string,
   refresh: () => void,
+  afterRemove?: (target: T) => void,
 ) {
   const [target, setTarget] = useState<T | null>(null)
   const [busy, save] = useDialogSave()
@@ -47,6 +83,7 @@ export function useConfirmDelete<T extends { id: number }>(
     return save(async () => {
       await remove(target.id)
       toast.success(message(target))
+      afterRemove?.(target)
       setTarget(null)
       refresh()
     })

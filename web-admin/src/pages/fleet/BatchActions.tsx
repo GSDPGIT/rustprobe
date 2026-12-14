@@ -2,8 +2,8 @@ import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { Field, Segments, TextField } from "@/components/FieldKit"
 import { Badge, Button, Choice, Columns, Row, SelectItem, Stack, Toolbar } from "@/components/ui"
-import { api, batchNodes, type Node, type PingTask } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
+import { useFormSave } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
@@ -14,15 +14,11 @@ const CYCLES: readonly [string, string][] = [
 
 export function BatchGroupModal({ ids, nodes, onClose, onDone }: { ids: number[]; nodes: Node[]; onClose: () => void; onDone: () => void }) {
   const [group, setGroup] = useState("")
-  const [busy, save] = useDialogSave()
   const clean = group.trim()
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
-    return save(async () => {
-      await batchNodes({ ids, action: "set_group", group: clean })
-      toast.success(clean ? `已将 ${ids.length} 台节点设为分组「${clean}」` : `已将 ${ids.length} 台节点移出分组`); onDone()
-    })
-  }
+  const [busy, submit] = useFormSave(onDone, (commit) => commit(
+    () => batchNodes({ ids, action: "set_group", group: clean }),
+    clean ? `已将 ${ids.length} 台节点设为分组「${clean}」` : `已将 ${ids.length} 台节点移出分组`,
+  ))
   return (
     <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={clean ? `设为「${clean}」` : "移出分组"}>
       <Field label="目标分组" hint="公开页可见，最多 13 字"><GroupInput nodes={nodes} value={group} onChange={setGroup} /></Field>
@@ -32,17 +28,14 @@ export function BatchGroupModal({ ids, nodes, onClose, onDone }: { ids: number[]
 
 export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onClose: () => void; onDone: () => void }) {
   const [cycle, setCycle] = useState("monthly"), [currency, setCurrency] = useState("CNY")
-  const [busy, save] = useDialogSave()
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const [busy, submit] = useFormSave(onDone, (commit) => {
     const iso = currency.trim().toUpperCase()
-    if (!/^[A-Z]{3}$/.test(iso)) return void toast.error("请填写 3 个字母的 ISO 货币代码，如 CNY、USD、HKD")
-    return save(async () => {
-      await batchNodes({ ids, action: "set_billing", billing_cycle: cycle, currency: iso })
-      toast.success(`已批量更新 ${ids.length} 台节点的计费周期与币种`)
-      onDone()
-    })
-  }
+    if (!/^[A-Z]{3}$/.test(iso)) return "请填写 3 个字母的 ISO 货币代码，如 CNY、USD、HKD"
+    return commit(
+      () => batchNodes({ ids, action: "set_billing", billing_cycle: cycle, currency: iso }),
+      `已批量更新 ${ids.length} 台节点的计费周期与币种`,
+    )
+  })
   return (
     <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={`应用到 ${ids.length} 台`}>
       <Columns>
@@ -69,28 +62,25 @@ export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onC
 export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; onClose: () => void; onDone: () => void }) {
   const [tasks, setTasks] = useState<PingTask[] | null>(null), [picked, setPicked] = useState<Set<number>>(new Set())
   const [mode, setMode] = useState<"bind_ping_tasks" | "unbind_ping_tasks">("bind_ping_tasks")
-  const [busy, save] = useDialogSave()
 
   useEffect(() => {
     let alive = true
-    api<{ tasks?: PingTask[] } | PingTask[]>("/ping-tasks")
-      .then((res) => { if (alive) setTasks(Array.isArray(res) ? res : (res.tasks ?? [])) })
+    fetchPingTasks()
+      .then((items) => { if (alive) setTasks(items) })
       .catch((err: Error) => { if (alive) { toast.error(err.message); setTasks([]) } })
     return () => { alive = false }
   }, [])
 
   const toggle = (id: number) => setPicked((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next })
 
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const [busy, submit] = useFormSave(onDone, (commit) => {
     const taskIds = [...picked]
-    if (!taskIds.length) return void toast.error("请至少勾选一个探测任务")
-    return save(async () => {
-      const res = await batchNodes({ ids, action: mode, task_ids: taskIds })
-      toast.success(mode === "bind_ping_tasks" ? `已为 ${ids.length} 台节点批量绑定 ${taskIds.length} 项探测任务（新增 ${res.affected ?? 0} 条绑定）` : `已为 ${ids.length} 台节点批量解除 ${taskIds.length} 项探测任务（移除 ${res.affected ?? 0} 条绑定）`)
-      onDone()
-    })
-  }
+    if (!taskIds.length) return "请至少勾选一个探测任务"
+    return commit(
+      () => batchNodes({ ids, action: mode, task_ids: taskIds }),
+      (res) => mode === "bind_ping_tasks" ? `已为 ${ids.length} 台节点批量绑定 ${taskIds.length} 项探测任务（新增 ${res.affected ?? 0} 条绑定）` : `已为 ${ids.length} 台节点批量解除 ${taskIds.length} 项探测任务（移除 ${res.affected ?? 0} 条绑定）`,
+    )
+  })
 
   return (
     <DialogFormShell title="批量绑定 / 解绑探测任务" description={`为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`}

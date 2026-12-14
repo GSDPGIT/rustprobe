@@ -16,6 +16,7 @@ import type {
   PathProbeMeasurement,
   PathProbeNode,
   PathProbeRequest,
+  PingTask,
   PushCheck,
   PushCheckPayload,
   PushCheckUpdatePayload,
@@ -26,7 +27,7 @@ import type {
   UserRole,
 } from "./types.ts"
 
-const jsonInit = (method: string, body?: unknown): RequestInit => ({
+export const jsonInit = (method: string, body?: unknown): RequestInit => ({
   method,
   body: body === undefined ? "{}" : JSON.stringify(body),
 })
@@ -105,6 +106,7 @@ export const listPathProbeNodes = (signal?: AbortSignal) =>
 export const runPathProbe = (body: PathProbeRequest, signal?: AbortSignal) =>
   api<PathProbeMeasurement>("/path-probes", { method: "POST", body: JSON.stringify(body), signal })
 
+export const fetchPingTasks = async () => unwrapList<PingTask>(await api("/ping-tasks"), "tasks")
 export const batchNodes = (body: BatchNodesRequest) => api<BatchNodesResponse>("/nodes/batch", jsonInit("POST", body))
 export const reprobeNode = (id: number) => api<ReprobeNodeResponse>(`/nodes/${id}/reprobe`, jsonInit("POST"))
 

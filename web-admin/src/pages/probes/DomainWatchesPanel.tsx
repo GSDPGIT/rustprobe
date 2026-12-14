@@ -4,7 +4,7 @@ import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, TextField } from "@/components/FieldKit"
 import { Badge, Button, Cluster, Columns, Row, Stack, Toolbar } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
-import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
+import { useConfirmDelete, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
@@ -22,26 +22,24 @@ const FlagCheckTag = ({ value, okText, failText }: { value: boolean | number | n
 
 function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial<DomainWatch>; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
-  const [name, setName] = useState(initial.name ?? ""), [domain, setDomain] = useState(initial.domain ?? ""), [portStr, setPortStr] = useState(String(initial.port ?? 443))
-  const [dnsTarget, setDnsTarget] = useState(initial.expect_dns ?? ""), [everyStr, setEveryStr] = useState(String(initial.interval_secs ?? 3600))
-  const [warnDaysStr, setWarnDaysStr] = useState(String(initial.alert_days ?? 14))
-  const [busy, save] = useDialogSave()
+  const [name, setName] = useState(initial.name ?? ""), [domain, setDomain] = useState(initial.domain ?? "")
+  const [dnsTarget, setDnsTarget] = useState(initial.expect_dns ?? "")
+  const port = useIntegerField(initial.port ?? 443, 1, 65535, "TLS 端口请填 1–65535 之间的整数")
+  const period = useIntegerField(initial.interval_secs ?? 3600, 60, 86400, "巡检间隔请填 60–86400 秒之间的整数")
+  const days = useIntegerField(initial.alert_days ?? 14, 1, 365, "提前预警天数请填 1–365 之间的整数")
 
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const [busy, submit] = useFormSave(onClose, (commit) => {
     const cleanName = name.trim(), cleanHost = domain.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
-    const portNum = Number(portStr), iv = Number(everyStr), days = Number(warnDaysStr)
-    if (!cleanName || !cleanHost) return void toast.error("请填写监控名称和域名")
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return void toast.error("TLS 端口请填 1–65535 之间的整数")
-    if (!Number.isInteger(iv) || iv < 60 || iv > 86400) return void toast.error("巡检间隔请填 60–86400 秒之间的整数")
-    if (!Number.isInteger(days) || days < 1 || days > 365) return void toast.error("提前预警天数请填 1–365 之间的整数")
-    const body = { name: cleanName, domain: cleanHost, port: portNum, expect_dns: dnsTarget.trim(), interval_secs: iv, alert_days: days }
-    return save(async () => {
-      if (editing) { await updateDomainWatch(initial.id!, body); toast.success(`域名监控「${cleanName}」已更新`) }
-      else { await createDomainWatch(body); toast.success(`域名监控「${cleanName}」已添加`) }
-      onClose(); onSaved()
-    })
-  }
+    if (!cleanName || !cleanHost) return "请填写监控名称和域名"
+    const error = port.error || period.error || days.error
+    if (error) return error
+    const body = { name: cleanName, domain: cleanHost, port: port.number, expect_dns: dnsTarget.trim(), interval_secs: period.number, alert_days: days.number }
+    return commit(
+      () => editing ? updateDomainWatch(initial.id!, body) : createDomainWatch(body),
+      `域名监控「${cleanName}」已${editing ? "更新" : "添加"}`,
+      () => onSaved(),
+    )
+  })
 
   return (
     <DialogFormShell title={editing ? "编辑域名与证书链监控" : "添加域名与证书链监控"} description="自动查询 RDAP 注册到期日、TLS 证书有效期与中间证书链完整性，并校验权威 DNS 解析防止劫持。"
@@ -59,17 +57,9 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
         />
       </Columns>
       <Columns columns={3}>
-        <TextField label="TLS 端口" type="number" min={1} max={65535} className="tnum" value={portStr} onValue={setPortStr} />
-        <TextField label="巡检间隔（秒）" type="number" min={60} max={86400} className="tnum" value={everyStr} onValue={setEveryStr} />
-        <TextField
-          label="预警阈值（天）"
-          type="number"
-          min={1}
-          max={365}
-          className="tnum"
-          value={warnDaysStr}
-          onValue={setWarnDaysStr}
-        />
+        <TextField label="TLS 端口" {...port.input} />
+        <TextField label="巡检间隔（秒）" {...period.input} />
+        <TextField label="预警阈值（天）" {...days.input} />
       </Columns>
       <TextField
         label="期望 DNS 解析 IP（可选，防劫持断言）"

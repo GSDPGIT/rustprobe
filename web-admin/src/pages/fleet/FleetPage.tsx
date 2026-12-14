@@ -6,7 +6,7 @@ import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Button, Card, Cluster, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
-import { api, batchNodes, byName, fetchFxRates, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { api, batchNodes, byName, fetchFxRates, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useSettings } from "@/lib/siteOptions"
@@ -85,9 +85,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const idPool = useMemo(() => new Set(nodes.map((n) => n.id)), [nodes])
   const chosenIds = useMemo(() => [...rawPicked].filter((id) => idPool.has(id)), [rawPicked, idPool])
-  const chosenSet = useMemo(() => new Set(chosenIds), [chosenIds])
   const visIds = useMemo(() => visible.map((n) => n.id), [visible])
-  const visHit = visIds.filter((id) => chosenSet.has(id)).length
+  const visHit = visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
   const allOn = visIds.length > 0 && visHit === visIds.length
   const halfOn = visHit > 0 && !allOn
 
@@ -129,27 +128,28 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); notifyLocked() } },
   }
 
-  const muteOne = async (id: number, hrs: number) => {
-    const mute_until = hrs > 0 ? Math.floor(Date.now() / 1000) + hrs * 3600 : 0
+  const updateNode = async (id: number, change: { country_pin: string } | { mute_until: number }, notice: string) => {
+    const put = () => api(`/nodes/${id}`, jsonInit("PUT", change))
     try {
-      if (isAdmin) await api(`/nodes/${id}`, { method: "PUT", body: JSON.stringify({ mute_until }) })
-      else await batchNodes({ ids: [id], action: "set_mute", mute_until }).catch(() => api(`/nodes/${id}`, { method: "PUT", body: JSON.stringify({ mute_until }) }))
-      toast.success(hrs > 0 ? `已开启 ${hrs} 小时计划维护静默` : "已取消维护窗口")
+      if (!isAdmin && "mute_until" in change) {
+        await batchNodes({ ids: [id], action: "set_mute", ...change }).catch(put)
+      } else await put()
+      toast.success(notice)
       refresh()
     } catch (e) { toast.error((e as Error).message) }
   }
 
-  const pinFlag = async (id: number, pin: string) => {
-    const iso = pin.trim().toUpperCase()
-    try {
-      await api(`/nodes/${id}`, { method: "PUT", body: JSON.stringify({ country_pin: iso }) })
-      toast.success(iso ? `已修改国旗为 ${regionName(iso)} (${iso})` : "已恢复按 IP 自动识别国旗")
-      refresh()
-    } catch (e) { toast.error((e as Error).message) }
-  }
-
-  const ctxRef = useRef({ drag, filtering, blockDrag, nodes, visIds, muteOne, pinFlag })
-  useLayoutEffect(() => { ctxRef.current = { drag, filtering, blockDrag, nodes, visIds, muteOne, pinFlag } })
+  const pick = (ids: number[], on: boolean) => setRawPicked((prev) => {
+    const next = new Set(prev)
+    for (const id of ids) {
+      if (on) next.add(id)
+      else next.delete(id)
+    }
+    return next
+  })
+  const context = { drag, filtering, blockDrag, nodes, visIds, updateNode, pick }
+  const ctxRef = useRef(context)
+  useLayoutEffect(() => { ctxRef.current = context })
 
   const [handlers] = useState<FleetRowHandlers>(() => {
     const pickModal = { inspect: setInspectNode, ops: setOpsTarget, install: setDeployTarget, edit: setEditNode, delete: setDelTarget }
@@ -166,23 +166,24 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && toast.success(`默认排序已更新（第 ${Math.max(1, Math.min(ids.length, Math.round(rank)))} 位）`, { id: "order-saved", duration: 2000 }))
       },
       triggerAction: (act, id) => { const n = ctxRef.current.nodes.find((x) => x.id === id); if (n) pickModal[act](n) },
-      applyMute: (id, h) => void ctxRef.current.muteOne(id, h),
-      pinCountry: (id, c) => void ctxRef.current.pinFlag(id, c),
-      selectRow: (id, on, shift) => setRawPicked((prev) => {
-        const next = new Set(prev)
-        const list = ctxRef.current.visIds
+      applyMute: (id, hours) => {
+        const mute_until = hours > 0 ? Math.floor(Date.now() / 1000) + hours * 3600 : 0
+        const label = hours > 0 ? `已开启 ${hours} 小时计划维护静默` : "已取消维护窗口"
+        void ctxRef.current.updateNode(id, { mute_until }, label)
+      },
+      pinCountry: (id, pin) => {
+        const iso = pin.trim().toUpperCase()
+        const label = iso ? `已修改国旗为 ${regionName(iso)} (${iso})` : "已恢复按 IP 自动识别国旗"
+        void ctxRef.current.updateNode(id, { country_pin: iso }, label)
+      },
+      selectRow: (id, on, shift) => {
+        const { visIds, pick } = ctxRef.current
         const anchor = lastClickRef.current
-        if (shift && anchor !== null) {
-          const i0 = list.indexOf(anchor); const i1 = list.indexOf(id)
-          if (i0 >= 0 && i1 >= 0) {
-            for (let k = Math.min(i0, i1); k <= Math.max(i0, i1); k++) { if (on) next.add(list[k]); else next.delete(list[k]) }
-            lastClickRef.current = id; return next
-          }
-        }
-        if (on) next.add(id); else next.delete(id)
         lastClickRef.current = id
-        return next
-      }),
+        const start = shift && anchor !== null ? visIds.indexOf(anchor) : -1
+        const end = start >= 0 ? visIds.indexOf(id) : -1
+        pick(end < 0 ? [id] : visIds.slice(Math.min(start, end), Math.max(start, end) + 1), on)
+      },
     }
   })
 
@@ -208,9 +209,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }
 
   const pickedNames = useMemo(() => {
-    const names = nodes.filter((n) => chosenSet.has(n.id)).map((n) => n.name)
+    const names = nodes.filter((n) => rawPicked.has(n.id)).map((n) => n.name)
     return names.length <= 4 ? names.join("、") : `${names.slice(0, 4).join("、")} 等 ${names.length} 台`
-  }, [nodes, chosenSet])
+  }, [nodes, rawPicked])
 
   const rankMap = useMemo(() => new Map(drag.order.map((n, i) => [n.id, i + 1])), [drag.order])
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
@@ -245,8 +246,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               {canOp && (
                 <TableHead className="w-9 pr-0" style={colW(0)}>
                   <input ref={masterCheck} type="checkbox" checked={allOn} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
-                    const on = e.target.checked
-                    setRawPicked((prev) => { const next = new Set(prev); visIds.forEach((id) => (on ? next.add(id) : next.delete(id))); return next })
+                    pick(visIds, e.target.checked)
                   }} />
                 </TableHead>
               )}
@@ -269,7 +269,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
           <TableBody>
             {visible.map((node) => {
               const meta = drag.row(node.id)
-              return <FleetRow key={node.id} {...buildRowModel({ node, rank: rankMap.get(node.id) ?? 1, totalCount: drag.order.length, selected: chosenSet.has(node.id), thresholds, rowClass: meta.className, dragged: meta["data-dragging"], filtering, refused: Boolean(refusal), role, handlers })} />
+              return <FleetRow key={node.id} {...buildRowModel({ node, rank: rankMap.get(node.id) ?? 1, totalCount: drag.order.length, selected: rawPicked.has(node.id), thresholds, rowClass: meta.className, dragged: meta["data-dragging"], filtering, refused: Boolean(refusal), role, handlers })} />
             })}
           </TableBody>
         </Table>
@@ -305,7 +305,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
       {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}
       {isAdmin && opsTarget && <OpsModal node={nodes.find((n) => n.id === opsTarget.id) ?? opsTarget} onClose={() => setOpsTarget(null)} />}
-      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={nodes.filter((n) => chosenSet.has(n.id))} onClose={() => setBatchDlg(null)} onDone={refresh} />}
+      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={nodes.filter((n) => rawPicked.has(n.id))} onClose={() => setBatchDlg(null)} onDone={refresh} />}
       {batchDlg === "ping-bind" && <BatchPingBindModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
       {batchDlg === "group" && <BatchGroupModal ids={chosenIds} nodes={nodes} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
       {batchDlg === "billing" && <BatchBillingModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}

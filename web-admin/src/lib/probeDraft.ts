@@ -39,6 +39,9 @@ function hostOnly(target: string) {
   return /^([^:]+):\d+$/.exec(target)?.[1] ?? target
 }
 
+export const INTERVAL_SECONDS = { min: 5, max: 3600 }
+export const HTTP_STATUS = { min: 100, max: 599 }
+
 export function prepareProbe(
   draft: ReturnType<typeof editProbe>,
   selection: { base: number[]; ids: number[] },
@@ -53,11 +56,11 @@ export function prepareProbe(
     return { error: "HTTP / HTTPS 监控目标须以 https:// 或 http:// 开头" }
   }
   const interval = Number(draft.interval)
-  if (!Number.isInteger(interval) || interval < 5 || interval > 3600) {
+  if (!Number.isInteger(interval) || interval < INTERVAL_SECONDS.min || interval > INTERVAL_SECONDS.max) {
     return { error: "探测间隔要填 5–3600 之间的整数秒" }
   }
   const code = http ? Number(draft.code.trim()) : 0
-  if (code !== 0 && (!Number.isInteger(code) || code < 100 || code > 599)) {
+  if (code !== 0 && (!Number.isInteger(code) || code < HTTP_STATUS.min || code > HTTP_STATUS.max)) {
     return { error: "期望状态码请填 0（或留空）表示 2xx/3xx，或 100–599 之间的 HTTP 状态码" }
   }
   return {

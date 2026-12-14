@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react"
-import { toast } from "sonner"
 import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
@@ -19,12 +18,12 @@ import {
   Switch,
   Tiles,
 } from "@/components/ui"
-import { api, batchNodes, type Node } from "@/lib/controlClient"
+import { api, batchNodes, jsonInit, type Node } from "@/lib/controlClient"
 import { useAssignment } from "@/lib/useAssignment"
 import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
 } from "@/lib/nodeDraft"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { useFormSave } from "@/lib/useDialogSave"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
@@ -74,18 +73,12 @@ export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "grou
 export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
   const [name, setName] = useState("")
   const { chosen, ids, toggle } = useAssignment(nodes, () => [])
-  const [busy, save] = useDialogSave()
   const clean = name.trim()
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    return save(async () => {
-      await batchNodes({ ids, action: "set_group", group: clean })
-      toast.success(clean ? `已把 ${ids.length} 台设为「${clean}」` : `已把 ${ids.length} 台移出分组`)
-      onClose()
-      onSaved(nodes.find((n) => chosen.has(n.id) && n.group !== clean)?.id ?? ids[0], clean)
-    })
-  }
+  const [busy, submit] = useFormSave(onClose, (commit) => commit(
+    () => batchNodes({ ids, action: "set_group", group: clean }),
+    clean ? `已把 ${ids.length} 台设为「${clean}」` : `已把 ${ids.length} 台移出分组`,
+    () => onSaved(nodes.find((n) => chosen.has(n.id) && n.group !== clean)?.id ?? ids[0], clean),
+  ))
 
   return (
     <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" maxWidth="sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitDisabled={busy || !ids.length} submitContent={<><span className="truncate">{clean ? `设为「${clean}」` : "移出分组"}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
@@ -97,19 +90,15 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
 
 export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
   const [name, setName] = useState("")
-  const [busy, save] = useDialogSave()
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
+  const [busy, submit] = useFormSave(onClose, (commit) => {
     const clean = name.trim()
-    if (!clean) return void toast.error("请填写节点名称")
-    return save(async () => {
-      const r = await api<{ id: number }>("/nodes", { method: "POST", body: JSON.stringify({ name: clean }) })
-      toast.success("节点已添加")
-      onClose()
-      onSaved(r.id)
-    })
-  }
+    if (!clean) return "请填写节点名称"
+    return commit(
+      () => api<{ id: number }>("/nodes", jsonInit("POST", { name: clean })),
+      "节点已添加",
+      ({ id }) => onSaved(id),
+    )
+  })
 
   return (
     <DialogFormShell title="添加节点" onClose={onClose} onSubmit={submit} submitLabel="添加" submitDisabled={busy}>
@@ -124,7 +113,6 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const { counters, watchStr, unitKind } = form
   const [probeExtra, setProbeExtra] = useState(node.probe_extra ?? 0)
   const [bumpCount, setBumpCount] = useState(0)
-  const [busy, save] = useDialogSave()
 
   const hubZone = useHubZoneMeta()
   const badTz = Boolean(form.billing_timezone && form.billing_timezone === node.billing_timezone && hubZone.unresolved.includes(form.billing_timezone))
@@ -145,42 +133,30 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
     setForm((prev) => ({ ...prev, counters: { ...prev.counters, [key]: value } }))
   const changeBase = (next: number) => setForm((current) => switchMeter(node, current, next))
 
-  const submit = (event: React.FormEvent) => {
-    event.preventDefault()
+  const [busy, submit] = useFormSave(onClose, (commit) => {
     const plan = prepareNode(node, form, probeExtra)
     if ("error" in plan) {
       setTab(plan.tab)
-      toast.error(plan.error)
-      return
+      return plan.error
     }
 
     const { patch, correction } = plan
     const fields = Object.keys(patch) as (keyof Node)[]
     let correcting = false
-    const put = (suffix: string, body: object) => api(
-      "/nodes/" + node.id + suffix,
-      { method: "PUT", body: JSON.stringify(body) },
-    )
-    return save(async () => {
+    const put = (suffix: string, body: object) => api(`/nodes/${node.id}${suffix}`, jsonInit("PUT", body))
+    const write = async () => {
       if (fields.length) await put("", patch)
-      if (Object.keys(correction).length) {
-        correcting = true
-        await put("/traffic", correction)
-      }
-      toast.success("节点设置已保存")
-      onClose()
-      onSaved(patch.group)
-    }, {
-      onError: () => {
-        if (correcting) return setTab("traffic")
-        const affected = new Set(fields.map((key) => TAB_BY_FIELD[key] ?? "basic"))
-        if (!affected.has(tab)) setTab(TAB_ITEMS.find((item) => affected.has(item.key))?.key ?? tab)
-      },
+      correcting = Object.keys(correction).length > 0
+      if (correcting) await put("/traffic", correction)
+    }
+    return commit(write, "节点设置已保存", () => onSaved(patch.group), () => {
+      if (correcting) return setTab("traffic")
+      const affected = new Set(fields.map((key) => TAB_BY_FIELD[key] ?? "basic"))
+      if (!affected.has(tab)) setTab(TAB_ITEMS.find((item) => affected.has(item.key))?.key ?? tab)
     })
-  }
+  })
 
-  const now = Math.floor(Date.now() / 1000)
-  const muteLeft = (form.mute_until ?? 0) > now ? (form.mute_until ?? 0) - now : 0
+  const muteLeft = Math.max(0, (form.mute_until ?? 0) - Math.floor(Date.now() / 1000))
 
   return (
     <Modal

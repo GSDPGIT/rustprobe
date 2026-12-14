@@ -112,7 +112,12 @@ export function buildRowModel(p: { node: Node; rank: number; totalCount: number;
   }
 }
 
-const IpColumn = memo(function IpColumn({ items }: { items: NonNullable<Node["addresses"]> }) {
+type Addresses = FleetRowModel["addresses"]
+const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
+  a.length === b.length && a.every(({ address, source }, i) => address === b[i].address && source === b[i].source)
+)
+
+const IpColumn = memo(function IpColumn({ items }: { items: Addresses }) {
   if (!items.length) return <span className="text-sm text-muted-foreground">—</span>
   return (
     <div className="grid w-fit gap-y-0.5">
@@ -128,39 +133,48 @@ const IpColumn = memo(function IpColumn({ items }: { items: NonNullable<Node["ad
       ))}
     </div>
   )
-}, (a, b) => JSON.stringify(a.items) === JSON.stringify(b.items))
+}, (a, b) => sameAddresses(a.items, b.items))
 
 function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: number; max: number; name: string; onCommit: (id: number, targetRank: number) => void }) {
-  const [val, setVal] = useState(String(rank))
-  const [focused, setFocused] = useState(false)
-  const cancelRef = useRef(false)
+  const [draft, setDraft] = useState<string | null>(null)
+  const cancelled = useRef(false)
 
-  const commit = (raw: string) => {
-    const parsed = Number.parseInt(raw.trim(), 10)
-    if (!Number.isFinite(parsed) || parsed < 1) return setVal(String(rank))
-    const next = Math.max(1, Math.min(max, parsed))
-    setVal(String(next))
-    if (next !== rank) onCommit(id, next)
+  const finish = (event: React.FocusEvent<HTMLInputElement>) => {
+    setDraft(null)
+    if (cancelled.current) return
+    const parsed = Number.parseInt(event.currentTarget.value.trim(), 10)
+    const next = Math.min(max, parsed)
+    if (Number.isFinite(parsed) && next >= 1 && next !== rank) onCommit(id, next)
   }
 
   return (
     <input
-      type="text" inputMode="numeric" pattern="[0-9]*" value={focused ? val : String(rank)}
+      type="text" inputMode="numeric" pattern="[0-9]*" value={draft ?? String(rank)}
       aria-label={`${name} 排序编号（1-${max}）`} title={`默认排序编号 ${rank}（点击输入 1-${max} 后回车或失焦即可调整）`}
-      onFocus={(e) => { cancelRef.current = false; setVal(String(rank)); setFocused(true); e.currentTarget.select() }}
-      onChange={(e) => setVal(e.target.value.replace(/[^\d]/g, ""))}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur() }
-        else if (e.key === "Escape") { e.preventDefault(); cancelRef.current = true; setVal(String(rank)); setFocused(false); e.currentTarget.blur() }
+      onFocus={(e) => { cancelled.current = false; setDraft(String(rank)); e.currentTarget.select() }}
+      onChange={(e) => setDraft(e.target.value.replace(/[^\d]/g, ""))}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== "Escape") return
+        event.preventDefault()
+        cancelled.current = event.key === "Escape"
+        event.currentTarget.blur()
       }}
-      onBlur={(e) => { setFocused(false); if (cancelRef.current) { cancelRef.current = false; setVal(String(rank)); return } commit(e.currentTarget.value) }}
+      onBlur={finish}
       className="tnum h-7 w-10 rounded-md border border-transparent bg-muted/60 px-1 text-center text-xs font-medium text-foreground transition-colors hover:border-border focus:border-primary focus:bg-background focus:ring-2 focus:ring-primary/20 focus:outline-none"
     />
   )
 }
 
-const rowEqual = (a: FleetRowModel, b: FleetRowModel) =>
-  (Object.keys(a) as (keyof FleetRowModel)[]).every((k) => (k === "addresses" || k === "warnings" ? JSON.stringify(a[k]) === JSON.stringify(b[k]) : a[k] === b[k]))
+function rowEqual(a: FleetRowModel, b: FleetRowModel) {
+  for (const key of Object.keys(a) as (keyof FleetRowModel)[]) {
+    if (a[key] === b[key]) continue
+    if (key === "addresses" && sameAddresses(a.addresses, b.addresses)) continue
+    if (key !== "warnings") return false
+  }
+  return a.warnings.length === b.warnings.length && a.warnings.every(
+    ({ text, tone }, i) => text === b.warnings[i].text && tone === b.warnings[i].tone,
+  )
+}
 
 export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
   const [muteMenu, setMuteMenu] = useState(false)
