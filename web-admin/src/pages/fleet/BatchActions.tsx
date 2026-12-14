@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Field, Segments, TextField } from "@/components/FieldKit"
+import { Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Badge, Button, Choice, Columns, Row, SelectItem, Stack, Toolbar } from "@/components/ui"
 import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
 import { useFormSave } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
-import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 const CYCLES: readonly [string, string][] = [
   ["monthly", "月付 (monthly)"], ["quarterly", "季付 (quarterly)"], ["semiannual", "半年付 (semiannual)"],

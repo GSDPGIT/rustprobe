@@ -1,3 +1,5 @@
+import { flushSync } from "react-dom"
+import { watchFullDocument } from "../../../../web-shared/viewport"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
@@ -15,7 +17,7 @@ import { BatchOpsUpgradeModal, OpsModal } from "@/pages/OpsModal"
 import { BatchBillingModal, BatchGroupModal, BatchPingBindModal } from "@/pages/fleet/BatchActions"
 import { FleetDetailDrawer } from "@/pages/fleet/FleetDetailDrawer"
 import { CreateNode, GroupDialog, NodeForm } from "@/pages/fleet/FleetDialogs"
-import { ATTENTION_FILTERS, buildRowModel, FleetRow, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, FleetRow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
@@ -81,6 +83,13 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const showChips = badgeKey !== "all" || chipList.length > 0 ||
     (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
 
+  const [fullTable, setFullTable] = useState(false)
+  const [fontsReady, setFontsReady] = useState(false)
+  useEffect(() => { void document.fonts.ready.then(() => setFontsReady(true)) }, [])
+  const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
+  useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
+
+  const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
     drag.order.forEach((node, i) => ranks.set(node.id, i + 1))
@@ -263,9 +272,17 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             </TableRow>
           </TableHeader>
           <TableBody>
-            {visible.map((node) => {
+            {visible.map((node, index) => {
               const meta = drag.row(node.id)
-              return <FleetRow key={node.id} {...buildRowModel({ node, rank: rankMap.get(node.id) ?? 1, totalCount: drag.order.length, selected: rawPicked.has(node.id), thresholds, rowClass: meta.className, dragged: meta["data-dragging"], filtering, refused: Boolean(refusal), role, handlers })} />
+              return (
+                <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
+                  deferred={large && !fullTable && index >= 24 && !anchors?.has(node.id)}
+                  selected={rawPicked.has(node.id)} totalCount={drag.order.length}
+                  rowClass={meta.className} dragged={meta["data-dragging"]}
+                  thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
+                  role={role} handlers={handlers}
+                />
+              )
             })}
           </TableBody>
         </Table>

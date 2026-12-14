@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, TextField } from "@/components/FieldKit"
+import { AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Badge, Button, Cluster, Columns, Row, Stack, Toolbar } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
-import { useConfirmDelete, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
-import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
+import { useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
+import { StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
 const DomainDaysTag = ({ days, alertDays = 14 }: { days: number; alertDays?: number }) => (
@@ -22,18 +22,19 @@ const FlagCheckTag = ({ value, okText, failText }: { value: boolean | number | n
 
 function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial<DomainWatch>; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
-  const [name, setName] = useState(initial.name ?? ""), [domain, setDomain] = useState(initial.domain ?? "")
-  const [dnsTarget, setDnsTarget] = useState(initial.expect_dns ?? "")
+  const name = useTextField("监控名称", initial.name, 64)
+  const domain = useTextField("域名 (Domain)", initial.domain, 190)
+  const dnsTarget = useTextField("期望 DNS 解析 IP（可选，防劫持断言）", initial.expect_dns)
   const port = useIntegerField(initial.port ?? 443, 1, 65535, "TLS 端口请填 1–65535 之间的整数")
   const period = useIntegerField(initial.interval_secs ?? 3600, 60, 86400, "巡检间隔请填 60–86400 秒之间的整数")
   const days = useIntegerField(initial.alert_days ?? 14, 1, 365, "提前预警天数请填 1–365 之间的整数")
 
   const [busy, submit] = useFormSave(onClose, (commit) => {
-    const cleanName = name.trim(), cleanHost = domain.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
+    const cleanName = name.text, cleanHost = domain.text.replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
     if (!cleanName || !cleanHost) return "请填写监控名称和域名"
     const error = port.error || period.error || days.error
     if (error) return error
-    const body = { name: cleanName, domain: cleanHost, port: port.number, expect_dns: dnsTarget.trim(), interval_secs: period.number, alert_days: days.number }
+    const body = { name: cleanName, domain: cleanHost, port: port.number, expect_dns: dnsTarget.text, interval_secs: period.number, alert_days: days.number }
     return commit(
       () => editing ? updateDomainWatch(initial.id!, body) : createDomainWatch(body),
       `域名监控「${cleanName}」已${editing ? "更新" : "添加"}`,
@@ -43,16 +44,12 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
 
   return (
     <DialogFormShell title={editing ? "编辑域名与证书链监控" : "添加域名与证书链监控"} description="自动查询 RDAP 注册到期日、TLS 证书有效期与中间证书链完整性，并校验权威 DNS 解析防止劫持。"
-      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitLabel={busy ? "保存中…" : "保存"} submitDisabled={busy}>
+      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel="保存">
       <Columns>
-        <TextField label="监控名称" autoFocus={!editing} maxLength={64} value={name} onValue={setName} placeholder="例如：主站核心域名" />
-        <TextField
-          label="域名 (Domain)"
+        <TextField {...name.input} autoFocus={!editing} placeholder="例如：主站核心域名" />
+        <TextField {...domain.input}
           hint="不含协议头，如 example.com"
-          maxLength={190}
           spellCheck={false}
-          value={domain}
-          onValue={setDomain}
           placeholder="example.com"
         />
       </Columns>
@@ -61,13 +58,10 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
         <TextField label="巡检间隔（秒）" {...period.input} />
         <TextField label="预警阈值（天）" {...days.input} />
       </Columns>
-      <TextField
-        label="期望 DNS 解析 IP（可选，防劫持断言）"
+      <TextField {...dnsTarget.input}
         hint="逗号分隔期望的 A / AAAA 解析结果；非空时若实际解析偏离将立即触发 DNS 劫持告警"
         spellCheck={false}
         className="font-mono text-xs"
-        value={dnsTarget}
-        onValue={setDnsTarget}
         placeholder="例如：203.0.113.10, 2001:db8::1（留空则不校验固定 IP）"
       />
     </DialogFormShell>

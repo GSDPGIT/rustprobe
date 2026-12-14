@@ -170,8 +170,9 @@ export function trafficCorrection(
 }
 
 export function shortAddress(address: string): string {
+  if (address.length <= 22) return address
   const segments = [...address.matchAll(/[^:]+/g)]
-  if (address.length <= 22 || segments.length < 5) return address
+  if (segments.length < 5) return address
   const leftEnd = segments[1].index! + segments[1][0].length
   const rightStart = segments[segments.length - 2].index!
   return `${address.slice(0, leftEnd)}…${address.slice(rightStart)}`

@@ -1,14 +1,8 @@
-import type { FormEvent, ReactNode } from "react"
+import type { ReactNode } from "react"
 import { Command, Segments } from "@/components/FieldKit"
 import {
   Badge,
-  Button,
   Cluster,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Modal,
   Stack,
   Toolbar,
 } from "@/components/ui"
@@ -41,26 +35,6 @@ export const SectionHeader = ({ icon, title, badge, description, action }: { ico
 
 export const EmptyBox = ({ children, className = "" }: { children: ReactNode; className?: string }) => (
   <div className={`rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground ${className}`}>{children}</div>
-)
-
-export const FormModal = ({ title, description, submitLabel, saving = false, maxWidth = "sm:max-w-lg", scrollable = false, onClose, onSubmit, children }: {
-  title: ReactNode; description?: ReactNode; submitLabel: string; saving?: boolean; maxWidth?: string; scrollable?: boolean
-  onClose: () => void; onSubmit: (e: FormEvent) => void; children: ReactNode
-}) => (
-  <Modal
-    onClose={onClose}
-    preventAutoFocus
-    className={`${scrollable ? "max-h-[calc(100dvh-2rem)] overflow-y-auto" : ""} ${maxWidth}`}
-  >
-    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription>{description}</DialogDescription>}</DialogHeader>
-    <form noValidate onSubmit={onSubmit} className="space-y-4">
-      {children}
-      <DialogFooter className="border-t pt-4">
-        <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-        <Button type="submit" disabled={saving}>{saving ? "保存中…" : submitLabel}</Button>
-      </DialogFooter>
-    </form>
-  </Modal>
 )
 
 export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", platformOptions, hint, command, placeholder, commandClass = "", actions }: {

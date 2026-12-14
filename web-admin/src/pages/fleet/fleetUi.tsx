@@ -4,12 +4,7 @@ import { Command, copy, Segments } from "@/components/FieldKit"
 import {
   Badge,
   Button,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Label,
-  Modal,
   ActionMenu,
   Row,
   Split,
@@ -55,25 +50,6 @@ export const SectionHeader = ({ icon, title, right }: { icon?: ReactNode; title:
 
 export const InfoCard = ({ className = "", title, children }: { className?: string; title?: string; children: ReactNode }) => (
   <div title={title} className={`rounded-lg border bg-muted/20 p-3 text-xs ${className}`.trim()}>{children}</div>
-)
-
-export const DialogFormShell = ({
-  title, description, maxWidth = "sm:max-w-md", locked = false, noValidate = false, preventAutoFocus = false,
-  onClose, onSubmit, submitLabel, submitDisabled = false, submitContent, children,
-}: {
-  title: ReactNode; description?: ReactNode; maxWidth?: string; locked?: boolean; noValidate?: boolean; preventAutoFocus?: boolean
-  onClose: () => void; onSubmit: (e: React.FormEvent) => void; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode; children: ReactNode
-}) => (
-  <Modal onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}>
-    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className="tnum leading-relaxed">{description}</DialogDescription>}</DialogHeader>
-    <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
-      {children}
-      <DialogFooter className="border-t pt-4">
-        <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
-        <Button type="submit" disabled={submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{submitContent ?? submitLabel}</Button>
-      </DialogFooter>
-    </form>
-  </Modal>
 )
 
 export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {

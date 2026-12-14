@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, Field, Segments, TextField } from "@/components/FieldKit"
+import { AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Badge, Button, Cluster, Columns, Input, Row, Stack, Toolbar } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
-import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
   { key: "admin", label: "Admin", desc: "全权管理员：拥有面板完整管理、安全设置与节点增删权限", cls: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300" },
@@ -40,7 +39,7 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
 
   return (
     <DialogFormShell title={editing ? `编辑子账号「${initial.username}」` : "创建 RBAC 子账号"} description="子账号通过登录页「切换子账号登录」输入用户名与密码进入后台，自动按角色与授权分组隔离视野。"
-      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitLabel={busy ? "保存中…" : editing ? "保存修改" : "创建账号"} submitDisabled={busy}>
+      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel={editing ? "保存修改" : "创建账号"}>
       <Columns>
         <TextField
           label="用户名"

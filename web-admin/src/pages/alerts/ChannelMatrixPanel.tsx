@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/FieldKit"
+import { ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -18,8 +18,7 @@ import {
   Toolbar,
 } from "@/components/ui"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/controlClient"
-import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
-import { DialogFormShell } from "@/pages/fleet/fleetUi"
+import { useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
   label: string; badgeCls: string; targetLbl: string; targetPh: string; targetHint: string
@@ -47,44 +46,41 @@ const pillCls = (on: boolean) => `rounded-full border px-2.5 py-1 text-xs transi
 
 function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial: Partial<NotifyChannel>; knownGroups: string[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
-  const [name, setName] = useState(initial.name ?? ""), [kind, setKind] = useState<NotifyChannelKind>(initial.kind ?? "feishu")
+  const name = useTextField("通道名称", initial.name, 48)
+  const [kind, setKind] = useState<NotifyChannelKind>(initial.kind ?? "feishu")
   const [target, setTarget] = useState(initial.target ?? ""), [secret, setSecret] = useState(""), [dropSecret, setDropSecret] = useState(false)
   const [enabled, setEnabled] = useState(initial.enabled ?? true), [groups, setGroups] = useState<string[]>(() => splitCsvList(initial.groups ?? ""))
   const [extraGroup, setExtraGroup] = useState(""), [events, setEvents] = useState<string[]>(() => splitCsvList(initial.events ?? ""))
-  const [busy, saveChannel] = useDialogSave()
 
   const spec = PLATFORMS[kind], groupPool = [...new Set([...knownGroups, ...groups])]
   const toggleGroup = (g: string) => setGroups((p) => (p.includes(g) ? p.filter((x) => x !== g) : [...p, g]))
   const addGroup = () => { const c = extraGroup.trim(); if (c) { setGroups((p) => (p.includes(c) ? p : [...p, c])); setExtraGroup("") } }
   const toggleEvent = (k: string) => setEvents((p) => { const n = p.includes(k) ? p.filter((x) => x !== k) : [...p, k]; return n.length === EVENTS.length ? [] : n })
 
-  function save(e: React.FormEvent) {
-    e.preventDefault()
-    if (!name.trim()) return void toast.error("请填写通知通道名称")
-    if (!target.trim()) return void toast.error(`请填写 ${spec.targetLbl}`)
-    if (spec.secretReq && !secret.trim() && (!editing || !initial.secret_set)) return void toast.error(`请填写 ${spec.secretLbl || "密钥"}`)
+  const [busy, save] = useFormSave(onClose, commit => {
+    if (!name.text) return "请填写通知通道名称"
+    if (!target.trim()) return `请填写 ${spec.targetLbl}`
+    if (spec.secretReq && !secret.trim() && (!editing || !initial.secret_set)) return `请填写 ${spec.secretLbl || "密钥"}`
     const body: NotifyChannelPayload = {
-      name: name.trim(), kind, target: target.trim(), groups: groups.join(","), events: events.length === EVENTS.length ? "" : events.join(","), enabled,
+      name: name.text, kind, target: target.trim(), groups: groups.join(","), events: events.length === EVENTS.length ? "" : events.join(","), enabled,
       ...(secret.trim() ? { secret: secret.trim() } : {}), ...(editing && dropSecret && !secret.trim() ? { clear_secret: true } : {}),
     }
-    return saveChannel(async () => {
-      await api(editing ? `/notify-channels/${initial.id}` : "/notify-channels", { method: editing ? "PUT" : "POST", body: JSON.stringify(body) })
-      toast.success(editing ? `通道「${body.name}」已更新` : `通道「${body.name}」已创建`); onClose(); onSaved()
-    })
-  }
+    const path = editing ? `/notify-channels/${initial.id}` : "/notify-channels"
+    return commit(
+      () => api(path, { method: editing ? "PUT" : "POST", body: JSON.stringify(body) }),
+      `通道「${body.name}」已${editing ? "更新" : "创建"}`,
+      onSaved,
+    )
+  })
 
   const secretPh = editing && initial.secret_set && !dropSecret ? "••••••••" : spec.secretPh
   return (
     <DialogFormShell title={editing ? "编辑通知通道" : "添加命名通知通道"} description="支持按节点分组与告警类别精准分流，例如将「亚太主力」的硬件/离线告警推至运维飞书群，账单提醒推至个人 Bark。"
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={save} submitLabel={busy ? "保存中…" : "保存通道"} submitDisabled={busy}>
+      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={save} saving={busy} submitLabel="保存通道">
       <Columns>
-        <TextField
-          label="通道名称"
+        <TextField {...name.input}
           hint="便于识别用途，例如：运维主力飞书群"
           autoFocus={!editing}
-          maxLength={48}
-          value={name}
-          onValue={setName}
           placeholder="运维主力飞书群"
         />
         <Field label="推送平台">

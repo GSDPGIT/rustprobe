@@ -1,6 +1,6 @@
 import { memo, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
-import { ALL_COUNTRY_CODES, CountryBadge, CountryFlag, regionName } from "@/components/RegionFlag"
+import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import {
   ActionMenu,
   Badge,
@@ -15,10 +15,6 @@ import {
   Stack,
 } from "@/components/ui"
 import { groupsOf, inGroup, type Node, type PingTask } from "@/lib/controlClient"
-
-const TOP_ISO = ["CN", "HK", "TW", "MO", "JP", "SG", "KR", "US", "DE", "GB", "NL", "FR", "CA", "AU", "RU"]
-const SORTED_ISO = [...TOP_ISO.filter((c) => ALL_COUNTRY_CODES.includes(c)), ...ALL_COUNTRY_CODES.filter((c) => !TOP_ISO.includes(c))]
-const matchIso = (needle: string) => (needle ? SORTED_ISO.filter((c) => c.toLowerCase().includes(needle) || regionName(c).toLowerCase().includes(needle)) : SORTED_ISO)
 
 function useSearchText() {
   const [query, setQuery] = useState("")
@@ -92,10 +88,7 @@ function CheckBoxMatrix<T extends { id: number }>(p: Selection<T> & {
   children: (item: T) => ReactNode
 }) {
   const [minH, setMinH] = useState(0)
-  let hitCount = 0
-  for (const item of p.visible) {
-    if (p.chosen.has(item.id)) hitCount++
-  }
+  const hitCount = p.visible.reduce((n, item) => n + Number(p.chosen.has(item.id)), 0)
   return (
     <div className="rounded-lg border">
       <Cluster gap={1} className="border-b p-2">

@@ -1,0 +1,44 @@
+// Share one observer across the rows/cards in a view, not one per node.
+type Listener = (entry: IntersectionObserverEntry) => void
+
+export function viewportObserver(margin: number) {
+  const targets = new Map<Element, Listener>()
+  let observer: IntersectionObserver | undefined
+  return (element: Element, visit: Listener) => {
+    observer ??= new IntersectionObserver(entries => {
+      for (const entry of entries) targets.get(entry.target)?.(entry)
+    }, { rootMargin: `${margin}px 0px` })
+    targets.set(element, visit)
+    observer.observe(element)
+    return () => {
+      targets.delete(element)
+      observer?.unobserve(element)
+      if (!targets.size) {
+        observer?.disconnect()
+        observer = undefined
+      }
+    }
+  }
+}
+
+// Printing while a find is in progress must not end the find session.
+export function watchFullDocument(render: (full: boolean) => void) {
+  let finding = false
+  let printing = false
+  const key = (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") finding = true
+    else if (e.key === "Escape") finding = false
+    else return
+    render(finding || printing)
+  }
+  const before = () => { printing = true; render(true) }
+  const after = () => { printing = false; render(finding) }
+  window.addEventListener("keydown", key)
+  window.addEventListener("beforeprint", before)
+  window.addEventListener("afterprint", after)
+  return () => {
+    window.removeEventListener("keydown", key)
+    window.removeEventListener("beforeprint", before)
+    window.removeEventListener("afterprint", after)
+  }
+}

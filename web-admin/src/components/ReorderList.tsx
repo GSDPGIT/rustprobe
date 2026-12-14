@@ -5,13 +5,14 @@ import { toast } from "sonner"
 import { api, keepOrder } from "@/lib/controlClient"
 
 function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
+  if (!tbody || matchMedia("(prefers-reduced-motion: reduce)").matches) return flushSync(mutate)
   const prevTop = new Map<HTMLTableRowElement, number>()
-  for (const tr of tbody?.rows ?? []) {
+  for (const tr of tbody.rows) {
+    if (!tr.cells.length) continue
     prevTop.set(tr, tr.getBoundingClientRect().top)
     for (const anim of tr.getAnimations()) if (anim.id === "slide") anim.cancel()
   }
   flushSync(mutate)
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return
   for (const [tr, y0] of prevTop) {
     const delta = y0 - tr.getBoundingClientRect().top
     if (delta) {
@@ -93,11 +94,21 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
 
     const syncHit = () => {
       if (!withinTable()) return
-      const rows = [...tbody.rows]
+      const rows = tbody.rows
+      if (!rows.length) return
       const relY = p.y - rows[0].offsetParent!.getBoundingClientRect().top
-      const src = rows.findIndex((r) => r.dataset.id === String(activeId))
-      const dst = rows.findIndex((r) => relY >= r.offsetTop && relY < r.offsetTop + r.offsetHeight)
-      if (src < 0 || dst < 0 || src === dst) return
+      const source = tbody.querySelector<HTMLTableRowElement>(`tr[data-id="${activeId}"]`)
+      if (!source) return
+      const src = source.sectionRowIndex
+      // Physical rows remain in document order, including virtual spacers.
+      let dst = 0
+      let end = rows.length
+      while (dst < end) {
+        const mid = (dst + end) >>> 1
+        if (rows[mid].offsetTop + rows[mid].offsetHeight <= relY) dst = mid + 1
+        else end = mid
+      }
+      if (src === dst || dst === rows.length || relY < rows[dst].offsetTop) return
       const dstRow = rows[dst]
       const srcH = rows[src].offsetHeight
       if (dst > src ? relY < dstRow.offsetTop + dstRow.offsetHeight - srcH : relY >= dstRow.offsetTop + srcH) return

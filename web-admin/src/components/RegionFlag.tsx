@@ -8,28 +8,34 @@ const FLAG_MODULES = import.meta.glob<string>("../../node_modules/country-flag-i
   query: "?url",
 })
 
-const FLAG_MAP = new Map<string, string>()
-for (const [assetPath, assetUrl] of Object.entries(FLAG_MODULES)) {
-  const iso = /\/([A-Z]{2})\.svg$/i.exec(assetPath)?.[1]?.toUpperCase()
-  if (iso) FLAG_MAP.set(iso, assetUrl)
+const region = displayNames("region")
+const normalize = (code: string) => code.trim().toUpperCase()
+const preferred = "CN HK TW MO JP SG KR US DE GB NL FR CA AU RU".split(" ")
+const flags = new Map<string, string>()
+for (const [file, url] of Object.entries(FLAG_MODULES)) {
+  const iso = file.match(/\/([A-Z]{2})\.svg$/i)?.[1]
+  if (iso) flags.set(normalize(iso), url)
 }
 
-const region = displayNames("region")
-export const ALL_COUNTRY_CODES = [...FLAG_MAP.keys()].sort()
-
 export function regionName(code: string): string {
-  const iso = code.trim().toUpperCase()
+  const iso = normalize(code)
   return /^[A-Z]{2}$/.test(iso) ? region(iso) || iso : iso
 }
 
-export const CountryFlag = memo(function CountryFlag({
-  code,
-  className = "h-3 w-4.5",
-}: {
-  code: string
-  className?: string
-}) {
-  const src = FLAG_MAP.get(code.trim().toUpperCase())
+const ordered = [...new Set([...preferred.filter(code => flags.has(code)), ...[...flags.keys()].sort()])]
+let index: { code: string; key: string; label: string }[] | undefined
+
+export function matchIso(needle: string) {
+  if (!needle) return ordered
+  index ??= ordered.map(code => ({ code, key: code.toLowerCase(), label: regionName(code).toLowerCase() }))
+  return index.filter(row => row.key.includes(needle) || row.label.includes(needle)).map(row => row.code)
+}
+
+type FlagProps = { code: string; className?: string }
+type BadgeProps = { code: string; pinned?: boolean; compact?: boolean }
+
+export const CountryFlag = memo(function CountryFlag({ code, className = "h-3 w-4.5" }: FlagProps) {
+  const src = flags.get(normalize(code))
   if (!src) return null
   return (
     <img
@@ -43,16 +49,8 @@ export const CountryFlag = memo(function CountryFlag({
   )
 })
 
-export const CountryBadge = memo(function CountryBadge({
-  code,
-  pinned = false,
-  compact = false,
-}: {
-  code: string
-  pinned?: boolean
-  compact?: boolean
-}) {
-  const iso = code.trim().toUpperCase()
+export const CountryBadge = memo(function CountryBadge({ code, compact, pinned }: BadgeProps) {
+  const iso = normalize(code)
   if (!iso) return null
   const label = regionName(iso)
   const tip = pinned ? `${label}（手动指定）` : label

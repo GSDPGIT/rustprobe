@@ -1,4 +1,5 @@
-import { type FormEvent, useRef, useState } from "react"
+import { useRef, useState } from "react"
+import { useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
@@ -47,7 +48,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
   const sections = configSections(entries), wide = fields.length > 6, tabbed = wide && sections.length > 1
   const [sectionIdx, setSectionIdx] = useState(0)
   const [draft, setDraft] = useState(() => normalizeDefaults(fields, configValues(fields, saved)))
-  const [baseline, setBaseline] = useState(saved), [saving, setSaving] = useState(false)
+  const [baseline, setBaseline] = useState(saved)
   const importRef = useRef<HTMLInputElement>(null)
 
   const patch = (key: string, val: unknown) => setDraft((prev) => ({ ...prev, [key]: val }))
@@ -72,16 +73,14 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
     }).catch(() => toast.error("读取配置文件失败"))
   }
 
-  async function handleSave(e: FormEvent) {
-    e.preventDefault()
+  const [saving, handleSave] = useFormSave(onClose, commit => {
     const bad = fields.find((f) => f.type === "number" && !fits(f, valueOf(f)))
     if (bad) {
       setSectionIdx(Math.max(0, sections.findIndex((sec) => sec.fields.includes(bad))))
       const bounds = bad.min !== undefined && bad.max !== undefined ? `${bad.min}–${bad.max} 之间的` : bad.min !== undefined ? `不小于 ${bad.min} 的` : bad.max !== undefined ? `不大于 ${bad.max} 的` : ""
-      return void toast.error(`「${titleOf(bad)}」要填${bounds}数字`)
+      return `「${titleOf(bad)}」要填${bounds}数字`
     }
-    setSaving(true)
-    try {
+    return commit(async () => {
       const cleaned = Object.fromEntries(fields.map((f) => {
         const v = valueOf(f)
         if (NON_EMPTY_KEYS.has(f.key) && typeof v === "string") return [f.key, v.trim() || f.default]
@@ -90,9 +89,8 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       const diff = configOverrides(fields, baseline, cleaned)
       if (hasLayout && !hasSkin) delete diff.skin
       await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(diff) })
-      toast.success("主题设置已保存，公开页刷新后生效"); onClose()
-    } catch (err) { toast.error((err as Error).message) } finally { setSaving(false) }
-  }
+    }, "主题设置已保存，公开页刷新后生效")
+  })
 
   function renderField(f: ConfigField) {
     if (f.type === "boolean") return <OptionRow key={f.key} title={titleOf(f)} hint={f.help} toggle><Switch checked={Boolean(draft[f.key])} onCheckedChange={(v) => patch(f.key, v)} /></OptionRow>

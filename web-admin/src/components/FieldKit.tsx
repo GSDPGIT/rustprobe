@@ -135,6 +135,27 @@ export function OptionRow({ title, hint, toggle = false, below, children }: { ti
   )
 }
 
+export const DialogFormShell = ({
+  title, description, maxWidth = "sm:max-w-md", locked = false, noValidate = false, preventAutoFocus = false,
+  descriptionClass = "tnum leading-relaxed", saving = false,
+  onClose, onSubmit, submitLabel, submitDisabled = false, submitContent, children,
+}: {
+  title: ReactNode; description?: ReactNode; maxWidth?: string; locked?: boolean; noValidate?: boolean; preventAutoFocus?: boolean
+  descriptionClass?: string; saving?: boolean
+  onClose: () => void; onSubmit: (e: React.FormEvent) => void; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode; children: ReactNode
+}) => (
+  <Modal onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}>
+    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className={descriptionClass}>{description}</DialogDescription>}</DialogHeader>
+    <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
+      {children}
+      <DialogFooter className="border-t pt-4">
+        <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+        <Button type="submit" disabled={saving || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{saving ? "保存中…" : submitContent ?? submitLabel}</Button>
+      </DialogFooter>
+    </form>
+  </Modal>
+)
+
 export function ConfirmDialog({ title, description, confirmLabel, busy = false, locked = false, onClose, onConfirm, children }: { title: string; description: string; confirmLabel: string; busy?: boolean; locked?: boolean; onClose: () => void; onConfirm: () => void; children?: ReactNode }) {
   return (
     <Modal onClose={onClose} locked={locked} className="sm:max-w-md">

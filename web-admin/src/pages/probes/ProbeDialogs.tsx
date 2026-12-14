@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
-import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import {
@@ -22,7 +22,6 @@ import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/co
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
 import { useFormSave } from "@/lib/useDialogSave"
-import { DialogFormShell } from "@/pages/fleet/fleetUi"
 
 export interface HttpProbePreset { label: string; name: string; url: string; expectCode: number; chain: string }
 

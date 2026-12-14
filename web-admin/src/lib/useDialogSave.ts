@@ -34,6 +34,12 @@ export function useDialogSave() {
   return [busy, save] as const
 }
 
+// Keep raw editing text intact while exposing a trimmed payload for validation.
+export function useTextField(label: string, initial?: string | null, maxLength?: number) {
+  const [value, onValue] = useState(initial ?? "")
+  return { text: value.trim(), input: { label, maxLength, value, onValue } }
+}
+
 // Keep editing text (including a blank input) separate from the validated
 // numeric payload, with identical bounds in the control and on submit.
 export function useIntegerField(initial: number, min: number, max: number, message: string) {

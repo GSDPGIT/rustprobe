@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import {
@@ -26,7 +26,7 @@ import {
 import { useFormSave } from "@/lib/useDialogSave"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
-import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
+import { MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
 
 const TRAFFIC_MODES: [string, string][] = [["sum", "上下行相加"], ["max", "取较大值"], ["up", "仅上行"], ["down", "仅下行"]]

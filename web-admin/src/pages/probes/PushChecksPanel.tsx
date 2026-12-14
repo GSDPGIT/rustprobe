@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
-import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import {
   Badge,
@@ -16,8 +16,8 @@ import {
   Toolbar,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
-import { useConfirmDelete, useFormSave, useIntegerField } from "@/lib/useDialogSave"
-import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
+import { useConfirmDelete, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
+import { StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
 
 type PlaceKind = "standard" | "card" | "active" | "exit"
@@ -72,22 +72,23 @@ function SnippetPanel({ origin, check, defaultMode = "curl" }: { origin: string;
 
 function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Partial<PushCheck>; nodes: Node[]; onClose: () => void; onSaved: (created?: PushCheck) => void }) {
   const editing = typeof initial.id === "number", initPlace = parsePlace(initial.group_name)
-  const [name, setName] = useState(initial.name ?? "")
+  const name = useTextField("任务名称", initial.name, 64)
   const period = useIntegerField(initial.interval_secs ?? 60, 15, 604800, "期望打卡周期需填 15–604800 秒之间的整数")
   const grace = useIntegerField(initial.grace_secs ?? 60, 5, 86400, "超时宽限期需填 5–86400 秒之间的整数")
   const threshold = useIntegerField(initial.alert_after ?? 3, 1, 20, "连续失败告警阈值需填 1–20 之间的整数")
   const [visiblePublic, setVisiblePublic] = useState(editing ? Boolean(initial.public) : true)
   const [placement, setPlacement] = useState<PlaceKind>(initPlace.mode), [exitTag, setExitTag] = useState(initPlace.exitTag)
-  const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null), [chain, setChain] = useState(initial.chain ?? "")
+  const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null)
+  const chain = useTextField("多跳链路路径（可选）", initial.chain, 200)
   const [busy, submit] = useFormSave(onClose, (commit) => {
-    const cleanName = name.trim()
+    const cleanName = name.text
     if (!cleanName) return "请填写看门狗任务名称"
     const error = period.error || grace.error || threshold.error
     if (error) return error
     if (placement === "card" && boundNodeId === null) return "「仅节点卡片展示」模式必须选择一个关联节点"
     if (placement === "exit" && !exitTag.trim()) return "「顶栏备用出口」模式请填写出口匹配标签（如 PO0-HK 或 DMIT-MALIBU）"
 
-    const groupName = formatPlace(placement, exitTag), cleanChain = chain.trim()
+    const groupName = formatPlace(placement, exitTag), cleanChain = chain.text
     const payload = { name: cleanName, group_name: groupName, interval_secs: period.number, grace_secs: grace.number, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: threshold.number }
     if (editing) {
       const fields = initial.notify === undefined ? payload : { ...payload, notify: initial.notify }
@@ -102,13 +103,9 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
 
   return (
     <DialogFormShell title={editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控"} description="生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。"
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitLabel={busy ? "保存中…" : editing ? "保存修改" : "创建并生成打卡地址"} submitDisabled={busy}>
-      <TextField
-        label="任务名称"
+      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel={editing ? "保存修改" : "创建并生成打卡地址"}>
+      <TextField {...name.input}
         autoFocus={!editing}
-        maxLength={64}
-        value={name}
-        onValue={setName}
         placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron"
       />
       <Tiles gap={4}>
@@ -155,11 +152,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
           {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
         </Choice>
       </Field>
-      <TextField
-        label="多跳链路路径（可选）"
-        maxLength={200}
-        value={chain}
-        onValue={setChain}
+      <TextField {...chain.input}
         placeholder="家中 Debian → 品川 HTTPS → WireGuard → 落地服务"
       />
     </DialogFormShell>

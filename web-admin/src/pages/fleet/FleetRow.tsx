@@ -1,4 +1,5 @@
-import { memo, useRef, useState } from "react"
+import { memo, useCallback, useRef, useState } from "react"
+import { viewportObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
@@ -31,16 +32,22 @@ export interface FleetRowHandlers {
   pinCountry: (id: number, countryPin: string) => void
 }
 
-export interface FleetRowModel {
-  id: number; rank: number; totalCount: number; selected: boolean; name: string
-  country: string; countryAuto: string; countryPinned: boolean; group: string
-  addresses: NonNullable<Node["addresses"]>; online: boolean; isPublic: boolean; notifyOn: boolean
-  mutedFor: string; offlineFor: string; hasMetrics: boolean; cpuPct: number; memPct: number; diskPct: number
-  tempText: string; tempTone: string; stealWarn: boolean; gpuTag: string; containerTag: string; containerWarn: boolean
-  warnings: { text: string; tone: "crit" | "warn" }[]; txRate: string; rxRate: string; usedText: string; quotaTone: string; limitText: string
-  priceText: string; cycleText: string; expiryText: string; expiryTone: string
-  rowClass: string; dragged: true | undefined; filtering: boolean; refused: boolean; role: UserRole; handlers: FleetRowHandlers
+interface FleetRowProps {
+  node: Node
+  rank: number
+  totalCount: number
+  selected: boolean
+  thresholds: FleetThresholds
+  rowClass: string
+  dragged?: true
+  deferred: boolean
+  filtering: boolean
+  refused: boolean
+  role: UserRole
+  handlers: FleetRowHandlers
 }
+
+type FleetRowModel = ReturnType<typeof buildRowModel>
 
 const SOURCE_NOTE: Record<Source, string> = { manual: "手动填写", interface: "网卡地址", exit: "hub 看到的出口，不在节点网卡上（NAT 或代理）", connection: "hub 看到的连接地址" }
 
@@ -70,7 +77,7 @@ export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (n
   { key: "private", label: "不公开", match: (n) => !n.public },
 ]
 
-export function buildRowModel(p: { node: Node; rank: number; totalCount: number; selected: boolean; thresholds: FleetThresholds; rowClass: string; dragged: true | undefined; filtering: boolean; refused: boolean; role: UserRole; handlers: FleetRowHandlers }): FleetRowModel {
+function buildRowModel(p: FleetRowProps) {
   const { node: n, thresholds: t } = p
   const m = n.metrics
   const memCap = m?.mem_total || n.mem_total || 0
@@ -108,7 +115,7 @@ export function buildRowModel(p: { node: Node; rank: number; totalCount: number;
     usedText: bytes(n.month_used, undefined, n.traffic_base), quotaTone: quotaToneClass(n, t.warnAt),
     limitText: n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER,
     priceText: n.price > 0 ? money(n.price, n.currency) : "免费", cycleText: n.price > 0 ? cycleLabel(n.billing_cycle) : "",
-    expiryText, expiryTone, rowClass: p.rowClass, dragged: p.dragged, filtering: p.filtering, refused: p.refused, role: p.role, handlers: p.handlers,
+    expiryText, expiryTone, filtering: p.filtering, refused: p.refused, role: p.role, handlers: p.handlers,
   }
 }
 
@@ -176,14 +183,66 @@ function rowEqual(a: FleetRowModel, b: FleetRowModel) {
   )
 }
 
-export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
+// Keep representative wide cells mounted so auto-layout does not reflow
+// when an unusually long address or a name scrolls into view.
+export function widthAnchors(rows: Node[]) {
+  const anchors = new Set<number>()
+  const ctx = document.createElement("canvas").getContext("2d")
+  if (!ctx) return anchors
+  const family = getComputedStyle(document.body).fontFamily
+  const widest = (font: string, labels: (n: Node) => string[]) => {
+    ctx.font = font
+    let best = 0
+    let id = 0
+    for (const node of rows) {
+      for (const label of labels(node)) {
+        const width = ctx.measureText(label).width
+        if (width > best) {
+          best = width
+          id = node.id
+        }
+      }
+    }
+    if (best) anchors.add(id)
+  }
+  widest(`500 14px ${family}`, n => [n.name.split(" ").at(-1) + n.country])
+  widest(`14px ${family}`, n => n.addresses?.map(a => shortAddress(a.address)) ?? [])
+  return anchors
+}
+
+const observeRow = viewportObserver(320)
+
+// Keep the actual tr for hit testing, scroll targets and the complete order.
+// Only mounted rows build the formatted model and interactive cells.
+export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
+  const { node, dragged, selected, deferred, rowClass } = props
+  const [spacer, setSpacer] = useState<number | null>(0)
+  const watch = useCallback((row: HTMLTableRowElement) => observeRow(row, entry => {
+    if (entry.isIntersecting) setSpacer(null)
+    else if (row.cells.length && !row.matches(":focus-within") && !row.querySelector('[aria-expanded="true"]')) {
+      setSpacer(entry.boundingClientRect.height)
+    }
+  }), [])
+  const mount = !deferred || dragged || spacer === null
+  const estimate = node.metrics || (node.addresses?.length ?? 0) > 1 ? 81 : 61
+  return (
+    <TableRow ref={deferred ? watch : undefined} data-id={node.id} data-dragging={dragged}
+      data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
+      style={mount ? undefined : { height: spacer || estimate }}
+      className={`${rowClass} ${selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
+      {mount && <FleetCells {...buildRowModel(props)} />}
+    </TableRow>
+  )
+})
+
+const FleetCells = memo(function FleetCells(row: FleetRowModel) {
   const isAdmin = row.role === "admin"
   const canOp = isAdmin || row.role === "operator"
   const live = row.online && row.hasMetrics
   const offWarn = live ? null : row.warnings.filter((w) => w.text.startsWith("RBL") || w.tone === "warn")
 
   return (
-    <TableRow data-id={row.id} data-dragging={row.dragged} data-selected={row.selected || undefined} className={`${row.rowClass} ${row.selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
+    <>
       {canOp && (
         <TableCell className="w-9 pr-0">
           <input type="checkbox" checked={row.selected} aria-label={`选择 ${row.name}`} onChange={() => {}} onClick={(e) => row.handlers.selectRow(row.id, e.currentTarget.checked, e.shiftKey)} className="size-3.5 rounded accent-primary align-middle" />
@@ -256,6 +315,6 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
           </>
         )}
       </TableCell>
-    </TableRow>
+    </>
   )
 }, rowEqual)
