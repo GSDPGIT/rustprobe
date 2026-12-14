@@ -127,22 +127,35 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
   a.length === b.length && a.every(({ address, source }, i) => address === b[i].address && source === b[i].source)
 )
 
-// Keep the same trigger through focus and hover. Only build the portal on
-// first open; afterwards Radix manages dismissal and exit animations.
+// A viewport jump can expose dozens of addresses. Keep a native copy
+// button until the first hint request, then let Radix handle dismissal.
 function AddressAction({ address, source }: Addresses[number]) {
-  const [opened, setOpened] = useState(false)
+  const [hint, setHint] = useState<"keyboard" | "pointer" | "closed">()
+  const button = {
+    type: "button" as const,
+    "aria-label": `复制 ${address}`,
+    onClick: () => copy(address, `已复制 ${address}`),
+    className: "tnum group inline-flex items-center gap-1 text-sm hover:text-foreground",
+    children: <>{shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" /></>,
+  }
+  if (!hint) {
+    return <button {...button} data-slot="tooltip-trigger" data-state="closed"
+      onPointerMove={e => {
+        if (e.pointerType !== "touch" && !e.buttons) {
+          const mode = e.currentTarget === document.activeElement ? "keyboard" : "pointer"
+          flushSync(() => setHint(mode))
+        }
+      }}
+      onFocus={e => { if (e.currentTarget.matches(":focus-visible")) setHint("keyboard") }}
+    />
+  }
   return (
-    <Tooltip disableHoverableContent onOpenChange={open => { if (open) setOpened(true) }}>
-      <TooltipTrigger type="button" onClick={() => copy(address, `已复制 ${address}`)}
-        aria-label={`复制 ${address}`} className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground">
-        {shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
-      </TooltipTrigger>
-      {opened && (
-        <TooltipContent side="right" sideOffset={6} className="max-w-xs">
-          <div className="tnum">{address}</div>
-          <div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div>
-        </TooltipContent>
-      )}
+    <Tooltip disableHoverableContent open={hint !== "closed"} onOpenChange={open => setHint(open ? "pointer" : "closed")}>
+      <TooltipTrigger {...button} autoFocus={hint === "keyboard"} />
+      <TooltipContent side="right" sideOffset={6} className="max-w-xs">
+        <div className="tnum">{address}</div>
+        <div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div>
+      </TooltipContent>
     </Tooltip>
   )
 }
