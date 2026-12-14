@@ -94,59 +94,10 @@ macro_rules! node_projection {
     (@cell $cells:ident, $read:expr) => { $read };
 }
 
-node_projection! {
-    row, vault;
-    name: String,
-    #[serde(default = "defaults::enabled")] public: bool => row.next().unwrap_or(true),
-    #[serde(default)] sort: i64,
-    #[serde(default)] price: f64,
-    #[serde(default = "defaults::currency")] currency: String,
-    #[serde(default = "defaults::cycle")] billing_cycle: String,
-    expires_at: Option<String>,
-    #[serde(default)] remark: String,
-    #[serde(default)] public_remark: String,
-    #[serde(default)] traffic_limit: i64,
-    #[serde(default = "defaults::base")] traffic_base: u32 => if row.next::<i64>().ok() == Some(1000) { 1000 } else { 1024 },
-    #[serde(default = "defaults::mode")] traffic_mode: String,
-    #[serde(default = "defaults::reset_day")] traffic_reset_day: u32 => row.next::<i64>().unwrap_or_default() as u32,
-    #[serde(default)] traffic_reset_time: u32 => row.next::<i64>().unwrap_or_default() as u32,
-    #[serde(default)] billing_timezone: String,
-    #[serde(default)] hostname: String,
-    #[serde(default)] os: String,
-    #[serde(default)] kernel: String,
-    #[serde(default)] arch: String,
-    #[serde(default)] virt: String,
-    #[serde(default)] cpu_name: String,
-    #[serde(default)] cpu_cores: i64,
-    #[serde(default)] mem_total: i64,
-    #[serde(default)] swap_total: i64,
-    #[serde(default)] disk_total: i64,
-    #[serde(default)] agent_version: String,
-    #[serde(default)] ip: String,
-    #[serde(default)] ip_other: String,
-    #[serde(default)] ipv4: String,
-    #[serde(default)] ipv6: String,
-    #[serde(default)] country: String,
-    #[serde(default)] country_pin: String,
-    #[serde(default)] ip_rir_country: String,
-    #[serde(default)] group: String as group_name,
-    #[serde(default)] ipv4_pin: String,
-    #[serde(default)] ipv6_pin: String,
-    #[serde(default)] last_seen: i64,
-    #[serde(default)] notify: bool => row.flag().unwrap_or_default(),
-    #[serde(default)] down_since: i64,
-    #[serde(default)] token: String => vault.open(&row.next::<String>().unwrap_or_default()),
-    #[serde(default)] mute_until: i64,
-    #[serde(default)] watch_targets: String,
-    #[serde(default)] probe_extra: i64,
-    #[serde(default, skip_deserializing)] rbl_hits: String,
-    #[serde(default, skip_deserializing)] rbl_checked_at: i64,
-}
-
 // Only the fields listed here are bulk-editable. Keeping assignments beside
 // their bind parameters prevents column drift when adding a setting.
 macro_rules! node_changes {
-    ($($field:ident: $ty:ty $(as $col:ident)?,)+) => {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,)+) => {
         #[derive(Deserialize, Default, PartialEq)]
         #[serde(default)]
         pub struct NodePatch {
@@ -178,61 +129,130 @@ macro_rules! node_changes {
     };
 }
 
-node_changes! {
-    name: String,
-    public: bool,
-    price: f64,
-    currency: String,
-    billing_cycle: String,
-    remark: String,
-    public_remark: String,
-    traffic_limit: i64,
-    traffic_base: u32,
-    traffic_mode: String,
-    traffic_reset_day: u32,
-    traffic_reset_time: u32,
-    billing_timezone: String,
-    notify: bool,
-    country_pin: String,
-    ipv4_pin: String,
-    ipv6_pin: String,
-    group: String as group_name,
-    mute_until: i64,
-    watch_targets: String,
-    probe_extra: i64,
+// Keep column and JSON order while deriving the bulk-edit allowlist from
+// the same declarations. Expiry has its own explicit-null handling above.
+macro_rules! node_layout {
+    ($row:ident, $vault:ident; $(bulk { $($edit:tt)* } stored { $($other:tt)* })+) => {
+        node_projection! { $row, $vault; $($($edit)* $($other)*)+ }
+        node_changes! { $($($edit)*)+ }
+    };
 }
 
-/// Manual counter adjustment from the admin console.
-#[derive(Deserialize, Default)]
-pub struct TrafficPatch {
-    pub total_rx: Option<i64>,
-    pub total_tx: Option<i64>,
-    pub month_rx: Option<i64>,
-    pub month_tx: Option<i64>,
+node_layout! {
+    row, vault;
+    bulk {
+        name: String,
+        #[serde(default = "defaults::enabled")] public: bool => row.next().unwrap_or(true),
+    }
+    stored {
+        #[serde(default)] sort: i64,
+    }
+    bulk {
+        #[serde(default)] price: f64,
+        #[serde(default = "defaults::currency")] currency: String,
+        #[serde(default = "defaults::cycle")] billing_cycle: String,
+    }
+    stored {
+        expires_at: Option<String>,
+    }
+    bulk {
+        #[serde(default)] remark: String,
+        #[serde(default)] public_remark: String,
+        #[serde(default)] traffic_limit: i64,
+        #[serde(default = "defaults::base")] traffic_base: u32 => if row.next::<i64>().ok() == Some(1000) { 1000 } else { 1024 },
+        #[serde(default = "defaults::mode")] traffic_mode: String,
+        #[serde(default = "defaults::reset_day")] traffic_reset_day: u32 => row.next::<i64>().unwrap_or_default() as u32,
+        #[serde(default)] traffic_reset_time: u32 => row.next::<i64>().unwrap_or_default() as u32,
+        #[serde(default)] billing_timezone: String,
+    }
+    stored {
+        #[serde(default)] hostname: String,
+        #[serde(default)] os: String,
+        #[serde(default)] kernel: String,
+        #[serde(default)] arch: String,
+        #[serde(default)] virt: String,
+        #[serde(default)] cpu_name: String,
+        #[serde(default)] cpu_cores: i64,
+        #[serde(default)] mem_total: i64,
+        #[serde(default)] swap_total: i64,
+        #[serde(default)] disk_total: i64,
+        #[serde(default)] agent_version: String,
+        #[serde(default)] ip: String,
+        #[serde(default)] ip_other: String,
+        #[serde(default)] ipv4: String,
+        #[serde(default)] ipv6: String,
+        #[serde(default)] country: String,
+    }
+    bulk {
+        #[serde(default)] country_pin: String,
+    }
+    stored {
+        #[serde(default)] ip_rir_country: String,
+    }
+    bulk {
+        #[serde(default)] group: String as group_name,
+        #[serde(default)] ipv4_pin: String,
+        #[serde(default)] ipv6_pin: String,
+    }
+    stored {
+        #[serde(default)] last_seen: i64,
+    }
+    bulk {
+        #[serde(default)] notify: bool => row.flag().unwrap_or_default(),
+    }
+    stored {
+        #[serde(default)] down_since: i64,
+        #[serde(default)] token: String => vault.open(&row.next::<String>().unwrap_or_default()),
+    }
+    bulk {
+        #[serde(default)] mute_until: i64,
+        #[serde(default)] watch_targets: String,
+        #[serde(default)] probe_extra: i64,
+    }
+    stored {
+        #[serde(default, skip_deserializing)] rbl_hits: String,
+        #[serde(default, skip_deserializing)] rbl_checked_at: i64,
+    }
 }
 
-/// Per-node cumulative, billing-period, and daily byte counters.
-#[derive(Serialize, Debug, Clone, Default, PartialEq)]
-pub struct Traffic {
-    pub total_rx: i64,
-    pub total_tx: i64,
-    pub month_rx: i64,
-    pub month_tx: i64,
-    pub month_start: String,
-    pub day_rx: i64,
-    pub day_tx: i64,
-    #[serde(skip)]
-    pub next_reset: i64,
+// The four manually adjustable counters have the same names as their
+// published values. Day totals and the next reset are server-owned.
+macro_rules! traffic_model {
+    ($($field:ident),+) => {
+        #[derive(Deserialize, Default)]
+        pub struct TrafficPatch {
+            $(pub $field: Option<i64>,)+
+        }
+
+        impl TrafficPatch {
+            pub fn has_negative(&self) -> bool {
+                $(self.$field.is_some_and(|n| n < 0))||+
+            }
+        }
+
+        #[derive(Serialize, Debug, Clone, Default, PartialEq)]
+        pub struct Traffic {
+            $(pub $field: i64,)+
+            pub month_start: String,
+            pub day_rx: i64,
+            pub day_tx: i64,
+            #[serde(skip)]
+            pub next_reset: i64,
+        }
+    };
 }
+
+traffic_model!(total_rx, total_tx, month_rx, month_tx);
 
 impl Traffic {
-    /// Returns metered billing-cycle bytes according to the node's `traffic_mode`.
-    pub fn month_used(&self, traffic_mode: &str) -> i64 {
-        match traffic_mode {
-            "up" => self.month_tx,
-            "down" => self.month_rx,
-            "max" => self.month_rx.max(self.month_tx),
-            _ => self.month_rx.saturating_add(self.month_tx),
+    /// Keep the billed amount and the corresponding alert label in sync.
+    pub fn monthly_meter(&self, mode: &str) -> (i64, &'static str) {
+        let (rx, tx) = (self.month_rx, self.month_tx);
+        match mode {
+            "up" => (tx, "仅上行"),
+            "down" => (rx, "仅下行"),
+            "max" => (rx.max(tx), "取较大值"),
+            _ => (rx.saturating_add(tx), "上下行相加"),
         }
     }
 }
@@ -481,25 +501,35 @@ pub struct PushCheckRow {
     pub chain: String, pub fail_streak: i64, pub alert_after: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PushCheckInput {
-    pub name: String,
-    #[serde(default)]
-    pub group_name: String,
-    #[serde(default = "defaults::push_interval")]
-    pub interval_secs: i64,
-    #[serde(default = "defaults::push_grace")]
-    pub grace_secs: i64,
-    #[serde(default = "defaults::enabled")]
-    pub notify: bool,
-    #[serde(default)]
-    pub public: bool,
-    pub node_id: Option<i64>,
-    #[serde(default)]
-    pub chain: String,
-    #[serde(default = "defaults::alert_after")]
-    pub alert_after: i64,
+// GitOps binds by name and accepts the two short interval aliases. REST
+// binds by numeric ID only. Neither input includes a stored check-in token.
+macro_rules! push_input {
+    ($name:ident, $link:ident: $ty:ty $(, aliases $every:literal, $grace:literal)?) => {
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        pub struct $name {
+            pub name: String,
+            #[serde(default)]
+            pub group_name: String,
+            #[serde(default = "defaults::push_interval" $(, alias = $every)?)]
+            pub interval_secs: i64,
+            #[serde(default = "defaults::push_grace" $(, alias = $grace)?)]
+            pub grace_secs: i64,
+            #[serde(default = "defaults::enabled")]
+            pub notify: bool,
+            #[serde(default)]
+            pub public: bool,
+            #[serde(default)]
+            pub $link: $ty,
+            #[serde(default)]
+            pub chain: String,
+            #[serde(default = "defaults::alert_after")]
+            pub alert_after: i64,
+        }
+    };
 }
+
+push_input!(PushCheckInput, node_id: Option<i64>);
+push_input!(GitOpsPushCheck, node_name: String, aliases "interval_s", "grace_s");
 
 impl Default for PushCheckInput {
     fn default() -> Self {

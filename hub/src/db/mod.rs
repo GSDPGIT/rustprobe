@@ -16,7 +16,7 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
-pub(crate) use models::defaults;
+pub(crate) use models::{defaults, GitOpsPushCheck, StatusPageRow};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,

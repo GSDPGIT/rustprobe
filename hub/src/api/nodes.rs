@@ -724,11 +724,7 @@ pub async fn patch_traffic(
     Path(id): Path<i64>,
     Json(patch): Json<TrafficPatch>,
 ) -> Response {
-    if [patch.total_rx, patch.total_tx, patch.month_rx, patch.month_tx]
-        .into_iter()
-        .flatten()
-        .any(|v| v < 0)
-    {
+    if patch.has_negative() {
         return bad("流量不能是负数");
     }
     match app.db.set_traffic(id, &patch) {

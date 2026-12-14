@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::api::{answer, err, BodyResult, Shared};
 use crate::auth::Admin;
-use crate::db::{defaults, Db, Node, NodePatch, PingTask, PushCheckInput};
+use crate::db::{defaults, Db, GitOpsPushCheck, Node, NodePatch, PingTask, PushCheckInput, StatusPageRow};
 pub use crate::netdiag::DomainWatchBody as GitOpsDomainWatch;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -171,99 +171,123 @@ fn default_interval() -> i64 {
     60
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsNode {
-    pub name: String,
-    #[serde(default)]
-    pub group: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public: Option<bool>,
-    #[serde(default)]
-    pub price: f64,
-    #[serde(default = "defaults::currency")]
-    pub currency: String,
-    #[serde(default = "defaults::cycle")]
-    pub billing_cycle: String,
-    pub expires_at: Option<String>,
-    #[serde(default)]
-    pub public_remark: String,
-    #[serde(default)]
-    pub traffic_limit: i64,
-    #[serde(default = "defaults::base")]
-    pub traffic_base: u32,
-    #[serde(default = "defaults::mode")]
-    pub traffic_mode: String,
-    #[serde(default = "defaults::reset_day")]
-    pub traffic_reset_day: u32,
-    #[serde(default)]
-    pub notify: bool,
-    #[serde(default)]
-    pub watch_targets: String,
-    #[serde(default)]
-    pub probe_extra: i64,
+// One allowlist governs exported values and the patch applied on import.
+// Visibility is tri-state: an omitted flag must preserve a private node.
+macro_rules! node_settings {
+    ($($field:ident: $ty:ty $(= $fallback:literal)?,)+) => {
+        #[derive(Serialize, Deserialize, Debug, Clone)]
+        pub struct GitOpsNode {
+            pub name: String,
+            #[serde(default)]
+            pub group: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub public: Option<bool>,
+            $(
+                #[serde(default $(= $fallback)?)]
+                pub $field: $ty,
+            )+
+        }
+
+        impl From<Node> for GitOpsNode {
+            fn from(node: Node) -> Self {
+                Self {
+                    name: node.name,
+                    group: node.group,
+                    public: Some(node.public),
+                    $($field: node.$field,)+
+                }
+            }
+        }
+
+        impl GitOpsNode {
+            fn into_patch(self, name: String) -> NodePatch {
+                NodePatch {
+                    name: Some(name),
+                    group: Some(self.group),
+                    public: self.public,
+                    $($field: Some(self.$field),)+
+                    ..Default::default()
+                }
+            }
+        }
+    };
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsPingTask {
-    pub name: String,
-    pub target: String,
-    #[serde(default = "defaults::protocol")]
-    pub kind: String,
-    #[serde(default = "default_interval")]
-    pub interval: i64,
-    #[serde(default)]
-    pub auto_join: bool,
-    #[serde(default)]
-    pub expect_code: i64,
-    #[serde(default)]
-    pub expect_keyword: String,
-    #[serde(default)]
-    pub card_pin: bool,
-    #[serde(default)]
-    pub chain: String,
-    #[serde(default)]
-    pub nodes: Vec<String>,
+node_settings! {
+    price: f64,
+    currency: String = "defaults::currency",
+    billing_cycle: String = "defaults::cycle",
+    expires_at: Option<String>,
+    public_remark: String,
+    traffic_limit: i64,
+    traffic_base: u32 = "defaults::base",
+    traffic_mode: String = "defaults::mode",
+    traffic_reset_day: u32 = "defaults::reset_day",
+    notify: bool,
+    watch_targets: String,
+    probe_extra: i64,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsPushCheck {
-    pub name: String,
-    #[serde(default)]
-    pub group_name: String,
-    #[serde(default = "defaults::push_interval", alias = "interval_s")]
-    pub interval_secs: i64,
-    #[serde(default = "defaults::push_grace", alias = "grace_s")]
-    pub grace_secs: i64,
-    #[serde(default = "defaults::enabled")]
-    pub notify: bool,
-    #[serde(default)]
-    pub public: bool,
-    #[serde(default)]
-    pub node_name: String,
-    #[serde(default)]
-    pub chain: String,
-    #[serde(default = "defaults::alert_after")]
-    pub alert_after: i64,
+// Export only configuration, resolving numeric links to portable node names.
+// The declaration order also determines the YAML/JSON field order.
+macro_rules! linked_config {
+    ($name:ident from $ty:ty, $row:ident, $lookup:ident {
+        required { $($key:ident: $key_ty:ty,)+ }
+        $($field:ident: $kind:ty $(= $factory:literal)? $(=> $value:expr)?,)+
+    }) => {
+        #[derive(Serialize, Deserialize, Debug, Clone)]
+        pub struct $name {
+            $(pub $key: $key_ty,)+
+            $(
+                #[serde(default $(= $factory)?)]
+                pub $field: $kind,
+            )+
+        }
+
+        impl $name {
+            fn export($row: $ty, $lookup: impl FnOnce(Vec<i64>) -> Vec<String>) -> Self {
+                Self {
+                    $($key: $row.$key,)+
+                    $($field: linked_config!(@value $row.$field $(, $value)?),)+
+                }
+            }
+        }
+    };
+    (@value $field:expr) => { $field };
+    (@value $field:expr, $value:expr) => { $value };
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsStatusPage {
-    pub slug: String,
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: String,
-    #[serde(default)]
-    pub logo_url: String,
-    #[serde(default)]
-    pub groups: String,
-    #[serde(default)]
-    pub nodes: Vec<String>,
-    #[serde(default)]
-    pub show_hardware: bool,
-    #[serde(default = "defaults::enabled")]
-    pub show_matrix: bool,
-    #[serde(default)]
-    pub custom_domain: String,
+linked_config! {
+    GitOpsPingTask from PingTask, task, names {
+        required {
+            name: String,
+            target: String,
+        }
+        kind: String = "defaults::protocol",
+        interval: i64 = "default_interval",
+        auto_join: bool,
+        expect_code: i64,
+        expect_keyword: String,
+        card_pin: bool,
+        chain: String,
+        nodes: Vec<String> => names(task.nodes),
+    }
+}
+
+linked_config! {
+    GitOpsStatusPage from StatusPageRow, page, names {
+        required {
+            slug: String,
+            title: String,
+        }
+        subtitle: String,
+        logo_url: String,
+        groups: String,
+        nodes: Vec<String> => names(page.node_ids),
+        show_hardware: bool,
+        show_matrix: bool = "defaults::enabled",
+        custom_domain: String,
+    }
 }
 
 // ---- Pure-Rust YAML Serializer & Parser ----
@@ -751,46 +775,11 @@ fn active_theme_name(db: &Db) -> String {
 
 pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
     let nodes = app.db.nodes()?;
-    let names: HashMap<_, _> = nodes.iter().map(|node| (node.id, node.name.clone())).collect();
-    let linked = |ids: Vec<i64>| ids.into_iter().filter_map(|id| names.get(&id).cloned()).collect();
-
-    let git_nodes = nodes
-        .into_iter()
-        .map(|n| GitOpsNode {
-            name: n.name,
-            group: n.group,
-            public: Some(n.public),
-            price: n.price,
-            currency: n.currency,
-            billing_cycle: n.billing_cycle,
-            expires_at: n.expires_at,
-            public_remark: n.public_remark,
-            traffic_limit: n.traffic_limit,
-            traffic_base: n.traffic_base,
-            traffic_mode: n.traffic_mode,
-            traffic_reset_day: n.traffic_reset_day,
-            notify: n.notify,
-            watch_targets: n.watch_targets,
-            probe_extra: n.probe_extra,
-        })
-        .collect();
-
-    let ping_tasks = app
-        .db
-        .ping_tasks()?
-        .into_iter()
-        .map(|t| GitOpsPingTask {
-            name: t.name,
-            target: t.target,
-            kind: t.kind,
-            interval: t.interval,
-            auto_join: t.auto_join,
-            expect_code: t.expect_code,
-            expect_keyword: t.expect_keyword,
-            card_pin: t.card_pin,
-            chain: t.chain,
-            nodes: linked(t.nodes),
-        })
+    let names: HashMap<_, _> = nodes.iter().map(|node| (node.id, &node.name)).collect();
+    let lookup = |id: i64| names.get(&id).copied().cloned();
+    let linked = |ids: Vec<i64>| ids.into_iter().filter_map(lookup).collect();
+    let ping_tasks = app.db.ping_tasks()?.into_iter()
+        .map(|task| GitOpsPingTask::export(task, linked))
         .collect();
 
     let domain_watches = app
@@ -818,28 +807,16 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
             grace_secs: p.grace_secs,
             notify: p.notify,
             public: p.public,
-            node_name: p.node_id.and_then(|nid| names.get(&nid).cloned()).unwrap_or_default(),
+            node_name: p.node_id.and_then(lookup).unwrap_or_default(),
             chain: p.chain,
             alert_after: p.alert_after,
         })
         .collect();
 
-    let status_pages = app
-        .db
-        .status_pages()?
-        .into_iter()
-        .map(|sp| GitOpsStatusPage {
-            slug: sp.slug,
-            title: sp.title,
-            subtitle: sp.subtitle,
-            logo_url: sp.logo_url,
-            groups: sp.groups,
-            nodes: linked(sp.node_ids),
-            show_hardware: sp.show_hardware,
-            show_matrix: sp.show_matrix,
-            custom_domain: sp.custom_domain,
-        })
+    let status_pages = app.db.status_pages()?.into_iter()
+        .map(|page| GitOpsStatusPage::export(page, linked))
         .collect();
+    let git_nodes = nodes.into_iter().map(GitOpsNode::from).collect();
 
     let active_theme = active_theme_name(&app.db);
     let theme_config = app
@@ -885,24 +862,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             if !gn.price.is_finite() || gn.price < 0.0 {
                 bail!("节点 {name} 的价格必须为非负有限数值");
             }
-            let mut patch = NodePatch {
-                name: Some(name.clone()),
-                public: gn.public,
-                price: Some(gn.price),
-                currency: Some(gn.currency),
-                billing_cycle: Some(gn.billing_cycle),
-                expires_at: Some(gn.expires_at),
-                public_remark: Some(gn.public_remark),
-                traffic_limit: Some(gn.traffic_limit),
-                traffic_base: Some(gn.traffic_base),
-                traffic_mode: Some(gn.traffic_mode),
-                traffic_reset_day: Some(gn.traffic_reset_day),
-                notify: Some(gn.notify),
-                group: Some(gn.group),
-                watch_targets: Some(gn.watch_targets),
-                probe_extra: Some(gn.probe_extra),
-                ..Default::default()
-            };
+            let mut patch = gn.into_patch(name.clone());
             if let Some(msg) = crate::api::patch_error(&mut patch) {
                 bail!("节点 {name} 配置不合法: {msg}");
             }

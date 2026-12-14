@@ -393,7 +393,7 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
             let tr = traffic_map.get(&node.id).unwrap_or(&zero);
             body.push_str(&format!(
                 "rustprobe_node_traffic_month_used_bytes{{{lbl}}} {}\n",
-                tr.month_used(&node.traffic_mode)
+                tr.monthly_meter(&node.traffic_mode).0
             ));
             body.push_str(&format!(
                 "rustprobe_node_traffic_limit_bytes{{{lbl}}} {}\n",

@@ -604,7 +604,7 @@ fn sweep_traffic(
         let Some(t) = traffic_map.get(&node.id) else {
             continue;
         };
-        let used = t.month_used(&node.traffic_mode);
+        let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
         let hit = |p: i64| i128::from(used) * 100 >= i128::from(node.traffic_limit) * i128::from(p);
         let tier = if hit(100) {
             100
@@ -618,12 +618,6 @@ fn sweep_traffic(
         if tier == 0 || already || !initialized {
             continue;
         }
-        let mode_lbl = match node.traffic_mode.as_str() {
-            "up" => "仅上行",
-            "down" => "仅下行",
-            "max" => "取较大值",
-            _ => "上下行相加",
-        };
         let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
         alerts.push((
             node.name.as_str(),

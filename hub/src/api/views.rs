@@ -428,7 +428,7 @@ impl FleetReadings {
             last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
             metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware }),
             traffic,
-            month_used: traffic.month_used(&node.traffic_mode),
+            month_used: traffic.monthly_meter(&node.traffic_mode).0,
         }
     }
 }
