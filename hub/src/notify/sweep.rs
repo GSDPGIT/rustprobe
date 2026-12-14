@@ -37,19 +37,18 @@ struct Latch { streak: u8, active: bool }
 
 impl Latch {
     fn feed(&mut self, value: f64, limit: i64, required: u8) -> Option<bool> {
-        let req = required.max(1);
-        if self.active {
-            let floor = if limit > DEADBAND_PCT { (limit - DEADBAND_PCT) as f64 } else { limit as f64 };
-            if value < floor { (self.active, self.streak) = (false, 0); return Some(false); }
-            return None;
+        let was_active = self.active;
+        let floor = if limit > DEADBAND_PCT { limit - DEADBAND_PCT } else { limit };
+        match was_active {
+            true if value < floor as f64 => *self = Self::default(),
+            false if value >= limit as f64 => {
+                self.streak = self.streak.saturating_add(1);
+                self.active = self.streak >= required.max(1);
+            }
+            false => self.streak = 0,
+            true => {}
         }
-        if value >= limit as f64 {
-            self.streak = self.streak.saturating_add(1);
-            if self.streak >= req { self.active = true; return Some(true); }
-        } else {
-            self.streak = 0;
-        }
-        None
+        (self.active != was_active).then_some(self.active)
     }
 }
 
@@ -548,42 +547,45 @@ fn sweep_traffic(
     let raw_state = match app.db.lookup(TRAFFIC_ALERTED) {
         Ok(s) => s,
         Err(err) => {
-            st.traffic_err
-                .failed(("read", crate::db::error_code(&err)), err.context("reading them"));
+            st.traffic_err.failed(("read", crate::db::error_code(&err)), err.context("reading them"));
             return Ok(());
         }
     };
 
-    let parsed: Option<BTreeMap<i64, (String, i64)>> = raw_state
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+    let parsed: Option<BTreeMap<i64, (String, i64)>> =
+        raw_state.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let initialized = parsed.is_some();
     let mut tracker = parsed.unwrap_or_default();
     tracker.retain(|id, _| active_ids.contains(id));
 
-    let mut alerts = Vec::new();
     let traffic = (armed && pct_limit > 0).then(|| app.db.all_traffic());
-    for node in samples.iter().filter(|s| s.visible()).map(|s| s.node) {
-        if node.traffic_limit <= 0 { continue; }
-        let Some(t) = traffic.as_ref().and_then(|table| table.get(&node.id)) else { continue };
-        let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
-        let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
-        let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
-        let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
-        if prior == Some(tier) { continue; }
-        tracker.insert(node.id, (t.month_start.clone(), tier));
-        if !initialized || tier == 0 || prior.is_some_and(|old| old >= tier) { continue; }
-        alerts.push((
-            node.name.as_str(),
-            node.group.as_str(),
-            format!(
-                "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
-                format_gb(used, node.traffic_base),
-                format_gb(node.traffic_limit, node.traffic_base),
-                t.month_start
-            ),
-        ));
-    }
+    let alerts = samples
+        .iter()
+        .filter(|s| s.visible() && s.node.traffic_limit > 0)
+        .filter_map(|sample| {
+            let node = sample.node;
+            let t = traffic.as_ref()?.get(&node.id)?;
+            let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
+            let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
+            let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
+            let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
+            if prior != Some(tier) {
+                tracker.insert(node.id, (t.month_start.clone(), tier));
+            }
+            (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
+                (
+                    node.name.as_str(),
+                    node.group.as_str(),
+                    format!(
+                        "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
+                        format_gb(used, node.traffic_base),
+                        format_gb(node.traffic_limit, node.traffic_base),
+                        t.month_start
+                    ),
+                )
+            })
+        })
+        .collect();
 
     let serialized = serde_json::to_string(&tracker)?;
     if raw_state.as_ref() != Some(&serialized) {
@@ -628,8 +630,16 @@ struct Threshold<'a> {
 }
 
 impl<'a> Threshold<'a> {
-    fn new(gauge: Gauge, limit: i64, required: u8) -> Self {
-        Self { gauge, limit, required, changes: Changes::default() }
+    fn read(&mut self, health: &mut Health, node: &'a Node, rep: &Report) {
+        let reading = match self.gauge {
+            Gauge::Cpu => rep.figure("cpu").and_then(serde_json::Number::as_f64).map(|pct| (pct, None)),
+            Gauge::Mem => used_pct(rep, "mem_used", "mem_total", node.mem_total).map(|pct| (pct, None)),
+            Gauge::Disk => disk_usage(rep, node.disk_total, self.limit),
+            Gauge::Loss => None, // queried once per fleet below
+        };
+        if let Some((pct, source)) = reading {
+            self.sample(health, node, pct, source);
+        }
     }
 
     fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>) {
@@ -704,13 +714,17 @@ fn sweep_metrics_and_health(
     now: i64,
     notes: &mut Vec<Note>,
 ) {
-    let cpu_lim = read_int(app, "notify_cpu");
-    let mem_lim = read_int(app, "notify_mem");
-    let disk_lim = read_int(app, "notify_disk");
-    let loss_lim = read_int(app, "notify_loss");
     let cert_lim = read_int(app, "notify_cert");
-    let loss_req = required_sweeps(read_int(app, "notify_loss_mins"));
     let metric_req = required_sweeps(read_int(app, "notify_metric_mins"));
+    let mut thresholds = GAUGES.map(|gauge| {
+        let (key, required) = match gauge {
+            Gauge::Cpu => ("notify_cpu", metric_req),
+            Gauge::Mem => ("notify_mem", metric_req),
+            Gauge::Disk => ("notify_disk", metric_req),
+            Gauge::Loss => ("notify_loss", required_sweeps(read_int(app, "notify_loss_mins"))),
+        };
+        Threshold { gauge, limit: read_int(app, key), required, changes: Changes::default() }
+    });
     let on_container = read_toggle(app, "notify_container", false);
     let on_smart = read_toggle(app, "notify_smart", true);
     let on_service = read_toggle(app, "notify_service", true);
@@ -721,10 +735,6 @@ fn sweep_metrics_and_health(
         st.cert_days_sent.clear();
     }
 
-    let mut cpu = Threshold::new(Gauge::Cpu, cpu_lim, metric_req);
-    let mut mem = Threshold::new(Gauge::Mem, mem_lim, metric_req);
-    let mut disk = Threshold::new(Gauge::Disk, disk_lim, metric_req);
-    let mut loss = Threshold::new(Gauge::Loss, loss_lim, loss_req);
     let mut loss_nodes = Vec::new();
     let mut containers = Vec::new();
     let mut smart = Vec::new();
@@ -744,7 +754,7 @@ fn sweep_metrics_and_health(
             continue;
         }
         let health = slot.get_or_insert_with(Box::default);
-        for threshold in [&cpu, &mem, &disk, &loss] {
+        for threshold in &thresholds {
             if threshold.limit <= 0 {
                 health.gauges[threshold.gauge as usize] = Latch::default();
             }
@@ -772,27 +782,15 @@ fn sweep_metrics_and_health(
             continue;
         }
         // Ping results can arrive before a connected agent's first metrics report.
-        if loss_lim > 0 {
+        if thresholds[Gauge::Loss as usize].limit > 0 {
             loss_nodes.push(node);
         }
         let Some(rep) = sample.report.as_deref() else { continue };
         let name = node.name.as_str();
         let group = node.group.as_str();
 
-        if cpu_lim > 0 {
-            if let Some(pct) = rep.figure("cpu").and_then(serde_json::Number::as_f64) {
-                cpu.sample(health, node, pct, None);
-            }
-        }
-        if mem_lim > 0 {
-            if let Some(pct) = used_pct(rep, "mem_used", "mem_total", node.mem_total) {
-                mem.sample(health, node, pct, None);
-            }
-        }
-        if disk_lim > 0 {
-            if let Some((pct, mount)) = disk_usage(rep, node.disk_total, disk_lim) {
-                disk.sample(health, node, pct, mount);
-            }
+        for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
+            threshold.read(health, node, rep);
         }
 
         let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
@@ -839,19 +837,19 @@ fn sweep_metrics_and_health(
                     current.insert(key.as_str());
                 }
                 let Some(failed) = items.transition(down, "s", key, !svc.ok) else { continue };
-                let label = if svc.name.is_empty() {
-                    key.clone()
-                } else if svc.kind.is_empty() {
-                    svc.name.clone()
-                } else {
-                    format!("{} ({})", svc.name, svc.kind)
+                let full_name;
+                let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
+                    (true, _) => key,
+                    (_, true) => &svc.name,
+                    _ => {
+                        full_name = format!("{} ({})", svc.name, svc.kind);
+                        &full_name
+                    }
                 };
-                let msg = if !failed {
-                    format!("服务 {label} 已恢复正常")
-                } else if svc.detail.is_empty() {
-                    format!("服务 {label} 异常停止")
-                } else {
-                    format!("服务 {label} 异常（{}）", svc.detail)
+                let msg = match (failed, svc.detail.is_empty()) {
+                    (false, _) => format!("服务 {label} 已恢复正常"),
+                    (_, true) => format!("服务 {label} 异常停止"),
+                    _ => format!("服务 {label} 异常（{}）", svc.detail),
                 };
                 services.record(node, failed, msg);
             }
@@ -900,12 +898,13 @@ fn sweep_metrics_and_health(
             for node in loss_nodes {
                 let health = st.nodes.get_mut(&node.id).and_then(|state| state.health.as_deref_mut());
                 if let (Some(latches), Some((probe, pct))) = (health, losses.get(&node.id)) {
-                    loss.sample(latches, node, *pct, Some(probe));
+                    thresholds[Gauge::Loss as usize].sample(latches, node, *pct, Some(probe));
                 }
             }
         }
     }
 
+    let [cpu, mem, disk, loss] = thresholds;
     cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
     mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
     disk.changes.append_to(notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
@@ -928,27 +927,29 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
         .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
     let ids: HashSet<_> = tasks.iter().map(|task| task.id).collect();
     st.cert_days_sent.retain(|id, _| ids.contains(id));
-    let mut certs = Vec::new();
-    for task in &tasks {
-        let Some(days) = task.last_cert_days else { continue };
-        if days > cert_lim {
-            st.cert_days_sent.remove(&task.id);
-            continue;
-        }
-        let expired = days <= 0;
-        if st.cert_days_sent.get(&task.id).is_some_and(|&(d, prev_exp)| d == today && (prev_exp || !expired)) {
-            continue;
-        }
-        st.cert_days_sent.insert(task.id, (today, expired));
-        let detail = if days < 0 {
-            format!("证书已过期 {} 天", -days)
-        } else if days == 0 {
-            "证书今天到期".to_owned()
-        } else {
-            format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）")
-        };
-        certs.push((task.name.as_str(), detail));
-    }
+    let certs = tasks
+        .iter()
+        .filter_map(|task| {
+            let days = task.last_cert_days?;
+            let expired = days <= 0;
+            let sent = &mut st.cert_days_sent;
+            if days > cert_lim {
+                sent.remove(&task.id);
+                return None;
+            }
+            let duplicate =
+                sent.get(&task.id).is_some_and(|&(d, was_expired)| d == today && (was_expired || !expired));
+            (!duplicate).then(|| {
+                sent.insert(task.id, (today, expired));
+                let detail = match days {
+                    ..0 => format!("证书已过期 {} 天", -days),
+                    0 => "证书今天到期".to_owned(),
+                    _ => format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）"),
+                };
+                (task.name.as_str(), detail)
+            })
+        })
+        .collect();
     pack_simple("cert", "🔒", "SSL 证书即将到期", certs)
 }
 

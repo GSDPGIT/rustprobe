@@ -122,6 +122,16 @@ impl Reading {
         let total = app.db.accumulate(node, &self.epoch, self.counters, self.arrival.at, self.booted_at)?;
         Ok(total.next_reset)
     }
+
+    // A delayed DB result must never mark a replacement sample as written.
+    fn confirm(&self, held: &mut HashMap<i64, Reading>, node: i64, reset: Option<i64>) {
+        if let Some(current) = held.get_mut(&node).filter(|r| r.arrival.tick == self.arrival.tick) {
+            current.booked = true;
+            if let Some(reset) = reset {
+                current.next_reset = reset;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -188,17 +198,19 @@ impl ConnState {
         }
         let mut seen_later = HashMap::new();
         for (task, ts, _) in batch.iter_mut().rev() {
-            if let Some(&after) = seen_later.get(task) {
-                *ts = (*ts).min(after - 1);
-            }
-            seen_later.insert(*task, *ts);
+            let latest = seen_later
+                .entry(*task)
+                .and_modify(|after: &mut i64| *after = (*ts).min(*after - 1))
+                .or_insert(*ts);
+            *ts = *latest;
         }
         let inserted = app.db.insert_pings(node_id, batch);
         batch.clear();
-        for change in inserted? {
-            crate::notify::push_transition(app, &change);
-        }
-        Ok(())
+        inserted.map(|changes| {
+            for change in changes {
+                crate::notify::push_transition(app, &change);
+            }
+        })
     }
 }
 
@@ -349,22 +361,22 @@ async fn run_session(
         hb.tick().await;
         let mut last_activity = Instant::now();
         let mut pending_geo: Option<String> = None;
-        let mut tasks_err = false;
+        let mut updates = SessionUpdates { app: &app, node_id, retry_tasks: false };
 
         ws.send(Message::Text(capabilities_frame().into())).await?;
-        deliver_ping_tasks(&app, node_id, &mut ws, &mut tasks_err).await?;
-        deliver_node_config(&app, node_id, &mut ws, "").await?;
+        updates.tasks(&mut ws).await?;
+        updates.config(&mut ws, "").await?;
 
         loop {
             tokio::select! {
                 poke = rx.recv() => match poke {
-                    Some(()) => deliver_ping_tasks(&app, node_id, &mut ws, &mut tasks_err).await?,
+                    Some(()) => updates.tasks(&mut ws).await?,
                     None => break Ok(()),
                 },
                 cmd = cmd_rx.recv() => {
                     if let Some(frame) = cmd {
                         if frame == CONFIG_DIRTY_SIGNAL {
-                            deliver_node_config(&app, node_id, &mut ws, &state.acked_rev).await?;
+                            updates.config(&mut ws, &state.acked_rev).await?;
                         } else if let Some(out) = app.path_probes.outbound((node_id, sid), frame) {
                             ws.send(Message::Text(out.into())).await?;
                         }
@@ -389,10 +401,10 @@ async fn run_session(
                             Err(err) => debug!("node {node_id}: country check failed: {err:#}"),
                         }
                     }
-                    if tasks_err {
-                        deliver_ping_tasks(&app, node_id, &mut ws, &mut tasks_err).await?;
+                    if updates.retry_tasks {
+                        updates.tasks(&mut ws).await?;
                     }
-                    deliver_node_config(&app, node_id, &mut ws, &state.acked_rev).await?;
+                    updates.config(&mut ws, &state.acked_rev).await?;
                     if let Some(addr) = trusted_peer {
                         crate::ddns::observe_peer(&app, node_id, addr);
                     }
@@ -685,9 +697,7 @@ fn record_reading(
             // Preserve the first successful write even if the reboot sample fails.
             let mut held = lock_readings(app);
             if app.db.rollback_gen() == gen_snap {
-                if let Some(cur) = held.get_mut(&node_id).filter(|r| r.arrival.tick == prev.arrival.tick) {
-                    (cur.booked, cur.next_reset) = (true, reset_ts);
-                }
+                prev.confirm(&mut held, node_id, Some(reset_ts));
             }
         }
     }
@@ -743,9 +753,7 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
     let mut held = lock_readings(app);
     if app.db.rollback_gen() != gen_snap { return; }
     for (id, reading) in todo {
-        if let Some(row) = held.get_mut(&id).filter(|r| r.arrival.tick == reading.arrival.tick) {
-            row.booked = true;
-        }
+        reading.confirm(&mut held, id, None);
     }
 }
 
@@ -782,28 +790,27 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     });
     entry.rollup.fold(&rep);
 
-    let history_row = emit_row.then(|| {
-        let rates = match (span_info, &entry.anchor) {
-            (Some((epoch, (rx, tx))), Some(anchor)) if epoch == anchor.epoch => {
-                let seconds = arrival.tick.saturating_duration_since(anchor.tick).as_secs_f64().max(1.0);
-                let rate = |delta: i64| (delta.max(0) as f64 / seconds) as i64;
-                (rate(rx - anchor.counters.0), rate(tx - anchor.counters.1))
+    let rates = span_info.and_then(|(epoch, counters)| {
+        let rate = entry.anchor.as_mut().filter(|a| a.epoch == epoch);
+        match rate {
+            Some(anchor) if emit_row => {
+                let secs = arrival.tick.saturating_duration_since(anchor.tick).as_secs_f64().max(1.0);
+                let per_sec = |delta: i64| (delta.max(0) as f64 / secs) as i64;
+                let old = std::mem::replace(&mut anchor.counters, counters);
+                anchor.tick = arrival.tick;
+                Some((per_sec(counters.0 - old.0), per_sec(counters.1 - old.1)))
             }
-            _ => rep.instantaneous_rates(),
-        };
+            Some(_) => None,
+            None => {
+                entry.anchor = Some(RateAnchor { tick: arrival.tick, epoch: epoch.to_owned(), counters });
+                None
+            }
+        }
+    });
+    let history_row = emit_row.then(|| {
+        let rates = rates.unwrap_or_else(|| rep.instantaneous_rates());
         std::mem::take(&mut entry.rollup).finish(min_slot * 60, rates)
     });
-
-    if let Some((epoch, counters)) = span_info {
-        if history_row.is_some() || entry.anchor.as_ref().is_none_or(|a| a.epoch != epoch) {
-            entry.anchor = Some(RateAnchor {
-                tick: arrival.tick,
-                epoch: epoch.to_owned(),
-                counters,
-            });
-        }
-    }
-
     let capacities = (emit_row || is_first).then(|| rep.capacities());
     entry.publish_report(rep);
     drop(agents);
@@ -840,47 +847,49 @@ fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
     }
 }
 
-fn build_ping_tasks_frame(app: &App, node_id: i64) -> Result<String> {
-    let tasks = app.db.ping_tasks_for(node_id)?;
-    Ok(json!({"method": "ping.tasks", "params": tasks}).to_string())
-}
-
-fn next_tasks_frame(app: &App, node_id: i64, failing: &mut bool) -> Option<String> {
-    match build_ping_tasks_frame(app, node_id) {
-        Ok(frame) => {
-            if std::mem::replace(failing, false) {
-                info!("node {node_id}: its probe list was read and sent after failing");
-            }
-            if frame.len() > crate::api::MAX_FRAME {
-                warn!(
-                    "node {node_id}: probe list ({} bytes) exceeds 64 KiB frame limit",
-                    frame.len()
-                );
-            }
-            Some(frame)
-        }
-        Err(err) if *failing => {
-            debug!("node {node_id}: reading its probe list failed again: {err:#}");
-            None
-        }
-        Err(err) => {
-            *failing = true;
-            warn!("node {node_id}: reading its probe list failed; retried each heartbeat: {err:#}");
-            None
-        }
-    }
-}
-
-async fn deliver_ping_tasks(
-    app: &App,
+struct SessionUpdates<'a> {
+    app: &'a App,
     node_id: i64,
-    ws: &mut WebSocket,
-    failing: &mut bool,
-) -> Result<()> {
-    if let Some(frame) = run_blocking(|| next_tasks_frame(app, node_id, failing)) {
-        ws.send(Message::Text(frame.into())).await?;
+    retry_tasks: bool,
+}
+
+impl SessionUpdates<'_> {
+    async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
+        let node_id = self.node_id;
+        let result = run_blocking(|| {
+            self.app
+                .db
+                .ping_tasks_for(node_id)
+                .map(|tasks| json!({"method": "ping.tasks", "params": tasks}).to_string())
+        });
+        let retrying = std::mem::replace(&mut self.retry_tasks, result.is_err());
+        match result {
+            Ok(frame) => {
+                if retrying {
+                    info!("node {node_id}: its probe list was read and sent after failing");
+                }
+                if frame.len() > crate::api::MAX_FRAME {
+                    warn!("node {node_id}: probe list ({} bytes) exceeds 64 KiB frame limit", frame.len());
+                }
+                ws.send(Message::Text(frame.into())).await?;
+            }
+            Err(err) if retrying => debug!("node {node_id}: reading its probe list failed again: {err:#}"),
+            Err(err) => {
+                warn!("node {node_id}: reading its probe list failed; retried each heartbeat: {err:#}")
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    async fn config(&self, ws: &mut WebSocket, acknowledged: &str) -> Result<()> {
+        let node_id = self.node_id;
+        match run_blocking(|| pending_node_config(self.app, node_id, acknowledged)) {
+            Ok(Some(frame)) => ws.send(Message::Text(frame.into())).await?,
+            Ok(None) => {}
+            Err(err) => warn!("node {node_id}: reading node_config failed: {err:#}"),
+        }
+        Ok(())
+    }
 }
 
 pub fn push_ping_tasks(app: &App, only: Option<i64>) {
@@ -913,20 +922,6 @@ fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Op
     }
     params["revision"] = Value::String(rev);
     Ok(Some(rpc("node_config", params).to_string()))
-}
-
-async fn deliver_node_config(
-    app: &App,
-    node_id: i64,
-    ws: &mut WebSocket,
-    acked_rev: &str,
-) -> Result<()> {
-    match run_blocking(|| pending_node_config(app, node_id, acked_rev)) {
-        Ok(Some(frame)) => ws.send(Message::Text(frame.into())).await?,
-        Ok(None) => {}
-        Err(err) => warn!("node {node_id}: reading node_config failed: {err:#}"),
-    }
-    Ok(())
 }
 
 fn enqueue_commands(app: &App, ids: &[i64], message: &str) -> usize {

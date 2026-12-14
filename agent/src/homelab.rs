@@ -210,7 +210,6 @@ pub fn respawn_homelab(
 
 #[derive(Default)]
 struct HomelabSampler {
-    ticks: u64,
     #[cfg(unix)]
     last_zpool_at: Option<tokio::time::Instant>,
     #[cfg(unix)]
@@ -219,7 +218,6 @@ struct HomelabSampler {
 
 impl HomelabSampler {
     async fn sample(&mut self) -> (Option<PveInfo>, Option<UpsInfo>, Vec<ZfsPool>) {
-        self.ticks = self.ticks.wrapping_add(1);
         #[cfg(target_os = "linux")]
         let pve = collect_pve_host();
         #[cfg(not(target_os = "linux"))]
@@ -244,39 +242,29 @@ impl HomelabSampler {
             return Vec::new();
         }
 
-        if dev_zfs_exists {
-            let expired = self
-                .last_zpool_at
-                .is_none_or(|t| t.elapsed() >= ZPOOL_CACHE_TTL);
-            if expired {
-                if let Some(pools) = query_zpool_list().await {
-                    self.cached_zpool = pools;
-                    self.last_zpool_at = Some(tokio::time::Instant::now());
-                }
+        if dev_zfs_exists && self.last_zpool_at.is_none_or(|t| t.elapsed() >= ZPOOL_CACHE_TTL) {
+            if let Some(pools) = query_zpool_list().await {
+                self.cached_zpool = pools;
+                self.last_zpool_at = Some(tokio::time::Instant::now());
             }
         }
+        if self.cached_zpool.is_empty() && kstat_exists {
+            return parse_kstat_zfs_pools(kstat_dir, &read_mounted_zfs_pool_caps());
+        }
 
-        if !self.cached_zpool.is_empty() {
-            let mut out = self.cached_zpool.clone();
-            if kstat_exists {
-                for pool in &mut out {
-                    if let Ok(st) = fs::read_to_string(kstat_dir.join(&pool.name).join("state")) {
-                        let trimmed = st.trim();
-                        if !trimmed.is_empty() {
-                            pool.health = trimmed.to_owned();
-                        }
-                    }
+        // Overlay live state without mutating the last successful command snapshot.
+        self.cached_zpool
+            .iter()
+            .map(|pool| {
+                let health = kstat_exists.then(|| pool_state(&kstat_dir.join(&pool.name))).flatten();
+                ZfsPool {
+                    name: pool.name.clone(),
+                    health: health.unwrap_or_else(|| pool.health.clone()),
+                    size: pool.size,
+                    alloc: pool.alloc,
                 }
-            }
-            return out;
-        }
-
-        if kstat_exists {
-            let caps = read_mounted_zfs_pool_caps();
-            return parse_kstat_zfs_pools(kstat_dir, &caps);
-        }
-
-        Vec::new()
+            })
+            .collect()
     }
 }
 
@@ -517,11 +505,7 @@ fn collect_pve_host() -> Option<PveInfo> {
 /// Parses Proxmox `/etc/pve/.vmlist` JSON and counts total vs running LXC & QEMU guests
 /// under `fs_root` without spawning subprocesses.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_pve_vmlist_in(
-    fs_root: &Path,
-    vmlist_json: &str,
-    local_node: Option<&str>,
-) -> Option<PveInfo> {
+pub fn parse_pve_vmlist_in(fs_root: &Path, vmlist_json: &str, local_node: Option<&str>) -> Option<PveInfo> {
     let root_val: serde_json::Value = serde_json::from_str(vmlist_json).ok()?;
     let ids = root_val.get("ids")?.as_object()?;
 
@@ -535,43 +519,27 @@ pub fn parse_pve_vmlist_in(
                 }))
     });
 
-    let mut lxc_total = 0u32;
-    let mut lxc_running = 0u32;
-    let mut qemu_total = 0u32;
-    let mut qemu_running = 0u32;
-
-    for (vmid, entry) in ids {
-        if vmid.is_empty() || !vmid.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Some(ln) = filter_node {
-            if let Some(entry_node) = entry.get("node").and_then(serde_json::Value::as_str) {
-                if !entry_node.is_empty() && !entry_node.eq_ignore_ascii_case(ln) {
-                    continue;
-                }
+    let mut counts = PveInfo { lxc_running: 0, lxc_total: 0, qemu_running: 0, qemu_total: 0 };
+    let local = ids.iter().filter(|(id, guest)| {
+        let host = guest.get("node").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && filter_node.zip(host).is_none_or(|(node, owner)| owner.eq_ignore_ascii_case(node))
+    });
+    for (id, guest) in local {
+        let (total, running, active) = match guest.get("type").and_then(serde_json::Value::as_str) {
+            Some("qemu") => {
+                (&mut counts.qemu_total, &mut counts.qemu_running, is_pve_qemu_running(fs_root, id))
             }
-        }
-        let Some(kind) = entry.get("type").and_then(serde_json::Value::as_str) else {
-            continue;
+            Some("lxc" | "openvz") => {
+                (&mut counts.lxc_total, &mut counts.lxc_running, is_pve_lxc_running(fs_root, id))
+            }
+            _ => continue,
         };
-        match kind {
-            "qemu" => {
-                qemu_total = qemu_total.saturating_add(1);
-                if is_pve_qemu_running(fs_root, vmid) {
-                    qemu_running = qemu_running.saturating_add(1);
-                }
-            }
-            "lxc" | "openvz" => {
-                lxc_total = lxc_total.saturating_add(1);
-                if is_pve_lxc_running(fs_root, vmid) {
-                    lxc_running = lxc_running.saturating_add(1);
-                }
-            }
-            _ => {}
-        }
+        *total = total.saturating_add(1);
+        *running = running.saturating_add(u32::from(active));
     }
-
-    Some(PveInfo { lxc_running, lxc_total, qemu_running, qemu_total })
+    Some(counts)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -694,19 +662,13 @@ async fn read_nut_block(stream: &mut TcpStream, end_marker: &str, cap: usize) ->
 
 /// Extracts the first valid UPS identifier from NUT `LIST UPS` output.
 pub fn parse_nut_ups_list(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("UPS ") else { continue };
-        let Some(name) = rest.split_ascii_whitespace().next() else { continue };
-        if !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Some(name.to_owned());
-        }
-    }
-    None
+    text.lines()
+        .filter_map(|s| s.strip_prefix("UPS ")?.split_ascii_whitespace().next())
+        .find(|name| {
+            name.len() <= 64
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .map(str::to_owned)
 }
 
 #[derive(Default)]
@@ -741,10 +703,13 @@ impl UpsSample<'_> {
 /// Parses NUT `LIST VAR <ups>` lines into [`UpsInfo`].
 pub fn parse_nut_vars(text: &str) -> Option<UpsInfo> {
     let mut sample = UpsSample::default();
-    for row in text.lines().filter_map(|line| line.strip_prefix("VAR ")) {
-        let Some((_, fields)) = row.trim_start().split_once(char::is_whitespace) else { continue };
-        let Some((key, raw)) = fields.trim_start().split_once(char::is_whitespace) else { continue };
-        let value = raw.trim().trim_matches('"').trim();
+    let vars = text.lines().filter_map(|line| {
+        let row = line.strip_prefix("VAR ")?.trim_start();
+        let (_, fields) = row.split_once(char::is_whitespace)?;
+        let (key, raw) = fields.trim_start().split_once(char::is_whitespace)?;
+        Some((key, raw.trim().trim_matches('"').trim()))
+    });
+    for (key, value) in vars {
         if key == "ups.status" && !value.is_empty() {
             sample.status = Some(value);
             continue;
@@ -795,64 +760,42 @@ pub fn parse_apcupsd_status(text: &str) -> Option<UpsInfo> {
 /// Parses `zpool list -Hp -o name,size,alloc,health` output into sorted [`ZfsPool`] entries.
 #[cfg(any(unix, test))]
 pub fn parse_zpool_list(stdout: &str) -> Vec<ZfsPool> {
-    let mut pools = Vec::new();
-    for line in stdout.lines() {
+    sorted_pools(stdout.lines().filter_map(|line| {
         let mut cols = line.split_ascii_whitespace();
-        let Some(name) = cols.next().filter(|s| !s.is_empty()) else { continue };
-        let Some(size) = cols.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
-        let Some(alloc) = cols.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
-        let Some(health) = cols.next().filter(|s| !s.is_empty()) else { continue };
-        if size == 0 {
-            continue;
-        }
-        pools.push(ZfsPool {
-            alloc,
-            health: health.to_owned(),
-            name: name.to_owned(),
-            size,
-        });
-    }
+        let name = cols.next()?;
+        let size = cols.next()?.parse::<u64>().ok().filter(|&n| n > 0)?;
+        let alloc = cols.next()?.parse().ok()?;
+        let health = cols.next()?;
+        Some(ZfsPool { name: name.to_owned(), size, alloc, health: health.to_owned() })
+    }))
+}
+
+#[cfg(any(unix, test))]
+fn sorted_pools(rows: impl Iterator<Item = ZfsPool>) -> Vec<ZfsPool> {
+    let mut pools: Vec<_> = rows.collect();
     pools.sort_by(|a, b| a.name.cmp(&b.name));
     pools
 }
 
+#[cfg(any(unix, test))]
+fn pool_state(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join("state")).ok()?;
+    let state = text.trim();
+    (!state.is_empty()).then(|| state.to_owned())
+}
+
 /// Scans `/proc/spl/kstat/zfs/<pool>/state` directories and pairs them with `(pool, size, alloc)` capacities.
 #[cfg(any(unix, test))]
-pub fn parse_kstat_zfs_pools(
-    kstat_zfs_dir: &Path,
-    mount_caps: &[(String, u64, u64)],
-) -> Vec<ZfsPool> {
-    let Ok(entries) = fs::read_dir(kstat_zfs_dir) else {
-        return Vec::new();
-    };
-    let mut pools = Vec::new();
-    for entry in entries.flatten() {
+pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &[(String, u64, u64)]) -> Vec<ZfsPool> {
+    let dirs = fs::read_dir(kstat_zfs_dir).into_iter().flatten().flatten();
+    sorted_pools(dirs.filter_map(|entry| {
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if name.is_empty() {
-            continue;
-        }
-        let Ok(raw_state) = fs::read_to_string(path.join("state")) else { continue };
-        let health = raw_state.trim();
-        if health.is_empty() {
-            continue;
-        }
-        let (size, alloc) = mount_caps
-            .iter()
-            .find(|(p, _, _)| p == &name)
-            .map_or((0, 0), |(_, sz, al)| (*sz, *al));
-        pools.push(ZfsPool {
-            alloc,
-            health: health.to_owned(),
-            name,
-            size,
-        });
-    }
-    pools.sort_by(|a, b| a.name.cmp(&b.name));
-    pools
+        let name = entry.file_name().into_string().ok()?;
+        let health = pool_state(&path)?;
+        let (size, alloc) =
+            mount_caps.iter().find(|(p, _, _)| p == &name).map_or((0, 0), |(_, size, alloc)| (*size, *alloc));
+        Some(ZfsPool { name, size, alloc, health })
+    }))
 }
 
 #[cfg(unix)]
@@ -877,36 +820,32 @@ fn read_mounted_zfs_pool_caps() -> Vec<(String, u64, u64)> {
     let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
         return Vec::new();
     };
-    let mut seen_datasets: Vec<&str> = Vec::new();
-    let mut pools: Vec<(String, u64, u64)> = Vec::new();
-
-    for line in mounts.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(dev), Some(raw_mount), Some(fstype)) = (it.next(), it.next(), it.next()) else {
-            continue;
-        };
-        if fstype != "zfs" || dev.contains('@') || seen_datasets.contains(&dev) {
-            continue;
-        }
-        seen_datasets.push(dev);
-        let mount = if raw_mount.contains("\\040") {
-            raw_mount.replace("\\040", " ")
+    use std::collections::{HashMap, HashSet};
+    let mut datasets = HashSet::new();
+    let mut pools: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mounted = mounts.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (dev, path, fs) = (fields.next()?, fields.next()?, fields.next()?);
+        (fs == "zfs" && !dev.contains('@') && datasets.insert(dev)).then_some((dev, path))
+    });
+    for (dev, path) in mounted {
+        let mount;
+        let path = if path.contains("\\040") {
+            mount = path.replace("\\040", " ");
+            &mount
         } else {
-            raw_mount.to_owned()
+            path
         };
-        let Some((used, avail)) = unix_statvfs_used_avail(&mount) else { continue };
-        let pool = dev.split('/').next().unwrap_or(dev);
-        if let Some(entry) = pools.iter_mut().find(|(p, _, _)| p == pool) {
-            entry.1 = entry.1.saturating_add(used);
-            entry.2 = entry.2.max(avail);
-        } else {
-            pools.push((pool.to_owned(), used, avail));
+        if let Some((used, avail)) = unix_statvfs_used_avail(path) {
+            let pool = dev.split_once('/').map_or(dev, |(pool, _)| pool);
+            let (allocated, free) = pools.entry(pool).or_default();
+            *allocated = allocated.saturating_add(used);
+            *free = (*free).max(avail);
         }
     }
-
     pools
         .into_iter()
-        .map(|(pool, used, avail)| (pool, used.saturating_add(avail), used))
+        .map(|(pool, (used, avail))| (pool.to_owned(), used.saturating_add(avail), used))
         .collect()
 }
 

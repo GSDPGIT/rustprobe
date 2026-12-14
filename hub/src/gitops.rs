@@ -289,45 +289,15 @@ linked_config! {
 // ---- Pure-Rust YAML Serializer & Parser ----
 
 fn needs_yaml_quotes(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
-    }
-    if s.starts_with(' ') || s.ends_with(' ') {
-        return true;
-    }
-    if matches!(
-        s.to_ascii_lowercase().as_str(),
-        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
-    ) {
-        return true;
-    }
-    if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
-        return true;
-    }
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                ':' | '#'
-                    | '"'
-                    | '\''
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | ','
-                    | '&'
-                    | '*'
-                    | '!'
-                    | '|'
-                    | '>'
-                    | '%'
-                    | '@'
-                    | '`'
-                    | '-'
-                    | '?'
-            )
-    })
+    const SPECIAL: &str = ":#\"'[]{},&*!|>%@`-?";
+    const RESERVED: [&str; 8] = ["true", "false", "null", "~", "yes", "no", "on", "off"];
+    s.is_empty()
+        || s.starts_with(' ')
+        || s.ends_with(' ')
+        || RESERVED.iter().any(|word| s.eq_ignore_ascii_case(word))
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok()
+        || s.chars().any(|ch| ch.is_control() || SPECIAL.contains(ch))
 }
 
 fn yaml_scalar(v: &Value) -> String {
@@ -360,81 +330,38 @@ fn yaml_scalar(v: &Value) -> String {
     }
 }
 
-fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
-    let pad = " ".repeat(indent);
-    match val {
-        Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}\n");
-                return;
-            }
-            for (k, v) in map {
-                out.push_str(&pad);
-                out.push_str(k);
-                match v {
-                    Value::Object(sub) if !sub.is_empty() => {
-                        out.push_str(":\n");
-                        write_yaml_value(out, v, indent + 2);
-                    }
-                    Value::Array(arr) if !arr.is_empty() => {
-                        out.push_str(":\n");
-                        write_yaml_value(out, v, indent + 2);
-                    }
-                    _ => {
-                        out.push_str(": ");
-                        out.push_str(&yaml_scalar(v));
-                        out.push('\n');
-                    }
-                }
-            }
+// A list object uses "- " in place of the first two spaces only on its
+// first property. Every property then has the same child indentation.
+fn write_fields(out: &mut String, fields: &Map<String, Value>, pad: &str, list: bool) {
+    let indent = pad.len() + if list { 4 } else { 2 };
+    for (index, (key, value)) in fields.iter().enumerate() {
+        out.push_str(pad);
+        if list {
+            out.push_str(if index == 0 { "- " } else { "  " });
         }
-        Value::Array(arr) => {
-            for item in arr {
-                match item {
-                    Value::Object(map) if !map.is_empty() => {
-                        let mut iter = map.iter();
-                        if let Some((first_k, first_v)) = iter.next() {
-                            out.push_str(&pad);
-                            out.push_str("- ");
-                            out.push_str(first_k);
-                            match first_v {
-                                Value::Object(s) if !s.is_empty() => {
-                                    out.push_str(":\n");
-                                    write_yaml_value(out, first_v, indent + 4);
-                                }
-                                Value::Array(a) if !a.is_empty() => {
-                                    out.push_str(":\n");
-                                    write_yaml_value(out, first_v, indent + 4);
-                                }
-                                _ => {
-                                    out.push_str(": ");
-                                    out.push_str(&yaml_scalar(first_v));
-                                    out.push('\n');
-                                }
-                            }
-                            let inner_pad = " ".repeat(indent + 2);
-                            for (k, v) in iter {
-                                out.push_str(&inner_pad);
-                                out.push_str(k);
-                                match v {
-                                    Value::Object(s) if !s.is_empty() => {
-                                        out.push_str(":\n");
-                                        write_yaml_value(out, v, indent + 4);
-                                    }
-                                    Value::Array(a) if !a.is_empty() => {
-                                        out.push_str(":\n");
-                                        write_yaml_value(out, v, indent + 4);
-                                    }
-                                    _ => {
-                                        out.push_str(": ");
-                                        out.push_str(&yaml_scalar(v));
-                                        out.push('\n');
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {
+        out.push_str(key);
+        let nested = value.as_array().is_some_and(|a| !a.is_empty())
+            || value.as_object().is_some_and(|m| !m.is_empty());
+        if nested {
+            out.push_str(":\n");
+            write_yaml_value(out, value, indent);
+        } else {
+            out.push_str(": ");
+            out.push_str(&yaml_scalar(value));
+            out.push('\n');
+        }
+    }
+}
+
+fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
+    let pad = " ".repeat(indent);
+    match value {
+        Value::Object(fields) if !fields.is_empty() => write_fields(out, fields, &pad, false),
+        Value::Array(items) => {
+            for item in items {
+                match item.as_object().filter(|m| !m.is_empty()) {
+                    Some(fields) => write_fields(out, fields, &pad, true),
+                    None => {
                         out.push_str(&pad);
                         out.push_str("- ");
                         out.push_str(&yaml_scalar(item));
@@ -443,8 +370,8 @@ fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
                 }
             }
         }
-        _ => {
-            out.push_str(&yaml_scalar(val));
+        scalar => {
+            out.push_str(&yaml_scalar(scalar));
             out.push('\n');
         }
     }
@@ -457,96 +384,56 @@ pub fn to_yaml_string<T: Serialize>(value: &T) -> Result<String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
-struct YamlLine {
+#[derive(Clone, Copy)]
+struct YamlLine<'a> {
     indent: usize,
-    text: String,
+    text: &'a str,
 }
 
-fn strip_yaml_comment(raw: &str) -> String {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut out = String::with_capacity(raw.len());
-    for (idx, ch) in raw.char_indices() {
-        if escaped {
-            escaped = false;
-            out.push(ch);
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            out.push(ch);
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            out.push(ch);
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' && !in_single && !in_double && (idx == 0 || raw[..idx].ends_with(char::is_whitespace)) {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim_end().to_owned()
-}
-
-fn preprocess_yaml(input: &str) -> Result<Vec<YamlLine>> {
-    let mut lines = Vec::new();
-    for (line_no, raw) in input.lines().enumerate() {
-        let cleaned = strip_yaml_comment(raw);
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
-            continue;
-        }
-        let mut indent = 0usize;
-        for b in cleaned.bytes() {
-            if b == b' ' {
-                indent += 1;
-            } else if b == b'\t' {
-                bail!("YAML 第 {} 行包含 Tab 缩进，请改用空格", line_no + 1);
-            } else {
-                break;
+// Both key separators and comments ignore quoted text. Only double-quoted
+// strings interpret a backslash as escaping the following character.
+fn separator(line: &str, token: char, accepts: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut quote = None;
+    let mut chars = line.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        match quote {
+            Some('"') if ch == '\\' => {
+                chars.next();
             }
-        }
-        lines.push(YamlLine { indent, text: cleaned[indent..].to_owned() });
-    }
-    Ok(lines)
-}
-
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == ':' && !in_single && !in_double && (i + 1 == bytes.len() || bytes[i + 1] == b' ') {
-            let key = line[..i].trim();
-            let val = line[i + 1..].trim();
-            if !key.is_empty() {
-                return Some((key, val));
-            }
+            Some(end) if ch == end => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if ch == token && accepts(offset) => return Some(offset),
+            _ => {}
         }
     }
     None
+}
+
+fn preprocess_yaml(input: &str) -> Result<Vec<YamlLine<'_>>> {
+    input
+        .lines()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let end = separator(raw, '#', |i| i == 0 || raw[..i].ends_with(char::is_whitespace));
+            let clean = raw[..end.unwrap_or(raw.len())].trim_end();
+            if matches!(clean.trim(), "" | "---" | "...") {
+                return None;
+            }
+            let text = clean.trim_start_matches(' ');
+            Some(if text.starts_with('\t') {
+                Err(anyhow!("YAML 第 {} 行包含 Tab 缩进，请改用空格", index + 1))
+            } else {
+                Ok(YamlLine { text, indent: clean.len() - text.len() })
+            })
+        })
+        .collect()
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let colon = separator(line, ':', |i| {
+        matches!(line.as_bytes().get(i + 1), None | Some(b' ')) && !line[..i].trim().is_empty()
+    })?;
+    Some((line[..colon].trim(), line[colon + 1..].trim()))
 }
 
 fn unquote_yaml_str(s: &str) -> Result<String> {
@@ -642,78 +529,63 @@ fn parse_yaml_scalar(raw: &str, depth: usize) -> Result<Value> {
     Ok(Value::String(s.to_owned()))
 }
 
-fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, min_indent: usize, depth: usize) -> Result<Value> {
-    if depth > 32 {
-        bail!("YAML 嵌套层级过深");
+struct YamlCursor<'a>(&'a [YamlLine<'a>]);
+
+impl YamlCursor<'_> {
+    fn field(&mut self, pair: (&str, &str), child: usize, depth: usize) -> Result<(String, Value)> {
+        let key = unquote_yaml_str(pair.0)?;
+        let value = match pair.1 {
+            "" => self.block(child, depth + 1)?,
+            raw => parse_yaml_scalar(raw, depth + 1)?,
+        };
+        Ok((key, value))
     }
-    if *pos >= lines.len() || lines[*pos].indent < min_indent {
-        return Ok(Value::Null);
+
+    fn item(&mut self, raw: &str, indent: usize, depth: usize) -> Result<Value> {
+        let rest = raw[1..].trim();
+        if raw == "-" {
+            return self.block(indent + 1, depth + 1);
+        }
+        let Some(first) = split_key_value(rest) else {
+            return parse_yaml_scalar(rest, depth + 1);
+        };
+        let mut fields = Map::new();
+        let (key, value) = self.field(first, indent + 2, depth)?;
+        fields.insert(key, value);
+        while let Some(&line) = self.0.first().filter(|l| l.indent > indent) {
+            let pair = split_key_value(line.text)
+                .ok_or_else(|| anyhow!("YAML 列表对象字段格式错误: {}", line.text))?;
+            self.0 = &self.0[1..];
+            let (key, value) = self.field(pair, line.indent + 1, depth)?;
+            fields.insert(key, value);
+        }
+        Ok(Value::Object(fields))
     }
-    let block_indent = lines[*pos].indent;
-    if lines[*pos].text == "-" || lines[*pos].text.starts_with("- ") {
-        let mut arr = Vec::new();
-        while *pos < lines.len() && lines[*pos].indent == block_indent {
-            let line = &lines[*pos].text;
-            if line == "-" {
-                *pos += 1;
-                arr.push(parse_yaml_block(lines, pos, block_indent + 1, depth + 1)?);
-            } else if let Some(rest) = line.strip_prefix("- ") {
-                let rest = rest.trim();
-                if let Some((k, v)) = split_key_value(rest) {
-                    let key = unquote_yaml_str(k)?;
-                    let mut map = Map::new();
-                    *pos += 1;
-                    let val = if v.is_empty() {
-                        parse_yaml_block(lines, pos, block_indent + 2, depth + 1)?
-                    } else {
-                        parse_yaml_scalar(v, depth + 1)?
-                    };
-                    map.insert(key, val);
-                    while *pos < lines.len() && lines[*pos].indent > block_indent {
-                        let sub_indent = lines[*pos].indent;
-                        let sub_text = lines[*pos].text.clone();
-                        let Some((sk, sv)) = split_key_value(&sub_text) else {
-                            bail!("YAML 列表对象字段格式错误: {sub_text}");
-                        };
-                        let skey = unquote_yaml_str(sk)?;
-                        *pos += 1;
-                        let sval = if sv.is_empty() {
-                            parse_yaml_block(lines, pos, sub_indent + 1, depth + 1)?
-                        } else {
-                            parse_yaml_scalar(sv, depth + 1)?
-                        };
-                        map.insert(skey, sval);
-                    }
-                    arr.push(Value::Object(map));
-                } else {
-                    *pos += 1;
-                    arr.push(parse_yaml_scalar(rest, depth + 1)?);
-                }
-            } else {
-                break;
-            }
+
+    fn block(&mut self, minimum: usize, depth: usize) -> Result<Value> {
+        if depth > 32 {
+            bail!("YAML 嵌套层级过深");
         }
-        Ok(Value::Array(arr))
-    } else {
-        let mut map = Map::new();
-        while *pos < lines.len() && lines[*pos].indent == block_indent {
-            let line = lines[*pos].text.clone();
-            if line == "-" || line.starts_with("- ") {
-                break;
+        let Some(&first) = self.0.first().filter(|l| l.indent >= minimum) else {
+            return Ok(Value::Null);
+        };
+        let is_item = |s: &str| s == "-" || s.starts_with("- ");
+        let list = is_item(first.text);
+        let mut fields = Map::new();
+        let mut items = Vec::new();
+        while let Some(&line) = self.0.first().filter(|l| l.indent == first.indent && is_item(l.text) == list)
+        {
+            self.0 = &self.0[1..];
+            if list {
+                items.push(self.item(line.text, line.indent, depth)?);
+                continue;
             }
-            let Some((k, v)) = split_key_value(&line) else {
-                bail!("YAML 键值对格式错误: {line}");
-            };
-            let key = unquote_yaml_str(k)?;
-            *pos += 1;
-            let val = if v.is_empty() {
-                parse_yaml_block(lines, pos, block_indent + 1, depth + 1)?
-            } else {
-                parse_yaml_scalar(v, depth + 1)?
-            };
-            map.insert(key, val);
+            let pair =
+                split_key_value(line.text).ok_or_else(|| anyhow!("YAML 键值对格式错误: {}", line.text))?;
+            let (key, value) = self.field(pair, line.indent + 1, depth)?;
+            fields.insert(key, value);
         }
-        Ok(Value::Object(map))
+        Ok(if list { Value::Array(items) } else { Value::Object(fields) })
     }
 }
 
@@ -756,8 +628,7 @@ pub fn parse_yaml_or_json(format_hint: &str, content: &str) -> Result<GitOpsConf
     if lines.is_empty() {
         return Ok(GitOpsConfig::default());
     }
-    let mut pos = 0usize;
-    let val = parse_yaml_block(&lines, &mut pos, 0, 0)?;
+    let val = YamlCursor(&lines).block(0, 0)?;
     decode_config(val).map_err(|e| anyhow!("YAML 结构校验失败: {e}"))
 }
 
