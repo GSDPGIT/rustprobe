@@ -17,7 +17,7 @@ pub(crate) use passkey::{
     passkey_register_finish, passkey_register_start, Challenges,
 };
 pub(crate) use session::{
-    authed, client_ip, constant_eq, current_session, hash_password, save_panel_settings,
+    authed, client_ip, has_conflicting_ip_headers, CLIENT_IP, constant_eq, current_session, hash_password, save_panel_settings,
     issued_at, login, logout, node_ip, proxy_ip_secret_from_env, random_token, session_user,
     sha256, with_cookies, Throttle,
 };

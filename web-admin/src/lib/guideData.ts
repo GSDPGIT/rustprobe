@@ -488,9 +488,9 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       },
       {
         type: "code",
-        title: "本地校验与解封 .lpb 加密备份（同时还原 rustprobe.db 与 .key）",
+        title: "本地校验与解封 .rpbk 加密备份（同时还原 rustprobe.db 与 .key）",
         lang: "bash",
-        code: `export RUSTPROBE_BACKUP_PASSPHRASE='你的备份口令'\n\n# 校验归档完整性\n/opt/rustprobe/rustprobe-hub --verify-backup backup.lpb\n\n# 解封恢复到新路径\n/opt/rustprobe/rustprobe-hub --unseal-backup backup.lpb --db /opt/rustprobe/data/rustprobe-restored.db`,
+        code: `export RUSTPROBE_BACKUP_PASSPHRASE='你的备份口令'\n\n# 校验归档完整性\n/opt/rustprobe/rustprobe-hub --verify-backup backup.rpbk\n\n# 解封恢复到新路径\n/opt/rustprobe/rustprobe-hub --unseal-backup backup.rpbk --db /opt/rustprobe/data/rustprobe-restored.db`,
       },
     ],
   },

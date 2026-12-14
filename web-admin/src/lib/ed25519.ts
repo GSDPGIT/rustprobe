@@ -1,6 +1,6 @@
 import { fromBase64Url } from "./webauthn.ts"
 
-const SESSION_STORAGE_KEY = "lp_ops_ed25519_privkey"
+const PRIVATE_KEY_SLOT = "ops_ed25519_privkey"
 
 export type OpsAction = "inspect_top" | "restart_unit" | "upgrade_agent"
 
@@ -42,7 +42,9 @@ export async function verifyOpsEnvelope(envelope: SignedOpsEnvelope): Promise<Op
 
 export function clearSessionPrivateKey(): void {
   try {
-    sessionStorage.removeItem(SESSION_STORAGE_KEY)
+    for (const namespace of ["lp", "rustprobe"]) {
+      sessionStorage.removeItem([namespace, PRIVATE_KEY_SLOT].join("_"))
+    }
   } catch {
     // Ignore
   }

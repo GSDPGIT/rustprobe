@@ -179,7 +179,7 @@ pub struct OpsIdentity {
 
 fn audience(label: &[u8], value: &str) -> String {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    context.update(b"lee-probe/ops/v2/");
+    context.update(b"rustprobe/ops/v2/");
     context.update(label);
     context.update(b"\0");
     context.update(value.as_bytes());
@@ -790,11 +790,11 @@ async fn fetch_hub_agent_release(
             chunked = true;
         } else if k.eq_ignore_ascii_case("content-length") {
             content_length = val.parse::<usize>().ok();
-        } else if k.eq_ignore_ascii_case("x-lee-probe-signature") {
+        } else if k.eq_ignore_ascii_case("x-rustprobe-signature") {
             sig_b64 = Some(val.to_owned());
-        } else if k.eq_ignore_ascii_case("x-lee-probe-release") {
+        } else if k.eq_ignore_ascii_case("x-rustprobe-release") {
             rel_b64 = Some(val.to_owned());
-        } else if k.eq_ignore_ascii_case("x-lee-probe-release-signature") {
+        } else if k.eq_ignore_ascii_case("x-rustprobe-release-signature") {
             rel_sig_b64 = Some(val.to_owned());
         }
     }
@@ -816,9 +816,9 @@ async fn fetch_hub_agent_release(
             .decode(raw.as_bytes())
             .map_err(|_| format!("Hub 响应签名头 {name} Base64 无效"))
     };
-    let sig = decode_hdr(sig_b64, "x-lee-probe-signature")?;
-    let manifest = decode_hdr(rel_b64, "x-lee-probe-release")?;
-    let manifest_sig = decode_hdr(rel_sig_b64, "x-lee-probe-release-signature")?;
+    let sig = decode_hdr(sig_b64, "x-rustprobe-signature")?;
+    let manifest = decode_hdr(rel_b64, "x-rustprobe-release")?;
+    let manifest_sig = decode_hdr(rel_sig_b64, "x-rustprobe-release-signature")?;
     Ok((binary, sig, manifest, manifest_sig))
 }
 

@@ -5,7 +5,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 trap 'exit 1' HUP INT TERM
 
-REPO="${RUSTPROBE_REPO:-${LEE_PROBE_REPO:-GSDPGIT/rustprobe}}"
+REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
 SVC_NAME="rustprobe-hub"
 UNIT_PATH="/etc/systemd/system/rustprobe-hub.service"

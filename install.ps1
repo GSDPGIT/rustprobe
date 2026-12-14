@@ -30,7 +30,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:RUSTPROBE_REPO) { $env:RUSTPROBE_REPO } elseif ($env:LEE_PROBE_REPO) { $env:LEE_PROBE_REPO } else { "GSDPGIT/rustprobe" }
+$Repo = if ($env:RUSTPROBE_REPO) { $env:RUSTPROBE_REPO } else { "GSDPGIT/rustprobe" }
 $Root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "RustProbe"
 $BinPath = Join-Path $Root "rustprobe-agent.exe"
 $OldBinPath = Join-Path $Root "rustprobe-agent.exe.old"
@@ -40,7 +40,7 @@ $StateDir = Join-Path $Root "state"
 $ReadyPid = Join-Path $StateDir "ready.pid"
 $RecoveryDir = Join-Path $Root ".agent-recovery"
 $ServiceName = "RustProbeAgent"
-$LegacyTaskName = "LeeProbeAgent"
+$LegacyTaskName = $ServiceName
 $ServiceAccount = "NT SERVICE\$ServiceName"
 $ServiceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
 $SystemSid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-18")
@@ -522,9 +522,9 @@ try {
         }
         if ($download) {
             foreach ($proof in @(
-                @("x-lee-probe-signature", $SigFile),
-                @("x-lee-probe-release", $ManifestFile),
-                @("x-lee-probe-release-signature", $ManifestSig)
+                @("x-rustprobe-signature", $SigFile),
+                @("x-rustprobe-release", $ManifestFile),
+                @("x-rustprobe-release-signature", $ManifestSig)
             )) {
                 $encoded = [string]($download.Headers[$proof[0]] | Select-Object -First 1)
                 if (-not $encoded) { throw "hub omitted $($proof[0]); upgrade the hub first" }

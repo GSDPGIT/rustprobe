@@ -1,4 +1,4 @@
-# Aurora Flagship (`web-theme`)
+# RustProbe Flagship (`web-theme`)
 
 RustProbe 旗舰内置默认主题：基于 **Preact + Tailwind CSS v4 + 零依赖原生 SVG 联动图表引擎** 打造，兼具 Apple / Linear / Vercel 级材质美学与极致轻量化体积。
 

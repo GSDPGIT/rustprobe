@@ -170,7 +170,7 @@ fn attach_status_slug(slug: &str, html: Vec<u8>) -> Vec<u8> {
     {
         return html;
     }
-    let tag = format!("<meta name=\"leeprobe-status-slug\" content=\"{slug}\">");
+    let tag = format!("<meta name=\"rustprobe-status-slug\" content=\"{slug}\">");
     insert_after_head_tag(html, &tag, false)
 }
 
@@ -558,9 +558,9 @@ mod tests {
     fn sandbox_shim_csp_and_sidecar_gzip_for_external_theme() {
         let tmp = crate::TempDir::new("sandbox-theme");
         let base = tmp.0.clone();
-        let manifest = r#"{"name":"极光","short":"aurora","description":"","version":"1","author":"a","url":""}"#;
-        let html = b"<!doctype html><html><head><title>Aurora</title></head><body>ok</body></html>";
-        let js = b"console.log('aurora theme bundle');".repeat(32);
+        let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#;
+        let html = b"<!doctype html><html><head><title>RustProbe</title></head><body>ok</body></html>";
+        let js = b"console.log('sample theme bundle');".repeat(32);
 
         let mut archive = Package::new();
         for (name, bytes) in [
@@ -572,11 +572,11 @@ mod tests {
         }
         let archive = archive.finish();
         install(&base, &archive[..], None).unwrap();
-        assert!(base.join("aurora/dist/assets/app-123.js.gz").is_file());
+        assert!(base.join("sample/dist/assets/app-123.js.gz").is_file());
 
         let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
         app.themes = base;
-        app.db.set("theme", "aurora").unwrap();
+        app.db.set("theme", "sample").unwrap();
         let shared = std::sync::Arc::new(app);
 
         let doc_res = run_sync(serve(State(shared.clone()), HeaderMap::new(), "/".parse().unwrap()));
@@ -661,13 +661,13 @@ mod tests {
         let mk_manifest = |s: &str| {
             format!(r#"{{"name":"{s}","short":"{s}","description":"","version":"1","author":"a","url":""}}"#)
         };
-        write_rel("themes/aurora/theme.json", mk_manifest("aurora").as_bytes());
+        write_rel("themes/sample/theme.json", mk_manifest("sample").as_bytes());
         write_rel(
-            "themes/aurora/dist/index.html",
-            br#"<html>aurora<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
+            "themes/sample/dist/index.html",
+            br#"<html>sample<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
         );
-        write_rel("themes/aurora/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
-        write_rel("themes/aurora/dist/apple-touch-icon.png", b"aurora icon");
+        write_rel("themes/sample/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
+        write_rel("themes/sample/dist/apple-touch-icon.png", b"sample icon");
         write_rel("themes/broken/theme.json", mk_manifest("broken").as_bytes());
         write_rel("outside/escape/theme.json", mk_manifest("escape").as_bytes());
         write_rel("outside/escape/dist/index.html", b"<html>escape</html>");
@@ -691,15 +691,15 @@ mod tests {
         let builtin_html = fetch("/").1;
         let builtin_ico = fetch("/favicon.svg").2;
 
-        shared.db.set("theme", "aurora").unwrap();
-        assert_eq!(fetch("/apple-touch-icon.png").1, "aurora icon");
+        shared.db.set("theme", "sample").unwrap();
+        assert_eq!(fetch("/apple-touch-icon.png").1, "sample icon");
         assert_eq!(fetch("/favicon.svg").2, builtin_ico);
-        assert!(fetch("/node/7").1.starts_with("<html>aurora"));
+        assert!(fetch("/node/7").1.starts_with("<html>sample"));
         assert_eq!(fetch("/assets/app-1.js").1, r#"icon("/favicon.svg")"#);
         assert_eq!(fetch("/assets/stale.js").0, StatusCode::NOT_FOUND);
 
         let shorts: Vec<_> = themes(&shared).unwrap().into_iter().map(|t| t.short).collect();
-        assert_eq!(shorts, ["default", "aurora"]);
+        assert_eq!(shorts, ["default", "sample"]);
         for bad in ["broken", "escape", "inner"] {
             shared.db.set("theme", bad).unwrap();
             assert_eq!(fetch("/").1, builtin_html);

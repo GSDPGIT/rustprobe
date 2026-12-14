@@ -5,8 +5,7 @@
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 
-const LEGACY_MAGIC: &[u8; 5] = b"LPTS1";
-const CHUNK_MAGIC: &[u8; 5] = b"LPTS2";
+const CHUNK_MAGIC: &[u8; 5] = b"RPTS2";
 const CHECKSUM_LEN: usize = 16;
 const MAX_SAMPLES_PER_CHUNK: usize = 4096;
 
@@ -386,7 +385,7 @@ fn decode_ints(r: &mut BitReader<'_>, count: usize) -> Result<Vec<i64>> {
     Ok(out)
 }
 
-/// Encodes up to `MAX_SAMPLES_PER_CHUNK` minute samples into a checksummed `LPTS2` blob.
+/// Encodes up to `MAX_SAMPLES_PER_CHUNK` minute samples into a checksummed `RPTS2` blob.
 pub fn encode_chunk(samples: &[MetricSample]) -> Result<Vec<u8>> {
     if samples.len() > MAX_SAMPLES_PER_CHUNK {
         bail!("TSDB chunk has {} samples, max is {MAX_SAMPLES_PER_CHUNK}", samples.len());
@@ -432,13 +431,13 @@ fn append_checksum(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
-/// Decodes a `LPTS1` or `LPTS2` blob back into its exact sequence of `MetricSample`s.
+/// Decodes a v1 or v2 time-series blob back into its exact sequence of `MetricSample`s.
 pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
     if blob.len() < 7 {
         bail!("TSDB chunk too short ({} bytes)", blob.len());
     }
-    let blob = match &blob[..5] {
-        magic if magic == CHUNK_MAGIC => {
+    let blob = match crate::storage_header::version(&blob[..5], b"TS") {
+        Some(2) => {
             let Some(offset) = blob.len().checked_sub(CHECKSUM_LEN).filter(|offset| *offset >= 7) else {
                 bail!("TSDB checksum missing");
             };
@@ -448,7 +447,7 @@ pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
             }
             data
         }
-        magic if magic == LEGACY_MAGIC => blob,
+        Some(1) => blob,
         _ => bail!("invalid TSDB chunk magic"),
     };
     let count = usize::from(u16::from_le_bytes([blob[5], blob[6]]));
@@ -546,6 +545,13 @@ mod tests {
         assert!(blob.starts_with(CHUNK_MAGIC));
         // Raw 60 * 17 * 8 bytes = 8160 bytes; Gorilla + DoD packs well under 800 bytes.
         assert!(blob.len() < 800, "unexpectedly large chunk: {} bytes", blob.len());
+
+        let mut previous = blob[..blob.len() - CHECKSUM_LEN].to_vec();
+        previous[..2].copy_from_slice(b"LP");
+        let mut old_chunk = append_checksum(previous);
+        assert_eq!(decode_chunk(&old_chunk).unwrap(), samples);
+        old_chunk[0] = b'R';
+        assert!(decode_chunk(&old_chunk).is_err());
 
         let unpacked = decode_chunk(&blob).unwrap();
         assert_eq!(unpacked, samples);

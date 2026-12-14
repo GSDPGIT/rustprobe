@@ -7,9 +7,9 @@ installer=$(realpath install-hub.sh)
 agent_installer=$(realpath install.sh)
 unit=rustprobe-hub.service
 dropin=/etc/systemd/system/$unit.d
-stamp=/run/lee-probe-installer-fail-once
+stamp=/run/rustprobe-installer-fail-once
 agent_dropin=/etc/systemd/system/rustprobe-agent.service.d
-agent_stamp=/run/lee-probe-agent-fail-once
+agent_stamp=/run/rustprobe-agent-fail-once
 [ "$(id -u)" = 0 ]
 [ ! -e /opt/rustprobe ]
 [ ! -e "/etc/systemd/system/$unit" ] && [ ! -e "$dropin" ] && [ ! -e "$stamp" ]
@@ -80,7 +80,7 @@ verify 28180
 mkdir -m 0755 "$dropin"
 cat > "$dropin/fail-once.conf" <<'CONF'
 [Service]
-ExecStartPre=+/bin/sh -c 'if test -e /run/lee-probe-installer-fail-once; then rm -f /run/lee-probe-installer-fail-once; exit 1; fi'
+ExecStartPre=+/bin/sh -c 'if test -e /run/rustprobe-installer-fail-once; then rm -f /run/rustprobe-installer-fail-once; exit 1; fi'
 CONF
 touch "$stamp"
 if install_hub --port 28182; then
@@ -110,7 +110,7 @@ agent_ready
 mkdir -m 0755 "$agent_dropin"
 cat > "$agent_dropin/fail-once.conf" <<'CONF'
 [Service]
-ExecStartPre=+/bin/sh -c 'if test -e /run/lee-probe-agent-fail-once; then rm -f /run/lee-probe-agent-fail-once; exit 1; fi'
+ExecStartPre=+/bin/sh -c 'if test -e /run/rustprobe-agent-fail-once; then rm -f /run/rustprobe-agent-fail-once; exit 1; fi'
 CONF
 touch "$agent_stamp"
 if sh "$agent_installer" --upgrade --bundle "$bundle" --interval 2; then

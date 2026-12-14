@@ -81,7 +81,7 @@ function Get-CimInstance([string]$ClassName, [string]$Filter, [int]$OperationTim
     return [PSCustomObject]@{ State = "Running"; ProcessId = 42 }
 }
 
-$Fixture = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("lee-probe-install-test-" + [Guid]::NewGuid().ToString("N")))
+$Fixture = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("rustprobe-install-test-" + [Guid]::NewGuid().ToString("N")))
 [void][IO.Directory]::CreateDirectory($Fixture)
 try {
     $Stage = Join-Path $Fixture "stage"

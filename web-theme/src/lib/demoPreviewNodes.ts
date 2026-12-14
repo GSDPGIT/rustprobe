@@ -16,7 +16,7 @@ function isEnglishDemo(): boolean {
     if (cur) return cur.toLowerCase().startsWith("en")
     const q = new URLSearchParams(location.search).get("lang")
     if (q) return q.toLowerCase().startsWith("en")
-    const saved = localStorage.getItem("lp_lang")
+    const saved = localStorage.getItem("rustprobe_lang")
     if (saved) return saved.toLowerCase().startsWith("en")
   } catch {}
   return false

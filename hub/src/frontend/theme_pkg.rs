@@ -494,20 +494,20 @@ mod tests {
     fn install_replace_reject_corrupt_and_remove_lifecycle() {
         let tmp = crate::TempDir::new("theme-lifecycle");
         let base = tmp.0.clone();
-        let manifest = r#"{"name":"极光","short":"aurora","description":"","version":"1","author":"a","url":""}"#.as_bytes();
+        let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#.as_bytes();
 
         let ok = install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v1")], None)[..], None).unwrap();
-        assert_eq!(ok.short, "aurora");
+        assert_eq!(ok.short, "sample");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(base.join("aurora/dist/index.html")).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(base.join("sample/dist/index.html")).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o644);
         }
 
         install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v2"), ("dist/old.js", b"x")], None)[..], None).unwrap();
         install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v3")], None)[..], None).unwrap();
-        assert!(!base.join("aurora/dist/old.js").exists());
+        assert!(!base.join("sample/dist/old.js").exists());
 
         // Bad archives, symlinks, mismatched expect, non-gzip, truncated/CRC tampered, oversized trailer
         assert!(install(&base, &build_tar_gz(&[("theme.json", manifest)], None)[..], None).is_err());
@@ -532,7 +532,7 @@ mod tests {
 
         // Preview & default override & removal
         install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v3"), ("preview.png", b"PNG")], None)[..], None).unwrap();
-        assert_eq!(preview(&base, "aurora").unwrap(), b"PNG");
+        assert_eq!(preview(&base, "sample").unwrap(), b"PNG");
 
         let def_m = r#"{"name":"默认主题","short":"default","description":"","version":"9","author":"a","url":""}"#.as_bytes();
         install(&base, &build_tar_gz(&[("theme.json", def_m), ("dist/index.html", b"d1"), ("preview.png", b"DISK")], None)[..], None).unwrap();
@@ -545,9 +545,9 @@ mod tests {
         assert!(themes(&app).unwrap()[0].builtin);
 
         assert!(valid_short("my-theme_2") && !valid_short("../x") && !valid_short("a/b"));
-        assert!(selectable(&app, "") && selectable(&app, "default") && selectable(&app, "aurora"));
-        remove(&base, "aurora").unwrap();
-        assert!(!selectable(&app, "aurora"));
-        assert!(remove(&base, "aurora").is_err());
+        assert!(selectable(&app, "") && selectable(&app, "default") && selectable(&app, "sample"));
+        remove(&base, "sample").unwrap();
+        assert!(!selectable(&app, "sample"));
+        assert!(remove(&base, "sample").is_err());
     }
 }

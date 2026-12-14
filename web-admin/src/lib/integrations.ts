@@ -181,7 +181,7 @@ export function pushCheckE2EScript(origin: string, token: string, targetUrl = "h
     '  curl -fsS --max-time 6 "${PUSH_URL}?status=fail&ping=${MS:-0}&msg=${MSG}" >/dev/null',
     "fi",
     "",
-    "# 1) crontab 每 60s 调度: * * * * * /usr/local/bin/lee-e2e-probe.sh >/dev/null 2>&1",
+    "# 1) crontab 每 60s 调度: * * * * * /usr/local/bin/rustprobe-e2e-probe.sh >/dev/null 2>&1",
     "# 2) 或使用 systemd timer (OnUnitActiveSec=60s) 定时触发上述脚本",
   ].join("\n")
 }
@@ -232,9 +232,9 @@ export const testWebPush = () => api<{ ok?: boolean; sent?: number }>("/webpush/
 
 export const scriptableEndpoint = (site: string) => `${site.replace(/\/$/, "")}/api/v1/scriptable.js`
 
-export function buildScriptableWidget(site: string, apiKey = "lp_YOUR_WIDGET_KEY", siteTitle = "RustProbe"): string {
+export function buildScriptableWidget(site: string, apiKey = "rustprobe_YOUR_WIDGET_KEY", siteTitle = "RustProbe"): string {
   const origin = site.replace(/\/$/, "")
-  const token = apiKey.trim() || "lp_YOUR_WIDGET_KEY"
+  const token = apiKey.trim() || "rustprobe_YOUR_WIDGET_KEY"
   const title = siteTitle.trim() || "RustProbe"
   return [
     "// RustProbe iOS Scriptable 桌面小组件",

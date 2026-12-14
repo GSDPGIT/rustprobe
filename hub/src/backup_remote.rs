@@ -47,7 +47,7 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(parent: &Path) -> Result<Self> {
         let nonce = hex::encode(rand::random::<[u8; 16]>());
-        let path = parent.join(format!(".leeprobe-backup-{nonce}"));
+        let path = parent.join(format!(".rustprobe-backup-{nonce}"));
         let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
@@ -70,9 +70,19 @@ fn parent_directory(file: &Path) -> &Path {
     file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
-fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16]) -> Result<LessSafeKey> {
+fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16], header: &[u8; 5]) -> Result<LessSafeKey> {
     let prk = Salt::new(HKDF_SHA256, salt).extract(secret_material);
-    let info = [b"leeprobe-backup-v1".as_slice()];
+    // The original v1 HKDF label is a format parameter, not a password.
+    // Authenticate the original header and never retry after AEAD failure.
+    let context = if header == format::LEGACY {
+        "rustprobe-backup-v1".to_owned()
+    } else {
+        std::env::var("RUSTPROBE_BACKUP_V1_CONTEXT")
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| anyhow!("旧版 v1 归档需要 RUSTPROBE_BACKUP_V1_CONTEXT，或使用归档生成时的 Hub 离线恢复"))?
+    };
+    let info = [context.as_bytes()];
     let mut key_bytes = [0u8; 32];
     prk.expand(&info, HkdfLen32)
         .map_err(|_| anyhow!("HKDF expand failed"))?
@@ -83,8 +93,8 @@ fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16]) -> Result<LessSafe
     Ok(LessSafeKey::new(unbound))
 }
 
-/// Compresses `raw_db` with gzip and seals it into an `LPBK1` AEAD blob:
-/// `b"LPBK1" (5) || salt (16) || nonce (12) || ciphertext || poly1305_tag (16)`.
+/// Compresses `raw_db` with gzip and seals it into an `RPBK1` AEAD blob:
+/// `b"RPBK1" (5) || salt (16) || nonce (12) || ciphertext || poly1305_tag (16)`.
 #[cfg(test)]
 fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -93,7 +103,7 @@ fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>>
 
     let salt = rand::random::<[u8; 16]>();
     let nonce_bytes = rand::random::<[u8; 12]>();
-    let key = derive_backup_key(secret_material, &salt)?;
+    let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
 
     let mut payload = compressed;
     key.seal_in_place_append_tag(
@@ -115,17 +125,17 @@ fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>>
 fn decrypt_backup_blob(blob: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read as _;
     if blob.len() < 5 + 16 + 12 + 16 || &blob[..5] != BACKUP_MAGIC {
-        bail!("invalid LPBK1 backup header");
+        bail!("invalid RPBK1 backup header");
     }
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&blob[5..21]);
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes.copy_from_slice(&blob[21..33]);
-    let key = derive_backup_key(secret_material, &salt)?;
+    let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
     let mut ct = blob[33..].to_vec();
     let plain_gz = key
         .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(BACKUP_MAGIC), &mut ct)
-        .map_err(|_| anyhow!("LPBK1 authentication failed"))?;
+        .map_err(|_| anyhow!("RPBK1 authentication failed"))?;
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut out)?;
     Ok(out)
@@ -357,7 +367,7 @@ struct BackupFile {
 
 impl BackupFile {
     async fn body(&self) -> Result<reqwest::Body> {
-        let file = tokio::fs::File::open(self.scratch.0.join("archive.lpbk")).await?;
+        let file = tokio::fs::File::open(self.scratch.0.join("archive.rpbk")).await?;
         Ok(reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file)))
     }
 }
@@ -408,7 +418,7 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
     let backup = tokio::task::spawn_blocking(move || -> Result<BackupFile> {
         let scratch = ScratchDir::new(parent_directory(Path::new(&db_file)))?;
         let snapshot = scratch.0.join("snapshot.db");
-        let archive = scratch.0.join("archive.lpbk");
+        let archive = scratch.0.join("archive.rpbk");
         hub.db.backup_into(snapshot.to_str().ok_or_else(|| anyhow!("备份路径不是 UTF-8"))?)?;
         format::seal(&snapshot, &archive, &passphrase, hub.db.keyring().raw_bytes())?;
         std::fs::remove_file(snapshot)?;
@@ -419,7 +429,7 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
     .await??;
 
     let filename = format!(
-        "rustprobe-{}-{}.db.gz.lpbk",
+        "rustprobe-{}-{}.db.gz.rpbk",
         Utc::now().format("%Y%m%d-%H%M%SZ"),
         hex::encode(rand::random::<[u8; 4]>())
     );
@@ -555,24 +565,24 @@ fn open_backup(
     let mut magic = [0; 5];
     input.read_exact(&mut magic).context("读取备份归档头失败")?;
     let mut output = format::private_file(staged)?;
-    let (version, key) = match &magic {
-        format::MAGIC => (
-            "LPBK2",
+    let (version, key) = match crate::storage_header::version(&magic, b"BK") {
+        Some(2) => (
+            "RPBK2",
             format::unseal_v2(
                 &mut input,
                 &mut output,
                 passphrase.ok_or_else(|| anyhow!("请设置 RUSTPROBE_BACKUP_PASSPHRASE"))?,
             )?,
         ),
-        format::LEGACY => {
+        Some(1) => {
             let path =
                 legacy_key.ok_or_else(|| anyhow!("恢复旧版备份需要 RUSTPROBE_BACKUP_KEY_FILE 指向源机密钥"))?;
             let key_text = std::fs::read_to_string(path)?;
             anyhow::ensure!(!key_text.trim().is_empty(), "旧版备份的源机密钥文件为空");
             let key = crate::crypto::decode_key_text(&key_text);
             let secret = passphrase.map_or(key.as_slice(), |value| value.trim().as_bytes());
-            format::unseal_legacy(&mut input, &mut output, secret)?;
-            ("LPBK1", key)
+            format::unseal_legacy(&mut input, &mut output, secret, &magic)?;
+            ("RPBK1", key)
         }
         _ => bail!("不支持的备份格式"),
     };
@@ -723,7 +733,7 @@ mod tests {
         let tmp = crate::TempDir::new("recover-v2");
         let source = tmp.0.join("source.db");
         let snapshot = tmp.0.join("snapshot.db");
-        let archive = tmp.0.join("snapshot.lpbk");
+        let archive = tmp.0.join("snapshot.rpbk");
         let recovered = tmp.0.join("recovered.db");
         let source = crate::db::Db::open(source.to_str().unwrap()).unwrap();
         source.set("backup_s3_secret_key", "test-provider-credential").unwrap();
@@ -733,7 +743,7 @@ mod tests {
         format::seal(&snapshot, &archive, passphrase, source.keyring().raw_bytes()).unwrap();
         let contents = std::fs::read(&archive).unwrap();
         let verified = verify_in(&archive, &tmp.0, Some(passphrase), None).unwrap();
-        assert_eq!(verified.format, "LPBK2");
+        assert_eq!(verified.format, "RPBK2");
         assert_eq!(verified.bytes, contents.len() as u64);
         assert_eq!(verified.sha256, hex::encode(Sha256::digest(&contents)));
         assert!(!recovered.exists());
@@ -781,7 +791,7 @@ mod tests {
         assert!(!appended_path(&recovered, ".key").exists());
         assert!(!std::fs::read_dir(&tmp.0)
             .unwrap()
-            .any(|entry| { entry.unwrap().file_name().to_string_lossy().starts_with(".leeprobe-backup-") }));
+            .any(|entry| { entry.unwrap().file_name().to_string_lossy().starts_with(".rustprobe-backup-") }));
     }
 
     #[test]
@@ -817,7 +827,7 @@ mod tests {
         source.set("github_client_secret", "legacy-provider-credential").unwrap();
         let snapshot = tmp.0.join("snapshot");
         source.backup_into(snapshot.to_str().unwrap()).unwrap();
-        let archive = tmp.0.join("legacy.lpbk");
+        let archive = tmp.0.join("legacy.rpbk");
         let passphrase = "legacy archive password";
         std::fs::write(
             &archive,
@@ -831,9 +841,9 @@ mod tests {
             .to_string()
             .contains("加密凭据无法验证"));
         let key_path = appended_path(&db_path, ".key");
-        assert_eq!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&key_path)).unwrap().format, "LPBK1");
+        assert_eq!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&key_path)).unwrap().format, "RPBK1");
 
-        let raw_key_archive = tmp.0.join("legacy-key-only.lpbk");
+        let raw_key_archive = tmp.0.join("legacy-key-only.rpbk");
         let raw_db = std::fs::read(&snapshot).unwrap();
         std::fs::write(&raw_key_archive, encrypt_backup_blob(&raw_db, source.keyring().raw_bytes()).unwrap())
             .unwrap();
@@ -889,11 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn lpbk1_chacha20_poly1305_envelope_and_aws_sigv4_put_work() {
+    fn rpbk1_chacha20_poly1305_envelope_and_aws_sigv4_put_work() {
         let raw = b"SQLite format 3\0synthetic-snapshot-pages-for-v5-test";
         let pass = b"correct-horse-battery-staple";
         let sealed = encrypt_backup_blob(raw, pass).unwrap();
-        assert_eq!(&sealed[..5], b"LPBK1");
+        assert_eq!(&sealed[..5], b"RPBK1");
         assert!(!sealed.windows(15).any(|w| w == b"SQLite format 3"));
 
         let opened = decrypt_backup_blob(&sealed, pass).unwrap();
@@ -901,7 +911,7 @@ mod tests {
         assert!(decrypt_backup_blob(&sealed, b"wrong-passphrase").is_err());
 
         let url =
-            reqwest::Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/backups/test.lpbk").unwrap();
+            reqwest::Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/backups/test.rpbk").unwrap();
         let sig = sign_aws_v4_put(
             &url,
             "us-east-1",

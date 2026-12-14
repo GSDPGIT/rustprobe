@@ -17,8 +17,8 @@ export const ZH_DICT = {
   themeSystem: "跟随系统",
   skinTitle: "切换外观皮肤",
   skinReset: "恢复默认",
-  skinAurora: "极光旗舰",
-  skinAuroraDesc: "Apple / Linear 纯净高定",
+  skinRustProbe: "RustProbe 旗舰",
+  skinRustProbeDesc: "Apple / Linear 纯净高定",
   skinCrystal: "琉璃幻境",
   skinCrystalDesc: "流体极光 · 磨砂玻璃",
   skinCyber: "赛博遥测",
@@ -151,7 +151,7 @@ export async function setLang(input: LangCode | "zh" | "en" | "ja" | "jp"): Prom
   const next = normalizeLang(input)
   const seq = ++loadSeq
   try {
-    localStorage.setItem("lp_lang", next)
+    localStorage.setItem("rustprobe_lang", next)
   } catch {}
   if (typeof document !== "undefined") {
     document.documentElement.lang = next
@@ -203,7 +203,7 @@ export async function setLang(input: LangCode | "zh" | "en" | "ja" | "jp"): Prom
       }
       return
     }
-    const saved = localStorage.getItem("lp_lang")
+    const saved = localStorage.getItem("rustprobe_lang")
     if (saved) {
       const code = normalizeLang(saved)
       if (code !== "zh-CN") void setLang(code)

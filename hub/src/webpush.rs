@@ -511,7 +511,7 @@ pub async fn scriptable_widget(
 
 // RustProbe iOS Scriptable Fleet Widget
 const HUB_URL = {safe_base};
-const API_KEY = "PASTE_YOUR_LP_WIDGET_KEY";
+const API_KEY = "PASTE_YOUR_RUSTPROBE_WIDGET_KEY";
 const TITLE = {safe_title};
 
 async function fetchFleet() {{

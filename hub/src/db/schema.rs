@@ -154,7 +154,7 @@ pub(super) fn prepare_credentials<T>(
     )?;
     tx.execute(
         "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
-         AND lower(trim(value)) IN (?1, 'aurora ' || ?1)",
+         AND lower(trim(value)) = ?1",
         [stem],
     )?;
     if columns_of(&tx, "incident")?.contains("status") {

@@ -121,7 +121,7 @@ export default function App() {
   const role: UserRole = me.role ?? "admin"
   const isSub = role !== "admin" || Boolean(me.username && me.username !== "admin")
   const scopeTitle = me.allowed_groups?.length ? `授权分组：${me.allowed_groups.join("、")}` : "授权范围：全部分组"
-  const siteTitle = me.site_name && !/^(rustprobe|lee-probe)$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
+  const siteTitle = me.site_name && !/^rustprobe$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
 
   return (
     <TooltipProvider delayDuration={300}>

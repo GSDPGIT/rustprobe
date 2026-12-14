@@ -84,7 +84,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
           <KeyRound className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">Prometheus 指标与只读 OpenAPI 密钥</h3>
           {keys && keys.length > 0 && <Badge variant="secondary" className="tnum font-normal">{keys.length} 个有效密钥</Badge>}
         </Row>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">签发受限只读令牌 <code>lp_...</code>，供 Prometheus / VictoriaMetrics 抓取 <code>/api/metrics</code> 或供 Homepage / 外部面板读取 <code>/api/v1/fleet</code>。</p>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">签发受限只读令牌 <code>rustprobe_...</code>，供 Prometheus / VictoriaMetrics 抓取 <code>/api/metrics</code> 或供 Homepage / 外部面板读取 <code>/api/v1/fleet</code>。</p>
       </div>
 
       <form onSubmit={(ev) => void issueKey(ev)} className="flex flex-wrap items-end gap-3 rounded-xl border bg-muted/20 p-3.5">
@@ -159,14 +159,14 @@ export function ScriptableWidgetFold({ site, initialKey }: { site: string; initi
     <AdvancedFold title="iOS 桌面小组件 (Scriptable 脚本一键复制)" summary="在 iPhone / iPad 的 Scriptable App 中粘贴此脚本，即可将舰队在线率与实时负载添加到桌面小组件" badge={<Badge variant="outline" className="font-normal">iOS / iPadOS</Badge>}>
       <Stack space={3}>
         <TextField
-          label="填入小组件密钥 (lp_...)"
+          label="填入小组件密钥 (rustprobe_...)"
           hint="在上方签发仅勾选 widget 的令牌。脚本会在本机嵌入站点地址和密钥。"
           fieldClassName="min-w-56"
           spellCheck={false}
           className="font-mono text-xs"
           value={token}
           onValue={setToken}
-          placeholder="lp_..."
+          placeholder="rustprobe_..."
         />
         <Toolbar>
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Smartphone className="size-3.5 shrink-0" /><span>打开 iOS Scriptable → 右上角 <code>+</code> → 粘贴以下完整代码 → 桌面长按添加 Scriptable 小组件。</span></span>

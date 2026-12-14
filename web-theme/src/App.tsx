@@ -35,7 +35,7 @@ export function readStatusSlug(pathname = location.pathname, doc: Pick<Document,
   const hit = pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i)?.[1]
   if (hit) return hit
   if (pathname === "/" || pathname === "") {
-    const meta = doc?.querySelector('meta[name="leeprobe-status-slug"]')?.getAttribute("content")?.trim()
+    const meta = doc?.querySelector('meta[name="rustprobe-status-slug"]')?.getAttribute("content")?.trim()
     if (meta && /^[a-z0-9-]+$/i.test(meta)) return meta
   }
   return null
@@ -105,7 +105,7 @@ export function App() {
   const nodes = useMemo(() => (rawNodes && demoMode ? localizeDemoNodes(rawNodes, lang.startsWith("en")) : rawNodes), [rawNodes, demoMode, lang])
 
   useEffect(() => {
-    const id = "leeprobe-custom-css"
+    const id = "rustprobe-custom-css"
     const css = sanitizeCustomCss(cfg?.custom_css ?? "")
     let el = document.getElementById(id) as HTMLStyleElement | null
     if (!css) { el?.remove(); return }
@@ -173,7 +173,7 @@ export function App() {
   })
 
   const [q, setQ] = useState("")
-  const [grpMode, setGrpMode] = useState<"group" | "region">(() => (readPref("localStorage", "lp_group_mode") === "region" ? "region" : "group"))
+  const [grpMode, setGrpMode] = useState<"group" | "region">(() => (readPref("localStorage", "rustprobe_group_mode") === "region" ? "region" : "group"))
   const [grp, setGrp] = useState<string | null>(null)
   const [reg, setReg] = useState<string | null>(null)
   const [stFilter, setStFilter] = useState<StatusFilter>("all")
@@ -201,7 +201,7 @@ export function App() {
 
   const ordered = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [nodes])
   const current = useMemo(() => ordered.find((n) => n.id === nodeId) ?? null, [ordered, nodeId])
-  const siteBrand = !me?.site_name?.trim() || /^(rustprobe|lee-probe)$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
+  const siteBrand = !me?.site_name?.trim() || /^rustprobe$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
   useEffect(() => { if (!slug) document.title = [current?.name, siteBrand].filter(Boolean).join(" · ") }, [current?.name, siteBrand, slug])
 
   const groups = useMemo(() => groupsOf(ordered), [ordered])
@@ -312,7 +312,7 @@ export function App() {
             <>
               <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
-              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={(m) => { setGrpMode(m); savePref("localStorage", "lp_group_mode", m) }} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={q} onQueryChange={setQ} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
+              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={(m) => { setGrpMode(m); savePref("localStorage", "rustprobe_group_mode", m) }} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={q} onQueryChange={setQ} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
               {!ordered.length ? <div className="surface py-16 text-center text-sm text-muted-foreground">{t("noNodes")}</div>
                 : !visibleNodes.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">{t("noMatch")}<button type="button" onClick={() => { setQ(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</button></div>
                 : view === "grid" ? gridBody()

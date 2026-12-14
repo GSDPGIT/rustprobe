@@ -17,7 +17,7 @@ export type TargetCurrency = "CNY" | "USD" | "EUR" | "HKD" | "JPY" | "GBP"
 export type LegacyLayoutId = "bento" | "nezha" | "komari" | "terminal" | "glass" | "editorial" | "quitaview"
 export type LayoutId = LegacyLayoutId | StudioSkinId
 export type PaletteId = "p1" | "p2" | "p3" | "p4" | "p5" | "p6"
-export type SkinId = "aurora" | "crystal" | "cyber" | "terminal" | "bento" | "obsidian" | "lumina"
+export type SkinId = "rustprobe" | "crystal" | "cyber" | "terminal" | "bento" | "obsidian" | "lumina"
 export type PlaceholderColor = "red" | "green" | "amber" | "blue" | "cyan" | "violet" | "muted"
 export type SlaStyle = "probe_match" | "classic" | "pill_bar" | "dots" | "heatmap" | "badge_only"
 
@@ -114,7 +114,7 @@ export const PALETTES_BY_LAYOUT: Record<LegacyLayoutId, readonly PaletteMeta[]> 
 } as const
 
 export const SKINS: readonly SkinMeta[] = [
-  { id: "aurora", swatch: ["#f4f6fb", "#3b82f6", "#10b981"] },
+  { id: "rustprobe", swatch: ["#f4f6fb", "#3b82f6", "#10b981"] },
   { id: "crystal", swatch: ["#eef2ff", "#8b5cf6", "#06b6d4"] },
   { id: "cyber", swatch: ["#0b1120", "#00e5ff", "#f43f5e"] },
   { id: "terminal", swatch: ["#111820", "#22c55e", "#f59e0b"] },
@@ -126,7 +126,7 @@ export const SKINS: readonly SkinMeta[] = [
 export const SKIN_IDS = new Set<string>(SKINS.map((s) => s.id))
 
 export const LEGACY_SKIN_MAP: Record<SkinId, { layout: LayoutId; palette: PaletteId }> = {
-  aurora: { layout: "bento", palette: "p1" },
+  rustprobe: { layout: "bento", palette: "p1" },
   crystal: { layout: "glass", palette: "p1" },
   cyber: { layout: "terminal", palette: "p3" },
   terminal: { layout: "terminal", palette: "p1" },
@@ -143,7 +143,7 @@ export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId):
     if (palette === "p2") return "bento"
     if (palette === "p4") return "obsidian"
   }
-  return "aurora"
+  return "rustprobe"
 }
 
 export type HoverPanoramaConfig = {
@@ -198,7 +198,7 @@ export const MAX_CUSTOM_CSS_LEN = 16_384
 export const DEFAULT_CONFIG: ThemeConfig = {
   layout: "s317",
   palette: "p1",
-  skin: "aurora",
+  skin: "rustprobe",
   show_summary: true,
   default_view: "grid",
   show_billing: true,
@@ -474,7 +474,10 @@ export function normalizeConfig(saved: Record<string, unknown>): ThemeConfig {
   const hasExplicitPalette = typeof saved.palette === "string" && PALETTE_IDS.has(saved.palette)
   const hasValidLegacySkin = typeof saved.skin === "string" && SKIN_IDS.has(saved.skin)
 
-  const legacyMapped = hasValidLegacySkin ? LEGACY_SKIN_MAP[saved.skin as SkinId] : null
+  // Skin-only preferences predate layouts. Their original default was Bento, not Studio.
+  const legacyMapped = typeof saved.skin === "string" && saved.skin
+    ? LEGACY_SKIN_MAP[hasValidLegacySkin ? saved.skin as SkinId : "rustprobe"]
+    : null
   const layout: LayoutId = hasExplicitLayout
     ? (saved.layout as LayoutId)
     : (legacyMapped?.layout ?? DEFAULT_CONFIG.layout)

@@ -43,27 +43,11 @@ fn env_override(keys: &[&str], default: &str) -> String {
 }
 
 pub fn agent_repo() -> String {
-    env_override(
-        &[
-            "RUSTPROBE_AGENT_REPO",
-            "RUSTPROBE_REPO",
-            "LEE_PROBE_AGENT_REPO",
-            "LEE_PROBE_REPO",
-        ],
-        AGENT_REPO,
-    )
+    env_override(&["RUSTPROBE_AGENT_REPO", "RUSTPROBE_REPO"], AGENT_REPO)
 }
 
 pub fn hub_repo() -> String {
-    env_override(
-        &[
-            "RUSTPROBE_HUB_REPO",
-            "RUSTPROBE_REPO",
-            "LEE_PROBE_HUB_REPO",
-            "LEE_PROBE_REPO",
-        ],
-        HUB_REPO,
-    )
+    env_override(&["RUSTPROBE_HUB_REPO", "RUSTPROBE_REPO"], HUB_REPO)
 }
 
 pub fn proxied(app: &App, url: String) -> String {
@@ -369,15 +353,15 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
                 (
-                    HeaderName::from_static("x-lee-probe-signature"),
+                    HeaderName::from_static("x-rustprobe-signature"),
                     base64::engine::general_purpose::STANDARD.encode(sig),
                 ),
                 (
-                    HeaderName::from_static("x-lee-probe-release"),
+                    HeaderName::from_static("x-rustprobe-release"),
                     base64::engine::general_purpose::STANDARD.encode(manifest),
                 ),
                 (
-                    HeaderName::from_static("x-lee-probe-release-signature"),
+                    HeaderName::from_static("x-rustprobe-release-signature"),
                     base64::engine::general_purpose::STANDARD.encode(manifest_sig),
                 ),
             ],

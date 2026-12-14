@@ -544,7 +544,7 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
     let mut hops: Vec<IpAddr> = Vec::new();
     let mut last_rtt: Option<u32> = None;
     let mut silent_streak = 0u8;
-    let payload = b"leep";
+    let payload = b"RPrb";
 
     for ttl in 1..=18u8 {
         let ttl_val: libc::c_int = i32::from(ttl);

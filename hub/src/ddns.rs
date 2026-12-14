@@ -50,12 +50,14 @@ pub fn trusted_observed_address(peer: IpAddr, headers: &axum::http::HeaderMap) -
             .collect()
     });
     let peer = peer.to_canonical();
+    if crate::auth::has_conflicting_ip_headers(headers) {
+        return None;
+    }
     if !trusted.contains(&peer) {
         // Fail closed when forwarding headers indicate an untrusted reverse proxy/CDN hop
         // so the proxy's own public IP never overwrites a node's DDNS record.
         let proxied = [
-            "x-rustprobe-client-ip",
-            "x-lee-probe-client-ip",
+            crate::auth::CLIENT_IP,
             "x-forwarded-for",
             "cf-connecting-ip",
             "x-real-ip",
@@ -76,13 +78,7 @@ pub fn trusted_observed_address(peer: IpAddr, headers: &axum::http::HeaderMap) -
         return is_public_ip(peer).then_some(peer);
     }
     // The explicitly trusted proxy must replace this header, not append to it.
-    let has_new = headers.contains_key("x-rustprobe-client-ip");
-    let has_legacy = headers.contains_key("x-lee-probe-client-ip");
-    if has_new && has_legacy {
-        return None;
-    }
-    let header_name = if has_new { "x-rustprobe-client-ip" } else { "x-lee-probe-client-ip" };
-    let mut values = headers.get_all(header_name).iter();
+    let mut values = headers.get_all(crate::auth::CLIENT_IP).iter();
     let observed = values.next()?.to_str().ok()?.trim().parse::<IpAddr>().ok()?.to_canonical();
     (values.next().is_none() && is_public_ip(observed)).then_some(observed)
 }

@@ -489,19 +489,29 @@ fn forwarded_ip(headers: &HeaderMap, proxies: &[IpAddr]) -> Option<IpAddr> {
         .find(|ip| !proxies.contains(ip))
 }
 
-fn verify_attested_pair(
-    headers: &HeaderMap,
-    ip_hdr: &str,
-    sig_hdr: &str,
-    domain: &str,
-    secret: &str,
-) -> Option<IpAddr> {
-    let mut ips = headers.get_all(ip_hdr).iter();
+pub(crate) const CLIENT_IP: &str = "x-rustprobe-client-ip";
+const CLIENT_SIGNATURE: &str = "x-rustprobe-client-ip-signature";
+
+// Never combine two forwarding namespaces, even if one pair has a valid MAC.
+pub(crate) fn has_conflicting_ip_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|key| {
+        let name = key.as_str();
+        name.starts_with("x-")
+            && (name.ends_with("-client-ip") || name.ends_with("-client-ip-signature"))
+            && !matches!(name, CLIENT_IP | CLIENT_SIGNATURE)
+    })
+}
+
+fn attested_client_ip(headers: &HeaderMap, secret: &str) -> Option<IpAddr> {
+    if has_conflicting_ip_headers(headers) {
+        return None;
+    }
+    let mut ips = headers.get_all(CLIENT_IP).iter();
     let ip = ips.next()?.to_str().ok()?.trim().parse::<IpAddr>().ok()?.to_canonical();
     if ips.next().is_some() {
         return None;
     }
-    let mut sigs = headers.get_all(sig_hdr).iter();
+    let mut sigs = headers.get_all(CLIENT_SIGNATURE).iter();
     let hex_sig = sigs.next()?.to_str().ok()?.trim();
     if sigs.next().is_some()
         || hex_sig.len() != 64
@@ -511,35 +521,9 @@ fn verify_attested_pair(
     }
     let sig_bytes = hex::decode(hex_sig).ok()?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-    let msg = format!("{domain}:{ip}");
+    let msg = format!("rustprobe-client-ip-v1:{ip}");
     hmac::verify(&key, msg.as_bytes(), &sig_bytes).ok()?;
     Some(ip)
-}
-
-fn attested_client_ip(headers: &HeaderMap, secret: &str) -> Option<IpAddr> {
-    let has_v2 = headers.contains_key("x-rustprobe-client-ip")
-        || headers.contains_key("x-rustprobe-client-ip-signature");
-    let has_v1 = headers.contains_key("x-lee-probe-client-ip")
-        || headers.contains_key("x-lee-probe-client-ip-signature");
-    if has_v2 && has_v1 {
-        return None;
-    }
-    if has_v2 {
-        return verify_attested_pair(
-            headers,
-            "x-rustprobe-client-ip",
-            "x-rustprobe-client-ip-signature",
-            "rustprobe-client-ip-v1",
-            secret,
-        );
-    }
-    verify_attested_pair(
-        headers,
-        "x-lee-probe-client-ip",
-        "x-lee-probe-client-ip-signature",
-        "lee-probe-client-ip-v1",
-        secret,
-    )
 }
 
 pub fn client_ip(app: &App, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
@@ -644,7 +628,7 @@ mod tests {
         assert!(v6_t.locked("2001:db8:1:2:ffff::9".parse().unwrap()));
         assert!(!v6_t.locked("2001:db8:1:3::1".parse().unwrap()));
 
-        // Proxy IP attestation (v2 + legacy + fail-closed mixed)
+        // Proxy IP attestation: IPv4/IPv6, duplicate, mixed and invalid signatures.
         let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
         let sec = "proxy-attestation-key-with-at-least-32-bytes";
         app.proxy_ip_secret = Some(sec.into());
@@ -657,14 +641,20 @@ mod tests {
         v2.insert("x-rustprobe-client-ip-signature", sign_proxy("rustprobe-client-ip-v1", sec, target).parse().unwrap());
         assert_eq!(client_ip(&app, &v2, peer), target);
 
-        let mut v1 = HeaderMap::new();
-        v1.insert("x-lee-probe-client-ip", target.to_string().parse().unwrap());
-        v1.insert("x-lee-probe-client-ip-signature", sign_proxy("lee-probe-client-ip-v1", sec, target).parse().unwrap());
-        assert_eq!(client_ip(&app, &v1, peer), target);
+        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut signed_v6 = HeaderMap::new();
+        signed_v6.insert(CLIENT_IP, ipv6.to_string().parse().unwrap());
+        signed_v6.insert(CLIENT_SIGNATURE, sign_proxy("rustprobe-client-ip-v1", sec, ipv6).parse().unwrap());
+        assert_eq!(client_ip(&app, &signed_v6, peer), ipv6);
 
         let mut mixed = v2.clone();
-        mixed.insert("x-lee-probe-client-ip", "198.51.100.9".parse().unwrap());
+        mixed.insert("x-other-client-ip", "198.51.100.9".parse().unwrap());
         assert_eq!(client_ip(&app, &mixed, peer), peer);
+        let mut duplicate = v2.clone();
+        duplicate.append(CLIENT_IP, target.to_string().parse().unwrap());
+        assert_eq!(client_ip(&app, &duplicate, peer), peer);
+        v2.insert(CLIENT_SIGNATURE, sign_proxy("wrong-context", sec, target).parse().unwrap());
+        assert_eq!(client_ip(&app, &v2, peer), peer);
 
         // Node IP trusts CDN forwarding for geo while client_ip ignores unsigned XFF
         let mut edge = HeaderMap::new();

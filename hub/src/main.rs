@@ -17,7 +17,7 @@ macro_rules! refuse {
 
 mod agent_ws; mod api; mod auth; mod backup_remote; mod cbor_wire; mod crypto; mod db;
 mod ddns; mod egress; mod frontend; mod gitops; mod mcp; mod netdiag; mod notify;
-mod path_probe; mod recurring; mod relay; mod runtime; mod tsdb; mod webpush; mod zone;
+mod path_probe; mod recurring; mod relay; mod runtime; mod storage_header; mod tsdb; mod webpush; mod zone;
 
 use std::{
     collections::HashMap,

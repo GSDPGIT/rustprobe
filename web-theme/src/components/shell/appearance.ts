@@ -48,7 +48,7 @@ export function useThemePreference() {
     try {
       const stored = localStorage.getItem("theme")
       if (stored === "light" || stored === "dark") return stored
-      const savedLayout = localStorage.getItem("lp_layout")
+      const savedLayout = localStorage.getItem("rustprobe_layout")
       const savedSkin = savedLayout ? getStudioSkin(savedLayout) : null
       if (savedSkin) return savedSkin.defaultDark ? "dark" : "light"
     } catch {}
@@ -138,15 +138,15 @@ export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId,
     const fromUrl = urlLayoutOverride()
     if (fromUrl) return { layout: fromUrl }
     try {
-      const savedLayout = localStorage.getItem("lp_layout")
-      const savedPalette = localStorage.getItem("lp_palette")
+      const savedLayout = localStorage.getItem("rustprobe_layout")
+      const savedPalette = localStorage.getItem("rustprobe_palette")
       const validPalette = savedPalette && PALETTE_IDS.has(savedPalette) ? (savedPalette as PaletteId) : undefined
       if (savedLayout && LAYOUT_IDS.has(savedLayout)) {
         return { layout: savedLayout as LayoutId, palette: validPalette }
       }
       if (validPalette) return { palette: validPalette }
       const legacy = localStorage.getItem("skin")
-      if (legacy && SKIN_IDS.has(legacy)) return LEGACY_SKIN_MAP[legacy as SkinId]
+      if (legacy) return LEGACY_SKIN_MAP[SKIN_IDS.has(legacy) ? legacy as SkinId : "rustprobe"]
     } catch {}
     return {}
   })
@@ -162,8 +162,8 @@ export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId,
   const selectLayout = useCallback(
     (next: LayoutId) => {
       try {
-        localStorage.setItem("lp_layout", next)
-        if (override.palette) localStorage.setItem("lp_palette", override.palette)
+        localStorage.setItem("rustprobe_layout", next)
+        if (override.palette) localStorage.setItem("rustprobe_palette", override.palette)
         localStorage.removeItem("skin")
         const cur = new URL(window.location.href)
         if (cur.searchParams.has("layout") || cur.searchParams.has("skin")) {
@@ -180,7 +180,7 @@ export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId,
 
   const resetAppearance = useCallback(() => {
     try {
-      for (const k of ["lp_layout", "lp_layout_light", "lp_layout_dark", "lp_palette", "skin"]) {
+      for (const k of ["rustprobe_layout", "rustprobe_layout_light", "rustprobe_layout_dark", "rustprobe_palette", "skin"]) {
         localStorage.removeItem(k)
       }
     } catch {}

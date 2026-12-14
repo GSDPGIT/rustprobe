@@ -417,9 +417,9 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
     expect(isValidWallpaperUrl("http://insecure.example/bg.jpg")).toBe(false)
     expect(isValidWallpaperUrl("//protocol-relative.example/bg.jpg")).toBe(false)
     expect(isValidWallpaperUrl('https://cdn.example/a.jpg")')).toBe(false)
-    expect(isValidWallpaperUrl("https://images.example.com/aurora.webp")).toBe(true)
+    expect(isValidWallpaperUrl("https://images.example.com/rustprobe.webp")).toBe(true)
     expect(isValidWallpaperUrl("/img.png")).toBe(true)
-    expect(isValidWallpaperUrl("/wallpapers/aurora.jpg")).toBe(true)
+    expect(isValidWallpaperUrl("/wallpapers/rustprobe.jpg")).toBe(true)
 
     const wpCfg = normalizeConfig({
       wallpaper_url: " https://images.example.com/bg.webp ",
@@ -532,22 +532,25 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
     expect(afterDelta.nodes[0].metrics?.ssh_failed).toBe(920)
   })
 
-  it("detects custom domain status page slug from <meta name='leeprobe-status-slug'> at root", () => {
+  it("detects custom domain status page slug from <meta name='rustprobe-status-slug'> at root", () => {
     const fakeDoc = {
       querySelector: (sel: string) =>
-        sel.includes("leeprobe-status-slug") ? ({ getAttribute: () => "prod-cloud" } as unknown as Element) : null,
+        sel.includes("rustprobe-status-slug") ? ({ getAttribute: () => "prod-cloud" } as unknown as Element) : null,
     }
     expect(readStatusSlug("/", fakeDoc)).toBe("prod-cloud")
     expect(readStatusSlug("/s/custom-page", fakeDoc)).toBe("custom-page")
     expect(readStatusSlug("/node/1", fakeDoc)).toBeNull()
   })
 
-  it("normalizes all 7 visual skins including lumina and falls back to aurora for unknown values", () => {
-    for (const skin of ["aurora", "crystal", "cyber", "terminal", "bento", "obsidian", "lumina"] as const) {
+  it("normalizes all 7 visual skins including lumina and falls back to rustprobe for unknown values", () => {
+    for (const skin of ["rustprobe", "crystal", "cyber", "terminal", "bento", "obsidian", "lumina"] as const) {
       expect(normalizeConfig({ skin }).skin).toBe(skin)
     }
-    expect(normalizeConfig({ skin: "nonexistent" }).skin).toBe("aurora")
-    expect(normalizeConfig({}).skin).toBe("aurora")
+    expect(normalizeConfig({ skin: "nonexistent" }).skin).toBe("rustprobe")
+    expect(normalizeConfig({ skin: "retired" })).toMatchObject({ layout: "bento", palette: "p1" })
+    expect(normalizeConfig({ skin: "retired", layout: "s317" }).layout).toBe("s317")
+    expect(normalizeConfig({}).layout).toBe(DEFAULT_CONFIG.layout)
+    expect(normalizeConfig({}).skin).toBe("rustprobe")
   })
 })
 
@@ -680,7 +683,7 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
 
   it("migrates all 7 legacy skins gracefully when explicit layout is absent, and honors explicit layout override", () => {
     const cases: [SkinId, LayoutId, PaletteId][] = [
-      ["aurora", "bento", "p1"],
+      ["rustprobe", "bento", "p1"],
       ["crystal", "glass", "p1"],
       ["cyber", "terminal", "p3"],
       ["terminal", "terminal", "p1"],

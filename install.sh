@@ -4,7 +4,7 @@ set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-REPO="${RUSTPROBE_REPO:-${LEE_PROBE_REPO:-GSDPGIT/rustprobe}}"
+REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
 INSTALL_ROOT="/opt/rustprobe"
 AGENT_BIN="$INSTALL_ROOT/rustprobe-agent"
@@ -13,7 +13,7 @@ STATE_PATH="$INSTALL_ROOT/state"
 VER_FILE="$INSTALL_ROOT/agent.release-version"
 SYSTEMD_UNIT="/etc/systemd/system/rustprobe-agent.service"
 INITD_SCRIPT="/etc/init.d/rustprobe-agent"
-MAC_PLIST="/Library/LaunchDaemons/com.leeprobe.agent.plist"
+MAC_PLIST="/Library/LaunchDaemons/com.rustprobe.agent.plist"
 BSD_SCRIPT="/usr/local/etc/rc.d/rustprobe_agent"
 AGENT_LOG="/var/log/rustprobe-agent.log"
 
@@ -475,9 +475,9 @@ else
 				done
 			fi
 		elif [ "$dl_rc" = 0 ] && [ "$dl_code" = 200 ]; then
-			decode_sig_header x-lee-probe-signature "$STAGE_DIR/binary.sig"
-			decode_sig_header x-lee-probe-release "$STAGE_DIR/agent.release"
-			decode_sig_header x-lee-probe-release-signature "$STAGE_DIR/agent.release.sig"
+			decode_sig_header x-rustprobe-signature "$STAGE_DIR/binary.sig"
+			decode_sig_header x-rustprobe-release "$STAGE_DIR/agent.release"
+			decode_sig_header x-rustprobe-release-signature "$STAGE_DIR/agent.release.sig"
 		fi
 		[ "$dl_rc" = 0 ] || fail "download failed (curl exit $dl_rc); try uploading $ASSET_NAME and passing --binary"
 		[ "$dl_code" = 200 ] || fail "download failed (HTTP $dl_code): $(head -n 1 "$STAGED_BIN" | cut -c1-200)"
@@ -576,7 +576,7 @@ launchd)
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>Label</key><string>com.leeprobe.agent</string>
+	<key>Label</key><string>com.rustprobe.agent</string>
 	<key>ProgramArguments</key>
 	<array><string>$AGENT_BIN</string><string>--env-file</string><string>$(escape_xml "$ENV_PATH")</string></array>
 	<key>RunAtLoad</key><true/>
@@ -710,9 +710,9 @@ esac
 svc_stop() {
 	case "$INIT_SYS" in
 	launchd)
-		launchctl bootout system/com.leeprobe.agent 2>/dev/null ||
+		launchctl bootout system/com.rustprobe.agent 2>/dev/null ||
 			launchctl unload "$MAC_PLIST" 2>/dev/null ||
-			! launchctl print system/com.leeprobe.agent >/dev/null 2>&1 ;;
+			! launchctl print system/com.rustprobe.agent >/dev/null 2>&1 ;;
 	freebsd_rc) service rustprobe_agent onestop ;;
 	openrc) rc-service rustprobe-agent stop ;;
 	procd) "$INITD_SCRIPT" stop ;;
@@ -732,7 +732,7 @@ svc_start() {
 
 svc_running() {
 	case "$INIT_SYS" in
-	launchd) launchctl print system/com.leeprobe.agent 2>/dev/null | grep -q 'state = running' ;;
+	launchd) launchctl print system/com.rustprobe.agent 2>/dev/null | grep -q 'state = running' ;;
 	freebsd_rc) service rustprobe_agent onestatus >/dev/null 2>&1 ;;
 	openrc) rc-service rustprobe-agent status >/dev/null 2>&1 ;;
 	procd) "$INITD_SCRIPT" running >/dev/null 2>&1 ;;

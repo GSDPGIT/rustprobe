@@ -8,7 +8,7 @@ const FORBIDDEN_CSS = ["@import", "@charset", "javascript:", "vbscript:", "expre
 const UNSAFE_URL_CHARS = /[\s\x00-\x1f\x7f"'()\\@<>;]/
 
 export const LEGACY_SKIN_MAP: Record<string, { layout: string; palette: string }> = {
-  aurora: { layout: "bento", palette: "p1" },
+  rustprobe: { layout: "bento", palette: "p1" },
   crystal: { layout: "glass", palette: "p1" },
   cyber: { layout: "terminal", palette: "p3" },
   terminal: { layout: "terminal", palette: "p1" },
@@ -110,7 +110,9 @@ export function configValues(fields: ConfigField[], saved: Record<string, unknow
   const paletteField = fields.find((f) => f.key === "palette")
   const legacyDeclared = fields.some((f) => f.key === "skin")
   if (layoutField && paletteField && !legacyDeclared && !fits(layoutField, saved.layout) && typeof saved.skin === "string") {
-    const migrated = LEGACY_SKIN_MAP[saved.skin]
+    const migrated = Object.hasOwn(LEGACY_SKIN_MAP, saved.skin)
+      ? LEGACY_SKIN_MAP[saved.skin]
+      : saved.skin && LEGACY_SKIN_MAP.rustprobe
     if (migrated) {
       if (fits(layoutField, migrated.layout)) resolved.layout = migrated.layout
       if (!fits(paletteField, saved.palette) && fits(paletteField, migrated.palette)) {
@@ -176,7 +178,7 @@ export function buildSanitizedThemePreset(
     }
   }
   return {
-    schema: "lee-probe-theme-preset/v1",
+    schema: "rustprobe-theme-preset/v1",
     theme: themeShort,
     exported_at: new Date().toISOString(),
     theme_config: themeConfig,

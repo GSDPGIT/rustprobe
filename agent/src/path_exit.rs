@@ -289,7 +289,7 @@ async fn sample_download(url: &DownloadUrl, output: &mut Reply<'_>) -> Result<()
     let stream = connected.ok_or(ExitError::Connect)?;
     let mut stream = connector.connect(server_name, stream).await.map_err(|_| ExitError::Tls)?;
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Lee-Probe path measurement\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nRange: bytes=0-{}\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustProbe path measurement\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nRange: bytes=0-{}\r\nConnection: close\r\n\r\n",
         url.path, url.host_header, MAX_DOWNLOAD_BYTES - 1,
     );
     stream.write_all(request.as_bytes()).await.map_err(|_| ExitError::Connect)?;

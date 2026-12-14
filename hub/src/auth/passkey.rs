@@ -29,7 +29,7 @@ use crate::{App, Shared, Shown};
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const LOGIN_CAP: usize = 1024;
 const REGISTER_CAP: usize = 64;
-const USER_HANDLE: &[u8; 16] = b"lee-probe-admin!";
+const USER_HANDLE: &[u8; 16] = b"rustprobe-admin!";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Purpose {

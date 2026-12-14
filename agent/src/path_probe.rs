@@ -32,7 +32,7 @@ const CHALLENGE_TIMEOUT: Duration = Duration::from_millis(700);
 const MAX_LINKS_PER_PEER: usize = 3;
 const ROUND: Duration = Duration::from_secs(29);
 const SAMPLE_CHUNK: usize = 8192;
-const DOMAIN: &[u8] = b"Lee-probe path measurement v1";
+const DOMAIN: &[u8] = b"RustProbe path measurement v1";
 
 #[derive(Clone, Serialize)]
 pub(crate) struct TargetCapability {

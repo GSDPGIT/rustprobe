@@ -347,7 +347,7 @@ export function useNodes(enabled = true) {
     if (!enabled) return
 
     const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${WS_QUERY}`
-    const previewMock = Boolean((globalThis as { __LP_PREVIEW_HUB__?: boolean }).__LP_PREVIEW_HUB__)
+    const previewMock = Boolean((globalThis as { __RUSTPROBE_PREVIEW_HUB__?: boolean }).__RUSTPROBE_PREVIEW_HUB__)
 
     const state = {
       ws: null as WebSocket | null,

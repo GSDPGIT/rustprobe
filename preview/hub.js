@@ -2,7 +2,7 @@
 // Answers public REST, SSE/SVG, and delta/gzip WebSocket reads deterministically.
 (() => {
   "use strict"
-  window.__LP_PREVIEW_HUB__ = true
+  window.__RUSTPROBE_PREVIEW_HUB__ = true
 
   const DAYS_CAP = 365
   const KB = 1024

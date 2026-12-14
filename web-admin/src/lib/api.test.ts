@@ -370,8 +370,8 @@ await import("./ed25519.test.ts")
   eq(pushCheckCurl("https://probe.example.com", { push_url: "/api/push/tok99?status=ok" }), 'curl -fsS "https://probe.example.com/api/push/tok99?status=ok"')
   eq(scriptableEndpoint("https://probe.example.com/"), "https://probe.example.com/api/v1/scriptable.js")
 
-  const widget = buildScriptableWidget("https://probe.example.com/", "lp_secret", "My Fleet")
-  for (const frag of ['const HUB_URL = "https://probe.example.com";', 'const API_KEY = "lp_secret";', 'const SITE_TITLE = "My Fleet";', "/api/v1/widget", "data.summary?.online", "data.summary?.total", "data.site_name || SITE_TITLE", "typeof n.metrics.cpu === 'number'"]) {
+  const widget = buildScriptableWidget("https://probe.example.com/", "rustprobe_secret", "My Fleet")
+  for (const frag of ['const HUB_URL = "https://probe.example.com";', 'const API_KEY = "rustprobe_secret";', 'const SITE_TITLE = "My Fleet";', "/api/v1/widget", "data.summary?.online", "data.summary?.total", "data.site_name || SITE_TITLE", "typeof n.metrics.cpu === 'number'"]) {
     ok(widget.includes(frag))
   }
   ok(!widget.includes("v5.0"))

@@ -8,8 +8,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-pub const LEGACY: &[u8; 5] = b"LPBK1";
-pub const MAGIC: &[u8; 5] = b"LPBK2";
+pub const LEGACY: &[u8; 5] = b"RPBK1";
+pub const MAGIC: &[u8; 5] = b"RPBK2";
 const BLOCK: usize = 256 * 1024;
 const TAG: usize = 16;
 const MAX_ARCHIVE: u64 = crate::api::MAX_RESTORE;
@@ -210,7 +210,12 @@ pub fn unseal_v2(mut input: impl Read, out: &mut File, passphrase: &str) -> Resu
     Ok(key)
 }
 
-pub fn unseal_legacy(mut input: impl Read, out: &mut File, secret: &[u8]) -> Result<()> {
+pub fn unseal_legacy(
+    mut input: impl Read,
+    out: &mut File,
+    secret: &[u8],
+    header: &[u8; 5],
+) -> Result<()> {
     // The legacy format authenticates a single buffer. Keep its recovery on
     // the offline CLI, where it does not compete with the live process.
     let mut salt = [0; 16];
@@ -222,9 +227,9 @@ pub fn unseal_legacy(mut input: impl Read, out: &mut File, secret: &[u8]) -> Res
     if sealed.len() as u64 > MAX_COMPRESSED {
         bail!("旧版备份超过支持的恢复大小");
     }
-    let legacy = super::derive_backup_key(secret, &salt)?;
+    let legacy = super::derive_backup_key(secret, &salt, header)?;
     let compressed = legacy
-        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(LEGACY), &mut sealed)
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(header), &mut sealed)
         .map_err(|_| anyhow!("旧版备份认证失败"))?;
     let mut gzip = GzDecoder::new(&*compressed);
     copy_sqlite(&mut gzip, out)?;

@@ -257,8 +257,8 @@ impl Db {
     }
 
     pub fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
-        let key_plain = format!("lp_{}", hex::encode(rand::random::<[u8; 24]>()));
-        let prefix: String = key_plain.chars().take(11).collect();
+        let key_plain = format!("rustprobe_{}", hex::encode(rand::random::<[u8; 24]>()));
+        let prefix: String = key_plain.chars().take("rustprobe_".len() + 8).collect();
         let digest = sha256_hex(&key_plain);
         let id = self.create_limited(
             "api_key",
@@ -280,7 +280,9 @@ impl Db {
     }
 
     pub fn verify_api_key(&self, raw_key: &str, required_scope: &str) -> Result<bool> {
-        if !raw_key.starts_with("lp_") || raw_key.len() < 16 {
+        // Already issued credentials are matched by their full digest, never by prefix alone.
+        let Some((namespace, _)) = raw_key.split_once('_') else { return Ok(false) };
+        if !matches!(namespace, "rustprobe" | "lp") || raw_key.len() < 16 {
             return Ok(false);
         }
         let want = sha256_hex(raw_key);

@@ -455,7 +455,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       <article {...cardEvents} style={{ ...baseStyle, borderRadius: "18px" }} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col overflow-hidden select-none transition-transform duration-150 hover:-translate-y-0.5">
         <div className="px-4 py-3" style={{ background: skin.dark ? "linear-gradient(135deg,#1d212b 0%,#14171f 100%)" : "linear-gradient(135deg,#eef2f7 0%,#e5ebf3 100%)", borderBottom: `1px solid ${skin.rowBorder}` }}>
           <Split>
-            <Row align="baseline"><span className="tnum text-[20px] font-extrabold leading-none tracking-wider" style={{ color: skin.fg }}>{iso}</span><span className="tnum text-[9.5px] tracking-widest" style={{ color: skin.muted }}>LP-{String(node.id).padStart(2, "0")} · {node.cpu_cores}C</span></Row>
+            <Row align="baseline"><span className="tnum text-[20px] font-extrabold leading-none tracking-wider" style={{ color: skin.fg }}>{iso}</span><span className="tnum text-[9.5px] tracking-widest" style={{ color: skin.muted }}>RP-{String(node.id).padStart(2, "0")} · {node.cpu_cores}C</span></Row>
             <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[9.5px] font-bold tracking-wider" style={{ color: stHex }}>● {down ? "OFFLINE" : "ON TIME"}</span></Row>
           </Split>
           <Split className="mt-1.5"><h3 className="truncate text-[13.5px] font-bold" style={{ color: skin.fg }}>{node.name}</h3><span className="tnum shrink-0 text-[9.5px]" style={{ color: skin.muted }}>{upTxt}</span></Split>

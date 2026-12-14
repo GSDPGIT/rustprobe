@@ -130,7 +130,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             hint={s.proxy_ip_secret_configured === true ? "代理签名密钥已配置" : "未配置签名密钥时始终使用连接对端地址"}
             extra={<p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>当前用于登录和订阅限额的地址</span><code className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-foreground select-all">{str("your_address", "未知")}</code></p>}
             helpWidth="max-w-62 min-[392px]:max-w-90 min-[440px]:max-w-104"
-            help={<><p>先在 Hub 服务环境设置 RUSTPROBE_TRUSTED_PROXY_SECRET，长度至少 32 字节。代理需从可信边界取得客户端 IP，并生成该地址的 HMAC-SHA256 签名。</p><p>可用 openssl rand -hex 32 生成密钥。代理发送单值 X-RustProbe-Client-IP 和 X-RustProbe-Client-IP-Signature（兼容旧版 X-Lee-Probe-*），签名内容为 rustprobe-client-ip-v1: 后接规范化 IP，密钥使用环境变量的原始文本。</p><p>Hub 仅接受有效签名。缺少签名、签名错误或重复头时按 TCP 连接对端限流。</p></>}
+            help={<><p>先在 Hub 服务环境设置 RUSTPROBE_TRUSTED_PROXY_SECRET，长度至少 32 字节。代理需从可信边界取得客户端 IP，并生成该地址的 HMAC-SHA256 签名。</p><p>可用 openssl rand -hex 32 生成密钥。代理发送单值 X-RustProbe-Client-IP 和 X-RustProbe-Client-IP-Signature，签名内容为 rustprobe-client-ip-v1: 后接规范化 IP，密钥使用环境变量的原始文本。</p><p>Hub 仅接受有效签名。缺少签名、签名错误或重复头时按 TCP 连接对端限流。</p></>}
             checked={s.origin_cdn_only === "on"}
             onChange={(v) => set("origin_cdn_only", v ? "on" : "off")}
           />
