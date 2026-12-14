@@ -61,8 +61,11 @@ export function highestDiskUsage(n: Node): number {
 export const quotaToneClass = (n: Node, warnAt: number) =>
   n.traffic_limit <= 0 ? "" : n.month_used >= n.traffic_limit ? "text-over" : n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
 
+// Offline rows expose network warnings, not the last hardware sample.
+const liveMetrics = (n: Node) => n.online ? n.metrics : undefined
+
 export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThresholds): boolean {
-  const m = n.online ? n.metrics : null
+  const m = liveMetrics(n)
   if (!m) return false
   const mem = m.mem_total > 0 ? (m.mem_used / m.mem_total) * 100 : 0
   return m.cpu >= (cpuWarn || 90) || mem >= (memWarn || 90) || highestDiskUsage(n) >= (diskWarn || 90)
@@ -79,16 +82,16 @@ export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (n
 
 function buildRowModel(p: FleetRowProps) {
   const { node: n, thresholds: t } = p
-  const m = n.metrics
+  const m = liveMetrics(n)
   const memCap = m?.mem_total || n.mem_total || 0
   const temp = m?.temp && m.temp > 0 ? Math.round(m.temp) : 0
   const muteLeft = (n.mute_until ?? 0) > t.nowSec ? (n.mute_until ?? 0) - t.nowSec : 0
   const gpus = m?.gpus ?? []
   const cTotal = m?.containers_total ?? m?.containers?.length ?? 0
-  const cRun = m?.containers_running ?? (m?.containers ? m.containers.filter((c) => c.state === "running").length : 0)
+  const cRun = m?.containers_running ?? m?.containers?.reduce((count, c) => count + Number(c.state === "running"), 0) ?? 0
 
   const warnings: { text: string; tone: "crit" | "warn" }[] = []
-  const badSvc = m?.services?.filter((s) => !s.ok).length ?? 0
+  const badSvc = m?.services?.reduce((count, s) => count + Number(!s.ok), 0) ?? 0
   if (badSvc > 0) warnings.push({ text: `服务异常 ${badSvc}`, tone: "crit" })
   else if ((m?.oom_kills ?? 0) > 0) warnings.push({ text: `OOM ${m!.oom_kills}`, tone: "crit" })
   const smartBad = m?.smart?.find((s) => s.health === "crit" || s.health === "warn")
@@ -106,10 +109,10 @@ function buildRowModel(p: FleetRowProps) {
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
     mutedFor: muteLeft > 0 ? uptime(muteLeft) : "",
     offlineFor: !n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 ? uptime(n.last_seen_ago) : "",
-    hasMetrics: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: m && memCap > 0 ? Math.round((m.mem_used / memCap) * 100) : 0,
-    diskPct: Math.round(highestDiskUsage(n)), tempText: temp > 0 ? `${temp}°C` : "",
+    live: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: m && memCap > 0 ? Math.round((m.mem_used / memCap) * 100) : 0,
+    diskPct: m ? Math.round(highestDiskUsage(n)) : 0, tempText: temp > 0 ? `${temp}°C` : "",
     tempTone: temp >= 85 ? "text-over font-medium" : temp >= 72 ? "text-near" : "", stealWarn: (m?.cpu_steal ?? 0) >= 15,
-    gpuTag: gpus.length ? `GPU ${Math.round(Math.max(...gpus.map((g) => g.util)))}%` : "",
+    gpuTag: gpus.length ? `GPU ${Math.round(gpus.reduce((max, g) => Math.max(max, g.util), -Infinity))}%` : "",
     containerTag: cTotal > 0 ? `${cRun}/${cTotal}` : "", containerWarn: cTotal > 0 && cRun < cTotal, warnings,
     txRate: m ? rate(m.net_tx) : "0 B/s", rxRate: m ? rate(m.net_rx) : "0 B/s",
     usedText: bytes(n.month_used, undefined, n.traffic_base), quotaTone: quotaToneClass(n, t.warnAt),
@@ -130,11 +133,9 @@ function AddressAction({ address, source }: Addresses[number]) {
   const [opened, setOpened] = useState(false)
   return (
     <Tooltip disableHoverableContent onOpenChange={open => { if (open) setOpened(true) }}>
-      <TooltipTrigger asChild>
-        <button type="button" onClick={() => copy(address, `已复制 ${address}`)}
-          aria-label={`复制 ${address}`} className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground">
-          {shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
-        </button>
+      <TooltipTrigger type="button" onClick={() => copy(address, `已复制 ${address}`)}
+        aria-label={`复制 ${address}`} className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground">
+        {shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
       </TooltipTrigger>
       {opened && (
         <TooltipContent side="right" sideOffset={6} className="max-w-xs">
@@ -229,7 +230,9 @@ export function widthAnchors(rows: Node[]) {
 }
 
 // Commit one intersection delivery as a unit before the next paint.
-const observeSlot = slotObserver(20, flushSync)
+// Measure the preceding row, including when its actual height is less
+// than the spacer estimate. A skipped boundary row shifts later jumps.
+const observeSlot = slotObserver(84, flushSync, 20)
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
@@ -249,7 +252,7 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
       style={mount ? undefined : { height: spacer || estimate }}
       className={`${rowClass} ${selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
-      {mount && <FleetCells {...buildRowModel(props)} />}
+      {mount && <FleetCells row={buildRowModel(props)} />}
     </TableRow>
   )
 })
@@ -267,12 +270,9 @@ const refused = action("install", "安装 Agent", <Download />, true)
 const edit = action("edit", "编辑节点", <Pencil />)
 const remove = action("delete", "删除节点", <Trash2 className="text-destructive" />)
 
-const FleetCells = memo(function FleetCells(row: FleetRowModel) {
+const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
   const isAdmin = row.role === "admin"
   const canOp = isAdmin || row.role === "operator"
-  const live = row.online && row.hasMetrics
-  const offWarn = live ? null : row.warnings.filter((w) => w.text.startsWith("RBL") || w.tone === "warn")
-
   return (
     <>
       {canOp && (
@@ -311,7 +311,7 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
         </Flow>
       </TableCell>
       <TableCell className="tnum">
-        {live ? (
+        {row.live ? (
           <Stack space={1}>
             <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
               <span title={row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率"}><span className="text-muted-foreground">C </span><span className={levelTextClass(row.cpuPct, 75, 90, true)}>{row.cpuPct}%</span>{row.stealWarn && <span className="ml-0.5 text-near">*</span>}</span>
@@ -326,8 +326,8 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
               {row.warnings.map((w) => <span key={w.text} className={`rounded px-1 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}
             </Flow>
           </Stack>
-        ) : offWarn?.length ? (
-          <Flow wrap gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
+        ) : row.warnings.length ? (
+          <Flow wrap gap={1}>{row.warnings.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
         ) : missingValue}
       </TableCell>
       <TableCell className="tnum text-sm whitespace-normal"><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></TableCell>
@@ -350,4 +350,4 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
       </TableCell>
     </>
   )
-}, rowEqual)
+}, (before, after) => rowEqual(before.row, after.row))
