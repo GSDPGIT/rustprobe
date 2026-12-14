@@ -232,6 +232,20 @@ impl Db {
         Ok(found)
     }
 
+    // Matrix and focus queries need group membership only, not host details.
+    pub(crate) fn visible_node_ids(&self, viewer: &SessionMeta) -> Result<HashSet<i64>> {
+        let conn = self.conn();
+        let mut groups = conn.prepare_cached("SELECT id, group_name FROM node")?;
+        let mut rows = groups.query([])?;
+        let mut ids = HashSet::new();
+        while let Some(row) = rows.next()? {
+            if viewer.allows_group(row.get_ref(1)?.as_str()?) {
+                ids.insert(row.get(0)?);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn nodes(&self) -> Result<Vec<Node>> {
         let sql = format!("SELECT {NODE_SELECT_COLS} FROM node ORDER BY sort, id");
         read_rows(&self.conn(), &sql, [], |row| Ok(map_node_row(row, &self.keyring)))
@@ -360,12 +374,20 @@ impl Db {
     }
 
     fn cluster_into_group(tx: &Transaction<'_>, ids: &[i64], target_group: &str) -> Result<()> {
-        let rows = tx
-            .prepare("SELECT id, group_name FROM node ORDER BY sort, id")?
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let (moving, mut remaining): (Vec<_>, Vec<_>) =
-            rows.into_iter().partition(|(id, g)| ids.contains(id) && g != target_group);
+        let sql = "SELECT id, group_name FROM node ORDER BY sort, id";
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut ordered = tx.prepare_cached(sql)?;
+        let mut moving = Vec::new();
+        let mut remaining = Vec::new();
+        let pairs = ordered.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in pairs {
+            let entry = row?;
+            if selected.contains(&entry.0) && entry.1 != target_group {
+                moving.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
         let Some((_, origin_group)) = moving.first() else {
             return Ok(());
         };

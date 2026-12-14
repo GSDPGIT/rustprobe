@@ -1,6 +1,6 @@
 //! SQLite DDL, incremental schema migrations (v1..v26), credential encryption audit, and monotonic ID issuance.
 
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -52,27 +52,23 @@ pub(super) fn sha256_hex(input: &str) -> String {
 }
 
 pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    super::read_optional(conn, "SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0))
 }
 
 pub(super) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO setting (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )?;
+    let sql = "INSERT INTO setting (key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+    conn.prepare_cached(sql)?.execute([key, value])?;
     Ok(())
 }
 
 pub(super) fn issued(conn: &Connection, table: &str) -> Result<i64> {
-    Ok(conn.query_row(
-        &format!(
-            "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1), 0),
-                        COALESCE((SELECT MAX(id) FROM {table}), 0))"
-        ),
-        [format!("{table}_id_issued")],
-        |r| r.get(0),
-    )?)
+    let sql = format!(
+        "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1), 0),
+                    COALESCE((SELECT MAX(id) FROM {table}), 0))"
+    );
+    let mut query = conn.prepare_cached(&sql)?;
+    Ok(query.query_row([format!("{table}_id_issued")], |row| row.get(0))?)
 }
 
 pub(super) fn next_id(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<i64> {
@@ -82,9 +78,9 @@ pub(super) fn next_id(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<i64
 }
 
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut info = conn.prepare_cached("SELECT name FROM pragma_table_info(?1)")?;
+    let names = info.query_map([table], |row| row.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 const EMPTY: &str = "TEXT NOT NULL DEFAULT ''";
@@ -92,11 +88,9 @@ const ZERO: &str = "INTEGER NOT NULL DEFAULT 0";
 const REAL_ZERO: &str = "REAL NOT NULL DEFAULT 0";
 
 fn schema_contains(conn: &Connection, table: &str, fragment: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1 AND sql LIKE ?2",
-        params![table, format!("%{fragment}%")],
-        |r| r.get::<_, i64>(0),
-    )? > 0)
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1 AND sql LIKE ?2)";
+    let mut check = conn.prepare_cached(sql)?;
+    Ok(check.query_row(params![table, format!("%{fragment}%")], |row| row.get(0))?)
 }
 
 /// Identify the pre-v26 heartbeat table by its schema, not a product name.
@@ -443,22 +437,60 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn seal_plaintext_settings(conn: &Connection, keyring: &Keyring) -> Result<()> {
-    for key in ENCRYPTED_SETTINGS {
-        if let Some(val) = setting(conn, key)? {
-            if !val.is_empty() && !val.starts_with(ENC_PREFIX) {
-                put_setting(conn, key, &keyring.seal(&val)?)?;
+fn seal_existing(value: &str, keyring: &Keyring) -> Result<Option<String>> {
+    if value.is_empty() || value.starts_with(ENC_PREFIX) {
+        Ok(None)
+    } else {
+        Ok(Some(keyring.seal(value)?))
+    }
+}
+
+fn seal_settings(conn: &Connection, keyring: &Keyring, keys: &[&str]) -> Result<()> {
+    for &name in keys {
+        if let Some(value) = setting(conn, name)? {
+            if let Some(sealed) = seal_existing(&value, keyring)? {
+                put_setting(conn, name, &sealed)?;
             }
         }
     }
     Ok(())
 }
 
-fn step_v1(conn: &Connection) -> Result<()> {
-    let node_cols = columns_of(conn, "node")?;
-    if node_cols.contains("token_hash") && !node_cols.contains("token") {
-        conn.execute("ALTER TABLE node RENAME COLUMN token_hash TO token", [])?;
-        info!("renamed legacy node.token_hash column to node.token");
+// A migration owns one schema snapshot per touched table. Update only
+// after successful DDL, including the v1 rename before v18 adds token_hash.
+#[derive(Default)]
+struct Changes(HashMap<&'static str, HashSet<String>>);
+
+impl Changes {
+    fn append(&mut self, conn: &Connection, table: &'static str, fields: &[(&str, &str)], optional: bool) -> Result<()> {
+        let columns = match self.0.entry(table) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let names = columns_of(conn, table)?;
+                if optional && names.is_empty() {
+                    return Ok(());
+                }
+                slot.insert(names.into_iter().map(|s| s.to_ascii_lowercase()).collect())
+            }
+        };
+        for &(name, spec) in fields {
+            if !columns.contains(name) {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {spec}"), [])?;
+                columns.insert(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn step_v1(conn: &Connection, changes: &mut Changes) -> Result<()> {
+    if let Some(node) = changes.0.get_mut("node") {
+        if node.contains("token_hash") && !node.contains("token") {
+            conn.execute("ALTER TABLE node RENAME COLUMN token_hash TO token", [])?;
+            node.remove("token_hash");
+            node.insert("token".to_owned());
+            info!("renamed legacy node.token_hash column to node.token");
+        }
     }
     if schema_contains(conn, "ping_record", "(node_id, task_id, ts)")? {
         conn.execute_batch(
@@ -479,52 +511,33 @@ fn step_v1(conn: &Connection) -> Result<()> {
 fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
     conn.execute_batch(PUBLISHING)?;
 
-    let nodes: Vec<(i64, String, String)> = conn
-        .prepare("SELECT id, token, token_hash FROM node")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (id, stored, cur_hash) in nodes {
+    // Materialize each source before updating the same table. Do not read
+    // through the active UPDATE cursor or re-seal already migrated values.
+    let triples = |sql| super::read_rows(conn, sql, [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    });
+    let mut store_node = conn.prepare_cached("UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1")?;
+    for (id, stored, hash) in triples("SELECT id, token, token_hash FROM node")? {
         let plain = keyring.open(&stored);
-        let next_hash = if plain.is_empty() { cur_hash.clone() } else { sha256_hex(&plain) };
-        let next_tok = if plain.is_empty() || stored.starts_with(ENC_PREFIX) {
-            stored.clone()
-        } else {
-            keyring.seal(&plain)?
-        };
-        if next_tok != stored || next_hash != cur_hash {
-            conn.execute(
-                "UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1",
-                params![id, next_tok, next_hash],
-            )?;
+        if plain.is_empty() {
+            continue;
+        }
+        let digest = sha256_hex(&plain);
+        let needs_seal = !stored.starts_with(ENC_PREFIX);
+        if needs_seal || hash != digest {
+            let token = if needs_seal { keyring.seal(&plain)? } else { stored };
+            store_node.execute(params![id, token, digest])?;
         }
     }
-
-    seal_plaintext_settings(conn, keyring)?;
-
-    let channels: Vec<(i64, String, String)> = conn
-        .prepare("SELECT id, target, secret FROM notify_channel")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (id, target, secret) in channels {
-        let new_target = if target.is_empty() || target.starts_with(ENC_PREFIX) {
-            None
-        } else {
-            Some(keyring.seal(&target)?)
-        };
-        let new_secret = if secret.is_empty() || secret.starts_with(ENC_PREFIX) {
-            None
-        } else {
-            Some(keyring.seal(&secret)?)
-        };
-        if new_target.is_some() || new_secret.is_some() {
-            conn.execute(
-                "UPDATE notify_channel SET target = ?2, secret = ?3 WHERE id = ?1",
-                params![
-                    id,
-                    new_target.as_deref().unwrap_or(&target),
-                    new_secret.as_deref().unwrap_or(&secret),
-                ],
-            )?;
+    seal_settings(conn, keyring, &ENCRYPTED_SETTINGS)?;
+    let mut store_channel = conn.prepare_cached(
+        "UPDATE notify_channel SET target = ?2, secret = ?3 WHERE id = ?1",
+    )?;
+    for (id, target, secret) in triples("SELECT id, target, secret FROM notify_channel")? {
+        let a = seal_existing(&target, keyring)?;
+        let b = seal_existing(&secret, keyring)?;
+        if a.is_some() || b.is_some() {
+            store_channel.execute(params![id, a.unwrap_or(target), b.unwrap_or(secret)])?;
         }
     }
     Ok(())
@@ -534,57 +547,41 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
 pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
 
-    // Only static migration declarations supply identifiers and SQL types.
-    // Read a table's columns once per group; interrupted upgrades can already
-    // contain some of them. Missing required tables must still fail the ALTER.
-    let append = |table: &str, fields: &[(&str, &str)], optional: bool| -> Result<()> {
-        let present = columns_of(&tx, table)?;
-        if optional && present.is_empty() {
-            return Ok(());
-        }
-        for &(name, spec) in fields {
-            if !present.iter().any(|col| col.eq_ignore_ascii_case(name)) {
-                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {spec}"), [])?;
-            }
-        }
-        Ok(())
-    };
-    let add = |table, fields: &[(&str, &str)]| append(table, fields, false);
-    let node = |fields: &[(&str, &str)]| add("node", fields);
-    let task = |fields: &[(&str, &str)]| add("ping_task", fields);
+    let mut changes = Changes::default();
 
     for version in (1..=SCHEMA_VERSION).filter(|&v| v > from_ver) {
+        let mut add = |table, fields: &[(&str, &str)]| changes.append(&tx, table, fields, false);
         match version {
             1 => {
                 add("traffic", &[("day_rx", ZERO), ("day_tx", ZERO), ("day_start", EMPTY)])?;
-                node(&[("ipv4", EMPTY), ("ipv6", EMPTY), ("last_seen", ZERO)])?;
-                step_v1(&tx)?;
+                add("node", &[("ipv4", EMPTY), ("ipv6", EMPTY), ("last_seen", ZERO)])?;
+                step_v1(&tx, &mut changes)?;
             }
             2 if schema_contains(&tx, "metric", "load1")? => {
                 tx.execute("ALTER TABLE metric DROP COLUMN load1", [])?;
             }
-            3 => node(&[("country", EMPTY)])?,
-            4 => node(&[("notify", ZERO), ("down_since", ZERO)])?,
+            3 => add("node", &[("country", EMPTY)])?,
+            4 => add("node", &[("notify", ZERO), ("down_since", ZERO)])?,
             5 => {
-                node(&[
+                add("node", &[
                     ("country_ip", EMPTY), ("country_pin", EMPTY),
                     ("ipv4_pin", EMPTY), ("ipv6_pin", EMPTY),
                 ])?;
                 tx.execute("UPDATE node SET country_ip = ip WHERE country != ''", [])?;
             }
-            6 => task(&[("auto_join", ZERO)])?,
-            7 => node(&[("group_name", EMPTY)])?,
-            8 => node(&[("country_prev_ip", EMPTY), ("country_prev", EMPTY)])?,
-            9 => task(&[("sort", ZERO)])?,
+            6 => add("ping_task", &[("auto_join", ZERO)])?,
+            7 => add("node", &[("group_name", EMPTY)])?,
+            8 => add("node", &[("country_prev_ip", EMPTY), ("country_prev", EMPTY)])?,
+            9 => add("ping_task", &[("sort", ZERO)])?,
             10 => add("metric", &[("net_rx_max", ZERO), ("net_tx_max", ZERO)])?,
             11 => {
                 add("metric", &[("cpu_max", REAL_ZERO)])?;
                 tx.execute_batch(HOURLY)?;
             }
-            12 => node(&[("public_remark", EMPTY)])?,
-            13 => node(&[("ip_other", EMPTY)])?,
-            14 => node(&[("traffic_reset_time", ZERO), ("billing_timezone", EMPTY)])?,
-            15 => node(&[("traffic_base", "INTEGER NOT NULL DEFAULT 1024")])?,
+            12 => add("node", &[("public_remark", EMPTY)])?,
+            13 => add("node", &[("ip_other", EMPTY)])?,
+            14 => add("node", &[("traffic_reset_time", ZERO), ("billing_timezone", EMPTY)])?,
+            15 => add("node", &[("traffic_base", "INTEGER NOT NULL DEFAULT 1024")])?,
             16 => {
                 for table in ["metric", "metric_hour"] {
                     add(table, &[
@@ -592,7 +589,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                         ("temp", REAL_ZERO), ("cpu_steal", REAL_ZERO),
                     ])?;
                 }
-                task(&[
+                add("ping_task", &[
                     ("kind", "TEXT NOT NULL DEFAULT 'tcp'"),
                     ("expect_code", ZERO), ("expect_keyword", EMPTY),
                     ("last_cert_days", "INTEGER"), ("last_status", "INTEGER"),
@@ -600,16 +597,16 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);")?;
             }
             17 => {
-                node(&[("mute_until", ZERO)])?;
-                task(&[("last_jitter", "INTEGER")])?;
+                add("node", &[("mute_until", ZERO)])?;
+                add("ping_task", &[("last_jitter", "INTEGER")])?;
                 tx.execute_batch(CHANNELS)?;
             }
             18 => {
-                node(&[("token_hash", EMPTY), ("watch_targets", EMPTY), ("probe_extra", ZERO)])?;
+                add("node", &[("token_hash", EMPTY), ("watch_targets", EMPTY), ("probe_extra", ZERO)])?;
                 step_v18(&tx, keyring)?;
             }
             19 => {
-                node(&[("rbl_hits", EMPTY), ("rbl_checked_at", ZERO)])?;
+                add("node", &[("rbl_hits", EMPTY), ("rbl_checked_at", ZERO)])?;
                 add("session", &[
                     ("user_id", ZERO), ("username", EMPTY),
                     ("role", "TEXT NOT NULL DEFAULT 'admin'"), ("allowed_groups", EMPTY),
@@ -617,7 +614,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                 add("status_page", &[("custom_domain", EMPTY)])?;
                 tx.execute_batch(INTEGRATIONS)?;
                 tx.execute_batch(SUBSCRIPTIONS)?;
-                seal_plaintext_settings(&tx, keyring)?;
+                seal_settings(&tx, keyring, &ENCRYPTED_SETTINGS)?;
             }
             20 => {
                 tx.execute_batch(WEB_PUSH)?;
@@ -637,27 +634,21 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                 }
             }
             21 => tx.execute_batch(EVENTS)?,
-            22 => {
-                if let Some(secret) = setting(&tx, "github_client_secret")?
-                    .filter(|v| !v.is_empty() && !v.starts_with(ENC_PREFIX))
-                {
-                    put_setting(&tx, "github_client_secret", &keyring.seal(&secret)?)?;
-                }
-            }
+            22 => seal_settings(&tx, keyring, &["github_client_secret"])?,
             23 => {
                 let source = &[("source_hash", EMPTY)];
                 add("status_subscriber", source)?;
-                append("webpush_subscription", source, true)?;
+                changes.append(&tx, "webpush_subscription", source, true)?;
             }
             24 => {
-                append("ping_task", &[("card_pin", ZERO), ("chain", EMPTY)], true)?;
-                append("push_check", &[
+                changes.append(&tx, "ping_task", &[("card_pin", ZERO), ("chain", EMPTY)], true)?;
+                changes.append(&tx, "push_check", &[
                     ("public", ZERO), ("node_id", "INTEGER"), ("chain", EMPTY),
                     ("fail_streak", ZERO), ("alert_after", "INTEGER NOT NULL DEFAULT 3"),
                 ], true)?;
                 tx.execute_batch(SAMPLES)?;
             }
-            25 => append("node", &[("ip_rir_country", EMPTY)], true)?,
+            25 => changes.append(&tx, "node", &[("ip_rir_country", EMPTY)], true)?,
             _ => {} // No column changes for v2 without load1, or for v26.
         }
     }

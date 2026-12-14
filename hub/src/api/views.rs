@@ -1,7 +1,7 @@
 //! Public & authenticated read views, snapshot caching, history queries, and FX rates.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::Write,
     net::IpAddr,
     sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -507,38 +507,46 @@ fn cached_diag(app: &App, now: i64) -> Arc<HashMap<i64, db::ProbeDiagSummary>> {
     app.sla_cache.diagnostics.get(now, 15, || app.db.probe_diag_summary(now).unwrap_or_default())
 }
 
-fn render_filtered_views<T>(
+// Project one row at a time. The borrowed snapshot cannot outlive its
+// agent read guard, and the wire order is still the database order.
+pub(super) struct FleetRows<'a> {
+    source: &'a [Node],
+    agents: &'a HashMap<i64, Agent>,
+    readings: &'a FleetReadings,
+    audience: Audience,
+    keep: &'a dyn Fn(&Node) -> bool,
+}
+
+impl FleetRows<'_> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = NodeView<'_>> {
+        self.source.iter().filter(|node| (self.keep)(node)).map(|node| {
+            self.readings.project(node, self.agents.get(&node.id), self.audience)
+        })
+    }
+}
+
+impl Serialize for FleetRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+pub(super) fn with_visible_nodes<T>(
     app: &App,
     full: bool,
-    keep: impl Fn(&Node) -> bool,
-    visit: impl FnOnce(&[NodeView<'_>]) -> T,
+    scope: Option<&SessionMeta>,
+    visit: impl FnOnce(FleetRows<'_>) -> T,
 ) -> anyhow::Result<T> {
     let nodes = app.db.nodes()?;
-    let audience = if full { Audience::Admin } else { Audience::Public };
     let readings = FleetReadings::load(app, Utc::now(), true);
-    let agents = app.agents();
-    let views: Vec<_> = nodes
-        .iter()
-        .filter(|node| keep(node))
-        .map(|node| readings.project(node, agents.get(&node.id), audience))
-        .collect();
-    Ok(visit(&views))
-}
-
-pub(crate) fn with_visible_nodes<T>(
-    app: &App,
-    full: bool,
-    visit: impl FnOnce(&[NodeView<'_>]) -> T,
-) -> anyhow::Result<T> {
-    render_filtered_views(app, full, |n| full || n.public, visit)
-}
-
-pub(crate) fn with_scoped_nodes<T>(
-    app: &App,
-    meta: &SessionMeta,
-    visit: impl FnOnce(&[NodeView<'_>]) -> T,
-) -> anyhow::Result<T> {
-    render_filtered_views(app, false, |n| meta.allows_group(&n.group), visit)
+    let keep = |node: &Node| scope.map_or(full || node.public, |meta| meta.allows_group(&node.group));
+    Ok(visit(FleetRows {
+        source: &nodes,
+        agents: &app.agents(),
+        readings: &readings,
+        audience: if full { Audience::Admin } else { Audience::Public },
+        keep: &keep,
+    }))
 }
 
 pub(crate) fn read_snapshot(app: &App) -> RwLockReadGuard<'_, [Frame; 2]> {
@@ -580,13 +588,16 @@ pub(crate) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
     enc.finish().ok().map(Into::into)
 }
 
-fn encode_snapshot(admin: bool, nodes: &[NodeView<'_>]) -> Utf8Bytes {
+fn encode_snapshot(app: &App, admin: bool, scope: Option<&SessionMeta>) -> Utf8Bytes {
     #[derive(Serialize)]
-    struct Envelope<'a, 'b> {
+    struct Envelope<T> {
         admin: bool,
-        nodes: &'a [NodeView<'b>],
+        nodes: T,
     }
-    serde_json::to_string(&Envelope { admin, nodes }).unwrap_or_default().into()
+    with_visible_nodes(app, admin, scope, |nodes| serde_json::to_string(&Envelope { admin, nodes }))
+        .unwrap_or_else(|_| serde_json::to_string(&Envelope { admin, nodes: [(); 0] }))
+        .unwrap_or_default()
+        .into()
 }
 
 pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) -> Frame {
@@ -609,8 +620,7 @@ pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) ->
     }
     let slot = map.entry(cache_key).or_default();
     if !slot.fresh(now_ms) || slot.json.is_empty() {
-        let json = with_scoped_nodes(app, meta, |views| encode_snapshot(false, views))
-            .unwrap_or_else(|_| encode_snapshot(false, &[]));
+        let json = encode_snapshot(app, false, Some(meta));
         *slot = Frame { at: now_ms, json, ..Frame::default() };
     }
     if want_gzip && slot.gzip.is_none() {
@@ -644,19 +654,16 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
             frame.fresh(now_ms).then(|| frame.json.clone())
         };
         let rebuilt = reuse_json.is_none();
-        let json = reuse_json.unwrap_or_else(|| {
-            with_visible_nodes(app, full, |views| encode_snapshot(full, views))
-                .unwrap_or_else(|_| encode_snapshot(full, &[]))
-        });
-        let gzip = if want_gzip { gzip_bytes(json.as_bytes()) } else { None };
+        let json = reuse_json.unwrap_or_else(|| encode_snapshot(app, full, None));
+        let gzip = want_gzip.then(|| gzip_bytes(json.as_bytes())).flatten();
         let mut cache = write_snapshot(app);
         if SNAPSHOT_GEN.load(Ordering::Acquire) == gen_mark {
             let slot = &mut cache[idx];
             if rebuilt {
                 slot.at = now_ms;
                 slot.json = json;
-                slot.gzip = gzip;
-            } else if gzip.is_some() {
+            }
+            if rebuilt || gzip.is_some() {
                 slot.gzip = gzip;
             }
             return project(slot);
@@ -798,20 +805,15 @@ pub async fn metrics(
         let hours = window.hours.clamp(1, app.db.retention_days() * 24);
         let span = compute_span(hours, window.points, now);
         let series = window.series.as_deref();
-        let include_ping = matches!(series, None | Some("ping"));
-        let (probes, probe_meta) = if include_ping {
-            app.db.ping_labels(id).unwrap_or_default()
-        } else {
-            Default::default()
-        };
+        let ping_source = matches!(series, None | Some("ping")).then_some(&app.db);
+        let (probes, probe_meta) = ping_source.and_then(|db| db.ping_labels(id).ok()).unwrap_or_default();
         let metrics = match series {
             None | Some("metrics") => app.db.metrics(id, span)?,
             _ => Vec::new(),
         };
-        let (ping, loss) = if include_ping {
-            app.db.ping_records(id, span)?
-        } else {
-            (Vec::new(), json!({}))
+        let (ping, loss) = match ping_source {
+            Some(db) => db.ping_records(id, span)?,
+            None => (Vec::new(), json!({})),
         };
         Ok(History { loss, metrics, ping, probe_meta, probes, step: span.step })
     })
@@ -868,15 +870,9 @@ async fn probe_response(app: Shared, headers: HeaderMap, query: ProbeQuery) -> R
     let public_cors = viewer.is_none() || matches!(query, ProbeQuery::Matrix(_));
     history_query(public_cors, move |now| {
         // Some(empty) must stay distinct from None (public-only).
-        let (full, allowed): (bool, Option<HashSet<i64>>) = match viewer {
+        let (full, allowed) = match viewer {
             Some(ViewerUser(meta)) if meta.role == "admin" => (true, None),
-            Some(ViewerUser(meta)) => {
-                let ids = app.db.nodes()?.into_iter()
-                    .filter(|node| meta.allows_group(&node.group))
-                    .map(|node| node.id)
-                    .collect();
-                (false, Some(ids))
-            }
+            Some(ViewerUser(meta)) => (false, Some(app.db.visible_node_ids(&meta)?)),
             None => (false, None),
         };
         match query {

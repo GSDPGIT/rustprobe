@@ -126,29 +126,25 @@ pub async fn badge_summary(State(app): State<Shared>, Query(query): Query<BadgeQ
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&fallback_name);
 
-    let rendered = with_visible_nodes(&app, false, |views| {
-        let total = views.len();
+    let rendered = with_visible_nodes(&app, false, None, |views| {
+        let mut total = 0_usize;
         let mut online = 0_usize;
         let mut sla_acc = 0.0_f64;
         let mut sla_n = 0_usize;
         let mut rx_bps = 0.0_f64;
         let mut tx_bps = 0.0_f64;
 
-        for view in views {
-            if view.online {
-                online += 1;
-            }
+        for view in views.iter() {
+            total += 1;
+            online += usize::from(view.online);
             if let Some(pct) = view.sla_30d {
                 sla_acc += pct;
                 sla_n += 1;
             }
             if let Some(mv) = &view.metrics {
-                if let Some(rx) = mv.report.figure("net_rx").and_then(serde_json::Number::as_f64) {
-                    rx_bps += rx;
-                }
-                if let Some(tx) = mv.report.figure("net_tx").and_then(serde_json::Number::as_f64) {
-                    tx_bps += tx;
-                }
+                let rate = |key| mv.report.figure(key).and_then(serde_json::Number::as_f64).unwrap_or_default();
+                rx_bps += rate("net_rx");
+                tx_bps += rate("net_tx");
             }
         }
 

@@ -20,7 +20,7 @@ use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
         gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
-        with_scoped_nodes, with_visible_nodes, write_snapshot, NodeView, SNAPSHOT_GEN, SNAPSHOT_TTL_MS,
+        with_visible_nodes, write_snapshot, FleetRows, NodeView, SNAPSHOT_GEN, SNAPSHOT_TTL_MS,
     },
 };
 use crate::{agent_ws, auth::current_session, db::{self, IncidentRow, SessionMeta}, App, Shared};
@@ -288,10 +288,13 @@ fn fingerprint(value: &impl Serialize) -> u64 {
     hash.0
 }
 
+// Every subscriber to a frame shares its immutable index. Slow clients
+// retain only the hashes, never a previous frame's full JSON and counters.
+type NodeHashes = Arc<HashMap<i64, (u64, u64)>>;
+
 #[derive(Default)]
 pub(crate) struct DeltaState {
-    initialized: bool,
-    nodes: HashMap<i64, (u64, u64)>,
+    previous: Option<NodeHashes>,
     incidents_hash: u64,
 }
 
@@ -346,7 +349,9 @@ impl DeltaNodeEntry {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct DeltaSnapshot {
+    hashes: NodeHashes,
     at_ms: i64,
     ts: i64,
     admin: bool,
@@ -357,7 +362,7 @@ pub(crate) struct DeltaSnapshot {
 }
 
 fn compile_delta_snapshot(
-    views: &[NodeView<'_>],
+    views: FleetRows<'_>,
     incidents: &[IncidentRow],
     inc_hash: u64,
     incidents_raw: Option<Box<RawValue>>,
@@ -376,7 +381,7 @@ fn compile_delta_snapshot(
 
     // Encode each node once. The first snapshot and subsequent full upserts
     // refer to exactly the same bytes. Never publish a partial fleet.
-    let entries: Vec<_> = views.iter().map(DeltaNodeEntry::from_view).collect();
+    let entries: Vec<_> = views.iter().map(|view| DeltaNodeEntry::from_view(&view)).collect();
     let snapshot_json = entries.iter()
         .map(|entry| entry.node_raw.as_deref())
         .collect::<Option<Vec<_>>>()
@@ -388,7 +393,9 @@ fn compile_delta_snapshot(
         }).ok())
         .unwrap_or_default();
 
+    let index = entries.iter().map(|e| (e.id, (e.slow_h, e.fast_h))).collect();
     Arc::new(DeltaSnapshot {
+        hashes: Arc::new(index),
         at_ms: now_ms,
         ts: now_ts,
         admin,
@@ -396,18 +403,6 @@ fn compile_delta_snapshot(
         incidents_raw,
         snapshot_json,
         nodes: entries,
-    })
-}
-
-fn empty_delta(now_ms: i64, now_ts: i64, admin: bool, inc_hash: u64) -> Arc<DeltaSnapshot> {
-    Arc::new(DeltaSnapshot {
-        at_ms: now_ms,
-        ts: now_ts,
-        admin,
-        inc_hash,
-        incidents_raw: None,
-        snapshot_json: String::new(),
-        nodes: Vec::new(),
     })
 }
 
@@ -463,12 +458,14 @@ impl DeltaSlot<'_> {
         let ts = Utc::now().timestamp();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
         let (hash, raw) = hash_incidents(&incidents);
-        let encode = |rows: &[NodeView<'_>]| compile_delta_snapshot(rows, &incidents, hash, raw, now, ts, admin);
-        let result = match self {
-            Self::Global(_) => with_visible_nodes(app, admin, encode),
-            Self::Scoped { meta, .. } => with_scoped_nodes(app, meta, encode),
+        let scope = match self {
+            Self::Global(_) => None,
+            Self::Scoped { meta, .. } => Some(*meta),
         };
-        result.unwrap_or_else(|_| empty_delta(now, ts, admin, hash))
+        let result = with_visible_nodes(app, admin, scope, |rows| {
+            compile_delta_snapshot(rows, &incidents, hash, raw, now, ts, admin)
+        });
+        result.unwrap_or_default()
     }
 
     // Check the generation under the same write lock used to publish.
@@ -531,15 +528,10 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
     if snap.snapshot_json.is_empty() {
         return String::new();
     }
-    if !state.initialized {
-        state.initialized = true;
-        state.nodes.clear();
-        for entry in &snap.nodes {
-            state.nodes.insert(entry.id, (entry.slow_h, entry.fast_h));
-        }
-        state.incidents_hash = snap.inc_hash;
+    let changed = std::mem::replace(&mut state.incidents_hash, snap.inc_hash) != snap.inc_hash;
+    let Some(previous) = state.previous.replace(snap.hashes.clone()) else {
         return snap.snapshot_json.clone();
-    }
+    };
 
     #[derive(Serialize)]
     struct Upsert<'a> {
@@ -573,44 +565,35 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
         incidents: Option<&'a RawValue>,
     }
 
-    let mut next_state = HashMap::with_capacity(snap.nodes.len());
     let mut upserts = Vec::new();
-    for entry in &snap.nodes {
-        next_state.insert(entry.id, (entry.slow_h, entry.fast_h));
-        let prev = state.nodes.get(&entry.id).copied();
-        if prev == Some((entry.slow_h, entry.fast_h)) {
-            continue;
+    let mut removed = Vec::new();
+    if !Arc::ptr_eq(&previous, &snap.hashes) {
+        for entry in &snap.nodes {
+            let prev = previous.get(&entry.id).copied();
+            if prev == Some((entry.slow_h, entry.fast_h)) {
+                continue;
+            }
+            let send_full = prev.is_none_or(|(prev_slow, _)| prev_slow != entry.slow_h);
+            upserts.push(Upsert {
+                id: entry.id,
+                online: entry.counters.online,
+                last_seen: entry.counters.last_seen,
+                last_seen_ago: entry.last_seen_ago,
+                mute_until: entry.counters.mute_until,
+                day_rx: entry.counters.day_rx,
+                day_tx: entry.counters.day_tx,
+                month_rx: entry.counters.month_rx,
+                month_tx: entry.counters.month_tx,
+                month_used: entry.counters.month_used,
+                total_rx: entry.counters.total_rx,
+                total_tx: entry.counters.total_tx,
+                fast: entry.counters.fast.as_deref(),
+                node: if send_full { entry.node_raw.as_deref() } else { None },
+            });
         }
-        let send_full = prev.is_none_or(|(prev_slow, _)| prev_slow != entry.slow_h);
-        upserts.push(Upsert {
-            id: entry.id,
-            online: entry.counters.online,
-            last_seen: entry.counters.last_seen,
-            last_seen_ago: entry.last_seen_ago,
-            mute_until: entry.counters.mute_until,
-            day_rx: entry.counters.day_rx,
-            day_tx: entry.counters.day_tx,
-            month_rx: entry.counters.month_rx,
-            month_tx: entry.counters.month_tx,
-            month_used: entry.counters.month_used,
-            total_rx: entry.counters.total_rx,
-            total_tx: entry.counters.total_tx,
-            fast: entry.counters.fast.as_deref(),
-            node: if send_full { entry.node_raw.as_deref() } else { None },
-        });
+        removed.extend(previous.keys().filter(|id| !snap.hashes.contains_key(*id)).copied());
+        removed.sort_unstable();
     }
-
-    let mut removed: Vec<i64> = state
-        .nodes
-        .keys()
-        .copied()
-        .filter(|id| !next_state.contains_key(id))
-        .collect();
-    removed.sort_unstable();
-    state.nodes = next_state;
-
-    let inc_changed = state.incidents_hash != snap.inc_hash;
-    state.incidents_hash = snap.inc_hash;
 
     serde_json::to_string(&DeltaEnvelope {
         kind: "delta",
@@ -618,7 +601,7 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
         ts: snap.ts,
         upserts,
         removed,
-        incidents: if inc_changed { snap.incidents_raw.as_deref() } else { None },
+        incidents: if changed { snap.incidents_raw.as_deref() } else { None },
     })
     .unwrap_or_default()
 }

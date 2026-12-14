@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
+    body::Bytes,
     extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -101,7 +102,7 @@ fn severity_palette(event: &str, title: &str) -> (&'static str, u32) {
 async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, SendErr> {
     let site = site_title(app);
     let zone = app.db.hub_zone();
-    let clock_str = format_clock(note.time, zone.clone());
+    let clock = || format_clock(note.time, zone.clone());
     let heading = format!("[{site}] {}", note.title);
     let (card_tpl, embed_color) = severity_palette(note.event, &note.title);
 
@@ -138,7 +139,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                         "tag": "div",
                         "text": {
                             "tag": "lark_md",
-                            "content": format!("{}\n\n🕒 {}", note.message, clock_str),
+                            "content": format!("{}\n\n🕒 {}", note.message, clock()),
                         }
                     }]
                 }
@@ -160,7 +161,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 "### {}\n\n{}\n\n> {}",
                 heading,
                 note.message.replace('\n', "\n\n"),
-                clock_str
+                clock()
             );
             http_client().post(endpoint).json(&json!({
                 "msgtype": "markdown",
@@ -170,7 +171,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
         Target::Wecom { url, .. } => {
             let md = format!(
                 "**{}**\n{}\n> <font color=\"comment\">{}</font>",
-                heading, note.message, clock_str
+                heading, note.message, clock()
             );
             http_client()
                 .post(url)
@@ -181,7 +182,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 "title": heading,
                 "description": note.message,
                 "color": embed_color,
-                "footer": { "text": format!("RustProbe · {clock_str}") }
+                "footer": { "text": format!("RustProbe · {}", clock()) }
             }]
         })),
         Target::Webhook {
@@ -216,30 +217,8 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
     let snippet = resp.chunk().await.ok().flatten().unwrap_or_default();
 
     if status.is_success() {
-        if matches!(
-            target,
-            Target::Feishu { .. } | Target::Dingtalk { .. } | Target::Wecom { .. }
-        ) {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&snippet) {
-                let api_err = parsed
-                    .get("code")
-                    .and_then(Value::as_i64)
-                    .or_else(|| parsed.get("errcode").and_then(Value::as_i64))
-                    .unwrap_or(0);
-                if api_err != 0 {
-                    let msg = parsed
-                        .get("msg")
-                        .or_else(|| parsed.get("errmsg"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    return Err(SendErr {
-                        retryable: false,
-                        http_code: i64::from(code),
-                        shown: format!("机器人接口返回错误码 {api_err}，请检查 Webhook 地址或加签密钥"),
-                        detail: format!("errcode {api_err}: {msg}"),
-                    });
-                }
-            }
+        if matches!(target, Target::Feishu { .. } | Target::Dingtalk { .. } | Target::Wecom { .. }) {
+            check_receipt(&snippet, code)?;
         }
         return Ok(code);
     }
@@ -261,6 +240,19 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
         http_code: i64::from(code),
         shown: format!("{hint}（HTTP {code}）"),
         detail: format!("{status}: {}", preview.trim()),
+    })
+}
+
+fn check_receipt(body: &[u8], code: u16) -> Result<(), SendErr> {
+    let Ok(data) = serde_json::from_slice::<Value>(body) else { return Ok(()) };
+    let result = ["code", "errcode"].into_iter().find_map(|key| data[key].as_i64());
+    let Some(error) = result.filter(|&v| v != 0) else { return Ok(()) };
+    let text = data.get("msg").or_else(|| data.get("errmsg")).and_then(Value::as_str);
+    Err(SendErr {
+        retryable: false,
+        http_code: i64::from(code),
+        shown: format!("机器人接口返回错误码 {error}，请检查 Webhook 地址或加签密钥"),
+        detail: format!("errcode {error}: {}", text.unwrap_or("unknown error")),
     })
 }
 
@@ -324,37 +316,47 @@ pub fn emit(
     title: String,
     message: String,
 ) {
-    let trimmed = group.trim();
-    let groups = if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_owned()] };
-    send(
-        app,
-        Note {
-            event,
-            node: node.to_owned(),
-            groups,
-            title,
-            message,
-            time: Utc::now().timestamp(),
-        },
-    );
+    let groups = match group.trim() {
+        "" => Vec::new(),
+        name => vec![name.to_owned()],
+    };
+    let note = Note {
+        event,
+        node: node.to_owned(),
+        groups,
+        title,
+        message,
+        ..Default::default()
+    };
+    send(app, note);
 }
 
 pub fn signed_in(app: &App, method: &str, ip: IpAddr) {
     if read_toggle(app, "notify_login", true) {
-        send(
-            app,
-            Note {
-                event: "login",
-                title: "🔑 面板登录".into(),
-                message: format!("{method} · 来自 {ip}"),
-                ..Default::default()
-            },
-        );
+        emit(app, "login", "", "", "🔑 面板登录".into(), format!("{method} · 来自 {ip}"));
+    }
+}
+
+async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>) {
+    static HTTP_SLOTS: Semaphore = Semaphore::const_new(16);
+    for attempt in 1..=MAX_ATTEMPTS {
+        let Ok(slot) = HTTP_SLOTS.acquire().await else { return };
+        let result = send_to_target(&hub, &target, &note).await;
+        drop(slot);
+        if let Err(error) = &result {
+            if error.retryable && attempt < MAX_ATTEMPTS {
+                debug!("{} alert {:?}, attempt {attempt}: {}", target.name(), note.title, error.detail);
+                tokio::time::sleep(RETRY_DELAY).await;
+                continue;
+            }
+            warn!("{} alert {:?} not delivered: {}", target.name(), note.title, error.detail);
+        }
+        log_attempt(&hub, &target, &note, &result);
+        return;
     }
 }
 
 pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
-    static HTTP_SLOTS: Semaphore = Semaphore::const_new(16);
     static WORK_SLOTS: Semaphore = Semaphore::const_new(64);
 
     let (push_tx, mut push_rx) = mpsc::channel::<(String, String)>(64);
@@ -387,29 +389,7 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
             let note = Arc::clone(&note);
             tokio::spawn(async move {
                 let _guard = permit;
-                for try_num in 1..=MAX_ATTEMPTS {
-                    let outcome = {
-                        let Ok(_http) = HTTP_SLOTS.acquire().await else {
-                            return;
-                        };
-                        send_to_target(&hub, &target, &note).await
-                    };
-                    match &outcome {
-                        Ok(_) => {
-                            log_attempt(&hub, &target, &note, &outcome);
-                            break;
-                        }
-                        Err(e) if !e.retryable || try_num == MAX_ATTEMPTS => {
-                            warn!("{} alert {:?} not delivered: {}", target.name(), note.title, e.detail);
-                            log_attempt(&hub, &target, &note, &outcome);
-                            break;
-                        }
-                        Err(e) => {
-                            debug!("{} alert {:?}, attempt {try_num}: {}", target.name(), note.title, e.detail);
-                            tokio::time::sleep(RETRY_DELAY).await;
-                        }
-                    }
-                }
+                deliver_one(hub, target, note).await;
             });
         }
     }
@@ -423,14 +403,14 @@ pub fn fanout_incident(
     severity: String,
     body: String,
 ) {
-    static FANOUT_HTTP: Semaphore = Semaphore::const_new(16);
     const MAX_CONCURRENT: usize = 16;
+    static FANOUT_HTTP: Semaphore = Semaphore::const_new(MAX_CONCURRENT);
     const REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
     tokio::spawn(async move {
         let filter = (!page_slug.is_empty()).then_some(page_slug.as_str());
         if let (Ok(subs), Ok(client)) = (app.db.status_subscribers(filter), crate::egress::public_client()) {
-            let payload = Arc::new(json!({
+            let payload = Bytes::from(json!({
                 "event": "incident",
                 "page_slug": page_slug,
                 "title": title,
@@ -438,42 +418,45 @@ pub fn fanout_incident(
                 "severity": severity,
                 "body": body,
                 "ts": Utc::now().timestamp(),
-            }));
-            let mut urls = subs
+            }).to_string());
+            let urls = subs
                 .into_iter()
                 .filter(|s| s.kind == "webhook")
                 .filter_map(|s| crate::egress::public_https_url(&s.target))
                 .take(crate::db::Db::MAX_STATUS_SUBSCRIBERS_GLOBAL as usize);
             let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                while tasks.len() < MAX_CONCURRENT {
-                    let Some(url) = urls.next() else { break };
-                    let data = Arc::clone(&payload);
-                    let cli = client.clone();
-                    tasks.spawn(async move {
-                        let Ok(_p) = FANOUT_HTTP.acquire().await else { return };
-                        let _ = tokio::time::timeout(REQ_TIMEOUT, cli.post(url).json(data.as_ref()).send()).await;
-                    });
+            for url in urls {
+                if tasks.len() == MAX_CONCURRENT {
+                    tasks.join_next().await;
                 }
-                if tasks.join_next().await.is_none() {
-                    break;
-                }
+                let req = client.post(url).header(CONTENT_TYPE, "application/json").body(payload.clone());
+                tasks.spawn(async move {
+                    let Ok(_permit) = FANOUT_HTTP.acquire().await else { return };
+                    let _ = tokio::time::timeout(REQ_TIMEOUT, req.send()).await;
+                });
             }
+            while tasks.join_next().await.is_some() {}
         }
         if !page_slug.is_empty() {
             let link = format!("/s/{page_slug}");
-            let summary = if body.is_empty() {
-                format!("[{status}] {title}")
-            } else {
-                format!("[{status}] {body}")
-            };
+            let text = if body.is_empty() { &title } else { &body };
+            let summary = format!("[{status}] {text}");
             let scope = format!("status:{page_slug}");
             let _ = crate::webpush::broadcast_scope(&app, &scope, &title, &summary, &link).await;
         }
     });
 }
 
-async fn send_direct_batch(app: &App, targets: &[Target], note: &Note) -> Result<(), String> {
+async fn send_direct_batch(
+    app: &App,
+    targets: &[Target],
+    note: &Note,
+    empty: &str,
+    success: impl FnOnce() -> Response,
+) -> Response {
+    if targets.is_empty() {
+        return answer(StatusCode::BAD_REQUEST, empty);
+    }
     let mut errs = Vec::new();
     for t in targets {
         let res = send_to_target(app, t, note).await;
@@ -484,28 +467,30 @@ async fn send_direct_batch(app: &App, targets: &[Target], note: &Note) -> Result
         }
     }
     if errs.is_empty() {
-        Ok(())
+        success()
     } else {
-        Err(errs.join("；"))
+        answer(StatusCode::BAD_GATEWAY, errs.join("；"))
     }
 }
 
-pub async fn test(Admin(app): Admin) -> Response {
-    let note = Note {
+fn test_note(message: String) -> Note {
+    Note {
         event: "test",
         title: "✅ 测试通知".into(),
-        message: "收到这条说明通知渠道可用".into(),
+        message,
         time: Utc::now().timestamp(),
         ..Default::default()
-    };
+    }
+}
+
+const NO_TARGETS: &str = "还没有配置通知渠道";
+
+pub async fn test(Admin(app): Admin) -> Response {
+    let note = test_note("收到这条说明通知渠道可用".into());
     let targets = resolve_targets(&app, &note);
-    if targets.is_empty() {
-        return answer(StatusCode::BAD_REQUEST, "还没有配置通知渠道");
-    }
-    match send_direct_batch(&app, &targets, &note).await {
-        Ok(()) => Json(json!({ "sent": targets.iter().map(Target::name).collect::<Vec<_>>() })).into_response(),
-        Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
-    }
+    send_direct_batch(&app, &targets, &note, NO_TARGETS, || {
+        Json(json!({ "sent": targets.iter().map(Target::name).collect::<Vec<_>>() })).into_response()
+    }).await
 }
 
 pub async fn test_channel(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -517,36 +502,24 @@ pub async fn test_channel(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let Some(target) = build_target(&app, &row) else {
         return answer(StatusCode::BAD_REQUEST, "该通知通道配置不完整");
     };
-    let note = Note {
-        event: "test",
-        title: "✅ 测试通知".into(),
-        message: format!("通道「{}」连接正常", row.name),
-        time: Utc::now().timestamp(),
-        ..Default::default()
-    };
-    match send_direct_batch(&app, &[target], &note).await {
-        Ok(()) => Json(json!({ "ok": true, "sent": [row.name] })).into_response(),
-        Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
-    }
+    let note = test_note(format!("通道「{}」连接正常", row.name));
+    send_direct_batch(&app, &[target], &note, NO_TARGETS, || {
+        Json(json!({ "ok": true, "sent": [row.name] })).into_response()
+    }).await
 }
 
 pub async fn digest_test(Admin(app): Admin) -> Response {
-    let note = match db_blocking(|| build_fleet_digest(&app, Utc::now())) {
+    let mut note = match db_blocking(|| build_fleet_digest(&app, Utc::now())) {
         Ok(n) => n,
         Err(err) => return fail(err),
     };
     let mut targets = resolve_targets(&app, &note);
     if targets.is_empty() {
-        let probe = Note { event: "test", ..note.clone() };
-        targets = resolve_targets(&app, &probe);
+        let event = std::mem::replace(&mut note.event, "test");
+        targets = resolve_targets(&app, &note);
+        note.event = event;
     }
-    if targets.is_empty() {
-        return answer(StatusCode::BAD_REQUEST, "还没有配置通知渠道");
-    }
-    match send_direct_batch(&app, &targets, &note).await {
-        Ok(()) => reply::ok(),
-        Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
-    }
+    send_direct_batch(&app, &targets, &note, NO_TARGETS, reply::ok).await
 }
 
 pub async fn list_logs(Admin(app): Admin) -> Response {
@@ -592,11 +565,5 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         }
         matched
     };
-    if targets.is_empty() {
-        return answer(StatusCode::BAD_REQUEST, "没有找到可重试的通知渠道");
-    }
-    match send_direct_batch(&app, &targets, &note).await {
-        Ok(()) => reply::ok(),
-        Err(msg) => answer(StatusCode::BAD_GATEWAY, msg),
-    }
+    send_direct_batch(&app, &targets, &note, "没有找到可重试的通知渠道", reply::ok).await
 }
