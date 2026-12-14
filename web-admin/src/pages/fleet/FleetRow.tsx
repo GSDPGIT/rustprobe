@@ -177,10 +177,10 @@ function rowEqual(a: FleetRowModel, b: FleetRowModel) {
 }
 
 export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
-  const [muteMenu, setMuteMenu] = useState(false)
   const isAdmin = row.role === "admin"
   const canOp = isAdmin || row.role === "operator"
-  const offWarn = row.warnings.filter((w) => w.text.startsWith("RBL") || w.tone === "warn")
+  const live = row.online && row.hasMetrics
+  const offWarn = live ? null : row.warnings.filter((w) => w.text.startsWith("RBL") || w.tone === "warn")
 
   return (
     <TableRow data-id={row.id} data-dragging={row.dragged} data-selected={row.selected || undefined} className={`${row.rowClass} ${row.selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
@@ -220,7 +220,7 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
         </div>
       </TableCell>
       <TableCell className="tnum">
-        {row.online && row.hasMetrics ? (
+        {live ? (
           <Stack space={1}>
             <Cluster gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
               <span title={row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率"}><span className="text-muted-foreground">C </span><span className={levelTextClass(row.cpuPct, 75, 90, true)}>{row.cpuPct}%</span>{row.stealWarn && <span className="ml-0.5 text-near">*</span>}</span>
@@ -235,7 +235,7 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
               {row.warnings.map((w) => <span key={w.text} className={`rounded px-1 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}
             </Cluster>
           </Stack>
-        ) : offWarn.length > 0 ? (
+        ) : offWarn?.length ? (
           <Cluster gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Cluster>
         ) : <span className="text-sm text-muted-foreground">—</span>}
       </TableCell>
@@ -247,7 +247,7 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
       <TableCell className="text-right whitespace-nowrap">
         <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("inspect", row.id)} title="实时监控与硬件/容器抽屉" aria-label="实时监控与硬件/容器抽屉"><Activity /></Button>
         {isAdmin && <Button variant="ghost" size="icon" disabled={!row.online} onClick={() => row.handlers.triggerAction("ops", row.id)} title={row.online ? "安全轻运维 (Zero-Trust Ops)" : "节点离线，无法执行实时轻运维"} aria-label="安全轻运维"><Terminal /></Button>}
-        {canOp && <RowMuteButton muted={Boolean(row.mutedFor)} open={muteMenu} onOpenChange={setMuteMenu} onPick={(hrs) => row.handlers.applyMute(row.id, hrs)} />}
+        {canOp && <RowMuteButton muted={Boolean(row.mutedFor)} onPick={(hrs) => row.handlers.applyMute(row.id, hrs)} />}
         {isAdmin && (
           <>
             <Button variant="ghost" size="icon" disabled={row.refused} onClick={() => row.handlers.triggerAction("install", row.id)} title="安装 Agent" aria-label="安装 Agent"><Download /></Button>

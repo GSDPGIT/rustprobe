@@ -2,6 +2,7 @@ import { memo, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { ALL_COUNTRY_CODES, CountryBadge, CountryFlag, regionName } from "@/components/RegionFlag"
 import {
+  ActionMenu,
   Badge,
   Button,
   Choice,
@@ -10,7 +11,6 @@ import {
   Popover,
   PopoverAnchor,
   PopoverContent,
-  PopoverTrigger,
   SelectItem,
   Stack,
 } from "@/components/ui"
@@ -20,15 +20,19 @@ const TOP_ISO = ["CN", "HK", "TW", "MO", "JP", "SG", "KR", "US", "DE", "GB", "NL
 const SORTED_ISO = [...TOP_ISO.filter((c) => ALL_COUNTRY_CODES.includes(c)), ...ALL_COUNTRY_CODES.filter((c) => !TOP_ISO.includes(c))]
 const matchIso = (needle: string) => (needle ? SORTED_ISO.filter((c) => c.toLowerCase().includes(needle) || regionName(c).toLowerCase().includes(needle)) : SORTED_ISO)
 
-export function useNodeScope(nodes: Node[], order = nodes) {
+function useSearchText() {
   const [query, setQuery] = useState("")
+  return { query, setQuery, needle: query.trim().toLowerCase() }
+}
+
+export function useNodeScope(nodes: Node[], order = nodes) {
+  const { query, setQuery, needle } = useSearchText()
   const [group, setGroup] = useState("all")
   const groups = useMemo(() => groupsOf(nodes), [nodes])
   if (group !== "all" && !(group === "none" ? groups.length : groups.includes(group.slice(1)))) {
     setGroup("all")
   }
 
-  const needle = query.trim().toLowerCase()
   const visible = useMemo(() => {
     const rows = inGroup(order, group)
     if (!needle) return rows
@@ -73,7 +77,20 @@ function NodeSearch({ value, onChange, className = "", placeholder = "名称/地
   )
 }
 
-function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set<number>; onPick: (list: T[], on: boolean) => void; disabled?: boolean; toolbar: ReactNode; empty: string; listClass: string; title: (item: T) => string; children: (item: T) => ReactNode }) {
+type Selection<T> = {
+  chosen: Set<number>
+  onPick: (list: T[], on: boolean) => void
+  disabled?: boolean
+}
+
+function CheckBoxMatrix<T extends { id: number }>(p: Selection<T> & {
+  visible: T[]
+  toolbar: ReactNode
+  empty: string
+  listClass: string
+  title: (item: T) => string
+  children: (item: T) => ReactNode
+}) {
   const [minH, setMinH] = useState(0)
   let hitCount = 0
   for (const item of p.visible) {
@@ -99,14 +116,12 @@ function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set
   )
 }
 
-export const NodePicker = memo(function NodePicker({ nodes, chosen, onPick, disabled = false }: { nodes: Node[]; chosen: Set<number>; onPick: (list: Node[], on: boolean) => void; disabled?: boolean }) {
+export const NodePicker = memo(function NodePicker({ nodes, ...selection }: Selection<Node> & { nodes: Node[] }) {
   const scope = useNodeScope(nodes)
   return (
     <CheckBoxMatrix
+      {...selection}
       visible={scope.visible}
-      chosen={chosen}
-      onPick={onPick}
-      disabled={disabled}
       toolbar={<ScopeFields scope={scope} className="min-w-0 flex-1 basis-40" />}
       empty={nodes.length ? "没有匹配的节点" : "先添加节点"}
       listClass="grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-3"
@@ -185,42 +200,44 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
   )
 }
 
-export function QuickFlagPicker({ code, pinned, auto, onPick }: { code: string; pinned: boolean; auto?: string; onPick: (nextPin: string) => void }) {
-  const [open, setOpen] = useState(false)
-  const [q, setQ] = useState("")
-  const selected = pinned ? code.trim().toUpperCase() : ""
-  const needle = q.trim().toLowerCase()
-  const pick = (v: string) => { setOpen(false); setQ(""); onPick(v) }
+type FlagChoice = { code: string; pinned: boolean; auto?: string; onPick: (nextPin: string) => void }
 
+export function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
+  const trigger = (
+    <button type="button" title={code ? `${regionName(code)}（${pinned ? "手动指定国旗" : "按 IP 自动识别"}）· 点击修改国旗` : "未识别地区 · 点击手动指定国旗"} aria-label="点击修改节点国旗" className="inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none">
+      {code ? <CountryBadge code={code} pinned={pinned} /> : <span className="rounded border border-dashed border-muted-foreground/40 px-1 text-[10px] font-normal text-muted-foreground">设国旗</span>}
+    </button>
+  )
   return (
-    <Popover open={open} onOpenChange={(v) => { setOpen(v); if (!v) setQ("") }}>
-      <PopoverTrigger asChild>
-        <button type="button" title={code ? `${regionName(code)}（${pinned ? "手动指定国旗" : "按 IP 自动识别"}）· 点击修改国旗` : "未识别地区 · 点击手动指定国旗"} aria-label="点击修改节点国旗" className="inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none">
-          {code ? <CountryBadge code={code} pinned={pinned} /> : <span className="rounded border border-dashed border-muted-foreground/40 px-1 text-[10px] font-normal text-muted-foreground">设国旗</span>}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-60 p-2">
-        <Stack space={2}>
-          <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜中文名或代码，如 香港 / JP" className="h-7 pl-7 text-xs" />
-          </div>
-          <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={pick} />
-        </Stack>
-      </PopoverContent>
-    </Popover>
+    <ActionMenu trigger={trigger} onSelect={onPick} align="start" className="w-60 p-2">
+      {(pick) => <FlagSearch code={code} pinned={pinned} auto={auto} onPick={pick} />}
+    </ActionMenu>
   )
 }
 
-export function ProbePicker({ tasks, chosen, onPick }: { tasks: PingTask[]; chosen: Set<number>; onPick: (list: PingTask[], on: boolean) => void }) {
-  const [q, setQ] = useState("")
-  const needle = q.trim().toLowerCase()
+function FlagSearch({ code, pinned, auto, onPick }: FlagChoice) {
+  const { query, setQuery, needle } = useSearchText()
+  const selected = pinned ? code.trim().toUpperCase() : ""
+  return (
+    <Stack space={2}>
+      <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜中文名或代码，如 香港 / JP" className="h-7 pl-7 text-xs" />
+      </div>
+      <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={onPick} />
+    </Stack>
+  )
+}
+
+export function ProbePicker({ tasks, ...selection }: Selection<PingTask> & { tasks: PingTask[] }) {
+  const { query, setQuery, needle } = useSearchText()
   const visible = needle ? tasks.filter((t) => `${t.name} ${t.target} ${t.kind ?? "tcp"}`.toLowerCase().includes(needle)) : tasks
   return (
     <CheckBoxMatrix
-      visible={visible} chosen={chosen} onPick={onPick}
-      toolbar={<NodeSearch className="min-w-0 flex-1 basis-32" value={q} onChange={setQ} placeholder="名称/目标" label="搜索监控" />}
+      {...selection}
+      visible={visible}
+      toolbar={<NodeSearch className="min-w-0 flex-1 basis-32" value={query} onChange={setQuery} placeholder="名称/目标" label="搜索监控" />}
       empty={tasks.length ? "没有匹配的监控" : "还没有服务监控，先点「添加监控」"} listClass="grid-cols-1"
       title={(t) => `${t.name} · ${(t.kind ?? "tcp").toUpperCase()} · ${t.target}`}
     >
@@ -240,6 +257,7 @@ const visualLen = (s: string) => [...s].reduce((sum, ch) => sum + (ch > "\u2e7f"
 
 export function nameText(name: string) {
   return name.replace(/ (?=[·|/｜—–-] )/g, "\u00a0").split(/( )/).map((chunk, i) => {
+    if (chunk.length <= 8 && !/[.-]/.test(chunk)) return chunk
     const parts = chunk.split(".").flatMap((seg, j) => (j ? [".", <wbr key={j} />, seg] : [seg]))
     if (visualLen(chunk) > 8) return <span key={i} className="wrap-anywhere [word-break:normal]">{parts}</span>
     return chunk.includes("-") ? <span key={i} className="whitespace-nowrap">{chunk}</span> : parts

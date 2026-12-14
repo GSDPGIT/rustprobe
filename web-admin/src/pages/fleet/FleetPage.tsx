@@ -6,7 +6,7 @@ import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Button, Card, Cluster, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
-import { api, batchNodes, byName, fetchFxRates, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { api, batchNodes, byName, changeSelection, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useSettings } from "@/lib/siteOptions"
@@ -25,11 +25,12 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const isAdmin = role === "admin"
   const canOp = isAdmin || role === "operator"
   const cfg = useSettings(true, isAdmin).s
-  const thresholds: FleetThresholds = {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const thresholds = useMemo<FleetThresholds>(() => ({
     warnAt: Number(cfg?.notify_traffic) || 80, expiryDays: Number(cfg?.notify_expiry) || 7,
     cpuWarn: Number(cfg?.notify_cpu) || 90, memWarn: Number(cfg?.notify_mem) || 90, diskWarn: Number(cfg?.notify_disk) || 90,
-    nowSec: Math.floor(Date.now() / 1000),
-  }
+    nowSec,
+  }), [cfg, nowSec])
 
   const [addOpen, setAddOpen] = useState(false)
   const [editNode, setEditNode] = useState<Node | null>(null)
@@ -47,10 +48,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [unPlat, setUnPlat] = useState<CommandPlatform>("unix")
 
   const regWin = useRegisterWindow(isAdmin)
-  const [rawPicked, setRawPicked] = useState<Set<number>>(new Set())
+  const [rawPicked, setRawPicked] = useState(() => new Set<number>())
   const lastClickRef = useRef<number | null>(null)
   const [batchDlg, setBatchDlg] = useState<BatchModal>(null)
-  const [mutePop, setMutePop] = useState(false)
   const [batchRunning, applyBatch] = useDialogSave()
 
   const [badgeKey, setBadgeKey] = useState("all")
@@ -64,8 +64,6 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const scrollPendingRef = useRef<{ id: number; group?: string } | null>(null)
   const drag = useDragOrder(nodes, "nodes", refresh)
-  const orderRef = useRef(drag.order)
-  useEffect(() => { orderRef.current = drag.order })
 
   const scope = useNodeScope(nodes, drag.order)
   const { visible: byGroup, groups, query, group, setQuery, setGroup } = scope
@@ -83,8 +81,12 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const showChips = badgeKey !== "all" || chipList.length > 0 ||
     (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
 
-  const idPool = useMemo(() => new Set(nodes.map((n) => n.id)), [nodes])
-  const chosenIds = useMemo(() => [...rawPicked].filter((id) => idPool.has(id)), [rawPicked, idPool])
+  const rankMap = useMemo(() => {
+    const ranks = new Map<number, number>()
+    drag.order.forEach((node, i) => ranks.set(node.id, i + 1))
+    return ranks
+  }, [drag.order])
+  const chosenIds = useMemo(() => [...rawPicked].filter((id) => rankMap.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible.map((n) => n.id), [visible])
   const visHit = visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
   const allOn = visIds.length > 0 && visHit === visIds.length
@@ -139,14 +141,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     } catch (e) { toast.error((e as Error).message) }
   }
 
-  const pick = (ids: number[], on: boolean) => setRawPicked((prev) => {
-    const next = new Set(prev)
-    for (const id of ids) {
-      if (on) next.add(id)
-      else next.delete(id)
-    }
-    return next
-  })
+  const pick = (ids: number[], on: boolean) =>
+    setRawPicked((prev) => changeSelection(prev, ids, on))
   const context = { drag, filtering, blockDrag, nodes, visIds, updateNode, pick }
   const ctxRef = useRef(context)
   useLayoutEffect(() => { ctxRef.current = context })
@@ -194,7 +190,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     const tbody = headRef.current!.closest("table")!.tBodies[0]
     const prev = drag.order.map((n) => n.id)
     if (!(await drag.arrange(byName(drag.order).map((n) => n.id), tbody))) return
-    toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, orderRef.current).map((n) => n.id), tbody) } })
+    toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, ctxRef.current.drag.order).map((n) => n.id), tbody) } })
   }
 
   const runBatch = (req: Parameters<typeof batchNodes>[0], msg: string, clear = false) => {
@@ -209,11 +205,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }
 
   const pickedNames = useMemo(() => {
+    if (!rawPicked.size) return ""
     const names = nodes.filter((n) => rawPicked.has(n.id)).map((n) => n.name)
     return names.length <= 4 ? names.join("、") : `${names.slice(0, 4).join("、")} 等 ${names.length} 台`
   }, [nodes, rawPicked])
 
-  const rankMap = useMemo(() => new Map(drag.order.map((n, i) => [n.id, i + 1])), [drag.order])
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 
   return (
@@ -253,7 +249,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
               <TableHead className="w-[19%]" style={colW(offsetCol)}>
                 {isAdmin && nodes.length > 1 ? (
-                  <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (byName(drag.order).map((n) => n.id).join() === drag.order.map((n) => n.id).join() ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
+                  <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
                     名称 <ArrowDownAZ className="size-3.5" />
                   </button>
                 ) : "名称"}
@@ -290,7 +286,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: false }, `已关闭 ${chosenIds.length} 台节点的告警通知`)}><BellOff className="size-3.5" /> 关告警</Button>
             </>
           )}
-          <MuteMenuPopover open={mutePop} onOpenChange={setMutePop} side="top" align="center" widthClass="w-40" includeCancel trigger={<Button size="xs" variant="outline" disabled={batchRunning}><Wrench className="size-3.5" /> 维护静默</Button>} onSelect={(hrs) => void runBatch({ ids: chosenIds, action: "set_mute", mute_until: hrs > 0 ? Math.floor(Date.now() / 1000) + hrs * 3600 : 0 }, hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`)} />
+          <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel trigger={<Button type="button" size="xs" variant="outline" disabled={batchRunning}><Wrench className="size-3.5" /> 维护静默</Button>} onSelect={(hrs) => void runBatch({ ids: chosenIds, action: "set_mute", mute_until: hrs > 0 ? Math.floor(Date.now() / 1000) + hrs * 3600 : 0 }, hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`)} />
           {isAdmin && (
             <>
               <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ping-bind")}><Link2 className="size-3.5" /> 绑定探测</Button>

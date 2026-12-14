@@ -1,5 +1,5 @@
-import type { ComponentProps } from "react"
-import { Popover as RadixPopover } from "radix-ui"
+import { useState, type ComponentProps, type ReactNode } from "react"
+import { Popover as RadixPopover, Slot } from "radix-ui"
 import { cn } from "@/lib/mergeClasses"
 
 const POPOVER_CLS = [
@@ -15,6 +15,31 @@ export function Popover(props: ComponentProps<typeof RadixPopover.Root>) {
 
 export function PopoverTrigger(props: ComponentProps<typeof RadixPopover.Trigger>) {
   return <RadixPopover.Trigger data-slot="popover-trigger" {...props} />
+}
+
+// Mount the floating panel on first activation. Keep its trigger afterwards
+// so Escape, outside clicks and focus restoration stay under Radix control.
+export function ActionMenu<T>({ trigger, onSelect, children, ...panel }: {
+  trigger: ReactNode
+  onSelect: (value: T) => void
+  children: (select: (value: T) => void) => ReactNode
+} & Pick<ComponentProps<typeof PopoverContent>, "align" | "side" | "className">) {
+  const [open, setOpen] = useState<boolean>()
+  if (open === undefined) {
+    return (
+      <Slot.Root data-slot="popover-trigger" data-state="closed" aria-haspopup="dialog" aria-expanded={false} onClick={() => setOpen(true)}>
+        {trigger}
+      </Slot.Root>
+    )
+  }
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverContent {...panel}>
+        {children((value) => { setOpen(false); onSelect(value) })}
+      </PopoverContent>
+    </Popover>
+  )
 }
 
 export function PopoverAnchor(props: ComponentProps<typeof RadixPopover.Anchor>) {

@@ -5,7 +5,7 @@ export { Modal, DialogDescription, DialogFooter, DialogHeader, DialogTitle } fro
 export { Input } from "./TextControl"
 export { Label } from "./FieldLabel"
 export { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "./layout"
-export { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "./AnchorPanel"
+export { ActionMenu, Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "./AnchorPanel"
 export { Choice, SelectItem } from "./ChoiceMenu"
 export { Separator } from "./Divider"
 export { Skeleton } from "./LoadingBlock"

@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react"
-import { assignment, withArrivals } from "./fleetHelpers.ts"
+import { assignment, changeSelection, matchingIds, withArrivals } from "./fleetHelpers.ts"
 
 export function useAssignment<T extends { id: number }>(
   rows: T[],
@@ -11,22 +11,12 @@ export function useAssignment<T extends { id: number }>(
   if (current !== state) setState(current)
   const { chosen, base } = current
 
-  const ids = useMemo(() => {
-    const active: number[] = []
-    for (const row of rows) {
-      if (chosen.has(row.id)) active.push(row.id)
-    }
-    return active
-  }, [rows, chosen])
+  const ids = useMemo(() => matchingIds(rows, chosen, true), [rows, chosen])
 
   const toggle = useCallback((subset: T[], on: boolean) => {
     setState((prev) => {
-      const next = new Set(prev.chosen)
-      for (const { id } of subset) {
-        if (on) next.add(id)
-        else next.delete(id)
-      }
-      return { ...prev, chosen: next }
+      const chosen = changeSelection(prev.chosen, subset, on)
+      return chosen === prev.chosen ? prev : { ...prev, chosen }
     })
   }, [])
   const select = (items: number[]) => setState((prev) => ({ ...prev, chosen: new Set(items) }))

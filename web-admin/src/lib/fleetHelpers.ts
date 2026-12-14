@@ -30,42 +30,46 @@ export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
   return [...seen]
 }
 
-export function byName<T extends Pick<Node, "id" | "name" | "group">>(nodes: T[]): T[] {
-  const zhCollator = new Intl.Collator("zh-CN", { numeric: true })
-  const cmpText = (left = "", right = ""): number => {
-    const scriptDiff = (HAN_PREFIX.test(left) ? 1 : 0) - (HAN_PREFIX.test(right) ? 1 : 0)
-    if (scriptDiff !== 0) return scriptDiff
-    const collated = zhCollator.compare(left, right)
-    if (collated !== 0) return collated
-    return left < right ? -1 : left > right ? 1 : 0
-  }
-  return [...nodes].sort(
-    (a, b) =>
-      (a.group ? 0 : 1) - (b.group ? 0 : 1) ||
-      cmpText(a.group, b.group) ||
-      cmpText(a.name, b.name) ||
-      a.id - b.id,
-  )
+const compareName = new Intl.Collator("zh-CN", { numeric: true }).compare
+
+function compareLabel(a = "", b = "") {
+  if (a === b) return 0
+  const scriptOrder = Number(HAN_PREFIX.test(a)) - Number(HAN_PREFIX.test(b))
+  return scriptOrder || compareName(a, b) || (a < b ? -1 : 1)
 }
+
+type NamedRow = Pick<Node, "id" | "name" | "group">
+
+function compareRows(a: NamedRow, b: NamedRow) {
+  if (Boolean(a.group) !== Boolean(b.group)) return a.group ? -1 : 1
+  return compareLabel(a.group, b.group) || compareLabel(a.name, b.name) || a.id - b.id
+}
+
+export const byName = <T extends NamedRow>(rows: T[]) => [...rows].sort(compareRows)
+export const inNameOrder = (rows: NamedRow[]) =>
+  rows.every((row, i) => i === 0 || compareRows(rows[i - 1], row) <= 0)
 
 export function keepOrder<T extends { id: number }>(ids: number[], items: T[]): T[] {
   if (!ids.length) return items
-  const known = new Set(ids)
-  const first = items.findIndex(({ id }) => known.has(id))
-  if (first < 0) return items
-  const last = items.findLastIndex(({ id }) => known.has(id))
-
-  // New rows between two known ids follow the preceding id when it moves.
+  // Remember the position and membership in the same index. New arrivals
+  // between known rows follow the preceding row through a reorder.
   const starts = new Map<number, number>()
-  for (let i = first; i <= last; i++) {
-    if (known.has(items[i].id)) starts.set(items[i].id, i)
-  }
+  for (const id of ids) starts.set(id, -1)
+  let first = -1
+  let last = -1
+  items.forEach(({ id }, index) => {
+    if (!starts.has(id)) return
+    if (first === -1) first = index
+    last = index
+    starts.set(id, index)
+  })
+  if (first === -1) return items
   const ordered = items.slice(0, first)
   for (const id of ids) {
-    let i = starts.get(id)
-    if (i === undefined) continue
+    let i = starts.get(id) ?? -1
+    if (i < 0) continue
     ordered.push(items[i++])
-    while (i <= last && !known.has(items[i].id)) ordered.push(items[i++])
+    while (i <= last && !starts.has(items[i].id)) ordered.push(items[i++])
   }
   return ordered.concat(items.slice(last + 1))
 }
@@ -77,8 +81,8 @@ export function moveIdToRank(ids: number[], id: number, targetRank: number): num
   const destIdx = clamp(Math.round(targetRank) - 1, 0, ids.length - 1)
   if (destIdx === currentIdx) return null
   const reordered = [...ids]
-  const [moved] = reordered.splice(currentIdx, 1)
-  reordered.splice(destIdx, 0, moved)
+  reordered.splice(currentIdx, 1)
+  reordered.splice(destIdx, 0, id)
   return reordered
 }
 
@@ -93,11 +97,33 @@ export function isDomesticOrHkNode(node: Pick<Node, "country" | "country_pin">):
   return GREATER_CHINA.has(picked.trim().toUpperCase())
 }
 
+// Preserve insertion order for status pages, including temporarily absent
+// IDs. A redundant selection need not invalidate the whole picker.
+export function changeSelection(current: Set<number>, rows: readonly (number | { id: number })[], on: boolean) {
+  let updated = current
+  for (const row of rows) {
+    const id = typeof row === "number" ? row : row.id
+    if (updated.has(id) === on) continue
+    if (updated === current) updated = new Set(current)
+    if (on) updated.add(id)
+    else updated.delete(id)
+  }
+  return updated
+}
+
 // Preserve server order in the baseline, including members temporarily absent
 // from the list. Only newly discovered IDs qualify for automatic assignment.
 export function assignment(base: number[], roster?: { id: number }[]) {
   const seen = roster && new Set(roster.map((item) => item.id))
   return { base, seen, chosen: new Set(base) }
+}
+
+export function matchingIds(rows: { id: number }[], members: Set<number>, present: boolean) {
+  const ids: number[] = []
+  for (const { id } of rows) {
+    if (members.has(id) === present) ids.push(id)
+  }
+  return ids
 }
 
 export function withArrivals(
@@ -107,15 +133,12 @@ export function withArrivals(
 ) {
   const { seen, base, chosen } = state
   if (!seen) return state
-  const fresh: number[] = []
-  for (const { id } of rows) {
-    if (!seen.has(id)) fresh.push(id)
-  }
+  const fresh = matchingIds(rows, seen, false)
   if (!fresh.length) return state
   return {
-    seen: new Set([...seen, ...fresh]),
+    seen: changeSelection(seen, fresh, true),
     base: autoJoin ? base.concat(fresh) : base,
-    chosen: autoJoin ? new Set([...chosen, ...fresh]) : chosen,
+    chosen: autoJoin ? changeSelection(chosen, fresh, true) : chosen,
   }
 }
 

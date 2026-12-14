@@ -15,7 +15,7 @@ import {
   Switch,
   Toolbar,
 } from "@/components/ui"
-import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
+import { changeSelection, deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { EmptyBox, FormModal, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
@@ -41,11 +41,8 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   const [saving, save] = useDialogSave()
   const selectedIds = [...pickedSet]
 
-  const toggleNodes = (batch: Node[], on: boolean) => setPickedSet((prev) => {
-    const next = new Set(prev)
-    for (const n of batch) { if (on) next.add(n.id); else next.delete(n.id) }
-    return next
-  })
+  const toggleNodes = (batch: Node[], on: boolean) =>
+    setPickedSet((prev) => changeSelection(prev, batch, on))
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault()

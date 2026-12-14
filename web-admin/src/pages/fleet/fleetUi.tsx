@@ -10,9 +10,7 @@ import {
   DialogTitle,
   Label,
   Modal,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
+  ActionMenu,
   Row,
   Split,
   Stack,
@@ -78,23 +76,20 @@ export const DialogFormShell = ({
   </Modal>
 )
 
-export const MuteMenuPopover = ({ open, onOpenChange, includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {
-  open: boolean; onOpenChange: (next: boolean) => void; includeCancel?: boolean; align?: "start" | "center" | "end"
+export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {
+  includeCancel?: boolean; align?: "start" | "center" | "end"
   side?: "top" | "bottom" | "left" | "right"; widthClass?: string; onSelect: (hours: number) => void; trigger: ReactNode
 }) => (
-  <Popover open={open} onOpenChange={onOpenChange}>
-    <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-    <PopoverContent align={align} side={side} className={`${widthClass} p-1`}>
-      {MUTE_WINDOWS.filter((w) => w.hours > 0 || includeCancel).map((item) => (
-        <button key={item.hours} type="button" onClick={() => { onOpenChange(false); onSelect(item.hours) }} className="flex w-full items-center rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-accent">{item.label}</button>
-      ))}
-    </PopoverContent>
-  </Popover>
+  <ActionMenu trigger={trigger} onSelect={onSelect} align={align} side={side} className={`${widthClass} p-1`}>
+    {(choose) => MUTE_WINDOWS.map(({ hours, label }) => hours > 0 || includeCancel ? (
+      <button key={hours} type="button" onClick={() => choose(hours)} className="flex w-full items-center rounded-sm px-2.5 py-1.5 text-left text-xs hover:bg-accent">{label}</button>
+    ) : null)}
+  </ActionMenu>
 )
 
-export const RowMuteButton = ({ muted, open, onOpenChange, onPick }: { muted: boolean; open: boolean; onOpenChange: (next: boolean) => void; onPick: (hours: number) => void }) => (
-  <MuteMenuPopover open={open} onOpenChange={onOpenChange} includeCancel={muted} onSelect={onPick} trigger={
-    <Button variant="ghost" size="icon" title={muted ? "维护静默中（点击调整或取消）" : "设置计划维护静默窗口"} aria-label="设置计划维护静默窗口" className={muted ? "text-cyan-600 dark:text-cyan-400" : ""}><Wrench /></Button>
+export const RowMuteButton = ({ muted, onPick }: { muted: boolean; onPick: (hours: number) => void }) => (
+  <MuteMenuPopover includeCancel={muted} onSelect={onPick} trigger={
+    <Button type="button" variant="ghost" size="icon" title={muted ? "维护静默中（点击调整或取消）" : "设置计划维护静默窗口"} aria-label="设置计划维护静默窗口" className={muted ? "text-cyan-600 dark:text-cyan-400" : ""}><Wrench /></Button>
   } />
 )
 
