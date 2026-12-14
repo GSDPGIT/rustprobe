@@ -4,7 +4,6 @@
 //! - NVMe sysfs + non-waking `smartctl -j -A -H -n standby` S.M.A.R.T. health (30min TTL)
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -12,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::hw_parsers::{
     decode_http_json_body, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
     parse_nvidia_proc_info, parse_nvidia_smi_csv, parse_smartctl_json, scan_drm_gpus_in,
@@ -235,169 +235,19 @@ fn find_container_cgroup_dir(id: &str) -> Option<PathBuf> {
 
 // ---- NVIDIA Dynamic NVML (`dlopen`) + DRM GPU Discovery ----
 
-#[repr(C)]
-struct NvmlUtilization {
-    gpu: c_uint,
-    _memory: c_uint,
-}
-
-#[repr(C)]
-struct NvmlMemory {
-    total: c_ulonglong,
-    _free: c_ulonglong,
-    used: c_ulonglong,
-}
-
-type NvmlDevice = *mut c_void;
-
-struct NvmlLib {
-    device_get_count: unsafe extern "C" fn(*mut c_uint) -> c_int,
-    device_get_handle: unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> c_int,
-    device_get_name: unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> c_int,
-    device_get_util: unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> c_int,
-    device_get_mem: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> c_int,
-    device_get_temp: unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int,
-    device_get_power: unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int,
-}
-
-// SAFETY: NVML entry points are process-global thread-safe C functions once `nvmlInit_v2` succeeds,
-// and the loaded `libnvidia-ml.so.1` handle remains resident for the lifetime of the agent.
-unsafe impl Send for NvmlLib {}
-unsafe impl Sync for NvmlLib {}
-
-unsafe fn load_sym<F: Copy>(handle: *mut c_void, name: &CStr) -> Option<F> {
-    let raw = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    if raw.is_null() {
-        return None;
-    }
-    // Verify pointer sizes match before copying function pointer value.
-    if std::mem::size_of::<F>() != std::mem::size_of::<*mut c_void>() {
-        return None;
-    }
-    Some(unsafe { std::ptr::read(&raw const raw as *const F) })
-}
-
-fn nvml() -> Option<&'static NvmlLib> {
-    static LIB: OnceLock<Option<NvmlLib>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        // SAFETY: Passing valid null-terminated library name with local binding; returns NULL on static musl or missing driver.
-        let handle = unsafe {
-            libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
-        };
-        if handle.is_null() {
-            return None;
-        }
-        type InitFn = unsafe extern "C" fn() -> c_int;
-        let init: InitFn = unsafe { load_sym(handle, c"nvmlInit_v2") }
-            .or_else(|| unsafe { load_sym(handle, c"nvmlInit") })?;
-        if unsafe { init() } != 0 {
-            unsafe {
-                let _ = libc::dlclose(handle);
-            }
-            return None;
-        }
-
-        let device_get_count = (unsafe {
-            load_sym(handle, c"nvmlDeviceGetCount_v2")
-                .or_else(|| load_sym(handle, c"nvmlDeviceGetCount"))
-        })?;
-        let device_get_handle = (unsafe {
-            load_sym(handle, c"nvmlDeviceGetHandleByIndex_v2")
-                .or_else(|| load_sym(handle, c"nvmlDeviceGetHandleByIndex"))
-        })?;
-        let device_get_name = (unsafe { load_sym(handle, c"nvmlDeviceGetName") })?;
-        let device_get_util = (unsafe { load_sym(handle, c"nvmlDeviceGetUtilizationRates") })?;
-        let device_get_mem = (unsafe { load_sym(handle, c"nvmlDeviceGetMemoryInfo") })?;
-        let device_get_temp = (unsafe { load_sym(handle, c"nvmlDeviceGetTemperature") })?;
-        let device_get_power = (unsafe { load_sym(handle, c"nvmlDeviceGetPowerUsage") })?;
-
-        Some(NvmlLib {
-            device_get_count,
-            device_get_handle,
-            device_get_name,
-            device_get_util,
-            device_get_mem,
-            device_get_temp,
-            device_get_power,
-        })
-    })
-    .as_ref()
-}
-
-fn query_nvml_gpus() -> Option<Vec<GpuInfo>> {
-    let api = nvml()?;
-    let mut count: c_uint = 0;
-    if unsafe { (api.device_get_count)(&mut count) } != 0 || count == 0 {
-        return None;
-    }
-    let limit = (count as usize).min(MAX_GPUS) as c_uint;
-    let mut out = Vec::with_capacity(limit as usize);
-
-    for idx in 0..limit {
-        let mut dev: NvmlDevice = std::ptr::null_mut();
-        if unsafe { (api.device_get_handle)(idx, &mut dev) } != 0 || dev.is_null() {
-            continue;
-        }
-        let mut name_buf = [0 as c_char; 96];
-        let name = if unsafe { (api.device_get_name)(dev, name_buf.as_mut_ptr(), 95) } == 0 {
-            unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_string_lossy().trim().to_owned()
-        } else {
-            format!("NVIDIA GPU {idx}")
-        };
-
-        let mut util = NvmlUtilization { gpu: 0, _memory: 0 };
-        let util_pct = if unsafe { (api.device_get_util)(dev, &mut util) } == 0 {
-            f64::from(util.gpu).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-
-        let mut mem = NvmlMemory { total: 0, _free: 0, used: 0 };
-        let (mem_used, mem_total) = if unsafe { (api.device_get_mem)(dev, &mut mem) } == 0 {
-            (mem.used.min(mem.total), mem.total)
-        } else {
-            (0, 0)
-        };
-
-        // `NVML_TEMPERATURE_GPU == 0`.
-        let mut temp_c: c_uint = 0;
-        let temp = (unsafe { (api.device_get_temp)(dev, 0, &mut temp_c) } == 0
-            && (1..=150).contains(&temp_c))
-        .then(|| f64::from(temp_c));
-
-        // `nvmlDeviceGetPowerUsage` returns milliwatts.
-        let mut power_mw: c_uint = 0;
-        let power_w = (unsafe { (api.device_get_power)(dev, &mut power_mw) } == 0 && power_mw > 0)
-            .then(|| round2_f64(f64::from(power_mw) / 1000.0));
-
-        out.push(GpuInfo {
-            name,
-            util: round2_f64(util_pct),
-            mem_used,
-            mem_total,
-            temp,
-            power_w,
-        });
-    }
-    Some(out)
-}
-
 fn collect_nvidia_gpus() -> Vec<GpuInfo> {
     if !Path::new("/dev/nvidiactl").exists() && !Path::new("/proc/driver/nvidia/gpus").exists() {
         return Vec::new();
     }
-    if let Some(gpus) = query_nvml_gpus().filter(|g| !g.is_empty()) {
-        return gpus;
+    static DRIVER: OnceLock<Option<Nvml>> = OnceLock::new();
+    if let Some(driver) = DRIVER.get_or_init(Nvml::try_load) {
+        let readings = driver.query_gpus();
+        if !readings.is_empty() {
+            return readings;
+        }
     }
-    // Static musl fallback: query `nvidia-smi` CSV under a strict 1s timeout, else read `/proc/driver/nvidia`.
-    if let Some(stdout) = run_cmd_bounded(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-            "--format=csv,noheader,nounits",
-        ],
-        Duration::from_millis(1000),
-    ) {
+    // Static musl falls back to bounded CLI sampling, then procfs.
+    if let Some(stdout) = run_cmd_bounded("nvidia-smi", &SMI_FIELDS, Duration::from_secs(1)) {
         if let Ok(text) = std::str::from_utf8(&stdout) {
             let parsed = parse_nvidia_smi_csv(text);
             if !parsed.is_empty() {

@@ -714,157 +714,85 @@ pub fn parse_nut_ups_list(text: &str) -> Option<String> {
     None
 }
 
-/// Parses NUT `LIST VAR <ups>` lines into [`UpsInfo`].
-pub fn parse_nut_vars(text: &str) -> Option<UpsInfo> {
-    let mut status: Option<String> = None;
-    let mut charge_pct: Option<u8> = None;
-    let mut load_pct: Option<u8> = None;
-    let mut load_f64: Option<f64> = None;
-    let mut runtime_secs: Option<u64> = None;
-    let mut direct_power_w: Option<u32> = None;
-    let mut nom_realpower_w: Option<f64> = None;
-
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("VAR ") else { continue };
-        let rest = rest.trim_start();
-        let Some(sp1) = rest.find(char::is_whitespace) else { continue };
-        let after_ups = rest[sp1..].trim_start();
-        let Some(sp2) = after_ups.find(char::is_whitespace) else { continue };
-        let var_name = &after_ups[..sp2];
-        let val = after_ups[sp2..].trim().trim_matches('"').trim();
-        if val.is_empty() {
-            continue;
-        }
-
-        match var_name {
-            "ups.status" => status = Some(val.to_owned()),
-            "battery.charge" => {
-                if let Ok(v) = val.parse::<f64>() {
-                    if v.is_finite() && v >= 0.0 {
-                        charge_pct = Some(v.clamp(0.0, 100.0).round() as u8);
-                    }
-                }
-            }
-            "ups.load" => {
-                if let Ok(v) = val.parse::<f64>() {
-                    if v.is_finite() && v >= 0.0 {
-                        let clamped = v.clamp(0.0, 100.0);
-                        load_f64 = Some(clamped);
-                        load_pct = Some(clamped.round() as u8);
-                    }
-                }
-            }
-            "battery.runtime" => {
-                if let Ok(v) = val.parse::<f64>() {
-                    if v.is_finite() && v >= 0.0 {
-                        runtime_secs = Some(v.round() as u64);
-                    }
-                }
-            }
-            "ups.realpower" | "ups.power" => {
-                if direct_power_w.is_none() || var_name == "ups.realpower" {
-                    if let Ok(v) = val.parse::<f64>() {
-                        if v.is_finite() && v >= 0.0 {
-                            direct_power_w = Some(v.round().min(f64::from(u32::MAX)) as u32);
-                        }
-                    }
-                }
-            }
-            "ups.realpower.nominal" => {
-                if let Ok(v) = val.parse::<f64>() {
-                    if v.is_finite() && v > 0.0 {
-                        nom_realpower_w = Some(v);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let status = status?;
-    let power_w = direct_power_w.or_else(|| match (nom_realpower_w, load_f64) {
-        (Some(nom), Some(ld)) => Some(((nom * ld) / 100.0).round().min(f64::from(u32::MAX)) as u32),
-        _ => None,
-    });
-
-    Some(UpsInfo {
-        charge_pct,
-        load_pct,
-        power_w,
-        runtime_secs,
-        status,
-    })
+#[derive(Default)]
+struct UpsSample<'a> {
+    status: Option<&'a str>,
+    charge: Option<f64>,
+    load: Option<f64>,
+    seconds: Option<f64>,
+    watts: Option<f64>,
+    nominal: Option<f64>,
 }
 
-/// Parses `apcupsd.status` (`STATUS`, `BCHARGE`, `TIMELEFT`, `LOADPCT`, `NOMPOWER`).
-pub fn parse_apcupsd_status(text: &str) -> Option<UpsInfo> {
-    let mut status: Option<String> = None;
-    let mut charge_pct: Option<u8> = None;
-    let mut load_pct: Option<u8> = None;
-    let mut load_f64: Option<f64> = None;
-    let mut runtime_secs: Option<u64> = None;
-    let mut direct_power_w: Option<u32> = None;
-    let mut nom_power_w: Option<f64> = None;
+impl UpsSample<'_> {
+    fn reading(value: &str) -> Option<f64> {
+        value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    }
 
-    for line in text.lines() {
-        let Some((raw_k, raw_v)) = line.split_once(':') else { continue };
-        let key = raw_k.trim();
-        let val = raw_v.trim();
-        if val.is_empty() {
+    fn finish(self) -> Option<UpsInfo> {
+        let percent = |v: f64| v.min(100.0).round() as u8;
+        // Calculate power before rounding the displayed load percentage.
+        let watts = self.watts.or_else(|| Some(self.nominal? * self.load?.min(100.0) / 100.0));
+        Some(UpsInfo {
+            status: self.status?.to_owned(),
+            charge_pct: self.charge.map(percent),
+            load_pct: self.load.map(percent),
+            runtime_secs: self.seconds.map(|s| s.round() as u64),
+            power_w: watts.map(|w| w.round() as u32),
+        })
+    }
+}
+
+/// Parses NUT `LIST VAR <ups>` lines into [`UpsInfo`].
+pub fn parse_nut_vars(text: &str) -> Option<UpsInfo> {
+    let mut sample = UpsSample::default();
+    for row in text.lines().filter_map(|line| line.strip_prefix("VAR ")) {
+        let Some((_, fields)) = row.trim_start().split_once(char::is_whitespace) else { continue };
+        let Some((key, raw)) = fields.trim_start().split_once(char::is_whitespace) else { continue };
+        let value = raw.trim().trim_matches('"').trim();
+        if key == "ups.status" && !value.is_empty() {
+            sample.status = Some(value);
             continue;
         }
-        let mut toks = val.split_ascii_whitespace();
-        let first_num = || toks.clone().next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-
+        let Some(v) = UpsSample::reading(value) else { continue };
         match key {
-            "STATUS" => status = Some(val.to_owned()),
-            "BCHARGE" => {
-                if let Some(v) = first_num().filter(|&v| v >= 0.0) {
-                    charge_pct = Some(v.clamp(0.0, 100.0).round() as u8);
-                }
-            }
-            "LOADPCT" => {
-                if let Some(v) = first_num().filter(|&v| v >= 0.0) {
-                    let clamped = v.clamp(0.0, 100.0);
-                    load_f64 = Some(clamped);
-                    load_pct = Some(clamped.round() as u8);
-                }
-            }
-            "TIMELEFT" => {
-                if let Some(v) = first_num().filter(|&v| v >= 0.0) {
-                    let _ = toks.next();
-                    let unit = toks.next().unwrap_or("Minutes");
-                    let secs = if unit.starts_with(['s', 'S']) { v } else { v * 60.0 };
-                    runtime_secs = Some(secs.round() as u64);
-                }
-            }
-            "OUTPUTPOWER" | "REALPOWER" | "LOADW" => {
-                if let Some(v) = first_num().filter(|&v| v >= 0.0) {
-                    direct_power_w = Some(v.round().min(f64::from(u32::MAX)) as u32);
-                }
-            }
-            "NOMPOWER" => {
-                if let Some(v) = first_num().filter(|&v| v > 0.0) {
-                    nom_power_w = Some(v);
-                }
-            }
+            "battery.charge" => sample.charge = Some(v),
+            "ups.load" => sample.load = Some(v),
+            "battery.runtime" => sample.seconds = Some(v),
+            "ups.realpower" => sample.watts = Some(v),
+            "ups.power" if sample.watts.is_none() => sample.watts = Some(v),
+            "ups.realpower.nominal" if v > 0.0 => sample.nominal = Some(v),
             _ => {}
         }
     }
+    sample.finish()
+}
 
-    let status = status?;
-    let power_w = direct_power_w.or_else(|| match (nom_power_w, load_f64) {
-        (Some(nom), Some(ld)) => Some(((nom * ld) / 100.0).round().min(f64::from(u32::MAX)) as u32),
-        _ => None,
-    });
-
-    Some(UpsInfo {
-        charge_pct,
-        load_pct,
-        power_w,
-        runtime_secs,
-        status,
-    })
+/// apcupsd reports minutes by default, unlike NUT's seconds.
+pub fn parse_apcupsd_status(text: &str) -> Option<UpsInfo> {
+    let mut sample = UpsSample::default();
+    for (label, raw) in text.lines().filter_map(|line| line.split_once(':')) {
+        let key = label.trim();
+        let value = raw.trim();
+        if key == "STATUS" && !value.is_empty() {
+            sample.status = Some(value);
+            continue;
+        }
+        let mut parts = value.split_ascii_whitespace();
+        let Some(v) = parts.next().and_then(UpsSample::reading) else { continue };
+        match key {
+            "BCHARGE" => sample.charge = Some(v),
+            "LOADPCT" => sample.load = Some(v),
+            "TIMELEFT" => {
+                let seconds = parts.next().is_some_and(|unit| unit.starts_with(['s', 'S']));
+                sample.seconds = Some(if seconds { v } else { v * 60.0 });
+            }
+            "OUTPUTPOWER" | "REALPOWER" | "LOADW" => sample.watts = Some(v),
+            "NOMPOWER" if v > 0.0 => sample.nominal = Some(v),
+            _ => {}
+        }
+    }
+    sample.finish()
 }
 
 // ---- 4. ZFS Pool Health & Capacity (`Vec<ZfsPool>`) ----
@@ -1147,6 +1075,19 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
             r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#,
             "PveInfo keys must serialize in strict ASCII alphabetical order"
         );
+    }
+
+    #[test]
+    fn ups_readings_prefer_valid_direct_power_and_preserve_fractional_load() {
+        let nut = parse_nut_vars(
+            "VAR a ups.status OL\nVAR a ups.power 99\nVAR a ups.realpower 42.6\n\
+             VAR a ups.realpower NaN\nVAR a ups.power 16",
+        ).unwrap();
+        assert_eq!(nut.power_w, Some(43));
+        let apc = parse_apcupsd_status(
+            "STATUS: ON BATT\nTIMELEFT: 23 Sec\nLOADPCT: 12.45 %\nNOMPOWER: 1000 W\nLOADW: -1",
+        ).unwrap();
+        assert_eq!((apc.runtime_secs, apc.load_pct, apc.power_w), (Some(23), Some(12), Some(125)));
     }
 
     #[tokio::test]

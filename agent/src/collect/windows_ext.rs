@@ -1,15 +1,13 @@
 //! Native Windows deep hardware telemetry (`#[cfg(windows)]`):
-//! - Dynamic `nvml.dll` loading (`LoadLibraryExW` / `LoadLibraryW`) + `nvidia-smi` fallback for GPUs
+//! - Dynamic `nvml.dll` loading (`LoadLibraryExW`) + `nvidia-smi` fallback for GPUs
 //! - `DeviceIoControl` (`IOCTL_STORAGE_QUERY_PROPERTY` + `IOCTL_STORAGE_PREDICT_FAILURE`) + `smartctl` for S.M.A.R.T.
 
-use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
+use std::ffi::c_void;
 use std::process::Stdio;
 use tokio::process::Command;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -18,196 +16,21 @@ use windows_sys::Win32::System::Ioctl::{
     IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
 
-use super::hw_parsers::{parse_nvidia_smi_csv, parse_smartctl_json, MAX_GPUS, MAX_SMART_DISKS};
+use super::hw_parsers::{parse_nvidia_smi_csv, parse_smartctl_json, MAX_SMART_DISKS};
+use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::refresh::{device_temperature, DeviceFeed, Refresh};
-use super::{round2_f64, GpuInfo, SmartInfo};
+use super::{GpuInfo, SmartInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GPU_CADENCE: Duration = Duration::from_secs(3);
 const SMI_CADENCE: Duration = Duration::from_secs(10);
 const SMART_CADENCE: Duration = Duration::from_secs(600);
 
-type NvmlDevice = *mut c_void;
-type NvmlReturn = c_uint;
-
-#[repr(C)]
-struct NvmlUtilization {
-    gpu: c_uint,
-    memory: c_uint,
-}
-
-#[repr(C)]
-struct NvmlMemory {
-    total: c_ulonglong,
-    free: c_ulonglong,
-    used: c_ulonglong,
-}
-
 #[repr(C)]
 struct StoragePredictFailure {
     predict_failure: u32,
     vendor_specific: [u8; 512],
-}
-
-struct WinNvml {
-    lib: HMODULE,
-    shutdown: Option<unsafe extern "C" fn() -> NvmlReturn>,
-    get_count: unsafe extern "C" fn(*mut c_uint) -> NvmlReturn,
-    get_handle: unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn,
-    get_name: unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn,
-    get_util: unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn,
-    get_mem: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn,
-    get_temp: Option<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>,
-    get_power: Option<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>,
-}
-
-// SAFETY: NVML C API functions are thread-safe after `nvmlInit_v2`.
-unsafe impl Send for WinNvml {}
-
-impl Drop for WinNvml {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(shutdown) = self.shutdown {
-                let _ = shutdown();
-            }
-            if !self.lib.is_null() {
-                let _ = FreeLibrary(self.lib);
-            }
-        }
-    }
-}
-
-impl WinNvml {
-    fn try_load() -> Option<Self> {
-        let wide_name: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
-        let lib =
-            unsafe { LoadLibraryExW(wide_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if lib.is_null() {
-            return None;
-        }
-
-        unsafe {
-            type RawSym = unsafe extern "system" fn() -> isize;
-            type FnInit = unsafe extern "C" fn() -> NvmlReturn;
-            type FnCount = unsafe extern "C" fn(*mut c_uint) -> NvmlReturn;
-            type FnHandle = unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> NvmlReturn;
-            type FnName = unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn;
-            type FnUtil = unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn;
-            type FnMem = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn;
-            type FnTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
-            type FnPower = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
-
-            let sym = |name: &[u8]| -> Option<RawSym> { GetProcAddress(lib, name.as_ptr()) };
-            let Some(init_raw) = sym(b"nvmlInit_v2\0").or_else(|| sym(b"nvmlInit\0")) else {
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let init = std::mem::transmute::<RawSym, FnInit>(init_raw);
-            if init() != 0 {
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let shutdown = sym(b"nvmlShutdown\0").map(|f| std::mem::transmute::<RawSym, FnInit>(f));
-            let Some(cnt_raw) = sym(b"nvmlDeviceGetCount_v2\0").or_else(|| sym(b"nvmlDeviceGetCount\0")) else {
-                if let Some(s) = shutdown {
-                    let _ = s();
-                }
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let Some(hdl_raw) = sym(b"nvmlDeviceGetHandleByIndex_v2\0")
-                .or_else(|| sym(b"nvmlDeviceGetHandleByIndex\0"))
-            else {
-                if let Some(s) = shutdown {
-                    let _ = s();
-                }
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let Some(name_raw) = sym(b"nvmlDeviceGetName\0") else {
-                if let Some(s) = shutdown {
-                    let _ = s();
-                }
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let Some(util_raw) = sym(b"nvmlDeviceGetUtilizationRates\0") else {
-                if let Some(s) = shutdown {
-                    let _ = s();
-                }
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-            let Some(mem_raw) = sym(b"nvmlDeviceGetMemoryInfo\0") else {
-                if let Some(s) = shutdown {
-                    let _ = s();
-                }
-                let _ = FreeLibrary(lib);
-                return None;
-            };
-
-            Some(Self {
-                lib,
-                shutdown,
-                get_count: std::mem::transmute::<RawSym, FnCount>(cnt_raw),
-                get_handle: std::mem::transmute::<RawSym, FnHandle>(hdl_raw),
-                get_name: std::mem::transmute::<RawSym, FnName>(name_raw),
-                get_util: std::mem::transmute::<RawSym, FnUtil>(util_raw),
-                get_mem: std::mem::transmute::<RawSym, FnMem>(mem_raw),
-                get_temp: sym(b"nvmlDeviceGetTemperature\0").map(|f| std::mem::transmute::<RawSym, FnTemp>(f)),
-                get_power: sym(b"nvmlDeviceGetPowerUsage\0").map(|f| std::mem::transmute::<RawSym, FnPower>(f)),
-            })
-        }
-    }
-
-    fn query_gpus(&self) -> Vec<GpuInfo> {
-        let mut count: c_uint = 0;
-        if unsafe { (self.get_count)(&mut count) } != 0 || count == 0 {
-            return Vec::new();
-        }
-        let cap = (count as usize).min(MAX_GPUS);
-        let mut out = Vec::with_capacity(cap);
-        for idx in 0..cap as c_uint {
-            let mut dev: NvmlDevice = std::ptr::null_mut();
-            if unsafe { (self.get_handle)(idx, &mut dev) } != 0 || dev.is_null() {
-                continue;
-            }
-            let mut name_buf = [0 as c_char; 96];
-            let name = if unsafe { (self.get_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) } == 0
-            {
-                unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_string_lossy().trim().to_owned()
-            } else {
-                format!("NVIDIA GPU {idx}")
-            };
-            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-            let _ = unsafe { (self.get_util)(dev, &mut util) };
-            let mut mem = NvmlMemory { total: 0, free: 0, used: 0 };
-            let _ = unsafe { (self.get_mem)(dev, &mut mem) };
-
-            let temp = self.get_temp.and_then(|f| {
-                let mut t: c_uint = 0;
-                (unsafe { f(dev, 0, &mut t) } == 0 && (1..=150).contains(&t)).then_some(f64::from(t))
-            });
-            let power_w = self.get_power.and_then(|f| {
-                let mut mw: c_uint = 0;
-                (unsafe { f(dev, &mut mw) } == 0 && mw > 0).then(|| round2_f64(f64::from(mw) / 1000.0))
-            });
-
-            out.push(GpuInfo {
-                name,
-                util: f64::from(util.gpu.min(100)),
-                mem_used: mem.used.min(mem.total),
-                mem_total: mem.total,
-                temp,
-                power_w,
-            });
-        }
-        out
-    }
 }
 
 pub(super) fn collect_in_background() -> DeviceFeed {
@@ -220,9 +43,8 @@ pub(super) fn collect_in_background() -> DeviceFeed {
 
 #[derive(Default)]
 struct WinExtCollector {
-    nvml: Option<WinNvml>,
-    smi_checked: bool,
-    smi_available: bool,
+    nvml: Option<Nvml>,
+    smi_available: Option<bool>,
     gpu_refresh: Refresh,
     cached_gpus: Vec<GpuInfo>,
     smart_refresh: Refresh,
@@ -232,7 +54,7 @@ struct WinExtCollector {
 impl WinExtCollector {
     pub(super) fn new() -> Self {
         Self {
-            nvml: WinNvml::try_load(),
+            nvml: Nvml::try_load(),
             ..Default::default()
         }
     }
@@ -257,21 +79,13 @@ impl WinExtCollector {
                 return list;
             }
         }
-        if !self.smi_checked {
-            self.smi_checked = true;
-            if let Some(csv) = query_nvidia_smi().await {
-                let parsed = parse_nvidia_smi_csv(&csv);
-                self.smi_available = !parsed.is_empty();
-                return parsed;
-            }
+        if self.smi_available == Some(false) {
             return Vec::new();
         }
-        if self.smi_available {
-            if let Some(csv) = query_nvidia_smi().await {
-                return parse_nvidia_smi_csv(&csv);
-            }
-        }
-        Vec::new()
+        let readings = query_nvidia_smi().await.as_deref().map(parse_nvidia_smi_csv).unwrap_or_default();
+        // Only the first probe determines availability; retry transient failures thereafter.
+        self.smi_available.get_or_insert(!readings.is_empty());
+        readings
     }
 }
 
@@ -279,10 +93,7 @@ async fn query_nvidia_smi() -> Option<String> {
     let mut command = Command::new("nvidia-smi");
     command
         .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-            "--format=csv,noheader,nounits",
-        ])
+        .args(SMI_FIELDS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

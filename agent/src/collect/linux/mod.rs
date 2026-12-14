@@ -149,32 +149,25 @@ impl Collector {
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
 
-        let storage = self.storage();
-        let (disk_read, disk_write) = self.sample_disk_io(now);
-        let network = self.sample_network(now);
-        let sockets = read_socket_totals();
-        let (cpu, cpu_iowait, cpu_steal) = self.sample_cpu();
-        let ExtSnapshot { containers_running, containers_total, containers, gpus, smart } = self.ext.read();
-        let oom_kills = read_into("/proc/vmstat", &mut self.scratch).and_then(parse_oom_kills);
+        let mut frame = self.host.frame();
+        frame.set_storage(self.storage());
+        (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
+        frame.set_links(self.sample_network(now));
+        (frame.tcp, frame.udp) = read_socket_totals();
+        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = self.sample_cpu();
 
-        Metrics {
-            uptime: read_uptime_secs(),
-            cpu,
-            cpu_steal,
-            cpu_iowait,
-            load: read_loadavg(),
-            disk_read,
-            disk_write,
-            procs: count_running_procs(),
-            temp: sample_temperature(&self.temp_primary, &self.temp_secondary),
-            containers_running,
-            containers_total,
-            containers,
-            gpus,
-            smart,
-            oom_kills,
-            ..self.host.frame(storage, network, sockets)
-        }
+        let devices = self.ext.read();
+        frame.containers_running = devices.containers_running;
+        frame.containers_total = devices.containers_total;
+        frame.containers = devices.containers;
+        frame.gpus = devices.gpus;
+        frame.smart = devices.smart;
+        frame.oom_kills = read_into("/proc/vmstat", &mut self.scratch).and_then(parse_oom_kills);
+        frame.uptime = read_uptime_secs();
+        frame.load = read_loadavg();
+        frame.procs = count_running_procs();
+        frame.temp = sample_temperature(&self.temp_primary, &self.temp_secondary);
+        frame
     }
 
     fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {

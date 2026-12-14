@@ -13,6 +13,8 @@ pub(super) mod hw_parsers;
 mod linux;
 #[cfg(target_os = "linux")]
 mod linux_ext;
+#[cfg(any(target_os = "linux", windows))]
+mod native_gpu;
 #[cfg(target_os = "linux")]
 pub use linux::{hidden_mounts, shadowed_mounts, unreadable_mounts, Collector};
 
@@ -141,6 +143,7 @@ fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
     }
 }
 
+#[cfg(not(windows))]
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
@@ -177,34 +180,23 @@ impl<C> Host<C> {
         self.network.report(&self.boot, rows, at)
     }
 
-    fn frame(
-        &self,
-        storage: Storage,
-        (boot_id, net_rx_total, net_tx_total, net_rx, net_tx): (String, u64, u64, u64, u64),
-        (tcp, udp): (u32, u32),
-    ) -> Metrics {
-        let (mem_total, mem_used, mem_cached) = storage.memory;
-        let (swap_total, swap_used) = storage.swap;
-        let (disk_total, disk_used, disks) = storage.disks;
-        Metrics {
-            boot_id,
-            iface: self.ifaces.spec.clone(),
-            mem_total,
-            mem_used,
-            mem_cached,
-            swap_total,
-            swap_used,
-            disk_total,
-            disk_used,
-            disks,
-            net_rx_total,
-            net_tx_total,
-            net_rx,
-            net_tx,
-            tcp,
-            udp,
-            ..Metrics::default()
-        }
+    /// Build one wire frame in sampling order. Drivers fill their native fields
+    /// directly, without reconstructing the whole frame for each data source.
+    fn frame(&self) -> Metrics {
+        Metrics { iface: self.ifaces.spec.clone(), ..Metrics::default() }
+    }
+}
+
+impl Metrics {
+    #[cfg(not(windows))]
+    fn set_storage(&mut self, sample: Storage) {
+        (self.mem_total, self.mem_used, self.mem_cached) = sample.memory;
+        (self.swap_total, self.swap_used) = sample.swap;
+        (self.disk_total, self.disk_used, self.disks) = sample.disks;
+    }
+
+    fn set_links(&mut self, sample: (String, u64, u64, u64, u64)) {
+        (self.boot_id, self.net_rx_total, self.net_tx_total, self.net_rx, self.net_tx) = sample;
     }
 }
 

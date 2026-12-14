@@ -28,7 +28,7 @@ use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
     cpu_percent, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
-    Ifaces, Metrics, Storage,
+    Ifaces, Metrics,
 };
 
 /// Win32 `DRIVE_FIXED` constant (`winbase.h`).
@@ -94,30 +94,24 @@ impl Collector {
 
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
-        let cpu = cpu_percent(&mut self.host.cpu, read_system_times());
-        let (mem_total, mem_used, mem_cached, swap_total, swap_used, procs) = memory_and_procs();
-        let (gpus, smart, temp) = self.devices.read();
-        let storage = Storage {
-            memory: (mem_total, mem_used, mem_cached),
-            swap: (swap_total, swap_used),
-            disks: self.drives.read().unwrap_or_default(),
-        };
+        let mut frame = self.host.frame();
+        frame.cpu = cpu_percent(&mut self.host.cpu, read_system_times());
+        (
+            frame.mem_total,
+            frame.mem_used,
+            frame.mem_cached,
+            frame.swap_total,
+            frame.swap_used,
+            frame.procs,
+        ) = memory_and_procs();
+        (frame.gpus, frame.smart, frame.temp) = self.devices.read();
+        (frame.disk_total, frame.disk_used, frame.disks) = self.drives.read().unwrap_or_default();
 
-        let iface_rows = query_net_interfaces(&self.host.ifaces);
-        let network = self.host.links(iface_rows.as_deref(), now);
-        let sockets = socket_counts();
-        // `GetTickCount64` returns milliseconds since boot; clamp at 1s once booted.
-        let uptime = (unsafe { GetTickCount64() } / 1000).max(1);
-
-        Metrics {
-            uptime,
-            cpu,
-            procs,
-            temp,
-            gpus,
-            smart,
-            ..self.host.frame(storage, network, sockets)
-        }
+        let rows = query_net_interfaces(&self.host.ifaces);
+        frame.set_links(self.host.links(rows.as_deref(), now));
+        (frame.tcp, frame.udp) = socket_counts();
+        frame.uptime = (unsafe { GetTickCount64() } / 1000).max(1);
+        frame
     }
 }
 

@@ -124,32 +124,22 @@ impl Collector {
         let ticks = read_cpu_ticks(self.mach_host);
         #[cfg(target_os = "freebsd")]
         let ticks = read_cpu_ticks();
-        let cpu = cpu_percent(&mut self.host.cpu, ticks);
-        let load = read_loadavg();
-        let storage = self.storage();
-
-        let iface_rows = self.monotonic_link_counters();
-        let network = self.host.links(Some(&iface_rows), now);
-        let sockets = bsd_socket_counts();
-        let procs = bsd_proc_count();
+        let mut frame = self.host.frame();
+        frame.cpu = cpu_percent(&mut self.host.cpu, ticks);
+        frame.load = read_loadavg();
+        frame.set_storage(self.storage());
+        let rows = self.monotonic_link_counters();
+        frame.set_links(self.host.links(Some(&rows), now));
+        (frame.tcp, frame.udp) = bsd_socket_counts();
+        frame.procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let uptime = now_unix.saturating_sub(self.boot_sec).max(1);
+        frame.uptime = now_unix.saturating_sub(self.boot_sec).max(1);
 
         #[cfg(target_os = "macos")]
-        let (gpus, smart, temp) = self.ext.read();
-        #[cfg(target_os = "freebsd")]
-        let (gpus, smart, temp) = Default::default();
-
-        Metrics {
-            uptime,
-            cpu,
-            load,
-            procs,
-            temp,
-            gpus,
-            smart,
-            ..self.host.frame(storage, network, sockets)
+        {
+            (frame.gpus, frame.smart, frame.temp) = self.ext.read();
         }
+        frame
     }
 
     #[cfg(target_os = "macos")]
