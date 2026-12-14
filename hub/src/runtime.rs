@@ -305,8 +305,8 @@ pub(crate) fn router(app: Shared) -> Router {
 
     let agent_and_machine = mount_routes!(
         Router::new(),
-        "/api/agent/ws" => get(agent_ws::handler),
-        "/api/agent/echo" => get(agent_ws::echo),
+        "/api/agent/ws" => get(agent_ws::upgrade_agent::<false>),
+        "/api/agent/echo" => get(agent_ws::upgrade_agent::<true>),
         "/api/agent/register" => post(api::agent_register),
         "/api/push/{token}" => get(api::push_heartbeat).post(api::push_heartbeat),
         "/install.sh" => get(relay::install_script),

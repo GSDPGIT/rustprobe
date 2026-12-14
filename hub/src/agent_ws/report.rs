@@ -18,8 +18,6 @@ pub(super) const MAX_PVE_GUESTS: usize = 64;
 pub(super) const MAX_ZFS_POOLS: usize = 16;
 pub(super) const IFACE_MAX_BYTES: usize = 1024;
 
-pub(super) const STICKY_KEYS: [&str; 5] = ["boot_id", "iface", "mem_total", "swap_total", "disk_total"];
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OpsIdentity { pub node: String, pub deployment: String }
 
@@ -65,7 +63,8 @@ pub struct PveGuest {
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PveInfo {
-    #[serde(skip_serializing_if = "Vec::is_empty")] pub guests: Vec<PveGuest>,
+    #[serde(deserialize_with = "de_guests", skip_serializing_if = "Vec::is_empty")]
+    pub guests: Vec<PveGuest>,
     pub lxc_running: u32, pub lxc_total: u32, pub qemu_running: u32, pub qemu_total: u32,
 }
 
@@ -157,87 +156,42 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Limited<T,
     }
 }
 
-fn de_disks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<DiskMount>>, D::Error> {
-    let Limited(mut items) = Limited::<DiskMount, MAX_DISKS>::deserialize(d)?;
-    for entry in &mut items {
-        entry.mount = crate::db::reported_text(&entry.mount, 256);
-        entry.fs = crate::db::reported_text(&entry.fs, 64);
-    }
-    Ok(Some(items))
-}
-
-fn de_containers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ContainerInfo>>, D::Error> {
-    let Limited(mut items) = Limited::<ContainerInfo, MAX_CONTAINERS>::deserialize(d)?;
-    for c in &mut items {
-        c.name = crate::db::reported_text(&c.name, 128);
-        c.image = crate::db::reported_text(&c.image, 256);
-        c.state = crate::db::reported_text(&c.state, 32);
-        c.status = crate::db::reported_text(&c.status, 128);
-    }
-    Ok(Some(items))
-}
-
-fn de_gpus<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<GpuInfo>>, D::Error> {
-    let Limited(mut items) = Limited::<GpuInfo, MAX_GPUS>::deserialize(d)?;
-    for g in &mut items {
-        g.name = crate::db::reported_text(&g.name, 128);
-        g.util = g.util.clamp(0.0, 100.0);
-    }
-    Ok(Some(items))
-}
-
-fn de_smart<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<SmartInfo>>, D::Error> {
-    let Limited(mut items) = Limited::<SmartInfo, MAX_SMART>::deserialize(d)?;
-    for s in &mut items {
-        s.device = crate::db::reported_text(&s.device, 64);
-        s.model = crate::db::reported_text(&s.model, 128);
-        s.health = crate::db::reported_text(&s.health, 16);
-    }
-    Ok(Some(items))
-}
-
-fn de_routes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<RouteInfo>>, D::Error> {
-    let Limited(mut items) = Limited::<RouteInfo, MAX_ROUTES>::deserialize(d)?;
-    for r in &mut items {
-        r.carrier = crate::db::reported_text(&r.carrier, 16);
-        r.detail = crate::db::reported_text(&r.detail, 128);
-        r.line = crate::db::reported_text(&r.line, 64);
-    }
-    Ok((!items.is_empty()).then_some(items))
-}
-
-fn de_services<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ServiceStatus>>, D::Error> {
-    let Limited(mut items) = Limited::<ServiceStatus, MAX_SERVICES>::deserialize(d)?;
-    for s in &mut items {
-        s.detail = crate::db::reported_text(&s.detail, 128);
-        s.kind = crate::db::reported_text(&s.kind, 16);
-        s.name = crate::db::reported_text(&s.name, 64);
-        s.target = crate::db::reported_text(&s.target, 128);
-    }
-    Ok((!items.is_empty()).then_some(items))
-}
-
-fn de_unlocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<UnlockInfo>>, D::Error> {
-    let Limited(mut items) = Limited::<UnlockInfo, MAX_UNLOCKS>::deserialize(d)?;
-    for u in &mut items {
-        u.region = crate::db::reported_text(&u.region, 16);
-        u.service = crate::db::reported_text(&u.service, 32);
-        u.status = crate::db::reported_text(&u.status, 16);
-    }
-    Ok((!items.is_empty()).then_some(items))
-}
-
-fn de_pve<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PveInfo>, D::Error> {
-    let Some(mut pve) = Option::<PveInfo>::deserialize(d)? else {
-        return Ok(None);
+// Some lists carry an explicit empty update; optional capability lists
+// instead disappear when empty. Both still reject null and validate the tail.
+macro_rules! report_lists {
+    ($($decode:ident: $kind:ident, $cap:ident, $keep_empty:literal,
+        { $($field:ident: $width:literal),+ } $(, clamp $pct:ident)? ;)+) => {
+        $(
+            fn $decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<$kind>>, D::Error> {
+                let Limited(mut rows) = Limited::<$kind, $cap>::deserialize(d)?;
+                for row in &mut rows {
+                    $(row.$field = crate::db::reported_text(&row.$field, $width);)+
+                    $(row.$pct = row.$pct.clamp(0.0, 100.0);)?
+                }
+                Ok(($keep_empty || !rows.is_empty()).then_some(rows))
+            }
+        )+
     };
-    pve.guests.truncate(MAX_PVE_GUESTS);
-    for guest in &mut pve.guests {
+}
+
+report_lists! {
+    de_disks: DiskMount, MAX_DISKS, true, { mount: 256, fs: 64 };
+    de_containers: ContainerInfo, MAX_CONTAINERS, true, { name: 128, image: 256, state: 32, status: 128 };
+    de_gpus: GpuInfo, MAX_GPUS, true, { name: 128 }, clamp util;
+    de_smart: SmartInfo, MAX_SMART, true, { device: 64, model: 128, health: 16 };
+    de_routes: RouteInfo, MAX_ROUTES, false, { carrier: 16, detail: 128, line: 64 };
+    de_services: ServiceStatus, MAX_SERVICES, false, { detail: 128, kind: 16, name: 64, target: 128 };
+    de_unlocks: UnlockInfo, MAX_UNLOCKS, false, { region: 16, service: 32, status: 16 };
+}
+
+fn de_guests<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PveGuest>, D::Error> {
+    let Limited(mut guests) = Limited::<PveGuest, MAX_PVE_GUESTS>::deserialize(d)?;
+    for guest in &mut guests {
         guest.kind = crate::db::reported_text(&guest.kind, 16);
         guest.name = crate::db::reported_text(&guest.name, 64);
         guest.status = crate::db::reported_text(&guest.status, 24);
     }
-    Ok(Some(pve))
+    Ok(guests)
 }
 
 fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::Error> {
@@ -283,7 +237,7 @@ macro_rules! define_report {
             #[serde(deserialize_with = "de_routes", skip_serializing_if = "Option::is_none")] routes: Option<Vec<RouteInfo>>,
             #[serde(deserialize_with = "de_services", skip_serializing_if = "Option::is_none")] services: Option<Vec<ServiceStatus>>,
             #[serde(deserialize_with = "de_unlocks", skip_serializing_if = "Option::is_none")] unlocks: Option<Vec<UnlockInfo>>,
-            #[serde(deserialize_with = "de_pve", skip_serializing_if = "Option::is_none")] pve: Option<PveInfo>,
+            #[serde(skip_serializing_if = "Option::is_none")] pve: Option<PveInfo>,
             #[serde(deserialize_with = "de_ups", skip_serializing_if = "Option::is_none")] ups: Option<UpsInfo>,
             #[serde(deserialize_with = "de_zfs", skip_serializing_if = "Option::is_none")] zfs: Option<Vec<ZfsPool>>,
             #[serde(deserialize_with = "de_ssh_ip", skip_serializing)] pub(super) ssh_alert_ip: Option<String>,
@@ -346,34 +300,6 @@ impl Report {
         Ok(serde_json::from_str(raw)?)
     }
 
-    pub(super) fn extract_sticky(raw: &str) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct StickySubset {
-            #[serde(default, deserialize_with = "de_present")]
-            boot_id: Option<Value>,
-            #[serde(default, deserialize_with = "de_iface")]
-            iface: Option<String>,
-            #[serde(default, deserialize_with = "de_present")]
-            mem_total: Option<Number>,
-            #[serde(default, deserialize_with = "de_present")]
-            swap_total: Option<Number>,
-            #[serde(default, deserialize_with = "de_present")]
-            disk_total: Option<Number>,
-        }
-        if !raw.trim_start().starts_with('{') {
-            return None;
-        }
-        let s: StickySubset = serde_json::from_str(raw).ok()?;
-        Some(Self {
-            boot_id: s.boot_id,
-            iface: s.iface,
-            mem_total: s.mem_total,
-            swap_total: s.swap_total,
-            disk_total: s.disk_total,
-            ..Self::default()
-        })
-    }
-
     pub(crate) fn boot_id_str(&self) -> Option<&str> {
         self.boot_id
             .as_ref()
@@ -381,20 +307,60 @@ impl Report {
             .filter(|s| !s.is_empty())
     }
 
-    pub(super) fn sync_sticky(&mut self, cache: &mut Self) {
-        fn merge<T: Clone + PartialEq>(slot: &mut Option<T>, held: &mut Option<T>) {
-            match (&*slot, &*held) {
-                (Some(val), _) if held.as_ref() != Some(val) => *held = Some(val.clone()),
-                (None, Some(val)) => *slot = Some(val.clone()),
-                _ => {}
+    pub(super) fn check_numbers(&self) -> Result<()> {
+        let valid = |n: &Number| n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0);
+        for (key, value) in self.numeric_entries() {
+            anyhow::ensure!(value.as_ref().is_none_or(valid), "invalid report field {key}");
+        }
+        if let Some(load) = &self.load {
+            anyhow::ensure!(load.iter().all(valid), "invalid load");
+        }
+        Ok(())
+    }
+}
+
+// Advertise exactly the fields a connection remembers. A rejected report
+// can still carry a valid change to these fields, but never to live metrics.
+macro_rules! sticky_fields {
+    ($($key:ident: $ty:ty => $decode:literal),+ $(,)?) => {
+        pub(super) const STICKY_KEYS: &[&str] = &[$(stringify!($key)),+];
+
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        pub(super) struct Sticky {
+            $(#[serde(deserialize_with = $decode)] $key: Option<$ty>,)+
+        }
+
+        impl Sticky {
+            pub fn remember(&mut self, raw: &str) {
+                if raw.trim_start().starts_with('{') {
+                    if let Ok(update) = serde_json::from_str::<Self>(raw) {
+                        $(if update.$key.is_some() { self.$key = update.$key; })+
+                    }
+                }
+            }
+
+            pub fn decode(&mut self, raw: &str) -> Result<Report> {
+                let mut report = Report::parse(raw).inspect_err(|_| self.remember(raw))?;
+                $(
+                    match &report.$key {
+                        Some(v) if self.$key.as_ref() != Some(v) => self.$key = Some(v.clone()),
+                        None => report.$key.clone_from(&self.$key),
+                        _ => {}
+                    }
+                )+
+                Ok(report)
             }
         }
-        merge(&mut self.boot_id, &mut cache.boot_id);
-        merge(&mut self.iface, &mut cache.iface);
-        merge(&mut self.mem_total, &mut cache.mem_total);
-        merge(&mut self.swap_total, &mut cache.swap_total);
-        merge(&mut self.disk_total, &mut cache.disk_total);
-    }
+    };
+}
+
+sticky_fields! {
+    boot_id: Value => "de_present",
+    iface: String => "de_iface",
+    mem_total: Number => "de_present",
+    swap_total: Number => "de_present",
+    disk_total: Number => "de_present",
 }
 
 #[derive(Debug, Default)]

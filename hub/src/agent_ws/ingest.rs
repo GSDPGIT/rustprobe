@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     geo::{pick_lookup_ip, public, schedule_locate},
-    report::{MinuteRollup, OpsIdentity, OpsReply, Report, STICKY_KEYS},
+    report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
 use crate::{auth::node_ip, db::Db, App, Shared};
 
@@ -80,7 +80,6 @@ pub struct Agent {
     pub ops_identity: Option<OpsIdentity>,
     pub metrics: Option<Arc<Report>>,
     pub last_seen: i64,
-    last_minute: Option<i64>,
     anchor: Option<RateAnchor>,
     rollup: MinuteRollup,
     cadence: Option<(Instant, Instant, u32)>,
@@ -90,7 +89,7 @@ impl Agent {
     pub fn new(session: u64, tx: mpsc::Sender<()>) -> Self {
         Self {
             session, tx, cmd_tx: None, path: None, ops_identity: None, metrics: None,
-            last_seen: 0, last_minute: None, anchor: None, rollup: MinuteRollup::default(), cadence: None,
+            last_seen: 0, anchor: None, rollup: MinuteRollup::default(), cadence: None,
         }
     }
 
@@ -129,10 +128,9 @@ pub struct Reading {
 }
 
 impl Reading {
-    fn continuous_with(&self, next: &Self) -> bool {
-        self.epoch == next.epoch
-            && next.counters.0 >= self.counters.0
-            && next.counters.1 >= self.counters.1
+    fn book(&self, app: &App, node: i64) -> Result<i64> {
+        let total = app.db.accumulate(node, &self.epoch, self.counters, self.arrival.at, self.booted_at)?;
+        Ok(total.next_reset)
     }
 }
 
@@ -148,7 +146,7 @@ struct ConnState {
     pending_ssh_ack: Option<String>,
     last_ssh_at: Option<Instant>,
     buffered_pings: Vec<(i64, i64, i64)>,
-    sticky: Report,
+    sticky: Sticky,
 }
 
 fn check_spacing(prev: &mut Option<Instant>, now: Instant, min_gap: Duration) -> bool {
@@ -194,7 +192,7 @@ impl ConnState {
     }
 
     fn flush_pings(&mut self, app: &App, node_id: i64) -> Result<()> {
-        let mut batch = std::mem::take(&mut self.buffered_pings);
+        let batch = &mut self.buffered_pings;
         if batch.is_empty() {
             return Ok(());
         }
@@ -205,7 +203,9 @@ impl ConnState {
             }
             seen_later.insert(*task, *ts);
         }
-        for change in app.db.insert_pings(node_id, &batch)? {
+        let inserted = app.db.insert_pings(node_id, batch);
+        batch.clear();
+        for change in inserted? {
             crate::notify::push_transition(app, &change);
         }
         Ok(())
@@ -237,54 +237,44 @@ fn verify_bearer<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str)
     }
 }
 
-pub async fn handler(
+pub async fn upgrade_agent<const ECHO_ONLY: bool>(
     State(app): State<Shared>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let (node_id, token) = match verify_bearer(&app, &headers) {
-        Ok((id, tok)) => (id, tok.to_owned()),
+        Ok(authenticated) => authenticated,
         Err(msg) => return crate::api::answer(StatusCode::UNAUTHORIZED, msg),
     };
-    let conn_ip = node_ip(&app, &headers, peer.ip()).to_string();
+    let address = node_ip(&app, &headers, peer.ip());
     let trusted_peer = crate::ddns::trusted_observed_address(peer.ip(), &headers);
+    let observe = move |app: &Shared| {
+        if trusted_peer.is_some_and(|ip| crate::ddns::observe_peer(app, node_id, ip)) {
+            crate::ddns::trigger_for_node(app.clone(), node_id);
+        }
+    };
+    if ECHO_ONLY {
+        if public(address) {
+            if let Err(err) = app.db.set_ip_other(node_id, &address.to_string()) {
+                warn!("node {node_id}: storing the address seen in the other family failed: {err:#}");
+            }
+        }
+        observe(&app);
+        return upgrade.on_upgrade(|_| async {});
+    }
 
+    let token = token.to_owned();
     upgrade
         .read_buffer_size(crate::api::SOCKET_BUFFER)
         .max_message_size(crate::api::MAX_FRAME)
         .on_upgrade(move |ws| async move {
-            if trusted_peer.is_some_and(|ip| crate::ddns::observe_peer(&app, node_id, ip)) {
-                crate::ddns::trigger_for_node(app.clone(), node_id);
-            }
+            observe(&app);
+            let conn_ip = address.to_string();
             if let Err(err) = run_session(app, node_id, &token, conn_ip, trusted_peer, ws).await {
                 debug!("node {node_id} disconnected: {err:#}");
             }
         })
-}
-
-pub async fn echo(
-    State(app): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    let node_id = match verify_bearer(&app, &headers) {
-        Ok((id, _)) => id,
-        Err(msg) => return crate::api::answer(StatusCode::UNAUTHORIZED, msg),
-    };
-    let ip = node_ip(&app, &headers, peer.ip());
-    if public(ip) {
-        if let Err(err) = app.db.set_ip_other(node_id, &ip.to_string()) {
-            warn!("node {node_id}: storing the address seen in the other family failed: {err:#}");
-        }
-    }
-    if crate::ddns::trusted_observed_address(peer.ip(), &headers)
-        .is_some_and(|addr| crate::ddns::observe_peer(&app, node_id, addr))
-    {
-        crate::ddns::trigger_for_node(app.clone(), node_id);
-    }
-    upgrade.on_upgrade(|_| async {})
 }
 
 fn run_blocking<R>(op: impl FnOnce() -> R) -> R {
@@ -493,19 +483,6 @@ fn handle_frame(
         _ => {}
     }
 
-    let parsed_report = (env.method == "report").then(|| match Report::parse(params) {
-        Ok(mut rep) => {
-            rep.sync_sticky(&mut state.sticky);
-            Ok(rep)
-        }
-        Err(err) => {
-            if let Some(mut sub) = Report::extract_sticky(params) {
-                sub.sync_sticky(&mut state.sticky);
-            }
-            Err(err)
-        }
-    });
-
     if state
         .buffered_pings
         .first()
@@ -529,12 +506,11 @@ fn handle_frame(
             return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
         }
         "report" if !state.allow_report(arrival.tick) => {
+            state.sticky.remember(params);
             debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
         }
         "report" => {
-            if let Some(rep) = parsed_report {
-                ingest_report(app, node_id, rep?, arrival)?;
-            }
+            ingest_report(app, node_id, state.sticky.decode(params)?, arrival)?;
         }
         "ping.result" | "ping" if !state.allow_probe(arrival.tick) => {
             state.note_issue(
@@ -696,75 +672,93 @@ fn lock_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> 
     map
 }
 
-fn record_reading(app: &App, node_id: i64, next: Reading) -> Result<()> {
-    let commit_one = |r: &Reading| {
-        run_blocking(|| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted_at))
-            .map(|t| t.next_reset)
-    };
-
-    let (prev_pending, should_book_now, mut reset_ts) = {
+fn record_reading(
+    app: &App,
+    node_id: i64,
+    boot: &str,
+    counters: (i64, i64),
+    arrival: Arrival,
+    booted_at: Option<i64>,
+) -> Result<()> {
+    let (pending, should_book_now, mut reset_ts) = {
         let mut held = lock_readings(app);
-        let prior = held.get(&node_id);
-        let (book_prev, book_cur) = match prior {
-            None => (false, true),
-            Some(prev) if !prev.continuous_with(&next) => (!prev.booked, true),
-            Some(prev) if prev.arrival.minute_slot() != next.arrival.minute_slot() => (!prev.booked, prev.booked),
-            Some(prev) if next.arrival.at.timestamp() >= prev.next_reset => (!prev.booked, false),
-            Some(_) => (false, false),
-        };
-        let cur_reset = prior.map_or(i64::MAX, |r| r.next_reset);
-        if !book_prev && !book_cur {
-            held.insert(node_id, Reading { booked: false, next_reset: cur_reset, ..next });
-            return Ok(());
+        if let Some(last) = held.get_mut(&node_id) {
+            let restart = boot != last.epoch || counters.0 < last.counters.0 || counters.1 < last.counters.1;
+            let crossed = arrival.minute_slot() != last.arrival.minute_slot();
+            let due = arrival.at.timestamp() >= last.next_reset;
+            let flush = !last.booked && (restart || crossed || due);
+            let book = restart || (crossed && last.booked);
+            if !flush && !book {
+                // Same boot, no write due: keep the epoch buffer and the reset deadline.
+                last.counters = counters;
+                last.arrival = arrival;
+                last.booted_at = booted_at;
+                last.booked = false;
+                return Ok(());
+            }
+            (flush.then(|| last.clone()), book, last.next_reset)
+        } else {
+            (None, true, i64::MAX)
         }
-        (prior.filter(|_| book_prev).cloned(), book_cur, cur_reset)
     };
 
     let gen_snap = app.db.rollback_gen();
-    if let Some(prev) = &prev_pending {
-        reset_ts = commit_one(prev)?;
+    if let Some(prev) = pending {
+        reset_ts = run_blocking(|| prev.book(app, node_id))?;
         if should_book_now {
+            // Preserve the first successful write even if the reboot sample fails.
             let mut held = lock_readings(app);
             if app.db.rollback_gen() == gen_snap {
-                if let Some(cur) = held.get_mut(&node_id).filter(|c| c.arrival.tick == prev.arrival.tick) {
+                if let Some(cur) = held.get_mut(&node_id).filter(|r| r.arrival.tick == prev.arrival.tick) {
                     (cur.booked, cur.next_reset) = (true, reset_ts);
                 }
             }
         }
     }
+    let mut next = Reading {
+        epoch: boot.to_owned(),
+        counters,
+        arrival,
+        booted_at,
+        booked: false,
+        next_reset: reset_ts,
+    };
     if should_book_now {
-        reset_ts = commit_one(&next)?;
+        next.next_reset = run_blocking(|| next.book(app, node_id))?;
     }
 
     let mut held = lock_readings(app);
-    let intact = app.db.rollback_gen() == gen_snap;
-    if held.get(&node_id).is_none_or(|cur| cur.arrival.tick <= next.arrival.tick) {
-        held.insert(node_id, Reading { booked: should_book_now && intact, next_reset: reset_ts, ..next });
+    if held.get(&node_id).is_none_or(|cur| cur.arrival.tick <= arrival.tick) {
+        next.booked = should_book_now && app.db.rollback_gen() == gen_snap;
+        held.insert(node_id, next);
     }
     Ok(())
 }
 
-pub fn book_held(app: &App, target_node: Option<i64>) {
-    // A single disconnect should not scan the entire fleet. Copy only pending
-    // readings and release the lock before any database work.
-    let todo: Vec<_> = {
-        let held = lock_readings(app);
-        match target_node {
-            Some(id) => match held.get(&id) {
-                Some(value) if !value.booked => vec![(id, value.clone())],
-                _ => return,
-            },
-            None => held.iter()
-                .filter(|(_, value)| !value.booked)
-                .map(|(&key, value)| (key, value.clone()))
-                .collect(),
+// A targeted flush or task notification must not walk the fleet.
+fn visit_nodes<T>(map: &HashMap<i64, T>, only: Option<i64>, mut visit: impl FnMut(i64, &T)) {
+    match only {
+        Some(id) => {
+            if let Some(item) = map.get(&id) {
+                visit(id, item);
+            }
         }
-    };
+        None => map.iter().for_each(|(&id, item)| visit(id, item)),
+    }
+}
+
+pub fn book_held(app: &App, target_node: Option<i64>) {
+    let mut todo = Vec::new();
+    visit_nodes(&lock_readings(app), target_node, |id, reading| {
+        if !reading.booked {
+            todo.push((id, reading.clone()));
+        }
+    });
     if todo.is_empty() { return; }
     let gen_snap = app.db.rollback_gen();
     let mut done = Vec::with_capacity(todo.len());
     for (id, r) in todo {
-        match app.db.accumulate(id, &r.epoch, r.counters, r.arrival.at, r.booted_at) {
+        match r.book(app, id) {
             Ok(_) => done.push((id, r.arrival.tick)),
             Err(err) => warn!("node {id}: booking its last reading failed: {err:#}"),
         }
@@ -783,29 +777,14 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
 fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> Result<()> {
     let ssh_ip = rep.ssh_alert_ip.take().unwrap_or_default();
 
-    let is_valid_num = |n: &Number| n.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0);
-    for (k, val) in rep.numeric_entries() {
-        anyhow::ensure!(val.as_ref().is_none_or(is_valid_num), "invalid report field {k}");
-    }
-    if let Some(load) = &rep.load {
-        anyhow::ensure!(load.iter().all(is_valid_num), "invalid load");
-    }
-
-    let as_counter = |opt: &Option<Number>| opt.as_ref().and_then(Number::as_i64).filter(|&v| v >= 0);
-    let span_info = rep.boot_id.as_ref().and_then(Value::as_str)
-        .filter(|epoch| !epoch.is_empty())
-        .zip(as_counter(&rep.net_rx_total).zip(as_counter(&rep.net_tx_total)));
+    rep.check_numbers()?;
+    let counter = |key| rep.figure(key).and_then(Number::as_i64);
+    let totals = counter("net_rx_total").zip(counter("net_tx_total"));
+    let span_info = rep.boot_id_str().zip(totals);
     if let Some((boot, counters)) = span_info {
-        let uptime = as_counter(&rep.uptime).filter(|seconds| *seconds > 0);
-        let reading = Reading {
-            epoch: boot.to_owned(),
-            counters,
-            arrival,
-            booted_at: uptime.map(|seconds| arrival.at.timestamp() - seconds),
-            booked: false,
-            next_reset: i64::MAX,
-        };
-        record_reading(app, node_id, reading)?;
+        let uptime = counter("uptime").filter(|seconds| *seconds > 0);
+        let booted_at = uptime.map(|seconds| arrival.at.timestamp() - seconds);
+        record_reading(app, node_id, boot, counters, arrival, booted_at)?;
     }
 
     let min_slot = arrival.minute_slot();
@@ -818,8 +797,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         verify_contract(node_id, &rep);
     }
 
-    let previous = entry.last_minute.replace(min_slot);
-    let emit_row = previous.is_some_and(|slot| slot != min_slot);
+    let emit_row = entry.cadence.is_some() && entry.last_seen.div_euclid(60) != min_slot;
     entry.last_seen = arrival.at.timestamp();
     entry.cadence = Some(match entry.cadence {
         Some((first, _, n)) => (first, arrival.tick, n + 1),
@@ -930,12 +908,15 @@ async fn deliver_ping_tasks(
 }
 
 pub fn push_ping_tasks(app: &App, only: Option<i64>) {
-    let agents = app.agents();
-    for (&id, agent) in agents.iter() {
-        if only.is_none_or(|want| want == id) {
-            let _ = agent.tx.try_send(());
-        }
-    }
+    visit_nodes(&app.agents(), only, |_, agent| {
+        let _ = agent.tx.try_send(());
+    });
+}
+
+fn rpc(method: &str, params: Value) -> Value {
+    let mut frame = json!({"jsonrpc": "2.0", "method": method});
+    frame["params"] = params;
+    frame
 }
 
 fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Option<String>> {
@@ -955,9 +936,7 @@ fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Op
         return Ok(None);
     }
     params["revision"] = Value::String(rev);
-    Ok(Some(
-        json!({"jsonrpc": "2.0", "method": "node_config", "params": params}).to_string(),
-    ))
+    Ok(Some(rpc("node_config", params).to_string()))
 }
 
 async fn deliver_node_config(
@@ -983,7 +962,7 @@ fn enqueue_commands(app: &App, ids: &[i64], message: &str) -> usize {
 }
 
 pub fn push_reprobe(app: &App, ids: &[i64]) -> usize {
-    let frame = json!({"jsonrpc": "2.0", "method": "reprobe", "params": {}}).to_string();
+    let frame = rpc("reprobe", json!({})).to_string();
     enqueue_commands(app, ids, &frame)
 }
 
@@ -999,16 +978,12 @@ pub fn send_ops_exec(
     sig_b64: &str,
     pubkey_b64: &str,
 ) -> bool {
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "method": "ops_exec",
-        "params": {
-            "payload_b64": payload_b64,
-            "sig_b64": sig_b64,
-            "pubkey_b64": pubkey_b64,
-        }
-    })
-    .to_string();
+    let params = json!({
+        "payload_b64": payload_b64,
+        "sig_b64": sig_b64,
+        "pubkey_b64": pubkey_b64,
+    });
+    let frame = rpc("ops_exec", params).to_string();
     let agents = app.agents();
     agents
         .get(&node_id)
@@ -1026,7 +1001,7 @@ mod tests {
     use super::*;
     use crate::agent_ws::geo::{iso2_country, parse_ripestat_whois_country};
     use crate::agent_ws::report::{
-        IFACE_MAX_BYTES, MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_SMART,
+        IFACE_MAX_BYTES, MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_PVE_GUESTS, MAX_SMART,
     };
     use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
 
@@ -1057,6 +1032,12 @@ mod tests {
         disks[MAX_DISKS]["used"] = json!("wrong type");
         assert!(Report::parse(&json!({"disks": disks}).to_string()).is_err());
 
+        let mut guests = vec![json!({"vmid": 1}); MAX_PVE_GUESTS + 1];
+        let parse_guests = |items: &[Value]| Report::parse(&json!({"pve":{"guests": items}}).to_string());
+        assert_eq!(parse_guests(&guests)?.pve().unwrap().guests.len(), MAX_PVE_GUESTS);
+        guests[MAX_PVE_GUESTS]["vmid"] = json!(-1);
+        assert!(parse_guests(&guests).is_err());
+
         let cleared = Report::parse(r#"{"disks":[],"routes":[],"zfs":null}"#)?;
         assert!(cleared.disks().unwrap().is_empty());
         assert!(cleared.routes().is_none() && cleared.zfs().is_none());
@@ -1085,6 +1066,12 @@ mod tests {
         (id, rx)
     }
 
+    fn connected() -> (App, i64, mpsc::Receiver<()>, ConnState) {
+        let app = test_app();
+        let (id, inbox) = connect_node(&app);
+        (app, id, inbox, ConnState::default())
+    }
+
     fn arrival_ms(ms: u64) -> Arrival {
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         let origin = *EPOCH.get_or_init(Instant::now);
@@ -1104,19 +1091,14 @@ mod tests {
     }
 
     fn mk_report(boot: &str, rx: i64, tx: i64) -> String {
-        json!({
-            "jsonrpc": "2.0",
-            "method": "report",
-            "params": {
-                "boot_id": boot,
-                "cpu": 12.5,
-                "load": [0.5, 0.4, 0.3],
-                "mem_used": 100,
-                "net_rx_total": rx,
-                "net_tx_total": tx
-            }
-        })
-        .to_string()
+        rpc("report", json!({
+            "boot_id": boot,
+            "cpu": 12.5,
+            "load": [0.5, 0.4, 0.3],
+            "mem_used": 100,
+            "net_rx_total": rx,
+            "net_tx_total": tx
+        })).to_string()
     }
 
     fn add_probe(app: &App, node_id: i64, name: &str) -> i64 {
@@ -1132,12 +1114,8 @@ mod tests {
     }
 
     fn mk_ping(task: i64, latency: i64) -> String {
-        json!({
-            "jsonrpc": "2.0",
-            "method": "ping.result",
-            "params": {"task_id": task, "latency_ms": latency}
-        })
-        .to_string()
+        let reply = json!({"task_id": task, "latency_ms": latency});
+        rpc("ping.result", reply).to_string()
     }
 
     fn recorded_pings(app: &App, id: i64) -> Vec<(i64, i64)> {
@@ -1192,9 +1170,7 @@ mod tests {
 
     #[test]
     fn reports_validation_counters_and_contract_coverage() {
-        let app = test_app();
-        let (id, _rx) = connect_node(&app);
-        let mut st = ConnState::default();
+        let (app, id, _rx, mut st) = connected();
         feed(&app, id, &mut st, 0, &mk_report("b1", 1_000, 500)).unwrap();
         let snap = app.agents.read().unwrap()[&id].metrics_json();
         for bad in [
@@ -1242,9 +1218,7 @@ mod tests {
 
     #[test]
     fn typed_minutes_keep_sparse_means_peaks_and_latest_live_values() -> Result<()> {
-        let app = test_app();
-        let (node, _rx) = connect_node(&app);
-        let mut state = ConnState::default();
+        let (app, node, _rx, mut state) = connected();
         for (second, params) in [
             (0, json!({"cpu": 30, "mem_used": 12, "mem_total": 42, "net_rx": 800})),
             (30, json!({"temp": 42, "cpu_steal": 4, "net_tx": 700})),
@@ -1298,10 +1272,8 @@ mod tests {
 
     #[test]
     fn minute_aggregation_traffic_booking_and_teardown() {
-        let app = test_app();
-        let (id, _rx) = connect_node(&app);
+        let (app, id, _rx, mut st) = connected();
         let task = add_probe(&app, id, "p1");
-        let mut st = ConnState::default();
 
         for sec in 0..60 {
             feed(&app, id, &mut st, sec, &mk_report("b1", 1_000 + sec as i64 * 100, 0)).unwrap();
@@ -1360,19 +1332,7 @@ mod tests {
                 ("b", 100 + (sec - 150) as i64 * 700, 50 + (sec - 150) as i64 * 200)
             };
             let arr = arrival_sec(sec);
-            record_reading(
-                &app,
-                held,
-                Reading {
-                    epoch: ep.into(),
-                    counters: (rx, tx),
-                    arrival: arr,
-                    booted_at: None,
-                    booked: false,
-                    next_reset: i64::MAX,
-                },
-            )
-            .unwrap();
+            record_reading(&app, held, ep, (rx, tx), arr, None).unwrap();
             app.db.accumulate(immediate, ep, (rx, tx), arr.at, None).unwrap();
         }
         book_held(&app, Some(held));
@@ -1393,36 +1353,32 @@ mod tests {
 
     #[test]
     fn sticky_fields_spacing_geo_and_extended_telemetry_roundtrip() {
-        let app = test_app();
-        let (id, _rx) = connect_node(&app);
-        let mut st = ConnState::default();
+        let (app, id, _rx, mut st) = connected();
 
         // Sticky fields survive dropped & refused reports
-        let full = json!({
-            "method": "report",
-            "params": {
-                "boot_id": "b1", "iface": "eth0", "mem_total": 1000, "swap_total": 0,
-                "disk_total": 5000, "cpu": 1.0, "net_rx_total": 10, "net_tx_total": 10
-            }
-        })
-        .to_string();
-        handle_frame(&app, id, "ip", &full, &mut st, arrival_ms(0)).unwrap();
-        let too_fast = json!({
-            "method": "report",
-            "params": {"disk_total": 6000, "cpu": 2.0, "net_rx_total": 20, "net_tx_total": 20}
-        })
-        .to_string();
-        handle_frame(&app, id, "ip", &too_fast, &mut st, arrival_ms(200)).unwrap();
-        let sparse = json!({
-            "method": "report",
-            "params": {"cpu": 3.0, "iface": "x".repeat(IFACE_MAX_BYTES + 5), "net_rx_total": 30, "net_tx_total": 30}
-        })
-        .to_string();
-        handle_frame(&app, id, "ip", &sparse, &mut st, arrival_ms(1_000)).unwrap();
+        let mut send = |ms, params: Value| {
+            let frame = json!({"method":"report", "params": params}).to_string();
+            handle_frame(&app, id, "ip", &frame, &mut st, arrival_ms(ms))
+        };
+        send(0, json!({
+            "boot_id": "b1", "iface": "eth0", "mem_total": 1000, "swap_total": 0,
+            "disk_total": 5000, "cpu": 1.0, "net_rx_total": 10, "net_tx_total": 10
+        })).unwrap();
+        send(200, json!({
+            "disk_total": 6000, "cpu": 2.0, "net_rx_total": 20, "net_tx_total": 20
+        })).unwrap();
+        send(1_000, json!({
+            "cpu": 3.0, "iface": "x".repeat(IFACE_MAX_BYTES + 5), "net_rx_total": 30, "net_tx_total": 30
+        })).unwrap();
         let live = app.agents.read().unwrap()[&id].metrics_json();
         assert_eq!(live["disk_total"], 6000);
         assert_eq!(live["iface"], "eth0");
         assert_eq!(live["boot_id"], "b1");
+
+        assert!(send(2_000, json!({"mem_total": 2000, "cpu": "bad"})).is_err());
+        assert_eq!(app.agents()[&id].metrics_json(), live);
+        send(3_000, json!({"cpu": 4.0})).unwrap();
+        assert_eq!(app.agents()[&id].metrics_json()["mem_total"], 2000);
 
         // Geo IP & RIR WHOIS parsing
         assert!(!public("10.0.0.1".parse().unwrap()));
@@ -1457,21 +1413,18 @@ mod tests {
         let smart: Vec<Value> = (0..20)
             .map(|i| json!({"device": format!("nvme{i}"), "model": "m", "health": "ok", "temp": 40.0, "wear_pct": 120}))
             .collect();
-        let cbor = crate::cbor_wire::encode(&json!({
-            "jsonrpc": "2.0",
-            "method": "report",
-            "params": {
-                "boot_id": "b2",
-                "cpu": 10.0,
-                "disks": disks,
-                "containers": containers,
-                "gpus": gpus,
-                "smart": smart,
-                "ssh_alert_ip": "198.51.100.200",
-                "net_rx_total": 100,
-                "net_tx_total": 100
-            }
+        let extended = rpc("report", json!({
+            "boot_id": "b2",
+            "cpu": 10.0,
+            "disks": disks,
+            "containers": containers,
+            "gpus": gpus,
+            "smart": smart,
+            "ssh_alert_ip": "198.51.100.200",
+            "net_rx_total": 100,
+            "net_tx_total": 100
         }));
+        let cbor = crate::cbor_wire::encode(&extended);
         let decoded = crate::cbor_wire::decode_to_json_string(&cbor).unwrap();
         feed(&app, id, &mut st, 10, &decoded).unwrap();
         let m = app.agents.read().unwrap()[&id].metrics_json();
