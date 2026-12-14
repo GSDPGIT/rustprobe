@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::hw_parsers::{
-    decode_http_json_body, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
+    decode_http_json_body, devices, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
     parse_nvidia_proc_info, parse_nvidia_smi_csv, parse_smartctl_json, scan_drm_gpus_in,
     scan_nvme_sysfs_in, MAX_GPUS, MAX_SMART_DISKS,
 };
@@ -279,12 +279,8 @@ fn collect_nvidia_gpus() -> Vec<GpuInfo> {
 fn collect_linux_gpus() -> Vec<GpuInfo> {
     let mut gpus = collect_nvidia_gpus();
     if gpus.len() < MAX_GPUS {
-        for drm_gpu in scan_drm_gpus_in(Path::new("/sys/class/drm")) {
-            if gpus.len() >= MAX_GPUS {
-                break;
-            }
-            gpus.push(drm_gpu);
-        }
+        let room = MAX_GPUS - gpus.len();
+        gpus.extend(scan_drm_gpus_in(Path::new("/sys/class/drm")).into_iter().take(room));
     }
     gpus
 }
@@ -293,41 +289,29 @@ fn collect_linux_gpus() -> Vec<GpuInfo> {
 
 fn collect_linux_smart() -> Vec<SmartInfo> {
     let mut baseline = scan_nvme_sysfs_in(Path::new("/sys/class/nvme"));
-    let Some(smartctl_bin) = find_smartctl() else {
-        baseline.sort_by(|a, b| a.device.cmp(&b.device));
-        baseline.truncate(MAX_SMART_DISKS);
-        return baseline;
-    };
-
-    for dev in candidate_smart_block_devices() {
-        if baseline.len() >= MAX_SMART_DISKS && !baseline.iter().any(|s| s.device == dev) {
-            break;
-        }
-        let dev_path = format!("/dev/{dev}");
-        let Some(out) = run_cmd_bounded(
-            &smartctl_bin,
-            &["-j", "-A", "-H", "-n", "standby", &dev_path],
-            Duration::from_secs(2),
-        ) else {
-            continue;
-        };
-        let Some(parsed) = parse_smartctl_json(&dev, &out) else {
-            continue;
-        };
-        if let Some(slot) = baseline.iter_mut().find(|s| s.device == dev) {
-            slot.health = parsed.health;
-            if parsed.temp.is_some() {
-                slot.temp = parsed.temp;
+    if let Some(bin) = find_smartctl() {
+        for dev in candidate_smart_block_devices() {
+            let full = baseline.len() >= MAX_SMART_DISKS;
+            let slot = baseline.iter_mut().find(|entry| entry.device == dev);
+            if full && slot.is_none() {
+                break;
             }
-            slot.wear_pct = parsed.wear_pct;
-            slot.power_hours = parsed.power_hours;
-        } else {
-            baseline.push(parsed);
+            let args = ["-j", "-A", "-H", "-n", "standby", &format!("/dev/{dev}")];
+            let result = run_cmd_bounded(&bin, &args, Duration::from_secs(2))
+                .and_then(|out| parse_smartctl_json(&dev, &out));
+            match (slot, result) {
+                (Some(row), Some(sample)) => {
+                    row.health = sample.health;
+                    row.temp = sample.temp.or(row.temp);
+                    row.wear_pct = sample.wear_pct;
+                    row.power_hours = sample.power_hours;
+                }
+                (None, Some(sample)) => baseline.push(sample),
+                (_, None) => {}
+            }
         }
     }
-
     baseline.sort_by(|a, b| a.device.cmp(&b.device));
-    baseline.truncate(MAX_SMART_DISKS);
     baseline
 }
 
@@ -341,27 +325,16 @@ fn find_smartctl() -> Option<String> {
 }
 
 fn candidate_smart_block_devices() -> Vec<String> {
-    let Ok(entries) = fs::read_dir("/sys/class/block") else {
-        return Vec::new();
-    };
-    let mut devs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        let is_physical_cand = name.starts_with("nvme") || name.starts_with("sd");
-        if !is_physical_cand {
-            continue;
-        }
-        let p = entry.path();
-        if p.join("partition").exists() || !p.join("device").exists() {
-            continue;
-        }
-        // Skip USB/removable flash sticks where SMART ATA pass-through often stalls.
-        if read_trim(p.join("removable")).as_deref() == Some("1") {
-            continue;
-        }
-        devs.push(name);
-    }
-    devs.sort();
-    devs.truncate(MAX_SMART_DISKS);
-    devs
+    devices(
+        Path::new("/sys/class/block"),
+        |name| name.starts_with("nvme") || name.starts_with("sd"),
+        MAX_SMART_DISKS,
+        |name, path| {
+            // Avoid SMART pass-through on partitions and removable media.
+            (!path.join("partition").exists()
+                && path.join("device").exists()
+                && read_trim(path.join("removable")).as_deref() != Some("1"))
+                .then_some(name)
+        },
+    )
 }

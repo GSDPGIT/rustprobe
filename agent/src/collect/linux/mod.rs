@@ -56,7 +56,7 @@ pub struct Collector {
     scratch: String,
     iface_skip_cache: HashMap<String, (u32, bool)>,
     disk_io: CounterWindow,
-    phys_disk_cache: HashMap<String, bool>,
+    phys_disk_cache: HashMap<String, ((), bool)>,
     ext: Background<ExtSnapshot>,
 }
 

@@ -313,47 +313,50 @@ pub(super) fn is_stacked_iface(iface: &str) -> bool {
     iface.contains('.') || STACKED_NAME_PREFIXES.iter().any(|pfx| iface.starts_with(pfx))
 }
 
+// Interface names can be recycled (ifindex changes); block devices keep the
+// existing name-based cache. Neither cache grows without bound under churn.
+fn classify<K: Copy + Eq>(
+    memo: &mut HashMap<String, (K, bool)>,
+    name: &str,
+    generation: K,
+    inspect: impl FnOnce() -> bool,
+) -> bool {
+    if let Some((_, hit)) = memo.get(name).filter(|(key, _)| *key == generation) {
+        return *hit;
+    }
+    let answer = inspect();
+    if memo.len() >= 256 {
+        memo.clear();
+    }
+    memo.insert(name.to_owned(), (generation, answer));
+    answer
+}
+
 pub(super) fn is_counted_elsewhere_cached(
     sys_net: &Path,
     iface: &str,
     cache: &mut HashMap<String, (u32, bool)>,
 ) -> bool {
     let mut scratch = [0u8; 32];
-    let Some(ifidx) = read_small_str(sys_net.join(iface).join("ifindex"), &mut scratch)
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    else {
-        return is_counted_elsewhere(sys_net, iface);
-    };
-    if let Some(&(prev_idx, skip)) = cache.get(iface) {
-        if prev_idx == ifidx {
-            return skip;
-        }
+    let index = read_small_str(sys_net.join(iface).join("ifindex"), &mut scratch)
+        .and_then(|s| s.trim().parse().ok());
+    let inspect = || is_counted_elsewhere(sys_net, iface);
+    match index {
+        Some(id) => classify(cache, iface, id, inspect),
+        None => inspect(),
     }
-    let skip = is_counted_elsewhere(sys_net, iface);
-    if cache.len() >= 256 {
-        cache.clear();
-    }
-    cache.insert(iface.to_string(), (ifidx, skip));
-    skip
 }
 
 pub(super) fn is_counted_elsewhere(sys_net: &Path, iface: &str) -> bool {
     let dev = sys_net.join(iface);
     let uevent = fs::read_to_string(dev.join("uevent")).unwrap_or_default();
     let has_devtype = |targets: &[&str]| uevent.lines().any(|row| targets.contains(&row));
-    let has_lower = fs::read_dir(&dev).is_ok_and(|mut dir| {
-        dir.any(|entry| entry.is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_")))
-    });
-    if has_devtype(STACKED_DEVTYPES) || has_lower {
-        return true;
-    }
-    if dev.join("device").exists() {
-        return false;
-    }
-    let kind = fs::read_to_string(dev.join("type")).unwrap_or_default();
-    dev.join("brport").exists()
-        || TUNNEL_IFACE_TYPES.contains(&kind.trim())
-        || has_devtype(TUNNEL_DEVTYPES)
+    has_devtype(STACKED_DEVTYPES)
+        || hw_parsers::children(&dev).any(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_"))
+        || (!dev.join("device").exists()
+            && (dev.join("brport").exists()
+                || has_devtype(TUNNEL_DEVTYPES)
+                || read_trim(dev.join("type")).is_some_and(|ty| TUNNEL_IFACE_TYPES.contains(&ty.as_str()))))
 }
 
 pub(super) fn iter_diskstats(content: &str) -> impl Iterator<Item = (&str, u64, u64)> {
@@ -369,21 +372,13 @@ pub(super) fn iter_diskstats(content: &str) -> impl Iterator<Item = (&str, u64, 
 pub(super) fn is_physical_disk(
     sys_block: &Path,
     dev_name: &str,
-    cache: &mut HashMap<String, bool>,
+    cache: &mut HashMap<String, ((), bool)>,
 ) -> bool {
-    if SKIP_BLOCK_PREFIXES.iter().any(|pfx| dev_name.starts_with(pfx)) {
-        return false;
-    }
-    if let Some(&hit) = cache.get(dev_name) {
-        return hit;
-    }
-    let dir = sys_block.join(dev_name);
-    let phys = !dir.join("partition").exists() && dir.join("device").exists();
-    if cache.len() >= 256 {
-        cache.clear();
-    }
-    cache.insert(dev_name.to_string(), phys);
-    phys
+    !SKIP_BLOCK_PREFIXES.iter().any(|pfx| dev_name.starts_with(pfx))
+        && classify(cache, dev_name, (), || {
+            let dir = sys_block.join(dev_name);
+            !dir.join("partition").exists() && dir.join("device").exists()
+        })
 }
 
 pub(super) fn scan_temp_sensors(sys_thermal: &Path, sys_hwmon: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -391,12 +386,9 @@ pub(super) fn scan_temp_sensors(sys_thermal: &Path, sys_hwmon: &Path) -> (Vec<Pa
     let mut scratch = [0u8; 64];
     for (root, prefix, label) in [(sys_thermal, "thermal_zone", "type"), (sys_hwmon, "hwmon", "name")] {
         let thermal = label == "type";
-        let Ok(entries) = fs::read_dir(root) else { continue };
-        for entry in entries.flatten() {
-            if !entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()) {
-                continue;
-            }
-            let dir = entry.path();
+        let sources = hw_parsers::children(root)
+            .filter(|e| e.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()));
+        for dir in sources.map(|e| e.path()) {
             let Some(raw) = read_small_str(dir.join(label), &mut scratch) else { continue };
             let name = raw.trim().to_ascii_lowercase();
             let cpu = if thermal {
@@ -415,8 +407,8 @@ pub(super) fn scan_temp_sensors(sys_thermal: &Path, sys_hwmon: &Path) -> (Vec<Pa
                 if input.exists() {
                     target.push(input);
                 }
-            } else if let Ok(files) = fs::read_dir(dir) {
-                let sensors = files.flatten().filter(|entry| {
+            } else {
+                let sensors = hw_parsers::children(&dir).filter(|entry| {
                     let file = entry.file_name();
                     let bytes = file.as_encoded_bytes();
                     bytes.starts_with(b"temp") && bytes.ends_with(b"_input")
@@ -433,17 +425,12 @@ pub(super) fn sample_temperature(primary: &[PathBuf], secondary: &[PathBuf]) -> 
 }
 
 fn peak_celsius(paths: &[PathBuf]) -> Option<f32> {
-    let mut peak: Option<f32> = None;
     let mut scratch = [0u8; 32];
-    for file in paths {
-        let Some(raw) = read_small_str(file, &mut scratch) else { continue };
-        let Ok(milli_c) = raw.trim().parse::<i64>() else { continue };
-        let deg = milli_c as f32 / 1000.0;
-        if (1.0..=150.0).contains(&deg) {
-            peak = Some(peak.map_or(deg, |best| best.max(deg)));
-        }
-    }
-    peak
+    paths.iter()
+        .filter_map(|file| read_small_str(file, &mut scratch)?.trim().parse::<i64>().ok())
+        .map(|milli| milli as f32 / 1000.0)
+        .filter(|reading| (1.0..=150.0).contains(reading))
+        .reduce(f32::max)
 }
 
 pub(super) fn parse_oom_kills(vmstat: &str) -> Option<u64> {

@@ -2,8 +2,9 @@
 //! telemetry. Compiled across Linux, macOS, Windows, and unit tests.
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -72,54 +73,45 @@ struct DockerContainerRow {
 
 /// Extracts and decodes an HTTP/1.1 `200` JSON body (handling both `Content-Length`
 /// and `Transfer-Encoding: chunked` responses emitted by Docker/Podman sockets).
-pub(super) fn decode_http_json_body(resp: &[u8]) -> Option<Vec<u8>> {
-    let (hdr_end, sep_len) = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| (p, 4usize))
-        .or_else(|| resp.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2usize)))?;
-
-    let header = std::str::from_utf8(resp.get(..hdr_end)?).ok()?;
-    let status_line = header.lines().next()?;
-    let code = status_line.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
-    if code != 200 {
-        return None;
-    }
-    let body = resp.get(hdr_end + sep_len..)?;
-    let chunked = header.lines().skip(1).any(|line| {
-        let Some((k, v)) = line.split_once(':') else { return false };
-        k.trim().eq_ignore_ascii_case("transfer-encoding")
-            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-    });
-    if chunked {
-        Some(decode_chunked(body))
-    } else {
-        Some(body.to_vec())
-    }
+pub(super) fn decode_http_json_body(resp: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let (head, payload) = [b"\r\n\r\n".as_slice(), b"\n\n"].into_iter().find_map(|sep| {
+        let pos = resp.windows(sep.len()).position(|part| part == sep)?;
+        Some((&resp[..pos], &resp[pos + sep.len()..]))
+    })?;
+    let mut lines = std::str::from_utf8(head).ok()?.lines();
+    let status = lines
+        .next()?
+        .split_ascii_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    (status == 200).then_some(())?;
+    let encoded = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("transfer-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
+    Some(match encoded {
+        false => Cow::Borrowed(payload),
+        true => Cow::Owned(decode_chunked(payload)),
+    })
 }
 
-fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    while !input.is_empty() {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else { break };
-        let hdr = std::str::from_utf8(&input[..crlf]).unwrap_or("");
-        let hex_len = hdr.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex_len, 16) else { break };
-        if len == 0 {
-            break;
-        }
-        let start = crlf + 2;
-        let avail = input.len().saturating_sub(start);
-        let take = len.min(avail);
-        if let Some(slice) = input.get(start..start + take) {
-            out.extend_from_slice(slice);
-        }
-        if avail < len + 2 {
-            break;
-        }
-        input = &input[start + len + 2..];
+fn decode_chunked(mut rest: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(rest.len());
+    // Keep partial data when the bounded socket read ends inside a chunk.
+    while let Some(end) = rest.windows(2).position(|pair| pair == b"\r\n") {
+        let size = std::str::from_utf8(&rest[..end])
+            .ok()
+            .and_then(|line| line.split(';').next())
+            .and_then(|hex| usize::from_str_radix(hex.trim(), 16).ok());
+        let Some(n) = size.filter(|&n| n > 0) else { break };
+        let body = &rest[end + 2..];
+        let (chunk, tail) = body.split_at(n.min(body.len()));
+        data.extend_from_slice(chunk);
+        rest = tail.get(2..).unwrap_or_default();
     }
-    out
+    data
 }
 
 /// Parses `/containers/json?all=1` into `(running_count, total_count, sorted_top_32)`.
@@ -127,255 +119,214 @@ pub(super) fn parse_containers_json(json_bytes: &[u8]) -> Option<(u64, u64, Vec<
     let rows: Vec<DockerContainerRow> = serde_json::from_slice(json_bytes).ok()?;
     let total = rows.len() as u64;
     let mut running = 0u64;
-    let mut parsed = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        let state = row.state.trim().to_ascii_lowercase();
-        if state == "running" {
-            running = running.saturating_add(1);
-        }
-        let name = row
-            .names
-            .iter()
-            .find_map(|n| {
-                let stripped = n.trim().trim_start_matches('/');
-                (!stripped.is_empty()).then(|| stripped.to_owned())
+    let mut parsed: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let state = row.state.trim().to_ascii_lowercase();
+            running += u64::from(state == "running");
+            let name = row
+                .names
+                .iter()
+                .map(|name| name.trim().trim_start_matches('/'))
+                .find(|name| !name.is_empty())
+                .map_or_else(|| row.id.chars().take(12).collect(), str::to_owned);
+            (!name.is_empty()).then(|| RawContainer {
+                id: row.id,
+                name,
+                image: row.image,
+                state: if state.is_empty() { "unknown".into() } else { state },
+                status: row.status,
             })
-            .unwrap_or_else(|| row.id.chars().take(12).collect());
-        if name.is_empty() {
-            continue;
-        }
-        parsed.push(RawContainer {
-            id: row.id,
-            name,
-            image: row.image,
-            state: if state.is_empty() { "unknown".into() } else { state },
-            status: row.status,
-        });
-    }
+        })
+        .collect();
 
     parsed.sort_by(|a, b| a.name.cmp(&b.name));
     parsed.truncate(MAX_CONTAINERS);
     Some((running, total, parsed))
 }
 
-/// Scans AMD (`0x1002`) and Intel (`0x8086`) DRM cards under `sys_drm` (`/sys/class/drm`).
-/// Skips connector directories (`card0-DP-1`), NVIDIA cards (`0x10de`, handled via NVML),
-/// and virtual/headless framebuffers (`virtio_gpu`, `simpledrm`, `ast`, `bochs`) that
-/// expose neither busy-percent nor VRAM telemetry.
-pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
-    let Ok(entries) = fs::read_dir(sys_drm) else {
-        return Vec::new();
-    };
-    let mut cards: Vec<(String, std::path::PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let fname = e.file_name().into_string().ok()?;
-            let suffix = fname.strip_prefix("card")?;
-            (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| (fname, e.path().join("device")))
-        })
-        .collect();
-    cards.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    for (card_name, dev_dir) in cards {
-        if out.len() >= MAX_GPUS {
-            break;
-        }
-        let vendor = read_trimmed(dev_dir.join("vendor")).unwrap_or_default().to_ascii_lowercase();
-        let vendor_label = match vendor.as_str() {
-            "0x1002" => "AMD GPU",
-            "0x8086" => "Intel GPU",
-            _ => continue,
-        };
-
-        let busy = read_u64(&dev_dir.join("gpu_busy_percent"))
-            .or_else(|| read_u64(&dev_dir.join("gt/gt0/rps_act_freq_mhz")).and_then(|act| {
-                let max = read_u64(&dev_dir.join("gt/gt0/rps_max_freq_mhz")).filter(|&m| m > 0)?;
-                Some((act.saturating_mul(100) / max).min(100))
-            }));
-        let vram_used = read_u64(&dev_dir.join("mem_info_vram_used")).unwrap_or(0);
-        let vram_total = read_u64(&dev_dir.join("mem_info_vram_total")).unwrap_or(0);
-
-        if busy.is_none() && vram_total == 0 {
-            continue;
-        }
-
-        let name = read_trimmed(dev_dir.join("product_name"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{vendor_label} ({card_name})"));
-        let (temp, power_w) = scan_hwmon_temp_and_power(&dev_dir.join("hwmon"));
-
-        out.push(GpuInfo {
-            name,
-            util: round2_f64((busy.unwrap_or(0) as f64).clamp(0.0, 100.0)),
-            mem_used: vram_used.min(vram_total),
-            mem_total: vram_total,
-            temp,
-            power_w,
-        });
-    }
-    out
+pub(super) fn children(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(root).into_iter().flatten().filter_map(Result::ok)
 }
 
-fn scan_hwmon_temp_and_power(hwmon_root: &Path) -> (Option<f64>, Option<f64>) {
-    let Ok(entries) = fs::read_dir(hwmon_root) else {
-        return (None, None);
-    };
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Sort names before reading attributes; only successful readings count towards the cap.
+pub(super) fn devices<T>(
+    root: &Path,
+    accept: impl Fn(&str) -> bool,
+    limit: usize,
+    mut read: impl FnMut(String, PathBuf) -> Option<T>,
+) -> Vec<T> {
+    let mut names: Vec<_> = children(root)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| accept(name))
+        .collect();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let path = root.join(&name);
+            read(name, path)
+        })
+        .take(limit)
+        .collect()
+}
+
+// Connectors, NVML devices, and headless cards without metrics are not DRM samples.
+pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
+    devices(
+        sys_drm,
+        |s| numbered(s, "card"),
+        MAX_GPUS,
+        |card, path| {
+            let dev = path.join("device");
+            let label = match read_trimmed(dev.join("vendor"))?.to_ascii_lowercase().as_str() {
+                "0x1002" => "AMD GPU",
+                "0x8086" => "Intel GPU",
+                _ => return None,
+            };
+            let counter = |key: &str| read_u64(&dev.join(key));
+            let busy = counter("gpu_busy_percent").or_else(|| {
+                let act = counter("gt/gt0/rps_act_freq_mhz")?;
+                let max = counter("gt/gt0/rps_max_freq_mhz")?;
+                act.saturating_mul(100).checked_div(max)
+            });
+            let total = counter("mem_info_vram_total").unwrap_or_default();
+            (busy.is_some() || total > 0).then_some(())?;
+            let name = read_trimmed(dev.join("product_name"))
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| format!("{label} ({card})"));
+            let sensors = scan_hwmon_temp_and_power(&dev.join("hwmon"));
+            Some(gpu_sample(
+                name,
+                busy.unwrap_or_default() as f64,
+                counter("mem_info_vram_used").unwrap_or_default(),
+                total,
+                sensors,
+            ))
+        },
+    )
+}
+
+fn gpu_sample(
+    name: String,
+    usage: f64,
+    used: u64,
+    total: u64,
+    (temp, power_w): (Option<f64>, Option<f64>),
+) -> GpuInfo {
+    GpuInfo {
+        name,
+        util: round2_f64(usage.clamp(0.0, 100.0)),
+        mem_used: used.min(total),
+        mem_total: total,
+        temp,
+        power_w,
+    }
+}
+
+fn celsius(c: f64) -> Option<f64> {
+    (1.0..=150.0).contains(&c).then(|| round2_f64(c))
+}
+
+fn watts(w: f64) -> Option<f64> {
+    (0.1..=2000.0).contains(&w).then(|| round2_f64(w))
+}
+
+fn temperature(dir: &Path) -> Option<f64> {
+    celsius(read_i64(&dir.join("temp1_input"))? as f64 / 1000.0)
+}
+
+fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
     let mut temp = None;
-    let mut power_w = None;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if temp.is_none() {
-            if let Some(milli) = read_i64(&dir.join("temp1_input")) {
-                let c = milli as f64 / 1000.0;
-                if (1.0..=150.0).contains(&c) {
-                    temp = Some(round2_f64(c));
-                }
-            }
-        }
-        if power_w.is_none() {
-            let micro_w = read_u64(&dir.join("power1_average"))
-                .or_else(|| read_u64(&dir.join("power1_input")));
-            if let Some(uw) = micro_w.filter(|&v| v > 0) {
-                let w = uw as f64 / 1_000_000.0;
-                if (0.1..=2000.0).contains(&w) {
-                    power_w = Some(round2_f64(w));
-                }
-            }
+    let mut power = None;
+    for dir in children(root).map(|sensor| sensor.path()) {
+        temp = temp.or_else(|| temperature(&dir));
+        power = power.or_else(|| {
+            let raw =
+                read_u64(&dir.join("power1_average")).or_else(|| read_u64(&dir.join("power1_input")))?;
+            watts(raw as f64 / 1_000_000.0)
+        });
+        if temp.is_some() && power.is_some() {
+            break;
         }
     }
-    (temp, power_w)
+    (temp, power)
 }
 
 /// Parses `Model:` line from `/proc/driver/nvidia/gpus/*/information`.
 pub(super) fn parse_nvidia_proc_info(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Model:") {
-            let model = rest.trim();
-            if !model.is_empty() {
-                return Some(model.to_owned());
-            }
-        }
-    }
-    None
+    text.lines()
+        .filter_map(|row| row.strip_prefix("Model:"))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 /// Parses `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`.
 pub(super) fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuInfo> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if out.len() >= MAX_GPUS {
-            break;
-        }
-        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-        if cols.len() < 4 || cols[0].is_empty() {
-            continue;
-        }
-        let util = cols[1].parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
-        // `nvidia-smi` reports MiB when `nounits` is specified.
-        let mem_used = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(1024 * 1024);
-        let mem_total = cols[3].parse::<u64>().unwrap_or(0).saturating_mul(1024 * 1024);
-        let temp = cols
-            .get(4)
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|&c| (1.0..=150.0).contains(&c))
-            .map(round2_f64);
-        let power_w = cols
-            .get(5)
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|&w| (0.1..=2000.0).contains(&w))
-            .map(round2_f64);
-
-        out.push(GpuInfo {
-            name: cols[0].to_owned(),
-            util: round2_f64(util),
-            mem_used: mem_used.min(mem_total),
-            mem_total,
-            temp,
-            power_w,
-        });
-    }
-    out
+    let mib = |field: &str| {
+        field
+            .parse::<u64>()
+            .unwrap_or_default()
+            .saturating_mul(1024 * 1024)
+    };
+    text.lines()
+        .filter_map(|row| {
+            let mut fields = row.split(',').map(str::trim);
+            let name = fields.next().filter(|name| !name.is_empty())?;
+            let usage = fields.next()?.parse().unwrap_or_default();
+            let used = mib(fields.next()?);
+            let total = mib(fields.next()?);
+            let mut reading = || fields.next()?.parse::<f64>().ok();
+            let sensors = (reading().and_then(celsius), reading().and_then(watts));
+            Some(gpu_sample(name.to_owned(), usage, used, total, sensors))
+        })
+        .take(MAX_GPUS)
+        .collect()
 }
 
 /// Non-blocking unprivileged NVMe health/model/temp scan via `/sys/class/nvme`.
 pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
-    let Ok(entries) = fs::read_dir(sys_nvme) else {
-        return Vec::new();
-    };
-    let mut ctrls: Vec<(String, std::path::PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            name.starts_with("nvme").then_some((name, e.path()))
-        })
-        .collect();
-    ctrls.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    for (ctrl_name, ctrl_dir) in ctrls {
-        if out.len() >= MAX_SMART_DISKS {
-            break;
-        }
-        let Some(model) = read_trimmed(ctrl_dir.join("model")).filter(|m| !m.is_empty()) else {
-            continue;
-        };
-        let state = read_trimmed(ctrl_dir.join("state")).unwrap_or_else(|| "live".into());
-        let health = match state.as_str() {
-            "live" => "ok",
-            "dead" | "deleting" => "crit",
-            _ => "warn",
-        };
-        let device = find_nvme_namespace(&ctrl_dir, &ctrl_name).unwrap_or(ctrl_name);
-        let temp = find_nvme_temp(&ctrl_dir);
-
-        out.push(SmartInfo {
-            device,
-            model,
-            health: health.into(),
-            temp,
-            wear_pct: None,
-            power_hours: None,
-        });
-    }
-    out
-}
-
-fn find_nvme_namespace(ctrl_dir: &Path, ctrl_name: &str) -> Option<String> {
-    let prefix = format!("{ctrl_name}n");
-    let entries = fs::read_dir(ctrl_dir).ok()?;
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().into_string().ok()?;
-            let rest = n.strip_prefix(&prefix)?;
-            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(n)
-        })
-        .collect();
-    names.sort();
-    names.into_iter().next()
-}
-
-fn find_nvme_temp(ctrl_dir: &Path) -> Option<f64> {
-    // Depending on kernel version, hwmon lives either at `nvme0/hwmon/hwmonX` or `nvme0/hwmonX`.
-    if let (Some(t), _) = scan_hwmon_temp_and_power(&ctrl_dir.join("hwmon")) {
-        return Some(t);
-    }
-    let entries = fs::read_dir(ctrl_dir).ok()?;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        if fname.as_encoded_bytes().starts_with(b"hwmon") {
-            if let Some(milli) = read_i64(&entry.path().join("temp1_input")) {
-                let c = milli as f64 / 1000.0;
-                if (1.0..=150.0).contains(&c) {
-                    return Some(round2_f64(c));
-                }
-            }
-        }
-    }
-    None
+    devices(
+        sys_nvme,
+        |s| s.starts_with("nvme"),
+        MAX_SMART_DISKS,
+        |name, dir| {
+            let model = read_trimmed(dir.join("model")).filter(|value| !value.is_empty())?;
+            let health = match read_trimmed(dir.join("state")).as_deref() {
+                None | Some("live") => "ok",
+                Some("dead" | "deleting") => "crit",
+                _ => "warn",
+            };
+            let prefix = format!("{name}n");
+            let device = children(&dir)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|candidate| numbered(candidate, &prefix))
+                .min()
+                .unwrap_or(name);
+            // Depending on the kernel, hwmonX is nested or directly below the controller.
+            let temp = children(&dir.join("hwmon"))
+                .find_map(|entry| temperature(&entry.path()))
+                .or_else(|| {
+                    children(&dir)
+                        .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"hwmon"))
+                        .find_map(|entry| temperature(&entry.path()))
+                });
+            Some(SmartInfo {
+                device,
+                model,
+                health: health.into(),
+                temp,
+                wear_pct: None,
+                power_hours: None,
+            })
+        },
+    )
 }
 
 #[derive(Deserialize)]
