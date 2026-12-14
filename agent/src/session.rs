@@ -51,9 +51,8 @@ struct HubCapabilities {
 struct InitialHello<'a> {
     #[serde(flatten)]
     facts: &'a Facts,
-    mem_total: u64,
-    swap_total: u64,
-    disk_total: u64,
+    #[serde(flatten)]
+    capacities: collect::Capacities,
 }
 
 #[derive(Clone)]
@@ -350,12 +349,7 @@ async fn run_single_session(
     let caps = tokio::task::spawn_blocking(move || col.lock().unwrap_or_else(|e| e.into_inner()).capacities())
         .await
         .context("capacity collection failed")?;
-    let hello = InitialHello {
-        facts: &facts,
-        mem_total: caps[0].1,
-        swap_total: caps[1].1,
-        disk_total: caps[2].1,
-    };
+    let hello = InitialHello { facts: &facts, capacities: caps };
     send_bounded(&mut ws, encode_rpc("hello", &hello, use_cbor)?, silence_budget(last_frame)).await?;
 
     svc.ops_verifier.mark_connected();
@@ -781,4 +775,20 @@ pub fn sync_ping_workers(
         });
         active.push((task, ctx.reply_method, handle));
     }
+}
+
+
+#[test]
+fn initial_hello_keeps_flat_capacity_fields_in_both_formats() -> Result<()> {
+    let facts = Facts { hostname: "edge".into(), ..Facts::default() };
+    let capacities = collect::Capacities { mem_total: 13, swap_total: 2, disk_total: 55 };
+    let hello = InitialHello { facts: &facts, capacities };
+    let json = serde_json::to_value(&hello)?;
+    assert_eq!(json["hostname"], "edge");
+    assert_eq!(json["mem_total"], 13);
+    assert_eq!(json["swap_total"], 2);
+    assert_eq!(json["disk_total"], 55);
+    assert!(json.get("capacities").is_none());
+    assert_eq!(cbor_wire::decode(&cbor_wire::encode(&json)?)?, json);
+    Ok(())
 }

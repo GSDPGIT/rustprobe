@@ -9,8 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::hw_parsers::{
@@ -19,6 +18,7 @@ use super::hw_parsers::{
     scan_nvme_sysfs_in, MAX_GPUS, MAX_SMART_DISKS,
 };
 use super::linux::{read_into, read_small_str, read_trim};
+use super::refresh::{run_cmd_bounded, Background, Refresh};
 use super::{round2_f64, ContainerInfo, GpuInfo, SmartInfo};
 
 const CONTAINER_TTL: Duration = Duration::from_secs(10);
@@ -31,141 +31,60 @@ const SOCKET_CANDIDATES: &[&str] = &[
     "/run/podman/podman.sock",
 ];
 
-type ExtSample = (Option<u64>, Option<u64>, Vec<ContainerInfo>, Vec<GpuInfo>, Vec<SmartInfo>);
-
 #[derive(Default, Clone)]
-struct ExtSnapshot {
-    containers_running: Option<u64>,
-    containers_total: Option<u64>,
-    containers: Vec<ContainerInfo>,
-    gpus: Vec<GpuInfo>,
-    smart: Vec<SmartInfo>,
+pub(super) struct ExtSnapshot {
+    pub containers_running: Option<u64>,
+    pub containers_total: Option<u64>,
+    pub containers: Vec<ContainerInfo>,
+    pub gpus: Vec<GpuInfo>,
+    pub smart: Vec<SmartInfo>,
 }
 
-pub(super) struct ExtCollector {
-    snapshot: Arc<Mutex<ExtSnapshot>>,
+pub(super) fn collect_in_background(host_cores: u32) -> Background<ExtSnapshot> {
+    let mut sampler = LinuxExtSampler {
+        max_cpu_pct: f64::from(host_cores.max(1)) * 100.0,
+        buf: String::with_capacity(4096),
+        ..Default::default()
+    };
+    Background::start("linux-hw", GPU_TTL, move |now| sampler.poll(now))
 }
 
-impl ExtCollector {
-    pub(super) fn new(host_cores: u32) -> Self {
-        let snapshot = Arc::new(Mutex::new(ExtSnapshot::default()));
-        let sink = Arc::downgrade(&snapshot);
-        if let Err(err) = std::thread::Builder::new()
-            .name("linux-hw".into())
-            .spawn(move || ext_worker(host_cores, sink))
-        {
-            eprintln!("cannot start Linux hardware worker: {err}");
-        }
-        Self { snapshot }
-    }
-
-    pub(super) fn sample(&mut self, _now: Instant) -> ExtSample {
-        let Ok(g) = self.snapshot.lock() else {
-            return (None, None, Vec::new(), Vec::new(), Vec::new());
-        };
-        (
-            g.containers_running,
-            g.containers_total,
-            g.containers.clone(),
-            g.gpus.clone(),
-            g.smart.clone(),
-        )
-    }
-}
-
-fn ext_worker(host_cores: u32, sink: Weak<Mutex<ExtSnapshot>>) {
-    let mut sampler = LinuxExtSampler::new(host_cores);
-    while sink.strong_count() > 0 {
-        let snap = sampler.poll(Instant::now());
-        let Some(shared) = sink.upgrade() else {
-            return;
-        };
-        if let Ok(mut state) = shared.lock() {
-            *state = snap;
-        }
-        drop(shared);
-        for _ in 0..10 {
-            if sink.strong_count() == 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-}
-
+#[derive(Default)]
 struct LinuxExtSampler {
     max_cpu_pct: f64,
-    last_containers_at: Option<Instant>,
-    containers_running: Option<u64>,
-    containers_total: Option<u64>,
-    containers: Vec<ContainerInfo>,
+    snapshot: ExtSnapshot,
+    containers: Refresh,
+    smart: Refresh,
     prev_cgroup_cpu: HashMap<String, (u64, Instant)>,
     cgroup_dir_cache: HashMap<String, Option<PathBuf>>,
-    last_gpu_at: Option<Instant>,
-    gpus: Vec<GpuInfo>,
-    last_smart_at: Option<Instant>,
-    smart: Vec<SmartInfo>,
     buf: String,
 }
 
 impl LinuxExtSampler {
-    fn new(host_cores: u32) -> Self {
-        Self {
-            max_cpu_pct: f64::from(host_cores.max(1)) * 100.0,
-            last_containers_at: None,
-            containers_running: None,
-            containers_total: None,
-            containers: Vec::new(),
-            prev_cgroup_cpu: HashMap::new(),
-            cgroup_dir_cache: HashMap::new(),
-            last_gpu_at: None,
-            gpus: Vec::new(),
-            last_smart_at: None,
-            smart: Vec::new(),
-            buf: String::with_capacity(4096),
-        }
-    }
-
     fn poll(&mut self, now: Instant) -> ExtSnapshot {
-        if self.last_containers_at.is_none_or(|t| now.saturating_duration_since(t) >= CONTAINER_TTL) {
+        if self.containers.due(now, CONTAINER_TTL) {
             self.refresh_containers(now);
-            self.last_containers_at = Some(now);
         }
-        if self.last_gpu_at.is_none_or(|t| now.saturating_duration_since(t) >= GPU_TTL) {
-            self.gpus = collect_linux_gpus();
-            self.last_gpu_at = Some(now);
+        self.snapshot.gpus = collect_linux_gpus();
+        if self.smart.due(now, SMART_TTL) {
+            self.snapshot.smart = collect_linux_smart();
         }
-        if self.last_smart_at.is_none_or(|t| now.saturating_duration_since(t) >= SMART_TTL) {
-            self.smart = collect_linux_smart();
-            self.last_smart_at = Some(now);
-        }
-        ExtSnapshot {
-            containers_running: self.containers_running,
-            containers_total: self.containers_total,
-            containers: self.containers.clone(),
-            gpus: self.gpus.clone(),
-            smart: self.smart.clone(),
-        }
+        self.snapshot.clone()
     }
 
     fn refresh_containers(&mut self, now: Instant) {
-        let Some(resp) = query_container_socket() else {
-            self.containers_running = None;
-            self.containers_total = None;
-            self.containers.clear();
+        let response = query_container_socket();
+        if response.is_none() {
             self.prev_cgroup_cpu.clear();
-            return;
-        };
-        let Some(json_body) = decode_http_json_body(&resp) else {
-            self.containers_running = None;
-            self.containers_total = None;
-            self.containers.clear();
-            return;
-        };
-        let Some((running, total, raw_list)) = parse_containers_json(&json_body) else {
-            self.containers_running = None;
-            self.containers_total = None;
-            self.containers.clear();
+        }
+        let listing = response.as_deref()
+            .and_then(decode_http_json_body)
+            .as_deref()
+            .and_then(parse_containers_json);
+        let Some((running, total, raw_list)) = listing else {
+            self.snapshot.containers_running = None;
+            self.snapshot.containers_total = None;
+            self.snapshot.containers.clear();
             return;
         };
 
@@ -196,9 +115,9 @@ impl LinuxExtSampler {
             self.cgroup_dir_cache.clear();
         }
 
-        self.containers_running = Some(running);
-        self.containers_total = Some(total);
-        self.containers = out;
+        self.snapshot.containers_running = Some(running);
+        self.snapshot.containers_total = Some(total);
+        self.snapshot.containers = out;
     }
 
     fn read_container_cgroup_metrics(&mut self, id: &str, now: Instant) -> (f64, u64) {
@@ -218,11 +137,7 @@ impl LinuxExtSampler {
         // Memory: cgroup v2 `memory.current` minus reclaimable file cache, or v1 `memory.usage_in_bytes`.
         let mem = if let Some(cur_str) = read_small_str(dir.join("memory.current"), &mut small) {
             let cur = cur_str.trim().parse::<u64>().unwrap_or(0);
-            let reclaim = if read_into(dir.join("memory.stat"), &mut self.buf) {
-                parse_cgroup_mem_stat(&self.buf)
-            } else {
-                0
-            };
+            let reclaim = read_into(dir.join("memory.stat"), &mut self.buf).map_or(0, parse_cgroup_mem_stat);
             cur.saturating_sub(reclaim)
         } else if let Some(v1_str) = read_small_str(dir.join("memory.usage_in_bytes"), &mut small) {
             v1_str.trim().parse::<u64>().unwrap_or(0)
@@ -231,13 +146,9 @@ impl LinuxExtSampler {
         };
 
         // CPU%: delta `usage_usec` over wall-clock elapsed microseconds.
-        let usec_now = if read_into(dir.join("cpu.stat"), &mut self.buf) {
-            parse_cgroup_cpu_usec(&self.buf)
-        } else if let Some(v1_cpu) = read_small_str(dir.join("cpuacct.usage"), &mut small) {
-            parse_cgroup_cpu_usec(v1_cpu)
-        } else {
-            None
-        };
+        let usec_now = read_into(dir.join("cpu.stat"), &mut self.buf)
+            .or_else(|| read_small_str(dir.join("cpuacct.usage"), &mut small))
+            .and_then(parse_cgroup_cpu_usec);
 
         let cpu = match usec_now {
             Some(cur_u) => {
@@ -603,43 +514,4 @@ fn candidate_smart_block_devices() -> Vec<String> {
     devs.sort();
     devs.truncate(MAX_SMART_DISKS);
     devs
-}
-
-/// Spawns a read-only diagnostic tool (`smartctl` / `nvidia-smi`), drains stdout on a helper
-/// thread to prevent OS pipe-buffer deadlocks, and kills the child if `deadline` elapses.
-fn run_cmd_bounded(program: &str, args: &[&str], deadline: Duration) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut data = Vec::with_capacity(4096);
-        let _ = (&mut stdout).take(128 * 1024).read_to_end(&mut data);
-        data
-    });
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok().filter(|b| !b.is_empty()),
-            Ok(None) => {
-                if started.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
 }

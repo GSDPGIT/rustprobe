@@ -10,8 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::linux_ext::ExtCollector;
-use super::{skip_iface, Facts, HostInfo, Ifaces, Metrics, NetRateTracker};
+use super::linux_ext::{collect_in_background, ExtSnapshot};
+use super::refresh::Background;
+use super::{skip_iface, Capacities, Facts, Ifaces, Storage, Metrics, NetRateTracker};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -24,7 +25,7 @@ use sysfs::{
     locate_cgroup_dir, parse_cgroup_cpu_quota, parse_meminfo, parse_oom_kills,
     parse_zfs_arc_shrinkable, read_cpu_counters, read_cpu_model_and_cores, read_loadavg,
     read_os_pretty_name, read_socket_totals, read_uptime_secs, resolve_virtualization,
-    sample_temperature, scan_temp_sensors, CpuCounters, MemSnapshot, READ_BUF_CAP, SYS_BLOCK,
+    sample_temperature, scan_temp_sensors, CpuCounters, READ_BUF_CAP, SYS_BLOCK,
     SYS_BTRFS, SYS_HWMON, SYS_NET, SYS_THERMAL,
 };
 
@@ -61,7 +62,7 @@ struct DiskIoState {
 pub struct Collector {
     ifaces: Ifaces,
     boot_uuid: String,
-    host: HostInfo,
+    host: Facts,
     in_container: bool,
     temp_primary: Vec<PathBuf>,
     temp_secondary: Vec<PathBuf>,
@@ -73,7 +74,7 @@ pub struct Collector {
     disk_stamp: u64,
     disk_history: HashMap<String, DiskIoState>,
     phys_disk_cache: HashMap<String, bool>,
-    ext: ExtCollector,
+    ext: Background<ExtSnapshot>,
 }
 
 impl Collector {
@@ -83,11 +84,7 @@ impl Collector {
         let os_label = read_os_pretty_name();
         let kernel_release =
             read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_string());
-        let mounts_slice = if read_into("/proc/self/mounts", &mut scratch) {
-            scratch.as_str()
-        } else {
-            ""
-        };
+        let mounts_slice = read_into("/proc/self/mounts", &mut scratch).unwrap_or_default();
         let container_kind = detect_container(Path::new("/"), mounts_slice);
         let in_container = container_kind.is_some();
         let virt_label = resolve_virtualization(container_kind, &kernel_release);
@@ -95,8 +92,8 @@ impl Collector {
         let (cpu_model, raw_cores) = read_cpu_model_and_cores(&mut scratch);
         let mut cpu_cores = raw_cores;
         if let Some(cg_dir) = in_container.then(locate_cgroup_dir).flatten() {
-            if read_into(cg_dir.join("cpu.max"), &mut scratch) {
-                cpu_cores = parse_cgroup_cpu_quota(&scratch, cpu_cores);
+            if let Some(limit) = read_into(cg_dir.join("cpu.max"), &mut scratch) {
+                cpu_cores = parse_cgroup_cpu_quota(limit, cpu_cores);
             }
         }
         let (temp_primary, temp_secondary) =
@@ -106,13 +103,7 @@ impl Collector {
         Self {
             ifaces,
             boot_uuid,
-            host: HostInfo {
-                os: os_label,
-                kernel: kernel_release,
-                virt: virt_label,
-                cpu_name: cpu_model,
-                cpu_cores,
-            },
+            host: Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores),
             in_container,
             temp_primary,
             temp_secondary,
@@ -124,7 +115,7 @@ impl Collector {
             disk_stamp: 0,
             disk_history: HashMap::new(),
             phys_disk_cache: HashMap::new(),
-            ext: ExtCollector::new(raw_cores),
+            ext: collect_in_background(raw_cores),
         }
     }
 
@@ -137,30 +128,41 @@ impl Collector {
             .collect()
     }
 
-    pub fn capacities(&self) -> [(&'static str, u64); 3] {
-        let mem_raw = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let mem = parse_meminfo(&mem_raw);
-        let zfs_arc = if self.in_container {
+    pub fn capacities(&mut self) -> Capacities {
+        self.storage().capacities()
+    }
+
+    fn storage(&mut self) -> Storage {
+        let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
+        let arc = if self.in_container {
             0
         } else {
-            fs::read_to_string("/proc/spl/kstat/zfs/arcstats")
-                .map_or(0, |raw| parse_zfs_arc_shrinkable(&raw))
+            read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch).map_or(0, parse_zfs_arc_shrinkable)
         };
-        let (mut mem_total, _, _) = compute_mem_stats(&mem, zfs_arc);
-        if let Some(cg_dir) = self.in_container.then(locate_cgroup_dir).flatten() {
-            let max_raw = fs::read_to_string(cg_dir.join("memory.max")).unwrap_or_default();
-            let cur_raw = fs::read_to_string(cg_dir.join("memory.current")).unwrap_or_default();
-            let stat_raw = fs::read_to_string(cg_dir.join("memory.stat")).unwrap_or_default();
-            mem_total = apply_cgroup_memory((mem_total, 0, 0), &max_raw, &cur_raw, &stat_raw).0;
+        let host = compute_mem_stats(&mem, arc);
+        let (total, used, cache) = match self.in_container.then(locate_cgroup_dir).flatten() {
+            Some(dir) => {
+                let mut max = [0; 64];
+                let mut cur = [0; 64];
+                let limit = read_small_str(dir.join("memory.max"), &mut max).unwrap_or_default();
+                let current = read_small_str(dir.join("memory.current"), &mut cur).unwrap_or_default();
+                let stat = read_into(dir.join("memory.stat"), &mut self.scratch).unwrap_or_default();
+                apply_cgroup_memory(host, limit, current, stat)
+            }
+            None => host,
+        };
+        let disks = read_into("/proc/self/mounts", &mut self.scratch)
+            .map(|mounts| scan_disks(mounts, Path::new(SYS_BTRFS)))
+            .unwrap_or_default();
+        Storage {
+            memory: (total, used, (total > 0).then_some(cache)),
+            swap: compute_swap_stats(&mem),
+            disks,
         }
-        let swap_total = compute_swap_stats(&mem).0;
-        let mounts_raw = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-        let (disk_total, _, _) = scan_disks(&mounts_raw, Path::new(SYS_BTRFS));
-        [("mem_total", mem_total), ("swap_total", swap_total), ("disk_total", disk_total)]
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.facts(
+        self.host.current(
             collect_host_addresses(),
             read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string()),
         )
@@ -169,49 +171,13 @@ impl Collector {
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
 
-        let mem = if read_into("/proc/meminfo", &mut self.scratch) {
-            parse_meminfo(&self.scratch)
-        } else {
-            MemSnapshot::default()
-        };
-        let zfs_arc =
-            if !self.in_container && read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch) {
-                parse_zfs_arc_shrinkable(&self.scratch)
-            } else {
-                0
-            };
-        let (mut mem_total, mut mem_used, mut cached_bytes) = compute_mem_stats(&mem, zfs_arc);
-        if let Some(cg_dir) = self.in_container.then(locate_cgroup_dir).flatten() {
-            let mut max_buf = [0u8; 64];
-            let mut cur_buf = [0u8; 64];
-            let max_raw = read_small_str(cg_dir.join("memory.max"), &mut max_buf).unwrap_or("");
-            let cur_raw = read_small_str(cg_dir.join("memory.current"), &mut cur_buf).unwrap_or("");
-            let stat_raw = if read_into(cg_dir.join("memory.stat"), &mut self.scratch) {
-                self.scratch.as_str()
-            } else {
-                ""
-            };
-            (mem_total, mem_used, cached_bytes) =
-                apply_cgroup_memory((mem_total, mem_used, cached_bytes), max_raw, cur_raw, stat_raw);
-        }
-        let memory = (mem_total, mem_used, (mem_total > 0).then_some(cached_bytes));
-        let swap = compute_swap_stats(&mem);
-
-        let disks = if read_into("/proc/self/mounts", &mut self.scratch) {
-            scan_disks(&self.scratch, Path::new(SYS_BTRFS))
-        } else {
-            (0, 0, Vec::new())
-        };
+        let storage = self.storage();
         let (disk_read, disk_write) = self.sample_disk_io(now);
         let network = self.sample_network(now);
         let sockets = read_socket_totals();
         let (cpu, cpu_iowait, cpu_steal) = self.sample_cpu();
-        let (containers_running, containers_total, containers, gpus, smart) = self.ext.sample(now);
-        let oom_kills = if read_into("/proc/vmstat", &mut self.scratch) {
-            parse_oom_kills(&self.scratch)
-        } else {
-            None
-        };
+        let ExtSnapshot { containers_running, containers_total, containers, gpus, smart } = self.ext.read();
+        let oom_kills = read_into("/proc/vmstat", &mut self.scratch).and_then(parse_oom_kills);
 
         Metrics {
             uptime: read_uptime_secs(),
@@ -229,16 +195,16 @@ impl Collector {
             gpus,
             smart,
             oom_kills,
-            ..Metrics::from_host(&self.ifaces, memory, swap, disks, network, sockets)
+            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
         }
     }
 
     fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {
-        if !read_into("/proc/net/dev", &mut self.scratch) {
+        let Some(table) = read_into("/proc/net/dev", &mut self.scratch) else {
             return self.net_rates.report::<&str>(&self.boot_uuid, None, now);
-        }
+        };
         let sys_net = Path::new(SYS_NET);
-        let active: Vec<(&str, u64, u64)> = iter_net_dev(&self.scratch)
+        let active: Vec<(&str, u64, u64)> = iter_net_dev(table)
             .filter(|(iface, ..)| {
                 self.ifaces.includes_linux_cached(sys_net, iface, &mut self.iface_skip_cache)
             })
@@ -259,16 +225,15 @@ impl Collector {
     }
 
     fn sample_disk_io(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
-        if !read_into("/proc/diskstats", &mut self.scratch) {
+        let Some(table) = read_into("/proc/diskstats", &mut self.scratch) else {
             return (None, None);
-        }
-        let raw_stats = std::mem::take(&mut self.scratch);
+        };
         let sys_block = Path::new(SYS_BLOCK);
         self.disk_stamp = self.disk_stamp.wrapping_add(1);
         let stamp = self.disk_stamp;
         let (mut seen, mut rd_delta, mut wr_delta) = (0usize, 0u64, 0u64);
 
-        for (dev, rd, wr) in iter_diskstats(&raw_stats) {
+        for (dev, rd, wr) in iter_diskstats(table) {
             if !is_physical_disk(sys_block, dev, &mut self.phys_disk_cache) {
                 continue;
             }
@@ -289,28 +254,17 @@ impl Collector {
         if self.disk_history.len() > seen {
             self.disk_history.retain(|_, st| st.stamp == stamp);
         }
-        self.scratch = raw_stats;
 
         if seen == 0 {
             self.prev_disk_at = None;
             return (None, None);
         }
-        let result = match self.prev_disk_at {
-            Some(prev_t) => {
-                let secs = now.saturating_duration_since(prev_t).as_secs_f64();
-                if secs <= 0.0 {
-                    (Some(0), Some(0))
-                } else {
-                    (
-                        Some((rd_delta.saturating_mul(512) as f64 / secs) as u64),
-                        Some((wr_delta.saturating_mul(512) as f64 / secs) as u64),
-                    )
-                }
-            }
-            None => (Some(0), Some(0)),
+        let elapsed = self.prev_disk_at.replace(now)
+            .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f64());
+        let bytes_per_sec = |sectors: u64| {
+            if elapsed > 0.0 { (sectors.saturating_mul(512) as f64 / elapsed) as u64 } else { 0 }
         };
-        self.prev_disk_at = Some(now);
-        result
+        (Some(bytes_per_sec(rd_delta)), Some(bytes_per_sec(wr_delta)))
     }
 }
 
@@ -324,7 +278,7 @@ mod tests {
     use super::arm_cpus::decode_arm_cpu;
     use super::mounts::{list_real_mountpoints, scan_disks_with, sum_mount_usage, VolumeStat};
     use super::sysfs::{
-        count_socket_table, is_reportable_addr, parse_cpu_line, parse_sockstat, parse_transient_v6,
+        count_socket_table, is_reportable_addr, parse_cpu_line, parse_sockstat, parse_transient_v6, MemSnapshot,
     };
     use super::*;
 

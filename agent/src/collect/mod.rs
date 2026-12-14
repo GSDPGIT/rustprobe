@@ -1,6 +1,8 @@
 //! Cross-platform host telemetry collection facade for Linux, Windows, macOS,
 //! and FreeBSD.
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+mod refresh;
 mod network;
 mod schema;
 
@@ -53,29 +55,23 @@ impl Default for Collector {
     }
 }
 
-/// Stable host attributes. Hostname and addresses are refreshed for each hello.
-struct HostInfo {
-    os: String,
-    kernel: String,
-    virt: String,
-    cpu_name: String,
-    cpu_cores: u32,
+#[derive(serde::Serialize)]
+pub struct Capacities {
+    pub mem_total: u64,
+    pub swap_total: u64,
+    pub disk_total: u64,
 }
 
-impl HostInfo {
-    fn facts(&self, (ipv4, ipv6): (String, String), hostname: String) -> Facts {
-        Facts {
-            hostname,
-            os: self.os.clone(),
-            kernel: self.kernel.clone(),
-            arch: std::env::consts::ARCH.into(),
-            virt: self.virt.clone(),
-            cpu_name: self.cpu_name.clone(),
-            cpu_cores: self.cpu_cores,
-            agent_version: env!("CARGO_PKG_VERSION").into(),
-            ipv4,
-            ipv6,
-        }
+struct Storage {
+    memory: (u64, u64, Option<u64>),
+    swap: (u64, u64),
+    disks: (u64, u64, Vec<DiskMount>),
+}
+
+#[cfg(not(windows))]
+impl Storage {
+    fn capacities(&self) -> Capacities {
+        Capacities { mem_total: self.memory.0, swap_total: self.swap.0, disk_total: self.disks.0 }
     }
 }
 
@@ -84,12 +80,13 @@ impl Metrics {
     /// fields on top; unsupported probes stay absent on the wire.
     fn from_host(
         ifaces: &Ifaces,
-        (mem_total, mem_used, mem_cached): (u64, u64, Option<u64>),
-        (swap_total, swap_used): (u64, u64),
-        (disk_total, disk_used, disks): (u64, u64, Vec<DiskMount>),
+        storage: Storage,
         (boot_id, net_rx_total, net_tx_total, net_rx, net_tx): (String, u64, u64, u64, u64),
         (tcp, udp): (u32, u32),
     ) -> Self {
+        let (mem_total, mem_used, mem_cached) = storage.memory;
+        let (swap_total, swap_used) = storage.swap;
+        let (disk_total, disk_used, disks) = storage.disks;
         Self {
             boot_id,
             iface: ifaces.spec.clone(),
@@ -374,7 +371,7 @@ mod tests {
             assert!(collector.disk_metrics_ready());
         }
         let info = collector.facts();
-        assert!(!info.hostname.is_empty() && info.cpu_cores >= 1 && collector.capacities()[0].1 > 0);
+        assert!(!info.hostname.is_empty() && info.cpu_cores >= 1 && collector.capacities().mem_total > 0);
         assert_eq!(collector.facts(), info);
         assert!(info.ipv4.is_empty() || info.ipv4.parse::<Ipv4Addr>().is_ok());
         assert!(info.ipv6.is_empty() || info.ipv6.parse::<Ipv6Addr>().is_ok());

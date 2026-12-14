@@ -23,12 +23,10 @@ const TUNNEL_DEVTYPES: &[&str] = &["DEVTYPE=vxlan", "DEVTYPE=geneve"];
 const STACKED_DEVTYPES: &[&str] = &["DEVTYPE=bridge", "DEVTYPE=bond"];
 const STACKED_NAME_PREFIXES: &[&str] = &["bond", "br", "vlan", "vmbr", "pppoe-"];
 
-pub(in crate::collect) fn read_into(path: impl AsRef<Path>, out: &mut String) -> bool {
+pub(in crate::collect) fn read_into(path: impl AsRef<Path>, out: &mut String) -> Option<&str> {
     out.clear();
-    let Ok(mut fh) = fs::File::open(path) else {
-        return false;
-    };
-    fh.read_to_string(out).is_ok()
+    fs::File::open(path).ok()?.read_to_string(out).ok()?;
+    Some(out)
 }
 
 pub(in crate::collect) fn read_small_str(path: impl AsRef<Path>, scratch: &mut [u8]) -> Option<&str> {
@@ -112,16 +110,13 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
     let (mut cur_size, mut min_floor) = (0u64, 0u64);
     for row in content.lines() {
         let mut cols = row.split_ascii_whitespace();
-        let Some(key) = cols.next() else { continue };
-        if matches!(key, "size" | "c_min") {
-            let _ = cols.next();
-            if let Some(val) = cols.next().and_then(|s| s.parse::<u64>().ok()) {
-                if key == "size" {
-                    cur_size = val;
-                } else {
-                    min_floor = val;
-                }
-            }
+        let target = match cols.next() {
+            Some("size") => &mut cur_size,
+            Some("c_min") => &mut min_floor,
+            _ => continue,
+        };
+        if let Some(bytes) = cols.nth(1).and_then(|value| value.parse::<u64>().ok()) {
+            *target = bytes;
         }
     }
     cur_size.saturating_sub(min_floor)
@@ -136,11 +131,7 @@ pub(super) fn compute_mem_stats(snap: &MemSnapshot, zfs_arc: u64) -> (u64, u64, 
     let avail = if raw_avail > snap.total { snap.free } else { raw_avail };
     let gross_used = snap.total.saturating_sub(avail);
 
-    let reclaim_pool = snap
-        .free
-        .saturating_add(snap.buffers)
-        .saturating_add(snap.cached)
-        .saturating_add(snap.sreclaimable);
+    let reclaim_pool = fallback.saturating_add(snap.sreclaimable);
     let kernel_arc_credit = if snap.available.is_some() && raw_avail <= snap.total {
         avail.saturating_sub(reclaim_pool)
     } else {
@@ -616,7 +607,7 @@ pub(super) fn count_running_procs() -> u32 {
 }
 
 pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {
-    if !read_into("/proc/cpuinfo", buf) {
+    if read_into("/proc/cpuinfo", buf).is_none() {
         return ("unknown".to_string(), 1);
     }
     let model = buf

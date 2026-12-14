@@ -24,6 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use super::hw_parsers::{parse_nvidia_smi_csv, parse_smartctl_json, MAX_GPUS, MAX_SMART_DISKS};
+use super::refresh::{device_temperature, Refresh};
 use super::{round2_f64, GpuInfo, SmartInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -263,13 +264,14 @@ fn resource_worker(sink: Weak<Mutex<WindowsResources>>) {
     }
 }
 
+#[derive(Default)]
 struct WinExtCollector {
     nvml: Option<WinNvml>,
     smi_checked: bool,
     smi_available: bool,
-    last_gpu_at: Option<Instant>,
+    gpu_refresh: Refresh,
     cached_gpus: Vec<GpuInfo>,
-    last_smart_at: Option<Instant>,
+    smart_refresh: Refresh,
     cached_smart: Vec<SmartInfo>,
 }
 
@@ -277,34 +279,20 @@ impl WinExtCollector {
     pub(super) fn new() -> Self {
         Self {
             nvml: WinNvml::try_load(),
-            smi_checked: false,
-            smi_available: false,
-            last_gpu_at: None,
-            cached_gpus: Vec::new(),
-            last_smart_at: None,
-            cached_smart: Vec::new(),
+            ..Default::default()
         }
     }
 
     async fn sample(&mut self, now: Instant) -> (Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>) {
         let gpu_interval = if self.nvml.is_some() { GPU_CADENCE } else { SMI_CADENCE };
-        if self.last_gpu_at.is_none_or(|t| now.saturating_duration_since(t) >= gpu_interval) {
-            self.last_gpu_at = Some(now);
+        if self.gpu_refresh.due(now, gpu_interval) {
             self.cached_gpus = self.collect_gpus().await;
         }
-        if self.last_smart_at.is_none_or(|t| now.saturating_duration_since(t) >= SMART_CADENCE) {
-            self.last_smart_at = Some(now);
+        if self.smart_refresh.due(now, SMART_CADENCE) {
             self.cached_smart = collect_windows_smart().await;
         }
 
-        let max_temp = self
-            .cached_gpus
-            .iter()
-            .filter_map(|g| g.temp)
-            .chain(self.cached_smart.iter().filter_map(|s| s.temp))
-            .fold(None::<f64>, |acc, t| Some(acc.map_or(t, | prev| prev.max(t))))
-            .map(|t| t as f32);
-
+        let max_temp = device_temperature(&self.cached_gpus, &self.cached_smart);
         (self.cached_gpus.clone(), self.cached_smart.clone(), max_temp)
     }
 

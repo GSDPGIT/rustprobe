@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 use super::windows_ext::{collect_in_background, WindowsResources};
 use super::{
-    cpu_percent, pick, CpuSample, DiskMount, Facts, HostInfo, Ifaces, Metrics, NetRateTracker,
+    cpu_percent, pick, CpuSample, DiskMount, Capacities, Facts, Ifaces, Storage, Metrics, NetRateTracker,
     MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
 };
 
@@ -47,7 +47,7 @@ const FILTER_INTERFACE_BIT: u8 = 0x02;
 pub struct Collector {
     ifaces: Ifaces,
     raw_boot_id: String,
-    host: HostInfo,
+    host: Facts,
     prev_cpu: Option<CpuSample>,
     net_tracker: NetRateTracker,
     resources: Arc<Mutex<WindowsResources>>,
@@ -64,7 +64,7 @@ impl Collector {
         Self {
             ifaces,
             raw_boot_id,
-            host: HostInfo { os, kernel, virt, cpu_name, cpu_cores },
+            host: Facts::host(os, kernel, virt, cpu_name, cpu_cores),
             prev_cpu: None,
             net_tracker: NetRateTracker::default(),
             resources: collect_in_background(),
@@ -75,12 +75,12 @@ impl Collector {
         query_net_interfaces(&self.ifaces).unwrap_or_default().into_iter().map(|(name, _, _)| name).collect()
     }
 
-    pub fn capacities(&self) -> [(&'static str, u64); 3] {
+    pub fn capacities(&self) -> Capacities {
         let (mem_total, _, _, swap_total, _, _) = memory_and_procs();
         let disk_total = self.resources.lock().ok()
             .and_then(|r| r.disks.as_ref().map(|(total, _, _)| *total))
             .unwrap_or(0);
-        [("mem_total", mem_total), ("swap_total", swap_total), ("disk_total", disk_total)]
+        Capacities { mem_total, swap_total, disk_total }
     }
 
     pub fn disk_metrics_ready(&self) -> bool {
@@ -88,7 +88,7 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.facts(windows_addresses(), windows_hostname())
+        self.host.current(windows_addresses(), windows_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
@@ -96,7 +96,11 @@ impl Collector {
         let cpu = cpu_percent(&mut self.prev_cpu, read_system_times());
         let (mem_total, mem_used, mem_cached, swap_total, swap_used, procs) = memory_and_procs();
         let resources = self.resources.lock().map(|r| r.clone()).unwrap_or_default();
-        let disks = resources.disks.unwrap_or_default();
+        let storage = Storage {
+            memory: (mem_total, mem_used, mem_cached),
+            swap: (swap_total, swap_used),
+            disks: resources.disks.unwrap_or_default(),
+        };
 
         let iface_rows = query_net_interfaces(&self.ifaces);
         let network = self.net_tracker.report(&self.raw_boot_id, iface_rows.as_deref(), now);
@@ -112,14 +116,7 @@ impl Collector {
             temp,
             gpus,
             smart,
-            ..Metrics::from_host(
-                &self.ifaces,
-                (mem_total, mem_used, mem_cached),
-                (swap_total, swap_used),
-                disks,
-                network,
-                sockets,
-            )
+            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
         }
     }
 }

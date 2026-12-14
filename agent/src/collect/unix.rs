@@ -9,9 +9,9 @@ use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
-use super::macos_ext::MacExtCollector;
+use super::macos_ext::{collect_in_background, MacExtCollector};
 use super::{
-    cpu_percent, lends_address, pick, CpuSample, DiskMount, Facts, HostInfo, Ifaces, Metrics,
+    cpu_percent, lends_address, pick, CpuSample, DiskMount, Capacities, Facts, Ifaces, Storage, Metrics,
     NetRateTracker, MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
 };
 
@@ -62,7 +62,7 @@ pub struct Collector {
     ifaces: Ifaces,
     raw_boot_id: String,
     boot_sec: u64,
-    host: HostInfo,
+    host: Facts,
     page_size: u64,
     prev_cpu: Option<CpuSample>,
     net_tracker: NetRateTracker,
@@ -93,7 +93,7 @@ impl Collector {
             ifaces,
             raw_boot_id,
             boot_sec,
-            host: HostInfo { os, kernel, virt, cpu_name, cpu_cores },
+            host: Facts::host(os, kernel, virt, cpu_name, cpu_cores),
             page_size,
             prev_cpu: None,
             net_tracker: NetRateTracker::default(),
@@ -102,7 +102,7 @@ impl Collector {
             #[cfg(target_os = "macos")]
             wrap_counters: HashMap::new(),
             #[cfg(target_os = "macos")]
-            ext: MacExtCollector::new(),
+            ext: collect_in_background(),
         }
     }
 
@@ -110,18 +110,20 @@ impl Collector {
         raw_link_counters(&self.ifaces).into_iter().map(|(name, _, _)| name).collect()
     }
 
-    pub fn capacities(&self) -> [(&'static str, u64); 3] {
+    pub fn capacities(&self) -> Capacities {
+        self.storage().capacities()
+    }
+
+    fn storage(&self) -> Storage {
         #[cfg(target_os = "macos")]
-        let (mem_total, _, _) = read_memory(self.mach_host, self.page_size);
+        let memory = read_memory(self.mach_host, self.page_size);
         #[cfg(target_os = "freebsd")]
-        let (mem_total, _, _) = read_memory(self.page_size);
-        let (swap_total, _) = read_swap();
-        let (disk_total, _, _) = scan_bsd_mounts();
-        [("mem_total", mem_total), ("swap_total", swap_total), ("disk_total", disk_total)]
+        let memory = read_memory(self.page_size);
+        Storage { memory, swap: read_swap(), disks: scan_bsd_mounts() }
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.facts(bsd_addresses(), bsd_hostname())
+        self.host.current(bsd_addresses(), bsd_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
@@ -132,12 +134,7 @@ impl Collector {
         let ticks = read_cpu_ticks();
         let cpu = cpu_percent(&mut self.prev_cpu, ticks);
         let load = read_loadavg();
-        #[cfg(target_os = "macos")]
-        let memory = read_memory(self.mach_host, self.page_size);
-        #[cfg(target_os = "freebsd")]
-        let memory = read_memory(self.page_size);
-        let swap = read_swap();
-        let disks = scan_bsd_mounts();
+        let storage = self.storage();
 
         let iface_rows = self.monotonic_link_counters();
         let network = self.net_tracker.report(&self.raw_boot_id, Some(&iface_rows), now);
@@ -147,7 +144,7 @@ impl Collector {
         let uptime = now_unix.saturating_sub(self.boot_sec).max(1);
 
         #[cfg(target_os = "macos")]
-        let (gpus, smart, temp) = self.ext.sample(now);
+        let (gpus, smart, temp) = self.ext.read();
         #[cfg(target_os = "freebsd")]
         let (gpus, smart, temp) = Default::default();
 
@@ -159,7 +156,7 @@ impl Collector {
             temp,
             gpus,
             smart,
-            ..Metrics::from_host(&self.ifaces, memory, swap, disks, network, sockets)
+            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
         }
     }
 

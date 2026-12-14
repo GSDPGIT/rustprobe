@@ -31,7 +31,7 @@ fn ser_opt_f64_2dp<S: Serializer>(val: &Option<f64>, ser: S) -> Result<S::Ok, S:
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Facts {
     pub hostname: String,
     pub os: String,
@@ -43,6 +43,26 @@ pub struct Facts {
     pub agent_version: String,
     pub ipv4: String,
     pub ipv6: String,
+}
+
+impl Facts {
+    pub(super) fn host(os: String, kernel: String, virt: String, cpu_name: String, cpu_cores: u32) -> Self {
+        Self {
+            os,
+            kernel,
+            virt,
+            cpu_name,
+            cpu_cores,
+            arch: std::env::consts::ARCH.into(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            ..Self::default()
+        }
+    }
+
+    /// Only network identity and hostname change between hello frames.
+    pub(super) fn current(&self, (ipv4, ipv6): (String, String), hostname: String) -> Self {
+        Self { hostname, ipv4, ipv6, ..self.clone() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
