@@ -1,4 +1,4 @@
-import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
+import { Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { incidentBody, type Incident, type MeResponse } from "@/lib/fleetClient"
 import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/appearanceSchema"
@@ -65,64 +65,64 @@ export function AppHeader({
 
   return (
     <header className="skin-header sticky top-0 z-30 border-b border-border/80 bg-background/80 backdrop-blur-md">
-      <Toolbar gap={0} className="mx-auto max-w-[1440px] gap-x-2.5 gap-y-2 px-3 py-2 sm:flex-nowrap sm:gap-3 sm:px-6 sm:py-2.5">
-        <Row shrinkable className="max-w-[55vw] sm:max-w-none">
-          <button type="button" onClick={onHome} className="group inline-flex min-w-0 items-center gap-2 text-left sm:gap-2.5">
+      <Flow wrap split gap={0} className="mx-auto max-w-[1440px] gap-x-2.5 gap-y-2 px-3 py-2 sm:flex-nowrap sm:gap-3 sm:px-6 sm:py-2.5">
+        <Flow shrinkable className="max-w-[55vw] sm:max-w-none">
+          <Action onClick={onHome} className="group inline-flex min-w-0 items-center gap-2 text-left sm:gap-2.5">
             <BrandMarkTile layout={activeLayout} isDark={isDarkTheme} />
             <span className="truncate text-[14px] font-semibold tracking-tight text-foreground transition-opacity group-hover:opacity-80 sm:text-[15px]">{brandSiteName}</span>
-          </button>
+          </Action>
           {selectedNodeName && <span className="hidden truncate text-xs text-muted-foreground sm:inline">/ {selectedNodeName}</span>}
-        </Row>
+        </Flow>
 
         {!inDetail && (
-          <Split role="group" aria-label="View Mode" onPointerEnter={onWarmViews}
+          <Flow split role="group" aria-label="View Mode" onPointerEnter={onWarmViews}
             gap={0} className="order-last h-8 w-full rounded-lg border bg-muted/60 p-0.5 sm:order-none sm:ml-auto sm:w-auto sm:justify-start">
             {views.map(([mode, label, Icon]) => (
-              <button key={mode} type="button" aria-pressed={activeView === mode} onClick={() => onSelectView(mode)} title={label}
+              <Action key={mode} aria-pressed={activeView === mode} onClick={() => onSelectView(mode)} title={label}
                 className={cn("inline-flex h-full flex-1 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium transition-all sm:flex-none", activeView === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
                 <Icon className="size-3.5" /><span className="hidden lg:inline">{label}</span>
-              </button>
+              </Action>
             ))}
-          </Split>
+          </Flow>
         )}
 
-        <Row gap={1.5} className="shrink-0 sm:gap-2">
+        <Flow fixed gap={1.5} className="sm:gap-2">
           {!inDetail && (
-            <button type="button" title={t("statusBadge")} onClick={onOpenShare}
+            <Action title={t("statusBadge")} onClick={onOpenShare}
               className="hidden h-8 items-center gap-1 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground shadow-2xs transition-colors hover:bg-accent sm:inline-flex">
               <IconShare className="size-3.5 text-brand" /><span className="hidden xl:inline">{t("statusBadge")}</span>
-            </button>
+            </Action>
           )}
           <div className="hidden sm:inline-flex"><LangSwitcher /></div>
           <SkinDrawerTrigger activeLayout={activeLayout} open={skinDrawerOpen} onToggle={onToggleSkinDrawer} />
           <div role="group" aria-label="Theme" className="hidden h-8 items-center rounded-lg border bg-muted/60 p-0.5 sm:inline-flex">
             {themes.map(([mode, tip, Icon]) => (
-              <button key={mode} type="button" title={tip} aria-pressed={themePref === mode} onClick={() => onThemeToggle(mode)}
+              <Action key={mode} title={tip} aria-pressed={themePref === mode} onClick={() => onThemeToggle(mode)}
                 className={cn("inline-flex h-full w-7 items-center justify-center rounded-md transition-all", themePref === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
                 <Icon className="size-3.5" />
-              </button>
+              </Action>
             ))}
           </div>
-          <button type="button" title={isDarkTheme ? t("themeLight") : t("themeDark")} aria-label={isDarkTheme ? t("themeLight") : t("themeDark")}
+          <Action layout="icon" title={isDarkTheme ? t("themeLight") : t("themeDark")} aria-label={isDarkTheme ? t("themeLight") : t("themeDark")}
             onClick={() => onThemeToggle(isDarkTheme ? "light" : "dark")}
-            className="inline-flex size-8 items-center justify-center rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent sm:hidden">
+            className="rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent sm:hidden">
             {isDarkTheme ? <IconSun className="size-3.5 text-warn" /> : <IconMoon className="size-3.5 text-brand" />}
-          </button>
+          </Action>
           <a href="/admin/" className="hidden h-8 items-center gap-1.5 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground shadow-2xs transition-colors hover:bg-accent sm:inline-flex">
             <IconSettings className="size-3.5 text-muted-foreground" /><span>{me.authed ? t("console") : t("login")}</span>
           </a>
           <div ref={menuRef} className="relative sm:hidden">
-            <button type="button" aria-label="更多操作" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}
-              className="inline-flex size-8 items-center justify-center rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent">
+            <Action layout="icon" aria-label="更多操作" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}
+              className="rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent">
               <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="size-3.5"><circle cx="3" cy="8" r="1.4" /><circle cx="8" cy="8" r="1.4" /><circle cx="13" cy="8" r="1.4" /></svg>
-            </button>
+            </Action>
             {menuOpen && (
               <Stack space={2} className="absolute right-0 top-10 z-50 w-48 rounded-xl border bg-popover p-2.5 text-xs shadow-lg">
-                <Split className="px-1"><span className="text-[11px] text-muted-foreground">语言</span><LangSwitcher /></Split>
+                <Flow split className="px-1"><span className="text-[11px] text-muted-foreground">语言</span><LangSwitcher /></Flow>
                 {!inDetail && (
-                  <button type="button" onClick={() => { setMenuOpen(false); onOpenShare() }} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent">
+                  <Action onClick={() => { setMenuOpen(false); onOpenShare() }} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent">
                     <IconShare className="size-3.5 text-brand" /><span>{t("statusBadge")}</span>
-                  </button>
+                  </Action>
                 )}
                 <a href="/admin/" onClick={() => setMenuOpen(false)} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 font-medium text-foreground transition-colors hover:bg-accent">
                   <IconSettings className="size-3.5 text-muted-foreground" /><span>{me.authed ? t("console") : t("login")}</span>
@@ -130,8 +130,8 @@ export function AppHeader({
               </Stack>
             )}
           </div>
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
     </header>
   )
 }
@@ -161,29 +161,29 @@ export function SystemBanners({
   return (
     <>
       {hasNodes && (syncDegraded || error) && (
-        <Toolbar role="alert" gap={2.5} className="surface border-warn/40 bg-warn/[0.08] px-4 py-2.5 text-xs text-foreground">
-          <Row shrinkable>
+        <Flow wrap split role="alert" gap={2.5} className="surface border-warn/40 bg-warn/[0.08] px-4 py-2.5 text-xs text-foreground">
+          <Flow shrinkable>
             <IconAlert className="size-4 shrink-0 text-warn" />
             <span className="leading-snug">实时状态同步异常，当前展示的是 <strong className="tnum font-semibold text-warn">{lastSyncedAt ? SYNC_CLOCK.format(lastSyncedAt) : "最近"}</strong> 最近缓存（正在自动重连…）</span>
-          </Row>
-          <button type="button" onClick={onRetry} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-warn/40 bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
+          </Flow>
+          <Action onClick={onRetry} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-warn/40 bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
             <IconRefresh className="size-3.5 text-warn" />立即重试
-          </button>
-        </Toolbar>
+          </Action>
+        </Flow>
       )}
 
       {head && theme && activeIncKey !== dismissedIncKey && (
         <div className={cn("surface overflow-hidden px-4 py-2.5 text-xs", theme.wrap)}>
-          <Split gap={3}>
-            <button type="button" onClick={() => setCollapsed((c) => !c)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          <Flow split gap={3}>
+            <Action onClick={() => setCollapsed((c) => !c)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
               <IconAlert className={cn("size-4 shrink-0", theme.icon)} />
               <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold", theme.badge)}>{theme.label}</span>
               <span className="truncate font-semibold text-foreground">{head.title}</span>
               {activeIncidents.length > 1 && <span className="tnum shrink-0 text-[11px] text-muted-foreground">(+{activeIncidents.length - 1} 项)</span>}
               {collapsed ? <IconChevronRight className="size-3.5 shrink-0 text-muted-foreground" /> : <IconChevronDown className="size-3.5 shrink-0 text-muted-foreground" />}
-            </button>
-            <button type="button" title="隐藏当前事件提示" onClick={onDismissIncidents} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></button>
-          </Split>
+            </Action>
+            <Action title="隐藏当前事件提示" onClick={onDismissIncidents} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></Action>
+          </Flow>
           {!collapsed && (
             <Stack space={1.5} className="mt-2 border-t border-border/60 pt-2">
               {activeIncidents.map((inc) => (
@@ -198,10 +198,10 @@ export function SystemBanners({
       )}
 
       {showNotice && notice && (
-        <Split align="start" gap={3} className="surface border-brand/25 bg-brand/[0.05] px-4 py-2.5 text-xs dark:border-brand/35 dark:bg-brand/[0.08]">
-          <Row align="start" gap={2.5} className="leading-relaxed"><IconMegaphone className="mt-0.5 size-4 shrink-0 text-brand" /><p className="whitespace-pre-wrap text-foreground/95">{notice}</p></Row>
-          <button type="button" title="折叠公告" onClick={onDismissNotice} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></button>
-        </Split>
+        <Flow split align="start" gap={3} className="surface border-brand/25 bg-brand/[0.05] px-4 py-2.5 text-xs dark:border-brand/35 dark:bg-brand/[0.08]">
+          <Flow align="start" gap={2.5} className="leading-relaxed"><IconMegaphone className="mt-0.5 size-4 shrink-0 text-brand" /><p className="whitespace-pre-wrap text-foreground/95">{notice}</p></Flow>
+          <Action title="折叠公告" onClick={onDismissNotice} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></Action>
+        </Flow>
       )}
 
       {!hasNodes && error && <div role="alert" className="rounded-lg border border-danger/30 bg-danger/10 px-3.5 py-2 text-xs text-danger">{error}</div>}
@@ -214,14 +214,14 @@ export function SiteFooter() {
   return (
     <footer className="relative z-10 mx-auto mt-10 w-full max-w-[1440px] px-4 sm:px-6">
       <div aria-hidden="true" className="h-px w-full" style={{ background: "linear-gradient(90deg, transparent 0%, var(--border) 18%, var(--border) 82%, transparent 100%)" }} />
-      <div className="flex flex-col items-center justify-between gap-3 py-5 text-xs text-muted-foreground sm:flex-row">
-        <Cluster gap={0} className="justify-center gap-x-2 gap-y-1 sm:justify-start">
+      <Flow column split gap={3} className="py-5 text-xs text-muted-foreground sm:flex-row">
+        <Flow wrap gap={0} className="justify-center gap-x-2 gap-y-1 sm:justify-start">
           <span className="inline-flex items-center gap-1.5 font-semibold tracking-tight text-foreground"><span className="size-1.5 rounded-full bg-online/90" />RustProbe</span>
           <span aria-hidden="true" className="opacity-35">/</span>
           <span className="tnum">© {year} <strong className="font-semibold tracking-wide text-foreground">GSDP</strong></span>
           <span aria-hidden="true" className="hidden opacity-35 sm:inline">·</span>
           <span className="hidden text-[11px] tracking-wide opacity-80 sm:inline">All rights reserved</span>
-        </Cluster>
+        </Flow>
         <a href="https://github.com/GSDPGIT/rustprobe" target="_blank" rel="noopener noreferrer" title="GitHub Repository · GSDPGIT/rustprobe"
           className="group inline-flex items-center gap-2 rounded-full border border-border/80 bg-card/75 px-3.5 py-1.5 text-[11.5px] font-medium text-foreground/90 shadow-2xs backdrop-blur-xs transition-all duration-200 hover:border-brand/50 hover:bg-card hover:text-foreground hover:shadow-sm">
           <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-brand">
@@ -230,7 +230,7 @@ export function SiteFooter() {
           <span className="font-mono text-[11px] tracking-tight">GSDPGIT/rustprobe</span>
           <span aria-hidden="true" className="text-[11px] leading-none text-muted-foreground transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-brand">↗</span>
         </a>
-      </div>
+      </Flow>
     </footer>
   )
 }
@@ -244,7 +244,7 @@ export function DemoBannerPill({ onClose }: { onClose: () => void }) {
       <span className="size-1.5 shrink-0 rounded-full bg-brand dot-pulse" aria-hidden="true" />
       <span className="font-medium">{en ? "Simulated Demo · Sample Fleet Data" : ja ? "デモ環境 · サンプルデータ表示中" : "仅为模拟演示站 · 非真实服务器数据"}</span>
       <a href={en ? "https://rustprobe.com/en/" : "https://rustprobe.com/"} target="_blank" rel="noopener noreferrer" className="text-[11px] font-semibold text-brand hover:underline">{en ? "Website ↗" : ja ? "公式サイト ↗" : "返回官网 ↗"}</a>
-      <button type="button" onClick={onClose} aria-label={en ? "Dismiss notice" : ja ? "案内を閉じる" : "关闭提示"} className="ml-0.5 inline-flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">×</button>
+      <Action onClick={onClose} aria-label={en ? "Dismiss notice" : ja ? "案内を閉じる" : "关闭提示"} className="ml-0.5 inline-flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">×</Action>
     </aside>
   )
 }

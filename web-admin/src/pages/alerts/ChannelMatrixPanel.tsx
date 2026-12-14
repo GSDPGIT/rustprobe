@@ -3,19 +3,17 @@ import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import {
+  FlexItem,
+  Flow,
   Badge,
   Button,
   Card,
   Choice,
-  Cluster,
   Columns,
   Input,
-  Row,
   SelectItem,
-  Split,
   Stack,
   Switch,
-  Toolbar,
 } from "@/components/ui"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/controlClient"
 import { useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
@@ -107,21 +105,21 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
       )}
       <Field label="绑定节点分组" hint={groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警`}>
         <Stack space={2} className="rounded-xl border bg-muted/20 p-3">
-          <Cluster align="stretch" gap={1.5}>
+          <Flow wrap align="stretch" gap={1.5}>
             <button type="button" onClick={() => setGroups([])} className={pillCls(groups.length === 0)}>全站所有节点</button>
             {groupPool.map((g) => <button key={g} type="button" onClick={() => toggleGroup(g)} className={pillCls(groups.includes(g))}>{g}</button>)}
-          </Cluster>
-          <Row className="pt-1">
+          </Flow>
+          <Flow className="pt-1">
             <Input maxLength={13} value={extraGroup} onChange={(e) => setExtraGroup(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addGroup() } }} placeholder="输入新分组名按回车预绑定…" className="h-7 bg-background text-xs" />
             <Button type="button" size="xs" variant="outline" disabled={!extraGroup.trim()} onClick={addGroup}>添加分组</Button>
-          </Row>
+          </Flow>
         </Stack>
       </Field>
       <Field label="订阅事件类别" hint={events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`}>
-        <Cluster align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
+        <Flow wrap align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
           <button type="button" onClick={() => setEvents([])} className={pillCls(events.length === 0)}>全部事件</button>
           {EVENTS.map(([k, lbl]) => <button key={k} type="button" onClick={() => toggleEvent(k)} className={pillCls(events.includes(k))}>{lbl}</button>)}
-        </Cluster>
+        </Flow>
       </Field>
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" toggle><Switch checked={enabled} onCheckedChange={setEnabled} /></OptionRow>
     </DialogFormShell>
@@ -160,16 +158,16 @@ export function MultiChannelMatrix() {
 
   return (
     <Card variant="panel">
-      <Toolbar align="start" gap={3}>
-        <div className="min-w-0 flex-1">
-          <Row>
+      <Flow wrap split align="start" gap={3}>
+        <FlexItem grow>
+          <Flow>
             <Route className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">多通道分组告警路由</h3>
             {channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>}
-          </Row>
+          </Flow>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。</p>
-        </div>
+        </FlexItem>
         <Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>
-      </Toolbar>
+      </Flow>
 
       {channels && channels.length > 0 ? (
         <Columns gap={3}>
@@ -178,23 +176,23 @@ export function MultiChannelMatrix() {
             return (
               <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
                 <Stack space={2.5}>
-                  <Split align="start">
+                  <Flow split align="start">
                     <Stack space={1} className="min-w-0">
-                      <Cluster gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Cluster>
+                      <Flow wrap gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Flow>
                       <p className="tnum truncate font-mono text-[11px] text-muted-foreground" title={ch.target}>{ch.target}</p>
                     </Stack>
                     <Switch checked={ch.enabled} disabled={busyId === ch.id} aria-label={`启用 ${ch.name}`} onCheckedChange={(v) => toggleChannel(ch, v)} />
-                  </Split>
-                  <Cluster align="stretch" gap={1} className="text-[11px]">
+                  </Flow>
+                  <Flow wrap align="stretch" gap={1} className="text-[11px]">
                     {grps.length ? grps.map((g) => <Badge key={g} variant="secondary" className="font-normal">分组: {g}</Badge>) : <Badge variant="secondary" className="font-normal">全站节点</Badge>}
                     {evLabels.length ? evLabels.map((lbl) => <Badge key={lbl} variant="outline" className="font-normal text-muted-foreground">{lbl}</Badge>) : <Badge variant="outline" className="font-normal text-muted-foreground">全部事件</Badge>}
-                  </Cluster>
+                  </Flow>
                 </Stack>
-                <Row gap={1} className="justify-end border-t pt-2.5">
+                <Flow gap={1} className="justify-end border-t pt-2.5">
                   <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>
                   <Button size="xs" variant="ghost" onClick={() => setDraft(ch)}><Pencil className="size-3" /> 编辑</Button>
                   <Button size="xs" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setToDelete(ch)}><Trash2 className="size-3" /> 删除</Button>
-                </Row>
+                </Flow>
               </div>
             )
           })}

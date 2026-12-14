@@ -3,16 +3,15 @@ import { RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Row,
   Stack,
   DataGrid,
   TableCell,
   TableHead,
   TableRow,
-  Toolbar,
 } from "@/components/ui"
 import { api, type AlertLogItem } from "@/lib/controlClient"
 import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
@@ -50,13 +49,13 @@ export function AlertLogsPanel() {
 
   return (
     <Stack>
-      <Toolbar>
+      <Flow wrap split>
         <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
-        <Row>
+        <Flow>
           <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh() }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
           <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
       <Card variant="table">
         <DataGrid columns={
           <>
@@ -68,7 +67,7 @@ export function AlertLogsPanel() {
             return (
               <TableRow key={entry.id}>
                 <TableCell className="tnum text-xs whitespace-nowrap text-muted-foreground">{new Date(entry.created_at * 1000).toLocaleString("zh-CN")}</TableCell>
-                <TableCell className="whitespace-nowrap"><Row gap={1.5}><StatusPill tone={ok ? "ok" : "crit"}>{ok ? "成功" : "失败"}</StatusPill>{entry.http_code !== null && entry.http_code > 0 && <span className="tnum text-xs text-muted-foreground">{entry.http_code}</span>}</Row></TableCell>
+                <TableCell className="whitespace-nowrap"><Flow gap={1.5}><StatusPill tone={ok ? "ok" : "crit"}>{ok ? "成功" : "失败"}</StatusPill>{entry.http_code !== null && entry.http_code > 0 && <span className="tnum text-xs text-muted-foreground">{entry.http_code}</span>}</Flow></TableCell>
                 <TableCell className="text-xs whitespace-normal"><div className="font-medium">{entry.channel_name || "默认渠道"}</div>{entry.channel_kind && <div className="text-[11px] uppercase text-muted-foreground">{entry.channel_kind}</div>}</TableCell>
                 <TableCell className="text-xs whitespace-normal"><Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{entry.event}</Badge>{entry.node_name && <div className="mt-0.5 truncate text-muted-foreground">{entry.node_name}</div>}</TableCell>
                 <TableCell className="max-w-md whitespace-normal text-xs">

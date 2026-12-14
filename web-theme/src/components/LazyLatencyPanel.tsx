@@ -1,4 +1,4 @@
-import { Row } from "@/components/Layout"
+import { Action, Flow } from "@/components/Layout"
 import type { ComponentChildren, ComponentType } from "preact"
 import { useEffect, useState } from "preact/hooks"
 import { fetchNodeHistory, type HistoryResponse, type PingPoint, type ProbeMeta } from "@/lib/fleetClient"
@@ -53,11 +53,10 @@ export function LazyLatencyPanel({ nodeId }: { nodeId: number }) {
 
   const pending = reply.reqKey !== reqKey || !Widget
   const picker = (
-    <div className="inline-flex rounded-md bg-muted/70 p-0.5 text-[11px]" onClick={(ev) => ev.stopPropagation()}>
+    <Flow inline align="stretch" gap={0} className="rounded-md bg-muted/70 p-0.5 text-[11px]" onClick={(ev) => ev.stopPropagation()}>
       {WINDOW_PRESETS.map((opt) => (
-        <button
+        <Action
           key={opt.hours}
-          type="button"
           onClick={() => setHours(opt.hours)}
           className={cn(
             "rounded px-2 py-0.5 font-medium transition-colors",
@@ -65,18 +64,18 @@ export function LazyLatencyPanel({ nodeId }: { nodeId: number }) {
           )}
         >
           {isEn ? opt.en : isJa ? opt.ja : opt.zh}
-        </button>
+        </Action>
       ))}
-    </div>
+    </Flow>
   )
 
   return (
     <div className="pt-1" onClick={(ev) => ev.stopPropagation()}>
       {pending ? (
-        <Row gap={0} className="h-[220px] justify-center rounded-lg border border-border/60 bg-card/60 text-xs text-muted-foreground">
+        <Flow gap={0} className="h-[220px] justify-center rounded-lg border border-border/60 bg-card/60 text-xs text-muted-foreground">
           <span className="mr-2 size-2 rounded-full bg-brand dot-pulse" />
           {isEn ? "Loading latency & packet-loss chart..." : isJa ? "遅延・パケットロスグラフを読み込み中…" : "正在加载延迟与丢包图…"}
-        </Row>
+        </Flow>
       ) : reply.error ? (
         <div className="rounded-lg border border-danger/30 bg-danger/[0.04] py-6 text-center text-xs text-danger">
           {isEn ? `Chart failed: ${reply.error}` : isJa ? `読み込み失敗: ${reply.error}` : `延迟图表加载失败：${reply.error}`}

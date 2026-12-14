@@ -6,7 +6,7 @@ type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "ali
   className?: string
 }
 
-export const { Row, Split, Cluster, Toolbar, Stack, Columns, Tiles } = layouts(
+export const { Columns, FlexItem, Flow, Stack, Tiles } = layouts(
   ({ className, ...attrs }: Box, base) => <div className={cn(base, className)} {...attrs} />,
 )
 
@@ -19,4 +19,21 @@ export const MatrixTable = ({ columns, children, wide }: MatrixProps) => (
     </thead>
     <tbody className="divide-y divide-border/60">{children}</tbody>
   </table>
+)
+
+const actionLayout = {
+  iconSm: "inline-flex size-7 items-center justify-center",
+  icon: "inline-flex size-8 items-center justify-center",
+  label: "inline-flex items-center gap-1.5 rounded-lg",
+  compact: "inline-flex items-center gap-1 rounded-lg",
+}
+
+type ActionProps = Omit<JSX.IntrinsicElements["button"], "type" | "className"> & {
+  layout?: keyof typeof actionLayout
+  className?: string
+}
+
+// These controls never submit the surrounding form, even when reused in a modal.
+export const Action = ({ layout, className, ...attrs }: ActionProps) => (
+  <button type="button" className={layout ? cn(actionLayout[layout], className) : className} {...attrs} />
 )

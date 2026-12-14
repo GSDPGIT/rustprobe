@@ -3,15 +3,13 @@ import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-rea
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
   Columns,
-  Row,
   Stack,
   Tiles,
-  Toolbar,
 } from "@/components/ui"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
@@ -128,10 +126,10 @@ function OffsiteBackupSection() {
           {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}
         </div>
       )}
-      <Cluster>
+      <Flow wrap>
         <Button size="sm" onClick={saveAll}>保存灾备设置</Button>
         <Button size="sm" variant="secondary" disabled={busy} onClick={runNow}><CloudUpload className="size-4" />{busy ? "正在加密并上传…" : "立即加密上传备份"}</Button>
-      </Cluster>
+      </Flow>
     </AdvancedFold>
   )
 }
@@ -167,35 +165,35 @@ function GitopsSection() {
 
   return (
     <AdvancedFold title="声明式配置 GitOps (YAML / JSON 导入导出)" summary="将外观主题配置、拨测任务、域名巡检、心跳看门狗、分身状态页与节点分组元数据脱敏导出（零密钥），支持一键幂等同步" badge={<Badge variant="outline" className="font-mono text-[10px] font-normal">YAML / JSON</Badge>}>
-      <Toolbar>
-        <Cluster>
+      <Flow wrap split>
+        <Flow wrap>
           {(["yaml", "json"] as const).map((f) => (
             <Button key={f} size="sm" variant="outline" disabled={Boolean(expFmt)} onClick={() => void doExport(f)}><Download className="size-3.5" />{expFmt === f ? "导出中…" : `下载 ${f.toUpperCase()} 配置`}</Button>
           ))}
           <Button size="sm" variant="ghost" disabled={Boolean(expFmt)} onClick={() => void doExport(fmt, true)}><FileCode2 className="size-3.5" /> 读取当前配置至编辑框</Button>
-        </Cluster>
-        <Row>
+        </Flow>
+        <Flow>
           <Button size="xs" variant="outline" onClick={() => fileEl.current?.click()}><Upload className="size-3" /> 从文件载入</Button>
           <input ref={fileEl} type="file" accept=".yaml,.yml,.json,text/yaml,application/json,text/plain" className="hidden" onChange={(e) => {
             const f = e.target.files?.[0]; e.target.value = ""
             if (!f) return
             f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) })
           }} />
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
       <Field label="声明式配置内容（幂等 Upsert，不会清空历史监控数据）" action={
-        <Row>
+        <Flow>
           <Segments label="GitOps 配置格式" value={fmt} onPick={setFmt} options={[{ key: "yaml", label: "YAML" }, { key: "json", label: "JSON" }]} />
           {text.trim() && <Button size="xs" variant="ghost" onClick={() => copy(text, "已复制配置内容")}><Copy className="size-3" /> 复制</Button>}
-        </Row>
+        </Flow>
       }>
         <textarea rows={8} spellCheck={false} className={TEXTAREA} placeholder={"# 粘贴导出的 YAML 或 JSON 声明式配置，例如：\nping_tasks:\n  - name: 上海电信\n    kind: tcp\n    target: 203.0.113.1:443\n    interval: 60"} value={text} onChange={(e) => { const v = e.target.value; setText(v); if (v.trimStart().startsWith("{")) setFmt("json") }} />
       </Field>
       {stats && (
-        <Cluster className="tnum rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+        <Flow wrap className="tnum rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
           <span>上次同步结果：</span>
           {Object.entries(stats).map(([k, v]) => <Badge key={k} variant="secondary" className="font-mono text-[10px] font-normal">{k}: {v}</Badge>)}
-        </Cluster>
+        </Flow>
       )}
       <div><Button size="sm" disabled={busy || !text.trim()} onClick={doApply}><Play className="size-3.5" />{busy ? "校验并同步中…" : "导入并幂等应用 (GitOps Apply)"}</Button></div>
     </AdvancedFold>
@@ -243,10 +241,10 @@ export function Data() {
   return (
     <Stack>
       <Card variant="panel">
-        <Toolbar>
+        <Flow wrap split>
           <h3 className="text-sm font-medium">数据库</h3>
           {info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>}
-        </Toolbar>
+        </Flow>
         <Tiles gap={4} className="sm:grid-cols-5">
           {metrics.map((c) => <div key={c.label} className={c.cls}><div className="text-xs text-muted-foreground">{c.label}</div><div className="tnum mt-0.5 text-sm">{c.val}</div></div>)}
         </Tiles>
@@ -264,11 +262,11 @@ export function Data() {
           <h3 className="text-sm font-medium">备份</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</p>
         </div>
-        <Cluster align="stretch">
+        <Flow wrap align="stretch">
           <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
           <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => pickRef.current?.click()}><Upload /> 导入备份</Button>
           <input ref={pickRef} type="file" accept=".db,application/octet-stream" className="hidden" onChange={(e) => { setPendingDb(e.target.files?.[0] ?? null); e.target.value = "" }} />
-        </Cluster>
+        </Flow>
       </Card>
       <OffsiteBackupSection />
       <GitopsSection />

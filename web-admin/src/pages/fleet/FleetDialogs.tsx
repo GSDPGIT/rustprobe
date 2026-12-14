@@ -3,16 +3,15 @@ import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/compon
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import {
+  Flow,
   Button,
   Choice,
-  Cluster,
   Columns,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
   Modal,
-  Row,
   SelectItem,
   Stack,
   Switch,
@@ -166,7 +165,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
     >
       <DialogHeader className="gap-3 border-b px-6 pt-6 pb-4">
         <DialogTitle className="pr-6">{nameText(node.name)}</DialogTitle>
-        <div className="flex justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></div>
+        <Flow align="stretch" gap={0} className="justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></Flow>
       </DialogHeader>
       <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
@@ -197,11 +196,11 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   <div className="font-medium">计划维护静默窗口</div>
                   <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div>
                 </div>
-                <Cluster align="stretch" gap={1.5} className="pt-1">
+                <Flow wrap align="stretch" gap={1.5} className="pt-1">
                   {MUTE_WINDOWS.filter(({ hours }) => hours > 0 || muteLeft > 0).map(({ hours, label }) => (
                     <Button key={hours} type="button" size="xs" variant={hours ? "outline" : "ghost"} onClick={() => setField("mute_until", hours ? Math.floor(Date.now() / 1000) + hours * 3600 : 0)}>{label}</Button>
                   ))}
-                </Cluster>
+                </Flow>
               </Stack>
             </Stack>
           )}
@@ -209,12 +208,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
             <Stack space={5}>
               <Field label="服务 / 进程 / 端口守护 (watch_targets)" hint="逗号分隔多个守护目标。Agent 每 10 秒本地巡检一次，异常或恢复时自动触发关键服务告警。">
                 <Input {...input("watchStr")} spellCheck={false} className="font-mono text-xs" placeholder="systemd:nginx, proc:xray, port:443, win_svc:Spooler" />
-                <Cluster gap={1.5} className="pt-1">
+                <Flow wrap gap={1.5} className="pt-1">
                   <span className="text-[11px] text-muted-foreground">快捷添加示例：</span>
                   {WATCH_EXAMPLES.map((ex) => (
                     <button key={ex} type="button" onClick={() => addWatch(ex)} className="rounded border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">+ {ex}</button>
                   ))}
-                </Cluster>
+                </Flow>
               </Field>
               <NodeAdvancedSecurityAndDdns node={node} probeExtra={probeExtra} setProbeExtra={setProbeExtra} onRblChanged={() => onSaved()} />
             </Stack>
@@ -232,11 +231,11 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   <Segments label="商家计量" options={[{ key: "1024", label: "1 GB = 1024 MB" }, { key: "1000", label: "1 GB = 1000 MB" }]} value={form.traffic_base === 1000 ? "1000" : "1024"} onPick={(v) => changeBase(Number(v))} />
                 </Field>
                 <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
-                  <Row>
+                  <Flow>
                     <Input type="number" min={1} max={31} aria-label="重置日" className="w-16 shrink-0" {...input("dayStr")} />
                     <span className="shrink-0 text-sm text-muted-foreground">号</span>
                     <Input type="time" step={1} aria-label="重置时刻" className="min-w-0 flex-1" {...input("timeStr")} />
-                  </Row>
+                  </Flow>
                 </Field>
                 <Field label="商家时区" hint={badTz ? undefined : `hub 现为 ${hubZone.label}`} className="col-span-2 sm:col-span-1">
                   <ZoneInput zones={hubZone.zones} empty="跟随 hub" value={form.billing_timezone ?? ""} onChange={(v) => setField("billing_timezone", v)} />
@@ -266,12 +265,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                 <Input maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...input("currency")} placeholder="USD" />
               </Field>
               <Field label="付款周期" className="col-span-2 sm:col-span-1">
-                <div className="flex gap-2">
+                <Flow align="stretch">
                   {unitKind !== "once" && <Input type="number" min="1" step="1" aria-label="周期长度" className="w-16 shrink-0" {...input("unitQty")} />}
                   <Choice triggerClass="min-w-0 flex-1" value={unitKind} onValueChange={(v) => setField("unitKind", v)}>
                     <SelectItem value="months">月</SelectItem><SelectItem value="years">年</SelectItem><SelectItem value="once">一次性</SelectItem>
                   </Choice>
-                </div>
+                </Flow>
               </Field>
               <Field label="到期时间" hint="按商家时区跨日" className="col-span-2 sm:col-span-1" action={canRenew && <Button type="button" variant="outline" size="xs" className="-my-1" title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效" onClick={() => { setField("expires_at", addMonths(form.expires_at!, periodMo)); setBumpCount((n) => n + 1) }}>续期</Button>}>
                 <div className="relative">

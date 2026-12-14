@@ -3,17 +3,15 @@ import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 }
 import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import {
+  Flow,
   Badge,
   Button,
   Choice,
-  Cluster,
   Input,
-  Row,
   SelectItem,
   Stack,
   Switch,
   Tiles,
-  Toolbar,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
 import { useConfirmDelete, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
@@ -46,23 +44,23 @@ function SnippetPanel({ origin, check, defaultMode = "curl" }: { origin: string;
   const snippet = tab === "curl" ? pushCheckCurl(origin, check) : pushCheckE2EScript(origin, tokenOrUrl, probeUrl)
   return (
     <Stack space={2.5} className="rounded-lg border bg-background/80 p-3 text-xs">
-      <Toolbar>
+      <Flow wrap split>
         <Segments label="上报脚本模式" value={tab} onPick={setTab} options={[{ key: "curl", label: "一行 curl 心跳" }, { key: "e2e", label: "家庭→中转→落地 E2E 探测脚本" }]} />
         <Button size="xs" variant="outline" onClick={() => copy(snippet, tab === "curl" ? "已复制打卡 curl 命令" : "已复制 E2E 探测脚本")}><Copy className="size-3" /> {tab === "curl" ? "一键复制 curl" : "一键复制 E2E 脚本"}</Button>
-      </Toolbar>
+      </Flow>
       {tab === "e2e" && (
         <Stack space={2}>
-          <Cluster>
+          <Flow wrap>
             <span className="shrink-0 text-muted-foreground">探测目标 URL：</span>
             <Input value={probeUrl} onChange={(e) => setProbeUrl(e.target.value)} spellCheck={false} className="h-7 min-w-48 flex-1 font-mono text-xs" placeholder="https://cp.cloudflare.com/generate_204" />
-          </Cluster>
-          <Cluster gap={1.5}>
+          </Flow>
+          <Flow wrap gap={1.5}>
             <span className="text-[11px] text-muted-foreground">常用预设：</span>
             {HTTP_PROBE_PRESETS.map((p) => (
               <button key={p.url} type="button" onClick={() => setProbeUrl(p.url)}
                 className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${probeUrl.trim() === p.url ? "border-primary bg-primary/10 font-medium text-primary" : "border-border bg-muted/35 text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{p.label}</button>
             ))}
-          </Cluster>
+          </Flow>
         </Stack>
       )}
       <Command className="max-h-64 bg-muted/35 font-mono">{snippet}</Command>
@@ -181,9 +179,9 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
   return (
     <AdvancedFold title="被动心跳看门狗 · 端到端链路监控 (Push Check / E2E)" summary="反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警" onOpen={refresh}
-      badge={<Row gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Row>}>
+      badge={<Flow gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Flow>}>
       <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
-        <Row gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Row>
+        <Flow gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Flow>
         <div className="grid gap-2.5 md:grid-cols-2">
           <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
             <div className="font-medium text-foreground">① 添加首页顶部「关键链路监控」</div>
@@ -199,13 +197,13 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
         </div>
       </div>
 
-      <Toolbar>
+      <Flow wrap split>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
-        <Row>
+        <Flow>
           <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
           {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", interval_secs: 60, grace_secs: 60, alert_after: 3, public: false, node_id: null, chain: "" })}><Plus className="size-4" /> 新建心跳看门狗</Button>}
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
 
       {freshIssued && (
         <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
@@ -223,9 +221,9 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
             const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
             return (
               <Stack key={item.id} space={2.5} className="py-3 text-xs">
-                <Toolbar gap={3}>
+                <Flow wrap split gap={3}>
                   <Stack space={1} className="min-w-0 flex-1">
-                    <Cluster gap={1.5}>
+                    <Flow wrap gap={1.5}>
                       <span className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">#{item.id}</span>
                       <span className="text-sm font-medium">{item.name}</span>
                       <StatusPill tone={ok ? "ok" : down ? "crit" : "neutral"} className="px-2 py-0.5 text-xs">{ok ? "正常在线" : down ? "超时/失败" : "等待首次打卡"}</StatusPill>
@@ -234,23 +232,23 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
                       <Badge variant="outline" className="tnum font-normal text-muted-foreground">失败阈值 {typeof item.alert_after === "number" && item.alert_after > 0 ? item.alert_after : 3} 次</Badge>
                       {typeof item.fail_streak === "number" && item.fail_streak > 0 && <StatusPill tone="warn" className="tnum px-2 py-0.5 text-xs">连败 {item.fail_streak} 次</StatusPill>}
                       <span className="tnum text-muted-foreground">周期 {item.interval_secs}s（宽限 +{item.grace_secs}s）</span>
-                    </Cluster>
+                    </Flow>
                     {item.chain && <div className="truncate text-xs text-muted-foreground" title={item.chain}>链路: {item.chain}</div>}
-                    <Cluster className="tnum text-muted-foreground">
+                    <Flow wrap className="tnum text-muted-foreground">
                       <span>{item.last_push_at > 0 ? `最近打卡 ${new Date(item.last_push_at * 1000).toLocaleString("zh-CN")}` : "尚未收到打卡请求"}</span>
                       {typeof item.last_ping_ms === "number" && <span>· 耗时 {item.last_ping_ms} ms</span>}
                       {item.last_msg && <span>· 备注: {item.last_msg}</span>}
-                    </Cluster>
+                    </Flow>
                   </Stack>
                   {isAdmin && (
-                    <Row gap={1} className="shrink-0">
+                    <Flow fixed gap={1}>
                       {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushCheckCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
                       <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
                       <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
                       <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                    </Row>
+                    </Flow>
                   )}
-                </Toolbar>
+                </Flow>
                 {isAdmin && open && <SnippetPanel origin={origin} check={item} defaultMode="e2e" />}
               </Stack>
             )

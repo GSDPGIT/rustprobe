@@ -1,4 +1,4 @@
-import { Row, Split, Tiles } from "@/components/Layout"
+import { Flow, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -48,25 +48,25 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
   return (
     <div role="button" tabIndex={0} onPointerEnter={onWarmDetail} onClick={openNode} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), openNode())}
       className={cn("grid cursor-pointer items-center gap-x-3 gap-y-2 px-3.5 py-2.5 transition-colors hover:bg-accent/55", cols, offline && (muted ? "bg-maint/[0.03] hover:bg-maint/[0.06]" : "bg-danger/[0.03] hover:bg-danger/[0.06]"))}>
-      <Split shrinkable>
-        <Row shrinkable className="flex-1">
+      <Flow split shrinkable>
+        <Flow shrinkable className="flex-1">
           <span title={dotTitle} className={cn("size-2 shrink-0 rounded-full", dotCls)} />
           <CountryFlag code={node.country} /><OsIcon os={node.os} />
           <span className="min-w-0 truncate text-[13px] font-medium text-foreground" title={node.name}>{node.name}</span>
-        </Row>
-        <Row gap={1.5} className="shrink-0">
+        </Flow>
+        <Flow fixed gap={1.5}>
           {muted && <span className="rounded bg-maint/14 px-1 py-0.5 text-[10px] font-medium text-maint ring-1 ring-inset ring-maint/30">{pick("Maint", "保守", "维护中")}</span>}
           <WorkloadBadges node={node} compact /><EdgeTelemetryPills node={node} compact />
           {live?.temp && <TempBadge temp={live.temp} />}
           {live && (live.routes?.length || live.unlocks?.length)
             ? <div className="hidden 2xl:block"><RouteUnlockPills routes={live.routes} unlocks={live.unlocks} compact /></div>
             : leadRemark && <span title={leadRemark} className="hidden max-w-26 truncate rounded-md bg-brand/8 px-1.5 py-0.5 text-[10px] font-medium text-brand ring-1 ring-inset ring-brand/18 2xl:inline-block dark:bg-brand/12 dark:ring-brand/25">{leadRemark}</span>}
-          <Row className="tnum text-[11px] font-medium lg:hidden">
+          <Flow className="tnum text-[11px] font-medium lg:hidden">
             <span className="text-online">↓{live ? compactRate(live.net_rx) : "—"}</span>
             <span className="text-brand">↑{live ? compactRate(live.net_tx) : "—"}</span>
-          </Row>
-        </Row>
-      </Split>
+          </Flow>
+        </Flow>
+      </Flow>
 
       <div className={cn("grid grid-cols-4 gap-1.5", offline && "opacity-45")}>
         <MiniBar pct={live ? live.cpu : null} label={live ? `${live.cpu.toFixed(0)}%` : "—"} tooltip={`CPU (${node.cpu_cores}C)`} />
@@ -80,10 +80,10 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
         <span className="inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-foreground/85"><IconArrowUp className="size-3 shrink-0 text-brand" />{live ? compactRate(live.net_tx) : "—"}</span>
       </div>
 
-      <Split gap={0} className="lg:justify-end">
+      <Flow split gap={0} className="lg:justify-end">
         <UptimeBars bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
         {showBilling && <div className="lg:hidden"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
-      </Split>
+      </Flow>
       {showBilling && <div className="hidden items-center justify-end whitespace-nowrap lg:flex"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
     </div>
   )

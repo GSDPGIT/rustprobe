@@ -1,4 +1,4 @@
-import { Cluster, Split, Toolbar } from "@/components/Layout"
+import { Action, FlexItem, Flow } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
@@ -96,15 +96,15 @@ export function LinkHealthStrip({
       aria-label={isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}
       className="surface px-2.5 py-2"
     >
-      <Cluster gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
-        <div className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-foreground">
+      <Flow wrap gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
+        <Flow fixed inline gap={1.5} className="whitespace-nowrap text-xs font-semibold text-foreground">
           <IconActivity className="size-3.5 text-brand" />
           <span>{isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}</span>
-        </div>
+        </Flow>
 
         <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 md:block" />
 
-        <Cluster shrinkable gap={1} className="flex-1 md:flex-nowrap">
+        <Flow wrap shrinkable gap={1} className="flex-1 md:flex-nowrap">
           {visible.map((m, idx) => {
             const st = checkStatus(m, isEn, isJa)
             const clockText = formatPushClock(m.last_push_at)
@@ -135,15 +135,14 @@ export function LinkHealthStrip({
                   : "left-1/2 -translate-x-1/2"
 
             return (
-              <div
+              <FlexItem
                 key={m.id}
-                className="relative min-w-0 max-w-full flex-auto"
+                className="relative max-w-full flex-auto"
                 onPointerEnter={() => setHoveredId(m.id)}
                 onPointerLeave={() => setHoveredId((prev) => (prev === m.id ? null : prev))}
               >
                 {clickable ? (
-                  <button
-                    type="button"
+                  <Action
                     aria-label={`${m.name} ${st.statusText}`}
                     onClick={() => onOpenNode(m.node_id!, "e2e")}
                     className={cn(
@@ -152,7 +151,7 @@ export function LinkHealthStrip({
                     )}
                   >
                     {pillContent}
-                  </button>
+                  </Action>
                 ) : (
                   <div
                     className={cn(
@@ -171,12 +170,12 @@ export function LinkHealthStrip({
                       popoverAlign,
                     )}
                   >
-                    <Split>
+                    <Flow split>
                       <span className="truncate font-semibold text-foreground">{m.name}</span>
                       <span className={cn("tnum shrink-0 font-semibold", st.tone === "ok" ? "text-online" : st.tone === "warn" ? "text-warn" : "text-danger")}>
                         {st.statusText}
                       </span>
-                    </Split>
+                    </Flow>
                     {clockText && (
                       <div className="tnum mt-0.5 text-[10px] text-muted-foreground">
                         {isEn ? `Updated: ${clockText}` : isJa ? `最終更新：${clockText}` : `最近上报：${clockText}`}
@@ -192,17 +191,17 @@ export function LinkHealthStrip({
                         {isEn ? `Reply: ${m.last_msg}` : isJa ? `応答：${m.last_msg}` : `返回：${m.last_msg}`}
                       </div>
                     )}
-                    <Toolbar gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
+                    <Flow wrap split gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
                       <span>{isEn ? `Every ${m.interval_secs}s · Grace ${m.grace_secs}s` : isJa ? `間隔 ${m.interval_secs}s · 猶予 ${m.grace_secs}s` : `周期 ${m.interval_secs}s · 宽限 ${m.grace_secs}s`}</span>
                       <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>
-                    </Toolbar>
+                    </Flow>
                   </div>
                 )}
-              </div>
+              </FlexItem>
             )
           })}
-        </Cluster>
-      </Cluster>
+        </Flow>
+      </Flow>
     </section>
   )
 }

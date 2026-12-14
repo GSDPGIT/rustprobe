@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { ChevronRight, Copy } from "lucide-react"
 import { toast } from "sonner"
 import { copy, OptionRow } from "@/components/FieldKit"
-import { Badge, Button, Card, Cluster, Row, Stack, Switch, Toolbar } from "@/components/ui"
+import { Flow, Badge, Button, Card, Stack, Switch } from "@/components/ui"
 import { api, behind, type Node, outdatedAgents } from "@/lib/controlClient"
 import { type CommandPlatform, upgradeCommand } from "@/lib/agentCommands"
 import { CommandPanel } from "@/pages/shared/PagePrimitives"
@@ -60,29 +60,29 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
         <Card className="p-5"><p className="text-sm text-muted-foreground">查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。</p></Card>
       )}
       <Card variant="panel">
-        <Toolbar>
+        <Flow wrap split>
           <h3 className="text-sm font-medium">hub</h3>
-          <Row gap={3}>
+          <Flow gap={3}>
             <span className="tnum text-xs text-muted-foreground">
               {hubStale ? <>v{versions.hub}<span className="px-0.5">→</span><span className="ml-0.5 font-medium text-foreground">v{versions.hub_latest}</span></> : versions.hub_latest ? `已是最新 v${versions.hub}` : `当前 v${versions.hub}`}
             </span>
             {hubStale && <Button size="sm" variant="ghost" asChild><a href={releaseHref(versions.hub_latest)} target="_blank" rel="noreferrer">发布说明</a></Button>}
-          </Row>
-        </Toolbar>
+          </Flow>
+        </Flow>
       </Card>
       <Card variant="panel">
-        <Toolbar>
+        <Flow wrap split>
           <h3 className="text-sm font-medium">agent</h3>
           <span className="tnum text-xs text-muted-foreground">
             {!versions.agent_latest ? "查不到版本" : behindNodes.length > 0 ? <>最新 v{versions.agent_latest} · <span className="font-medium text-foreground">{behindNodes.length} 台待升级</span></> : `全部已是最新 v${versions.agent_latest}`}
           </span>
-        </Toolbar>
+        </Flow>
         {versions.agent_latest && seen.length > 0 && (
           <Stack space={1.5}>
-            <Toolbar className="tnum text-xs text-muted-foreground">
+            <Flow wrap split className="tnum text-xs text-muted-foreground">
               <span>升级进度：<strong className="font-medium text-foreground">{upToDate}/{seen.length}</strong> 台已最新 ({ratio}%){unjoined > 0 ? ` · ${unjoined} 台未接入` : ""}</span>
               {behindNodes.length > 0 && <span>在线待升 {behindNodes.length - offBehind} 台{offBehind > 0 ? ` · 离线 ${offBehind} 台` : ""}</span>}
-            </Toolbar>
+            </Flow>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-emerald-500 transition-all duration-300" style={{ width: `${ratio}%` }} /></div>
             {behindNodes.length > 0 && <p className="text-[11px] text-muted-foreground">升级至最新版 agent 后可解锁 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">reprobe</code> 立即重测与 Ed25519 签名远程自升级能力。</p>}
           </Stack>
@@ -93,11 +93,11 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
               <CommandPanel
                 platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" platformOptions={PLATFORMS} hint={HINTS[plat]} command={cmd}
                 actions={
-                  <Cluster align="stretch">
+                  <Flow wrap align="stretch">
                     <Button size="sm" variant="secondary" onClick={() => copy(cmd)}><Copy className="size-4" /> 复制命令</Button>
                     {versions.agent_latest && <Button size="sm" variant="ghost" asChild><a href={releaseHref(versions.agent_latest)} target="_blank" rel="noreferrer">发布说明</a></Button>}
                     <Button size="sm" variant="ghost" asChild><a href={`${REPO}#readme`} target="_blank" rel="noreferrer">查看升级文档</a></Button>
-                  </Cluster>
+                  </Flow>
                 }
               />
             ) : <p className="text-xs text-muted-foreground">{refusal}</p>}
@@ -111,9 +111,9 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
                   {bucketByVer(behindNodes).map(([ver, list]) => (
                     <Stack key={ver} space={1.5}>
                       <div className="tnum text-xs text-muted-foreground">v{ver} · {list.length} 台</div>
-                      <Cluster align="stretch" gap={1.5}>
+                      <Flow wrap align="stretch" gap={1.5}>
                         {list.map((n) => <Badge key={n.id} variant="secondary" className={`font-normal ${n.online ? "" : "opacity-50"}`} title={n.online ? undefined : "离线"}>{n.name}</Badge>)}
-                      </Cluster>
+                      </Flow>
                     </Stack>
                   ))}
                 </Stack>

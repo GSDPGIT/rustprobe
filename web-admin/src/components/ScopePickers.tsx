@@ -2,11 +2,11 @@ import { memo, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import {
+  Flow,
   ActionMenu,
   Badge,
   Button,
   Choice,
-  Cluster,
   Input,
   Popover,
   PopoverAnchor,
@@ -91,11 +91,11 @@ function CheckBoxMatrix<T extends { id: number }>(p: Selection<T> & {
   const hitCount = p.visible.reduce((n, item) => n + Number(p.chosen.has(item.id)), 0)
   return (
     <div className="rounded-lg border">
-      <Cluster gap={1} className="border-b p-2">
+      <Flow wrap gap={1} className="border-b p-2">
         {p.toolbar}
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === p.visible.length} onClick={() => p.onPick(p.visible, true)}>全选</Button>
         <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === 0} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
-      </Cluster>
+      </Flow>
       <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${p.listClass}`}>
         {p.visible.map((it) => (
           <label key={it.id} title={p.title(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">

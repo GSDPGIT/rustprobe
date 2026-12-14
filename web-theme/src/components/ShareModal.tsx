@@ -1,5 +1,5 @@
 import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
-import { Cluster, Row, Stack, Toolbar } from "@/components/Layout"
+import { Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, type LatencyMatrixResponse, type Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -249,57 +249,57 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
   return (
     <div role="dialog" aria-modal="true" onClick={onClose} className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4 backdrop-blur-xs">
       <Stack onClick={(e) => e.stopPropagation()} className="surface w-full max-w-[710px] overflow-hidden p-5 shadow-2xl">
-        <Toolbar className="border-b border-border/70 pb-3">
-          <Row><IconShare className="size-4 text-brand" /><h3 className="text-sm font-semibold text-foreground">{node ? `${node.name} · 体检海报与状态徽章` : "全站动态 SVG 状态徽章"}</h3></Row>
-          <Row>
+        <Flow wrap split className="border-b border-border/70 pb-3">
+          <Flow><IconShare className="size-4 text-brand" /><h3 className="text-sm font-semibold text-foreground">{node ? `${node.name} · 体检海报与状态徽章` : "全站动态 SVG 状态徽章"}</h3></Flow>
+          <Flow>
             {node && (
-              <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+              <Flow inline align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
                 {([["poster", "出鸡体检海报"], ["badge", "动态 SVG 徽章"]] as const).map(([k, label]) => (
-                  <button key={k} type="button" onClick={() => setTab(k)} className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === k ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</button>
+                  <Action key={k} onClick={() => setTab(k)} className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === k ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</Action>
                 ))}
-              </div>
+              </Flow>
             )}
-            <button type="button" onClick={onClose} aria-label="关闭弹窗" className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-4" /></button>
-          </Row>
-        </Toolbar>
+            <Action layout="iconSm" onClick={onClose} aria-label="关闭弹窗" className="rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-4" /></Action>
+          </Flow>
+        </Flow>
 
         {node && tab === "poster" ? (
           <Stack space={3.5}>
-            <Toolbar className="text-xs">
+            <Flow wrap split className="text-xs">
               <span className="text-muted-foreground">2x Retina 超清渲染 · 适用于论坛剩余价值交易与主机体检分享</span>
-              <div className="inline-flex items-center gap-1.5">
+              <Flow inline gap={1.5}>
                 <span className="text-muted-foreground">折算币种:</span>
-                <div className="inline-flex rounded-lg border bg-muted/50 p-0.5 text-[11px]">
-                  {CURRENCIES.map((c) => <button key={c} type="button" onClick={() => setCurrency(c)} className={cn("rounded px-1.5 py-0.5 font-medium transition-colors", currency === c ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{c}</button>)}
-                </div>
-              </div>
+                <Flow inline align="stretch" gap={0} className="rounded-lg border bg-muted/50 p-0.5 text-[11px]">
+                  {CURRENCIES.map((c) => <Action key={c} onClick={() => setCurrency(c)} className={cn("rounded px-1.5 py-0.5 font-medium transition-colors", currency === c ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{c}</Action>)}
+                </Flow>
+              </Flow>
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground">
                 <input type="checkbox" checked={includeWatermark} onChange={(e) => setIncludeWatermark((e.target as HTMLInputElement).checked)} className="size-3.5 accent-brand" /><span>保留 RustProbe 水印</span>
               </label>
-            </Toolbar>
+            </Flow>
             <div className="overflow-hidden rounded-2xl border border-border/80 bg-[#0b0e17] shadow-inner"><canvas ref={canvasRef} className="block h-auto w-full" /></div>
-            <Cluster gap={2.5} className="justify-end pt-1">
-              <button type="button" onClick={copyNodeMarkdown} className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3.5 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
+            <Flow wrap gap={2.5} className="justify-end pt-1">
+              <Action layout="label" onClick={copyNodeMarkdown} className="border bg-card px-3.5 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
                 {copiedKey === "node-markdown" ? <><IconCheck className="size-3.5 text-online" /><span className="text-online">Markdown 已复制</span></> : <><IconCopy className="size-3.5 text-muted-foreground" /><span>一键复制 NodeSeek 格式 (Markdown)</span></>}
-              </button>
-              <button type="button" onClick={copyPosterImage} className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3.5 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
+              </Action>
+              <Action layout="label" onClick={copyPosterImage} className="border bg-card px-3.5 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
                 {copiedKey === "poster-img" ? <><IconCheck className="size-3.5 text-online" /><span className="text-online">已复制图片到剪贴板</span></> : <><IconCopy className="size-3.5 text-muted-foreground" /><span>一键复制海报图片</span></>}
-              </button>
-              <button type="button" onClick={downloadPoster} className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-medium text-primary-foreground shadow-xs transition-opacity hover:opacity-90">
+              </Action>
+              <Action layout="label" onClick={downloadPoster} className="bg-primary px-4 py-2 text-xs font-medium text-primary-foreground shadow-xs transition-opacity hover:opacity-90">
                 <IconDownload className="size-3.5" />下载高清 PNG 海报
-              </button>
-            </Cluster>
+              </Action>
+            </Flow>
           </Stack>
         ) : (
           <Stack>
-            <Toolbar className="text-xs">
+            <Flow wrap split className="text-xs">
               <span className="text-muted-foreground">实时服务端 SVG 矢量状态卡（15 秒缓存刷新），可嵌入论坛签名档或 GitHub README</span>
-              <div className="inline-flex rounded-lg border bg-muted/50 p-0.5 text-[11px]">
+              <Flow inline align="stretch" gap={0} className="rounded-lg border bg-muted/50 p-0.5 text-[11px]">
                 {([["dark", "曜石暗色"], ["light", "清透亮色"]] as const).map(([t, label]) => (
-                  <button key={t} type="button" onClick={() => setBadgeTheme(t)} className={cn("rounded px-2 py-0.5 font-medium transition-colors", badgeTheme === t ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground")}>{label}</button>
+                  <Action key={t} onClick={() => setBadgeTheme(t)} className={cn("rounded px-2 py-0.5 font-medium transition-colors", badgeTheme === t ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground")}>{label}</Action>
                 ))}
-              </div>
-            </Toolbar>
+              </Flow>
+            </Flow>
             <div className={cn("grid min-h-24 place-items-center rounded-xl border p-5 transition-colors", badgeTheme === "dark" ? "bg-[#0d1117]" : "bg-[#f8fafc]")}>
               <img src={svgPreviewUrl || badgePath} alt="Live SVG Status Badge" className="max-h-16 w-auto" />
             </div>
@@ -307,12 +307,12 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
               {snippets.map((s) => (
                 <Stack key={s.key} space={1}>
                   <div className="text-[11px] font-medium text-muted-foreground">{s.label}</div>
-                  <Row>
+                  <Flow>
                     <input type="text" readOnly value={s.code} onFocus={(e) => (e.target as HTMLInputElement).select()} className="h-8 flex-1 rounded-lg border bg-muted/40 px-2.5 font-mono text-[11px] text-foreground focus:outline-none" />
-                    <button type="button" onClick={() => copyText(s.key, s.code)} className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent">
+                    <Action onClick={() => copyText(s.key, s.code)} className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent">
                       {copiedKey === s.key ? <><IconCheck className="size-3.5 text-online" /><span className="text-online">已复制</span></> : <><IconCopy className="size-3.5 text-muted-foreground" /><span>复制</span></>}
-                    </button>
-                  </Row>
+                    </Action>
+                  </Flow>
                 </Stack>
               ))}
             </Stack>

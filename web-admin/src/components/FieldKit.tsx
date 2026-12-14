@@ -1,8 +1,9 @@
 import { useId, useState, type ComponentProps, type ReactNode } from "react"
 import {
+  FlexItem,
+  Flow,
   Button,
   Card,
-  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -10,8 +11,6 @@ import {
   Input,
   Label,
   Modal,
-  Row,
-  Split,
   Stack,
   Switch,
   Tooltip,
@@ -38,7 +37,7 @@ export function copy(text: string, done = "已复制") {
 
 export function Segments<K extends string>({ label, options, value, onPick }: { label: string; options: { key: K; label: ReactNode }[]; value: K; onPick: (key: K) => void }) {
   return (
-    <Cluster role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
+    <Flow wrap role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
       {options.map(({ key, label: caption }) => {
         const selected = value === key
         return (
@@ -47,7 +46,7 @@ export function Segments<K extends string>({ label, options, value, onPick }: { 
           </button>
         )
       })}
-    </Cluster>
+    </Flow>
   )
 }
 
@@ -80,10 +79,10 @@ type FieldProps = {
 }
 
 export function Field({ label, hint, help, helpWidth, action, className = "", children }: FieldProps) {
-  const titleNode = <Row gap={1.5}><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</Row>
+  const titleNode = <Flow gap={1.5}><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</Flow>
   return (
     <div className={`space-y-2 ${className}`}>
-      {action ? <Split gap={0}>{titleNode}{action}</Split> : titleNode}
+      {action ? <Flow split gap={0}>{titleNode}{action}</Flow> : titleNode}
       {children}
       {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
     </div>
@@ -108,7 +107,7 @@ export function TextField({ label, hint, help, helpWidth, action, fieldClassName
 export function SwitchRow({ label, hint, extra, help, helpWidth, checked, onChange }: { label: string; hint?: string; extra?: ReactNode; help?: ReactNode; helpWidth?: string; checked: boolean; onChange: (on: boolean) => void }) {
   const id = useId()
   return (
-    <Row align="start">
+    <Flow align="start">
       <Switch aria-labelledby={id} checked={checked} onCheckedChange={onChange} className="mt-0.5" />
       <Stack space={1}>
         <div className="text-sm leading-snug text-balance">
@@ -118,20 +117,20 @@ export function SwitchRow({ label, hint, extra, help, helpWidth, checked, onChan
         {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
         {extra}
       </Stack>
-    </Row>
+    </Flow>
   )
 }
 
 export function OptionRow({ title, hint, toggle = false, below, children }: { title: ReactNode; hint?: ReactNode; toggle?: boolean; below?: ReactNode; children: ReactNode }) {
   const Wrap = toggle ? "label" : "div"
   return (
-    <div className="flex flex-col rounded-lg border bg-muted/30 text-sm">
+    <Flow column align="stretch" gap={0} className="rounded-lg border bg-muted/30 text-sm">
       <Wrap className={`flex flex-1 items-center justify-between gap-4 px-3 py-2.5 ${toggle ? "cursor-pointer" : ""}`}>
         <span><span className="block font-medium">{title}</span>{hint && <span className="mt-0.5 block text-xs text-muted-foreground">{hint}</span>}</span>
         {children}
       </Wrap>
       {below && <div className="border-t px-3 pt-3 pb-3.5">{below}</div>}
-    </div>
+    </Flow>
   )
 }
 
@@ -173,13 +172,13 @@ export function AdvancedFold({ title, summary, badge, defaultOpen = false, varia
   const inner = (
     <details open={defaultOpen} onToggle={(ev) => (ev.currentTarget as HTMLDetailsElement).open && onOpen?.()} className="group">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md select-none outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
-        <div className="min-w-0 flex-1">
-          <Row className="text-sm font-medium">
+        <FlexItem grow>
+          <Flow className="text-sm font-medium">
             <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-90" />
             <span className="truncate">{title}</span>
-          </Row>
+          </Flow>
           {summary && <p className="mt-1 pl-6 text-xs leading-relaxed text-muted-foreground">{summary}</p>}
-        </div>
+        </FlexItem>
         {badge && <div className="shrink-0">{badge}</div>}
       </summary>
       <Stack className="mt-4 border-t pt-4">{children}</Stack>

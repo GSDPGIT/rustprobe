@@ -3,7 +3,7 @@ import { useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
-import { Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
+import { Flow, Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -121,7 +121,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
     >
       <DialogHeader><DialogTitle>{theme.name} 设置</DialogTitle></DialogHeader>
       <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
-        <div className="flex min-h-0 flex-1 flex-col gap-4 sm:flex-row">
+        <Flow column align="stretch" gap={4} className="min-h-0 flex-1 sm:flex-row">
           {tabbed && (
             <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
               {sections.map((sec, idx) => (
@@ -141,7 +141,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
                   : renderField(entry))}
             </div>
           </div>
-        </div>
+        </Flow>
         <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
           <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
           <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>

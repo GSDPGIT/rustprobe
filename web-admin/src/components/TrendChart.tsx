@@ -1,4 +1,4 @@
-import { Cluster, Row, Split, Toolbar } from "@/components/ui"
+import { Flow } from "@/components/ui"
 import { useId, useMemo, useState, type ReactNode } from "react"
 
 export interface SeriesSpec { label: string; color: string; fill?: boolean; values: (number | null)[] }
@@ -62,18 +62,18 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
 
   return (
     <div className="rounded-xl border bg-muted/20 p-3.5">
-      <Toolbar align="baseline" className="mb-2">
-        <Row align="baseline"><h4 className="text-xs font-medium">{title}</h4>{subtitle && <span className="tnum text-[11px] text-muted-foreground">{subtitle}</span>}</Row>
+      <Flow wrap split align="baseline" className="mb-2">
+        <Flow align="baseline"><h4 className="text-xs font-medium">{title}</h4>{subtitle && <span className="tnum text-[11px] text-muted-foreground">{subtitle}</span>}</Flow>
         {chart && shownIdx >= 0 && (
-          <Cluster gap={0} className="tnum gap-x-3 gap-y-0.5 text-xs">
+          <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-xs">
             {cursorIdx !== null && <span className="text-muted-foreground">{fmtStamp(timestamps[shownIdx], hours)}</span>}
             {series.map((s) => {
               const v = s.values[shownIdx]
               return <span key={s.label} className="inline-flex items-center gap-1"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} /><span className="text-muted-foreground">{s.label}</span><span className="font-medium">{v !== null && v >= 0 ? formatValue(v) : "—"}</span></span>
             })}
-          </Cluster>
+          </Flow>
         )}
-      </Toolbar>
+      </Flow>
       {!chart ? <div className="grid h-32 place-items-center text-xs text-muted-foreground">{emptyText}</div> : (
         <div className="relative select-none">
           <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-32 w-full overflow-visible"
@@ -106,9 +106,9 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
               )
             })()}
           </svg>
-          <Split align="stretch" gap={0} className="tnum mt-1 text-[10px] text-muted-foreground">
+          <Flow split align="stretch" gap={0} className="tnum mt-1 text-[10px] text-muted-foreground">
             <span>{fmtStamp(timestamps[0], hours)}</span><span>峰值 {formatValue(rawPeak)}</span><span>{fmtStamp(timestamps[timestamps.length - 1], hours)}</span>
-          </Split>
+          </Flow>
         </div>
       )}
     </div>

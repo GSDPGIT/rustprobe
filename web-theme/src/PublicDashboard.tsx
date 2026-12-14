@@ -1,4 +1,4 @@
-import { Columns, Row, Split, Stack } from "@/components/Layout"
+import { Action, Flow, Columns, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
 import type { ViewsProps } from "@/components/ViewOutlet"
@@ -249,12 +249,12 @@ export function App() {
   const incKey = useMemo(() => liveInc.map((i) => `${i.id}:${i.status}:${i.updated_at ?? ""}`).join("|"), [liveInc])
 
   if (slug) {
-    return StatusView ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} /> : <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground"><Row gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("spLoading")}</span></Row></div>
+    return StatusView ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} /> : <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground"><Flow gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("spLoading")}</span></Flow></div>
   }
   if (!me) {
     return (
       <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {meErr ? <Stack space={3} className="surface p-6 text-center"><p role="alert" className="text-danger">{meErr}</p><button type="button" onClick={fetchMe} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{t("retry")}</button></Stack> : <Row gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("connecting")}</span></Row>}
+        {meErr ? <Stack space={3} className="surface p-6 text-center"><p role="alert" className="text-danger">{meErr}</p><Action onClick={fetchMe} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{t("retry")}</Action></Stack> : <Flow gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{t("connecting")}</span></Flow>}
       </div>
     )
   }
@@ -295,12 +295,12 @@ export function App() {
           <Stack space={5}>
             {secs.map(([cc, list]) => (
               <section key={`sec=${cc}`} className="space-y-2.5">
-                <Split className="px-1">
-                  <Row className="text-xs font-semibold text-foreground">
+                <Flow split className="px-1">
+                  <Flow className="text-xs font-semibold text-foreground">
                     {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
                     <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
-                  </Row>
-                </Split>
+                  </Flow>
+                </Flow>
                 {cardsOf(list)}
               </section>
             ))}
@@ -321,14 +321,14 @@ export function App() {
           <div className="absolute inset-0 bg-background/35 dark:bg-background/52" />
         </div>
       )}
-      <div className="rp-scale-shell flex flex-1 flex-col">
+      <Flow column align="stretch" gap={0} className="rp-scale-shell flex-1">
         <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={() => openNode(null)} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
         <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-4 pt-4 sm:px-6">
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => { setMutedInc(incKey); savePref("sessionStorage", "dismissed_incidents", incKey) }} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) { setMutedNotice(cfg.notice); savePref("sessionStorage", "dismissed_notice", cfg.notice) } }} />
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><div className="surface h-20 animate-pulse bg-muted/40" /><div className="surface h-80 animate-pulse bg-muted/40" /></Stack>
               : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><div className="surface h-24 animate-pulse bg-muted/40" /><div className="grid gap-4 lg:grid-cols-2"><div className="surface h-52 animate-pulse bg-muted/40" /><div className="surface h-52 animate-pulse bg-muted/40" /></div></Stack>)
-              : <div className="surface py-16 text-center text-sm text-muted-foreground">节点不存在或未公开显示。<button type="button" onClick={() => openNode(null)} className="ml-2 text-brand underline">返回节点列表</button></div>
+              : <div className="surface py-16 text-center text-sm text-muted-foreground">节点不存在或未公开显示。<Action onClick={() => openNode(null)} className="ml-2 text-brand underline">返回节点列表</Action></div>
           ) : !nodes || !cfg ? (
             <Columns gap={3.5} className="lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-64 animate-pulse bg-muted/40" />)}</Columns>
           ) : (
@@ -337,7 +337,7 @@ export function App() {
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
               <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={(m) => { setGrpMode(m); savePref("localStorage", "rustprobe_group_mode", m) }} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={q} onQueryChange={setQ} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
               {!ordered.length ? <div className="surface py-16 text-center text-sm text-muted-foreground">{t("noNodes")}</div>
-                : !visibleNodes.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">{t("noMatch")}<button type="button" onClick={() => { setQ(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</button></div>
+                : !visibleNodes.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">{t("noMatch")}<Action onClick={() => { setQ(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></div>
                 : view === "grid" ? gridBody()
                 : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={(id) => openNode(id, "all")} onShare={openShare} onWarmDetail={warmDetail} /> : <div className="surface h-96 animate-pulse bg-muted/40" />)
                 : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={(id) => openNode(id, "all")} onShare={openShare} onWarmDetail={warmDetail} /> : <div className="surface h-64 animate-pulse bg-muted/40" />}
@@ -345,7 +345,7 @@ export function App() {
           )}
         </main>
         <SiteFooter />
-      </div>
+      </Flow>
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
       <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom || density !== "standard"}
         density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />

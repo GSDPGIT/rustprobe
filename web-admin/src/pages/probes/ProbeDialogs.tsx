@@ -4,11 +4,10 @@ import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/compon
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
-  Split,
   Stack,
   Switch,
   DataGrid,
@@ -118,7 +117,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
 
         <Stack space={1.5}>
           <div className="text-[11px] font-medium text-muted-foreground">常见探测地址一键填入（也可在上方输入框自由自定义）：</div>
-          <Cluster align="stretch" gap={1.5}>
+          <Flow wrap align="stretch" gap={1.5}>
             {(kind === "http" ? HTTP_PROBE_PRESETS : NET_PRESETS).map((preset) => {
               const target = "url" in preset ? preset.url : kind === "icmp" ? preset.icmp : preset.tcp
               const apply = () => update({
@@ -135,7 +134,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
                 </button>
               )
             })}
-          </Cluster>
+          </Flow>
         </Stack>
 
         {kind === "http" && (
@@ -168,15 +167,15 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
         })}
 
         <section className="space-y-3 border-t pt-4">
-          <Split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Split>
+          <Flow split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Flow>
           <Stack space={1.5}>
-            <Cluster gap={1.5}>
+            <Flow wrap gap={1.5}>
               <span className="text-[11px] font-medium text-muted-foreground">按区域快选：</span>
               <button type="button" disabled={!overseasIds.length} title="排除中国大陆 / 香港 / 澳门及尚未识别地区的节点" onClick={() => selection.select(overseasIds)} className={chipCls(overseasIds.length > 0 && samePick(overseasIds))}>仅海外节点 ({overseasIds.length})</button>
               <button type="button" disabled={!domesticIds.length} onClick={() => selection.select(domesticIds)} className={chipCls(domesticIds.length > 0 && samePick(domesticIds))}>仅国内/港澳 ({domesticIds.length})</button>
               <button type="button" disabled={!nodes.length} onClick={() => selection.select(nodes.map((n) => n.id))} className={chipCls(nodes.length > 0 && selectedIds.length === nodes.length)}>全选</button>
               <button type="button" disabled={!selectedIds.length} onClick={() => selection.select([])} className={chipCls(false)}>清空</button>
-            </Cluster>
+            </Flow>
             {unknownCount > 0 && <p className="text-[11px] text-near">另有 {unknownCount} 台尚未识别地区的节点未自动勾选，请手动确认</p>}
             <p className="text-[11px] text-muted-foreground">未勾选探测的节点在前台卡片将自动显示主题中配置的占位微条（如「OpenAI 响应 · 关闭」），可在「外观 → 主题设置」自定义文案与颜色。</p>
           </Stack>
@@ -203,7 +202,7 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
   return (
     <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} maxWidth="sm:max-w-xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
       <section className="min-w-0 space-y-3">
-        <Split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {ids.length} / {tasks.length}</span></Split>
+        <Flow split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {ids.length} / {tasks.length}</span></Flow>
         <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />
       </section>
     </DialogFormShell>
@@ -265,9 +264,9 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
 
   return (
     <>
-      <div className="flex gap-2">
+      <Flow align="stretch">
         <ScopeFields scope={scope} className="min-w-0 flex-1 sm:w-64 sm:flex-none" />
-      </div>
+      </Flow>
       <ProbeTable view="node" isAdmin={isAdmin} empty={!filtered.length && (nodes.length ? "没有匹配的节点" : "还没有节点")}>
         {filtered.map((node) => {
           const assigned = byNode.get(node.id) ?? [], labelList = assigned.join("、")

@@ -2,14 +2,12 @@ import type { ReactNode } from "react"
 import { Copy, Wrench } from "lucide-react"
 import { Command, copy, Segments } from "@/components/FieldKit"
 import {
+  Flow,
   Badge,
   Button,
   Label,
   ActionMenu,
-  Row,
-  Split,
   Stack,
-  Toolbar,
 } from "@/components/ui"
 import type { CommandPlatform } from "@/lib/agentCommands"
 
@@ -45,7 +43,7 @@ export const UsageBar = ({ percent, warn = 80, crit = 92, barColor }: { percent:
 }
 
 export const SectionHeader = ({ icon, title, right }: { icon?: ReactNode; title: ReactNode; right?: ReactNode }) => (
-  <Split><h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</h3>{right}</Split>
+  <Flow split><h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</h3>{right}</Flow>
 )
 
 export const InfoCard = ({ className = "", title, children }: { className?: string; title?: string; children: ReactNode }) => (
@@ -75,13 +73,13 @@ export function UninstallSnippet({ heading, command, platform, onPlatformChange,
   if (!command) return null
   return (
     <Stack space={2}>
-      <Toolbar>
+      <Flow wrap split>
         <Label className="text-sm font-medium">{heading}</Label>
-        <Row gap={1.5}>
+        <Flow gap={1.5}>
           <Segments label="卸载平台" value={platform} onPick={onPlatformChange} options={[{ key: "unix", label: "Linux/BSD" }, { key: "windows", label: "Windows" }]} />
           <Button variant="ghost" size="sm" onClick={() => copy(command)}><Copy className="size-4" /> 复制</Button>
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
       <Command>{command}</Command>
       {showHint && <p className="text-xs text-muted-foreground">{platform === "windows" ? "在管理员 PowerShell 执行，停止并移除 Windows 服务与二进制文件。" : "在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。"}</p>}
     </Stack>

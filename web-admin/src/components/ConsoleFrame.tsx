@@ -1,3 +1,4 @@
+import { FlexItem, Flow } from "@/components/ui"
 import { useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
 import { behind, outdatedAgents, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
@@ -80,7 +81,7 @@ export function Admin(props: { path: string; go: (to: string) => void; role?: Us
   })()
 
   return (
-    <div className="flex flex-col gap-6 md:flex-row">
+    <Flow column align="stretch" gap={6} className="md:flex-row">
       <nav ref={navEl} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
         {MENU.filter(([, , , restricted]) => isAdmin || !restricted).map(([to, label, Icon]) => {
           const on = path === to || (to === "/admin/ping" && path === "/admin/path-probes")
@@ -91,7 +92,7 @@ export function Admin(props: { path: string; go: (to: string) => void; role?: Us
           )
         })}
       </nav>
-      <div className="min-w-0 flex-1">{content}</div>
-    </div>
+      <FlexItem grow>{content}</FlexItem>
+    </Flow>
   )
 }

@@ -1,4 +1,4 @@
-import { Split, Stack } from "@/components/Layout"
+import { FlexItem, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren, RefObject } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
@@ -251,14 +251,14 @@ export function SyncChartCard({
   const baseY = height - PLOT_PAD.b
   const flipLeft = syncX !== null && syncX > panelW * 0.56
   return (
-    <div className="surface flex flex-col p-3.5">
-      <Split align="start" className="mb-2">
-        <div className="min-w-0">
+    <Flow column align="stretch" gap={0} className="surface p-3.5">
+      <Flow split align="start" className="mb-2">
+        <FlexItem>
           <h4 className="text-xs font-semibold text-foreground">{title}</h4>
           <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
-        </div>
+        </FlexItem>
         {headerExtra}
-      </Split>
+      </Flow>
       <div ref={measureRef} className="relative w-full select-none">
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
           <div style={flipLeft ? { left: `${PLOT_PAD.l + 8}px` } : { right: `${PLOT_PAD.r + 8}px` }}
@@ -266,12 +266,12 @@ export function SyncChartCard({
             <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_SHORT.format(activeTs)}</div>
             <Stack space={0.5}>
               {tooltip.map((entry) => (
-                <Split key={entry.label} gap={3} className="tnum">
+                <Flow split key={entry.label} gap={3} className="tnum">
                   <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                     <span className="size-2 rounded-full" style={{ backgroundColor: entry.color }} />{entry.label}
                   </span>
                   <span className="font-semibold text-foreground">{entry.val}</span>
-                </Split>
+                </Flow>
               ))}
             </Stack>
           </div>
@@ -285,7 +285,7 @@ export function SyncChartCard({
           <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
         </svg>
       </div>
-    </div>
+    </Flow>
   )
 }
 

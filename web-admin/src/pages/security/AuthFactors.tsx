@@ -3,21 +3,18 @@ import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-r
 import { toast } from "sonner"
 import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
   Modal,
-  Row,
-  Split,
   Stack,
   Tiles,
-  Toolbar,
 } from "@/components/ui"
 import { api, type PasskeyItem } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
@@ -47,13 +44,13 @@ export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: 
       <div><h3 className="text-sm font-medium">登录会话</h3><p className="mt-1 text-xs text-muted-foreground">每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。</p></div>
       <div className="divide-y">
         {rows.map((sess) => (
-          <Split key={sess.id} gap={3} className="py-2.5 first:pt-0 last:pb-0">
-            <Row className="min-w-0 text-sm">
+          <Flow split key={sess.id} gap={3} className="py-2.5 first:pt-0 last:pb-0">
+            <Flow shrinkable className="text-sm">
               <span className="tnum">{new Date(sess.created_at * 1000).toLocaleString("zh-CN")}</span>
               {sess.current && <Badge variant="secondary">当前设备</Badge>}
-            </Row>
+            </Flow>
             {!sess.current && <Button size="icon" variant="ghost" title="删除会话" aria-label="删除会话" disabled={Boolean(revokingId)} onClick={() => revoke(sess.id)}><Trash2 /></Button>}
-          </Split>
+          </Flow>
         ))}
       </div>
     </Card>
@@ -64,11 +61,11 @@ function QrMatrix({ payload }: { payload: string }) {
   const path = useMemo(() => { try { return qrSvgPath(encodeQr(payload), 2) } catch { return null } }, [payload])
   if (!path) return null
   return (
-    <div className="inline-flex shrink-0 rounded-xl border bg-white p-2.5 shadow-xs">
+    <Flow fixed inline align="stretch" gap={0} className="rounded-xl border bg-white p-2.5 shadow-xs">
       <svg viewBox={`0 0 ${path.size} ${path.size}`} className="size-40 text-black" shapeRendering="crispEdges" role="img" aria-label="两步验证扫码二维码">
         <rect width={path.size} height={path.size} fill="#ffffff" /><path d={path.d} fill="#000000" />
       </svg>
-    </div>
+    </Flow>
   )
 }
 
@@ -96,19 +93,19 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
   return (
     <Card variant="panel">
       <div>
-        <Row><h3 className="text-sm font-medium">Passkey 通行密钥（WebAuthn）</h3><Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge></Row>
+        <Flow><h3 className="text-sm font-medium">Passkey 通行密钥（WebAuthn）</h3><Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge></Flow>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。</p>
       </div>
       {keys.length > 0 && (
         <div className="divide-y rounded-lg border bg-muted/20 px-3.5">
           {keys.map((item) => (
-            <Split key={item.id} gap={3} className="py-2.5 text-sm">
+            <Flow split key={item.id} gap={3} className="py-2.5 text-sm">
               <Stack space={0.5} className="min-w-0">
-                <Row className="font-medium"><Fingerprint className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">{item.name}</span></Row>
+                <Flow className="font-medium"><Fingerprint className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">{item.name}</span></Flow>
                 <div className="tnum text-xs text-muted-foreground">创建于 {new Date(item.created_at * 1000).toLocaleString("zh-CN")} · {item.last_used ? `最近使用 ${new Date(item.last_used * 1000).toLocaleString("zh-CN")}` : "尚未使用"}</div>
               </Stack>
               <Button size="icon" variant="ghost" title="删除此 Passkey" aria-label="删除此 Passkey" onClick={() => setToRemove(item)}><Trash2 className="text-destructive" /></Button>
-            </Split>
+            </Flow>
           ))}
         </div>
       )}
@@ -158,38 +155,38 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
 
   return (
     <Card variant="panel">
-      <Toolbar align="start" gap={3}>
+      <Flow wrap split align="start" gap={3}>
         <div>
-          <Row><h3 className="text-sm font-medium">两步验证（TOTP 2FA）</h3><Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge></Row>
+          <Flow><h3 className="text-sm font-medium">两步验证（TOTP 2FA）</h3><Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge></Flow>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">开启后，使用应急密码登录后台时需额外校验 6 位动态口令（兼容 Google / Microsoft Authenticator、1Password、iCloud 密码等）或一次性恢复码。</p>
         </div>
         {enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmTurnOff(true)}>关闭两步验证</Button>
           : !enroll && <Button size="sm" disabled={busy} onClick={beginEnroll}><ShieldCheck className="size-4" /> 开启两步验证</Button>}
-      </Toolbar>
+      </Flow>
       {!enabled && enroll && (
         <Stack className="rounded-xl border bg-muted/25 p-4">
-          <div className="flex flex-col items-start gap-4 sm:flex-row">
+          <Flow column align="start" gap={4} className="sm:flex-row">
             <QrMatrix payload={enroll.otpauth_url} />
             <Stack space={3} className="min-w-0 flex-1">
               <Stack space={1}>
                 <div className="text-xs font-medium">1. 使用身份验证器 App 扫描左侧二维码，或手动输入密钥：</div>
-                <Cluster>
+                <Flow wrap>
                   <code className="tnum rounded-md border bg-background px-2.5 py-1 font-mono text-xs select-all">{enroll.secret}</code>
                   <Button size="xs" variant="outline" type="button" onClick={() => copy(enroll.secret, "已复制 Base32 密钥")}><Copy className="size-3" /> 复制密钥</Button>
                   <Button size="xs" variant="ghost" type="button" onClick={() => copy(enroll.otpauth_url, "已复制 otpauth:// 链接")}>复制 URI</Button>
-                </Cluster>
+                </Flow>
               </Stack>
               <form onSubmit={verifyEnroll} className="space-y-2.5 pt-1">
                 <Field label="2. 输入 App 显示的 6 位动态验证码完成绑定">
-                  <Cluster>
+                  <Flow wrap>
                     <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" className="tnum w-36 bg-background tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
                     <Button type="submit" size="sm" disabled={busy || otp.length !== 6}>{busy ? "验证中…" : "验证并启用"}</Button>
                     <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEnroll(null)}>取消</Button>
-                  </Cluster>
+                  </Flow>
                 </Field>
               </form>
             </Stack>
-          </div>
+          </Flow>
         </Stack>
       )}
       {confirmTurnOff && <ConfirmDialog title="关闭两步验证（TOTP 2FA）？" description="关闭后使用应急密码登录不再要求输入 6 位动态验证码，原先生成的恢复码也一并失效。" confirmLabel="确认关闭" busy={busy} onClose={() => setConfirmTurnOff(false)} onConfirm={turnOffTotp} />}

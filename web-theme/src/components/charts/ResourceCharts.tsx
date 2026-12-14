@@ -1,4 +1,4 @@
-import { Cluster, Stack, Toolbar } from "@/components/Layout"
+import { Action, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/fleetClient"
@@ -25,12 +25,12 @@ const C = {
 
 function ModePillSwitch<T extends string>({ value, options, onChange }: { value: T; options: readonly [T, string][]; onChange: (next: T) => void }) {
   return (
-    <div className="inline-flex shrink-0 rounded-md bg-muted p-0.5 text-[10px]">
+    <Flow fixed inline align="stretch" gap={0} className="rounded-md bg-muted p-0.5 text-[10px]">
       {options.map(([key, label]) => (
-        <button key={key} type="button" onClick={() => onChange(key)}
-          className={cn("rounded px-1.5 py-0.5 transition-colors", value === key ? "bg-card font-medium text-foreground shadow-2xs" : "text-muted-foreground")}>{label}</button>
+        <Action key={key} onClick={() => onChange(key)}
+          className={cn("rounded px-1.5 py-0.5 transition-colors", value === key ? "bg-card font-medium text-foreground shadow-2xs" : "text-muted-foreground")}>{label}</Action>
       ))}
-    </div>
+    </Flow>
   )
 }
 
@@ -123,17 +123,17 @@ export function ResourceCharts({
   const panels = (
     <Stack space={3}>
       {showControls && (
-        <Toolbar className="px-0.5 text-[11px] text-muted-foreground">
-          <Cluster className="tnum">
+        <Flow wrap split className="px-0.5 text-[11px] text-muted-foreground">
+          <Flow wrap className="tnum">
             {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
             <span>· 采样 {rows.length} 个点</span>
             <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
-            {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</button>}
-          </Cluster>
+            {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</Action>}
+          </Flow>
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border bg-muted/45 px-2.5 py-1 text-xs font-medium text-foreground select-none hover:bg-muted">
             <input type="checkbox" checked={connectGaps} onChange={(e) => setConnectGaps((e.target as HTMLInputElement).checked)} className="accent-brand" />断点连线
           </label>
-        </Toolbar>
+        </Flow>
       )}
 
       <div className="grid gap-4 lg:grid-cols-2">

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
 import type { Me } from "@/ControlRoom"
-import { Button, Card, Input, Label, Separator, Split, Stack } from "@/components/ui"
+import { Flow, Button, Card, Input, Label, Separator, Stack } from "@/components/ui"
 import { ApiError, login } from "@/lib/controlClient"
 import { loginWithPasskey } from "@/lib/webauthn"
 
@@ -79,18 +79,18 @@ export function Login({ me, onDone }: { me: Me; onDone: () => void }) {
         <form onSubmit={submit} className="space-y-3">
           {subMode && (
             <Stack space={1.5} className="animate-in fade-in slide-in-from-top-1 duration-150">
-              <Split gap={0}>
+              <Flow split gap={0}>
                 <Label htmlFor="username" className="flex items-center gap-1 text-xs"><UserRound className="size-3 text-muted-foreground" /> 用户名</Label>
                 <button type="button" onClick={() => { setSubMode(false); setUser(""); setErr("") }} className={linkCls}>返回主控密码登录</button>
-              </Split>
+              </Flow>
               <Input id="username" type="text" autoComplete="username" spellCheck={false} autoFocus placeholder="输入子账号用户名" value={user} onChange={(e) => setUser(e.target.value)} />
             </Stack>
           )}
           <Stack space={1.5}>
-            <Split gap={0}>
+            <Flow split gap={0}>
               <Label htmlFor="password" className="text-xs">{subMode ? "登录密码" : "应急密码"}</Label>
               {!subMode && <button type="button" onClick={() => { setSubMode(true); setTotpAsked(false); setErr("") }} className={linkCls}>切换子账号登录</button>}
-            </Split>
+            </Flow>
             <Input id="password" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" autoFocus={!ssoOn && !subMode} />
           </Stack>
           {showTotp && (

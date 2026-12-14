@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
-import { Badge, Button, Choice, Columns, Row, SelectItem, Stack, Toolbar } from "@/components/ui"
+import { Flow, Badge, Button, Choice, Columns, SelectItem, Stack } from "@/components/ui"
 import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
 import { useFormSave } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
@@ -85,15 +85,15 @@ export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; on
     <DialogFormShell title="批量绑定 / 解绑探测任务" description={`为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`}
       maxWidth="sm:max-w-lg" locked={busy} onClose={onClose} onSubmit={submit} submitDisabled={busy || picked.size === 0}
       submitLabel={busy ? "处理中…" : mode === "bind_ping_tasks" ? `绑定 ${picked.size} 项到 ${ids.length} 台` : `解绑 ${picked.size} 项（${ids.length} 台）`}>
-      <Toolbar>
+      <Flow wrap split>
         <Segments label="绑定模式" value={mode} onPick={setMode} options={[{ key: "bind_ping_tasks", label: "批量追加绑定" }, { key: "unbind_ping_tasks", label: "批量解除绑定" }]} />
         {tasks && tasks.length > 0 && (
-          <Row gap={1.5} className="text-xs">
+          <Flow gap={1.5} className="text-xs">
             <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set(tasks.map((t) => t.id)))}>全选</Button>
             <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set())}>清空</Button>
-          </Row>
+          </Flow>
         )}
-      </Toolbar>
+      </Flow>
       <Stack space={1.5} className="max-h-64 overflow-y-auto rounded-lg border p-2">
         {tasks === null ? <p className="py-6 text-center text-xs text-muted-foreground">正在加载探测任务列表…</p>
           : !tasks.length ? <p className="py-6 text-center text-xs text-muted-foreground">暂无可用探测任务，请先在「网络拨测」中添加</p>

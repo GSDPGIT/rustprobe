@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
-import { Badge, Button, Cluster, Columns, Row, Stack, Toolbar } from "@/components/ui"
+import { Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
 import { useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
@@ -88,45 +88,45 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
   const warnCnt = rows.filter((w) => w.chain_ok === false || w.chain_ok === 0 || w.dns_ok === false || w.dns_ok === 0 || (typeof w.domain_days === "number" && w.domain_days <= w.alert_days) || (typeof w.cert_days === "number" && w.cert_days <= w.alert_days)).length
   return (
     <AdvancedFold title="域名到期 (RDAP) · DNS 防劫持 · 证书链监控" summary="由 Hub 定期巡检域名注册到期天数、SSL 证书及中间证书链完整性与权威 DNS 解析一致性" onOpen={refresh}
-      badge={<Row gap={1.5}>{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></Row>}>
-      <Toolbar>
+      badge={<Flow gap={1.5}>{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></Flow>}>
+      <Flow wrap split>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><GlobeLock className="size-3.5 shrink-0" /><span>防止因忘记续费域名、缺少中间证书导致移动端报错或上游 DNS 污染劫持。</span></span>
         {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", domain: "", port: 443, expect_dns: "", interval_secs: 3600, alert_days: 14 })}><Plus className="size-4" /> 添加域名监控</Button>}
-      </Toolbar>
+      </Flow>
       {rows.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {rows.map((item) => {
             const hasDom = typeof item.domain_days === "number", hasCert = typeof item.cert_days === "number"
             return (
-              <Toolbar key={item.id} gap={3} className="py-3 text-xs">
+              <Flow wrap split key={item.id} gap={3} className="py-3 text-xs">
                 <Stack space={1.5} className="min-w-0 flex-1">
-                  <Cluster>
+                  <Flow wrap>
                     <span className="text-sm font-medium">{item.name}</span>
                     <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.domain}:{item.port}</code>
                     {item.expect_dns && <span className="tnum text-muted-foreground">期望 IP: {item.expect_dns}</span>}
-                  </Cluster>
-                  <Cluster gap={1.5}>
+                  </Flow>
+                  <Flow wrap gap={1.5}>
                     {hasDom && <DomainDaysTag days={item.domain_days!} alertDays={item.alert_days} />}
                     {hasCert && <CertDaysBadge days={item.cert_days!} />}
                     <FlagCheckTag value={item.chain_ok} okText="证书链完整" failText="证书链缺失/异常" />
                     <FlagCheckTag value={item.dns_ok} okText="DNS 正常" failText="DNS 偏离/劫持" />
                     {!hasDom && !hasCert && item.chain_ok == null && item.dns_ok == null && <span className="text-muted-foreground">等待首次检测</span>}
-                  </Cluster>
+                  </Flow>
                   {(item.resolved_ips || item.last_error) && (
-                    <Cluster className="tnum text-[11px] text-muted-foreground">
+                    <Flow wrap className="tnum text-[11px] text-muted-foreground">
                       {item.resolved_ips && <span>解析结果: {item.resolved_ips}</span>}
                       {item.last_error && <span className="text-over">异常: {item.last_error}</span>}
-                    </Cluster>
+                    </Flow>
                   )}
                 </Stack>
                 {isAdmin && (
-                  <Row gap={1} className="shrink-0">
+                  <Flow fixed gap={1}>
                     <Button size="xs" variant="outline" disabled={probingId === item.id} onClick={() => probe(item)}><Play className="size-3" /> {probingId === item.id ? "检测中…" : "立即检测"}</Button>
                     <Button size="icon" variant="ghost" title="编辑" aria-label="编辑域名监控" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
                     <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                  </Row>
+                  </Flow>
                 )}
-              </Toolbar>
+              </Flow>
             )
           })}
         </div>

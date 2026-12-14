@@ -7,7 +7,7 @@ import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
-import { Button, Card, Cluster, DataGrid, TableHead } from "@/components/ui"
+import { Flow, Button, Card, DataGrid, TableHead } from "@/components/ui"
 import { api, batchNodes, byName, changeSelection, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
@@ -226,7 +226,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
       <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} thresholds={thresholds} />
 
-      <Cluster className="justify-end">
+      <Flow wrap className="justify-end">
         <div className={`mr-auto flex w-full gap-2 sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
           <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
         </div>
@@ -242,7 +242,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             <Button disabled={Boolean(refusal)} onClick={() => setAddOpen(true)}><Plus /> 添加节点</Button>
           </>
         )}
-      </Cluster>
+      </Flow>
 
       <Card variant="table">
         <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef} columns={
@@ -287,7 +287,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       </Card>
 
       {canOp && chosenIds.length > 0 && (
-        <Cluster role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
+        <Flow wrap role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
           <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
           <Button size="xs" variant="ghost" onClick={() => setRawPicked(new Set())} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
           <span className="mx-0.5 h-4 w-px bg-border" />
@@ -310,7 +310,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               <Button size="xs" variant="destructive" disabled={batchRunning} onClick={() => setBatchDlg("delete")}><Trash2 className="size-3.5" /> 删除</Button>
             </>
           )}
-        </Cluster>
+        </Flow>
       )}
 
       {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}

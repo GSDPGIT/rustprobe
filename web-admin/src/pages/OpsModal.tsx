@@ -4,24 +4,23 @@ import { toast } from "sonner"
 import { Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import {
+  FlexItem,
+  Flow,
   Badge,
   Button,
   Choice,
-  Cluster,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
   Modal,
-  Row,
   SelectItem,
   Stack,
   DataGrid,
   TableCell,
   TableHead,
   TableRow,
-  Toolbar,
 } from "@/components/ui"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
@@ -110,10 +109,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
         )}
         {idError && <p role="alert" className="text-xs text-destructive">{idError}</p>}
 
-        <Toolbar>
+        <Flow wrap split>
           <Segments label="轻运维动作" value={tab} onPick={(next) => { setTab(next); setErrMsg(""); setOkMsg("") }} options={[{ key: "inspect", label: "Top 15 进程 & 端口" }, { key: "restart", label: "重启容器 / 服务" }, { key: "upgrade", label: "升级 Agent" }]} />
           {tab === "inspect" && <Button size="sm" disabled={!canRun} onClick={() => runSigned("inspect_top")}><RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{procs ? "刷新实时快照" : "签名抓取快照"}</Button>}
-        </Toolbar>
+        </Flow>
 
         {!node.online && <p className="rounded-md bg-near/15 px-3 py-2 text-xs text-near">该节点当前处于离线状态，需等节点重新连接 Hub 后才能下发实时轻运维指令。</p>}
         {errMsg && <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2.5 text-xs leading-relaxed text-destructive">{errMsg}</div>}
@@ -135,10 +134,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                   </div>
                 </Stack>
                 <Stack space={2}>
-                  <Toolbar>
+                  <Flow wrap split>
                     <h4 className="text-xs font-medium">监听端口列表 ({visiblePorts.length})</h4>
                     <Input value={portQuery} onChange={(e) => setPortQuery(e.target.value)} placeholder="按端口号或进程名过滤…" className="h-7 w-48 text-xs" />
-                  </Toolbar>
+                  </Flow>
                   <div className="max-h-60 overflow-y-auto rounded-xl border [scrollbar-gutter:stable]">
                     <DataGrid columns={
                       <>
@@ -160,9 +159,9 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
             {discoveredUnits.length > 0 && (
               <Stack space={1.5}>
                 <div className="text-xs text-muted-foreground">点击自动填充节点上已发现的容器或守护服务：</div>
-                <Cluster align="stretch" gap={1.5}>
+                <Flow wrap align="stretch" gap={1.5}>
                   {discoveredUnits.map((u) => <button key={u.label} type="button" onClick={() => { setSvcKind(u.kind); setSvcName(u.name) }} className="rounded-md border bg-background px-2 py-1 font-mono text-xs hover:bg-accent">{u.label}</button>)}
-                </Cluster>
+                </Flow>
               </Stack>
             )}
             <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
@@ -287,18 +286,18 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
           {nodes.map((node) => {
             const id = identities[node.id], st = rowStates[node.id]
             return (
-              <Toolbar key={node.id} className="px-3 py-2">
-                <div className="min-w-0">
-                  <Row><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Row>
+              <Flow wrap split key={node.id} className="px-3 py-2">
+                <FlexItem>
+                  <Flow><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Flow>
                   {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
-                </div>
+                </FlexItem>
                 <div className="shrink-0">
                   {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
                     : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
                     : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
                     : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
                 </div>
-              </Toolbar>
+              </Flow>
             )
           })}
         </div>

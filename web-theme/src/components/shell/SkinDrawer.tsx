@@ -1,3 +1,4 @@
+import { Action } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
 import { EDITIONS } from "@/lib/collection"
@@ -48,11 +49,11 @@ export function SkinDrawerTrigger({ activeLayout, open, onToggle }: { activeLayo
   const { lang, t } = useI18n()
   const skin = resolveStudioSkin(activeLayout, false) ?? STUDIO_SKINS[0]
   const name = lang.startsWith("en") ? skin.nameEn : skin.shortName
-  return <button type="button" className="rp-chooser" title={t("skinTitle") + " · " + name}
+  return <Action className="rp-chooser" title={t("skinTitle") + " · " + name}
     aria-label={t("skinTitle")} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? "skin-library" : undefined} onClick={onToggle}>
     <IconPalette className="size-3.5" />
     <span aria-hidden="true" className="rp-chip-pair"><i /><i /></span>
-  </button>
+  </Action>
 }
 
 type DrawerProps = {
@@ -129,9 +130,9 @@ export function SkinDrawerPanel(props: DrawerProps) {
           <small>RustProbe / {label("外观", "Appearance", "外観")}</small>
           <h2>{label("皮肤库", "Themes", "テーマ")} <span>{library.length}</span></h2>
         </div>
-        <button type="button" aria-label={label("收起皮肤栏", "Close theme drawer", "閉じる")} onClick={() => setOpen(false)}>
+        <Action aria-label={label("收起皮肤栏", "Close theme drawer", "閉じる")} onClick={() => setOpen(false)}>
           <IconX className="size-4" />
-        </button>
+        </Action>
       </header>
       <div className="rp-active-skin">
         <SampleTile skin={current} />
@@ -139,24 +140,24 @@ export function SkinDrawerPanel(props: DrawerProps) {
           <small>{label("当前皮肤", "Current", "適用中")}</small>
           <strong>{en ? current.nameEn : current.shortName}</strong>
         </div>
-        <button type="button" title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</button>
-        <button type="button" title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</button>
+        <Action title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</Action>
+        <Action title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</Action>
       </div>
       <div className="rp-density" role="group" aria-label={label("卡片密度", "Card density", "カード密度")}>
         <span>{label("卡片密度", "Density", "密度")}</span>
         {(["comfortable", "standard", "compact"] as const).map((mode, i) =>
-          <button type="button" key={mode} data-spacing={mode} aria-pressed={props.density === mode}
+          <Action key={mode} data-spacing={mode} aria-pressed={props.density === mode}
             onClick={() => props.onDensity(mode)}>
             {[label("舒适", "Roomy", "ゆったり"), label("标准", "Normal", "標準"), label("紧凑", "Dense", "コンパクト")][i]}
-          </button>
+          </Action>
         )}
       </div>
       <div className="rp-library-tools">
         <input type="search" value={query} aria-label={hint} placeholder={hint}
           onInput={event => setQuery(event.currentTarget.value)} />
         <div>
-          {groups.map((key, i) => <button key={key} type="button" aria-pressed={filter === key}
-            onClick={() => setFilter(key)}>{labels[i]} <span>{counts[i]}</span></button>)}
+          {groups.map((key, i) => <Action key={key} aria-pressed={filter === key}
+            onClick={() => setFilter(key)}>{labels[i]} <span>{counts[i]}</span></Action>)}
         </div>
       </div>
       <div className="rp-library-list">
@@ -164,7 +165,7 @@ export function SkinDrawerPanel(props: DrawerProps) {
           const preview = resolveStudioSkin(item.id, item.defaultDark) ?? item
           const name = en ? item.nameEn : item.shortName
           const description = en ? item.descEn : item.desc
-          return <button type="button" key={item.id} className="rp-option" title={name + " · " + description}
+          return <Action key={item.id} className="rp-option" title={name + " · " + description}
             aria-pressed={current.id === item.id} data-choice={item.id} onClick={() => { onSelectLayout(item.id); setOpen(false) }}>
             <SampleTile skin={preview} />
             <span className="rp-option-copy">
@@ -175,11 +176,11 @@ export function SkinDrawerPanel(props: DrawerProps) {
               <small>{description}</small>
             </span>
             <span className="rp-option-mark">{current.id === item.id ? "✓" : item.defaultDark ? "◐" : "○"}</span>
-          </button>
+          </Action>
         })}
         {!choices.length && <p role="status">{label("没有匹配的皮肤", "No matching themes", "該当するテーマはありません")}</p>}
       </div>
-      {isCustom && <button type="button" className="rp-reset" onClick={onReset}>{t("skinReset")}</button>}
+      {isCustom && <Action className="rp-reset" onClick={onReset}>{t("skinReset")}</Action>}
     </aside>
   </>
 }

@@ -1,4 +1,5 @@
-import { Cluster, Row, Split, Tiles } from "@/components/Layout"
+import type { ComponentChildren } from "preact"
+import { Action, FlexItem, Flow, Tiles } from "@/components/Layout"
 import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
@@ -47,26 +48,26 @@ function SlaTrack({ samples, rgbTop, rgbBot, h = 13, sharp = false }: { samples:
   const n = Math.max(1, samples.length)
   const rad = sharp ? "1.5px" : "3px"
   return (
-    <Row align="end" gap={0} className="w-full gap-[2.5px]" style={{ height: `${h}px` }}>
+    <Flow align="end" gap={0} className="w-full gap-[2.5px]" style={{ height: `${h}px` }}>
       {samples.map((b, i) => {
         const ease = Math.pow(n > 1 ? i / (n - 1) : 1, 1.15)
         const st = slaBarStyle(b.sla, rgbTop, rgbBot, ERR_RGB)
         const partial = st.ghostBg !== null
         return (
-          <Row key={i} title={b.tip} align="end" gap={0} className="h-full flex-1 overflow-hidden" style={{ borderRadius: rad, backgroundColor: st.ghostBg ?? "transparent" }}>
+          <div key={i} title={b.tip} className="flex h-full flex-1 items-end overflow-hidden" style={{ borderRadius: rad, backgroundColor: st.ghostBg ?? "transparent" }}>
             <div className="w-full transition-transform duration-150 hover:scale-y-105" style={{ height: `${b.pct}%`, borderRadius: rad, background: `linear-gradient(180deg, rgba(${st.topRgb},${partial ? "0.96" : (0.38 + 0.62 * ease).toFixed(2)}) 0%, rgba(${st.botRgb},${partial ? "0.78" : (0.22 + 0.56 * ease).toFixed(2)}) 100%)` }} />
-          </Row>
+          </div>
         )
       })}
-    </Row>
+    </Flow>
   )
 }
 
 function CapsuleTrack({ samples, rgb, h = 10, sharp = false }: { samples: Sample[]; rgb: string; h?: number; sharp?: boolean }) {
   return (
-    <Row gap={0} className="w-full gap-[2.5px]" style={{ height: `${h}px` }}>
+    <Flow gap={0} className="w-full gap-[2.5px]" style={{ height: `${h}px` }}>
       {samples.map((b, i) => <div key={i} title={b.tip} className="h-full flex-1" style={{ borderRadius: sharp ? "1.5px" : "3px", backgroundColor: `rgba(${b.ok ? rgb : ERR_RGB},0.86)` }} />)}
-    </Row>
+    </Flow>
   )
 }
 
@@ -84,16 +85,16 @@ function SparkArea({ samples, stroke, fillRgb, h = 28 }: { samples: Sample[]; st
 function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: { pctVal: number | null; size?: number; stroke?: number; track: string; fill: string; fg: string; label: string }) {
   const v = clampPct(pctVal), r = (size - stroke) / 2, c = 2 * Math.PI * r
   return (
-    <div className="flex flex-col items-center gap-1">
-      <Row gap={0} className="relative justify-center" style={{ width: size, height: size }}>
+    <Flow column gap={1}>
+      <Flow gap={0} className="relative justify-center" style={{ width: size, height: size }}>
         <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }} aria-hidden="true">
           <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={track} stroke-width={stroke} />
           <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={fill} stroke-width={stroke} stroke-linecap="round" stroke-dasharray={c.toFixed(1)} stroke-dashoffset={(c * (1 - v / 100)).toFixed(1)} />
         </svg>
         <span className="tnum absolute text-[10.5px] font-bold" style={{ color: fg }}>{pctVal === null ? "—" : `${v}%`}</span>
-      </Row>
+      </Flow>
       <span className="text-[10px] font-medium opacity-75" style={{ color: fg }}>{label}</span>
-    </div>
+    </Flow>
   )
 }
 
@@ -180,56 +181,56 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     const g3 = <SlaTrack samples={slaBars} rgbTop={skin.barTopRgb} rgbBot={skin.slaRgb} h={md === "m7" ? 11 : md === "m1" || md === "m2" || md === "m5" ? 14 : 13} sharp={md === "m7" ? true : skin.sharp} />
 
     return (
-      <div className="flex flex-col gap-2">
+      <Flow column align="stretch">
         {r1On && (
-          <div className="flex flex-col gap-1.5">
-            <Split className="text-[10.5px]">
+          <Flow column align="stretch" gap={1.5}>
+            <Flow split className="text-[10.5px]">
               <span className="flex min-w-0 items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.accent, boxShadow: `0 0 6px ${skin.accent}` }} /><span className="truncate font-semibold" style={{ color: skin.fg }} title={r1Name}>{r1Name}</span><span className="tnum shrink-0 font-bold" style={{ color: skin.accent }}>{r1Ms}</span></span>
               <span className="tnum shrink-0 text-[10px]" style={{ color: skin.okHex }}>{r1Loss}</span>
-            </Split>
+            </Flow>
             {g1}
-          </div>
+          </Flow>
         )}
         {r2Show && (
-          <div className="flex flex-col gap-1.5" style={r1On ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
-            <Split className="text-[10.5px]">
+          <Flow column align="stretch" gap={1.5} style={r1On ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
+            <Flow split className="text-[10.5px]">
               <span className="flex min-w-0 items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: r2Hex }} /><span className="truncate font-semibold" style={{ color: skin.fg }} title={r2Name}>{r2Name}</span>{r2Ms && <span className="tnum shrink-0 font-bold" style={{ color: r2Hex }}>{r2Ms}</span>}</span>
               {r2Bound ? <span className="tnum shrink-0 text-[10px]" style={{ color: r2RightHex }}>{r2Right}</span> : <span className="tnum shrink-0 px-2 py-px text-[9.5px] font-bold" style={{ borderRadius: skin.sharp ? "3px" : "999px", backgroundColor: `rgba(${r2Rgb},0.14)`, color: r2Hex, border: `1px solid rgba(${r2Rgb},0.3)` }}>{r2Right}</span>}
-            </Split>
+            </Flow>
             {g2}
-          </div>
+          </Flow>
         )}
         {showSla && (
-          <div className="flex flex-col gap-1.5" style={r1On || r2Show ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
-            <Split className="text-[10.5px]">
+          <Flow column align="stretch" gap={1.5} style={r1On || r2Show ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
+            <Flow split className="text-[10.5px]">
               <span className="flex items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.slaHex }} /><span className="font-semibold" style={{ color: skin.fg }}>{en ? "30d Uptime" : "30 天在线率"}</span></span>
               <span className="tnum font-bold" style={{ color: skin.slaHex }}>{slaVal != null ? `${slaVal.toFixed(2)}%` : "—"}</span>
-            </Split>
+            </Flow>
             {g3}
-          </div>
+          </Flow>
         )}
-      </div>
+      </Flow>
     )
   }
 
-  const shareEl = <button type="button" title={en ? "Share node card" : "生成节点卡片分享"} aria-label={en ? "Share node" : "分享节点"} onClick={(e) => { e.stopPropagation(); onShare(node) }} className="rp-share inline-flex size-6 items-center justify-center rounded-md transition-opacity" style={{ color: skin.muted }}><IconShare className="size-3.5" /></button>
+  const shareEl = <Action title={en ? "Share node card" : "生成节点卡片分享"} aria-label={en ? "Share node" : "分享节点"} onClick={(e) => { e.stopPropagation(); onShare(node) }} className="rp-share inline-flex size-6 items-center justify-center rounded-md transition-opacity" style={{ color: skin.muted }}><IconShare className="size-3.5" /></Action>
   const chipRad = skin.sharp ? "3px" : "6px"
   const footBilling = showBilling ? (
-    <Split className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}>
-      <Cluster gap={1.5}>
+    <Flow split className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}>
+      <Flow wrap gap={1.5}>
         {priceTag && <span className="px-1.5 py-0.5" style={{ borderRadius: chipRad, backgroundColor: skin.subBg, color: skin.muted }}>{priceTag}</span>}
         {remTag && <span className="px-1.5 py-0.5 font-bold" style={{ borderRadius: chipRad, backgroundColor: `rgba(${skin.okRgb},0.13)`, color: skin.okHex }}>{remTag}</span>}
-      </Cluster>
+      </Flow>
       <span className="shrink-0 px-1.5 py-0.5" style={{ borderRadius: chipRad, backgroundColor: skin.subBg, color: skin.fg }}>{expTag}</span>
-    </Split>
+    </Flow>
   ) : null
 
   const downMask = down ? (
-    <Row gap={0} className="pointer-events-none absolute inset-0 justify-center">
+    <Flow gap={0} className="pointer-events-none absolute inset-0 justify-center">
       <span className="rounded-full px-3 py-1 text-xs font-semibold" style={{ backgroundColor: skin.dark ? "rgba(0,0,0,0.75)" : "rgba(255,255,255,0.88)", color: maint ? "#38bdf8" : skin.offHex, border: `1px solid ${maint ? "rgba(56,189,248,0.4)" : `rgba(${skin.offRgb},0.4)`}` }}>
         {maint ? muteRemainingText(node.mute_until) : (en ? "Offline" : ja ? "オフライン" : "节点离线")}
       </span>
-    </Row>
+    </Flow>
   ) : null
 
   const baseStyle: Record<string, string | undefined> = {
@@ -253,10 +254,10 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const heroGrad = skin.dark ? `linear-gradient(135deg, #ffffff 0%, rgb(${skin.barTopRgb}) 100%)` : `linear-gradient(135deg, ${skin.fg} 0%, rgb(${skin.barTopRgb}) 100%)`
   const barGrad = `linear-gradient(90deg, rgb(${skin.barTopRgb}) 0%, rgb(${skin.barBotRgb}) 100%)`
   const quietFoot = showBilling ? (
-    <Split gap={0} className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
-      <Row>{priceTag && <span>{priceTag}</span>}{priceTag && remTag && <span className="opacity-35">/</span>}{remTag && <span className="font-bold" style={{ color: skin.okHex }}>{remTag}</span>}</Row>
+    <Flow split gap={0} className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
+      <Flow>{priceTag && <span>{priceTag}</span>}{priceTag && remTag && <span className="opacity-35">/</span>}{remTag && <span className="font-bold" style={{ color: skin.okHex }}>{remTag}</span>}</Flow>
       <span>{expTag}</span>
-    </Split>
+    </Flow>
   ) : null
 
   const design = skin.arch
@@ -279,359 +280,345 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     )
   }
 
+  const surface = (layout: string, body: ComponentChildren, style = baseStyle) => (
+    <article {...cardEvents} style={style} className={cn(
+      "group relative flex-1 min-w-0 cursor-pointer select-none hover:-translate-y-0.5",
+      design === "mclaren-mono-2col" ? "transition-all duration-300" : "transition-transform duration-150",
+      layout,
+    )}>{body}</article>
+  )
+
   if (skin.arch === "blade-wide") {
-    return (
-      <article {...cardEvents} style={baseStyle} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col gap-3 p-4 select-none transition-transform duration-150 hover:-translate-y-0.5">
-        <Split>
-          <Row shrinkable gap={2.5}>
-            <CountryFlag code={node.country} />
-            <div className="min-w-0">
-              <Row gap={1.5}><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Row>
-              <Row gap={1.5} className="tnum text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"}</span>{node.virt && node.virt !== "none" && <span>· {node.virt.toUpperCase()}</span>}<span>· {node.cpu_cores}C</span><EdgeTelemetryPills node={node} /></Row>
-            </div>
-          </Row>
-          <Row gap={1} className="shrink-0">{shareEl}<span className="tnum inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[10.5px] font-semibold" style={{ borderRadius: skin.sharp ? "4px" : "999px", backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.3)` }}><span className="size-1.5 rounded-full" style={{ backgroundColor: stHex }} />{upTxt}</span></Row>
-        </Split>
-        <RemarkPills node={node} />{routesBlock}
-        <div className={cn("grid grid-cols-1 gap-4 md:grid-cols-[1fr_1.42fr]", dimCls)}>
-          <div className="flex flex-col justify-between gap-2.5 p-3" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, borderRadius: skin.sharp ? "4px" : "12px" }}>
-            <div>
-              <Split align="stretch" gap={0} className="text-[10px]" style={{ color: skin.muted }}><span>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "CPU Headroom" : "算力余量")}</span><span className="tnum">{node.traffic_limit > 0 ? resetText : `${node.cpu_cores}${en ? "C" : " 核"}`}</span></Split>
-              <div className="tnum mt-1 text-[26px] font-extrabold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</div>
-              <div className="mt-2 h-[5px] w-full overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full transition-all duration-300" style={{ width: `${Math.max(4, remPct ?? 0)}%`, backgroundColor: skin.accent, boxShadow: `0 0 8px ${skin.accent}` }} /></div>
-            </div>
-            <Tiles columns={3} className="tnum">
-              {([["CPU", cpu], [en ? "MEM" : "内存", mem], [en ? "DISK" : "磁盘", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div><div className="text-[13px] font-bold">{pctText(v)}</div></div>)}
-            </Tiles>
-            <Split gap={0} className="tnum pt-1.5 text-[10.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span style={{ color: skin.accent }}>↑ {m ? rate(m.net_tx) : "—"}</span></Split>
+    return surface("flex flex-col gap-3 p-4", <>
+      <Flow split>
+        <Flow shrinkable gap={2.5}>
+          <CountryFlag code={node.country} />
+          <FlexItem>
+            <Flow gap={1.5}><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Flow>
+            <Flow gap={1.5} className="tnum text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"}</span>{node.virt && node.virt !== "none" && <span>· {node.virt.toUpperCase()}</span>}<span>· {node.cpu_cores}C</span><EdgeTelemetryPills node={node} /></Flow>
+          </FlexItem>
+        </Flow>
+        <Flow fixed gap={1}>{shareEl}<span className="tnum inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[10.5px] font-semibold" style={{ borderRadius: skin.sharp ? "4px" : "999px", backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.3)` }}><span className="size-1.5 rounded-full" style={{ backgroundColor: stHex }} />{upTxt}</span></Flow>
+      </Flow>
+      <RemarkPills node={node} />{routesBlock}
+      <div className={cn("grid grid-cols-1 gap-4 md:grid-cols-[1fr_1.42fr]", dimCls)}>
+        <Flow column split align="stretch" gap={2.5} className="p-3" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, borderRadius: skin.sharp ? "4px" : "12px" }}>
+          <div>
+            <Flow split align="stretch" gap={0} className="text-[10px]" style={{ color: skin.muted }}><span>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "CPU Headroom" : "算力余量")}</span><span className="tnum">{node.traffic_limit > 0 ? resetText : `${node.cpu_cores}${en ? "C" : " 核"}`}</span></Flow>
+            <div className="tnum mt-1 text-[26px] font-extrabold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</div>
+            <div className="mt-2 h-[5px] w-full overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full transition-all duration-300" style={{ width: `${Math.max(4, remPct ?? 0)}%`, backgroundColor: skin.accent, boxShadow: `0 0 8px ${skin.accent}` }} /></div>
           </div>
-          <div className="flex flex-col justify-center">{telemetryBlock()}</div>
-        </div>
-        {footBilling}{downMask}
-      </article>
-    )
+          <Tiles columns={3} className="tnum">
+            {([["CPU", cpu], [en ? "MEM" : "内存", mem], [en ? "DISK" : "磁盘", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div><div className="text-[13px] font-bold">{pctText(v)}</div></div>)}
+          </Tiles>
+          <Flow split gap={0} className="tnum pt-1.5 text-[10.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span style={{ color: skin.accent }}>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
+        </Flow>
+        <Flow column align="stretch" gap={0} className="justify-center">{telemetryBlock()}</Flow>
+      </div>
+      {footBilling}{downMask}
+    </>)
   }
 
   if (skin.arch === "terminal-hud") {
-    return (
-      <article {...cardEvents} style={baseStyle} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col gap-2.5 p-3.5 font-mono select-none transition-transform duration-150 hover:-translate-y-0.5">
-        <Split className="pb-2" style={{ borderBottom: `1px dashed ${skin.border}` }}>
-          <Row shrinkable gap={1.5}><span style={{ color: skin.accent }}>&gt;</span><CountryFlag code={node.country} /><h3 className="truncate text-[13px] font-bold" style={{ color: skin.fg }}>{node.name}</h3><span className="text-[9.5px]" style={{ color: skin.muted }}>[{node.cpu_cores}C]</span></Row>
-          <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>[{node.online ? `OK ${upTxt}` : upTxt}]</span></Row>
-        </Split>
-        <RemarkPills node={node} />{routesBlock}
-        <div className={cn("tnum flex flex-col gap-2 rounded-[4px] p-2.5 text-[10px]", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}>
-          <Tiles gap={0} className="gap-x-3 gap-y-2">
-            {([["CPU", cpu, false], ["MEM", mem, false], ["DSK", disk, false], ["REM", remPct, true]] as [string, number | null, boolean][]).map(([k, v, isRem]) => {
-              const c = clampPct(v), crit = !isRem && c >= 90, warn = !isRem && c >= 75
-              const bg = crit ? "linear-gradient(90deg, rgba(251,113,133,0.42) 0%, #fb7185 68%, #ffe4e6 100%)" : warn ? "linear-gradient(90deg, rgba(251,191,36,0.40) 0%, #fbbf24 68%, #fef3c7 100%)" : isRem ? (skin.dark ? `linear-gradient(90deg, rgba(${skin.okRgb},0.30) 0%, rgba(${skin.okRgb},0.86) 68%, #ecfdf5 100%)` : `linear-gradient(90deg, rgba(${skin.okRgb},0.55) 0%, ${skin.okHex} 100%)`) : (skin.dark ? `linear-gradient(90deg, rgba(${skin.barBotRgb},0.30) 0%, rgba(${skin.barTopRgb},0.88) 68%, #ffffff 100%)` : `linear-gradient(90deg, rgba(${skin.barBotRgb},0.55) 0%, rgb(${skin.barTopRgb}) 100%)`)
-              const glow = !skin.dark ? "none" : crit ? "0 0 10px rgba(251,113,133,0.52)" : warn ? "0 0 10px rgba(251,191,36,0.45)" : `0 0 10px rgba(${isRem ? skin.okRgb : skin.barTopRgb},0.46)`
-              return (
-                <div key={k} className="grid grid-cols-[26px_1fr_28px] items-center gap-1.5">
-                  <span className="font-semibold tracking-wider" style={{ color: skin.muted }}>{k}</span>
-                  <div className="relative h-[6px] overflow-hidden rounded-[2px]" style={{ backgroundColor: skin.trackBg, boxShadow: skin.dark ? "inset 0 1px 2px rgba(0,0,0,0.55)" : "inset 0 1px 2px rgba(15,23,42,0.12)" }}>
-                    {c > 0 && <div className="relative h-full rounded-[2px] transition-all duration-300" style={{ width: `${Math.max(5, c)}%`, background: bg, boxShadow: glow }}>{skin.dark && <span aria-hidden="true" className="absolute inset-y-0 right-0 w-[2px]" style={{ backgroundColor: "#ffffff", boxShadow: "0 0 6px #ffffff" }} />}</div>}
-                  </div>
-                  <span className="text-right font-bold" style={{ color: skin.fg }}>{v !== null ? `${c}%` : "—"}</span>
-                </div>
-              )
-            })}
-          </Tiles>
-          <Split gap={0} className="pt-1.5 text-[10px]" style={{ borderTop: `1px dashed ${skin.rowBorder}`, color: skin.muted }}><span>RX {m ? rate(m.net_rx) : "—"} · TX {m ? rate(m.net_tx) : "—"}</span><span>MO {compactBytes(mUsed, base)}</span></Split>
-        </div>
-        <div className={dimCls}>{telemetryBlock()}</div>
-        {footBilling}{downMask}
-      </article>
-    )
-  }
-
-  if (skin.arch === "compact-4col") {
-    return (
-      <article {...cardEvents} style={baseStyle} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col gap-2 p-3.5 select-none transition-transform duration-150 hover:-translate-y-0.5">
-        <Split gap={1.5}>
-          <Row shrinkable gap={1.5}><CountryFlag code={node.country} /><h3 className="truncate text-[13px] font-bold" style={{ color: skin.fg }}>{node.name}</h3></Row>
-          <Row gap={0.5} className="shrink-0">{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Row>
-        </Split>
-        {routesBlock}
-        <div className={cn("tnum flex items-baseline justify-between gap-2 rounded-[9px] px-2.5 py-1.5", dimCls)} style={{ backgroundColor: skin.subBg }}>
-          <Row align="baseline" gap={1}><span className="text-[18px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span><span className="text-[9.5px]" style={{ color: skin.muted }}>{en ? "REM" : "余量"}</span></Row>
-          <div className="text-[10px]" style={{ color: skin.muted }}>C{cpu !== null ? Math.round(cpu) : "—"} M{mem !== null ? Math.round(mem) : "—"} D{disk !== null ? Math.round(disk) : "—"}</div>
-        </div>
-        <div className={dimCls}>{telemetryBlock()}</div>
-        <Split gap={0} className="tnum mt-auto pt-1.5 text-[9.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
-          <span>↓{m ? rate(m.net_rx) : "—"}</span>
-          {showBilling && <span className="font-semibold" style={{ color: skin.okHex }}>{remTag ?? priceTag ?? expTag}</span>}
-        </Split>
-        {downMask}
-      </article>
-    )
-  }
-
-  if (skin.arch === "segmented-16") {
-    return (
-      <article {...cardEvents} style={{ ...baseStyle, borderTopWidth: skin.topHighlight ? "2px" : "1px" }} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col gap-2.5 p-4 select-none transition-transform duration-150 hover:-translate-y-0.5">
-        <Split className="pb-2" style={{ borderBottom: `1px solid ${skin.rowBorder}` }}>
-          <Row shrinkable>
-            <CountryFlag code={node.country} />
-            <div className="min-w-0">
-              <Row gap={1.5}><h3 className="truncate text-[14px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Row>
-              <div className="tnum text-[10px]" style={{ color: skin.muted }}>{node.os ? distroShort(node.os) : (en ? "Pending" : "等待上报")} · {node.cpu_cores}C · {en ? "Mo" : "月"} {compactBytes(mUsed, base)}</div>
-            </div>
-          </Row>
-          <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[10px] font-bold" style={{ color: stHex }}>● {upTxt}</span></Row>
-        </Split>
-        <RemarkPills node={node} />{routesBlock}
-        <div className={cn("tnum flex flex-col gap-2", dimCls)}>
-          {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#0284c7"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, col]) => {
-            const lit = v === null ? 0 : Math.round((clampPct(v) / 100) * 16)
+    return surface("flex flex-col gap-2.5 p-3.5 font-mono", <>
+      <Flow split className="pb-2" style={{ borderBottom: `1px dashed ${skin.border}` }}>
+        <Flow shrinkable gap={1.5}><span style={{ color: skin.accent }}>&gt;</span><CountryFlag code={node.country} /><h3 className="truncate text-[13px] font-bold" style={{ color: skin.fg }}>{node.name}</h3><span className="text-[9.5px]" style={{ color: skin.muted }}>[{node.cpu_cores}C]</span></Flow>
+        <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>[{node.online ? `OK ${upTxt}` : upTxt}]</span></Flow>
+      </Flow>
+      <RemarkPills node={node} />{routesBlock}
+      <div className={cn("tnum flex flex-col gap-2 rounded-[4px] p-2.5 text-[10px]", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}>
+        <Tiles gap={0} className="gap-x-3 gap-y-2">
+          {([["CPU", cpu, false], ["MEM", mem, false], ["DSK", disk, false], ["REM", remPct, true]] as [string, number | null, boolean][]).map(([k, v, isRem]) => {
+            const c = clampPct(v), crit = !isRem && c >= 90, warn = !isRem && c >= 75
+            const bg = crit ? "linear-gradient(90deg, rgba(251,113,133,0.42) 0%, #fb7185 68%, #ffe4e6 100%)" : warn ? "linear-gradient(90deg, rgba(251,191,36,0.40) 0%, #fbbf24 68%, #fef3c7 100%)" : isRem ? (skin.dark ? `linear-gradient(90deg, rgba(${skin.okRgb},0.30) 0%, rgba(${skin.okRgb},0.86) 68%, #ecfdf5 100%)` : `linear-gradient(90deg, rgba(${skin.okRgb},0.55) 0%, ${skin.okHex} 100%)`) : (skin.dark ? `linear-gradient(90deg, rgba(${skin.barBotRgb},0.30) 0%, rgba(${skin.barTopRgb},0.88) 68%, #ffffff 100%)` : `linear-gradient(90deg, rgba(${skin.barBotRgb},0.55) 0%, rgb(${skin.barTopRgb}) 100%)`)
+            const glow = !skin.dark ? "none" : crit ? "0 0 10px rgba(251,113,133,0.52)" : warn ? "0 0 10px rgba(251,191,36,0.45)" : `0 0 10px rgba(${isRem ? skin.okRgb : skin.barTopRgb},0.46)`
             return (
-              <div key={k} className="grid grid-cols-[30px_1fr_34px] items-center gap-2 text-[10px]">
-                <span className="font-semibold" style={{ color: skin.muted }}>{k}</span>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(16, minmax(0, 1fr))", gap: "2px" }}>
-                  {Array.from({ length: 16 }, (_, idx) => <span key={idx} className="h-[7px]" style={{ borderRadius: "1px", backgroundColor: idx < lit ? col : skin.trackBg, opacity: idx < lit ? 0.55 + (idx / 16) * 0.45 : 1 }} />)}
+              <div key={k} className="grid grid-cols-[26px_1fr_28px] items-center gap-1.5">
+                <span className="font-semibold tracking-wider" style={{ color: skin.muted }}>{k}</span>
+                <div className="relative h-[6px] overflow-hidden rounded-[2px]" style={{ backgroundColor: skin.trackBg, boxShadow: skin.dark ? "inset 0 1px 2px rgba(0,0,0,0.55)" : "inset 0 1px 2px rgba(15,23,42,0.12)" }}>
+                  {c > 0 && <div className="relative h-full rounded-[2px] transition-all duration-300" style={{ width: `${Math.max(5, c)}%`, background: bg, boxShadow: glow }}>{skin.dark && <span aria-hidden="true" className="absolute inset-y-0 right-0 w-[2px]" style={{ backgroundColor: "#ffffff", boxShadow: "0 0 6px #ffffff" }} />}</div>}
                 </div>
-                <span className="text-right font-bold" style={{ color: skin.fg }}>{pctText(v)}</span>
+                <span className="text-right font-bold" style={{ color: skin.fg }}>{v !== null ? `${c}%` : "—"}</span>
               </div>
             )
           })}
-        </div>
-        <Split gap={0} className="tnum py-1 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Split>
-        <div className={dimCls}>{telemetryBlock()}</div>
-        {footBilling}{downMask}
-      </article>
-    )
+        </Tiles>
+        <Flow split gap={0} className="pt-1.5 text-[10px]" style={{ borderTop: `1px dashed ${skin.rowBorder}`, color: skin.muted }}><span>RX {m ? rate(m.net_rx) : "—"} · TX {m ? rate(m.net_tx) : "—"}</span><span>MO {compactBytes(mUsed, base)}</span></Flow>
+      </div>
+      <div className={dimCls}>{telemetryBlock()}</div>
+      {footBilling}{downMask}
+    </>)
+  }
+
+  if (skin.arch === "compact-4col") {
+    return surface("flex flex-col gap-2 p-3.5", <>
+      <Flow split gap={1.5}>
+        <Flow shrinkable gap={1.5}><CountryFlag code={node.country} /><h3 className="truncate text-[13px] font-bold" style={{ color: skin.fg }}>{node.name}</h3></Flow>
+        <Flow fixed gap={0.5}>{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Flow>
+      </Flow>
+      {routesBlock}
+      <div className={cn("tnum flex items-baseline justify-between gap-2 rounded-[9px] px-2.5 py-1.5", dimCls)} style={{ backgroundColor: skin.subBg }}>
+        <Flow align="baseline" gap={1}><span className="text-[18px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span><span className="text-[9.5px]" style={{ color: skin.muted }}>{en ? "REM" : "余量"}</span></Flow>
+        <div className="text-[10px]" style={{ color: skin.muted }}>C{cpu !== null ? Math.round(cpu) : "—"} M{mem !== null ? Math.round(mem) : "—"} D{disk !== null ? Math.round(disk) : "—"}</div>
+      </div>
+      <div className={dimCls}>{telemetryBlock()}</div>
+      <Flow split gap={0} className="tnum mt-auto pt-1.5 text-[9.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
+        <span>↓{m ? rate(m.net_rx) : "—"}</span>
+        {showBilling && <span className="font-semibold" style={{ color: skin.okHex }}>{remTag ?? priceTag ?? expTag}</span>}
+      </Flow>
+      {downMask}
+    </>)
+  }
+
+  if (skin.arch === "segmented-16") {
+    return surface("flex flex-col gap-2.5 p-4", <>
+      <Flow split className="pb-2" style={{ borderBottom: `1px solid ${skin.rowBorder}` }}>
+        <Flow shrinkable>
+          <CountryFlag code={node.country} />
+          <FlexItem>
+            <Flow gap={1.5}><h3 className="truncate text-[14px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Flow>
+            <div className="tnum text-[10px]" style={{ color: skin.muted }}>{node.os ? distroShort(node.os) : (en ? "Pending" : "等待上报")} · {node.cpu_cores}C · {en ? "Mo" : "月"} {compactBytes(mUsed, base)}</div>
+          </FlexItem>
+        </Flow>
+        <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-bold" style={{ color: stHex }}>● {upTxt}</span></Flow>
+      </Flow>
+      <RemarkPills node={node} />{routesBlock}
+      <div className={cn("tnum flex flex-col gap-2", dimCls)}>
+        {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#0284c7"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, col]) => {
+          const lit = v === null ? 0 : Math.round((clampPct(v) / 100) * 16)
+          return (
+            <div key={k} className="grid grid-cols-[30px_1fr_34px] items-center gap-2 text-[10px]">
+              <span className="font-semibold" style={{ color: skin.muted }}>{k}</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(16, minmax(0, 1fr))", gap: "2px" }}>
+                {Array.from({ length: 16 }, (_, idx) => <span key={idx} className="h-[7px]" style={{ borderRadius: "1px", backgroundColor: idx < lit ? col : skin.trackBg, opacity: idx < lit ? 0.55 + (idx / 16) * 0.45 : 1 }} />)}
+              </div>
+              <span className="text-right font-bold" style={{ color: skin.fg }}>{pctText(v)}</span>
+            </div>
+          )
+        })}
+      </div>
+      <Flow split gap={0} className="tnum py-1 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
+      <div className={dimCls}>{telemetryBlock()}</div>
+      {footBilling}{downMask}
+    </>, { ...baseStyle, borderTopWidth: skin.topHighlight ? "2px" : "1px" })
   }
 
   if (skin.arch === "raycast-2col") {
-    return (
-      <article {...cardEvents} style={baseStyle} className="group relative grid flex-1 min-w-0 cursor-pointer grid-cols-1 gap-4 p-4 select-none transition-transform duration-150 hover:-translate-y-0.5 md:grid-cols-[0.95fr_1.25fr]">
-        <div className="flex min-w-0 flex-col justify-between gap-2.5">
-          <div>
-            <Split>
-              <Row shrinkable><CountryFlag code={node.country} /><h3 className="truncate text-[14.5px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3></Row>
-              <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Row>
-            </Split>
-            <div className="tnum mt-0.5 text-[10px]" style={{ color: skin.muted }}>{node.os ? distroShort(node.os) : "等待上报"} · {node.cpu_cores}C</div>
-            <div className="mt-1"><RemarkPills node={node} />{routesBlock}</div>
-          </div>
-          <div className={cn("tnum rounded-[11px] p-2.5", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
-            <Split align="baseline" gap={0}><span className="text-[10px]" style={{ color: skin.muted }}>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "Headroom" : "可用余量")}</span><span className="text-[20px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span></Split>
-            <Tiles columns={3} className="mt-2 text-[10px]">
-              {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><span style={{ color: skin.muted }}>{k} </span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></div>)}
-            </Tiles>
-            <Split gap={0} className="mt-1.5 pt-1.5 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span></Split>
-          </div>
-          {footBilling}
+    return surface("grid grid-cols-1 gap-4 p-4 md:grid-cols-[0.95fr_1.25fr]", <>
+      <Flow shrinkable column split align="stretch" gap={2.5}>
+        <div>
+          <Flow split>
+            <Flow shrinkable><CountryFlag code={node.country} /><h3 className="truncate text-[14.5px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3></Flow>
+            <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Flow>
+          </Flow>
+          <div className="tnum mt-0.5 text-[10px]" style={{ color: skin.muted }}>{node.os ? distroShort(node.os) : "等待上报"} · {node.cpu_cores}C</div>
+          <div className="mt-1"><RemarkPills node={node} />{routesBlock}</div>
         </div>
-        <div className={cn("flex min-w-0 flex-col justify-center md:border-l md:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
-        {downMask}
-      </article>
-    )
+        <div className={cn("tnum rounded-[11px] p-2.5", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
+          <Flow split align="baseline" gap={0}><span className="text-[10px]" style={{ color: skin.muted }}>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "Headroom" : "可用余量")}</span><span className="text-[20px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span></Flow>
+          <Tiles columns={3} className="mt-2 text-[10px]">
+            {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><span style={{ color: skin.muted }}>{k} </span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></div>)}
+          </Tiles>
+          <Flow split gap={0} className="mt-1.5 pt-1.5 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span></Flow>
+        </div>
+        {footBilling}
+      </Flow>
+      <div className={cn("flex min-w-0 flex-col justify-center md:border-l md:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {downMask}
+    </>)
   }
 
   if (skin.arch === "tailscale-wide") {
     const rail = skin.id === "s396" ? { borderLeft: skin.dark ? "3px solid rgba(248,250,252,0.52)" : "3px solid rgba(24,24,27,0.42)" } : skin.id === "s495" ? { borderLeft: `3px solid ${skin.accent}` } : {}
-    return (
-      <article {...cardEvents} style={{ ...baseStyle, ...rail }} className="group relative grid flex-1 min-w-0 cursor-pointer grid-cols-1 items-center gap-4 px-5 py-3.5 select-none transition-transform duration-150 hover:-translate-y-0.5 lg:grid-cols-[1.1fr_1.15fr_1.45fr]">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Split>
-            <Row shrinkable gap={2.5}><CountryFlag code={node.country} /><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3><span className="tnum shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.13)`, color: stHex }}>● {upTxt}</span></Row>
-            {shareEl}
-          </Split>
-          <Cluster className="tnum text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"} · {node.cpu_cores}C</span>{priceTag && <span>{priceTag}</span>}{remTag && <strong style={{ color: skin.okHex }}>{remTag}</strong>}{showBilling && <span>{expTag}</span>}</Cluster>
-          <RemarkPills node={node} />{routesBlock}
-        </div>
-        <div className={cn("tnum flex flex-col gap-2", dimCls)}>
-          <Tiles columns={4}>
-            {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
-              <div key={k} className="px-2 py-1.5" style={{ backgroundColor: skin.subBg, borderRadius: skin.sharp ? "3px" : "8px", border: `1px solid ${skin.rowBorder}` }}>
-                <div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div>
-                <div className="mt-0.5 text-[13px] font-bold" style={{ color: skin.fg }}>{pctText(v)}</div>
-                <div className="mt-1 h-[3px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
-              </div>
-            ))}
-          </Tiles>
-          <Split gap={0} className="text-[10.5px]" style={{ color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"} · ↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月用"} {compactBytes(mUsed, base)}</span></Split>
-        </div>
-        <div className={cn("min-w-0 lg:border-l lg:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
-        {downMask}
-      </article>
-    )
+    return surface("grid grid-cols-1 items-center gap-4 px-5 py-3.5 lg:grid-cols-[1.1fr_1.15fr_1.45fr]", <>
+      <Flow shrinkable column align="stretch" gap={1.5}>
+        <Flow split>
+          <Flow shrinkable gap={2.5}><CountryFlag code={node.country} /><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3><span className="tnum shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.13)`, color: stHex }}>● {upTxt}</span></Flow>
+          {shareEl}
+        </Flow>
+        <Flow wrap className="tnum text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"} · {node.cpu_cores}C</span>{priceTag && <span>{priceTag}</span>}{remTag && <strong style={{ color: skin.okHex }}>{remTag}</strong>}{showBilling && <span>{expTag}</span>}</Flow>
+        <RemarkPills node={node} />{routesBlock}
+      </Flow>
+      <div className={cn("tnum flex flex-col gap-2", dimCls)}>
+        <Tiles columns={4}>
+          {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
+            <div key={k} className="px-2 py-1.5" style={{ backgroundColor: skin.subBg, borderRadius: skin.sharp ? "3px" : "8px", border: `1px solid ${skin.rowBorder}` }}>
+              <div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div>
+              <div className="mt-0.5 text-[13px] font-bold" style={{ color: skin.fg }}>{pctText(v)}</div>
+              <div className="mt-1 h-[3px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
+            </div>
+          ))}
+        </Tiles>
+        <Flow split gap={0} className="text-[10.5px]" style={{ color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"} · ↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月用"} {compactBytes(mUsed, base)}</span></Flow>
+      </div>
+      <div className={cn("min-w-0 lg:border-l lg:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {downMask}
+    </>, { ...baseStyle, ...rail })
   }
 
   if (skin.arch === "flighty-pass") {
-    return (
-      <article {...cardEvents} style={{ ...baseStyle, borderRadius: "18px" }} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col overflow-hidden select-none transition-transform duration-150 hover:-translate-y-0.5">
-        <div className="px-4 py-3" style={{ background: skin.dark ? "linear-gradient(135deg,#1d212b 0%,#14171f 100%)" : "linear-gradient(135deg,#eef2f7 0%,#e5ebf3 100%)", borderBottom: `1px solid ${skin.rowBorder}` }}>
-          <Split>
-            <Row align="baseline"><span className="tnum text-[20px] font-extrabold leading-none tracking-wider" style={{ color: skin.fg }}>{iso}</span><span className="tnum text-[9.5px] tracking-widest" style={{ color: skin.muted }}>RP-{String(node.id).padStart(2, "0")} · {node.cpu_cores}C</span></Row>
-            <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[9.5px] font-bold tracking-wider" style={{ color: stHex }}>● {down ? "OFFLINE" : "ON TIME"}</span></Row>
-          </Split>
-          <Split className="mt-1.5"><h3 className="truncate text-[13.5px] font-bold" style={{ color: skin.fg }}>{node.name}</h3><span className="tnum shrink-0 text-[9.5px]" style={{ color: skin.muted }}>{upTxt}</span></Split>
-        </div>
-        <div className={cn("flex flex-col gap-2.5 px-4 pt-3 pb-2", dimCls)}>
-          <RemarkPills node={node} />{routesBlock}
-          <Row gap={3}>
-            <div><div className="tnum text-[8.5px] tracking-widest" style={{ color: skin.muted }}>RESERVE</div><div className="tnum text-[23px] font-extrabold leading-tight" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</div></div>
-            <div className="min-w-0 flex-1">
-              <Split gap={0} className="tnum mb-1 text-[9px]" style={{ color: skin.muted }}><span>HOME</span><span className="font-bold" style={{ color: skin.accent }}>↓{m ? rate(m.net_rx) : "—"}</span><span>{iso}</span></Split>
-              <div className="h-[3px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(5, remPct ?? 0)}%`, background: barGrad }} /></div>
-            </div>
-          </Row>
-          <Tiles columns={4} gap={1.5} className="tnum text-[9.8px]" style={{ color: skin.muted }}>
-            <div>CPU <strong style={{ color: skin.fg }}>{pctText(cpu)}</strong></div><div>MEM <strong style={{ color: skin.fg }}>{pctText(mem)}</strong></div><div>DSK <strong style={{ color: skin.fg }}>{pctText(disk)}</strong></div><div className="text-right">{compactBytes(mUsed, base)}</div>
-          </Tiles>
-        </div>
-        <Row gap={0} className="relative h-[14px]">
-          <span className="absolute -left-[7px] h-[14px] w-[14px] rounded-full" style={{ backgroundColor: skin.pageBg, borderRight: `1px solid ${skin.border}` }} />
-          <div className="mx-3 w-full border-t border-dashed" style={{ borderColor: skin.rowBorder }} />
-          <span className="absolute -right-[7px] h-[14px] w-[14px] rounded-full" style={{ backgroundColor: skin.pageBg, borderLeft: `1px solid ${skin.border}` }} />
-        </Row>
-        <div className={cn("flex flex-1 flex-col gap-2.5 px-4 pt-1.5 pb-3.5", dimCls)}>{telemetryBlock()}{quietFoot}</div>
-        {downMask}
-      </article>
-    )
+    return surface("flex flex-col overflow-hidden", <>
+      <div className="px-4 py-3" style={{ background: skin.dark ? "linear-gradient(135deg,#1d212b 0%,#14171f 100%)" : "linear-gradient(135deg,#eef2f7 0%,#e5ebf3 100%)", borderBottom: `1px solid ${skin.rowBorder}` }}>
+        <Flow split>
+          <Flow align="baseline"><span className="tnum text-[20px] font-extrabold leading-none tracking-wider" style={{ color: skin.fg }}>{iso}</span><span className="tnum text-[9.5px] tracking-widest" style={{ color: skin.muted }}>RP-{String(node.id).padStart(2, "0")} · {node.cpu_cores}C</span></Flow>
+          <Flow fixed gap={1}>{shareEl}<span className="tnum text-[9.5px] font-bold tracking-wider" style={{ color: stHex }}>● {down ? "OFFLINE" : "ON TIME"}</span></Flow>
+        </Flow>
+        <Flow split className="mt-1.5"><h3 className="truncate text-[13.5px] font-bold" style={{ color: skin.fg }}>{node.name}</h3><span className="tnum shrink-0 text-[9.5px]" style={{ color: skin.muted }}>{upTxt}</span></Flow>
+      </div>
+      <div className={cn("flex flex-col gap-2.5 px-4 pt-3 pb-2", dimCls)}>
+        <RemarkPills node={node} />{routesBlock}
+        <Flow gap={3}>
+          <div><div className="tnum text-[8.5px] tracking-widest" style={{ color: skin.muted }}>RESERVE</div><div className="tnum text-[23px] font-extrabold leading-tight" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</div></div>
+          <FlexItem grow>
+            <Flow split gap={0} className="tnum mb-1 text-[9px]" style={{ color: skin.muted }}><span>HOME</span><span className="font-bold" style={{ color: skin.accent }}>↓{m ? rate(m.net_rx) : "—"}</span><span>{iso}</span></Flow>
+            <div className="h-[3px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(5, remPct ?? 0)}%`, background: barGrad }} /></div>
+          </FlexItem>
+        </Flow>
+        <Tiles columns={4} gap={1.5} className="tnum text-[9.8px]" style={{ color: skin.muted }}>
+          <div>CPU <strong style={{ color: skin.fg }}>{pctText(cpu)}</strong></div><div>MEM <strong style={{ color: skin.fg }}>{pctText(mem)}</strong></div><div>DSK <strong style={{ color: skin.fg }}>{pctText(disk)}</strong></div><div className="text-right">{compactBytes(mUsed, base)}</div>
+        </Tiles>
+      </div>
+      <Flow gap={0} className="relative h-[14px]">
+        <span className="absolute -left-[7px] h-[14px] w-[14px] rounded-full" style={{ backgroundColor: skin.pageBg, borderRight: `1px solid ${skin.border}` }} />
+        <div className="mx-3 w-full border-t border-dashed" style={{ borderColor: skin.rowBorder }} />
+        <span className="absolute -right-[7px] h-[14px] w-[14px] rounded-full" style={{ backgroundColor: skin.pageBg, borderLeft: `1px solid ${skin.border}` }} />
+      </Flow>
+      <div className={cn("flex flex-1 flex-col gap-2.5 px-4 pt-1.5 pb-3.5", dimCls)}>{telemetryBlock()}{quietFoot}</div>
+      {downMask}
+    </>, { ...baseStyle, borderRadius: "18px" })
   }
 
   if (skin.arch === "border-beam-2col") {
-    return (
-      <article {...cardEvents} className="group relative flex flex-1 min-w-0 cursor-pointer rounded-[18px] p-px select-none transition-transform duration-150 hover:-translate-y-0.5" style={{ background: skin.dark ? "linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.06) 35%, rgba(255,255,255,0.04) 70%, rgba(148,163,184,0.22) 100%)" : "linear-gradient(135deg, rgba(15,23,42,0.16) 0%, rgba(15,23,42,0.06) 45%, rgba(14,165,233,0.18) 100%)", boxShadow: skin.dark ? "0 22px 44px -18px rgba(0,0,0,0.8)" : "0 10px 26px -14px rgba(15,23,42,0.12)", color: skin.fg }}>
-        <div className="grid flex-1 min-w-0 grid-cols-1 items-center gap-5 rounded-[17px] p-5 md:grid-cols-[0.95fr_1.25fr]" style={{ background: skin.cardBg }}>
-          <div className="flex flex-col gap-3">
-            <Split>
-              <Row shrinkable><span className="tnum shrink-0 rounded-[4px] px-1.5 py-0.5 text-[9.5px] font-bold tracking-wider" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.border}`, color: skin.fg }}>{iso}</span><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3></Row>
-              <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Row>
-            </Split>
-            <RemarkPills node={node} />{routesBlock}
-            <div className={cn("flex items-baseline justify-between", dimCls)}>
-              <Row align="baseline" gap={1.5}><span className="tnum text-[28px] font-bold leading-none" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</span><span className="tnum text-[9.5px]" style={{ color: skin.muted }}>QUOTA</span></Row>
-              <span className="tnum text-[10px]" style={{ color: skin.muted }}>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span>
-            </div>
-            <div className={cn("tnum flex flex-col gap-1.5", dimCls)}>
-              {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => (
-                <div key={k} className="grid grid-cols-[30px_1fr_32px] items-center gap-2 text-[9.8px]">
-                  <span style={{ color: skin.muted }}>{k}</span>
-                  <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, background: skin.dark ? "linear-gradient(90deg,#94a3b8,#f8fafc)" : barGrad }} /></div>
-                  <span className="text-right font-semibold" style={{ color: skin.fg }}>{pctText(v)}</span>
-                </div>
-              ))}
-            </div>
-            {quietFoot}
-          </div>
-          <div className={cn("min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
-        </div>
-        {downMask}
-      </article>
-    )
-  }
-
-  if (skin.arch === "linear-cycle-2col") {
-    return (
-      <article {...cardEvents} style={{ ...baseStyle, borderRadius: "16px" }} className="group relative grid flex-1 min-w-0 cursor-pointer grid-cols-1 items-center gap-5 p-5 select-none transition-transform duration-150 hover:-translate-y-0.5 md:grid-cols-[1fr_1.25fr]">
-        <div className="flex flex-col gap-3">
-          <Split>
-            <Row shrinkable gap={2.5}>
-              <DonutGauge pctVal={remPct} size={36} stroke={2.8} track={skin.trackBg} fill={skin.accent} fg={skin.fg} label="" />
-              <div className="min-w-0"><h3 className="truncate text-[14.5px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3><div className="tnum text-[9.5px]" style={{ color: skin.muted }}>{iso} · {node.cpu_cores}C · {en ? "Mo" : "月"} {compactBytes(mUsed, base)}</div></div>
-            </Row>
-            <Row gap={1} className="shrink-0">{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>{upTxt}</span></Row>
-          </Split>
+    return surface("flex rounded-[18px] p-px", <>
+      <FlexItem grow className="grid grid-cols-1 items-center gap-5 rounded-[17px] p-5 md:grid-cols-[0.95fr_1.25fr]" style={{ background: skin.cardBg }}>
+        <Flow column align="stretch" gap={3}>
+          <Flow split>
+            <Flow shrinkable><span className="tnum shrink-0 rounded-[4px] px-1.5 py-0.5 text-[9.5px] font-bold tracking-wider" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.border}`, color: skin.fg }}>{iso}</span><h3 className="truncate text-[15px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3></Flow>
+            <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Flow>
+          </Flow>
           <RemarkPills node={node} />{routesBlock}
-          <div className={cn("tnum flex flex-col gap-1.5 text-[9.8px]", dimCls)}>
-            {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"]] as [string, number | null, string][]).map(([k, v, c]) => (
-              <div key={k} className="grid grid-cols-[28px_1fr_30px] items-center gap-2">
+          <div className={cn("flex items-baseline justify-between", dimCls)}>
+            <Flow align="baseline" gap={1.5}><span className="tnum text-[28px] font-bold leading-none" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</span><span className="tnum text-[9.5px]" style={{ color: skin.muted }}>QUOTA</span></Flow>
+            <span className="tnum text-[10px]" style={{ color: skin.muted }}>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span>
+          </div>
+          <div className={cn("tnum flex flex-col gap-1.5", dimCls)}>
+            {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => (
+              <div key={k} className="grid grid-cols-[30px_1fr_32px] items-center gap-2 text-[9.8px]">
                 <span style={{ color: skin.muted }}>{k}</span>
-                <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
-                <strong className="text-right" style={{ color: skin.fg }}>{pctText(v)}</strong>
+                <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, background: skin.dark ? "linear-gradient(90deg,#94a3b8,#f8fafc)" : barGrad }} /></div>
+                <span className="text-right font-semibold" style={{ color: skin.fg }}>{pctText(v)}</span>
               </div>
             ))}
           </div>
           {quietFoot}
-        </div>
+        </Flow>
         <div className={cn("min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
-        {downMask}
-      </article>
-    )
+      </FlexItem>
+      {downMask}
+    </>, { background: skin.dark ? "linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.06) 35%, rgba(255,255,255,0.04) 70%, rgba(148,163,184,0.22) 100%)" : "linear-gradient(135deg, rgba(15,23,42,0.16) 0%, rgba(15,23,42,0.06) 45%, rgba(14,165,233,0.18) 100%)", boxShadow: skin.dark ? "0 22px 44px -18px rgba(0,0,0,0.8)" : "0 10px 26px -14px rgba(15,23,42,0.12)", color: skin.fg })
+  }
+
+  if (skin.arch === "linear-cycle-2col") {
+    return surface("grid grid-cols-1 items-center gap-5 p-5 md:grid-cols-[1fr_1.25fr]", <>
+      <Flow column align="stretch" gap={3}>
+        <Flow split>
+          <Flow shrinkable gap={2.5}>
+            <DonutGauge pctVal={remPct} size={36} stroke={2.8} track={skin.trackBg} fill={skin.accent} fg={skin.fg} label="" />
+            <FlexItem><h3 className="truncate text-[14.5px] font-bold tracking-tight" style={{ color: skin.fg }}>{node.name}</h3><div className="tnum text-[9.5px]" style={{ color: skin.muted }}>{iso} · {node.cpu_cores}C · {en ? "Mo" : "月"} {compactBytes(mUsed, base)}</div></FlexItem>
+          </Flow>
+          <Flow fixed gap={1}>{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>{upTxt}</span></Flow>
+        </Flow>
+        <RemarkPills node={node} />{routesBlock}
+        <div className={cn("tnum flex flex-col gap-1.5 text-[9.8px]", dimCls)}>
+          {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"]] as [string, number | null, string][]).map(([k, v, c]) => (
+            <div key={k} className="grid grid-cols-[28px_1fr_30px] items-center gap-2">
+              <span style={{ color: skin.muted }}>{k}</span>
+              <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
+              <strong className="text-right" style={{ color: skin.fg }}>{pctText(v)}</strong>
+            </div>
+          ))}
+        </div>
+        {quietFoot}
+      </Flow>
+      <div className={cn("min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {downMask}
+    </>, { ...baseStyle, borderRadius: "16px" })
   }
 
   if (skin.arch === "mclaren-mono-2col") {
     const shadow = skin.dark ? "inset 0 1px 0 rgba(255,255,255,0.18), 0 22px 54px -28px rgba(0,0,0,0.92)" : "inset 0 1px 0 rgba(255,255,255,0.98), 0 2px 6px rgba(15,23,42,0.04), 0 22px 48px -28px rgba(15,23,42,0.16)"
     const metal = skin.dark ? "linear-gradient(180deg, #ffffff 0%, #d2d6e0 58%, #7c8394 100%)" : "linear-gradient(180deg, #111318 0%, #3d4350 70%, #6c7382 100%)"
     const dot = skin.dark ? "rgba(255,255,255,0.075)" : "rgba(15,23,42,0.065)"
-    return (
-      <article {...cardEvents} style={{ ...baseStyle, borderRadius: "22px", boxShadow: shadow }} className="group relative grid flex-1 min-w-0 cursor-pointer grid-cols-1 items-center gap-5 overflow-hidden p-5 select-none transition-all duration-300 hover:-translate-y-0.5 md:grid-cols-[1.02fr_1.18fr]">
-        <div aria-hidden="true" className="pointer-events-none absolute top-0 right-0 h-28 w-40" style={{ backgroundImage: `radial-gradient(${dot} 1.2px, transparent 1.2px)`, backgroundSize: "10px 10px", WebkitMaskImage: "radial-gradient(circle at 100% 0%, #000 18%, transparent 74%)", maskImage: "radial-gradient(circle at 100% 0%, #000 18%, transparent 74%)" }} />
-        <div className="relative z-10 flex flex-col gap-3">
-          <Split align="start">
-            <Row shrinkable gap={2.5}>
-              <CountryFlag code={node.country} />
-              <div className="min-w-0">
-                <Row gap={1.5}><h3 className="truncate text-[14.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Row>
-                <Row gap={1.5} className="tnum mt-0.5 text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : (en ? "Pending" : "等待上报")}</span><span className="opacity-40">·</span><span>{node.cpu_cores}C</span><span className="opacity-40">·</span><span>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span></Row>
-              </div>
-            </Row>
-            <Row gap={1} className="shrink-0">{shareEl}<span className="tnum inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.12)`, color: stHex, border: `1px solid rgba(${stRgb},0.26)` }}><span className="size-1.5 rounded-full" style={{ backgroundColor: stHex }} />{upTxt}</span></Row>
-          </Split>
-          <Split align="end" gap={3} className="pt-0.5">
-            <div>
-              <div className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: skin.muted }}>{node.traffic_limit > 0 ? (en ? "QUOTA RESERVE" : "月流量余量") : (en ? "HEADROOM" : "算力余量")}</div>
-              <div className="tnum mt-0.5 text-[30px] font-bold leading-none tracking-[-0.04em]" style={{ backgroundImage: metal, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</div>
-            </div>
-            <div className="tnum flex flex-col items-end gap-0.5 text-[10.5px] font-medium" style={{ color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></div>
-          </Split>
-          <div className={cn("tnum grid grid-cols-3 gap-2", dimCls)}>
-            {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, skin.dark ? "#a78bfa" : "#6366f1"]] as [string, number | null, string][]).map(([lbl, v, col]) => (
-              <div key={lbl} className="rounded-[12px] px-2.5 py-2" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
-                <Split align="baseline" gap={1}><span className="font-mono text-[9.5px] font-medium" style={{ color: skin.muted }}>{lbl}</span><strong className="text-[12.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{pctText(v)}</strong></Split>
-                <div className="mt-1.5 h-[3.5px] w-full overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full rounded-full transition-all duration-300" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: col }} /></div>
-              </div>
-            ))}
+    return surface("grid grid-cols-1 items-center gap-5 overflow-hidden p-5 md:grid-cols-[1.02fr_1.18fr]", <>
+      <div aria-hidden="true" className="pointer-events-none absolute top-0 right-0 h-28 w-40" style={{ backgroundImage: `radial-gradient(${dot} 1.2px, transparent 1.2px)`, backgroundSize: "10px 10px", WebkitMaskImage: "radial-gradient(circle at 100% 0%, #000 18%, transparent 74%)", maskImage: "radial-gradient(circle at 100% 0%, #000 18%, transparent 74%)" }} />
+      <Flow column align="stretch" gap={3} className="relative z-10">
+        <Flow split align="start">
+          <Flow shrinkable gap={2.5}>
+            <CountryFlag code={node.country} />
+            <FlexItem>
+              <Flow gap={1.5}><h3 className="truncate text-[14.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Flow>
+              <Flow gap={1.5} className="tnum mt-0.5 text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : (en ? "Pending" : "等待上报")}</span><span className="opacity-40">·</span><span>{node.cpu_cores}C</span><span className="opacity-40">·</span><span>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span></Flow>
+            </FlexItem>
+          </Flow>
+          <Flow fixed gap={1}>{shareEl}<span className="tnum inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.12)`, color: stHex, border: `1px solid rgba(${stRgb},0.26)` }}><span className="size-1.5 rounded-full" style={{ backgroundColor: stHex }} />{upTxt}</span></Flow>
+        </Flow>
+        <Flow split align="end" gap={3} className="pt-0.5">
+          <div>
+            <div className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: skin.muted }}>{node.traffic_limit > 0 ? (en ? "QUOTA RESERVE" : "月流量余量") : (en ? "HEADROOM" : "算力余量")}</div>
+            <div className="tnum mt-0.5 text-[30px] font-bold leading-none tracking-[-0.04em]" style={{ backgroundImage: metal, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</div>
           </div>
-          <RemarkPills node={node} />{routesBlock}{quietFoot}
+          <Flow column align="end" gap={0.5} className="tnum text-[10.5px] font-medium" style={{ color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
+        </Flow>
+        <div className={cn("tnum grid grid-cols-3 gap-2", dimCls)}>
+          {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, skin.dark ? "#a78bfa" : "#6366f1"]] as [string, number | null, string][]).map(([lbl, v, col]) => (
+            <div key={lbl} className="rounded-[12px] px-2.5 py-2" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
+              <Flow split align="baseline" gap={1}><span className="font-mono text-[9.5px] font-medium" style={{ color: skin.muted }}>{lbl}</span><strong className="text-[12.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{pctText(v)}</strong></Flow>
+              <div className="mt-1.5 h-[3.5px] w-full overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full rounded-full transition-all duration-300" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: col }} /></div>
+            </div>
+          ))}
         </div>
-        <div className={cn("relative z-10 min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
-        {downMask}
-      </article>
-    )
+        <RemarkPills node={node} />{routesBlock}{quietFoot}
+      </Flow>
+      <div className={cn("relative z-10 min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {downMask}
+    </>, { ...baseStyle, borderRadius: "22px", boxShadow: shadow })
   }
 
-  return (
-    <article {...cardEvents} style={baseStyle} className="group relative flex flex-1 min-w-0 cursor-pointer flex-col gap-2.5 p-4 select-none transition-transform duration-150 hover:-translate-y-0.5">
-      <Split>
-        <Row shrinkable>
-          <CountryFlag code={node.country} />
-          <div className="min-w-0">
-            <Row gap={1.5}><h3 className="truncate text-[14px] font-bold" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Row>
-            <Row gap={1} className="tnum text-[10px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"}</span>{node.virt && node.virt !== "none" && <span>· {node.virt.toUpperCase()}</span>}<span>· {node.cpu_cores}C</span><WorkloadBadges node={node} /><EdgeTelemetryPills node={node} /></Row>
-          </div>
-        </Row>
-        <Row gap={1} className="shrink-0">{shareEl}<span className="tnum inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.28)` }}>● {upTxt}</span></Row>
-      </Split>
-      <RemarkPills node={node} />{routesBlock}
-      <div className={cn("flex flex-col gap-2.5", dimCls)}>
-        {skin.arch === "capsule-rings" ? (
-          <Tiles columns={4} gap={1.5}>
-            {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, "#8b5cf6"], [en ? "NET" : "流量", tPct, "#f59e0b"]] as [string, number | null, string][]).map(([lbl, v, fill]) => (
-              <div key={lbl} className="rounded-[11px] py-1.5" style={{ backgroundColor: skin.subBg }}><DonutGauge pctVal={v} track={skin.trackBg} fill={fill} fg={skin.fg} label={lbl} /></div>
-            ))}
-          </Tiles>
-        ) : (
-          <Tiles gap={1.5} className="tnum">
-            {([["CPU", cpu, skin.okHex], ["内存", mem, skin.accent], ["磁盘", disk, "#8b5cf6"], ["剩余", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
-              <div key={k} className="rounded-[9px] px-2.5 py-1.5" style={{ backgroundColor: skin.subBg }}>
-                <Split align="stretch" gap={0} className="mb-1 text-[10px]"><span style={{ color: skin.muted }}>{k}</span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></Split>
-                <div className="h-[4.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full rounded-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
-              </div>
-            ))}
-          </Tiles>
-        )}
-        <Tiles className="tnum text-[10.5px] font-semibold">
-          <Split gap={0} className="rounded-full px-2.5 py-1" style={{ backgroundColor: `rgba(${skin.okRgb},0.10)`, border: `1px solid rgba(${skin.okRgb},0.22)`, color: skin.okHex }}><span>↓</span><span className="truncate">{m ? rate(m.net_rx) : "—"}</span></Split>
-          <Split gap={0} className="rounded-full px-2.5 py-1" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}><span>↑</span><span className="truncate">{m ? rate(m.net_tx) : "—"}</span></Split>
+  return surface("flex flex-col gap-2.5 p-4", <>
+    <Flow split>
+      <Flow shrinkable>
+        <CountryFlag code={node.country} />
+        <FlexItem>
+          <Flow gap={1.5}><h3 className="truncate text-[14px] font-bold" style={{ color: skin.fg }}>{node.name}</h3>{m?.temp && <TempBadge temp={m.temp} />}</Flow>
+          <Flow gap={1} className="tnum text-[10px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"}</span>{node.virt && node.virt !== "none" && <span>· {node.virt.toUpperCase()}</span>}<span>· {node.cpu_cores}C</span><WorkloadBadges node={node} /><EdgeTelemetryPills node={node} /></Flow>
+        </FlexItem>
+      </Flow>
+      <Flow fixed gap={1}>{shareEl}<span className="tnum inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.28)` }}>● {upTxt}</span></Flow>
+    </Flow>
+    <RemarkPills node={node} />{routesBlock}
+    <div className={cn("flex flex-col gap-2.5", dimCls)}>
+      {skin.arch === "capsule-rings" ? (
+        <Tiles columns={4} gap={1.5}>
+          {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, "#8b5cf6"], [en ? "NET" : "流量", tPct, "#f59e0b"]] as [string, number | null, string][]).map(([lbl, v, fill]) => (
+            <div key={lbl} className="rounded-[11px] py-1.5" style={{ backgroundColor: skin.subBg }}><DonutGauge pctVal={v} track={skin.trackBg} fill={fill} fg={skin.fg} label={lbl} /></div>
+          ))}
         </Tiles>
-        {telemetryBlock()}
-      </div>
-      {footBilling}{downMask}
-    </article>
-  )
+      ) : (
+        <Tiles gap={1.5} className="tnum">
+          {([["CPU", cpu, skin.okHex], ["内存", mem, skin.accent], ["磁盘", disk, "#8b5cf6"], ["剩余", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
+            <div key={k} className="rounded-[9px] px-2.5 py-1.5" style={{ backgroundColor: skin.subBg }}>
+              <Flow split align="stretch" gap={0} className="mb-1 text-[10px]"><span style={{ color: skin.muted }}>{k}</span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></Flow>
+              <div className="h-[4.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full rounded-full" style={{ width: `${Math.max(4, v ?? 0)}%`, backgroundColor: c }} /></div>
+            </div>
+          ))}
+        </Tiles>
+      )}
+      <Tiles className="tnum text-[10.5px] font-semibold">
+        <Flow split gap={0} className="rounded-full px-2.5 py-1" style={{ backgroundColor: `rgba(${skin.okRgb},0.10)`, border: `1px solid rgba(${skin.okRgb},0.22)`, color: skin.okHex }}><span>↓</span><span className="truncate">{m ? rate(m.net_rx) : "—"}</span></Flow>
+        <Flow split gap={0} className="rounded-full px-2.5 py-1" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}><span>↑</span><span className="truncate">{m ? rate(m.net_tx) : "—"}</span></Flow>
+      </Tiles>
+      {telemetryBlock()}
+    </div>
+    {footBilling}{downMask}
+  </>)
 })

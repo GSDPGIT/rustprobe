@@ -3,16 +3,14 @@ import { BellRing, Clock, Trash2 } from "lucide-react"
 import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import {
+  Flow,
   Badge,
   Button,
   Choice,
-  Cluster,
   Columns,
   SelectItem,
-  Split,
   Stack,
   Switch,
-  Toolbar,
 } from "@/components/ui"
 import { changeSelection, deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useConfirmDelete, useTextField, useFormSave } from "@/lib/useDialogSave"
@@ -90,7 +88,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
         />
       </Columns>
       <section className="space-y-2.5">
-        <Split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Split>
+        <Flow split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Flow>
         <NodePicker nodes={nodes} chosen={pickedSet} onPick={toggleNodes} />
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
       </section>
@@ -173,18 +171,18 @@ export function StatusSubscribersFold() {
       {items.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {items.map((sub) => (
-            <Toolbar key={sub.id} gap={3} className="py-2.5 text-xs">
+            <Flow wrap split key={sub.id} gap={3} className="py-2.5 text-xs">
               <Stack space={0.5} className="min-w-0">
-                <Cluster>
+                <Flow wrap>
                   <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
                   <Badge variant="secondary" className="font-mono text-[10px] font-normal">{sub.page_slug ? `/s/${sub.page_slug}` : "全局状态页"}</Badge>
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
                   <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
-                </Cluster>
+                </Flow>
                 <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
               </Stack>
               <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
-            </Toolbar>
+            </Flow>
           ))}
         </div>
       ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}

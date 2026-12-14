@@ -4,17 +4,15 @@ import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
   Columns,
-  Row,
   Skeleton,
   Stack,
   TableCell,
   TableRow,
-  Toolbar,
 } from "@/components/ui"
 import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type LatencyMatrixResponse, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete } from "@/lib/useDialogSave"
@@ -77,9 +75,9 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
   return (
     <Stack>
       {isAdmin && (
-        <Toolbar>
+        <Flow wrap split>
           <Segments label="探测模块" value={tab} onPick={pickTab} options={[{ key: "probe", label: "主动拨测" }, { key: "path", label: "链路测速" }]} />
-        </Toolbar>
+        </Flow>
       )}
       {isAdmin && tab === "path" ? (
         <Suspense fallback={<Skeleton className="h-48 w-full" aria-label="加载链路测速" />}><LazyPathProbes /></Suspense>
@@ -87,43 +85,43 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
         <>
           {tasks.length > 0 && health.items.length > 0 && health.fleetAvgScore !== null && (
             <Card className="gap-3 p-4">
-              <Toolbar>
-                <Row>
+              <Flow wrap split>
+                <Flow>
                   <HeartPulse className="size-4 text-primary" />
                   <h3 className="text-sm font-medium">24h 线路健康评分与劣化预警</h3>
                   <Badge variant="secondary" className={`tnum font-semibold ${scoreTone(health.fleetAvgScore)}`}>全网均分 {health.fleetAvgScore}</Badge>
-                </Row>
-                <Cluster gap={1} title="各节点 24h 健康热力条（点击切换按节点查看）">
+                </Flow>
+                <Flow wrap gap={1} title="各节点 24h 健康热力条（点击切换按节点查看）">
                   {health.items.map(({ node, health: h }) => (
                     <button key={node.id} type="button" onClick={() => setMode("node")} title={`${node.name} · 健康分 ${h.score}/100${h.avgMs !== null ? ` · 均延迟 ${Math.round(h.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(h.avgJitter)}ms · 丢包 ${h.avgLoss.toFixed(1)}%`} className={`h-4 w-2.5 rounded-[3px] transition-transform hover:scale-125 ${scoreTone(h.score, true)}`} aria-label={`${node.name} 健康分 ${h.score}`} />
                   ))}
-                </Cluster>
-              </Toolbar>
+                </Flow>
+              </Flow>
               {(health.lowestScore.length > 0 || health.topJitter.length > 0 || health.topLoss.length > 0) && (
                 <Columns columns={3} gap={2} className="border-t pt-2.5 text-xs">
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">健康分最低 Top 3</div>
-                    {health.lowestScore.length ? <Cluster align="stretch" gap={1.5}>{health.lowestScore.map(({ node, health: h }) => <Badge key={`low-${node.id}`} variant="secondary" className="tnum font-normal">{node.name} · {h.score}分</Badge>)}</Cluster> : <span className="text-[11px] text-emerald-600 dark:text-emerald-400">全部节点表现良好 (≥85)</span>}
+                    {health.lowestScore.length ? <Flow wrap align="stretch" gap={1.5}>{health.lowestScore.map(({ node, health: h }) => <Badge key={`low-${node.id}`} variant="secondary" className="tnum font-normal">{node.name} · {h.score}分</Badge>)}</Flow> : <span className="text-[11px] text-emerald-600 dark:text-emerald-400">全部节点表现良好 (≥85)</span>}
                   </Stack>
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">抖动最大 Top 3</div>
-                    {health.topJitter.length ? <Cluster align="stretch" gap={1.5}>{health.topJitter.map(({ node, health: h }) => <Badge key={`jit-${node.id}`} variant="secondary" className="tnum bg-amber-500/12 font-normal text-amber-700 dark:text-amber-300">{node.name} · ±{Math.round(h.avgJitter)}ms</Badge>)}</Cluster> : <span className="text-[11px] text-muted-foreground">暂无明显抖动 (&lt;5ms)</span>}
+                    {health.topJitter.length ? <Flow wrap align="stretch" gap={1.5}>{health.topJitter.map(({ node, health: h }) => <Badge key={`jit-${node.id}`} variant="secondary" className="tnum bg-amber-500/12 font-normal text-amber-700 dark:text-amber-300">{node.name} · ±{Math.round(h.avgJitter)}ms</Badge>)}</Flow> : <span className="text-[11px] text-muted-foreground">暂无明显抖动 (&lt;5ms)</span>}
                   </Stack>
                   <Stack space={1}>
                     <div className="text-[11px] font-medium text-muted-foreground">丢包偏高 Top 3</div>
-                    {health.topLoss.length ? <Cluster align="stretch" gap={1.5}>{health.topLoss.map(({ node, health: h }) => <Badge key={`loss-${node.id}`} variant="secondary" className="tnum bg-destructive/12 font-normal text-destructive">{node.name} · {h.avgLoss.toFixed(1)}%</Badge>)}</Cluster> : <span className="text-[11px] text-muted-foreground">暂无异常丢包 (&lt;0.5%)</span>}
+                    {health.topLoss.length ? <Flow wrap align="stretch" gap={1.5}>{health.topLoss.map(({ node, health: h }) => <Badge key={`loss-${node.id}`} variant="secondary" className="tnum bg-destructive/12 font-normal text-destructive">{node.name} · {h.avgLoss.toFixed(1)}%</Badge>)}</Flow> : <span className="text-[11px] text-muted-foreground">暂无异常丢包 (&lt;0.5%)</span>}
                   </Stack>
                 </Columns>
               )}
             </Card>
           )}
-          <Toolbar>
+          <Flow wrap split>
             <Segments label="视图" value={mode} onPick={setMode} options={[{ key: "task", label: "按探测任务" }, { key: "node", label: "按节点分配" }]} />
-            <Row>
+            <Flow>
               <Button variant="outline" size="icon" disabled={spinning} onClick={() => { setSpinning(true); void reload() }} title="刷新状态与证书天数" aria-label="刷新状态与证书天数"><RefreshCw className={`size-4 ${spinning ? "animate-spin" : ""}`} /></Button>
               {isAdmin && <Button onClick={() => setEditing({ name: "", target: "", interval: 60, kind: "tcp", expect_code: 0, expect_keyword: "", nodes: nodes.map((n) => n.id), auto_join: true, card_pin: false, chain: "" })}><Plus /> 添加监控</Button>}
-            </Row>
-          </Toolbar>
+            </Flow>
+          </Flow>
           {mode === "node" ? <PingByNode nodes={nodes} tasks={tasks} isAdmin={isAdmin} reload={() => void reload()} /> : (
             <ProbeTable view="task" isAdmin={isAdmin} empty={tasks.length === 0 && "还没有服务拨测任务。支持各节点独立发起 TCP 端口握手或 HTTP / HTTPS 状态码、关键词与 SSL 证书到期监控。"}>
               {drag.order.map((t) => {
@@ -133,27 +131,27 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
                 return (
                   <TableRow key={t.id} {...(isAdmin ? drag.row(t.id) : {})}>
                     <TableCell className="font-medium whitespace-normal">
-                      <Cluster gap={1.5}>
+                      <Flow wrap gap={1.5}>
                         {isAdmin && <DragHandle {...drag.handle(t.id)} name={t.name} />}
                         <span className="text-balance break-keep">{t.name}</span>
                         {t.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
-                      </Cluster>
+                      </Flow>
                       {t.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={t.chain}>{t.chain}</div>}
                     </TableCell>
                     <TableCell className="whitespace-normal">
-                      <Cluster gap={1.5}>
+                      <Flow wrap gap={1.5}>
                         <Badge variant={http ? "secondary" : "outline"} className={`px-1.5 py-0 text-[11px] font-medium uppercase ${icmp ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300" : ""}`}>{http ? "HTTP" : icmp ? "ICMP" : "TCP"}</Badge>
                         <span className="tnum text-sm break-all">{t.target}</span>
-                      </Cluster>
+                      </Flow>
                       {rules.length > 0 && <div className="tnum mt-0.5 text-xs text-muted-foreground">{rules.join(" · ")}</div>}
                     </TableCell>
                     <TableCell>
                       {t.last_status != null || t.last_cert_days != null || t.last_jitter != null ? (
-                        <Cluster gap={1.5}>
+                        <Flow wrap gap={1.5}>
                           {http && t.last_status != null && <StatusBadge code={t.last_status} expectCode={t.expect_code} />}
                           {http && t.last_cert_days != null && <CertDaysBadge days={t.last_cert_days} />}
                           {t.last_jitter != null && <JitterBadge ms={t.last_jitter} />}
-                        </Cluster>
+                        </Flow>
                       ) : <span className="text-xs text-muted-foreground">{http ? "等待上报" : icmp ? "ICMP 真 Ping" : "TCP 握手测速"}</span>}
                     </TableCell>
                     <TableCell className="tnum text-sm">{t.interval}s</TableCell>

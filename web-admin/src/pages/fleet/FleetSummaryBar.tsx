@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
 import { copy } from "@/components/FieldKit"
-import { Card, Cluster, Row, Split, Tiles } from "@/components/ui"
+import { Flow, Card, Tiles } from "@/components/ui"
 import type { FxRates, Node } from "@/lib/controlClient"
 import { bytes, estimateMonthlySpend, rate } from "@/lib/displayUnits"
 import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
@@ -15,10 +15,10 @@ function SummaryCard({ label, action, title, children }: {
 }) {
   return (
     <Card className="gap-1.5 px-4 py-3.5" title={title}>
-      <Split gap={0} className="text-xs text-muted-foreground">
+      <Flow split gap={0} className="text-xs text-muted-foreground">
         <span>{label}</span>
         {action}
-      </Split>
+      </Flow>
       {children}
     </Card>
   )
@@ -89,21 +89,21 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
         </div>
       </SummaryCard>
       <SummaryCard label="实时总速率" action={<Activity className="size-3.5 opacity-70" />}>
-        <Cluster align="baseline" gap={0} className="tnum gap-x-2.5 gap-y-0.5 text-sm font-semibold">
+        <Flow wrap align="baseline" gap={0} className="tnum gap-x-2.5 gap-y-0.5 text-sm font-semibold">
           <span>↑ {rate(stats.txRate)}</span>
           <span className="text-muted-foreground">·</span>
           <span>↓ {rate(stats.rxRate)}</span>
-        </Cluster>
+        </Flow>
         <div className="tnum truncate text-xs text-muted-foreground">
           本月 ↑ {bytes(stats.monthTx)} · ↓ {bytes(stats.monthRx)}
         </div>
       </SummaryCard>
       <SummaryCard label="异常与到期预警" action={<AlertTriangle className={`size-3.5 ${hasIssue ? "text-near" : "opacity-60"}`} />}>
-        <Row align="baseline" gap={3} className="tnum text-lg font-semibold tracking-tight">
+        <Flow align="baseline" gap={3} className="tnum text-lg font-semibold tracking-tight">
           <span className={stats.alerts > 0 ? "text-over" : ""}>{stats.alerts} 异常</span>
           <span className="text-sm font-normal text-muted-foreground">·</span>
           <span className={stats.expiring > 0 ? "text-near" : ""}>{stats.expiring} 到期</span>
-        </Row>
+        </Flow>
         <div className="tnum text-xs text-muted-foreground">
           {hasIssue ? `${thresholds.expiryDays} 天内到期自动汇总提醒` : "全站节点负载与账单正常"}
         </div>

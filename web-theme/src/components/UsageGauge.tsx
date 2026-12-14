@@ -1,4 +1,4 @@
-import { Row, Split, Stack } from "@/components/Layout"
+import { Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useState } from "preact/hooks"
 import type { SlaStyle } from "@/lib/appearanceSchema"
@@ -27,13 +27,13 @@ export function Meter({ label, badge, pct, secondaryPct, foot, empty = "—", to
   const numCls = pct === null ? "text-foreground" : pct >= 90 ? "text-danger" : pct >= 75 ? "text-warn" : "text-foreground"
   return (
     <Stack space={1.5} className="min-w-0" title={tooltip}>
-      <Split gap={1.5} className="text-xs">
+      <Flow split gap={1.5} className="text-xs">
         <span className="inline-flex min-w-0 items-center gap-1 truncate text-muted-foreground">
           <span className="truncate font-medium text-foreground/85">{label}</span>
           {badge && <span className="tnum shrink-0 rounded bg-warn/15 px-1 py-px text-[10px] font-medium text-warn">{badge}</span>}
         </span>
         <span className={cn("tnum shrink-0 font-medium", numCls)}>{pct === null ? empty : `${pct.toFixed(pct >= 100 ? 0 : 1)}%`}</span>
-      </Split>
+      </Flow>
       <div data-tone={tone} className="meter-track relative h-1.5 w-full overflow-hidden rounded-full bg-bar-track">
         {extra > 0 && <div data-tone={tone} className="meter-sec absolute inset-0 origin-left rounded-full bg-brand/28 dark:bg-brand/35 transition-transform duration-300 ease-out will-change-transform" style={{ transform: `scaleX(${(main + extra) / 100})` }} />}
         <div data-tone={tone} className={cn("meter-fill relative h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", fillCls)} style={{ transform: `scaleX(${main / 100})` }} />
@@ -63,10 +63,10 @@ const StripFrame = (p: { cls: string; tip: string; hover: SlotPoint | null; hove
   <div className={cn("relative", p.cls)} title={p.tip} onPointerLeave={p.onLeave}>
     {p.hover && p.hoverIdx !== null && (
       <div className={cn("pointer-events-none absolute bottom-full z-20 mb-1.5 whitespace-nowrap rounded-lg border border-border/80 bg-popover px-2.5 py-1 text-[10.5px] shadow-lg backdrop-blur-xs", p.hoverIdx < p.total * 0.28 ? "left-0" : p.hoverIdx > p.total * 0.72 ? "right-0" : "left-1/2 -translate-x-1/2")}>
-        <Row className="tnum">
+        <Flow className="tnum">
           <span className="text-muted-foreground">{p.hover.ago <= 0 ? "今天" : p.hover.ago === 1 ? "昨天" : `${p.hover.ago} 天前`}</span>
           <span className={cn("font-semibold", p.hover.val === 255 ? "text-muted-foreground" : p.hover.val >= 99 ? "text-online" : p.hover.val >= 80 ? "text-warn" : "text-danger")}>{p.hover.val === 255 ? "未接入记录" : `${p.hover.val}% 在线`}</span>
-        </Row>
+        </Flow>
       </div>
     )}
     {p.head}
@@ -89,19 +89,19 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
   if (mode === "pill_bar") {
     const ratio = sla != null ? clamp(sla, 0, 100) : online ? 100 : 0
     return (
-      <Row className="tnum w-full text-[10.5px]" title={tip}>
-        <Row gap={1.5} className="shrink-0"><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="font-medium text-muted-foreground">30d SLA</span></Row>
+      <Flow className="tnum w-full text-[10.5px]" title={tip}>
+        <Flow fixed gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="font-medium text-muted-foreground">30d SLA</span></Flow>
         <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-bar-track"><div className={cn("h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", pal.bar)} style={{ transform: `scaleX(${ratio / 100})` }} /></div>
         <span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span>
-      </Row>
+      </Flow>
     )
   }
   if (mode === "badge_only") {
     return (
-      <Split className="tnum w-full text-[11px]" title={tip}>
+      <Flow split className="tnum w-full text-[11px]" title={tip}>
         <span className="inline-flex items-center gap-1.5 text-muted-foreground"><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span>近 30 天在线率</span></span>
         <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[10.5px] leading-none font-semibold ring-1 ring-inset", pal.badge)}>{pctLbl}</span>
-      </Split>
+      </Flow>
     )
   }
   if (mode === "classic") {
@@ -128,7 +128,7 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
   const title = `${Math.min(DAYS, count)} 天${mode === "heatmap" ? "热力格" : "在线率"}`
 
   return (
-    <StripFrame cls={probeMode ? "w-full space-y-1" : "w-full space-y-1.5"} tip={tip} hover={hovered} hoverIdx={hoverIdx} total={count} onLeave={reset} head={<Split className="tnum text-[10.5px]"><Row shrinkable gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="truncate font-medium text-foreground/90">{title}</span></Row><span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span></Split>}>
+    <StripFrame cls={probeMode ? "w-full space-y-1" : "w-full space-y-1.5"} tip={tip} hover={hovered} hoverIdx={hoverIdx} total={count} onLeave={reset} head={<Flow split className="tnum text-[10.5px]"><Flow shrinkable gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="truncate font-medium text-foreground/90">{title}</span></Flow><span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span></Flow>}>
       <svg viewBox={`0 0 ${WIDE_W} ${vbH}`} preserveAspectRatio={probeMode ? "none" : undefined} shape-rendering="geometricPrecision" className={probeMode ? "block h-[16px] w-full" : "block w-full"} style={probeMode ? undefined : { aspectRatio: `${WIDE_W} / ${vbH}` }} role="img" aria-label={tip}>
         {list.map((it, i) => {
           const empty = it.val === 255

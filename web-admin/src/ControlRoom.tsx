@@ -3,7 +3,7 @@ import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
 import { Login } from "@/components/SignInPanel"
-import { Badge, Button, Row, Skeleton, Stack, TooltipProvider } from "@/components/ui"
+import { Flow, Badge, Button, Skeleton, Stack, TooltipProvider } from "@/components/ui"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/controlClient"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
 
@@ -127,7 +127,7 @@ export default function App() {
     <TooltipProvider delayDuration={300}>
       <div className="min-h-svh">
         <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur-md">
-          <Row gap={3} className="mx-auto max-w-7xl px-4 py-3">
+          <Flow gap={3} className="mx-auto max-w-7xl px-4 py-3">
             <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
             <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
             {isSub && <Badge variant="outline" title={scopeTitle} className="font-normal">{ROLE_LABELS[role]}{me.username && me.username !== "admin" ? ` · ${me.username}` : ""}</Badge>}
@@ -136,7 +136,7 @@ export default function App() {
             <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
             <Button variant="ghost" size="icon" onClick={step} title={THEME_TOOLTIPS[choice]} aria-label={THEME_TOOLTIPS[choice]}>{choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <SystemDisplay />}</Button>
             <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
-          </Row>
+          </Flow>
         </header>
         <ShellBody path={path} go={go} me={me} reloadMe={reloadMe} />
         <Toaster position="top-center" theme={isDark ? "dark" : "light"} />

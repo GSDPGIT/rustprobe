@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
-import { Badge, Button, Cluster, Columns, Input, Row, Stack, Toolbar } from "@/components/ui"
+import { Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 
@@ -65,13 +65,13 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
         <Field label="允许访问的节点分组 (allowed_groups)" hint="逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）">
           <Input value={groupText} onChange={(e) => setGroupText(e.target.value)} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
           {knownGroups.length > 0 && (
-            <Cluster gap={1.5} className="pt-1">
+            <Flow wrap gap={1.5} className="pt-1">
               <span className="text-[11px] text-muted-foreground">点选现有分组：</span>
               {knownGroups.map((g) => (
                 <button key={g} type="button" onClick={() => toggleGroup(g)}
                   className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${picked.includes(g) ? "border-primary bg-primary text-primary-foreground font-medium" : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"}`}>{g}</button>
               ))}
-            </Cluster>
+            </Flow>
           )}
         </Field>
       )}
@@ -94,29 +94,29 @@ export function RbacUsersFold() {
   return (
     <AdvancedFold title="多用户分权与分组隔离 (RBAC)" summary="为团队运维或外部客户签发 Admin / Operator / Viewer 子账号，按节点分组隔离可见范围" onOpen={refresh}
       badge={<Badge variant={accounts.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{accounts.length > 0 ? `${accounts.length} 个子账号` : "仅主控"}</Badge>}>
-      <Toolbar>
+      <Flow wrap split>
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-3.5 shrink-0" /><span>Operator 可执行计划维护静默，Admin 可执行签名轻运维，Viewer 可查看授权分组节点。</span></p>
         <Button size="sm" onClick={() => setDraft({ role: "viewer", allowed_groups: "" })}><Plus className="size-4" /> 添加子账号</Button>
-      </Toolbar>
+      </Flow>
       {accounts.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {accounts.map((acct) => {
             const meta = ROLES.find((r) => r.key === acct.role) ?? ROLES[2], grps = normalizeGroupsCsv(acct.allowed_groups).split(",").filter(Boolean)
             return (
-              <Toolbar key={acct.id} gap={3} className="py-2.5 text-xs">
+              <Flow wrap split key={acct.id} gap={3} className="py-2.5 text-xs">
                 <Stack space={1} className="min-w-0">
-                  <Cluster>
+                  <Flow wrap>
                     <span className="text-sm font-medium">{acct.username}</span>
                     <Badge variant="outline" className={`px-1.5 py-0 text-[10px] font-normal ${meta.cls}`}>{meta.label}</Badge>
                     {acct.role === "admin" || !grps.length ? <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">全部分组</Badge> : grps.map((g) => <Badge key={g} variant="outline" className="px-1.5 py-0 text-[10px] font-normal">分组: {g}</Badge>)}
-                  </Cluster>
+                  </Flow>
                   <div className="tnum text-muted-foreground">创建于 {new Date(acct.created_at * 1000).toLocaleString("zh-CN")} · {acct.last_login_at ? `最近登录 ${new Date(acct.last_login_at * 1000).toLocaleString("zh-CN")}` : "尚未登录"}</div>
                 </Stack>
-                <Row gap={1}>
+                <Flow gap={1}>
                   <Button size="icon" variant="ghost" title="编辑子账号" aria-label="编辑子账号" onClick={() => setDraft(acct)}><Pencil className="size-3.5" /></Button>
                   <Button size="icon" variant="ghost" title="删除子账号" aria-label="删除子账号" onClick={() => setToDelete(acct)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                </Row>
-              </Toolbar>
+                </Flow>
+              </Flow>
             )
           })}
         </div>

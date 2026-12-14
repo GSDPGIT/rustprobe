@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
 import { copy, TextField } from "@/components/FieldKit"
-import { Badge, Button, Card, Cluster, Columns, Row, Stack } from "@/components/ui"
+import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
 import { useSettings } from "@/lib/siteOptions"
 import { PasskeysCard, SessionsCard, TotpCard, useSessions } from "./security/AuthFactors"
 import { RbacUsersFold } from "./security/RbacPanel"
@@ -44,7 +44,7 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
 
       <Card variant="panel">
         <div>
-          <Row><h3 className="text-sm font-medium">OIDC 单点登录</h3><Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge></Row>
+          <Flow><h3 className="text-sm font-medium">OIDC 单点登录</h3><Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge></Flow>
           <RedirectUriLine lead="配置支持 RS256 ID Token 的 OIDC 提供方。回调地址：" url={`${site}/api/auth/oidc/callback`} toastText="已复制 OIDC 回调地址" />
         </div>
         <Columns>
@@ -85,10 +85,10 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           onValue={(value) => set("oidc_admin_subjects", value)}
           placeholder="8f1c1f54-3d6d-48ac-ba1e-e6d2282285b5"
         />
-        <Cluster align="stretch">
+        <Flow wrap align="stretch">
           <Button size="sm" onClick={commitOidc}>保存 OIDC 设置</Button>
           {(oidcActive || Boolean(s.oidc_client_secret_set)) && <Button size="sm" variant="ghost" onClick={wipeOidc}>清除 OIDC</Button>}
-        </Cluster>
+        </Flow>
       </Card>
 
       <Card variant="panel">

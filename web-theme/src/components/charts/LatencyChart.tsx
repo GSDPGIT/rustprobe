@@ -1,4 +1,4 @@
-import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
+import { Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
@@ -168,45 +168,45 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         <Stack space={1} className="min-w-0">
           <h4 className="text-xs font-semibold text-foreground">多线路 TCP / HTTP 延迟与丢包监测</h4>
           {!compact && (
-            <Cluster gap={0} className="tnum gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+            <Flow wrap gap={0} className="tnum gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
               {timeline.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
               <span>{timeline.length > 1 ? "· " : ""}采样 {timeline.length} 个点</span>
               <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
-              {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</button>}
-            </Cluster>
+              {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</Action>}
+            </Flow>
           )}
         </Stack>
-        <Cluster gap={1.5}>
+        <Flow wrap gap={1.5}>
           {headerExtra}
           <ToggleChip checked={smooth} label={compact ? "曲线平滑" : "削峰平滑"} onChange={setSmooth} />
           {!compact && (
             <>
               <ToggleChip checked={connectGaps} label="断点连线" onChange={setConnectGaps} />
-              <button type="button" onClick={() => setHiddenIds(allHidden ? [] : seriesAll.map((s) => s.id))}
+              <Action onClick={() => setHiddenIds(allHidden ? [] : seriesAll.map((s) => s.id))}
                 className="rounded-lg border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
                 {allHidden ? "显示全部" : "隐藏全部"}
-              </button>
+              </Action>
               {onRefresh && (
-                <button type="button" onClick={onRefresh} title="刷新探测数据"
-                  className="inline-flex size-7 items-center justify-center rounded-lg border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                <Action layout="iconSm" onClick={onRefresh} title="刷新探测数据"
+                  className="rounded-lg border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
                   <IconRefresh className="size-3.5" />
-                </button>
+                </Action>
               )}
             </>
           )}
-        </Cluster>
+        </Flow>
       </div>
 
       {!compact && chains.length > 0 && (
-        <Cluster className="rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
+        <Flow wrap className="rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
           {chains.map((c) => (
-            <div key={c.chain} className="inline-flex min-w-0 items-center gap-1.5">
+            <Flow shrinkable inline gap={1.5} key={c.chain}>
               <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: c.color }} />
               <span className="font-semibold text-foreground">{c.name}：</span>
               <span className="truncate text-muted-foreground">{c.chain}</span>
-            </div>
+            </Flow>
           ))}
-        </Cluster>
+        </Flow>
       )}
 
       {!compact && (
@@ -215,29 +215,29 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
             const active = !hiddenSet.has(s.id), st = s.stats
             const lossTone = st.loss <= 0 ? "bg-online/12 text-online" : st.loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
             return (
-              <button key={s.id} type="button" aria-pressed={active} onClick={() => toggleSeries(s.id)}
+              <Action key={s.id} aria-pressed={active} onClick={() => toggleSeries(s.id)}
                 onPointerEnter={() => active && setFocusedId(s.id)} onPointerLeave={() => setFocusedId(null)}
                 style={{ borderColor: active ? `color-mix(in oklab, ${s.color} 38%, var(--border))` : undefined, backgroundColor: active ? `color-mix(in oklab, ${s.color} 5%, var(--card))` : undefined }}
                 className={cn("flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition-all", active ? "shadow-2xs hover:shadow-xs" : "border-border/60 bg-muted/35 opacity-45 hover:opacity-70", focusedId === s.id && active && "ring-1 ring-brand/40")}>
-                <Split>
-                  <Row shrinkable gap={1.5}>
+                <Flow split>
+                  <Flow shrinkable gap={1.5}>
                     <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: s.color }} />
                     <span className="truncate text-xs font-semibold text-foreground" title={s.name}>{s.name}</span>
                     {s.kind && <span className="rounded bg-muted px-1 py-px font-mono text-[9px] uppercase text-muted-foreground">{s.kind}</span>}
-                  </Row>
+                  </Flow>
                   <span className="tnum shrink-0 text-sm font-bold" style={{ color: active && st.latest !== null ? s.color : undefined }}>{formatMs(st.latest)}</span>
-                </Split>
-                <Toolbar gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
+                </Flow>
+                <Flow wrap split gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
                   <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
                   <span className={cn("rounded px-1.5 py-px font-medium", lossTone)}>{s.kind === "http" ? "失败" : "丢包"} {st.loss.toFixed(1)}%</span>
-                </Toolbar>
+                </Flow>
                 <Tiles columns={3} gap={1} className="tnum border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
                   <div>P99 <span className="font-medium text-foreground">{formatMs(st.p99)}</span></div>
                   <div>抖动 <span className="font-medium text-foreground">{st.jitter !== null ? `±${Math.round(st.jitter)}ms` : "—"}</span></div>
                   <div className="text-right">{st.count}点{st.interval ? ` · ${st.interval}s` : ""}</div>
-                  <Split gap={0} className="col-span-3 text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></Split>
+                  <Flow split gap={0} className="col-span-3 text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></Flow>
                 </Tiles>
-              </button>
+              </Action>
             )
           })}
         </Columns>
@@ -256,13 +256,13 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                   {visible.map((s) => {
                     const cell = activePoint.values[s.id]
                     return (
-                      <Split key={s.id} gap={3} className="tnum">
+                      <Flow split key={s.id} gap={3} className="tnum">
                         <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} />{s.name}</span>
                         <span className={cn("font-semibold", !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground")}>
                           {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
                           {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">丢{Math.round(cell.loss)}%</span>}
                         </span>
-                      </Split>
+                      </Flow>
                     )
                   })}
                 </Stack>
@@ -299,21 +299,21 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
       </div>
 
       {compact && (
-        <Cluster className="mt-3 justify-center border-t pt-3">
+        <Flow wrap className="mt-3 justify-center border-t pt-3">
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id)
             return (
-              <button key={s.id} type="button" aria-pressed={active} onClick={() => toggleSeries(s.id)}
+              <Action key={s.id} aria-pressed={active} onClick={() => toggleSeries(s.id)}
                 onPointerEnter={() => active && setFocusedId(s.id)} onPointerLeave={() => setFocusedId(null)}
                 className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-all", active ? "bg-card text-foreground shadow-2xs hover:border-brand/50" : "border-border/60 bg-muted/40 text-muted-foreground opacity-65")}>
                 <span className="size-2.5 rounded-full transition-transform" style={{ backgroundColor: s.color, opacity: active ? 1 : 0.35, transform: focusedId === s.id ? "scale(1.25)" : undefined }} />
                 <span className="font-medium">{s.name}</span>
                 {s.stats.jitter !== null && <span className="tnum text-[10px] text-muted-foreground" title="窗口平均往返抖动 (Jitter)">±{Math.round(s.stats.jitter)}ms</span>}
                 {s.stats.loss > 0 && <span className="tnum rounded bg-danger/12 px-1 py-px text-[10px] font-medium text-danger">丢 {s.stats.loss < 1 ? "<1" : s.stats.loss.toFixed(1)}%</span>}
-              </button>
+              </Action>
             )
           })}
-        </Cluster>
+        </Flow>
       )}
     </div>
   )
@@ -352,29 +352,29 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
 
   return (
     <Stack space={2.5}>
-      <Toolbar className="text-[11px] text-muted-foreground">
-        <Cluster className="tnum">
+      <Flow wrap split className="text-[11px] text-muted-foreground">
+        <Flow wrap className="tnum">
           {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
           <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
           {failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>}
-          {zoomRange && <button type="button" onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand/18">还原缩放</button>}
-        </Cluster>
-        <Row gap={1.5}>
+          {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand/18">还原缩放</Action>}
+        </Flow>
+        <Flow gap={1.5}>
           <ToggleChip checked={smooth} label="平滑曲线" compactPadding onChange={setSmooth} />
           <ToggleChip checked={connectGaps} label="断点连线" compactPadding onChange={setConnectGaps} />
-        </Row>
-      </Toolbar>
+        </Flow>
+      </Flow>
       <div ref={boxRef} className="relative w-full select-none">
         {activePoint && syncX !== null && !drag && (
           <div style={flipLeft ? { left: `${PLOT_PAD.l + 10}px` } : { right: `${PLOT_PAD.r + 10}px` }}
             className="pointer-events-none absolute top-2 z-10 max-w-64 rounded-lg border bg-popover/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur-xs">
             <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_FULL.format(activePoint.ts)}</div>
-            <Split gap={3} className="tnum">
+            <Flow split gap={3} className="tnum">
               <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
               <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
                 {activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}
               </span>
-            </Split>
+            </Flow>
             {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
           </div>
         )}

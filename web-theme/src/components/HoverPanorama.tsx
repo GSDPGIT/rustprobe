@@ -1,4 +1,4 @@
-import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
+import { Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useState } from "preact/hooks"
 import { fetchNodeHistory, peekNodeHistory, type HistoryResponse, type Node } from "@/lib/fleetClient"
@@ -49,12 +49,12 @@ function TrafficSummary({ label, rx, tx, base }: { label: string; rx: number; tx
 
 const Block = ({ title, badge, extra, children, className }: { title: string; badge?: string | null; extra?: ComponentChildren; children: ComponentChildren; className?: string }) => (
   <div className={cn("rounded-lg border border-border/70 bg-card/70 p-3", className)}>
-    <Toolbar className="mb-2">
-      <Cluster gap={1.5}>
+    <Flow wrap split className="mb-2">
+      <Flow wrap gap={1.5}>
         <span className="text-[11px] font-semibold tracking-tight text-foreground">{title}</span>{extra}
-      </Cluster>
+      </Flow>
       {badge && <span className="tnum text-[10px] text-muted-foreground">{badge}</span>}
-    </Toolbar>
+    </Flow>
     {children}
   </div>
 )
@@ -130,29 +130,29 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
           top: layout.placement === "below" ? `${-layout.bridgeHeight}px` : undefined, bottom: layout.placement === "above" ? `${-layout.bridgeHeight}px` : undefined,
         }} />
       )}
-      <div className="surface flex flex-col overflow-hidden shadow-2xl ring-1 ring-border/80" style={{ maxHeight: `${layout.maxHeight}px`, backgroundColor: "var(--popover)", backgroundImage: "none" }}>
-        <Toolbar className="border-b border-border/75 px-4 py-2.5">
-          <Row shrinkable>
+      <Flow column align="stretch" gap={0} className="surface overflow-hidden shadow-2xl ring-1 ring-border/80" style={{ maxHeight: `${layout.maxHeight}px`, backgroundColor: "var(--popover)", backgroundImage: "none" }}>
+        <Flow wrap split className="border-b border-border/75 px-4 py-2.5">
+          <Flow shrinkable>
             <CountryFlag code={node.country} />
             <span className="truncate text-sm font-semibold text-foreground">{node.name}</span>
             <StatusBadge node={node} />
             <span className="hidden truncate text-[11px] text-muted-foreground md:inline">
               {[distroShort(node.os), node.cpu_name ? `${cpuName(node.cpu_name)} ×${node.cpu_cores}核` : `${node.cpu_cores}核`].filter(Boolean).join(" · ")}
             </span>
-          </Row>
-          <Row>
+          </Flow>
+          <Flow>
             {needsHistory && (
-              <div className="inline-flex rounded-lg bg-muted/70 p-0.5 text-[11px]">
+              <Flow inline align="stretch" gap={0} className="rounded-lg bg-muted/70 p-0.5 text-[11px]">
                 {WINDOWS.map((r) => (
-                  <button key={r.hours} type="button" onClick={() => setHours(r.hours)}
-                    className={cn("rounded-md px-2 py-0.5 font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</button>
+                  <Action key={r.hours} onClick={() => setHours(r.hours)}
+                    className={cn("rounded-md px-2 py-0.5 font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</Action>
                 ))}
-              </div>
+              </Flow>
             )}
-            <button type="button" onClick={() => { onClose(); onOpenDetail(node.id) }} className="rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">完整详情 →</button>
-            <button type="button" aria-label="关闭浮窗" onClick={onClose} className="inline-flex size-7 items-center justify-center rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconX className="size-3.5" /></button>
-          </Row>
-        </Toolbar>
+            <Action onClick={() => { onClose(); onOpenDetail(node.id) }} className="rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">完整详情 →</Action>
+            <Action layout="iconSm" aria-label="关闭浮窗" onClick={onClose} className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconX className="size-3.5" /></Action>
+          </Flow>
+        </Flow>
 
         <Stack space={3} className="overflow-y-auto p-3.5">
           {(hoverConfig.hover_show_routes || hoverConfig.hover_show_unlocks) && (
@@ -162,16 +162,16 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                   {routes.length ? (
                     <Columns columns={3} gap={1.5}>
                       {routes.map((r, i) => (
-                        <div key={`${r.carrier}-${i}`} className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5">
-                          <Split gap={1}>
+                        <Flow column align="stretch" gap={0.5} key={`${r.carrier}-${i}`} className="rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5">
+                          <Flow split gap={1}>
                             <span className="text-[10.5px] font-semibold text-foreground">{carrierName(r.carrier)}</span>
                             <span className={cn("rounded px-1.5 py-px text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>{r.line}</span>
-                          </Split>
-                          <Split gap={1} className="tnum text-[10px] text-muted-foreground">
+                          </Flow>
+                          <Flow split gap={1} className="tnum text-[10px] text-muted-foreground">
                             <span className="truncate" title={r.detail}>{r.detail || "直连回程"}</span>
                             {r.rtt_ms != null && Number.isFinite(r.rtt_ms) && <span className="shrink-0 font-medium text-foreground/85">{Math.round(r.rtt_ms)}ms</span>}
-                          </Split>
-                        </div>
+                          </Flow>
+                        </Flow>
                       ))}
                     </Columns>
                   ) : <p className="text-[11px] text-muted-foreground">暂无回程路由数据</p>}
@@ -181,7 +181,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                 <Block title="流媒体 / AI 解锁" extra={<IpNativeBadge node={node} compact />}
                   badge={unlocks.length ? `${unlocks.filter((u) => u.status === "ok" || u.status === "org").length}/${unlocks.length} 可用` : null}>
                   {unlocks.length ? (
-                    <Cluster align="stretch" gap={1.5}>
+                    <Flow wrap align="stretch" gap={1.5}>
                       {unlocks.map((u, i) => {
                         const isOk = u.status === "ok", isOrg = u.status === "org", cross = isCrossRegionUnlock(node, u), isNative = ipNativeStatus(node)?.kind === "native"
                         const tip = isOk ? (cross ? "跨区 / DNS 解锁" : isNative ? "原生全量解锁" : "全量解锁") : isOrg ? "仅自制剧解锁" : "未解锁"
@@ -192,7 +192,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                           </span>
                         )
                       })}
-                    </Cluster>
+                    </Flow>
                   ) : <p className="text-[11px] text-muted-foreground">暂无流媒体 / AI 解锁数据</p>}
                 </Block>
               )}
@@ -232,9 +232,9 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                 ))}
               </Tiles>
               {m?.gpus && m.gpus.length > 0 && (
-                <Cluster align="stretch" gap={1.5} className="mt-2 text-[10.5px]">
+                <Flow wrap align="stretch" gap={1.5} className="mt-2 text-[10.5px]">
                   {m.gpus.map((g, i) => <span key={i} className="tnum rounded bg-brand/10 px-2 py-0.5 font-medium text-brand">GPU: {g.name} · {Math.round(g.util ?? 0)}%{g.temp != null && Number.isFinite(g.temp) ? ` · ${Math.round(g.temp)}°C` : ""}</span>)}
-                </Cluster>
+                </Flow>
               )}
             </Block>
           )}
@@ -264,13 +264,13 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
               {m?.containers && m.containers.length > 0 ? (
                 <Columns gap={1.5}>
                   {m.containers.slice(0, 8).map((c, idx) => (
-                    <Split key={`${c.name}-${idx}`} className="tnum rounded-md border border-border/60 bg-background/50 px-2.5 py-1 text-[11px]">
+                    <Flow split key={`${c.name}-${idx}`} className="tnum rounded-md border border-border/60 bg-background/50 px-2.5 py-1 text-[11px]">
                       <span className="inline-flex min-w-0 items-center gap-1.5">
                         <span className={cn("size-1.5 shrink-0 rounded-full", c.state === "running" ? "bg-online" : "bg-danger")} />
                         <span className="truncate font-medium text-foreground">{c.name}</span>
                       </span>
                       <span className="shrink-0 text-[10px] text-muted-foreground">{(c.cpu ?? 0).toFixed(1)}% · {bytes(c.mem ?? 0)}</span>
-                    </Split>
+                    </Flow>
                   ))}
                   {m.containers.length > 8 && <div className="col-span-full text-[10px] text-muted-foreground">另有 {m.containers.length - 8} 个容器，点击「完整详情」查看全部</div>}
                 </Columns>
@@ -288,7 +288,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                     </div>
                   ))}
                 </Stack>
-              ) : <div className="inline-flex items-center gap-1.5 rounded-md bg-online/10 px-2.5 py-1 text-[11px] font-medium text-online"><span className="size-1.5 rounded-full bg-online" />全部健康指标正常 · 无活跃告警</div>}
+              ) : <Flow inline gap={1.5} className="rounded-md bg-online/10 px-2.5 py-1 text-[11px] font-medium text-online"><span className="size-1.5 rounded-full bg-online" />全部健康指标正常 · 无活跃告警</Flow>}
             </Block>
           )}
 
@@ -313,15 +313,15 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
 
           {hoverConfig.hover_show_tags && (
             <Block title="节点标签与备注">
-              <Cluster className="text-[11px]">
+              <Flow wrap className="text-[11px]">
                 <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground">分组：{node.group || "未分组"}</span>
                 {node.country && <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground">地区：{node.country}</span>}
                 {remarkTags.length > 0 ? <RemarkPills node={node} /> : <span className="text-muted-foreground">暂无自定义备注标签</span>}
-              </Cluster>
+              </Flow>
             </Block>
           )}
         </Stack>
-      </div>
+      </Flow>
     </div>
   )
 }

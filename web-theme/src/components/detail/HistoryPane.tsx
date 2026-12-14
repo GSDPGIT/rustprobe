@@ -1,4 +1,4 @@
-import { Cluster, Stack, Tiles, Toolbar } from "@/components/Layout"
+import { Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useEffect, useMemo, useState } from "preact/hooks"
 import { fetchNodeHistory, fetchPushCheckHistory, type HistoryResponse, type PublicPushCheck, type PushCheckSample } from "@/lib/fleetClient"
@@ -55,31 +55,31 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
 
   return (
     <Stack space={3.5} className="surface p-4">
-      <Toolbar>
-        <Cluster>
+      <Flow wrap split>
+        <Flow wrap>
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
           {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
-        </Cluster>
+        </Flow>
         {checks.length > 1 && (
-          <div className="inline-flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
+          <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
             {checks.map((pm) => (
-              <button key={pm.id} type="button" onClick={() => setSelectedId(pm.id)}
-                className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</button>
+              <Action key={pm.id} onClick={() => setSelectedId(pm.id)}
+                className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</Action>
             ))}
-          </div>
+          </Flow>
         )}
-      </Toolbar>
+      </Flow>
       <Tiles gap={2.5} className="tnum sm:grid-cols-4">
         <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
         <E2EKpiTile label="请求失败率" value={`${summary.failRate.toFixed(2)}%`} valueClass={failTone} />
         <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
         <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
       </Tiles>
-      <Cluster gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
+      <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
         <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
         <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
         {loading && <span className="text-brand">· 正在同步历史…</span>}
-      </Cluster>
+      </Flow>
       <E2EChart samples={samples} hours={hours} name={target.name} />
     </Stack>
   )
@@ -123,27 +123,27 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
 
   return (
     <section className="space-y-3.5 pt-1">
-      <Toolbar gap={2.5} className="surface px-4 py-2.5">
-        <div className="inline-flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
+      <Flow wrap split gap={2.5} className="surface px-4 py-2.5">
+        <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
           {tabItems.map((item) => (
-            <button key={item.key} type="button" onClick={() => setTab(item.key)}
-              className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === item.key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{item.label}</button>
+            <Action key={item.key} onClick={() => setTab(item.key)}
+              className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === item.key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{item.label}</Action>
           ))}
-        </div>
-        <Cluster gap={1.5}>
-          <Cluster align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
+        </Flow>
+        <Flow wrap gap={1.5}>
+          <Flow wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
             {ranges.map((r) => (
-              <button key={r.hours} type="button" onClick={() => setHours(r.hours)}
-                className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</button>
+              <Action key={r.hours} onClick={() => setHours(r.hours)}
+                className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</Action>
             ))}
-          </Cluster>
-          <button type="button" onClick={refresh} title="刷新历史图表" className="inline-flex size-7 items-center justify-center rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></button>
-        </Cluster>
-      </Toolbar>
+          </Flow>
+          <Action layout="iconSm" onClick={refresh} title="刷新历史图表" className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></Action>
+        </Flow>
+      </Flow>
 
       {tab === "e2e" ? <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
         : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-52 animate-pulse bg-muted/40" />)}</div>
-        : err ? <div className="surface py-12 text-center text-sm text-danger">读取历史监控数据失败：{err}<button type="button" onClick={refresh} className="ml-2 underline">重试</button></div>
+        : err ? <div className="surface py-12 text-center text-sm text-danger">读取历史监控数据失败：{err}<Action onClick={refresh} className="ml-2 underline">重试</Action></div>
         : data ? (
           <Stack>
             {tab === "all" && nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />}
@@ -155,9 +155,9 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
                   connectGaps={connectGaps} onConnectGapsChange={setConnectGaps}
                   renderExtended={(window) => (
                     <Stack space={3}>
-                      <button type="button" onClick={() => setShowExtended((v) => !v)} className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                      <Action layout="label" onClick={() => setShowExtended((v) => !v)} className="border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
                         {showExtended ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}<span>扩展遥测历史 (TCP/UDP 连接 · 进程数 · Swap / 温度)</span>
-                      </button>
+                      </Action>
                       {showExtended && <ExtendedResourceCharts window={window} swapTotal={swapTotal} />}
                     </Stack>
                   )}

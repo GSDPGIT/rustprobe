@@ -3,15 +3,12 @@ import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2
 import { toast } from "sonner"
 import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
   Columns,
-  Row,
-  Split,
   Stack,
-  Toolbar,
 } from "@/components/ui"
 import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
@@ -46,14 +43,14 @@ export function StatusPages({ site }: { site: string }) {
   const origin = site.replace(/\/$/, ""), ongoingCount = (incidents ?? []).filter((i) => i.status !== "resolved").length
   return (
     <Stack>
-      <Toolbar>
+      <Flow wrap split>
         <Segments label="状态页与公告切换" value={tab} onPick={setTab} options={[
           { key: "pages", label: <>分身状态页 {pages && <span className="tnum ml-0.5 text-xs opacity-70">{pages.length}</span>}</> },
           { key: "incidents", label: <>故障与维护时间轴 {ongoingCount > 0 && <span className="tnum ml-1 rounded-full bg-near/20 px-1.5 py-0 text-[11px] text-near">{ongoingCount} 进行中</span>}</> },
         ]} />
         {tab === "pages" ? <Button onClick={() => setPageDraft(INIT_PAGE)}><Plus /> 新建分身状态页</Button>
           : <Button onClick={() => setIncidentDraft(INIT_INCIDENT)}><Megaphone /> 发布故障 / 维护公告</Button>}
-      </Toolbar>
+      </Flow>
 
       {tab === "pages" && (
         <Columns gap={3}>
@@ -62,31 +59,31 @@ export function StatusPages({ site }: { site: string }) {
             return (
               <Card key={item.id} className="justify-between gap-4 p-5">
                 <Stack space={2}>
-                  <Split align="start">
+                  <Flow split align="start">
                     <Stack space={1} className="min-w-0">
-                      <Cluster><Globe className="size-4 shrink-0 text-muted-foreground" /><h3 className="truncate font-medium">{item.title}</h3></Cluster>
-                      <Cluster>
+                      <Flow wrap><Globe className="size-4 shrink-0 text-muted-foreground" /><h3 className="truncate font-medium">{item.title}</h3></Flow>
+                      <Flow wrap>
                         <code className="block truncate font-mono text-xs text-muted-foreground">/s/{item.slug}</code>
                         {item.custom_domain && <Badge variant="outline" className="font-mono text-[10px] font-normal">CNAME: {item.custom_domain}</Badge>}
-                      </Cluster>
+                      </Flow>
                     </Stack>
                     <Badge variant={item.show_hardware ? "outline" : "secondary"} className="shrink-0 font-normal">{item.show_hardware ? "含硬件详情" : "纯客户脱敏视图"}</Badge>
-                  </Split>
+                  </Flow>
                   {item.subtitle && <p className="text-xs leading-relaxed text-muted-foreground">{item.subtitle}</p>}
-                  <Cluster className="tnum pt-1 text-xs text-muted-foreground">
+                  <Flow wrap className="tnum pt-1 text-xs text-muted-foreground">
                     <span>绑定 {extractPageNodeIds(item).length} 台节点</span><span>·</span><span>{item.show_matrix ? "显示延迟矩阵" : "隐藏延迟矩阵"}</span>
-                  </Cluster>
+                  </Flow>
                 </Stack>
-                <Toolbar className="border-t pt-3">
-                  <Row gap={1.5}>
+                <Flow wrap split className="border-t pt-3">
+                  <Flow gap={1.5}>
                     <Button size="xs" variant="outline" asChild><a href={`/s/${item.slug}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3" /> 打开状态页</a></Button>
                     <Button size="xs" variant="ghost" title={feedUrl} onClick={() => copy(feedUrl, `已复制 /s/${item.slug} 的 RSS 订阅链接`)}><Rss className="size-3" /> 复制 RSS</Button>
-                  </Row>
-                  <Row gap={1}>
+                  </Flow>
+                  <Flow gap={1}>
                     <Button size="icon" variant="ghost" title="编辑状态页" onClick={() => setPageDraft(item)}><Pencil className="size-3.5" /></Button>
                     <Button size="icon" variant="ghost" title="删除状态页" onClick={() => setPageToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                  </Row>
-                </Toolbar>
+                  </Flow>
+                </Flow>
               </Card>
             )
           })}
@@ -101,16 +98,16 @@ export function StatusPages({ site }: { site: string }) {
             const st = STATUS_INFO[item.status] ?? ((item.status as string) === "maintenance" ? STATUS_INFO.scheduled : STATUS_INFO.investigating)
             return (
               <Card key={item.id} className="gap-3 p-5">
-                <Toolbar align="start" gap={3}>
+                <Flow wrap split align="start" gap={3}>
                   <Stack space={1} className="min-w-0 flex-1">
-                    <Cluster>
+                    <Flow wrap>
                       <StatusTag tone={st.tone}>{st.label}</StatusTag><StatusTag tone={sev.tone}>{sev.label}</StatusTag>
                       <Badge variant="secondary" className="font-mono font-normal">{item.page_slug ? `/s/${item.page_slug}` : "全局所有状态页"}</Badge>
                       <h3 className="font-medium">{item.title}</h3>
-                    </Cluster>
+                    </Flow>
                     <div className="tnum text-xs text-muted-foreground">发布于 {formatTs(item.created_at)}{item.updated_at && item.updated_at !== item.created_at ? ` · 更新于 ${formatTs(item.updated_at)}` : ""}</div>
                   </Stack>
-                  <Row gap={1} className="shrink-0">
+                  <Flow fixed gap={1}>
                     {item.status !== "resolved" && (
                       <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction(() => saveIncident(item, { ...item, status: "resolved" }), `已将「${item.title}」标记为已恢复`)}>
                         <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" /> 标记已恢复
@@ -118,8 +115,8 @@ export function StatusPages({ site }: { site: string }) {
                     )}
                     <Button size="icon" variant="ghost" title="编辑时间轴" onClick={() => setIncidentDraft(item)}><Pencil className="size-3.5" /></Button>
                     <Button size="icon" variant="ghost" title="删除公告" onClick={() => setIncidentToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                  </Row>
-                </Toolbar>
+                  </Flow>
+                </Flow>
                 {item.body && <pre className="rounded-lg border bg-muted/25 px-3.5 py-2.5 font-sans text-xs leading-relaxed whitespace-pre-wrap text-foreground/90">{item.body}</pre>}
               </Card>
             )

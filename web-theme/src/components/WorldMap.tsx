@@ -1,4 +1,4 @@
-import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
+import { Action, FlexItem, Flow, Stack } from "@/components/Layout"
 import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/NodeSignals"
@@ -364,9 +364,9 @@ export function WorldMap({
   return (
     <div className="grid gap-3.5 xl:grid-cols-[1fr_360px]">
       {/* Left: Vector World Radar Canvas */}
-      <div className="surface relative flex flex-col justify-between overflow-hidden p-4">
-        <Toolbar className="mb-2 text-xs">
-          <Row>
+      <Flow column split align="stretch" gap={0} className="surface relative overflow-hidden p-4">
+        <Flow wrap split className="mb-2 text-xs">
+          <Flow>
             <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
               <IconGlobe className="size-4 text-brand" />
               {t("mapTitle")}
@@ -374,8 +374,8 @@ export function WorldMap({
             <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">
               {clusters.length} · {arcs.length}
             </span>
-          </Row>
-          <Row gap={3} className="text-[11px] text-muted-foreground">
+          </Flow>
+          <Flow gap={3} className="text-[11px] text-muted-foreground">
             <span className="inline-flex items-center gap-1">
               <span className="size-2 rounded-full bg-online" /> {t("online")}
             </span>
@@ -385,8 +385,8 @@ export function WorldMap({
             <span className="inline-flex items-center gap-1">
               <span className="size-2 rounded-full bg-danger" /> {t("offline")}
             </span>
-          </Row>
-        </Toolbar>
+          </Flow>
+        </Flow>
 
         <div className="relative w-full overflow-hidden rounded-xl border border-border/60 bg-[oklch(0.968_0.006_255)] dark:bg-[oklch(0.145_0.012_262)]">
           <canvas
@@ -556,40 +556,39 @@ export function WorldMap({
         </div>
 
         {/* Bottom Global Throughput Bar */}
-        <Toolbar className="tnum mt-2.5 text-xs text-muted-foreground">
+        <Flow wrap split className="tnum mt-2.5 text-xs text-muted-foreground">
           <span>点击地图上的发光信标或右侧地区卡片可钻取查看单区域节点明细</span>
           <span className="font-medium text-foreground">
             跨洲总吞吐: <span className="text-online">↓ {rate(totalRx)}</span> ·{" "}
             <span className="text-brand">↑ {rate(totalTx)}</span>
           </span>
-        </Toolbar>
-      </div>
+        </Flow>
+      </Flow>
 
       {/* Right: Interactive Region Ranking / Selected Country Node Drawer */}
       <aside className="surface flex max-h-[560px] flex-col overflow-hidden p-4">
         {activeCluster ? (
           <>
-            <Split className="border-b border-border/70 pb-3">
-              <Row shrinkable>
+            <Flow split className="border-b border-border/70 pb-3">
+              <Flow shrinkable>
                 <CountryFlag code={activeCluster.code} className="h-4 w-6" />
-                <div className="min-w-0">
+                <FlexItem>
                   <h4 className="truncate text-sm font-semibold text-foreground">
                     {activeCluster.name} ({activeCluster.nodes.length})
                   </h4>
                   <p className="tnum text-[11px] text-muted-foreground">
                     ↓ {compactRate(activeCluster.rx)} · ↑ {compactRate(activeCluster.tx)}
                   </p>
-                </div>
-              </Row>
-              <button
-                type="button"
+                </FlexItem>
+              </Flow>
+              <Action layout="compact"
                 onClick={() => setSelectedCode(null)}
-                className="inline-flex items-center gap-1 rounded-lg border bg-muted/60 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                className="border bg-muted/60 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
               >
                 <IconX className="size-3" />
                 {t("mapAllRegions")}
-              </button>
-            </Split>
+              </Action>
+            </Flow>
 
             <Stack space={2} className="mt-3 flex-1 overflow-y-auto pr-1">
               {activeCluster.nodes.map((n) => {
@@ -601,13 +600,12 @@ export function WorldMap({
                     onClick={() => onOpen(n.id)}
                     className="group cursor-pointer rounded-xl border border-border/70 bg-muted/25 p-2.5 transition-colors hover:border-brand/45 hover:bg-accent/50"
                   >
-                    <Split>
+                    <Flow split>
                       <span className="truncate text-xs font-semibold text-foreground group-hover:text-brand">
                         {n.name}
                       </span>
-                      <Row gap={1} className="shrink-0">
-                        <button
-                          type="button"
+                      <Flow fixed gap={1}>
+                        <Action
                           title={t("sharePoster")}
                           onClick={(e) => {
                             e.stopPropagation()
@@ -616,22 +614,22 @@ export function WorldMap({
                           className="rounded p-1 text-muted-foreground hover:bg-card hover:text-brand"
                         >
                           <IconShare className="size-3" />
-                        </button>
+                        </Action>
                         <StatusBadge node={n} compact />
-                      </Row>
-                    </Split>
-                    <Toolbar className="mt-1.5 text-[11px] text-muted-foreground">
-                      <Cluster gap={1.5} className="tnum">
+                      </Flow>
+                    </Flow>
+                    <Flow wrap split className="mt-1.5 text-[11px] text-muted-foreground">
+                      <Flow wrap gap={1.5} className="tnum">
                         <span>CPU {m ? `${m.cpu.toFixed(0)}%` : "—"}</span>
                         <span>MEM {m ? `${percent(m.mem_used, m.mem_total).toFixed(0)}%` : "—"}</span>
                         <WorkloadBadges node={n} compact />
                         <EdgeTelemetryPills node={n} compact />
-                      </Cluster>
-                      <Row gap={1.5} className="tnum font-medium text-foreground">
+                      </Flow>
+                      <Flow gap={1.5} className="tnum font-medium text-foreground">
                         <span className="text-online">↓{m ? compactRate(m.net_rx) : "—"}</span>
                         <span className="text-brand">↑{m ? compactRate(m.net_tx) : "—"}</span>
-                      </Row>
-                    </Toolbar>
+                      </Flow>
+                    </Flow>
                   </div>
                 )
               })}
@@ -646,42 +644,41 @@ export function WorldMap({
 
             <Stack space={1.5} className="mt-2.5 flex-1 overflow-y-auto pr-1 pb-2">
               {clusters.map((c) => (
-                <button
+                <Action
                   key={c.code}
-                  type="button"
                   onClick={() => setSelectedCode(c.code)}
                   className="flex w-full items-center justify-between gap-2 rounded-xl border border-transparent bg-muted/35 px-3 py-2 text-left text-xs transition-all hover:border-brand/35 hover:bg-accent/60"
                 >
-                  <Row shrinkable>
+                  <Flow shrinkable>
                     <CountryFlag code={c.code} />
-                    <div className="min-w-0">
-                      <Row gap={1.5} className="font-medium text-foreground">
+                    <FlexItem>
+                      <Flow gap={1.5} className="font-medium text-foreground">
                         <span className="truncate">{c.name}</span>
                         <span className="shrink-0 whitespace-nowrap rounded bg-card px-1 py-px text-[10px] text-muted-foreground">
                           {c.region}
                         </span>
-                      </Row>
+                      </Flow>
                       <div className="tnum text-[10px] text-muted-foreground">
                         在线 {c.online}/{c.nodes.length}
                         {c.maint > 0 ? ` · ${c.maint} 维护` : ""}
                       </div>
-                    </div>
-                  </Row>
+                    </FlexItem>
+                  </Flow>
 
-                  <Row gap={1.5} className="shrink-0">
+                  <Flow fixed gap={1.5}>
                     <div className="tnum text-right text-[11px] font-medium">
-                      <div className="inline-flex items-center gap-0.5 text-online">
+                      <Flow inline gap={0.5} className="text-online">
                         <IconArrowDown className="size-2.5" />
                         {compactRate(c.rx)}
-                      </div>
-                      <div className="inline-flex items-center gap-0.5 pl-1.5 text-brand">
+                      </Flow>
+                      <Flow inline gap={0.5} className="pl-1.5 text-brand">
                         <IconArrowUp className="size-2.5" />
                         {compactRate(c.tx)}
-                      </div>
+                      </Flow>
                     </div>
                     <IconChevronRight className="size-3.5 text-muted-foreground" />
-                  </Row>
-                </button>
+                  </Flow>
+                </Action>
               ))}
             </Stack>
           </>

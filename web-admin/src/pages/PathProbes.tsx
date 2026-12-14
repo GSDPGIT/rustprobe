@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowUp, Download, Network, Play, RefreshCw, X } from "lucide-react"
 import {
+  Flow,
   Button,
   Card,
   Choice,
-  Cluster,
-  Row,
   SelectItem,
   Skeleton,
   Stack,
@@ -13,7 +12,6 @@ import {
   TableCell,
   TableHead,
   TableRow,
-  Toolbar,
 } from "@/components/ui"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"
 import {
@@ -111,10 +109,10 @@ export function PathProbes() {
   const locked = busy || loading || !!loadError
   return (
     <Stack space={5}>
-      <Toolbar align="start" gap={3}>
+      <Flow wrap split align="start" gap={3}>
         <header className="space-y-1.5"><h1 className="text-xl font-semibold tracking-tight">链路测速</h1><p className="text-sm text-muted-foreground">按顺序选择 1–4 个在线测速节点，由最后一个节点访问测试目标。</p></header>
         <Button type="button" variant="outline" size="sm" disabled={busy || loading} onClick={() => { setLoading(true); setRefresh((n) => n + 1) }}><RefreshCw /> 刷新节点</Button>
-      </Toolbar>
+      </Flow>
 
       {loading ? <Skeleton className="h-48" aria-label="加载测速节点" /> : loadError ? <p role="alert" className="rounded-xl border px-4 py-5 text-sm text-destructive">{loadError}</p>
         : !nodes.length ? <Card className="gap-2 px-4 sm:px-6"><h2 className="font-medium">没有可用测速节点</h2><p className="text-sm text-muted-foreground">请确认 Agent 在线，并在节点本机配置测速别名和相邻节点。</p></Card> : (
@@ -129,11 +127,11 @@ export function PathProbes() {
                       <li key={node.id} className="flex min-w-0 items-center gap-2 rounded-lg border px-2 py-1.5 sm:gap-3 sm:px-3">
                         <span className="tnum w-5 shrink-0 text-center text-xs text-muted-foreground" aria-hidden="true">{i + 1}</span>
                         <span className="min-w-0 flex-1 break-words text-sm font-medium">{nodeLabel(node)}{node.alias && node.name !== node.alias && <span className="ml-2 text-xs font-normal text-muted-foreground">{node.alias}</span>}</span>
-                        <Row gap={0} className="shrink-0">
+                        <Flow fixed gap={0}>
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked || i === 0} aria-label={`上移 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => movePathNode(c, i, -1))}><ArrowUp /></Button>
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked || i === route.length - 1} aria-label={`下移 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => movePathNode(c, i, 1))}><ArrowDown /></Button>
                           <Button type="button" size="icon" className="size-8" variant="ghost" disabled={locked} aria-label={`移除 ${nodeLabel(node)}`} onClick={() => setRouteIds((c) => c.filter((id) => id !== node.id))}><X /></Button>
-                        </Row>
+                        </Flow>
                       </li>
                     ))}
                   </ol>
@@ -166,11 +164,11 @@ export function PathProbes() {
               </fieldset>
             </div>
             <Stack space={3} className="border-t pt-4">
-              <Cluster align="stretch">
+              <Flow wrap align="stretch">
                 <Button type="button" disabled={!canRun(latencyPlan)} onClick={() => void launch("latency", latencyPlan)}><Play /> 测试所选链路</Button>
                 <Button type="button" variant="outline" disabled={route.length < 3 || !canRun(comparePlan)} onClick={() => void launch("compare", comparePlan)}><Network /> 逐段对比</Button>
                 <Button type="button" variant="outline" disabled={!canRun(downloadPlan)} onClick={() => void launch("download", downloadPlan)}><Download /> 测试下载</Button>
-              </Cluster>
+              </Flow>
               <p className="text-xs leading-relaxed text-muted-foreground">选 3–4 个节点可逐段对比。从前两个节点开始，每次加一个节点，按顺序单独测试。每次下载样本最多 2 MiB，下载测速间隔至少 30 秒。</p>
             </Stack>
           </Card>

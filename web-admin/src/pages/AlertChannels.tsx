@@ -4,16 +4,14 @@ import { toast } from "sonner"
 import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import {
+  Flow,
   Badge,
   Button,
   Card,
-  Cluster,
   Columns,
   Input,
-  Row,
   Stack,
   Switch,
-  Toolbar,
 } from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
@@ -97,10 +95,10 @@ function NodeNotifyMatrix() {
         </p>
       </div>
       <NodePicker nodes={nodes} chosen={chosen} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />
-      <div className="flex justify-end gap-2">
+      <Flow align="stretch" className="justify-end">
         <Button size="sm" variant="ghost" disabled={!dirty || saving} onClick={() => setEdits(new Map())}>撤销</Button>
         <Button size="sm" disabled={!dirty || saving} onClick={commit}>保存节点开关</Button>
-      </div>
+      </Flow>
     </Card>
   )
 }
@@ -178,23 +176,23 @@ export function Notify() {
 
   return (
     <Stack>
-      <Toolbar>
+      <Flow wrap split>
         <Segments label="通知中心视图" value={view} onPick={setView} options={[{ key: "config", label: "通知路由与告警规则" }, { key: "logs", label: <span className="inline-flex items-center gap-1"><FileText className="size-3.5" /> 告警投递审计日志</span> }]} />
-      </Toolbar>
+      </Flow>
       {view === "logs" ? <AlertLogsPanel /> : (
         <>
           <MultiChannelMatrix />
           <WebPushFold />
           <Card variant="panel">
-            <Toolbar align="start" gap={3}>
+            <Flow wrap split align="start" gap={3}>
               <div>
-                <Row><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></Row>
+                <Flow><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></Flow>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。</p>
               </div>
               <Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
                 <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
               </Button>
-            </Toolbar>
+            </Flow>
             <div className="grid items-end gap-4 sm:grid-cols-[auto_10rem_1fr]">
               <Field label="简报推送频率"><Segments label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} /></Field>
               <TextField
@@ -221,10 +219,10 @@ export function Notify() {
             <Columns columns={3}>
               {NOTIFY_BASE_RULES.map(rule => thresholdField(rule, false))}
             </Columns>
-            <Row className="text-sm">
+            <Flow className="text-sm">
               <Switch aria-labelledby="notify-login-label" checked={s.notify_login !== "off"} onCheckedChange={(v) => set("notify_login", v ? "on" : "off")} />
               <span id="notify-login-label">登录管理后台时发送安全提醒</span>
-            </Row>
+            </Flow>
             <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
           </Card>
 
@@ -240,7 +238,7 @@ export function Notify() {
               <Stack space={2}>
                 <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
                 {allGroups.length > 0 && (
-                  <Cluster align="stretch" gap={1.5}>
+                  <Flow wrap align="stretch" gap={1.5}>
                     {allGroups.map((g) => {
                       const on = pickedGroups.some((x) => x.toLowerCase() === g.toLowerCase())
                       return (
@@ -250,7 +248,7 @@ export function Notify() {
                       )
                     })}
                     {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
-                  </Cluster>
+                  </Flow>
                 )}
               </Stack>
             </Field>
@@ -266,12 +264,12 @@ export function Notify() {
           </Card>
 
           <Stack space={3} className="pt-2">
-            <Toolbar className="px-1">
+            <Flow wrap split className="px-1">
               <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
               <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}>
                 <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
               </Button>
-            </Toolbar>
+            </Flow>
             <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
               <Columns>
                 <TextField
@@ -293,10 +291,10 @@ export function Notify() {
               </Columns>
               <Field label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`}><textarea rows={3} className={TEXTAREA} value={get("notify_telegram_text")} onChange={(e) => set("notify_telegram_text", e.target.value)} /></Field>
               <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />
-              <div className="flex gap-2">
+              <Flow align="stretch">
                 <Button size="sm" onClick={() => save({ notify_telegram_chat: get("notify_telegram_chat"), notify_telegram_text: get("notify_telegram_text"), ...secretPatch("notify_telegram_token") })}>保存默认 Telegram</Button>
                 {s.notify_telegram_token_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_telegram_token: "", notify_telegram_chat: "" }, "已清除默认 Telegram")}>清除</Button>}
-              </div>
+              </Flow>
             </LegacyFold>
             <LegacyFold title="默认 Webhook（JSON 模板自定义）" active={Boolean(s.notify_webhook_url_set)}>
               <TextField
@@ -311,11 +309,11 @@ export function Notify() {
               <Field label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`}><textarea rows={2} className={TEXTAREA} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} value={get("notify_webhook_headers")} onChange={(e) => set("notify_webhook_headers", e.target.value)} /></Field>
               <Field label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`}><textarea rows={4} className={TEXTAREA} value={get("notify_webhook_body")} onChange={(e) => set("notify_webhook_body", e.target.value)} /></Field>
               <PreviewBox tpl={get("notify_webhook_body")} site={get("site_name") || "RustProbe"} isJson />
-              <div className="flex gap-2">
+              <Flow align="stretch">
                 <Button size="sm" onClick={() => save({ notify_webhook_body: get("notify_webhook_body"), ...secretPatch("notify_webhook_url", "notify_webhook_headers") })}>保存默认 Webhook</Button>
                 {s.notify_webhook_headers_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_headers: "" }, "已清除请求头")}>清除请求头</Button>}
                 {s.notify_webhook_url_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_url: "", notify_webhook_headers: "" }, "已清除默认 Webhook")}>清除</Button>}
-              </div>
+              </Flow>
             </LegacyFold>
           </Stack>
         </>

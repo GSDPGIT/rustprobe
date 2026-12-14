@@ -6,10 +6,9 @@ import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
 import {
+  Flow,
   Badge,
   Button,
-  Cluster,
-  Row,
   Stack,
   TableCell,
   TableRow,
@@ -248,10 +247,10 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
       )}
       {isAdmin && (
         <TableCell className="w-[86px] pr-1 whitespace-nowrap">
-          <Row gap={1}>
+          <Flow gap={1}>
             <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
-          </Row>
+          </Flow>
         </TableCell>
       )}
       <TableCell className="whitespace-normal">
@@ -261,39 +260,39 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
             {isAdmin ? <QuickFlagPicker code={row.country} pinned={row.countryPinned} auto={row.countryAuto} onPick={(pin) => row.handlers.pinCountry(row.id, pin)} /> : row.country && <CountryBadge code={row.country} pinned={row.countryPinned} />}
           </div>
           {(row.group || row.notifyOn) && (
-            <Row gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
+            <Flow gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}
               {row.notifyOn && <span title="已开启离线与资源告警" className="inline-flex items-center"><Bell className="size-3 opacity-70" /></span>}
-            </Row>
+            </Flow>
           )}
         </div>
       </TableCell>
       <TableCell><IpColumn items={row.addresses} /></TableCell>
       <TableCell>
-        <div className="flex w-fit min-w-14 flex-col items-center gap-1">
+        <Flow column gap={1} className="w-fit min-w-14">
           {row.mutedFor ? <Badge variant="outline" title={`计划维护中，剩余 ${row.mutedFor}`} className="border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300">维护中</Badge> : <Badge variant={row.online ? "default" : "secondary"} className="font-normal">{row.online ? "在线" : "离线"}</Badge>}
           {!row.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
-          {(row.mutedFor || row.offlineFor) && <div className="flex w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></div>}
-        </div>
+          {(row.mutedFor || row.offlineFor) && <Flow align="stretch" gap={0} className="w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></Flow>}
+        </Flow>
       </TableCell>
       <TableCell className="tnum">
         {live ? (
           <Stack space={1}>
-            <Cluster gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
+            <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
               <span title={row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率"}><span className="text-muted-foreground">C </span><span className={levelTextClass(row.cpuPct, 75, 90, true)}>{row.cpuPct}%</span>{row.stealWarn && <span className="ml-0.5 text-near">*</span>}</span>
               <span title="内存使用率"><span className="text-muted-foreground">M </span><span className={levelTextClass(row.memPct, 80, 92, true)}>{row.memPct}%</span></span>
               <span title="磁盘最高使用率"><span className="text-muted-foreground">D </span><span className={levelTextClass(row.diskPct, 80, 92, true)}>{row.diskPct}%</span></span>
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
-            </Cluster>
-            <Cluster gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
+            </Flow>
+            <Flow wrap gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
               <span>↑ {row.txRate}</span><span>↓ {row.rxRate}</span>
               {row.gpuTag && <span className="rounded bg-violet-500/10 px-1 text-[10px] text-violet-700 dark:text-violet-300">{row.gpuTag}</span>}
               {row.containerTag && <span className={`rounded px-1 text-[10px] ${row.containerWarn ? "bg-near/15 font-medium text-near" : "bg-muted text-muted-foreground"}`} title="运行中容器 / 总容器数">🐳 {row.containerTag}</span>}
               {row.warnings.map((w) => <span key={w.text} className={`rounded px-1 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}
-            </Cluster>
+            </Flow>
           </Stack>
         ) : offWarn?.length ? (
-          <Cluster gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Cluster>
+          <Flow wrap gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
         ) : <span className="text-sm text-muted-foreground">—</span>}
       </TableCell>
       <TableCell className="tnum text-sm whitespace-normal"><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></TableCell>

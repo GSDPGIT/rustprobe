@@ -3,7 +3,7 @@ import { Upload } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
-import { Badge, Button, Card, Columns, Row, Stack } from "@/components/ui"
+import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
 import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { OpsPubkeyCard, ReadonlyApiKeysCard, ScriptableWidgetFold } from "@/pages/settings/IntegrationsCards"
@@ -92,16 +92,16 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             placeholder="30"
           />
           <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
-            <Row>
+            <Flow>
               {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
-              <Row gap={0} className="size-9 shrink-0 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Row>
+              <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
               <Button size="sm" variant="outline" onClick={() => iconInput.current?.click()}><Upload /> 选择图标</Button>
               {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
               <input ref={iconInput} type="file" accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico" className="hidden" onChange={(e) => {
                 const picked = e.target.files?.[0]; e.target.value = ""
                 if (picked) void buildIconPair(picked).then((p) => applyIcons(p, "站点图标已更新"), (err: Error) => toast.error(err.message))
               }} />
-            </Row>
+            </Flow>
           </Field>
           <Field label="时区" hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}>
             <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />

@@ -1,4 +1,4 @@
-import { Row, Split, Stack } from "@/components/Layout"
+import { Flow, Stack } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { FocusProbeItem, PublicPushCheck } from "@/lib/fleetClient"
 import type { PlaceholderColor, ProbePlaceholderConfig } from "@/lib/appearanceSchema"
@@ -146,12 +146,12 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
             alignClass,
           )}
         >
-          <Split gap={2.5} className="tnum whitespace-nowrap">
+          <Flow split gap={2.5} className="tnum whitespace-nowrap">
             <span className="text-muted-foreground">{HHMMSS.format(toMsTs(hovered.ts))}</span>
             <span className={cn("font-semibold", hovered.ok ? latencyToneText(hovered.ms, false) : "text-danger")}>
               {hovered.ok ? (hovered.ms !== null ? `${Math.round(hovered.ms)} ms` : (isEn ? "OK" : "正常")) : (isEn ? "Failed" : "请求失败")}
             </span>
-          </Split>
+          </Flow>
           {hovered.msg && (
             <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{hovered.msg}</div>
           )}
@@ -164,8 +164,8 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
       )}
 
       {/* Header row: Title + latest ms on left, failure/loss rate on right */}
-      <Split className="tnum text-[10.5px]">
-        <Row shrinkable gap={1.5}>
+      <Flow split className="tnum text-[10.5px]">
+        <Flow shrinkable gap={1.5}>
           <span
             className={cn(
               "size-1.5 shrink-0 rounded-full",
@@ -190,7 +190,7 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
                     ? (isEn ? "OK" : "正常")
                     : "—"}
           </span>
-        </Row>
+        </Flow>
         <span
           className={cn(
             "shrink-0 font-medium",
@@ -203,7 +203,7 @@ function SingleProbeStrip({ strip, isEn }: { strip: NormalizedStrip; isEn: boole
         >
           {strip.failLabel} {strip.failRate.toFixed(1)}%
         </span>
-      </Split>
+      </Flow>
 
       {/* Anti-aliased SVG vector strip: exact proportional bar & gap widths across all widths & Windows DPI */}
       <svg
@@ -270,15 +270,15 @@ function PlaceholderProbeStrip({
 
   return (
     <Stack space={1} title={`${safeTitle} · ${safeLabel}`}>
-      <Split className="tnum text-[10.5px]">
-        <Row shrinkable gap={1.5}>
+      <Flow split className="tnum text-[10.5px]">
+        <Flow shrinkable gap={1.5}>
           <span className={cn("size-1.5 shrink-0 rounded-full", tone.dot)} />
           <span className="truncate font-medium text-foreground/90">{safeTitle}</span>
-        </Row>
+        </Flow>
         <span className={cn("shrink-0 rounded px-1.5 py-px text-[9.5px] font-medium", tone.badge)}>
           {safeLabel}
         </span>
-      </Split>
+      </Flow>
 
       <svg
         viewBox={`0 0 ${STRIP_VB_W} ${STRIP_VB_H}`}

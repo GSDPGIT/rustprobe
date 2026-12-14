@@ -35,7 +35,16 @@ const items = {
   stretch: "",
 }
 
-export type Line = { gap?: keyof typeof gaps; align?: keyof typeof items; shrinkable?: boolean }
+export type Line = {
+  gap?: keyof typeof gaps
+  align?: keyof typeof items
+  inline?: boolean
+  column?: boolean
+  wrap?: boolean
+  split?: boolean
+  shrinkable?: boolean
+  fixed?: boolean
+}
 export type Space = { space?: keyof typeof spaces }
 export type Grid = { gap?: keyof typeof gaps; columns?: 2 | 3 | 4 }
 
@@ -45,15 +54,23 @@ const small = { 2: "sm:grid-cols-2", 3: "sm:grid-cols-3", 4: "sm:grid-cols-4" }
 // The caller supplies the native div renderer. Remaining attributes, including
 // children, event handlers and accessibility attributes, pass through untouched.
 export function layouts<Native, Output>(render: (props: Native, classes: string) => Output) {
-  function line(wrap: boolean, split: boolean) {
-    return function LineLayout({ gap = 2, align = "center", shrinkable, ...attrs }: Native & Line) {
-      let classes = wrap ? "flex flex-wrap" : "flex"
-      if (items[align]) classes += " " + items[align]
-      if (split) classes += " justify-between"
-      if (gap) classes += " " + gaps[gap]
-      if (shrinkable) classes += " min-w-0"
-      return render(attrs as Native, classes)
-    }
+  function Flow({
+    gap = 2, align = "center", inline, column, wrap, split, shrinkable, fixed, ...attrs
+  }: Native & Line) {
+    let classes = inline ? "inline-flex" : "flex"
+    if (column) classes += " flex-col"
+    if (wrap) classes += " flex-wrap"
+    if (items[align]) classes += " " + items[align]
+    if (split) classes += " justify-between"
+    if (gap) classes += " " + gaps[gap]
+    if (shrinkable) classes += " min-w-0"
+    if (fixed) classes += " shrink-0"
+    return render(attrs as Native, classes)
+  }
+
+  // A text or chart cell must be allowed to shrink inside a flex/grid line.
+  function FlexItem({ grow, ...attrs }: Native & { grow?: boolean }) {
+    return render(attrs as Native, grow ? "min-w-0 flex-1" : "min-w-0")
   }
 
   function Stack({ space = 4, ...attrs }: Native & Space) {
@@ -69,10 +86,8 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
   }
 
   return {
-    Row: line(false, false),
-    Split: line(false, true),
-    Cluster: line(true, false),
-    Toolbar: line(true, true),
+    Flow,
+    FlexItem,
     Stack,
     Columns: grid(true),
     Tiles: grid(false),
