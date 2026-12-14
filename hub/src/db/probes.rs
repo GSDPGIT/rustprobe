@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::rolled_watermark;
-use super::{let_waiters_in, read_rows, Db, DETAIL_DAYS, PING_HOURS, PING_ROWS};
+use super::{let_waiters_in, read_optional, read_rows, Db, DETAIL_DAYS, PING_HOURS, PING_ROWS};
 
 pub(super) struct ProbeSample { pub answered: i64, pub lost: i64, pub median: Option<i64>, pub lo: Option<i64>, pub hi: Option<i64> }
 
@@ -44,16 +44,34 @@ impl ProbeTally {
     }
 }
 
-fn flush_bucket(out: &mut Vec<Value>, open: &mut Vec<(i64, ProbeTally)>, ts: i64) {
-    for (task_id, mut tally) in open.drain(..) {
-        let ok_cnt = tally.answered();
-        let mut entry = json!({ "task_id": task_id, "ts": ts, "latency": tally.median() });
-        if let (Some(lo), Some(hi)) = (tally.lo, tally.hi) { if hi > lo { entry["band"] = json!([lo, hi]); } }
-        if tally.lost > 0 {
-            let denom = ok_cnt + tally.lost;
-            entry["loss"] = ((100 * tally.lost + denom - 1) / denom).into();
+// Each assigned task owns one output lane. Keep a single spill lane for
+// unmatched ids, in encounter order, just like the old stable sort.
+#[derive(Default)]
+struct Lane {
+    rank: usize,
+    queued: bool,
+    missed: i64,
+    samples: i64,
+    tally: ProbeTally,
+}
+
+impl Lane {
+    fn finish(&mut self, task_id: i64, ts: i64) -> Value {
+        self.queued = false;
+        let tally = &mut self.tally;
+        let mut point = json!({ "task_id": task_id, "ts": ts, "latency": tally.median() });
+        if let (Some(lo), Some(hi)) = (tally.lo, tally.hi) {
+            if hi > lo { point["band"] = json!([lo, hi]); }
         }
-        out.push(entry);
+        if tally.lost > 0 {
+            let count = tally.answered() + tally.lost;
+            point["loss"] = ((100 * tally.lost + count - 1) / count).into();
+        }
+        tally.medians.clear();
+        tally.lo = None;
+        tally.hi = None;
+        tally.lost = 0;
+        point
     }
 }
 
@@ -157,16 +175,14 @@ impl Db {
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.conn();
         let mut tasks = read_rows(&conn, PingTask::LIST, [], PingTask::decode)?;
-        if !tasks.is_empty() {
-            let mut associations = HashMap::<i64, Vec<i64>>::new();
-            let mut stmt = conn.prepare_cached("SELECT task_id, node_id FROM ping_node ORDER BY task_id, node_id")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                associations.entry(row.get(0)?).or_default().push(row.get(1)?);
-            }
-            for task in &mut tasks {
-                task.nodes = associations.remove(&task.id).unwrap_or_default();
-            }
+        if tasks.is_empty() { return Ok(tasks); }
+        let mut members: HashMap<_, _> = tasks.iter_mut().map(|t| (t.id, &mut t.nodes)).collect();
+        let mut links = conn.prepare_cached("SELECT task_id, node_id FROM ping_node ORDER BY task_id, node_id")?;
+        let mut cursor = links.query([])?;
+        while let Some(link) = cursor.next()? {
+            let id: i64 = link.get(0)?;
+            let node = link.get(1)?;
+            if let Some(ids) = members.get_mut(&id) { ids.push(node); }
         }
         Ok(tasks)
     }
@@ -223,15 +239,10 @@ impl Db {
     }
 
     fn check_node_probe_cap(tx: &Transaction<'_>, only_node: Option<i64>) -> Result<()> {
-        let overloaded: Option<String> = tx
-            .query_row(
-                "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
-                 WHERE ?2 IS NULL OR p.node_id = ?2
-                 GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1",
-                params![Self::MAX_PROBES_PER_NODE, only_node],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let sql = "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
+                   WHERE ?2 IS NULL OR p.node_id = ?2
+                   GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1";
+        let overloaded: Option<String> = read_optional(tx, sql, (Self::MAX_PROBES_PER_NODE, only_node), |row| row.get(0))?;
         if let Some(name) = overloaded {
             refuse!(
                 "节点「{name}」会被分配超过 {} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉",
@@ -242,15 +253,14 @@ impl Db {
     }
 
     pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
-            return Ok(false);
-        }
-        reconcile_assignments(&tx, base, tasks, |task| [task, node], TASK_REMOVED)?;
-        Self::check_node_probe_cap(&tx, Some(node))?;
-        tx.commit()?;
-        Ok(true)
+        self.write(rusqlite::TransactionBehavior::Deferred, |tx| {
+            if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
+                return Ok(false);
+            }
+            reconcile_assignments(tx, base, tasks, |task| [task, node], TASK_REMOVED)?;
+            Self::check_node_probe_cap(tx, Some(node))?;
+            Ok(true)
+        })
     }
 
     pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
@@ -328,18 +338,15 @@ impl Db {
         cert_days: Option<i64>,
         jitter_ms: Option<i64>,
     ) -> Result<()> {
-        if status_code.is_none() && cert_days.is_none() && jitter_ms.is_none() {
-            return Ok(());
+        let sql = "UPDATE ping_task SET
+                   last_status = COALESCE(?3, last_status),
+                   last_cert_days = COALESCE(?4, last_cert_days),
+                   last_jitter = COALESCE(?5, last_jitter)
+                   WHERE id = ?1 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?1 AND node_id = ?2)";
+        if status_code.or(cert_days).or(jitter_ms).is_some() {
+            let values = (task_id, node_id, status_code, cert_days, jitter_ms);
+            self.batched()?.prepare_cached(sql)?.execute(values)?;
         }
-        self.batched()?
-            .prepare_cached(
-                "UPDATE ping_task
-                 SET last_status = COALESCE(?3, last_status),
-                     last_cert_days = COALESCE(?4, last_cert_days),
-                     last_jitter = COALESCE(?5, last_jitter)
-                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?1 AND node_id = ?2)",
-            )?
-            .execute(params![task_id, node_id, status_code, cert_days, jitter_ms])?;
         Ok(())
     }
 
@@ -403,18 +410,12 @@ impl Db {
                     "card_pin": row.get::<_, i64>(5)? != 0,
                 }))
             };
-            if let Some(map) = &mut names {
-                match row.get(1) {
-                    Ok(name) => { map.insert(key.clone(), Value::String(name)); }
-                    Err(_) => names = None,
-                }
-            }
-            if let Some(map) = &mut meta {
-                match details() {
-                    Ok(data) => { map.insert(key, data); }
-                    Err(_) => meta = None,
-                }
-            }
+            let append = |mut map: Map<String, Value>, id, value: rusqlite::Result<Value>| {
+                map.insert(id, value.ok()?);
+                Some(map)
+            };
+            names = names.and_then(|map| append(map, key.clone(), row.get(1).map(Value::String)));
+            meta = meta.and_then(|map| append(map, key, details()));
         }
         Ok((names.unwrap_or_default(), meta.unwrap_or_default()))
     }
@@ -428,10 +429,7 @@ impl Db {
         } else {
             "SELECT id FROM node WHERE public != 0 ORDER BY sort, id"
         };
-        let mut node_ids: Vec<i64> = conn
-            .prepare_cached(node_sql)?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
+        let mut node_ids: Vec<i64> = read_rows(&conn, node_sql, [], |r| r.get(0))?;
         if let Some(allowed) = only_nodes {
             node_ids.retain(|id| allowed.contains(id));
         }
@@ -448,7 +446,9 @@ impl Db {
             while let Some(r) = rows.next()? {
                 let nid: i64 = r.get(0)?;
                 if visible.contains(&nid) {
-                    pinned.entry(nid).or_insert((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?));
+                    if let std::collections::hash_map::Entry::Vacant(slot) = pinned.entry(nid) {
+                        slot.insert((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?));
+                    }
                 }
             }
         }
@@ -461,22 +461,21 @@ impl Db {
             let Some((tid, name, kind, chain, interval)) = pinned.remove(&nid) else {
                 continue;
             };
-            let mut pts: Vec<(i64, i64)> = sample_q
-                .query_map(params![nid, tid, lim], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            pts.reverse();
-            let total = pts.len();
-            let failed = pts.iter().filter(|&&(_, lat)| lat < 0).count();
-            let fail_rate = if total == 0 {
-                0.0
-            } else {
-                (failed as f64 * 1000.0 / total as f64).round() / 10.0
-            };
-            let latest_ms = pts.last().and_then(|&(_, lat)| (lat >= 0).then_some(lat));
-            let bars: Vec<Value> = pts
-                .iter()
-                .map(|&(ts, lat)| json!({ "ts": ts, "ms": (lat >= 0).then_some(lat), "ok": lat >= 0 }))
-                .collect();
+            let mut samples = sample_q.query(params![nid, tid, lim])?;
+            let mut bars = Vec::new();
+            let mut failed = 0;
+            let mut latest_ms = None;
+            while let Some(row) = samples.next()? {
+                let ts: i64 = row.get(0)?;
+                let latency: i64 = row.get(1)?;
+                let ms = (latency >= 0).then_some(latency);
+                if bars.is_empty() { latest_ms = ms; }
+                failed += usize::from(ms.is_none());
+                bars.push(json!({ "ts": ts, "ms": ms, "ok": ms.is_some() }));
+            }
+            bars.reverse();
+            let total = bars.len();
+            let fail_rate = (failed as f64 * 1000.0 / total.max(1) as f64).round() / 10.0;
             probes.insert(
                 nid.to_string(),
                 json!({
@@ -547,80 +546,70 @@ impl Db {
 
     pub fn ping_records(&self, node_id: i64, span: Span) -> Result<(Vec<Value>, Value)> {
         let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let step = span.step;
-        let mut out = Vec::new();
-        let mut open: Vec<(i64, ProbeTally)> = Vec::new();
-        let mut totals: HashMap<i64, (i64, i64)> = HashMap::new();
-        let mut cur_bucket = 0i64;
+        let tx = reader.transaction()?;
+        let assigned: Vec<i64> = read_rows(&tx,
+            "SELECT t.id FROM ping_task t JOIN ping_node pn ON pn.task_id=t.id
+             WHERE pn.node_id=?1 ORDER BY t.sort,t.id", [node_id], |r| r.get(0))?;
+        let spill = assigned.len();
+        let mut output = vec![Vec::new(); spill + 1];
+        let mut lanes: HashMap<_, _> = assigned.into_iter().enumerate()
+            .map(|(rank, id)| (id, Lane { rank, ..Lane::default() })).collect();
 
-        let mut push = |b: i64, task_id: i64, sample: ProbeSample| {
-            if b != cur_bucket {
-                flush_bucket(&mut out, &mut open, cur_bucket * step);
-                cur_bucket = b;
-            }
-            let acc = totals.entry(task_id).or_insert((0, 0));
-            acc.0 += sample.lost;
-            acc.1 += sample.answered + sample.lost;
-            if let Some((_, tally)) = open.iter_mut().find(|(id, _)| *id == task_id) {
-                tally.add(sample);
-            } else {
-                let mut tally = ProbeTally::default();
-                tally.add(sample);
-                open.push((task_id, tally));
+        let mut pending = Vec::new();
+        let mut bucket = 0;
+        let step = span.step;
+        let mut flush = |lanes: &mut HashMap<i64, Lane>, pending: &mut Vec<i64>, slot| {
+            for task in pending.drain(..) {
+                let lane = lanes.get_mut(&task).expect("queued task has a lane");
+                output[lane.rank].push(lane.finish(task, slot * step));
             }
         };
-
-        let mut raw_from = span.since;
-        if span.hourly {
-            let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-            let newest: Option<i64> = conn
-                .prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?
-                .query_row([node_id], |r| r.get(0))?;
-            raw_from = raw_from.max(mark).max(newest.unwrap_or(0) - DETAIL_DAYS * 86_400);
-            let mut stmt = conn.prepare_cached(PING_HOURS)?;
-            let mut rows = stmt.query(params![node_id, span.since, step, mark])?;
-            while let Some(r) = rows.next()? {
-                push(
-                    r.get(0)?,
-                    r.get(1)?,
+        let mut scan = |sql, args: &[&dyn rusqlite::ToSql], hourly: bool| -> Result<()> {
+            let mut statement = tx.prepare_cached(sql)?;
+            let mut cursor = statement.query(args)?;
+            while let Some(row) = cursor.next()? {
+                let slot: i64 = row.get(0)?;
+                if bucket != slot {
+                    flush(&mut lanes, &mut pending, bucket);
+                    bucket = slot;
+                }
+                let task = row.get(1)?;
+                let sample = if hourly {
                     ProbeSample {
-                        answered: r.get(2)?,
-                        lost: r.get(3)?,
-                        median: r.get(4)?,
-                        lo: r.get(5)?,
-                        hi: r.get(6)?,
-                    },
-                );
+                        answered: row.get(2)?, lost: row.get(3)?, median: row.get(4)?,
+                        lo: row.get(5)?, hi: row.get(6)?,
+                    }
+                } else {
+                    ProbeSample::from_latency(row.get(2)?)
+                };
+                let lane = lanes.entry(task).or_insert_with(|| Lane { rank: spill, ..Lane::default() });
+                if !std::mem::replace(&mut lane.queued, true) {
+                    pending.push(task);
+                }
+                lane.missed += sample.lost;
+                lane.samples += sample.answered + sample.lost;
+                lane.tally.add(sample);
             }
-        }
-        {
-            let mut stmt = conn.prepare_cached(PING_ROWS)?;
-            let mut rows = stmt.query(params![node_id, raw_from, step])?;
-            while let Some(r) = rows.next()? {
-                push(r.get(0)?, r.get(1)?, ProbeSample::from_latency(r.get(2)?));
-            }
-        }
-        flush_bucket(&mut out, &mut open, cur_bucket * step);
+            Ok(())
+        };
 
-        let order_rank: HashMap<i64, usize> = conn
-            .prepare_cached("SELECT id FROM ping_task ORDER BY sort, id")?
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .enumerate()
-            .map(|(i, id)| id.map(|v| (v, i)))
-            .collect::<Result<_, _>>()?;
-        drop(conn);
+        let mut since = span.since;
+        if span.hourly {
+            let mark = rolled_watermark(&tx)?.unwrap_or(i64::MIN);
+            let newest: Option<i64> = tx.prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?
+                .query_row([node_id], |row| row.get(0))?;
+            scan(PING_HOURS, params![node_id, since, step, mark], true)?;
+            since = since.max(mark).max(newest.unwrap_or(0) - DETAIL_DAYS * 86_400);
+        }
+        scan(PING_ROWS, params![node_id, since, step], false)?;
+        drop(tx);
         drop(reader);
+        flush(&mut lanes, &mut pending, bucket);
 
-        out.sort_by_cached_key(|row| {
-            row["task_id"].as_i64().and_then(|id| order_rank.get(&id).copied()).unwrap_or(usize::MAX)
-        });
-        let loss: Map<String, Value> = totals
-            .into_iter()
-            .filter(|(_, (lost, _))| *lost > 0)
-            .map(|(tid, (lost, total))| (tid.to_string(), json!(100.0 * lost as f64 / total as f64)))
-            .collect();
-        Ok((out, Value::Object(loss)))
+        let loss = lanes.into_iter().filter(|(_, l)| l.missed > 0).map(|(id, l)| {
+            (id.to_string(), json!(100.0 * l.missed as f64 / l.samples as f64))
+        }).collect();
+        Ok((output.into_iter().flatten().collect(), Value::Object(loss)))
     }
 
     fn visit_probe_windows(
@@ -722,6 +711,20 @@ impl Db {
 }
 
 #[cfg(test)]
+impl PingTask {
+    pub(crate) fn fixture(node: i64, name: &str, target: &str, kind: &str, interval: i64) -> Self {
+        Self {
+            name: name.into(),
+            target: target.into(),
+            kind: kind.into(),
+            nodes: vec![node],
+            interval,
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{Node, PushCheckInput};
@@ -753,14 +756,8 @@ mod tests {
             let db = Db::open(":memory:").unwrap();
             let src = db.create_node(&Node::default(), "test-node").unwrap();
             let add_task = |index: usize, kind: &str, interval| {
-                db.save_ping_task(&PingTask {
-                    name: format!("task-{index}"),
-                    target: "example.test".into(),
-                    nodes: vec![src],
-                    kind: kind.into(),
-                    interval,
-                    ..Default::default()
-                }).unwrap()
+                let task = PingTask::fixture(src, &format!("task-{index}"), "example.test", kind, interval);
+                db.save_ping_task(&task).unwrap()
             };
             let quick = add_task(0, "icmp", 5);
             let slow = add_task(1, "tcp", 300);
@@ -813,17 +810,9 @@ mod tests {
                 alert_after: 3,
             })
             .unwrap();
-        let tid = db
-            .save_ping_task(&PingTask {
-                name: "RelayTask".into(),
-                target: "1.1.1.1".into(),
-                interval: 60,
-                nodes: vec![src],
-                kind: "icmp".into(),
-                chain: format!("push:{pm_id}"),
-                ..Default::default()
-            })
-            .unwrap();
+        let mut relay = PingTask::fixture(src, "RelayTask", "1.1.1.1", "icmp", 60);
+        relay.chain = format!("push:{pm_id}");
+        let tid = db.save_ping_task(&relay).unwrap();
         let now = 1_770_000_600i64;
         db.insert_pings(src, &[(tid, now, 32)]).unwrap();
         let pms = db.public_push_checks(now + 5, true, None).unwrap();

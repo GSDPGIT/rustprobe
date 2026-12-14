@@ -580,33 +580,25 @@ fn handle_ping_result(
     state: &mut ConnState,
     arrival: Arrival,
 ) -> Result<()> {
-    let task_id = params.get("task_id").and_then(Value::as_i64).unwrap_or(0);
-    let Some(latency) = params.get("latency_ms").and_then(Value::as_i64) else {
-        return Ok(());
-    };
-    if task_id <= 0 {
-        return Ok(());
-    }
-    state.buffered_pings.push((task_id, arrival.at.timestamp(), latency));
+    let number = |key: &str| params.get(key)?.as_i64();
+    let Some(task_id) = number("task_id").filter(|id| *id > 0) else { return Ok(()) };
+    let Some(latency) = number("latency_ms") else { return Ok(()) };
+    let now = arrival.at.timestamp();
+    state.buffered_pings.push((task_id, now, latency));
 
-    let bounded = |field: &str, limits: std::ops::RangeInclusive<i64>| {
-        params.get(field)?.as_i64().filter(|n| limits.contains(n))
-    };
-    let status_code = bounded("status_code", 0..=999);
-    let cert_days = bounded("cert_days", -36_500..=36_500);
-    let jitter_ms = bounded("jitter_ms", 0..=60_000);
-    if status_code.is_some() || cert_days.is_some() || jitter_ms.is_some() {
-        if let Err(err) = run_blocking(|| {
-            app.db
-                .update_ping_task_meta(node_id, task_id, status_code, cert_days, jitter_ms)
-        }) {
+    let status = number("status_code").filter(|v| (0..=999).contains(v));
+    let days = number("cert_days").filter(|v| (-36_500..=36_500).contains(v));
+    let jitter = number("jitter_ms").filter(|v| (0..=60_000).contains(v));
+    if status.or(days).or(jitter).is_some() {
+        let persist = || app.db.update_ping_task_meta(node_id, task_id, status, days, jitter);
+        if let Err(err) = run_blocking(persist) {
             state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
         }
     }
 
     if let Some(chain_ok) = params.get("chain_ok").and_then(Value::as_bool) {
         run_blocking(|| -> Result<()> {
-            if app.db.apply_chain_alert(node_id, task_id, chain_ok, arrival.at.timestamp())? {
+            if app.db.apply_chain_alert(node_id, task_id, chain_ok, now)? {
                 if let Some(node) = app.db.node(node_id)? {
                     crate::notify::emit(
                         app,
@@ -744,26 +736,26 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
     });
     if todo.is_empty() { return; }
     let gen_snap = app.db.rollback_gen();
-    let mut done = Vec::with_capacity(todo.len());
-    for (id, r) in todo {
-        match r.book(app, id) {
-            Ok(_) => done.push((id, r.arrival.tick)),
-            Err(err) => warn!("node {id}: booking its last reading failed: {err:#}"),
+    todo.retain(|(id, reading)| match reading.book(app, *id) {
+        Ok(_) => true,
+        Err(err) => {
+            warn!("node {id}: booking its last reading failed: {err:#}");
+            false
         }
-    }
-    if done.is_empty() { return; }
+    });
+    if todo.is_empty() { return; }
     let mut held = lock_readings(app);
-    if app.db.rollback_gen() == gen_snap {
-        for (id, tick) in done {
-            if let Some(cur) = held.get_mut(&id).filter(|c| c.arrival.tick == tick) {
-                cur.booked = true;
-            }
+    if app.db.rollback_gen() != gen_snap { return; }
+    for (id, reading) in todo {
+        if let Some(row) = held.get_mut(&id).filter(|r| r.arrival.tick == reading.arrival.tick) {
+            row.booked = true;
         }
     }
 }
 
 fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> Result<()> {
-    let ssh_ip = rep.ssh_alert_ip.take().unwrap_or_default();
+    let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
+    let now = arrival.at.timestamp();
 
     rep.check_numbers()?;
     let rx = rep.net_rx_total().and_then(Number::as_i64);
@@ -772,7 +764,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     let span_info = rep.boot_id_str().zip(totals);
     if let Some((boot, counters)) = span_info {
         let uptime = rep.uptime().and_then(Number::as_i64).filter(|seconds| *seconds > 0);
-        let booted_at = uptime.map(|seconds| arrival.at.timestamp() - seconds);
+        let booted_at = uptime.map(|seconds| now - seconds);
         record_reading(app, node_id, boot, counters, arrival, booted_at)?;
     }
 
@@ -787,7 +779,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     }
 
     let emit_row = entry.cadence.is_some() && entry.last_seen.div_euclid(60) != min_slot;
-    entry.last_seen = arrival.at.timestamp();
+    entry.last_seen = now;
     entry.cadence = Some(match entry.cadence {
         Some((first, _, n)) => (first, arrival.tick, n + 1),
         None => (arrival.tick, arrival.tick, 0),
@@ -820,16 +812,15 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     entry.publish_report(rep);
     drop(agents);
 
-    if let Some(row) = &history_row {
-        run_blocking(|| app.db.insert_metric(node_id, row))?;
+    if history_row.is_none() && capacities.is_none() && ssh_ip.is_none() {
+        return Ok(());
     }
-    if let Some(seen) = capacities {
-        run_blocking(|| app.db.touch_seen(node_id, arrival.at.timestamp(), seen))?;
-    }
-    if !ssh_ip.is_empty() {
-        run_blocking(|| notify_root_login(app, node_id, &ssh_ip, arrival.at.timestamp()));
-    }
-    Ok(())
+    run_blocking(|| {
+        if let Some(row) = history_row { app.db.insert_metric(node_id, &row)?; }
+        if let Some(seen) = capacities { app.db.touch_seen(node_id, now, seen)?; }
+        if let Some(ip) = ssh_ip { notify_root_login(app, node_id, &ip, now); }
+        Ok(())
+    })
 }
 
 fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
@@ -1036,16 +1027,8 @@ mod tests {
     }
 
     fn add_node(app: &App) -> i64 {
-        app.db
-            .create_node(
-                &Node {
-                    name: "n".into(),
-                    traffic_reset_day: 1,
-                    ..Default::default()
-                },
-                &crate::auth::random_token(),
-            )
-            .unwrap()
+        let node = Node { name: "n".into(), traffic_reset_day: 1, ..Node::default() };
+        app.db.create_node(&node, &crate::auth::random_token()).unwrap()
     }
 
     fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
@@ -1091,15 +1074,8 @@ mod tests {
     }
 
     fn add_probe(app: &App, node_id: i64, name: &str) -> i64 {
-        app.db
-            .save_ping_task(&PingTask {
-                name: name.into(),
-                target: "1.1.1.1:443".into(),
-                interval: 60,
-                nodes: vec![node_id],
-                ..Default::default()
-            })
-            .unwrap()
+        let task = PingTask::fixture(node_id, name, "1.1.1.1:443", "tcp", 60);
+        app.db.save_ping_task(&task).unwrap()
     }
 
     fn mk_ping(task: i64, latency: i64) -> String {

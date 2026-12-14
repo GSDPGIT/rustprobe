@@ -169,27 +169,14 @@ impl Sample<'_> {
     }
 }
 
-fn load_allowed_groups(app: &App) -> Vec<String> {
-    app.db
-        .get("notify_groups")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn matches_group_filter(allowed: &[String], group: &str) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    let g = group.trim();
-    !g.is_empty() && allowed.iter().any(|ok| ok.eq_ignore_ascii_case(g))
+fn group_filter(app: &App) -> impl Fn(&str) -> bool {
+    let raw = app.db.get("notify_groups").unwrap_or_default();
+    let groups: Vec<_> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    move |name| groups.is_empty() || groups.iter().any(|g| g.eq_ignore_ascii_case(name.trim()))
 }
 
 pub(crate) fn group_allowed(app: &App, group: &str) -> bool {
-    matches_group_filter(&load_allowed_groups(app), group)
+    group_filter(app)(group)
 }
 
 fn required_sweeps(mins: i64) -> u8 {
@@ -209,31 +196,34 @@ fn pack_note(
     suffix: &str,
     entries: Rows<'_>,
 ) -> Option<Note> {
-    let (title, message) = match entries.as_slice() {
-        [] => return None,
-        [(name, _, detail)] => (format!("{icon} {name} {suffix}"), detail.clone()),
-        _ => {
-            let mut lines: Vec<String> = entries
-                .iter()
-                .take(MAX_LISTED_ITEMS)
-                .map(|(n, _, d)| format!("{n} · {d}"))
-                .collect();
-            if entries.len() > MAX_LISTED_ITEMS {
-                lines.push(format!("……另外 {} 台", entries.len() - MAX_LISTED_ITEMS));
-            }
-            (format!("{icon} {} 台节点{suffix}", entries.len()), lines.join("\n"))
-        }
+    let count = entries.len();
+    let first = entries.first()?.0;
+    let title = if count == 1 {
+        format!("{icon} {first} {suffix}")
+    } else {
+        format!("{icon} {count} 台节点{suffix}")
     };
-    let node = entries
-        .iter()
-        .map(|(n, _, _)| *n)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut node = String::new();
+    let mut message = String::new();
     let mut groups = Vec::new();
-    for (_, g, _) in &entries {
-        if !g.is_empty() && !groups.iter().any(|existing: &String| existing == g) {
-            groups.push((*g).to_owned());
+    let mut seen = HashSet::new();
+    for (i, (name, group, detail)) in entries.into_iter().enumerate() {
+        if i > 0 { node.push_str(", "); }
+        node.push_str(name);
+        if !group.is_empty() && seen.insert(group) {
+            groups.push(group.to_owned());
         }
+        if count == 1 {
+            message = detail;
+        } else if i < MAX_LISTED_ITEMS {
+            if i > 0 { message.push('\n'); }
+            message.push_str(name);
+            message.push_str(" · ");
+            message.push_str(&detail);
+        }
+    }
+    if count > MAX_LISTED_ITEMS {
+        message.push_str(&format!("\n……另外 {} 台", count - MAX_LISTED_ITEMS));
     }
     Some(Note {
         event,
@@ -267,33 +257,32 @@ pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
     }
 }
 
+fn due_within(node: &Node, hub: &Zone, utc: DateTime<Utc>, days: i64) -> Option<(NaiveDate, i64)> {
+    let end = node.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
+    let left = (end - Zone::billing(&node.billing_timezone, hub).date(utc)).num_days();
+    (0..=days).contains(&left).then_some((end, left))
+}
+
 pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
     let utc = now.with_timezone(&Utc);
     let window = read_int(app, "notify_expiry");
     let hub_tz = app.db.hub_zone();
     let local = hub_tz.local(utc);
-    let today = local.date_naive();
-    if window == 0
-        || local.hour() < 9
-        || app.db.get("notify_expiry_sent") == Some(today.to_string())
-        || !has_any_channel(app)
-    {
+    let today = local.date_naive().to_string();
+    const SENT: &str = "notify_expiry_sent";
+    if window == 0 || local.hour() < 9 || app.db.get(SENT).as_ref() == Some(&today) || !has_any_channel(app) {
         return Ok(None);
     }
-    let allowed = load_allowed_groups(app);
-    let mut upcoming: Vec<(NaiveDate, i64, String, String)> = app
-        .db
-        .nodes()?
-        .into_iter()
-        .filter(|n| matches_group_filter(&allowed, &n.group))
-        .filter_map(|n| {
-            let exp = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-            let left = (exp - Zone::billing(&n.billing_timezone, &hub_tz).date(utc)).num_days();
-            (0..=window).contains(&left).then_some((exp, left, n.name, n.group))
-        })
-        .collect();
+    let allowed = group_filter(app);
+    let mut upcoming = Vec::new();
+    for node in app.db.nodes()? {
+        if !allowed(&node.group) { continue; }
+        if let Some((end, left)) = due_within(&node, &hub_tz, utc, window) {
+            upcoming.push((end, left, node.name, node.group));
+        }
+    }
     upcoming.sort();
-    app.db.set("notify_expiry_sent", &today.to_string())?;
+    app.db.set(SENT, &today)?;
     let rows = upcoming
         .iter()
         .map(|(exp, left, name, group)| {
@@ -324,24 +313,17 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
     let traffic = app.db.all_traffic();
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
-    let online_set: HashSet<i64> = app
-        .agents()
-        .keys()
-        .copied()
-        .collect();
-
     let total = nodes.len();
-    let online = nodes.iter().filter(|n| online_set.contains(&n.id)).count();
-    let offline = total.saturating_sub(online);
-
-    let sla_nums: Vec<f64> = nodes
-        .iter()
-        .filter_map(|n| sla.get(&n.id).and_then(|(p, _)| *p))
-        .collect();
-    let sla_row = if sla_nums.is_empty() {
-        "近 30 天可用率：暂无足够历史数据".to_owned()
-    } else {
-        format!("近 30 天平均 SLA：{:.2}%", sla_nums.iter().sum::<f64>() / sla_nums.len() as f64)
+    let online = {
+        let connected = app.agents();
+        nodes.iter().filter(|n| connected.contains_key(&n.id)).count()
+    };
+    let offline = total - online;
+    let (sum, count) = nodes.iter().filter_map(|n| sla.get(&n.id)?.0)
+        .fold((0.0, 0usize), |(sum, count), value| (sum + value, count + 1));
+    let sla_row = match count {
+        0 => "近 30 天可用率：暂无足够历史数据".to_owned(),
+        _ => format!("近 30 天平均 SLA：{:.2}%", sum / count as f64),
     };
 
     let bytes: i128 = traffic
@@ -376,18 +358,7 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
         format!("折算月度成本：{}", parts.join(" / "))
     };
 
-    let soon = nodes
-        .iter()
-        .filter(|n| {
-            n.expires_at
-                .as_deref()
-                .and_then(|s| s.parse::<NaiveDate>().ok())
-                .is_some_and(|exp| {
-                    let left = (exp - Zone::billing(&n.billing_timezone, &hub_tz).date(utc)).num_days();
-                    (0..=14).contains(&left)
-                })
-        })
-        .count();
+    let soon = nodes.iter().filter(|n| due_within(n, &hub_tz, utc, 14).is_some()).count();
 
     Ok(Note {
         event: "digest",
@@ -525,13 +496,13 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
 
     let grace = read_int(app, "notify_grace") * 60;
     let armed = has_any_channel(app);
-    let allowed = load_allowed_groups(app);
+    let allowed = group_filter(app);
     let samples: Vec<_> = {
         let agents = app.agents();
         nodes.iter().map(|node| {
             let agent = agents.get(&node.id);
             let muted = node.mute_until > now;
-            let in_group = matches_group_filter(&allowed, &node.group);
+            let in_group = allowed(&node.group);
             let report = agent
                 .filter(|_| armed && in_group && !muted && node.notify)
                 .and_then(|live| live.metrics.clone());
@@ -574,11 +545,6 @@ fn sweep_traffic(
     notes: &mut Vec<Note>,
 ) -> Result<()> {
     let pct_limit = read_int(app, "notify_traffic");
-    let traffic_map = if pct_limit > 0 && armed {
-        app.db.all_traffic()
-    } else {
-        HashMap::new()
-    };
     let raw_state = match app.db.lookup(TRAFFIC_ALERTED) {
         Ok(s) => s,
         Err(err) => {
@@ -596,29 +562,17 @@ fn sweep_traffic(
     tracker.retain(|id, _| active_ids.contains(id));
 
     let mut alerts = Vec::new();
-    for sample in samples {
-        let node = sample.node;
-        if !sample.visible() || node.traffic_limit <= 0 {
-            continue;
-        }
-        let Some(t) = traffic_map.get(&node.id) else {
-            continue;
-        };
+    let traffic = (armed && pct_limit > 0).then(|| app.db.all_traffic());
+    for node in samples.iter().filter(|s| s.visible()).map(|s| s.node) {
+        if node.traffic_limit <= 0 { continue; }
+        let Some(t) = traffic.as_ref().and_then(|table| table.get(&node.id)) else { continue };
         let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
-        let hit = |p: i64| i128::from(used) * 100 >= i128::from(node.traffic_limit) * i128::from(p);
-        let tier = if hit(100) {
-            100
-        } else if hit(pct_limit) {
-            pct_limit
-        } else {
-            0
-        };
-        let prev = tracker.insert(node.id, (t.month_start.clone(), tier));
-        let already = prev.is_some_and(|(period, prev_tier)| period == t.month_start && prev_tier >= tier);
-        if tier == 0 || already || !initialized {
-            continue;
-        }
         let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
+        let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
+        let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
+        if prior == Some(tier) { continue; }
+        tracker.insert(node.id, (t.month_start.clone(), tier));
+        if !initialized || tier == 0 || prior.is_some_and(|old| old >= tier) { continue; }
         alerts.push((
             node.name.as_str(),
             node.group.as_str(),
@@ -632,22 +586,14 @@ fn sweep_traffic(
     }
 
     let serialized = serde_json::to_string(&tracker)?;
-    let persisted = if raw_state.as_ref() != Some(&serialized) {
-        match app.db.set(TRAFFIC_ALERTED, &serialized) {
-            Ok(()) => true,
-            Err(err) => {
-                st.traffic_err
-                    .failed(("save", crate::db::error_code(&err)), err.context("saving them"));
-                false
-            }
+    if raw_state.as_ref() != Some(&serialized) {
+        if let Err(err) = app.db.set(TRAFFIC_ALERTED, &serialized) {
+            st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
+            return Ok(());
         }
-    } else {
-        true
-    };
-    if persisted {
-        st.traffic_err.succeeded();
-        notes.extend(pack_note("traffic", "⚠️", "流量提醒", alerts));
     }
+    st.traffic_err.succeeded();
+    notes.extend(pack_note("traffic", "⚠️", "流量提醒", alerts));
     Ok(())
 }
 
@@ -1218,17 +1164,8 @@ mod tests {
             .unwrap();
         online(&app, id);
 
-        let task = app
-            .db
-            .save_ping_task(&PingTask {
-                name: "https".into(),
-                target: "https://example.com".into(),
-                interval: 60,
-                kind: "http".into(),
-                nodes: vec![id],
-                ..Default::default()
-            })
-            .unwrap();
+        let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
+        let task = app.db.save_ping_task(&https).unwrap();
         app.db.update_ping_task_meta(id, task, Some(200), Some(5), None).unwrap();
 
         let put_rep = |cpu: f64, oom: u64, ok: bool| {
