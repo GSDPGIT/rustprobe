@@ -1,10 +1,10 @@
 //! Shared timing and publication for low-frequency hardware samples.
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     io::Read,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
@@ -29,15 +29,26 @@ pub(super) fn device_temperature(gpus: &[super::GpuInfo], disks: &[super::SmartI
         .map(|t| t as f32)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type DeviceFeed = Background<(Vec<super::GpuInfo>, Vec<super::SmartInfo>, Option<f32>)>;
+
 pub(super) struct Background<T>(Arc<Mutex<T>>);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T: Default + Clone + Send + 'static> Background<T> {
-    pub fn start(name: &str, period: Duration, mut poll: impl FnMut(Instant) -> T + Send + 'static) -> Self {
+    pub fn start(name: &str, period: Duration, poll: impl FnMut(Instant) -> T + Send + 'static) -> Self {
+        Self::start_with(name, period, move || Some(poll))
+    }
+
+    // The factory crosses threads, not the native handles that it opens.
+    pub fn start_with<F: FnMut(Instant) -> T>(
+        name: &str,
+        period: Duration,
+        setup: impl FnOnce() -> Option<F> + Send + 'static,
+    ) -> Self {
         let cache = Arc::new(Mutex::new(T::default()));
         let sink = Arc::downgrade(&cache);
         let worker = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let Some(mut poll) = setup() else { return };
             while sink.strong_count() > 0 {
                 // Never hold a lock or keep the collector alive while waiting on hardware.
                 let sample = poll(Instant::now());
@@ -60,8 +71,12 @@ impl<T: Default + Clone + Send + 'static> Background<T> {
         Self(cache)
     }
 
+    pub fn inspect<R: Default>(&self, read: impl FnOnce(&T) -> R) -> R {
+        self.0.lock().map(|slot| read(&slot)).unwrap_or_default()
+    }
+
     pub fn read(&self) -> T {
-        self.0.lock().map(|slot| slot.clone()).unwrap_or_default()
+        self.inspect(Clone::clone)
     }
 }
 

@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use super::super::{hw_parsers, is_public, lends_address, link_local, Addresses};
+use super::super::{hw_parsers, is_public, lends_address, link_local, Addresses, CpuSample};
 use super::arm_cpus::decode_arm_cpu;
 use super::mounts::iter_mount_entries;
 
@@ -35,14 +35,11 @@ pub(in crate::collect) fn read_small_str(path: impl AsRef<Path>, scratch: &mut [
     std::str::from_utf8(&scratch[..count]).ok()
 }
 
-pub(in crate::collect) fn read_trim(path: impl AsRef<Path>) -> Option<String> {
-    fs::read_to_string(path).ok().map(|raw| raw.trim().to_string())
-}
+pub(in crate::collect) use hw_parsers::read_trimmed as read_trim;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CpuCounters {
-    pub total: u64,
-    pub idle: u64,
+    ticks: CpuSample,
     pub iowait: u64,
     pub steal: Option<u64>,
 }
@@ -78,29 +75,34 @@ pub(super) fn read_uptime_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn kibibytes(tail: &str) -> Option<u64> {
+    let count = tail.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
+    Some(count.saturating_mul(1024))
+}
+
 pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
     let mut snap = MemSnapshot::default();
     for row in content.lines() {
         let Some((label, tail)) = row.split_once(':') else { continue };
-        let Some(bytes) = tail
-            .split_ascii_whitespace()
-            .next()
-            .and_then(|num| num.parse::<u64>().ok())
-            .map(|kib| kib.saturating_mul(1024))
-        else {
-            continue;
+        let field = match label {
+            "MemTotal" => &mut snap.total,
+            "MemFree" => &mut snap.free,
+            "Buffers" => &mut snap.buffers,
+            "Cached" => &mut snap.cached,
+            "SReclaimable" => &mut snap.sreclaimable,
+            "Shmem" => &mut snap.shmem,
+            "SwapTotal" => &mut snap.swap_total,
+            "SwapFree" => &mut snap.swap_free,
+            "MemAvailable" => {
+                if let Some(bytes) = kibibytes(tail) {
+                    snap.available = Some(bytes);
+                }
+                continue;
+            }
+            _ => continue,
         };
-        match label {
-            "MemTotal" => snap.total = bytes,
-            "MemFree" => snap.free = bytes,
-            "MemAvailable" => snap.available = Some(bytes),
-            "Buffers" => snap.buffers = bytes,
-            "Cached" => snap.cached = bytes,
-            "SReclaimable" => snap.sreclaimable = bytes,
-            "Shmem" => snap.shmem = bytes,
-            "SwapTotal" => snap.swap_total = bytes,
-            "SwapFree" => snap.swap_free = bytes,
-            _ => {}
+        if let Some(bytes) = kibibytes(tail) {
+            *field = bytes;
         }
     }
     snap
@@ -229,25 +231,23 @@ pub(super) fn parse_cpu_line(content: &str) -> Option<CpuCounters> {
     let iowait = slots[4];
     let idle = slots[3].saturating_add(iowait);
     let steal = (len >= 8).then_some(slots[7]);
-    Some(CpuCounters { total, idle, iowait, steal })
+    Some(CpuCounters { ticks: CpuSample { total, idle }, iowait, steal })
 }
 
 pub(super) fn compute_cpu_deltas(
     prev: CpuCounters,
     cur: CpuCounters,
 ) -> (f32, Option<f32>, Option<f32>) {
-    if cur.total <= prev.total {
-        return (0.0, Some(0.0), cur.steal.map(|_| 0.0));
-    }
-    let dt = (cur.total - prev.total) as f32;
-    let pct = |num: u64| ((num as f32 / dt) * 100.0).clamp(0.0, 100.0);
-    let busy = (((dt - cur.idle.saturating_sub(prev.idle) as f32) / dt) * 100.0).clamp(0.0, 100.0);
-    let iowait = pct(cur.iowait.saturating_sub(prev.iowait));
-    let steal = match (prev.steal, cur.steal) {
-        (Some(p), Some(n)) => Some(pct(n.saturating_sub(p))),
-        (_, Some(_)) => Some(0.0),
-        _ => None,
+    let ticks = cur.ticks.total.saturating_sub(prev.ticks.total);
+    let percent = |new: u64, old| {
+        if ticks == 0 {
+            return 0.0;
+        }
+        (new.saturating_sub(old) as f32 / ticks as f32 * 100.0).clamp(0.0, 100.0)
     };
+    let busy = cur.ticks.busy_since(prev.ticks);
+    let iowait = percent(cur.iowait, prev.iowait);
+    let steal = cur.steal.map(|n| percent(n, prev.steal.unwrap_or(n)));
     (busy, Some(iowait), steal)
 }
 

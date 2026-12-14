@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
-use super::macos_ext::{collect_in_background, MacExtCollector};
+use super::macos_ext::collect_in_background;
 use super::{
     cpu_percent, lends_address, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
@@ -69,7 +69,7 @@ pub struct Collector {
     #[cfg(target_os = "macos")]
     wrap_counters: HashMap<String, (u32, u32, u64, u64)>,
     #[cfg(target_os = "macos")]
-    ext: MacExtCollector,
+    ext: super::refresh::DeviceFeed,
 }
 
 impl Collector {

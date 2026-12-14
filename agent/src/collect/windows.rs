@@ -3,8 +3,7 @@
 
 use std::ffi::c_void;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -25,7 +24,8 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-use super::windows_ext::{collect_in_background, WindowsResources};
+use super::refresh::{Background, DeviceFeed};
+use super::windows_ext::collect_in_background;
 use super::{
     cpu_percent, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
@@ -44,9 +44,12 @@ const IF_OPER_STATUS_UP: i32 = 1;
 /// Bit 1 (`0x02`) of `MIB_IF_ROW2.InterfaceAndOperStatusFlags`: `FilterInterface`.
 const FILTER_INTERFACE_BIT: u8 = 0x02;
 
+type Drives = (u64, u64, Vec<DiskMount>);
+
 pub struct Collector {
     host: Host<CpuSample>,
-    resources: Arc<Mutex<WindowsResources>>,
+    devices: DeviceFeed,
+    drives: Background<Option<Drives>>,
 }
 
 impl Collector {
@@ -60,7 +63,10 @@ impl Collector {
         let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
         Self {
             host: Host::new(ifaces, raw_boot_id, identity),
-            resources: collect_in_background(),
+            devices: collect_in_background(),
+            drives: Background::start("windows-disks", Duration::from_secs(30), |_| {
+                Some(scan_fixed_drives())
+            }),
         }
     }
 
@@ -70,14 +76,16 @@ impl Collector {
 
     pub fn capacities(&self) -> Capacities {
         let (mem_total, _, _, swap_total, _, _) = memory_and_procs();
-        let disk_total = self.resources.lock().ok()
-            .and_then(|r| r.disks.as_ref().map(|(total, _, _)| *total))
-            .unwrap_or(0);
+        let disk_total = self.disk_capacity().unwrap_or_default();
         Capacities { mem_total, swap_total, disk_total }
     }
 
+    fn disk_capacity(&self) -> Option<u64> {
+        self.drives.inspect(|snapshot| snapshot.as_ref().map(|drives| drives.0))
+    }
+
     pub fn disk_metrics_ready(&self) -> bool {
-        self.resources.lock().is_ok_and(|r| r.disks.is_some())
+        self.disk_capacity().is_some()
     }
 
     pub fn facts(&self) -> Facts {
@@ -88,11 +96,11 @@ impl Collector {
         let now = Instant::now();
         let cpu = cpu_percent(&mut self.host.cpu, read_system_times());
         let (mem_total, mem_used, mem_cached, swap_total, swap_used, procs) = memory_and_procs();
-        let resources = self.resources.lock().map(|r| r.clone()).unwrap_or_default();
+        let (gpus, smart, temp) = self.devices.read();
         let storage = Storage {
             memory: (mem_total, mem_used, mem_cached),
             swap: (swap_total, swap_used),
-            disks: resources.disks.unwrap_or_default(),
+            disks: self.drives.read().unwrap_or_default(),
         };
 
         let iface_rows = query_net_interfaces(&self.host.ifaces);
@@ -100,7 +108,6 @@ impl Collector {
         let sockets = socket_counts();
         // `GetTickCount64` returns milliseconds since boot; clamp at 1s once booted.
         let uptime = (unsafe { GetTickCount64() } / 1000).max(1);
-        let WindowsResources { gpus, smart, temp, .. } = resources;
 
         Metrics {
             uptime,
@@ -167,7 +174,7 @@ fn memory_and_procs() -> (u64, u64, Option<u64>, u64, u64, u32) {
     (mem_total, mem_used, mem_cached, swap_total, swap_used, procs)
 }
 
-pub(super) fn scan_fixed_drives() -> (u64, u64, Vec<DiskMount>) {
+fn scan_fixed_drives() -> Drives {
     let mask = unsafe { GetLogicalDrives() };
     if mask == 0 {
         return (0, 0, Vec::new());

@@ -4,7 +4,6 @@
 
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, Weak};
 use tokio::process::Command;
 use std::time::{Duration, Instant};
 
@@ -24,7 +23,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use super::hw_parsers::{parse_nvidia_smi_csv, parse_smartctl_json, MAX_GPUS, MAX_SMART_DISKS};
-use super::refresh::{device_temperature, Refresh};
+use super::refresh::{device_temperature, DeviceFeed, Refresh};
 use super::{round2_f64, GpuInfo, SmartInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -211,57 +210,12 @@ impl WinNvml {
     }
 }
 
-#[derive(Default, Clone)]
-pub(super) struct WindowsResources {
-    pub disks: Option<(u64, u64, Vec<super::DiskMount>)>,
-    pub gpus: Vec<GpuInfo>,
-    pub smart: Vec<SmartInfo>,
-    pub temp: Option<f32>,
-}
-
-pub(super) fn collect_in_background() -> Arc<Mutex<WindowsResources>> {
-    let snapshot = Arc::new(Mutex::new(WindowsResources::default()));
-    let sink = Arc::downgrade(&snapshot);
-    let spawned = std::thread::Builder::new().name("windows-metrics".into())
-        .spawn(move || resource_worker(sink));
-    if let Err(err) = spawned {
-        eprintln!("cannot start Windows resource worker: {err}");
-    }
-    let sink = Arc::downgrade(&snapshot);
-    if let Err(err) = std::thread::Builder::new().name("windows-disks".into()).spawn(move || disk_worker(sink)) {
-        eprintln!("cannot start Windows disk worker: {err}");
-    }
-    snapshot
-}
-
-fn disk_worker(sink: Weak<Mutex<WindowsResources>>) {
-    while sink.strong_count() > 0 {
-        let disks = super::windows::scan_fixed_drives();
-        let Some(sink) = sink.upgrade() else { return };
-        if let Ok(mut state) = sink.lock() {
-            state.disks = Some(disks);
-        }
-        drop(sink);
-        std::thread::sleep(Duration::from_secs(30));
-    }
-}
-
-fn resource_worker(sink: Weak<Mutex<WindowsResources>>) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-        return;
-    };
-    let mut sampler = WinExtCollector::new();
-    while sink.strong_count() > 0 {
-        let (gpus, smart, temp) = runtime.block_on(sampler.sample(Instant::now()));
-        let Some(sink) = sink.upgrade() else { return };
-        if let Ok(mut state) = sink.lock() {
-            state.gpus = gpus;
-            state.smart = smart;
-            state.temp = temp;
-        }
-        drop(sink);
-        std::thread::sleep(Duration::from_secs(3));
-    }
+pub(super) fn collect_in_background() -> DeviceFeed {
+    DeviceFeed::start_with("windows-metrics", GPU_CADENCE, || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        let mut sampler = WinExtCollector::new();
+        Some(move |now| runtime.block_on(sampler.sample(now)))
+    })
 }
 
 #[derive(Default)]

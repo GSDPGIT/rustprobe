@@ -38,6 +38,8 @@ pub use schema::{
 };
 
 use network::{lends_address, link_local, Addresses, NetRateTracker};
+use std::collections::HashMap;
+use std::time::Instant;
 #[cfg(test)]
 use network::epoch;
 #[cfg(target_os = "linux")]
@@ -93,6 +95,52 @@ impl DiskInventory {
     }
 }
 
+// Shared by interface byte counters and Linux disk sectors. A failed read
+// skips the entire window; a successful empty read clears its history.
+#[derive(Default)]
+struct CounterWindow {
+    devices: HashMap<String, (u64, [u64; 2])>,
+    last: Option<Instant>,
+    generation: u64,
+    seen: usize,
+}
+
+impl CounterWindow {
+    fn record(&mut self, name: &str, pair: [u64; 2]) -> Option<[u64; 2]> {
+        let entry = (self.generation, pair);
+        if let Some(slot) = self.devices.get_mut(name) {
+            let (stamp, previous) = std::mem::replace(slot, entry);
+            self.seen += usize::from(stamp != self.generation);
+            Some(previous)
+        } else {
+            self.devices.insert(name.to_owned(), entry);
+            self.seen += 1;
+            None
+        }
+    }
+
+    fn rates(&mut self, now: Instant, delta: [u64; 2], unit: u64) -> [u64; 2] {
+        if self.seen != self.devices.len() {
+            self.devices.retain(|_, (stamp, _)| *stamp == self.generation);
+        }
+        self.seen = 0;
+        self.generation = self.generation.wrapping_add(1);
+        let elapsed = self.last.replace(now)
+            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+        if elapsed > 0.0 {
+            delta.map(|n| (n.saturating_mul(unit) as f64 / elapsed) as u64)
+        } else {
+            [0, 0]
+        }
+    }
+}
+
+fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
+    for i in 0..2 {
+        sum[i] = sum[i].saturating_add(next[i].saturating_sub(before[i]));
+    }
+}
+
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
@@ -124,7 +172,7 @@ impl<C> Host<C> {
     fn links<N: AsRef<str>>(
         &mut self,
         rows: Option<&[(N, u64, u64)]>,
-        at: std::time::Instant,
+        at: Instant,
     ) -> (String, u64, u64, u64, u64) {
         self.network.report(&self.boot, rows, at)
     }
@@ -160,27 +208,27 @@ impl<C> Host<C> {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "freebsd", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CpuSample {
     total: u64,
     idle: u64,
 }
 
+impl CpuSample {
+    fn busy_since(self, prev: Self) -> f32 {
+        let ticks = self.total.saturating_sub(prev.total) as f32;
+        if ticks == 0.0 {
+            return 0.0;
+        }
+        let idle = self.idle.saturating_sub(prev.idle) as f32;
+        ((ticks - idle) / ticks * 100.0).clamp(0.0, 100.0)
+    }
+}
+
 #[cfg(any(windows, target_os = "macos", target_os = "freebsd", test))]
 fn cpu_percent(previous: &mut Option<CpuSample>, sample: Option<CpuSample>) -> f32 {
-    let Some(now) = sample else {
-        return 0.0;
-    };
-    let percent = match previous.as_ref() {
-        Some(prev) if now.total > prev.total => {
-            let dt = (now.total - prev.total) as f32;
-            let di = now.idle.saturating_sub(prev.idle) as f32;
-            ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
-        }
-        _ => 0.0,
-    };
-    *previous = Some(now);
-    percent
+    let Some(now) = sample else { return 0.0 };
+    previous.replace(now).map_or(0.0, |prev| now.busy_since(prev))
 }
 
 #[cfg(test)]
@@ -191,6 +239,24 @@ mod tests {
 
     use super::network::valid_iface_name;
     use super::*;
+    use std::fs;
+
+    pub(super) struct ScopedTempDir(pub(super) std::path::PathBuf);
+
+    impl ScopedTempDir {
+        pub(super) fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("rustprobe-agent-v3-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
@@ -381,6 +447,7 @@ mod tests {
             assert_eq!(report, borrowed.report(boot, Some(batch), now));
             assert_eq!(report.0, epoch(boot, batch.iter().map(|row| row.0)));
             if i == 4 {
+                assert_eq!((report.3, report.4), (8, 14));
                 assert_eq!(owned.tracked_len(), 1);
                 let held = owned.report::<String>(boot, None, now);
                 assert_eq!(held, (epoch(boot, ["c"].into_iter()), 7, 11, 0, 0));
@@ -395,21 +462,38 @@ mod tests {
     fn net_rate_tracker_computes_per_iface_deltas_and_prunes_removed() {
         let mut tracker = NetRateTracker::default();
         let origin = Instant::now();
-        let step = |s| origin + Duration::from_secs(s);
+        let mut rates = |sec, rows: &[(&str, u64, u64)]| {
+            let at = origin + Duration::from_secs(sec);
+            let (_, _, _, rx, tx) = tracker.report("boot", Some(rows), at);
+            (rx, tx)
+        };
 
-        assert_eq!(tracker.update(&[("eth0", 1000, 2000)], origin), (0, 0));
-        assert_eq!(tracker.update(&[("eth0", 1200, 2400)], step(2)), (100, 200));
-        assert_eq!(tracker.update(&[("eth0", 50, 60)], step(4)), (0, 0));
+        assert_eq!(rates(0, &[("eth0", 1000, 2000)]), (0, 0));
+        assert_eq!(rates(2, &[("eth0", 1200, 2400)]), (100, 200));
+        assert_eq!(rates(4, &[("eth0", 50, 60)]), (0, 0));
         assert_eq!(
-            tracker.update(&[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)], step(6)),
+            rates(6, &[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)]),
             (100, 200)
         );
         assert_eq!(
-            tracker.update(&[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)], step(8)),
+            rates(8, &[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)]),
             (200, 400)
         );
-        assert_eq!(tracker.update(&[("eth0", 650, 1260)], step(10)), (100, 200));
+        assert_eq!(rates(10, &[("eth0", 650, 1260)]), (100, 200));
         assert_eq!(tracker.tracked_len(), 1);
+    }
+
+    #[test]
+    fn sector_rates_saturate_before_division_and_prune_idle_devices() {
+        let mut disks = CounterWindow::default();
+        let start = Instant::now();
+        assert_eq!(disks.record("sda", [7, 13]), None);
+        assert_eq!(disks.rates(start, [0, 0], 512), [0, 0]);
+        assert_eq!(disks.record("sda", [9, u64::MAX]), Some([7, 13]));
+        let bytes = disks.rates(start + Duration::from_secs(2), [2, u64::MAX - 13], 512);
+        assert_eq!(bytes, [512, 1 << 63]);
+        disks.rates(start + Duration::from_secs(4), [0, 0], 512);
+        assert!(disks.devices.is_empty());
     }
 
     #[test]

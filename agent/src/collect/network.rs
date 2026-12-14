@@ -1,7 +1,7 @@
 //! Network interface filtering, host IP ranking, epoch fingerprinting,
 //! and per-interface throughput rate tracking.
 
-use std::collections::HashMap;
+use super::{accumulate, CounterWindow};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Instant;
 
@@ -167,28 +167,10 @@ fn fingerprint<'a>(iface_names: impl Iterator<Item = &'a str>) -> u64 {
     hash
 }
 
-pub(in crate::collect) fn totals<T>(samples: &[(T, u64, u64)]) -> (u64, u64) {
-    let (mut rx_sum, mut tx_sum) = (0u64, 0u64);
-    for &(_, rx, tx) in samples {
-        rx_sum = rx_sum.saturating_add(rx);
-        tx_sum = tx_sum.saturating_add(tx);
-    }
-    (rx_sum, tx_sum)
-}
-
-struct IfaceSample {
-    rx: u64,
-    tx: u64,
-    stamp: u64,
-}
-
-/// Tracks cumulative byte counters per interface and computes aggregate B/s rates.
 #[derive(Default)]
-pub(in crate::collect) struct NetRateTracker {
-    last_tick: Option<Instant>,
-    epoch_tick: u64,
+pub(super) struct NetRateTracker {
+    window: CounterWindow,
     membership: Option<u64>,
-    history: HashMap<String, IfaceSample>,
 }
 
 impl NetRateTracker {
@@ -200,74 +182,53 @@ impl NetRateTracker {
         sample: Option<&[(N, u64, u64)]>,
         now: Instant,
     ) -> (String, u64, u64, u64, u64) {
+        let window = &mut self.window;
+        let mut total = [0, 0];
         let Some(rows) = sample else {
-            let id = epoch(boot, self.history.keys().map(String::as_str));
-            let held = self.history.values().fold((0u64, 0u64), |(rx, tx), row| {
-                (rx.saturating_add(row.rx), tx.saturating_add(row.tx))
-            });
-            return (id, held.0, held.1, 0, 0);
+            for &(_, pair) in window.devices.values() {
+                accumulate(&mut total, pair, [0, 0]);
+            }
+            return (self.epoch(boot), total[0], total[1], 0, 0);
         };
 
-        let (rx_rate, tx_rate) = self.update(rows, now);
-        let (rx, tx) = totals(rows);
-        // The boot prefix can change independently. Only cache the sorted
-        // interface hash, and never cache a list containing duplicate names.
-        let id = if rows.len() == self.history.len() {
-            let hash = self.membership.get_or_insert_with(|| {
-                fingerprint(self.history.keys().map(String::as_str))
-            });
-            format!("{boot}/{hash:016x}")
+        // Read all baselines before replacing any: duplicate labels in one
+        // snapshot each refer to the prior tick, not to one another.
+        let mut delta = [0, 0];
+        for (name, rx, tx) in rows {
+            let pair = [*rx, *tx];
+            accumulate(&mut total, pair, [0, 0]);
+            if let Some(&(_, prior)) = window.devices.get(name.as_ref()) {
+                accumulate(&mut delta, pair, prior);
+            }
+        }
+        let previous_count = window.devices.len();
+        for (name, rx, tx) in rows {
+            if window.record(name.as_ref(), [*rx, *tx]).is_none() {
+                self.membership = None;
+            }
+        }
+        let [rx, tx] = window.rates(now, delta, 1);
+        let count = window.devices.len();
+        if count != previous_count {
+            self.membership = None;
+        }
+        let id = if rows.len() == count {
+            self.epoch(boot)
         } else {
             epoch(boot, rows.iter().map(|entry| entry.0.as_ref()))
         };
-        (id, rx, tx, rx_rate, tx_rate)
+        (id, total[0], total[1], rx, tx)
     }
 
-    pub(in crate::collect) fn update<N: AsRef<str>>(
-        &mut self,
-        samples: &[(N, u64, u64)],
-        now: Instant,
-    ) -> (u64, u64) {
-        let elapsed = self.last_tick.replace(now)
-            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
-        let mut delta = (0u64, 0u64);
-        // Read before replacing: duplicate labels in one OS snapshot must each
-        // be compared to the previous tick, not to one another.
-        for (name, rx, tx) in samples {
-            if let Some(old) = self.history.get(name.as_ref()) {
-                delta.0 = delta.0.saturating_add(rx.saturating_sub(old.rx));
-                delta.1 = delta.1.saturating_add(tx.saturating_sub(old.tx));
-            }
-        }
-
-        self.epoch_tick = self.epoch_tick.wrapping_add(1);
-        let stamp = self.epoch_tick;
-        let mut unique = 0;
-        for (iface, rx, tx) in samples {
-            let name = iface.as_ref();
-            let next = IfaceSample { rx: *rx, tx: *tx, stamp };
-            if let Some(current) = self.history.get_mut(name) {
-                unique += usize::from(current.stamp != stamp);
-                *current = next;
-            } else {
-                self.history.insert(name.to_owned(), next);
-                self.membership = None;
-                unique += 1;
-            }
-        }
-        if self.history.len() != unique {
-            self.history.retain(|_, row| row.stamp == stamp);
-            self.membership = None;
-        }
-        if elapsed > 0.0 {
-            ((delta.0 as f64 / elapsed) as u64, (delta.1 as f64 / elapsed) as u64)
-        } else {
-            (0, 0)
-        }
+    fn epoch(&mut self, boot: &str) -> String {
+        let hash = self.membership.get_or_insert_with(|| {
+            fingerprint(self.window.devices.keys().map(String::as_str))
+        });
+        format!("{boot}/{hash:016x}")
     }
 
     #[cfg(test)]
     pub(in crate::collect) fn tracked_len(&self) -> usize {
-        self.history.len()
+        self.window.devices.len()
     }
 }

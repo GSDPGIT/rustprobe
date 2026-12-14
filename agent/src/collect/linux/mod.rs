@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
-use super::{skip_iface, Capacities, Facts, Host, Ifaces, Metrics, Storage};
+use super::{accumulate, skip_iface, Capacities, CounterWindow, Facts, Host, Ifaces, Metrics, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -30,33 +30,22 @@ use sysfs::{
 };
 
 impl Ifaces {
-    fn includes_linux(&self, sys_net: &Path, iface: &str) -> bool {
-        if let Some(explicit) = self.matches_explicit(iface) {
-            return explicit;
-        }
-        !skip_iface(iface) && !is_stacked_iface(iface) && !is_counted_elsewhere(sys_net, iface)
-    }
-
-    fn includes_linux_cached(
+    fn includes_linux(
         &self,
         sys_net: &Path,
         iface: &str,
-        cache: &mut HashMap<String, (u32, bool)>,
+        cache: Option<&mut HashMap<String, (u32, bool)>>,
     ) -> bool {
-        if let Some(explicit) = self.matches_explicit(iface) {
-            return explicit;
-        }
-        if skip_iface(iface) || is_stacked_iface(iface) {
-            return false;
-        }
-        !is_counted_elsewhere_cached(sys_net, iface, cache)
+        self.matches_explicit(iface).unwrap_or_else(|| {
+            if skip_iface(iface) || is_stacked_iface(iface) {
+                return false;
+            }
+            !match cache {
+                Some(saved) => is_counted_elsewhere_cached(sys_net, iface, saved),
+                None => is_counted_elsewhere(sys_net, iface),
+            }
+        })
     }
-}
-
-struct DiskIoState {
-    read_sectors: u64,
-    write_sectors: u64,
-    stamp: u64,
 }
 
 pub struct Collector {
@@ -66,9 +55,7 @@ pub struct Collector {
     temp_secondary: Vec<PathBuf>,
     scratch: String,
     iface_skip_cache: HashMap<String, (u32, bool)>,
-    prev_disk_at: Option<Instant>,
-    disk_stamp: u64,
-    disk_history: HashMap<String, DiskIoState>,
+    disk_io: CounterWindow,
     phys_disk_cache: HashMap<String, bool>,
     ext: Background<ExtSnapshot>,
 }
@@ -104,9 +91,7 @@ impl Collector {
             temp_secondary,
             scratch,
             iface_skip_cache: HashMap::new(),
-            prev_disk_at: None,
-            disk_stamp: 0,
-            disk_history: HashMap::new(),
+            disk_io: CounterWindow::default(),
             phys_disk_cache: HashMap::new(),
             ext: collect_in_background(raw_cores),
         }
@@ -116,7 +101,7 @@ impl Collector {
         let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let sys_net = Path::new(SYS_NET);
         iter_net_dev(&content)
-            .filter(|(iface, ..)| self.host.ifaces.includes_linux(sys_net, iface))
+            .filter(|(iface, ..)| self.host.ifaces.includes_linux(sys_net, iface, None))
             .map(|(iface, ..)| iface.to_string())
             .collect()
     }
@@ -199,7 +184,7 @@ impl Collector {
         let sys_net = Path::new(SYS_NET);
         let active: Vec<(&str, u64, u64)> = iter_net_dev(table)
             .filter(|(iface, ..)| {
-                self.host.ifaces.includes_linux_cached(sys_net, iface, &mut self.iface_skip_cache)
+                self.host.ifaces.includes_linux(sys_net, iface, Some(&mut self.iface_skip_cache))
             })
             .collect();
         self.host.links(Some(&active), now)
@@ -219,43 +204,22 @@ impl Collector {
         let Some(table) = read_into("/proc/diskstats", &mut self.scratch) else {
             return (None, None);
         };
-        let sys_block = Path::new(SYS_BLOCK);
-        self.disk_stamp = self.disk_stamp.wrapping_add(1);
-        let stamp = self.disk_stamp;
-        let (mut seen, mut rd_delta, mut wr_delta) = (0usize, 0u64, 0u64);
-
-        for (dev, rd, wr) in iter_diskstats(table) {
-            if !is_physical_disk(sys_block, dev, &mut self.phys_disk_cache) {
+        let mut delta = [0, 0];
+        for (dev, read, write) in iter_diskstats(table) {
+            if !is_physical_disk(Path::new(SYS_BLOCK), dev, &mut self.phys_disk_cache) {
                 continue;
             }
-            seen += 1;
-            if let Some(prev) = self.disk_history.get_mut(dev) {
-                rd_delta = rd_delta.saturating_add(rd.saturating_sub(prev.read_sectors));
-                wr_delta = wr_delta.saturating_add(wr.saturating_sub(prev.write_sectors));
-                prev.read_sectors = rd;
-                prev.write_sectors = wr;
-                prev.stamp = stamp;
-            } else {
-                self.disk_history.insert(
-                    dev.to_string(),
-                    DiskIoState { read_sectors: rd, write_sectors: wr, stamp },
-                );
+            let sectors = [read, write];
+            if let Some(prior) = self.disk_io.record(dev, sectors) {
+                accumulate(&mut delta, sectors, prior);
             }
         }
-        if self.disk_history.len() > seen {
-            self.disk_history.retain(|_, st| st.stamp == stamp);
+        let [read, write] = self.disk_io.rates(now, delta, 512);
+        if self.disk_io.devices.is_empty() {
+            (None, None)
+        } else {
+            (Some(read), Some(write))
         }
-
-        if seen == 0 {
-            self.prev_disk_at = None;
-            return (None, None);
-        }
-        let elapsed = self.prev_disk_at.replace(now)
-            .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f64());
-        let bytes_per_sec = |sectors: u64| {
-            if elapsed > 0.0 { (sectors.saturating_mul(512) as f64 / elapsed) as u64 } else { 0 }
-        };
-        (Some(bytes_per_sec(rd_delta)), Some(bytes_per_sec(wr_delta)))
     }
 }
 
@@ -273,21 +237,7 @@ mod tests {
     };
     use super::*;
 
-    struct ScopedDir(PathBuf);
-
-    impl ScopedDir {
-        fn create(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("rp-agent-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            Self(path)
-        }
-    }
-
-    impl Drop for ScopedDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use super::super::tests::ScopedTempDir;
 
     fn mem_pair(snap: &MemSnapshot) -> (u64, u64) {
         let (tot, used, _) = compute_mem_stats(snap, 0);
@@ -367,7 +317,7 @@ mod tests {
 
     #[test]
     fn physical_disks_and_temp_sensors_filter_correctly() {
-        let dir = ScopedDir::create("blk-temp");
+        let dir = ScopedTempDir::new("blk-temp");
         let blk = dir.0.join("block");
         for whole in ["sda", "nvme0n1"] {
             fs::create_dir_all(blk.join(whole).join("device")).unwrap();
@@ -410,7 +360,7 @@ mod tests {
 
     #[test]
     fn mounts_dedup_btrfs_zfs_shadowed_and_overlay() {
-        let dir = ScopedDir::create("btrfs");
+        let dir = ScopedTempDir::new("btrfs");
         let devs = dir.0.join("1111-2222/devices");
         fs::create_dir_all(&devs).unwrap();
         fs::write(devs.join("sdb1"), "").unwrap();
@@ -425,24 +375,35 @@ tank/root /tank zfs rw 0 0\n\
 tank/vms /tank/vms zfs rw 0 0\n\
 tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
-        let (tot, used, list) = scan_disks_with(table, &dir.0, |mp| match mp {
-            "/boot/efi" => Some(VolumeStat { total: 32 * mib, used: 8 * mib, avail: 24 * mib, fsid: 1 }),
-            "/" => Some(VolumeStat { total: 40 * gib, used: 10 * gib, avail: 28 * gib, fsid: 2 }),
-            "/data" | "/backup" => Some(VolumeStat { total: 500 * gib, used: 200 * gib, avail: 300 * gib, fsid: 99 }),
-            "/tank" => Some(VolumeStat { total: 850 * gib, used: 50 * gib, avail: 800 * gib, fsid: 10 }),
-            "/tank/vms" => Some(VolumeStat { total: 950 * gib, used: 150 * gib, avail: 800 * gib, fsid: 11 }),
-            _ => None,
+        let (tot, used, list) = scan_disks_with(table, &dir.0, |mp| {
+            let (unit, total, used, avail, fsid) = match mp {
+                "/boot/efi" => (mib, 32, 8, 24, 1),
+                "/" => (gib, 40, 10, 28, 2),
+                "/data" | "/backup" => (gib, 500, 200, 300, 99),
+                "/tank" => (gib, 850, 50, 800, 10),
+                "/tank/vms" => (gib, 950, 150, 800, 11),
+                _ => return None,
+            };
+            Some(VolumeStat {
+                total: total * unit,
+                used: used * unit,
+                avail: avail * unit,
+                fsid,
+            })
         });
         assert_eq!(tot, 32 * mib + 1540 * gib);
         assert_eq!(used, 8 * mib + 410 * gib);
-        assert_eq!(
-            list,
-            vec![
-                DiskMount { mount: "/".into(), fs: "ext4".into(), total: 40 * gib, used: 10 * gib },
-                DiskMount { mount: "/data".into(), fs: "btrfs".into(), total: 500 * gib, used: 200 * gib },
-                DiskMount { mount: "/tank".into(), fs: "zfs".into(), total: 1000 * gib, used: 200 * gib },
-            ]
-        );
+        let expected = [
+            ("/", "ext4", 40, 10),
+            ("/data", "btrfs", 500, 200),
+            ("/tank", "zfs", 1000, 200),
+        ];
+        assert_eq!(list, expected.map(|(mount, fs, total, used)| DiskMount {
+            mount: mount.into(),
+            fs: fs.into(),
+            total: total * gib,
+            used: used * gib,
+        }));
 
         let shadowed = "/dev/vda1 / ext4 rw 0 0\n/dev/vdb1 /home ext4 rw 0 0\ntmpfs /home tmpfs ro 0 0\n";
         assert_eq!(list_real_mountpoints(shadowed), vec!["/"]);
@@ -481,13 +442,13 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         assert_eq!(decode_arm_cpu(&core(0xc0, 0xac5)).as_deref(), Some("Ampere"));
         assert_eq!(decode_arm_cpu(&core(0x99, 0xd0c)), None);
 
-        let root = ScopedDir::create("virt");
+        let root = ScopedTempDir::new("virt");
         fs::create_dir_all(root.0.join("run/systemd")).unwrap();
         fs::write(root.0.join("run/systemd/container"), "lxc\n").unwrap();
         assert_eq!(detect_container(&root.0, "").as_deref(), Some("lxc"));
         assert_eq!(resolve_virtualization(None, "6.6.87.2-microsoft-standard-WSL2"), "wsl");
 
-        let sys = ScopedDir::create("net");
+        let sys = ScopedTempDir::new("net");
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         fs::create_dir_all(sys.0.join("tun_p")).unwrap();
         fs::write(sys.0.join("tun_p/tun_flags"), "0x1001\n").unwrap();
@@ -510,8 +471,10 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let dev_table = "h1\nh2\neth0: 50 1 0 0 0 0 0 0 1000 2 0 0 0 0 0 0\neth1: 1008 1 0 0 0 0 0 0 60 2 0 0 0 0 0 0\npppoe-wan: 99 1 0 0 0 0 0 0 88 2 0 0 0 0 0 0\n";
         let sum_with = |spec: &str| {
             let f = Ifaces::parse(spec).unwrap();
-            let rows: Vec<_> = iter_net_dev(dev_table).filter(|(n, ..)| f.includes_linux(Path::new("/nonexistent"), n)).collect();
-            super::super::network::totals(&rows)
+            let rows: Vec<_> = iter_net_dev(dev_table).filter(|(n, ..)| f.includes_linux(Path::new("/nonexistent"), n, None)).collect();
+            let mut tracker = super::super::NetRateTracker::default();
+            let (_, rx, tx, _, _) = tracker.report("boot", Some(&rows), Instant::now());
+            (rx, tx)
         };
         assert_eq!(sum_with(""), (1058, 1060));
         assert_eq!(sum_with("pppoe-wan"), (99, 88));

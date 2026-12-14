@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::path::Path;
 use std::time::Duration;
 
-use super::refresh::{device_temperature, run_cmd_bounded, Background, Refresh};
+use super::refresh::{device_temperature, run_cmd_bounded, DeviceFeed, Refresh};
 use super::hw_parsers::{parse_smartctl_json, MAX_GPUS};
 use super::{round2_f64, GpuInfo, SmartInfo};
 
@@ -62,12 +62,10 @@ extern "C" {
     fn CFNumberGetValue(number: CFNumberRef, the_type: CFNumberType, value_ptr: *mut c_void) -> u8;
 }
 
-pub(super) type MacExtCollector = Background<(Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>)>;
-
-pub(super) fn collect_in_background() -> MacExtCollector {
+pub(super) fn collect_in_background() -> DeviceFeed {
     let mut smart = Vec::new();
     let mut refresh = Refresh::default();
-    Background::start("macos-hw", GPU_CADENCE, move |now| {
+    DeviceFeed::start("macos-hw", GPU_CADENCE, move |now| {
         let gpus = query_iokit_gpus();
         if refresh.due(now, SMART_CADENCE) {
             smart = query_macos_smart();

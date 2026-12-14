@@ -13,55 +13,42 @@ pub(super) const MAX_CONTAINERS: usize = 32;
 pub(super) const MAX_GPUS: usize = 8;
 pub(super) const MAX_SMART_DISKS: usize = 16;
 
-/// Reclaimable page-cache + slab bytes from cgroup v2 `memory.stat`.
-pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
-    let mut file = None;
-    let mut inactive_file = 0u64;
-    let mut active_file = 0u64;
-    let mut slab_reclaimable = 0u64;
-    let mut shmem = 0u64;
-
-    for line in text.lines() {
-        let mut it = line.split_ascii_whitespace();
-        let Some(key) = it.next() else { continue };
-        let counter = match key {
-            "file" => {
-                file = it.next().and_then(|v| v.parse::<u64>().ok());
-                continue;
-            }
-            "inactive_file" => &mut inactive_file,
-            "active_file" => &mut active_file,
-            "slab_reclaimable" => &mut slab_reclaimable,
-            "shmem" => &mut shmem,
-            _ => continue,
-        };
-        if let Some(value) = it.next().and_then(|v| v.parse().ok()) {
-            *counter = value;
-        }
-    }
-    let file_bytes = file.unwrap_or_else(|| inactive_file.saturating_add(active_file));
-    file_bytes.saturating_add(slab_reclaimable).saturating_sub(shmem)
+// Keep the value optional: a malformed "file" resets the cgroup fallback,
+// whereas other counters retain the most recent valid value.
+fn stat_fields(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        Some((fields.next()?, fields.next()))
+    })
 }
 
-/// Parses cumulative CPU usage in microseconds from cgroup v2 `cpu.stat`
-/// (`usage_usec <N>`) or cgroup v1 `cpuacct.usage` (bare nanoseconds integer).
-pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(ns) = trimmed.parse::<u64>() {
-        return Some(ns / 1000);
-    }
-    for line in trimmed.lines() {
-        let mut it = line.split_ascii_whitespace();
-        if matches!(it.next(), Some("usage_usec" | "usage")) {
-            if let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) {
-                return Some(v);
-            }
+pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
+    let mut file = None;
+    let (mut inactive, mut active, mut slab, mut shared) = (0u64, 0u64, 0u64, 0u64);
+    for (name, raw) in stat_fields(text) {
+        let value = || raw.and_then(|s| s.parse().ok());
+        match name {
+            "file" => file = value(),
+            "inactive_file" => inactive = value().unwrap_or(inactive),
+            "active_file" => active = value().unwrap_or(active),
+            "slab_reclaimable" => slab = value().unwrap_or(slab),
+            "shmem" => shared = value().unwrap_or(shared),
+            _ => {}
         }
     }
-    None
+    let pages = file.unwrap_or_else(|| inactive.saturating_add(active));
+    pages.saturating_add(slab).saturating_sub(shared)
+}
+
+pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
+    let raw = text.trim();
+    if let Ok(nanoseconds) = raw.parse::<u64>() {
+        return Some(nanoseconds / 1000);
+    }
+    stat_fields(raw).find_map(|(name, value)| match name {
+        "usage_usec" | "usage" => value?.parse().ok(),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,17 +60,13 @@ pub(super) struct RawContainer {
     pub(super) status: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
 struct DockerContainerRow {
-    #[serde(rename = "Id", default)]
     id: String,
-    #[serde(rename = "Names", default)]
     names: Vec<String>,
-    #[serde(rename = "Image", default)]
     image: String,
-    #[serde(rename = "State", default)]
     state: String,
-    #[serde(rename = "Status", default)]
     status: String,
 }
 
@@ -200,7 +183,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
         if out.len() >= MAX_GPUS {
             break;
         }
-        let vendor = read_trimmed(&dev_dir.join("vendor")).unwrap_or_default().to_ascii_lowercase();
+        let vendor = read_trimmed(dev_dir.join("vendor")).unwrap_or_default().to_ascii_lowercase();
         let vendor_label = match vendor.as_str() {
             "0x1002" => "AMD GPU",
             "0x8086" => "Intel GPU",
@@ -219,7 +202,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
             continue;
         }
 
-        let name = read_trimmed(&dev_dir.join("product_name"))
+        let name = read_trimmed(dev_dir.join("product_name"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{vendor_label} ({card_name})"));
         let (temp, power_w) = scan_hwmon_temp_and_power(&dev_dir.join("hwmon"));
@@ -336,10 +319,10 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
         if out.len() >= MAX_SMART_DISKS {
             break;
         }
-        let Some(model) = read_trimmed(&ctrl_dir.join("model")).filter(|m| !m.is_empty()) else {
+        let Some(model) = read_trimmed(ctrl_dir.join("model")).filter(|m| !m.is_empty()) else {
             continue;
         };
-        let state = read_trimmed(&ctrl_dir.join("state")).unwrap_or_else(|| "live".into());
+        let state = read_trimmed(ctrl_dir.join("state")).unwrap_or_else(|| "live".into());
         let health = match state.as_str() {
             "live" => "ok",
             "dead" | "deleting" => "crit",
@@ -540,7 +523,7 @@ pub(super) fn parse_smartctl_json(device: &str, json_bytes: &[u8]) -> Option<Sma
     })
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
+pub(super) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
 
@@ -557,22 +540,7 @@ fn read_i64(path: &Path) -> Option<i64> {
 mod tests {
     use super::*;
 
-    struct ScopedTempDir(std::path::PathBuf);
-
-    impl ScopedTempDir {
-        fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("rustprobe-agent-v3-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for ScopedTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use super::super::tests::ScopedTempDir;
 
     #[test]
     fn docker_http_chunked_and_containers_json_parse_sort_and_count() {
