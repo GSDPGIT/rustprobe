@@ -556,61 +556,68 @@ impl Db {
         self.apply_settings(&[(key, value)], None)
     }
 
-    /// Publish the cache all at once after durable commit, still inside the writer lock.
+    // Return the publication list from the transaction. Both failure paths
+    // (operation or commit) leave the old snapshot intact. Keep the writer
+    // lock until the cache is published so two writers cannot swap order.
+    fn publish_settings<T>(
+        &self,
+        save: impl FnOnce(&Transaction<'_>, &mut Vec<(String, String)>) -> Result<T>,
+    ) -> Result<T> {
+        let mut writer = self.conn();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut updates = Vec::new();
+        let value = save(&tx, &mut updates)?;
+        tx.commit()?;
+        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updates);
+        Ok(value)
+    }
+
     pub(crate) fn apply_settings(
         &self,
         edits: &[(&str, &str)],
         password: Option<PasswordChange<'_>>,
     ) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut updates = Vec::with_capacity(edits.len() + 2);
-        for &(key, value) in edits {
-            let provider = match key {
-                "github_client_id" | "github_client_secret" | "github_redirect_uri"
-                | "github_allowed_users" => Some("github"),
-                "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
-                | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
-                _ => None,
-            };
-            let encrypted = schema::is_encrypted_setting(key);
-            if let Some(provider) = provider {
-                let previous = schema::setting(&tx, key)?
-                    .map(|old| if encrypted { self.keyring.open(&old) } else { old });
-                if previous.as_deref() != Some(value) {
-                    Self::rotate_sso_epoch(&tx, provider)?;
+        self.publish_settings(|tx, updates| {
+            updates.reserve(edits.len() + 2);
+            for &(key, value) in edits {
+                let provider = match key {
+                    "github_client_id" | "github_client_secret" | "github_redirect_uri"
+                    | "github_allowed_users" => Some("github"),
+                    "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
+                    | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
+                    _ => None,
+                };
+                let encrypted = schema::is_encrypted_setting(key);
+                if let Some(provider) = provider {
+                    let previous = schema::setting(tx, key)?
+                        .map(|old| if encrypted { self.keyring.open(&old) } else { old });
+                    if previous.as_deref() != Some(value) {
+                        Self::rotate_sso_epoch(tx, provider)?;
+                    }
                 }
+                if key == "github_allowed_users" {
+                    let ids = crate::auth::GITHUB_IDS;
+                    let previous = schema::setting(tx, ids)?.unwrap_or_default();
+                    let retained = crate::auth::keep_listed(&previous, value);
+                    schema::put_setting(tx, ids, &retained)?;
+                    updates.push((ids.to_owned(), retained));
+                }
+                let sealed = encrypted.then(|| self.keyring.seal(value)).transpose()?;
+                schema::put_setting(tx, key, sealed.as_deref().unwrap_or(value))?;
+                updates.push((key.to_owned(), value.to_owned()));
             }
-            if key == "github_allowed_users" {
-                let ids = crate::auth::GITHUB_IDS;
-                let previous = schema::setting(&tx, ids)?.unwrap_or_default();
-                let retained = crate::auth::keep_listed(&previous, value);
-                schema::put_setting(&tx, ids, &retained)?;
-                updates.push((ids.to_owned(), retained));
-            }
-            let sealed;
-            let stored = if encrypted {
-                sealed = self.keyring.seal(value)?;
-                sealed.as_str()
-            } else {
-                value
-            };
-            schema::put_setting(&tx, key, stored)?;
-            updates.push((key.to_owned(), value.to_owned()));
-        }
 
-        if let Some(change) = password {
-            let key = "admin_password_hash";
-            schema::put_setting(&tx, key, change.digest)?;
-            tx.execute("DELETE FROM session", [])?;
-            if let Some((token, expires)) = change.replacement {
-                anyhow::ensure!(Self::insert_password_session(&tx, token, expires, change.digest)?);
+            if let Some(change) = password {
+                let key = "admin_password_hash";
+                schema::put_setting(tx, key, change.digest)?;
+                tx.execute("DELETE FROM session", [])?;
+                if let Some((token, expires)) = change.replacement {
+                    anyhow::ensure!(Self::insert_password_session(tx, token, expires, change.digest)?);
+                }
+                updates.push((key.to_owned(), change.digest.to_owned()));
             }
-            updates.push((key.to_owned(), change.digest.to_owned()));
-        }
-        tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updates);
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(crate) fn record_backup_attempt(
@@ -619,22 +626,18 @@ impl Db {
         status: &str,
         receipt: Option<&str>,
     ) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let ts_text = finished_at.to_string();
-        let mut pairs = vec![("backup_last_at", ts_text.as_str()), ("backup_last_status", status)];
-        if let Some(tag) = receipt {
-            pairs.extend([("backup_last_success_at", ts_text.as_str()), ("backup_last_receipt", tag)]);
-        }
-        for &(k, v) in &pairs {
-            schema::put_setting(&tx, k, v)?;
-        }
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(pairs.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())));
-        Ok(())
+        self.publish_settings(|tx, updates| {
+            let ts_text = finished_at.to_string();
+            let mut pairs = vec![("backup_last_at", ts_text.as_str()), ("backup_last_status", status)];
+            if let Some(tag) = receipt {
+                pairs.extend([("backup_last_success_at", ts_text.as_str()), ("backup_last_receipt", tag)]);
+            }
+            for (k, v) in pairs {
+                schema::put_setting(tx, k, v)?;
+                updates.push((k.to_owned(), v.to_owned()));
+            }
+            Ok(())
+        })
     }
 
     fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {
@@ -669,26 +672,18 @@ impl Db {
         &self,
         apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let result = apply(&tx)?;
-        let mut updated = Vec::new();
-        for table in ["node", "ping_task", "domain_watch", "push_check", "status_page"] {
-            let key = format!("{table}_id_issued");
-            if let Some(val) = schema::setting(&tx, &key)? {
-                updated.push((key, val));
+        self.publish_settings(|tx, updates| {
+            let result = apply(tx)?;
+            for table in ["node", "ping_task", "domain_watch", "push_check", "status_page"] {
+                let key = format!("{table}_id_issued");
+                if let Some(val) = schema::setting(tx, &key)? {
+                    updates.push((key, val));
+                }
             }
-        }
-        {
-            let mut stmt = tx.prepare("SELECT key, value FROM setting WHERE key GLOB 'theme_config:*'")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for pair in rows {
-                updated.push(pair?);
-            }
-        }
-        tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updated);
-        Ok(result)
+            let sql = "SELECT key, value FROM setting WHERE key GLOB 'theme_config:*'";
+            updates.extend(read_rows(tx, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?);
+            Ok(result)
+        })
     }
 
     #[cfg(test)]

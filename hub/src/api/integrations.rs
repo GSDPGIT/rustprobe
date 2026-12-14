@@ -746,10 +746,8 @@ pub async fn exec_node_ops(
     let Ok(Json(req)) = body else {
         return bad("远程运维请求格式不对");
     };
-    match app.db.node(id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return no_such_node(),
-        Err(err) => return fail(err),
+    if let Some(error) = super::nodes::node_lookup_error(&app, id, no_such_node) {
+        return error;
     }
     let verified = match verify_signed_ops(&app, &req) {
         Ok(v) => v,

@@ -99,48 +99,52 @@ pub(crate) fn allow_redirect(
     Ok(())
 }
 
-pub(crate) async fn install_script() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/x-shellscript")],
-        include_str!("../../install.sh"),
-    )
-        .into_response()
+struct Installer {
+    file: &'static str,
+    content_type: &'static str,
+    script: &'static str,
 }
 
-pub(crate) async fn install_ps1() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        include_str!("../../install.ps1"),
-    )
-        .into_response()
+const SHELL: Installer = Installer {
+    file: "install.sh",
+    content_type: "text/x-shellscript",
+    script: include_str!("../../install.sh"),
+};
+const POWERSHELL: Installer = Installer {
+    file: "install.ps1",
+    content_type: "text/plain; charset=utf-8",
+    script: include_str!("../../install.ps1"),
+};
+
+async fn reserve_download() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    tokio::time::timeout(RELAY_QUEUE_WAIT, RELAY_SEMAPHORE.acquire()).await.ok()?.ok()
 }
 
-pub(crate) async fn install_shell_signature(State(app): State<Shared>) -> Response {
-    serve_installer_sig(&app, "install.sh", include_bytes!("../../install.sh")).await
+fn queue_full() -> Response {
+    api::answer(StatusCode::SERVICE_UNAVAILABLE, "too many downloads in flight, try again")
 }
 
-pub(crate) async fn install_powershell_signature(State(app): State<Shared>) -> Response {
-    serve_installer_sig(&app, "install.ps1", include_bytes!("../../install.ps1")).await
+pub(crate) async fn installer<const WINDOWS: bool>() -> Response {
+    let asset = if WINDOWS { &POWERSHELL } else { &SHELL };
+    ([(header::CONTENT_TYPE, asset.content_type)], asset.script).into_response()
 }
 
-async fn serve_installer_sig(app: &Shared, asset_name: &str, payload: &[u8]) -> Response {
-    let Ok(Ok(_permit)) = tokio::time::timeout(RELAY_QUEUE_WAIT, RELAY_SEMAPHORE.acquire()).await
-    else {
-        return api::answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many downloads in flight, try again",
-        );
+pub(crate) async fn signature<const WINDOWS: bool>(State(app): State<Shared>) -> Response {
+    let asset = if WINDOWS { &POWERSHELL } else { &SHELL };
+    let Some(_permit) = reserve_download().await else {
+        return queue_full();
     };
+    let asset_name = asset.file;
     let repo = agent_repo();
     let url = proxied(
-        app,
+        &app,
         format!(
             "https://github.com/{repo}/releases/download/v{}/{asset_name}.sig",
             env!("CARGO_PKG_VERSION")
         ),
     );
-    match download_bounded(app, &url, "installer signature", 64).await {
-        Ok(sig) if verify_ed25519(&AGENT_PUBKEY, payload, &sig) => {
+    match download_bounded(&app, &url, "installer signature", 64).await {
+        Ok(sig) if verify_ed25519(&AGENT_PUBKEY, asset.script.as_bytes(), &sig) => {
             ([(header::CONTENT_TYPE, "application/octet-stream")], sig).into_response()
         }
         Ok(_) => api::answer(
@@ -256,17 +260,16 @@ async fn download_bounded(app: &App, url: &str, label: &str, max_bytes: usize) -
         return Err(oversize());
     }
     let mut buf = Vec::with_capacity(hinted as usize);
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) if buf.len() + chunk.len() <= max_bytes => buf.extend_from_slice(&chunk),
-            Ok(Some(_)) => return Err(oversize()),
-            Ok(None) => return Ok(buf),
-            Err(err) => {
-                warn!("reading {url} failed: {err:#}");
-                return Err("the agent download was cut off; try again".to_owned());
-            }
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        warn!("reading {url} failed: {err:#}");
+        "the agent download was cut off; try again".to_owned()
+    })? {
+        if chunk.len() > max_bytes - buf.len() {
+            return Err(oversize());
         }
+        buf.extend_from_slice(&chunk);
     }
+    Ok(buf)
 }
 
 struct PermitStream<S> {
@@ -306,12 +309,8 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
         return api::answer(StatusCode::NOT_FOUND, "unknown architecture");
     };
     let started = tokio::time::Instant::now();
-    let Ok(Ok(permit)) = tokio::time::timeout(RELAY_QUEUE_WAIT, RELAY_SEMAPHORE.acquire()).await
-    else {
-        return api::answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many downloads in flight, try again",
-        );
+    let Some(permit) = reserve_download().await else {
+        return queue_full();
     };
 
     let bin_url = latest_asset_url(&app, asset);
@@ -347,28 +346,22 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
         );
     };
 
-    match outcome {
-        Ok((binary, sig, manifest, manifest_sig)) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                (
-                    HeaderName::from_static("x-rustprobe-signature"),
-                    base64::engine::general_purpose::STANDARD.encode(sig),
-                ),
-                (
-                    HeaderName::from_static("x-rustprobe-release"),
-                    base64::engine::general_purpose::STANDARD.encode(manifest),
-                ),
-                (
-                    HeaderName::from_static("x-rustprobe-release-signature"),
-                    base64::engine::general_purpose::STANDARD.encode(manifest_sig),
-                ),
-            ],
-            Body::from_stream(attach_permit(SingleChunk(Some(binary.into())), permit)),
-        )
-            .into_response(),
-        Err(reason) => api::answer(StatusCode::BAD_GATEWAY, reason),
-    }
+    let (binary, sig, manifest, manifest_sig) = match outcome {
+        Ok(verified) => verified,
+        Err(reason) => return api::answer(StatusCode::BAD_GATEWAY, reason),
+    };
+    let metadata = |name, bytes| {
+        let value = base64::engine::general_purpose::STANDARD.encode(bytes);
+        (HeaderName::from_static(name), value)
+    };
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+        metadata("x-rustprobe-signature", sig),
+        metadata("x-rustprobe-release", manifest),
+        metadata("x-rustprobe-release-signature", manifest_sig),
+    ];
+    let body = Body::from_stream(attach_permit(SingleChunk(Some(binary.into())), permit));
+    (headers, body).into_response()
 }
 
 #[cfg(test)]

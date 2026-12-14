@@ -67,12 +67,10 @@ pub async fn save_push_check(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Some(nid) = input.node_id {
-        match app.db.node(nid) {
-            Ok(Some(_)) => {}
-            Ok(None) => return bad("关联节点不存在"),
-            Err(err) => return fail(err),
-        }
+    if let Some(error) = input.node_id.and_then(|id| {
+        super::nodes::node_lookup_error(&app, id, || bad("关联节点不存在"))
+    }) {
+        return error;
     }
     if let Some(Path(id)) = target {
         return super::updated(app.db.update_push_check(id, &input), id, "被动心跳监控不存在");

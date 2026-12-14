@@ -125,13 +125,11 @@ impl Db {
 
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {
         let cap = limit.clamp(1, Self::MAX_ALERT_LOGS as usize) as i64;
-        let sql = format!("{} ORDER BY id DESC LIMIT ?1", AlertLogRow::SELECT);
-        read_rows(&self.reader(), &sql, [cap], AlertLogRow::decode)
+        read_rows(&self.reader(), AlertLogRow::RECENT, [cap], AlertLogRow::decode)
     }
 
     pub fn alert_log(&self, id: i64) -> Result<Option<AlertLogRow>> {
-        let sql = format!("{} WHERE id = ?1", AlertLogRow::SELECT);
-        read_optional(&self.conn(), &sql, [id], AlertLogRow::decode)
+        read_optional(&self.conn(), AlertLogRow::BY_ID, [id], AlertLogRow::decode)
     }
 
     pub fn clear_alert_logs(&self) -> Result<()> {

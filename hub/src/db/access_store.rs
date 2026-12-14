@@ -183,15 +183,7 @@ impl Db {
     }
 
     pub fn passkeys(&self) -> Result<Vec<PasskeyInfo>> {
-        let sql = "SELECT id, name, created_at, last_used FROM passkey ORDER BY id";
-        read_rows(&self.conn(), sql, [], |r| {
-            Ok(PasskeyInfo {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                created_at: r.get(2)?,
-                last_used: r.get(3)?,
-            })
-        })
+        read_rows(&self.conn(), PasskeyInfo::ORDERED, [], PasskeyInfo::decode)
     }
 
     pub fn passkey_cred_ids(&self) -> Result<Vec<String>> {
@@ -199,16 +191,7 @@ impl Db {
     }
 
     pub fn passkey_by_cred_id(&self, cred_id: &str) -> Result<Option<PasskeyRecord>> {
-        let sql = "SELECT id, name, alg, public_key, sign_count FROM passkey WHERE cred_id = ?1";
-        read_optional(&self.conn(), sql, [cred_id], |row| {
-            Ok(PasskeyRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                alg: row.get(2)?,
-                public_key: row.get(3)?,
-                sign_count: row.get(4)?,
-            })
-        })
+        read_optional(&self.conn(), PasskeyRecord::BY_CREDENTIAL, [cred_id], PasskeyRecord::decode)
     }
 
     pub fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
@@ -238,17 +221,7 @@ impl Db {
     }
 
     pub fn api_keys(&self) -> Result<Vec<ApiKeyInfo>> {
-        let sql = "SELECT id, name, prefix, scopes, created_at, last_used_at FROM api_key ORDER BY id DESC";
-        read_rows(&self.reader(), sql, [], |row| {
-            Ok(ApiKeyInfo {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                prefix: row.get(2)?,
-                scopes: row.get(3)?,
-                created_at: row.get(4)?,
-                last_used_at: row.get(5)?,
-            })
-        })
+        read_rows(&self.reader(), ApiKeyInfo::RECENT, [], ApiKeyInfo::decode)
     }
 
     pub fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
@@ -312,18 +285,13 @@ impl Db {
     }
 
     pub fn panel_users(&self) -> Result<Vec<PanelUserRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached("SELECT id, username, role, allowed_groups, created_at, last_login_at FROM panel_user ORDER BY id")?;
-        let rows = stmt.query_map([], |r| Ok(PanelUserRow { id: r.get(0)?, username: r.get(1)?, role: r.get(2)?, allowed_groups: r.get(3)?, created_at: r.get(4)?, last_login_at: r.get(5)? }))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        read_rows(&self.reader(), PanelUserRow::ORDERED, [], PanelUserRow::decode)
     }
 
     pub fn panel_user_by_username(&self, username: &str) -> Result<Option<PanelUserRecord>> {
         let norm = username.trim().to_ascii_lowercase();
         if norm.is_empty() { return Ok(None); }
-        Ok(self.reader().prepare_cached("SELECT id, username, password_hash, role, allowed_groups FROM panel_user WHERE username = ?1")?
-            .query_row([norm], |r| Ok(PanelUserRecord { id: r.get(0)?, username: r.get(1)?, password_hash: r.get(2)?, role: r.get(3)?, allowed_groups: r.get(4)? }))
-            .optional()?)
+        read_optional(&self.reader(), PanelUserRecord::BY_USER, [norm], PanelUserRecord::decode)
     }
 
     pub fn create_panel_user(

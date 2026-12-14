@@ -30,13 +30,11 @@ impl Db {
     pub const MAX_DDNS_RULES: i64 = 128;
 
     pub fn domain_watches(&self) -> Result<Vec<DomainWatchRow>> {
-        let sql = format!("{} ORDER BY id", DomainWatchRow::SELECT);
-        read_rows(&self.reader(), &sql, [], DomainWatchRow::decode)
+        read_rows(&self.reader(), DomainWatchRow::ORDERED, [], DomainWatchRow::decode)
     }
 
     pub fn domain_watch(&self, id: i64) -> Result<Option<DomainWatchRow>> {
-        let sql = format!("{} WHERE id = ?1", DomainWatchRow::SELECT);
-        read_optional(&self.reader(), &sql, [id], DomainWatchRow::decode)
+        read_optional(&self.reader(), DomainWatchRow::BY_ID, [id], DomainWatchRow::decode)
     }
 
     pub fn create_domain_watch(&self, input: &DomainWatchInput) -> Result<i64> {

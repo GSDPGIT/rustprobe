@@ -13,7 +13,7 @@ use super::guard::{
 };
 use super::views::export_fleet;
 use crate::auth::client_ip;
-use crate::db::{IncidentInput, IncidentRow, StatusPageInput};
+use crate::db::{IncidentInput, IncidentRow, StatusPageInput, StatusPageRow};
 
 fn is_valid_slug(slug: &str) -> bool {
     let raw = slug.as_bytes();
@@ -92,15 +92,21 @@ pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     }
 }
 
-pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<String>) -> Response {
-    let slug = raw_slug.trim().to_ascii_lowercase();
+fn published_page(app: &App, raw: &str) -> Result<StatusPageRow, Response> {
+    let slug = raw.trim().to_ascii_lowercase();
+    let missing = || with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"));
     if !is_valid_slug(&slug) {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"));
+        return Err(missing());
     }
-    let page = match app.db.status_page_by_slug(&slug) {
-        Ok(Some(row)) => row,
-        Ok(None) => return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在")),
-        Err(err) => return with_public_cors(fail(err)),
+    app.db.status_page_by_slug(&slug)
+        .map_err(|e| with_public_cors(fail(e)))?
+        .ok_or_else(missing)
+}
+
+pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<String>) -> Response {
+    let page = match published_page(&app, &raw_slug) {
+        Ok(page) => page,
+        Err(response) => return response,
     };
 
     let now = Utc::now();
@@ -224,14 +230,9 @@ pub async fn status_page_rss(
     (State(app), headers): SiteRequest,
     Path(raw_slug): Path<String>,
 ) -> Response {
-    let slug = raw_slug.trim().to_ascii_lowercase();
-    if !is_valid_slug(&slug) {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"));
-    }
-    let page = match app.db.status_page_by_slug(&slug) {
-        Ok(Some(row)) => row,
-        Ok(None) => return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在")),
-        Err(err) => return with_public_cors(fail(err)),
+    let page = match published_page(&app, &raw_slug) {
+        Ok(page) => page,
+        Err(response) => return response,
     };
     let incidents = match app.db.public_incidents(Some(&page.slug), Utc::now().timestamp()) {
         Ok(rows) => rows,
@@ -550,15 +551,10 @@ pub async fn subscribe_status_page(
     Path(raw_slug): Path<String>,
     body: super::BodyResult<StatusSubscribeBody>,
 ) -> Response {
-    let slug = raw_slug.trim().to_ascii_lowercase();
-    if !is_valid_slug(&slug) {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"));
-    }
-    match app.db.status_page_by_slug(&slug) {
-        Ok(Some(_)) => {}
-        Ok(None) => return with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在")),
-        Err(err) => return with_public_cors(fail(err)),
-    }
+    let slug = match published_page(&app, &raw_slug) {
+        Ok(page) => page.slug,
+        Err(response) => return response,
+    };
     let Ok(Json(raw)) = body else {
         return with_public_cors(bad("订阅参数格式不对"));
     };

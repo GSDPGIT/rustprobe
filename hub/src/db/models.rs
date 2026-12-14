@@ -61,6 +61,17 @@ macro_rules! column {
     ($field:ident as $sql:ident) => { stringify!($sql) };
 }
 
+// Expand the column list once for every fixed query. No SELECT formatting
+// on a list refresh, and no second column order to maintain in a lookup.
+macro_rules! projections {
+    ($model:ident, $columns:expr, $table:ident, { $($key:ident: $tail:literal,)+ }) => {
+        impl $model {
+            $(pub(super) const $key: &'static str =
+                concat!("SELECT ", $columns, " FROM ", stringify!($table), " ", $tail);)+
+        }
+    };
+}
+
 macro_rules! node_projection {
     ($cells:ident, $keys:ident; $(
         $(#[$attr:meta])* $name:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,
@@ -76,9 +87,10 @@ macro_rules! node_projection {
             )+
         }
 
-        pub(super) const NODE_SELECT_COLS: &str = concat!(
-            "id", $(", ", column!($name $(as $col)?)),+
-        );
+        projections!(Node, concat!("id", $(", ", column!($name $(as $col)?)),+), node, {
+            ORDERED: "ORDER BY sort, id",
+            BY_ID: "WHERE id = ?1",
+        });
 
         pub(super) fn map_node_row(row: &Row<'_>, $keys: &Keyring) -> Node {
             let mut $cells = StrictCursor(row, 0);
@@ -343,29 +355,22 @@ pub struct NotifyChannelInput {
     pub clear_secret: bool, pub groups: String, pub events: String, pub enabled: bool,
 }
 
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct PasskeyInfo { pub id: i64, pub name: String, pub created_at: i64, pub last_used: i64 }
-
-#[derive(Debug, Clone)]
-pub struct PasskeyRecord { pub id: i64, pub name: String, pub alg: i64, pub public_key: Vec<u8>, pub sign_count: i64 }
-
 // Projection order is the wire order. Generate the SELECT and decoder from
 // the same list so a newly inserted column cannot shift later values.
 macro_rules! read_model {
-    ($name:ident from $table:ident ($row:ident) {
+    ($(#[$extra:meta])* $name:ident from $table:ident ($row:ident) $queries:tt {
         $($field:ident: $ty:ty $(=> $convert:expr)?,)+
     }) => {
-        #[derive(Serialize, Debug, Clone)]
+        $(#[$extra])*
+        #[derive(Debug, Clone)]
         pub struct $name {
             pub id: i64,
             $(pub $field: $ty,)+
         }
 
-        impl $name {
-            pub(super) const SELECT: &'static str = concat!(
-                "SELECT id", $(", ", stringify!($field),)+ " FROM ", stringify!($table)
-            );
+        projections!($name, concat!("id", $(", ", stringify!($field),)+), $table, $queries);
 
+        impl $name {
             pub(super) fn decode(record: &Row<'_>) -> rusqlite::Result<Self> {
                 let mut $row = StrictCursor(record, 0);
                 Ok(Self {
@@ -379,15 +384,82 @@ macro_rules! read_model {
     (@cell $row:ident, $convert:expr) => { $convert };
 }
 
+// Only public projections opt into serialization. Internal records never do.
 read_model! {
+    #[derive(Serialize, PartialEq, Eq)]
+    PasskeyInfo from passkey (row) {
+        ORDERED: "ORDER BY id",
+    } {
+        name: String,
+        created_at: i64,
+        last_used: i64,
+    }
+}
+
+read_model! {
+    PasskeyRecord from passkey (row) {
+        BY_CREDENTIAL: "WHERE cred_id = ?1",
+    } {
+        name: String,
+        alg: i64,
+        public_key: Vec<u8>,
+        sign_count: i64,
+    }
+}
+
+read_model! {
+    #[derive(Serialize)]
+    ApiKeyInfo from api_key (row) {
+        RECENT: "ORDER BY id DESC",
+    } {
+        name: String,
+        prefix: String,
+        scopes: String,
+        created_at: i64,
+        last_used_at: i64,
+    }
+}
+
+read_model! {
+    #[derive(Serialize, PartialEq, Eq)]
+    PanelUserRow from panel_user (row) {
+        ORDERED: "ORDER BY id",
+    } {
+        username: String,
+        role: String,
+        allowed_groups: String,
+        created_at: i64,
+        last_login_at: i64,
+    }
+}
+
+read_model! {
+    PanelUserRecord from panel_user (row) {
+        BY_USER: "WHERE username = ?1",
+    } {
+        username: String,
+        password_hash: String,
+        role: String,
+        allowed_groups: String,
+    }
+}
+
+read_model! {
+    #[derive(Serialize)]
     CertificateCheck from ping_task (row) {
+        HTTP: "WHERE kind = 'http' ORDER BY sort, id",
+    } {
         name: String,
         last_cert_days: Option<i64>,
     }
 }
 
 read_model! {
+    #[derive(Serialize)]
     AlertLogRow from alert_log (row) {
+        RECENT: "ORDER BY id DESC LIMIT ?1",
+        BY_ID: "WHERE id = ?1",
+    } {
         created_at: i64,
         event: String,
         node_name: String,
@@ -409,7 +481,12 @@ pub struct AlertLogInput<'a> {
 }
 
 read_model! {
+    #[derive(Serialize)]
     StatusPageRow from status_page (row) {
+        ORDERED: "ORDER BY id",
+        BY_SLUG: "WHERE slug = ?1",
+        BY_DOMAIN: "WHERE custom_domain = ?1 LIMIT 1",
+    } {
         slug: String,
         title: String,
         subtitle: String,
@@ -445,25 +522,20 @@ pub struct IncidentInput {
 }
 
 #[derive(Serialize, Debug, Clone)]
-pub struct ApiKeyInfo { pub id: i64, pub name: String, pub prefix: String, pub scopes: String, pub created_at: i64, pub last_used_at: i64 }
-
-#[derive(Serialize, Debug, Clone)]
 pub struct CreatedApiKey { pub id: i64, pub name: String, pub prefix: String, pub scopes: String, pub key: String }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMeta { pub expires_at: i64, pub user_id: i64, pub username: String, pub role: String, pub allowed_groups: String }
 
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct PanelUserRow { pub id: i64, pub username: String, pub role: String, pub allowed_groups: String, pub created_at: i64, pub last_login_at: i64 }
-
-#[derive(Debug, Clone)]
-pub struct PanelUserRecord { pub id: i64, pub username: String, pub password_hash: String, pub role: String, pub allowed_groups: String }
-
 #[derive(Debug, Clone, Default)]
 pub struct PanelUserInput { pub username: String, pub password_hash: Option<String>, pub role: String, pub allowed_groups: String }
 
 read_model! {
+    #[derive(Serialize)]
     DomainWatchRow from domain_watch (row) {
+        ORDERED: "ORDER BY id",
+        BY_ID: "WHERE id = ?1",
+    } {
         name: String,
         domain: String,
         port: u16 => row.next::<i64>()?.clamp(1, 65535) as u16,

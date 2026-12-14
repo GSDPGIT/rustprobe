@@ -111,32 +111,22 @@ fn clean_probe_settings(watch_targets: Option<&mut String>, probe_extra: Option<
         if normalized.len() >= agent_ws::MAX_SERVICES {
             return Some("单个节点最多配置 32 个服务监控目标");
         }
-        let ok = if let Some(unit) = item.strip_prefix("systemd:") {
-            !unit.is_empty()
-                && unit.len() <= 64
-                && unit
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
-        } else if let Some(proc_name) = item.strip_prefix("proc:") {
-            !proc_name.is_empty()
-                && proc_name.len() <= 64
-                && !proc_name.contains('/')
-                && !proc_name.contains('\\')
-        } else if let Some(port) = item.strip_prefix("port:") {
-            port.parse::<u16>().is_ok_and(|p| p > 0)
-        } else if let Some(svc) = item.strip_prefix("win_svc:") {
-            !svc.is_empty()
-                && svc.len() <= 64
-                && svc
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
-        } else {
-            false
+        let ok = match item.split_once(':') {
+            Some(("port", port)) => port.parse::<u16>().is_ok_and(|p| p > 0),
+            Some((kind, value)) if (1..=64).contains(&value.len()) => match kind {
+                "proc" => !value.contains(['/', '\\']),
+                "win_svc" | "systemd" => {
+                    let extra = if kind == "systemd" { b'@' } else { b' ' };
+                    value.bytes().all(|ch| ch == extra || ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+                }
+                _ => false,
+            },
+            _ => false,
         };
         if !ok {
             return Some("服务监控目标格式应为 systemd:<单元>、proc:<进程名>、port:<端口> 或 win_svc:<服务名>");
         }
-        normalized.push(item.to_owned());
+        normalized.push(item);
     }
     *targets = normalized.join(",");
     None
@@ -146,19 +136,18 @@ fn clean_manual_pins(patch: &mut NodePatch) -> Option<&'static str> {
     if patch.country_pin.as_mut().is_some_and(|cc| !normalize_code(cc, 2, true)) {
         return Some("国家要填两个字母的代码，留空则自动识别");
     }
-    for (slot, v6, error) in [
-        (&mut patch.ipv4_pin, false, "IPv4 要填一个 IPv4 地址，或者留空"),
-        (&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"),
-    ] {
-        let Some(pin) = slot else { continue };
-        trim(pin);
-        if pin.is_empty() { continue; }
-        match pin.parse::<IpAddr>() {
-            Ok(addr) if addr.is_ipv6() == v6 => *pin = addr.to_string(),
+    fn canonical(pin: &mut Option<String>, v6: bool, error: &'static str) -> Option<&'static str> {
+        let value = pin.as_mut()?;
+        trim(value);
+        match value.parse::<IpAddr>() {
+            Ok(addr) if addr.is_ipv6() == v6 => *value = addr.to_string(),
+            _ if value.is_empty() => (),
             _ => return Some(error),
         }
+        None
     }
-    None
+    canonical(&mut patch.ipv4_pin, false, "IPv4 要填一个 IPv4 地址，或者留空")
+        .or_else(|| canonical(&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"))
 }
 
 pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
@@ -389,6 +378,16 @@ enum PatchReply {
     Affected,
 }
 
+impl PatchReply {
+    fn success(self, count: usize) -> Response {
+        match self {
+            Self::Single => reply::ok(),
+            Self::Updated => Json(json!({ "updated": count })).into_response(),
+            Self::Affected => Json(json!({ "ok": true, "affected": count })).into_response(),
+        }
+    }
+}
+
 fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchReply) -> Response {
     if let Some(msg) = patch_error(&mut patch) {
         return bad(msg);
@@ -399,11 +398,7 @@ fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchRepl
                 agent_ws::push_node_config(app, ids);
             }
             invalidate_snapshot(app);
-            match format {
-                PatchReply::Single => reply::ok(),
-                PatchReply::Updated => Json(json!({ "updated": ids.len() })).into_response(),
-                PatchReply::Affected => Json(json!({ "ok": true, "affected": ids.len() })).into_response(),
-            }
+            format.success(ids.len())
         }
         Ok(false) if matches!(format, PatchReply::Single) => no_such_node(),
         Ok(false) => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
@@ -531,7 +526,7 @@ async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
     match deleted {
         Ok((ids, affected)) => {
             forget_nodes(&app, &ids);
-            Json(json!({ "ok": true, "affected": affected })).into_response()
+            PatchReply::Affected.success(affected)
         }
         Err(err) => fail(err),
     }
@@ -596,7 +591,7 @@ pub async fn batch_nodes_as(
     }
 
     match req.action.as_str() {
-        "delete" => return batch_delete_nodes(app, req.ids).await,
+        "delete" => batch_delete_nodes(app, req.ids).await,
         "bind_ping_tasks" | "unbind_ping_tasks" => {
             let bind = req.action == "bind_ping_tasks";
             if req.ids.len() > 256 {
@@ -607,22 +602,20 @@ pub async fn batch_nodes_as(
                 return bad("请选择 1 到 256 个探测任务");
             }
             let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&req.ids, &task_ids, bind)).await;
-            return match changes {
+            match changes {
                 Ok(affected) => {
                     agent_ws::push_ping_tasks(&app, None);
                     invalidate_snapshot(&app);
-                    Json(json!({ "ok": true, "affected": affected })).into_response()
+                    PatchReply::Affected.success(affected)
                 }
                 Err(err) => fail(err),
-            };
+            }
         }
-        "reprobe" => return batch_reprobe_nodes(app, req.ids).await,
-        _ => {}
-    }
-
-    match req.f.patch(&req.action) {
-        Ok(patch) => save_patch(&app, &req.ids, patch, PatchReply::Affected),
-        Err(message) => bad(message),
+        "reprobe" => batch_reprobe_nodes(app, req.ids).await,
+        _ => match req.f.patch(&req.action) {
+            Ok(patch) => save_patch(&app, &req.ids, patch, PatchReply::Affected),
+            Err(message) => bad(message),
+        },
     }
 }
 
@@ -633,6 +626,14 @@ pub struct Order {
 
 pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {
     reply::acknowledge(app.db.reorder_nodes(&order.ids).inspect(|_| invalidate_snapshot(&app)))
+}
+
+pub(super) fn node_lookup_error(app: &App, id: i64, missing: impl FnOnce() -> Response) -> Option<Response> {
+    match app.db.contains_node(id) {
+        Ok(true) => None,
+        Ok(false) => Some(missing()),
+        Err(error) => Some(fail(error)),
+    }
 }
 
 pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {

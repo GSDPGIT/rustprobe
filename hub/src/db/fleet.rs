@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, TimeZone};
 use tracing::{info, warn};
 
-use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, NODE_SELECT_COLS};
+use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
@@ -249,9 +249,14 @@ impl Db {
         Ok(ids)
     }
 
+    // Existence checks must not decode a full node or open its sealed fields.
+    pub(crate) fn contains_node(&self, id: i64) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM node WHERE id = ?1)";
+        Ok(self.conn().prepare_cached(sql)?.query_row([id], |row| row.get(0))?)
+    }
+
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        let sql = format!("SELECT {NODE_SELECT_COLS} FROM node ORDER BY sort, id");
-        read_rows(&self.conn(), &sql, [], |row| Ok(map_node_row(row, &self.keyring)))
+        read_rows(&self.conn(), Node::ORDERED, [], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
     /// The heartbeat only needs probe options, not the node token or host facts.
@@ -263,8 +268,7 @@ impl Db {
     }
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
-        let sql = format!("SELECT {NODE_SELECT_COLS} FROM node WHERE id = ?1");
-        read_optional(&self.conn(), &sql, [id], |row| Ok(map_node_row(row, &self.keyring)))
+        read_optional(&self.conn(), Node::BY_ID, [id], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
     pub fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
@@ -313,17 +317,16 @@ impl Db {
     pub fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
         let sealed = self.keyring.seal(key)?;
         let digest = if key.is_empty() { String::new() } else { sha256_hex(key) };
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        put_setting(&tx, "register_key", &sealed)?;
-        put_setting(&tx, "register_key_hash", &digest)?;
-        put_setting(&tx, "register_until", &until.to_string())?;
-        put_setting(&tx, "register_used", "0")?;
-        tx.commit()?;
-        let mut cache = self.settings.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert("register_key".to_owned(), key.to_owned());
-        cache.insert("register_until".to_owned(), until.to_string());
-        Ok(())
+        self.publish_settings(|tx, updates| {
+            let deadline = until.to_string();
+            put_setting(tx, "register_key", &sealed)?;
+            put_setting(tx, "register_key_hash", &digest)?;
+            put_setting(tx, "register_until", &deadline)?;
+            put_setting(tx, "register_used", "0")?;
+            updates.push(("register_key".into(), key.to_owned()));
+            updates.push(("register_until".into(), deadline));
+            Ok(())
+        })
     }
 
     pub fn register_node(&self, key: &str, node: &Node, token: &str) -> Result<Registration> {

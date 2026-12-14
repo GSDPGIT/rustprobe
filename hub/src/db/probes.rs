@@ -167,8 +167,7 @@ impl Db {
 
     // The certificate pass needs neither the other protocols nor assignments.
     pub(crate) fn certificate_checks(&self) -> Result<Vec<CertificateCheck>> {
-        let sql = format!("{} WHERE kind = 'http' ORDER BY sort, id", CertificateCheck::SELECT);
-        read_rows(&self.conn(), &sql, [], CertificateCheck::decode)
+        read_rows(&self.conn(), CertificateCheck::HTTP, [], CertificateCheck::decode)
     }
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {

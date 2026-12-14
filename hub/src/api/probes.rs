@@ -223,10 +223,8 @@ pub struct NodeProbes {
 }
 
 pub async fn reprobe_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    match app.db.node(id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return no_such_node(),
-        Err(err) => return fail(err),
+    if let Some(error) = super::nodes::node_lookup_error(&app, id, no_such_node) {
+        return error;
     }
     let agent_notified = agent_ws::push_reprobe(&app, &[id]) > 0;
     let rir = agent_ws::refresh_node_rir_country(&app, id).await;

@@ -24,13 +24,11 @@ impl Db {
     pub const MAX_WEBPUSH_SUBS_PER_SOURCE: i64 = 10;
 
     pub fn status_pages(&self) -> Result<Vec<StatusPageRow>> {
-        let sql = format!("{} ORDER BY id", StatusPageRow::SELECT);
-        read_rows(&self.reader(), &sql, [], StatusPageRow::decode)
+        read_rows(&self.reader(), StatusPageRow::ORDERED, [], StatusPageRow::decode)
     }
 
     pub fn status_page_by_slug(&self, slug: &str) -> Result<Option<StatusPageRow>> {
-        let sql = format!("{} WHERE slug = ?1", StatusPageRow::SELECT);
-        read_optional(&self.reader(), &sql, [slug], StatusPageRow::decode)
+        read_optional(&self.reader(), StatusPageRow::BY_SLUG, [slug], StatusPageRow::decode)
     }
 
     pub fn status_page_by_domain(&self, domain: &str) -> Result<Option<StatusPageRow>> {
@@ -38,8 +36,7 @@ impl Db {
         if domain.is_empty() {
             return Ok(None);
         }
-        let sql = format!("{} WHERE custom_domain = ?1 LIMIT 1", StatusPageRow::SELECT);
-        read_optional(&self.reader(), &sql, [domain], StatusPageRow::decode)
+        read_optional(&self.reader(), StatusPageRow::BY_DOMAIN, [domain], StatusPageRow::decode)
     }
 
     pub fn create_status_page(&self, input: &StatusPageInput) -> Result<i64> {
@@ -297,16 +294,13 @@ impl Db {
     }
 
     pub fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
-        let conn = self.reader();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, scope, endpoint, p256dh, auth, created_at
+        let sql = "SELECT id, scope, endpoint, p256dh, auth, created_at
              FROM webpush_subscription w WHERE scope = ?1
                AND (?1 <> 'admin' OR EXISTS (
                    SELECT 1 FROM session s WHERE s.token_hash = w.admin_session
                      AND s.role = 'admin' AND s.expires_at > ?2 AND s.source <> ''
-               )) ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![scope, Utc::now().timestamp()], |r| {
+               )) ORDER BY id";
+        read_rows(&self.reader(), sql, params![scope, Utc::now().timestamp()], |r| {
             let p256dh_enc: String = r.get(3)?;
             let auth_enc: String = r.get(4)?;
             Ok(WebPushSubRow {
@@ -317,8 +311,7 @@ impl Db {
                 auth: self.keyring.open(&auth_enc),
                 created_at: r.get(5)?,
             })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     pub fn upsert_webpush_sub(

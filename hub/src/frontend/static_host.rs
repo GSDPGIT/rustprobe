@@ -272,18 +272,13 @@ fn route_request(
         return render_service_worker();
     }
 
-    if query != Some("theme") {
-        if let Some((_, setting_key)) = ICON_MAP.iter().find(|(p, _)| *p == path) {
-            if let Some(Ok((mime, bytes))) = app
-                .db
-                .get(setting_key)
-                .filter(|v| !v.is_empty())
-                .as_deref()
-                .map(site_icon)
-            {
-                return icon_response(path, mime, bytes, if_none_match);
-            }
-        }
+    let custom_icon = || {
+        let (_, key) = ICON_MAP.iter().find(|(icon, _)| *icon == path)?;
+        let setting = app.db.get(key).filter(|value| !value.is_empty())?;
+        site_icon(&setting).ok()
+    };
+    if let Some((mime, bytes)) = (query != Some("theme")).then(custom_icon).flatten() {
+        return icon_response(path, mime, bytes, if_none_match);
     }
 
     if path == "admin" || path == "admin/" {
@@ -293,29 +288,12 @@ fn route_request(
         };
         return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Admin);
     }
+    let request = AssetRequest { headers: req_headers, known: if_none_match };
     if let Some(sub) = path.strip_prefix("admin/") {
-        let res = serve_embedded::<AdminBundle>(
-            sub,
-            "面板没有构建，在 web-admin/ 下运行 npm run build",
-            if_none_match,
-            packed::ADMIN,
-            req_headers,
-            rewrite,
-        );
-        return asset_headers(res, AssetPolicy::Admin);
+        return request.embedded::<AdminBundle>(sub, rewrite);
     }
 
-    let builtin = |requested: &str, rewrite: HtmlRewriter| {
-        let res = serve_embedded::<ThemeBundle>(
-            requested,
-            "默认主题没有构建，在 web-theme/ 下运行 npm run build",
-            if_none_match,
-            packed::THEME,
-            req_headers,
-            rewrite,
-        );
-        asset_headers(res, AssetPolicy::Public)
-    };
+    let builtin = |name: &str, transform: HtmlRewriter| request.embedded::<ThemeBundle>(name, transform);
     if (path == "s" || path.starts_with("s/")) && !path.contains('.') {
         return builtin("index.html", rewrite);
     }
@@ -327,7 +305,7 @@ fn route_request(
 
     let selected = app.db.get("theme").unwrap_or_default();
     external_theme_dist(&app.themes, &selected)
-        .and_then(|dir| serve_disk_theme(&dir, path, if_none_match, req_headers, rewrite))
+        .and_then(|dir| request.disk_theme(&dir, path, rewrite))
         .unwrap_or_else(|| builtin(path, rewrite))
 }
 
@@ -391,31 +369,75 @@ fn resolve_asset<T>(
     read(INDEX).map(|asset| (INDEX, asset))
 }
 
-fn serve_embedded<B: RustEmbed>(
-    requested: &str,
-    missing_msg: &str,
-    known: Option<&str>,
-    table: &[(&str, Body)],
-    req_headers: &HeaderMap,
-    rewrite: HtmlRewriter,
-) -> Response {
-    let path = asset_path(requested);
-    if let Some(res) = serve_precompressed(table, path, req_headers) {
-        return res;
+trait Bundle: RustEmbed {
+    const TABLE: &'static [(&'static str, Body)];
+    const MISSING: &'static str;
+    const POLICY: AssetPolicy;
+}
+
+impl Bundle for AdminBundle {
+    const TABLE: &'static [(&'static str, Body)] = packed::ADMIN;
+    const MISSING: &'static str = "面板没有构建，在 web-admin/ 下运行 npm run build";
+    const POLICY: AssetPolicy = AssetPolicy::Admin;
+}
+
+impl Bundle for ThemeBundle {
+    const TABLE: &'static [(&'static str, Body)] = packed::THEME;
+    const MISSING: &'static str = "默认主题没有构建，在 web-theme/ 下运行 npm run build";
+    const POLICY: AssetPolicy = AssetPolicy::Public;
+}
+
+struct AssetRequest<'a> {
+    headers: &'a HeaderMap,
+    known: Option<&'a str>,
+}
+
+impl AssetRequest<'_> {
+    fn embedded<B: Bundle>(&self, requested: &str, rewrite: HtmlRewriter) -> Response {
+        let path = asset_path(requested);
+        let response = serve_precompressed(B::TABLE, path, self.headers).unwrap_or_else(|| {
+            match resolve_asset(path, false, B::get) {
+                Some((name, file)) => {
+                    let body = match name {
+                        INDEX => Bytes::from(rewrite(file.data.into_owned())),
+                        _ => embedded_bytes(file.data),
+                    };
+                    build_file_response(name, body, self.known)
+                }
+                None if is_hashed_asset(path) => answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}")),
+                None => answer(StatusCode::NOT_FOUND, B::MISSING),
+            }
+        });
+        asset_headers(response, B::POLICY)
     }
-    let Some((path, file)) = resolve_asset(path, false, B::get) else {
-        return if is_hashed_asset(path) {
-            answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}"))
+
+    fn disk_theme(&self, dist: &ThemeDir, requested: &str, rewrite: HtmlRewriter) -> Option<Response> {
+        let path = asset_path(requested);
+        if is_hashed_asset(path) && !path.ends_with(".gz") {
+            // A sidecar never stands in for a missing or out-of-root original.
+            let raw = dist.file(path)?;
+            let sidecar = dist.file(&format!("{path}.gz"));
+            let gzip = sidecar.as_ref()
+                .filter(|_| crate::api::accepts(self.headers, "gzip"))
+                .and_then(|file| std::fs::read(file).ok());
+            let res = match gzip {
+                Some(data) => negotiated_response(path, data, Some("gzip")),
+                None if sidecar.is_some() => negotiated_response(path, std::fs::read(raw).ok()?, None),
+                None => build_file_response(path, std::fs::read(raw).ok()?, self.known),
+            };
+            return Some(asset_headers(res, AssetPolicy::Sandbox { document: false }));
+        }
+
+        let (path, raw) = resolve_asset(path, true, |key| dist.read(key))?;
+        let document = is_html_doc(path);
+        let body = if document {
+            let html = if path == INDEX { rewrite(raw) } else { raw };
+            insert_after_head_tag(html, SANDBOX_SHIM, true)
         } else {
-            answer(StatusCode::NOT_FOUND, missing_msg)
+            raw
         };
-    };
-    let body = if path == INDEX {
-        Bytes::from(rewrite(file.data.into_owned()))
-    } else {
-        embedded_bytes(file.data)
-    };
-    build_file_response(path, body, known)
+        Some(asset_headers(build_file_response(path, body, self.known), AssetPolicy::Sandbox { document }))
+    }
 }
 
 fn serve_precompressed(
@@ -450,40 +472,6 @@ fn negotiated_response(path: &str, payload: impl Into<Bytes>, encoding: Option<&
     }
     hdrs.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     res
-}
-
-fn serve_disk_theme(
-    dist: &ThemeDir,
-    requested: &str,
-    known: Option<&str>,
-    req_headers: &HeaderMap,
-    rewrite: HtmlRewriter,
-) -> Option<Response> {
-    let path = asset_path(requested);
-    if is_hashed_asset(path) && !path.ends_with(".gz") {
-        // A sidecar never stands in for a missing or out-of-root original.
-        let raw = dist.file(path)?;
-        let sidecar = dist.file(&format!("{path}.gz"));
-        let gzip = sidecar.as_ref()
-            .filter(|_| crate::api::accepts(req_headers, "gzip"))
-            .and_then(|file| std::fs::read(file).ok());
-        let res = match gzip {
-            Some(data) => negotiated_response(path, data, Some("gzip")),
-            None if sidecar.is_some() => negotiated_response(path, std::fs::read(raw).ok()?, None),
-            None => build_file_response(path, std::fs::read(raw).ok()?, known),
-        };
-        return Some(asset_headers(res, AssetPolicy::Sandbox { document: false }));
-    }
-
-    let (path, raw) = resolve_asset(path, true, |key| dist.read(key))?;
-    let document = is_html_doc(path);
-    let body = if document {
-        let html = if path == INDEX { rewrite(raw) } else { raw };
-        insert_after_head_tag(html, SANDBOX_SHIM, true)
-    } else {
-        raw
-    };
-    Some(asset_headers(build_file_response(path, body, known), AssetPolicy::Sandbox { document }))
 }
 
 fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
