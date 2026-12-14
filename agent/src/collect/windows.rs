@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 use super::windows_ext::{collect_in_background, WindowsResources};
 use super::{
-    cpu_percent, pick, CpuSample, DiskMount, Capacities, Facts, Ifaces, Storage, Metrics, NetRateTracker,
-    MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
+    cpu_percent, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    Ifaces, Metrics, Storage,
 };
 
 /// Win32 `DRIVE_FIXED` constant (`winbase.h`).
@@ -45,11 +45,7 @@ const IF_OPER_STATUS_UP: i32 = 1;
 const FILTER_INTERFACE_BIT: u8 = 0x02;
 
 pub struct Collector {
-    ifaces: Ifaces,
-    raw_boot_id: String,
-    host: Facts,
-    prev_cpu: Option<CpuSample>,
-    net_tracker: NetRateTracker,
+    host: Host<CpuSample>,
     resources: Arc<Mutex<WindowsResources>>,
 }
 
@@ -61,18 +57,15 @@ impl Collector {
         let virt = detect_windows_virt();
         let raw_boot_id = compute_boot_id();
 
+        let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
         Self {
-            ifaces,
-            raw_boot_id,
-            host: Facts::host(os, kernel, virt, cpu_name, cpu_cores),
-            prev_cpu: None,
-            net_tracker: NetRateTracker::default(),
+            host: Host::new(ifaces, raw_boot_id, identity),
             resources: collect_in_background(),
         }
     }
 
     pub fn counted_ifaces(&self) -> Vec<String> {
-        query_net_interfaces(&self.ifaces).unwrap_or_default().into_iter().map(|(name, _, _)| name).collect()
+        query_net_interfaces(&self.host.ifaces).unwrap_or_default().into_iter().map(|(name, _, _)| name).collect()
     }
 
     pub fn capacities(&self) -> Capacities {
@@ -88,12 +81,12 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.current(windows_addresses(), windows_hostname())
+        self.host.identity.current(windows_addresses(), windows_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
-        let cpu = cpu_percent(&mut self.prev_cpu, read_system_times());
+        let cpu = cpu_percent(&mut self.host.cpu, read_system_times());
         let (mem_total, mem_used, mem_cached, swap_total, swap_used, procs) = memory_and_procs();
         let resources = self.resources.lock().map(|r| r.clone()).unwrap_or_default();
         let storage = Storage {
@@ -102,8 +95,8 @@ impl Collector {
             disks: resources.disks.unwrap_or_default(),
         };
 
-        let iface_rows = query_net_interfaces(&self.ifaces);
-        let network = self.net_tracker.report(&self.raw_boot_id, iface_rows.as_deref(), now);
+        let iface_rows = query_net_interfaces(&self.host.ifaces);
+        let network = self.host.links(iface_rows.as_deref(), now);
         let sockets = socket_counts();
         // `GetTickCount64` returns milliseconds since boot; clamp at 1s once booted.
         let uptime = (unsafe { GetTickCount64() } / 1000).max(1);
@@ -116,7 +109,7 @@ impl Collector {
             temp,
             gpus,
             smart,
-            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
+            ..self.host.frame(storage, network, sockets)
         }
     }
 }
@@ -179,9 +172,7 @@ pub(super) fn scan_fixed_drives() -> (u64, u64, Vec<DiskMount>) {
     if mask == 0 {
         return (0, 0, Vec::new());
     }
-    let mut disk_total = 0u64;
-    let mut disk_used = 0u64;
-    let mut disks = Vec::new();
+    let mut volumes = DiskInventory::default();
 
     for bit in 0..26u32 {
         if (mask & (1u32 << bit)) == 0 {
@@ -204,16 +195,11 @@ pub(super) fn scan_fixed_drives() -> (u64, u64, Vec<DiskMount>) {
             continue;
         }
         let used = total.saturating_sub(total_free);
-        disk_total = disk_total.saturating_add(total);
-        disk_used = disk_used.saturating_add(used);
-
-        if total > MIN_DISK_MOUNT_BYTES && disks.len() < MAX_DISK_MOUNTS {
-            let fs = volume_filesystem(&root_w).unwrap_or_else(|| "NTFS".into());
-            disks.push(DiskMount { mount: format!("{letter}:\\"), fs, total, used });
-        }
+        volumes.record(format!("{letter}:\\"), total, used, || {
+            volume_filesystem(&root_w).unwrap_or_else(|| "NTFS".into())
+        });
     }
-
-    (disk_total, disk_used, disks)
+    volumes.finish()
 }
 
 fn volume_filesystem(root_w: &[u16; 4]) -> Option<String> {
@@ -375,19 +361,14 @@ fn socket_counts() -> (u32, u32) {
 
 fn windows_addresses() -> (String, String) {
     let all = if_addrs::get_if_addrs().unwrap_or_default();
-    let usable = |ip: IpAddr| match ip {
-        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
-        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
-    };
-
-    let mut primary: Vec<IpAddr> = Vec::new();
-    let mut fallback: Vec<IpAddr> = Vec::new();
+    let mut primary = Addresses::default();
+    let mut fallback = Addresses::default();
     for iface in all {
         if !iface.is_oper_up() || iface.is_loopback() {
             continue;
         }
         let ip = iface.ip();
-        if !usable(ip) {
+        if ip.is_loopback() || link_local(ip) {
             continue;
         }
         let lower = iface.name.to_ascii_lowercase();
@@ -395,7 +376,7 @@ fn windows_addresses() -> (String, String) {
         if is_docker_bridge {
             continue;
         }
-        fallback.push(ip);
+        fallback.consider(ip, &[]);
         let is_virtual = [
             "vethernet",
             "wsl",
@@ -412,15 +393,11 @@ fn windows_addresses() -> (String, String) {
         .iter()
         .any(|p| lower.contains(p));
         if !is_virtual && super::lends_address(&lower, ip) {
-            primary.push(ip);
+            primary.consider(ip, &[]);
         }
     }
 
-    if !primary.is_empty() {
-        pick(&primary, &[])
-    } else {
-        pick(&fallback, &[])
-    }
+    primary.or_else(fallback).finish()
 }
 
 fn windows_hostname() -> String {

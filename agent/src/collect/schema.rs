@@ -36,11 +36,11 @@ pub struct Facts {
     pub hostname: String,
     pub os: String,
     pub kernel: String,
-    pub arch: String,
+    pub arch: &'static str,
     pub virt: String,
     pub cpu_name: String,
     pub cpu_cores: u32,
-    pub agent_version: String,
+    pub agent_version: &'static str,
     pub ipv4: String,
     pub ipv6: String,
 }
@@ -53,8 +53,8 @@ impl Facts {
             virt,
             cpu_name,
             cpu_cores,
-            arch: std::env::consts::ARCH.into(),
-            agent_version: env!("CARGO_PKG_VERSION").into(),
+            arch: std::env::consts::ARCH,
+            agent_version: env!("CARGO_PKG_VERSION"),
             ..Self::default()
         }
     }

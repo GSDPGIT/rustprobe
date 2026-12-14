@@ -107,21 +107,41 @@ pub(in crate::collect) fn lends_address(iface: &str, addr: IpAddr) -> bool {
     iface.starts_with("wg") && addr.is_ipv6() && is_public(addr)
 }
 
-pub(in crate::collect) fn pick(candidates: &[IpAddr], transient_v6: &[Ipv6Addr]) -> (String, String) {
-    let priority = |candidate: &IpAddr| {
-        let temporary = matches!(candidate, IpAddr::V6(ip) if transient_v6.contains(ip));
-        (!is_public(*candidate), temporary)
-    };
-    let mut best = [None, None];
-    for address in candidates {
-        let slot = &mut best[usize::from(address.is_ipv6())];
-        let score = priority(address);
-        if slot.is_none_or(|(current, _)| score < current) {
-            *slot = Some((score, address));
+pub(super) fn link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+type RankedAddress = ((bool, bool), IpAddr);
+
+// First address wins ties. Each platform feeds its own eligible candidates;
+// temporary v6 is a secondary sort key, not a reason to prefer private v4.
+#[derive(Default)]
+pub(super) struct Addresses {
+    best: [Option<RankedAddress>; 2],
+}
+
+impl Addresses {
+    pub(super) fn consider(&mut self, ip: IpAddr, transient: &[Ipv6Addr]) {
+        let temporary = matches!(ip, IpAddr::V6(v6) if transient.contains(&v6));
+        let rank = (!is_public(ip), temporary);
+        let slot = &mut self.best[usize::from(ip.is_ipv6())];
+        if slot.is_none_or(|(score, _)| rank < score) {
+            *slot = Some((rank, ip));
         }
     }
-    let [ipv4, ipv6] = best.map(|item| item.map_or_else(String::new, |(_, ip)| ip.to_string()));
-    (ipv4, ipv6)
+
+    pub(super) fn finish(self) -> (String, String) {
+        let [v4, v6] = self.best.map(|entry| entry.map_or_else(String::new, |(_, ip)| ip.to_string()));
+        (v4, v6)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn or_else(self, fallback: Self) -> Self {
+        if self.best == [None, None] { fallback } else { self }
+    }
 }
 
 pub(in crate::collect) fn epoch<'a>(

@@ -5,14 +5,13 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::net::IpAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 use super::macos_ext::{collect_in_background, MacExtCollector};
 use super::{
-    cpu_percent, lends_address, pick, CpuSample, DiskMount, Capacities, Facts, Ifaces, Storage, Metrics,
-    NetRateTracker, MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES,
+    cpu_percent, lends_address, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    Ifaces, Metrics, Storage,
 };
 
 /// Virtual / pseudo interface prefixes skipped on Darwin & FreeBSD when `--iface` is unset.
@@ -59,13 +58,9 @@ const BSD_SKIP_FSTYPES: &[&str] = &[
 ];
 
 pub struct Collector {
-    ifaces: Ifaces,
-    raw_boot_id: String,
+    host: Host<CpuSample>,
     boot_sec: u64,
-    host: Facts,
     page_size: u64,
-    prev_cpu: Option<CpuSample>,
-    net_tracker: NetRateTracker,
     /// Cached Mach host port so `mach_host_self()` is acquired once instead of leaking send rights.
     #[cfg(target_os = "macos")]
     #[allow(deprecated)]
@@ -89,14 +84,11 @@ impl Collector {
         #[allow(deprecated)]
         let mach_host = unsafe { libc::mach_host_self() };
 
+        let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
         Self {
-            ifaces,
-            raw_boot_id,
+            host: Host::new(ifaces, raw_boot_id, identity),
             boot_sec,
-            host: Facts::host(os, kernel, virt, cpu_name, cpu_cores),
             page_size,
-            prev_cpu: None,
-            net_tracker: NetRateTracker::default(),
             #[cfg(target_os = "macos")]
             mach_host,
             #[cfg(target_os = "macos")]
@@ -107,7 +99,7 @@ impl Collector {
     }
 
     pub fn counted_ifaces(&self) -> Vec<String> {
-        raw_link_counters(&self.ifaces).into_iter().map(|(name, _, _)| name).collect()
+        raw_link_counters(&self.host.ifaces).into_iter().map(|(name, _, _)| name).collect()
     }
 
     pub fn capacities(&self) -> Capacities {
@@ -123,7 +115,7 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.current(bsd_addresses(), bsd_hostname())
+        self.host.identity.current(bsd_addresses(), bsd_hostname())
     }
 
     pub fn collect(&mut self) -> Metrics {
@@ -132,12 +124,12 @@ impl Collector {
         let ticks = read_cpu_ticks(self.mach_host);
         #[cfg(target_os = "freebsd")]
         let ticks = read_cpu_ticks();
-        let cpu = cpu_percent(&mut self.prev_cpu, ticks);
+        let cpu = cpu_percent(&mut self.host.cpu, ticks);
         let load = read_loadavg();
         let storage = self.storage();
 
         let iface_rows = self.monotonic_link_counters();
-        let network = self.net_tracker.report(&self.raw_boot_id, Some(&iface_rows), now);
+        let network = self.host.links(Some(&iface_rows), now);
         let sockets = bsd_socket_counts();
         let procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -156,34 +148,31 @@ impl Collector {
             temp,
             gpus,
             smart,
-            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
+            ..self.host.frame(storage, network, sockets)
         }
     }
 
     #[cfg(target_os = "macos")]
     fn monotonic_link_counters(&mut self) -> Vec<(String, u64, u64)> {
-        let raw = raw_link_counters(&self.ifaces);
-        let mut out = Vec::with_capacity(raw.len());
-        for (name, rx64, tx64) in raw {
-            let (rx32, tx32) = (rx64 as u32, tx64 as u32);
-            let entry = self
-                .wrap_counters
-                .entry(name.clone())
-                .or_insert((rx32, tx32, u64::from(rx32), u64::from(tx32)));
-            let drx = rx32.wrapping_sub(entry.0);
-            let dtx = tx32.wrapping_sub(entry.1);
-            entry.0 = rx32;
-            entry.1 = tx32;
-            entry.2 = entry.2.saturating_add(u64::from(drx));
-            entry.3 = entry.3.saturating_add(u64::from(dtx));
-            out.push((name, entry.2, entry.3));
+        let mut rows = raw_link_counters(&self.host.ifaces);
+        for (name, rx, tx) in &mut rows {
+            let (rx32, tx32) = (*rx as u32, *tx as u32);
+            if let Some(prev) = self.wrap_counters.get_mut(name) {
+                prev.2 = prev.2.saturating_add(u64::from(rx32.wrapping_sub(prev.0)));
+                prev.3 = prev.3.saturating_add(u64::from(tx32.wrapping_sub(prev.1)));
+                (prev.0, prev.1) = (rx32, tx32);
+                (*rx, *tx) = (prev.2, prev.3);
+            } else {
+                (*rx, *tx) = (u64::from(rx32), u64::from(tx32));
+                self.wrap_counters.insert(name.clone(), (rx32, tx32, *rx, *tx));
+            }
         }
-        out
+        rows
     }
 
     #[cfg(target_os = "freebsd")]
     fn monotonic_link_counters(&mut self) -> Vec<(String, u64, u64)> {
-        raw_link_counters(&self.ifaces)
+        raw_link_counters(&self.host.ifaces)
     }
 }
 
@@ -547,9 +536,7 @@ fn scan_bsd_mounts() -> (u64, u64, Vec<DiskMount>) {
     let slice = unsafe { std::slice::from_raw_parts(mntbuf, count as usize) };
 
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut disk_total = 0u64;
-    let mut disk_used = 0u64;
-    let mut disks = Vec::new();
+    let mut volumes = DiskInventory::default();
 
     for st in slice {
         let (total, used, is_local) = statfs_bytes(st);
@@ -583,16 +570,9 @@ fn scan_bsd_mounts() -> (u64, u64, Vec<DiskMount>) {
             continue;
         }
 
-        disk_total = disk_total.saturating_add(total);
-        disk_used = disk_used.saturating_add(used);
-        if total > MIN_DISK_MOUNT_BYTES {
-            disks.push(DiskMount { mount, fs: fstype, total, used });
-        }
+        volumes.record(mount, total, used, || fstype);
     }
-
-    disks.sort_by(|a, b| a.mount.cmp(&b.mount));
-    disks.truncate(MAX_DISK_MOUNTS);
-    (disk_total, disk_used, disks)
+    volumes.finish()
 }
 
 fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
@@ -645,25 +625,17 @@ fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
 }
 
 fn bsd_addresses() -> (String, String) {
-    let held: Vec<IpAddr> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| {
-            if !i.is_oper_up() || i.is_loopback() {
-                return false;
+    let mut chosen = Addresses::default();
+    for device in if_addrs::get_if_addrs().unwrap_or_default() {
+        if device.is_oper_up() && !device.is_loopback() {
+            let ip = device.ip();
+            let excluded = BSD_SKIP_IFACES.iter().any(|p| device.name.starts_with(p));
+            if !link_local(ip) && !excluded && lends_address(&device.name, ip) {
+                chosen.consider(ip, &[]);
             }
-            let ip = i.ip();
-            let link_local = match ip {
-                IpAddr::V4(v4) => v4.is_link_local(),
-                IpAddr::V6(v6) => v6.is_unicast_link_local(),
-            };
-            !link_local
-                && !BSD_SKIP_IFACES.iter().any(|p| i.name.starts_with(p))
-                && lends_address(&i.name, ip)
-        })
-        .map(|i| i.ip())
-        .collect();
-    pick(&held, &[])
+        }
+    }
+    chosen.finish()
 }
 
 fn bsd_socket_counts() -> (u32, u32) {

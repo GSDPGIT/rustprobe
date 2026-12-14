@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use super::super::{hw_parsers, is_public, lends_address, pick};
+use super::super::{hw_parsers, is_public, lends_address, link_local, Addresses};
 use super::arm_cpus::decode_arm_cpu;
 use super::mounts::iter_mount_entries;
 
@@ -255,21 +255,18 @@ pub(super) fn collect_host_addresses() -> (String, String) {
     let inet6 = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
     let transient = parse_transient_v6(&inet6);
     let sys_net = Path::new(SYS_NET);
-    let addrs: Vec<IpAddr> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|iface| is_reportable_addr(sys_net, &iface.name, iface.ip(), iface.is_oper_up()))
-        .map(|iface| iface.ip())
-        .collect();
-    pick(&addrs, &transient)
+    let mut result = Addresses::default();
+    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+        let ip = iface.ip();
+        if is_reportable_addr(sys_net, &iface.name, ip, iface.is_oper_up()) {
+            result.consider(ip, &transient);
+        }
+    }
+    result.finish()
 }
 
 pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr, is_up: bool) -> bool {
-    let is_ll = match addr {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    };
-    is_up && !is_ll && lends_address(iface, addr) && !is_virtual_addr_link(sys_net, iface, addr)
+    is_up && !link_local(addr) && lends_address(iface, addr) && !is_virtual_addr_link(sys_net, iface, addr)
 }
 
 fn is_virtual_addr_link(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {
@@ -400,79 +397,45 @@ pub(super) fn is_physical_disk(
 }
 
 pub(super) fn scan_temp_sensors(sys_thermal: &Path, sys_hwmon: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (mut primary, mut secondary) = (Vec::new(), Vec::new());
+    let (mut primary, mut fallback) = (Vec::new(), Vec::new());
     let mut scratch = [0u8; 64];
-
-    if let Ok(zones) = fs::read_dir(sys_thermal) {
-        for entry in zones.flatten() {
-            if !entry.file_name().as_encoded_bytes().starts_with(b"thermal_zone") {
+    for (root, prefix, label) in [(sys_thermal, "thermal_zone", "type"), (sys_hwmon, "hwmon", "name")] {
+        let thermal = label == "type";
+        let Ok(entries) = fs::read_dir(root) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()) {
                 continue;
             }
             let dir = entry.path();
-            let temp_file = dir.join("temp");
-            if !temp_file.exists() {
-                continue;
-            }
-            let Some(raw_kind) = read_small_str(dir.join("type"), &mut scratch) else { continue };
-            let kind = raw_kind.trim().to_ascii_lowercase();
-            if is_cpu_thermal_zone(&kind) {
-                primary.push(temp_file);
-            } else if kind == "acpitz" {
-                secondary.push(temp_file);
-            }
-        }
-    }
-
-    if let Ok(hwmons) = fs::read_dir(sys_hwmon) {
-        for entry in hwmons.flatten() {
-            if !entry.file_name().as_encoded_bytes().starts_with(b"hwmon") {
-                continue;
-            }
-            let dir = entry.path();
-            let Some(raw_name) = read_small_str(dir.join("name"), &mut scratch) else { continue };
-            let driver = raw_name.trim().to_ascii_lowercase();
-            let dest = if is_cpu_hwmon(&driver) {
-                &mut primary
-            } else if driver == "acpitz" {
-                &mut secondary
+            let Some(raw) = read_small_str(dir.join(label), &mut scratch) else { continue };
+            let name = raw.trim().to_ascii_lowercase();
+            let cpu = if thermal {
+                ["cpu", "pkg", "soc"].into_iter().any(|part| name.contains(part))
             } else {
-                continue;
+                ["coretemp", "k10temp", "zenpower", "zenergy", "cpu_thermal", "cpu-thermal", "soc_thermal", "soc-thermal"]
+                    .contains(&name.as_str())
             };
-            if let Ok(files) = fs::read_dir(&dir) {
-                for f in files.flatten() {
-                    let os_name = f.file_name();
-                    let raw = os_name.as_encoded_bytes();
-                    if raw.starts_with(b"temp") && raw.ends_with(b"_input") {
-                        dest.push(f.path());
-                    }
+            let target = match (cpu, name.as_str()) {
+                (true, _) => &mut primary,
+                (_, "acpitz") => &mut fallback,
+                _ => continue,
+            };
+            if thermal {
+                let input = dir.join("temp");
+                if input.exists() {
+                    target.push(input);
                 }
+            } else if let Ok(files) = fs::read_dir(dir) {
+                let sensors = files.flatten().filter(|entry| {
+                    let file = entry.file_name();
+                    let bytes = file.as_encoded_bytes();
+                    bytes.starts_with(b"temp") && bytes.ends_with(b"_input")
+                });
+                target.extend(sensors.map(|entry| entry.path()));
             }
         }
     }
-    (primary, secondary)
-}
-
-fn is_cpu_thermal_zone(kind: &str) -> bool {
-    matches!(
-        kind,
-        "x86_pkg_temp" | "cpu-thermal" | "cpu_thermal" | "soc_thermal" | "soc-thermal" | "tcpu"
-    ) || kind.contains("cpu")
-        || kind.contains("pkg")
-        || kind.contains("soc")
-}
-
-fn is_cpu_hwmon(driver: &str) -> bool {
-    matches!(
-        driver,
-        "coretemp"
-            | "k10temp"
-            | "zenpower"
-            | "zenergy"
-            | "cpu_thermal"
-            | "cpu-thermal"
-            | "soc_thermal"
-            | "soc-thermal"
-    )
+    (primary, fallback)
 }
 
 pub(super) fn sample_temperature(primary: &[PathBuf], secondary: &[PathBuf]) -> Option<f32> {
@@ -497,31 +460,24 @@ pub(super) fn parse_oom_kills(vmstat: &str) -> Option<u64> {
     vmstat.lines().find_map(|row| row.strip_prefix("oom_kill ")?.trim().parse::<u64>().ok())
 }
 
-fn sockstat_field(content: &str, proto: &str, field: &str) -> Option<u32> {
-    content.lines().find_map(|row| {
-        let mut tokens = row.strip_prefix(proto)?.split_ascii_whitespace();
-        while let Some(key) = tokens.next() {
-            if key == field {
-                return tokens.next()?.parse::<u32>().ok();
+pub(super) fn parse_sockstat(v4: &str, v6: Option<&str>) -> Option<(u32, u32)> {
+    // One pass per family. Keep the first valid count for each protocol.
+    let read = |input: &str, labels: [&str; 3]| {
+        let mut counts = [None; 3];
+        for line in input.lines() {
+            let Some((key, fields)) = line.split_once(':') else { continue };
+            let Some(index) = labels.iter().position(|&label| key == label) else { continue };
+            if counts[index].is_none() {
+                let mut words = fields.split_ascii_whitespace().skip_while(|&w| w != "inuse");
+                counts[index] = words.nth(1).and_then(|n| n.parse::<u32>().ok());
             }
         }
-        None
-    })
-}
-
-pub(super) fn parse_sockstat(v4: &str, v6: Option<&str>) -> Option<(u32, u32)> {
-    let tcp4 = sockstat_field(v4, "TCP:", "inuse")?;
-    let udp4 = sockstat_field(v4, "UDP:", "inuse")
-        .unwrap_or(0)
-        .saturating_add(sockstat_field(v4, "UDPLITE:", "inuse").unwrap_or(0));
-    let (tcp6, udp6) = v6.map_or((0, 0), |text| {
-        let t6 = sockstat_field(text, "TCP6:", "inuse").unwrap_or(0);
-        let u6 = sockstat_field(text, "UDP6:", "inuse")
-            .unwrap_or(0)
-            .saturating_add(sockstat_field(text, "UDPLITE6:", "inuse").unwrap_or(0));
-        (t6, u6)
-    });
-    Some((tcp4.saturating_add(tcp6), udp4.saturating_add(udp6)))
+        let [tcp, udp, lite] = counts;
+        (tcp, udp.unwrap_or_default().saturating_add(lite.unwrap_or_default()))
+    };
+    let (tcp, udp) = read(v4, ["TCP", "UDP", "UDPLITE"]);
+    let (tcp6, udp6) = read(v6.unwrap_or_default(), ["TCP6", "UDP6", "UDPLITE6"]);
+    Some((tcp?.saturating_add(tcp6.unwrap_or_default()), udp.saturating_add(udp6)))
 }
 
 pub(super) fn read_socket_totals() -> (u32, u32) {
@@ -596,14 +552,10 @@ pub(super) fn count_running_procs() -> u32 {
         return 0;
     };
     let Ok(iter) = Dir::read_from(&fd) else { return 0 };
-    let mut count = 0u32;
-    for entry in iter.flatten() {
-        let name = entry.file_name().to_bytes();
-        if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
-            count = count.saturating_add(1);
-        }
-    }
-    count
+    iter.flatten().filter(|entry| {
+        let bytes = entry.file_name().to_bytes();
+        !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+    }).fold(0u32, |n, _| n.saturating_add(1))
 }
 
 pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {

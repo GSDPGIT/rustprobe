@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use super::super::{DiskMount, MAX_DISK_MOUNTS, MIN_DISK_MOUNT_BYTES};
+use super::super::{DiskInventory, DiskMount};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VolumeStat {
@@ -205,25 +205,7 @@ pub(super) fn scan_disks_with(
     let mut seen_btrfs_ids: HashSet<u64> = HashSet::new();
     let mut seen_zfs_sets: HashSet<&str> = HashSet::new();
     let mut zfs_acc: Vec<ZfsPoolAcc> = Vec::new();
-    let mut sum_total = 0u64;
-    let mut sum_used = 0u64;
-    let mut breakdown: Vec<DiskMount> = Vec::new();
-
-    fn push_volume(
-        sum_total: &mut u64,
-        sum_used: &mut u64,
-        breakdown: &mut Vec<DiskMount>,
-        mount: String,
-        fs: &str,
-        total: u64,
-        used: u64,
-    ) {
-        *sum_total = sum_total.saturating_add(total);
-        *sum_used = sum_used.saturating_add(used);
-        if total > MIN_DISK_MOUNT_BYTES {
-            breakdown.push(DiskMount { mount, fs: fs.to_string(), total, used });
-        }
-    }
+    let mut volumes = DiskInventory::default();
 
     for (idx, &(dev, raw_mp, fs)) in entries.iter().enumerate() {
         if topmost.get(raw_mp) != Some(&idx) || !is_eligible_mount(dev, fs) {
@@ -262,40 +244,23 @@ pub(super) fn scan_disks_with(
             continue;
         }
         seen_devs.insert(dev_key.to_string());
-        push_volume(&mut sum_total, &mut sum_used, &mut breakdown, mount, fs, vol.total, vol.used);
+        volumes.record(mount, vol.total, vol.used, || fs.to_owned());
     }
 
     for pool in zfs_acc {
-        push_volume(
-            &mut sum_total,
-            &mut sum_used,
-            &mut breakdown,
-            pool.shortest_mount,
-            "zfs",
-            pool.used.saturating_add(pool.max_avail),
-            pool.used,
-        );
+        let total = pool.used.saturating_add(pool.max_avail);
+        volumes.record(pool.shortest_mount, total, pool.used, || "zfs".into());
     }
 
-    if seen_devs.is_empty() && sum_total == 0 {
-        if let Some(ov_fs) = overlay_root_fstype(&entries, &topmost) {
-            if let Some(vol) = stat_volume("/") {
-                push_volume(
-                    &mut sum_total,
-                    &mut sum_used,
-                    &mut breakdown,
-                    "/".to_string(),
-                    ov_fs,
-                    vol.total,
-                    vol.used,
-                );
+    if seen_devs.is_empty() && volumes.total == 0 {
+        if let Some(fs) = overlay_root_fstype(&entries, &topmost) {
+            if let Some(root) = stat_volume("/") {
+                volumes.record("/".into(), root.total, root.used, || fs.to_owned());
             }
         }
     }
 
-    breakdown.sort_by(|a, b| a.mount.cmp(&b.mount));
-    breakdown.truncate(MAX_DISK_MOUNTS);
-    (sum_total, sum_used, breakdown)
+    volumes.finish()
 }
 
 #[cfg(test)]

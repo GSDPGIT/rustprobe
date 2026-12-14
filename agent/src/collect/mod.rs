@@ -37,7 +37,7 @@ pub use schema::{
     ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
-use network::{lends_address, pick, NetRateTracker};
+use network::{lends_address, link_local, Addresses, NetRateTracker};
 #[cfg(test)]
 use network::epoch;
 #[cfg(target_os = "linux")]
@@ -62,6 +62,37 @@ pub struct Capacities {
     pub disk_total: u64,
 }
 
+// Every eligible mount contributes to the totals. Keep the same stable
+// lexical prefix as sort + truncate, without retaining the entire table.
+#[derive(Default)]
+struct DiskInventory {
+    total: u64,
+    used: u64,
+    visible: Vec<DiskMount>,
+}
+
+impl DiskInventory {
+    fn record(&mut self, mount: String, total: u64, used: u64, filesystem: impl FnOnce() -> String) {
+        self.total = self.total.saturating_add(total);
+        self.used = self.used.saturating_add(used);
+        if total <= MIN_DISK_MOUNT_BYTES {
+            return;
+        }
+        let index = self.visible.partition_point(|disk| disk.mount <= mount);
+        if index < MAX_DISK_MOUNTS {
+            if self.visible.len() == MAX_DISK_MOUNTS {
+                self.visible.pop();
+            }
+            let disk = DiskMount { mount, fs: filesystem(), total, used };
+            self.visible.insert(index, disk);
+        }
+    }
+
+    fn finish(self) -> (u64, u64, Vec<DiskMount>) {
+        (self.total, self.used, self.visible)
+    }
+}
+
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
@@ -75,21 +106,41 @@ impl Storage {
     }
 }
 
-impl Metrics {
-    /// Use the native samplers' tuple order. Collectors fill platform-specific
-    /// fields on top; unsupported probes stay absent on the wire.
-    fn from_host(
-        ifaces: &Ifaces,
+// Keep the CPU baseline, network epoch and immutable host identity together.
+// Linux and the other drivers differ only in the native CPU counter type.
+struct Host<C> {
+    ifaces: Ifaces,
+    identity: Facts,
+    boot: String,
+    network: NetRateTracker,
+    cpu: Option<C>,
+}
+
+impl<C> Host<C> {
+    fn new(ifaces: Ifaces, boot: String, identity: Facts) -> Self {
+        Self { ifaces, identity, boot, network: NetRateTracker::default(), cpu: None }
+    }
+
+    fn links<N: AsRef<str>>(
+        &mut self,
+        rows: Option<&[(N, u64, u64)]>,
+        at: std::time::Instant,
+    ) -> (String, u64, u64, u64, u64) {
+        self.network.report(&self.boot, rows, at)
+    }
+
+    fn frame(
+        &self,
         storage: Storage,
         (boot_id, net_rx_total, net_tx_total, net_rx, net_tx): (String, u64, u64, u64, u64),
         (tcp, udp): (u32, u32),
-    ) -> Self {
+    ) -> Metrics {
         let (mem_total, mem_used, mem_cached) = storage.memory;
         let (swap_total, swap_used) = storage.swap;
         let (disk_total, disk_used, disks) = storage.disks;
-        Self {
+        Metrics {
             boot_id,
-            iface: ifaces.spec.clone(),
+            iface: self.ifaces.spec.clone(),
             mem_total,
             mem_used,
             mem_cached,
@@ -104,7 +155,7 @@ impl Metrics {
             net_tx,
             tcp,
             udp,
-            ..Self::default()
+            ..Metrics::default()
         }
     }
 }
@@ -260,12 +311,14 @@ mod tests {
         }
         assert!(lends_address("warp", parse("2401:b60:1c::6")));
 
-        let pool: Vec<IpAddr> = [("eth0", "10.0.0.2"), ("wg0", "10.9.0.2"), ("wg0", "2401:b60:1c::5")]
-            .into_iter()
-            .filter(|(iface, ip)| lends_address(iface, parse(ip)))
-            .map(|(_, ip)| parse(ip))
-            .collect();
-        assert_eq!(pick(&pool, &[]), ("10.0.0.2".to_string(), "2401:b60:1c::5".to_string()));
+        let mut pool = Addresses::default();
+        for (iface, raw) in [("eth0", "10.0.0.2"), ("wg0", "10.9.0.2"), ("wg0", "2401:b60:1c::5")] {
+            let ip = parse(raw);
+            if lends_address(iface, ip) {
+                pool.consider(ip, &[]);
+            }
+        }
+        assert_eq!(pool.finish(), ("10.0.0.2".to_string(), "2401:b60:1c::5".to_string()));
     }
 
     #[test]
@@ -357,6 +410,21 @@ mod tests {
         );
         assert_eq!(tracker.update(&[("eth0", 650, 1260)], step(10)), (100, 200));
         assert_eq!(tracker.tracked_len(), 1);
+    }
+
+    #[test]
+    fn mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes() {
+        let mut inventory = DiskInventory::default();
+        let size = MIN_DISK_MOUNT_BYTES + 1;
+        for id in (0..32).rev() {
+            inventory.record(format!("/{id:02}"), size, 3, || "test".into());
+            assert!(inventory.visible.len() <= MAX_DISK_MOUNTS);
+        }
+        inventory.record("/".into(), size - 1, 1, || unreachable!());
+        let (total, used, volumes) = inventory.finish();
+        assert_eq!((total, used), (33 * size - 1, 97));
+        let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
+        assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());
     }
 
     #[test]

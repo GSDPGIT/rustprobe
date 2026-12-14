@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
-use super::{skip_iface, Capacities, Facts, Ifaces, Storage, Metrics, NetRateTracker};
+use super::{skip_iface, Capacities, Facts, Host, Ifaces, Metrics, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -60,15 +60,11 @@ struct DiskIoState {
 }
 
 pub struct Collector {
-    ifaces: Ifaces,
-    boot_uuid: String,
-    host: Facts,
+    host: Host<CpuCounters>,
     in_container: bool,
     temp_primary: Vec<PathBuf>,
     temp_secondary: Vec<PathBuf>,
     scratch: String,
-    prev_cpu: Option<CpuCounters>,
-    net_rates: NetRateTracker,
     iface_skip_cache: HashMap<String, (u32, bool)>,
     prev_disk_at: Option<Instant>,
     disk_stamp: u64,
@@ -100,16 +96,13 @@ impl Collector {
             scan_temp_sensors(Path::new(SYS_THERMAL), Path::new(SYS_HWMON));
         scratch.clear();
 
+        let identity = Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores);
         Self {
-            ifaces,
-            boot_uuid,
-            host: Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores),
+            host: Host::new(ifaces, boot_uuid, identity),
             in_container,
             temp_primary,
             temp_secondary,
             scratch,
-            prev_cpu: None,
-            net_rates: NetRateTracker::default(),
             iface_skip_cache: HashMap::new(),
             prev_disk_at: None,
             disk_stamp: 0,
@@ -123,7 +116,7 @@ impl Collector {
         let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let sys_net = Path::new(SYS_NET);
         iter_net_dev(&content)
-            .filter(|(iface, ..)| self.ifaces.includes_linux(sys_net, iface))
+            .filter(|(iface, ..)| self.host.ifaces.includes_linux(sys_net, iface))
             .map(|(iface, ..)| iface.to_string())
             .collect()
     }
@@ -162,7 +155,7 @@ impl Collector {
     }
 
     pub fn facts(&self) -> Facts {
-        self.host.current(
+        self.host.identity.current(
             collect_host_addresses(),
             read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string()),
         )
@@ -195,33 +188,31 @@ impl Collector {
             gpus,
             smart,
             oom_kills,
-            ..Metrics::from_host(&self.ifaces, storage, network, sockets)
+            ..self.host.frame(storage, network, sockets)
         }
     }
 
     fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {
         let Some(table) = read_into("/proc/net/dev", &mut self.scratch) else {
-            return self.net_rates.report::<&str>(&self.boot_uuid, None, now);
+            return self.host.links::<&str>(None, now);
         };
         let sys_net = Path::new(SYS_NET);
         let active: Vec<(&str, u64, u64)> = iter_net_dev(table)
             .filter(|(iface, ..)| {
-                self.ifaces.includes_linux_cached(sys_net, iface, &mut self.iface_skip_cache)
+                self.host.ifaces.includes_linux_cached(sys_net, iface, &mut self.iface_skip_cache)
             })
             .collect();
-        self.net_rates.report(&self.boot_uuid, Some(&active), now)
+        self.host.links(Some(&active), now)
     }
 
     fn sample_cpu(&mut self) -> (f32, Option<f32>, Option<f32>) {
         let Some(cur) = read_cpu_counters() else {
             return (0.0, None, None);
         };
-        let metrics = match self.prev_cpu {
+        match self.host.cpu.replace(cur) {
             Some(prev) => compute_cpu_deltas(prev, cur),
             None => (0.0, Some(0.0), cur.steal.map(|_| 0.0)),
-        };
-        self.prev_cpu = Some(cur);
-        metrics
+        }
     }
 
     fn sample_disk_io(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
@@ -274,7 +265,7 @@ mod tests {
     use std::io::Read;
     use std::net::{IpAddr, Ipv6Addr};
 
-    use super::super::{pick, round2, DiskMount};
+    use super::super::{round2, Addresses, DiskMount};
     use super::arm_cpus::decode_arm_cpu;
     use super::mounts::{list_real_mountpoints, scan_disks_with, sum_mount_usage, VolumeStat};
     use super::sysfs::{
@@ -473,6 +464,8 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let v6 = "TCP6: inuse 5\nUDP6: inuse 4\nUDPLITE6: inuse 1\n";
         assert_eq!(parse_sockstat(v4, Some(v6)), Some((83, 10)));
         assert_eq!(parse_sockstat(v4, None), Some((78, 5)));
+        let repeated = "TCP: inuse x\nTCP: inuse 7\nTCP: inuse 2\nUDP: inuse 4294967295";
+        assert_eq!(parse_sockstat(repeated, Some(v6)), Some((12, u32::MAX)));
         assert_eq!(parse_sockstat("bad\n", None), None);
 
         let header = b" sl local rem st\n";
@@ -508,7 +501,11 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let temp = parse_transient_v6(inet6);
         assert_eq!(temp, vec!["2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718".parse::<Ipv6Addr>().unwrap()]);
         let addrs = [ip("2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718"), ip("2409:8a1e:3b41:79f0:211:2233:4455:6677")];
-        assert_eq!(pick(&addrs, &temp).1, "2409:8a1e:3b41:79f0:211:2233:4455:6677");
+        let mut chosen = Addresses::default();
+        for address in addrs {
+            chosen.consider(address, &temp);
+        }
+        assert_eq!(chosen.finish().1, "2409:8a1e:3b41:79f0:211:2233:4455:6677");
 
         let dev_table = "h1\nh2\neth0: 50 1 0 0 0 0 0 0 1000 2 0 0 0 0 0 0\neth1: 1008 1 0 0 0 0 0 0 60 2 0 0 0 0 0 0\npppoe-wan: 99 1 0 0 0 0 0 0 88 2 0 0 0 0 0 0\n";
         let sum_with = |spec: &str| {
