@@ -1632,6 +1632,17 @@
   --qv-heat-4: #99f6e4;
 }
 
+/* Full days have no ghost layer. The clipped fill still animates on hover. */
+.rp-sla-full::before {
+  content: "";
+  @apply block h-full transition-transform duration-150;
+  border-radius: inherit;
+  background: var(--uptime-fill);
+}
+@media (hover: hover) {
+  .rp-sla-full:hover::before { @apply scale-y-105; }
+}
+
 /* Leave the standard presentation untouched, including single-pixel grid seams. */
 [data-node-slot][role=button] {
   align-items: center;

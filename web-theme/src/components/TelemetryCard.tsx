@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
 
-const observeSlot = slotObserver(56)
+const observeSlot = slotObserver(84)
 
 export type Density = "compact" | "standard" | "comfortable"
 

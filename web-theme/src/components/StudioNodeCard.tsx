@@ -37,25 +37,46 @@ function BarSeries(p: { samples: Sample[]; rgbTop: string; rgbBot: string; glowR
           ? `0 0 ${needle ? Math.round(5 + t * 8) : 8}px rgba(${lat ? lat.topRgb : p.glowRgb},${((needle ? 0.22 : 0.2) + t * (needle ? 0.42 : 0.34)).toFixed(2)})`
           : undefined
         return (
-          <div key={i} title={b.tip} className={needle ? "shrink-0 transition-transform duration-150 hover:scale-y-110" : "flex-1 transition-transform duration-150 hover:scale-y-110"} style={{ width: needle ? `${p.wPx ?? 3}px` : undefined, height: `${b.pct}%`, borderRadius: p.sharp ? "1px" : needle ? "999px" : "3px 3px 1.5px 1.5px", background: `linear-gradient(180deg, rgba(${top},${a1}) 0%, rgba(${bot},${a2}) 100%)`, boxShadow: glow }} />
+          <div key={i} title={b.tip} className={needle ? "shrink-0 transition-transform duration-150 hover:scale-y-110" : "flex-1 transition-transform duration-150 hover:scale-y-110"} style={{ width: needle ? `${p.wPx ?? 3}px` : undefined, height: `${b.pct}%`, borderRadius: p.sharp ? "1px" : needle ? "999px" : "3px 3px 1.5px 1.5px", background: gradient(top, bot, a1, a2), boxShadow: glow }} />
         )
       })}
     </div>
   )
 }
 
+// Adjacent cards use the same palette and day count. Keep just the current
+// ramp, not a per-node cache or any user data.
+let ramp: { top: string; bottom: string; colors: string[] } | undefined
+
+function gradient(top: string, bottom: string, a: string, b: string) {
+  return `linear-gradient(180deg, rgba(${top},${a}) 0%, rgba(${bottom},${b}) 100%)`
+}
+
+function uptimeColors(top: string, bottom: string, length: number) {
+  if (ramp?.top === top && ramp.bottom === bottom && ramp.colors.length === length) return ramp.colors
+  const colors = Array.from({ length }, (_, i) => {
+    const ease = Math.pow(length > 1 ? i / (length - 1) : 1, 1.15)
+    return gradient(top, bottom, (0.38 + 0.62 * ease).toFixed(2), (0.22 + 0.56 * ease).toFixed(2))
+  })
+  ramp = { top, bottom, colors }
+  return colors
+}
+
 function SlaTrack({ samples, rgbTop, rgbBot, h = 13, sharp = false }: { samples: Sample[]; rgbTop: string; rgbBot: string; h?: number; sharp?: boolean }) {
-  const n = Math.max(1, samples.length)
-  const rad = sharp ? "1.5px" : "3px"
+  const colors = uptimeColors(rgbTop, rgbBot, samples.length)
+  const borderRadius = sharp ? "1.5px" : "3px"
   return (
     <Flow align="end" gap={0} className="w-full gap-[2.5px]" style={{ height: `${h}px` }}>
-      {samples.map((b, i) => {
-        const ease = Math.pow(n > 1 ? i / (n - 1) : 1, 1.15)
-        const st = slaBarStyle(b.sla, rgbTop, rgbBot, ERR_RGB)
-        const partial = st.ghostBg !== null
+      {samples.map(({ sla, tip, pct }, i) => {
+        const { ghostBg, topRgb, botRgb } = slaBarStyle(sla, rgbTop, rgbBot, ERR_RGB)
+        if (!ghostBg && pct === 100) {
+          return <div key={i} title={tip} className="rp-sla-full h-full flex-1 overflow-hidden"
+            style={{ borderRadius, "--uptime-fill": colors[i] }} />
+        }
+        const background = ghostBg ? gradient(topRgb, botRgb, "0.96", "0.78") : colors[i]
         return (
-          <div key={i} title={b.tip} className="flex h-full flex-1 items-end overflow-hidden" style={{ borderRadius: rad, backgroundColor: st.ghostBg ?? "transparent" }}>
-            <div className="w-full transition-transform duration-150 hover:scale-y-105" style={{ height: `${b.pct}%`, borderRadius: rad, background: `linear-gradient(180deg, rgba(${st.topRgb},${partial ? "0.96" : (0.38 + 0.62 * ease).toFixed(2)}) 0%, rgba(${st.botRgb},${partial ? "0.78" : (0.22 + 0.56 * ease).toFixed(2)}) 100%)` }} />
+          <div key={i} title={tip} className="flex h-full flex-1 items-end overflow-hidden" style={{ borderRadius, backgroundColor: ghostBg ?? "transparent" }}>
+            <div className="w-full transition-transform duration-150 hover:scale-y-105" style={{ height: `${pct}%`, borderRadius, background }} />
           </div>
         )
       })}
@@ -135,8 +156,6 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const cpu = m ? m.cpu : null, mem = m ? percent(m.mem_used, m.mem_total) : null, disk = m ? percent(m.disk_used, m.disk_total) : null
   const tPct = node.traffic_limit > 0 ? percent(mUsed, node.traffic_limit) : null
   const remPct = node.traffic_limit > 0 && tPct !== null ? clampPct(100 - tPct) : cpu !== null ? clampPct(100 - cpu) : null
-  const rDays = trafficResetCountdown(node.traffic_reset_day)
-  const resetText = en ? (rDays !== null ? `Reset ${rDays}d` : "Monthly") : (rDays !== null ? `${rDays}天重置` : "月度重置")
 
   const dLeft = expiresIn(node), remVal = showBilling ? remainingValue(node, targetCurrency) : null
   const priceTag = showBilling && node.price > 0 ? `${money(node.price, node.currency)}/${fmtCycle(node.billing_cycle)}` : null
@@ -187,28 +206,34 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       : <BarSeries samples={r2Bars} rgbTop={skin.barTopRgb} rgbBot={skin.barBotRgb} glowRgb={skin.glowRgb} h={md === "m7" ? 20 : 22} mode="bold" sharp={md === "m7" ? true : skin.sharp} latColor />
     const g3 = showSla && <SlaTrack samples={slaBars} rgbTop={skin.barTopRgb} rgbBot={skin.slaRgb} h={md === "m7" ? 11 : md === "m1" || md === "m2" || md === "m5" ? 14 : 13} sharp={md === "m7" ? true : skin.sharp} />
 
+    const divider = { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` }
+    const strip = (secondary: boolean) => {
+      const color = secondary ? r2Hex : skin.accent
+      const label = secondary ? r2Name : r1Name
+      const ms = secondary ? r2Ms : r1Ms
+      const shadow = secondary ? undefined : `0 0 6px ${color}`
+      return (
+        <Flow column align="stretch" gap={1.5} style={secondary && r1On ? divider : undefined}>
+          <Flow split className="text-[10.5px]">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: color, boxShadow: shadow }} />
+              <span className="truncate font-semibold" style={{ color: skin.fg }} title={label}>{label}</span>
+              {ms && <span className="tnum shrink-0 font-bold" style={{ color }}>{ms}</span>}
+            </span>
+            {secondary && !r2Bound
+              ? <span className="tnum shrink-0 px-2 py-px text-[9.5px] font-bold" style={{ borderRadius: skin.sharp ? "3px" : "999px", backgroundColor: `rgba(${r2Rgb},0.14)`, color, border: `1px solid rgba(${r2Rgb},0.3)` }}>{phLabel}</span>
+              : <span className="tnum shrink-0 text-[10px]" style={{ color: secondary ? r2RightHex : skin.okHex }}>{secondary ? r2Right : r1Loss}</span>}
+          </Flow>
+          {secondary ? g2 : g1}
+        </Flow>
+      )
+    }
     return (
       <Flow column align="stretch">
-        {r1On && (
-          <Flow column align="stretch" gap={1.5}>
-            <Flow split className="text-[10.5px]">
-              <span className="flex min-w-0 items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.accent, boxShadow: `0 0 6px ${skin.accent}` }} /><span className="truncate font-semibold" style={{ color: skin.fg }} title={r1Name}>{r1Name}</span><span className="tnum shrink-0 font-bold" style={{ color: skin.accent }}>{r1Ms}</span></span>
-              <span className="tnum shrink-0 text-[10px]" style={{ color: skin.okHex }}>{r1Loss}</span>
-            </Flow>
-            {g1}
-          </Flow>
-        )}
-        {r2Show && (
-          <Flow column align="stretch" gap={1.5} style={r1On ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
-            <Flow split className="text-[10.5px]">
-              <span className="flex min-w-0 items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: r2Hex }} /><span className="truncate font-semibold" style={{ color: skin.fg }} title={r2Name}>{r2Name}</span>{r2Ms && <span className="tnum shrink-0 font-bold" style={{ color: r2Hex }}>{r2Ms}</span>}</span>
-              {r2Bound ? <span className="tnum shrink-0 text-[10px]" style={{ color: r2RightHex }}>{r2Right}</span> : <span className="tnum shrink-0 px-2 py-px text-[9.5px] font-bold" style={{ borderRadius: skin.sharp ? "3px" : "999px", backgroundColor: `rgba(${r2Rgb},0.14)`, color: r2Hex, border: `1px solid rgba(${r2Rgb},0.3)` }}>{r2Right}</span>}
-            </Flow>
-            {g2}
-          </Flow>
-        )}
+        {r1On && strip(false)}
+        {r2Show && strip(true)}
         {showSla && (
-          <Flow column align="stretch" gap={1.5} style={r1On || r2Show ? { paddingTop: "7px", borderTop: `1px solid ${skin.rowBorder}` } : undefined}>
+          <Flow column align="stretch" gap={1.5} style={r1On || r2Show ? divider : undefined}>
             <Flow split className="text-[10.5px]">
               <span className="flex items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.slaHex }} /><span className="font-semibold" style={{ color: skin.fg }}>{en ? "30d Uptime" : "30 天在线率"}</span></span>
               <span className="tnum font-bold" style={{ color: skin.slaHex }}>{slaVal != null ? `${slaVal.toFixed(2)}%` : "—"}</span>
@@ -273,15 +298,6 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       <div className={fill} style={{ width: `${Math.max(4, value ?? 0)}%`, backgroundColor: color }} />
     </div>
   )
-  const iso = (node.country || "GL").toUpperCase().slice(0, 2)
-  const heroGrad = skin.dark ? `linear-gradient(135deg, #ffffff 0%, rgb(${skin.barTopRgb}) 100%)` : `linear-gradient(135deg, ${skin.fg} 0%, rgb(${skin.barTopRgb}) 100%)`
-  const barGrad = `linear-gradient(90deg, rgb(${skin.barTopRgb}) 0%, rgb(${skin.barBotRgb}) 100%)`
-  const quietFoot = showBilling ? (
-    <Flow split gap={0} className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
-      <Flow>{priceTag && <span>{priceTag}</span>}{priceTag && remTag && <span className="opacity-35">/</span>}{remTag && <span className="font-bold" style={{ color: skin.okHex }}>{remTag}</span>}</Flow>
-      <span>{expTag}</span>
-    </Flow>
-  ) : null
 
   const design = skin.arch
   if (design === "estuary" || design === "meridian" || design === "parallax" || design === "folio" || design === "canopy") {
@@ -312,6 +328,8 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   )
 
   if (skin.arch === "blade-wide") {
+    const rDays = trafficResetCountdown(node.traffic_reset_day)
+    const resetText = en ? (rDays !== null ? `Reset ${rDays}d` : "Monthly") : (rDays !== null ? `${rDays}天重置` : "月度重置")
     return surface("flex flex-col gap-3 p-4", <>
       <Flow split>
         <Flow shrinkable gap={2.5}>
@@ -476,6 +494,15 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     </>, { ...baseStyle, ...rail })
   }
 
+  const iso = (node.country || "GL").toUpperCase().slice(0, 2)
+  const heroGrad = `linear-gradient(135deg, ${skin.dark ? "#ffffff" : skin.fg} 0%, rgb(${skin.barTopRgb}) 100%)`
+  const barGrad = `linear-gradient(90deg, rgb(${skin.barTopRgb}) 0%, rgb(${skin.barBotRgb}) 100%)`
+  const quietFoot = showBilling ? (
+    <Flow split gap={0} className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
+      <Flow>{priceTag && <span>{priceTag}</span>}{priceTag && remTag && <span className="opacity-35">/</span>}{remTag && <span className="font-bold" style={{ color: skin.okHex }}>{remTag}</span>}</Flow>
+      <span>{expTag}</span>
+    </Flow>
+  ) : null
   if (skin.arch === "flighty-pass") {
     return surface("flex flex-col overflow-hidden", <>
       <div className="px-4 py-3" style={{ background: skin.dark ? "linear-gradient(135deg,#1d212b 0%,#14171f 100%)" : "linear-gradient(135deg,#eef2f7 0%,#e5ebf3 100%)", borderBottom: `1px solid ${skin.rowBorder}` }}>
