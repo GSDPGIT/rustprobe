@@ -40,7 +40,7 @@ interface FleetRowProps {
   thresholds: FleetThresholds
   rowClass: string
   dragged?: true
-  deferred: boolean
+  observe: ReturnType<typeof slotObserver> | null
   filtering: boolean
   refused: boolean
   role: UserRole
@@ -229,28 +229,29 @@ export function widthAnchors(rows: Node[]) {
   return anchors
 }
 
-// Commit one intersection delivery as a unit before the next paint.
-// Measure the preceding row, including when its actual height is less
-// than the spacer estimate. A skipped boundary row shifts later jumps.
-const observeSlot = slotObserver(84, flushSync, 20)
+// One observer per table keeps a jump in one synchronous commit. A table
+// with variable-height rows must also measure its preceding boundary row.
+const compactSlots = slotObserver(20, flushSync)
+const variableSlots = slotObserver(84, flushSync, 20)
+const variableHeight = (n: Node) => Boolean(n.metrics) || (n.addresses?.length ?? 0) > 1
+export const fleetWindow = (nodes: Node[]) => nodes.some(variableHeight) ? variableSlots : compactSlots
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
-  const { node, dragged, selected, deferred, rowClass } = props
+  const { node, dragged, selected, observe, rowClass } = props
   const [spacer, setSpacer] = useState<number | null>(0)
-  const watch = useCallback((row: HTMLTableRowElement) => observeSlot(row, (visible, height) => {
+  const watch = useCallback((row: HTMLTableRowElement) => observe?.(row, (visible, height) => {
     if (visible) setSpacer(null)
     else if (row.firstElementChild && !row.matches(":focus-within") && !row.querySelector('[aria-expanded="true"]')) {
       setSpacer(height)
     }
-  }), [])
-  const mount = !deferred || dragged || spacer === null
-  const estimate = node.metrics || (node.addresses?.length ?? 0) > 1 ? 81 : 61
+  }), [observe])
+  const mount = !observe || dragged || spacer === null
   return (
-    <TableRow ref={deferred ? watch : undefined} data-id={node.id} data-dragging={dragged}
+    <TableRow ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
-      style={mount ? undefined : { height: spacer || estimate }}
+      style={mount ? undefined : { height: spacer || (variableHeight(node) ? 81 : 61) }}
       className={`${rowClass} ${selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
       {mount && <FleetCells row={buildRowModel(props)} />}
     </TableRow>

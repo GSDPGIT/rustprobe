@@ -17,7 +17,7 @@ import { BatchOpsUpgradeModal, OpsModal } from "@/pages/OpsModal"
 import { BatchBillingModal, BatchGroupModal, BatchPingBindModal } from "@/pages/fleet/BatchActions"
 import { FleetDetailDrawer } from "@/pages/fleet/FleetDetailDrawer"
 import { CreateNode, GroupDialog, NodeForm } from "@/pages/fleet/FleetDialogs"
-import { ATTENTION_FILTERS, FleetRow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, FleetRow, fleetWindow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
@@ -95,6 +95,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   // Retain a representative first screen for native table auto-layout.
   // Recycling every row lets short samples resize the columns on jumps.
   const eagerRows = large ? Math.min(24, Math.max(15, Math.ceil(innerHeight / 61))) : 0
+  const observe = useMemo(() => large ? fleetWindow(visible) : null, [large, visible])
   const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
@@ -103,7 +104,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }, [drag.order])
   const chosenIds = useMemo(() => [...rawPicked].filter((id) => rankMap.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible.map((n) => n.id), [visible])
-  const visHit = visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
+  const visHit = rawPicked.size && visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
   const allOn = visIds.length > 0 && visHit === visIds.length
   const halfOn = visHit > 0 && !allOn
 
@@ -219,11 +220,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     })
   }
 
-  const pickedNames = useMemo(() => {
-    if (!rawPicked.size) return ""
-    const names = nodes.filter((n) => rawPicked.has(n.id)).map((n) => n.name)
-    return names.length <= 4 ? names.join("、") : `${names.slice(0, 4).join("、")} 等 ${names.length} 台`
-  }, [nodes, rawPicked])
+  const picked = useMemo(() => rawPicked.size ? nodes.filter(n => rawPicked.has(n.id)) : [], [nodes, rawPicked])
+  const names = picked.slice(0, 4).map(n => n.name).join("、")
+  const pickedNames = picked.length > 4 ? `${names} 等 ${picked.length} 台` : names
 
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 
@@ -280,7 +279,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             const meta = drag.row(node.id)
             return (
               <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-                deferred={large && !fullTable && index >= eagerRows && !anchors?.has(node.id)}
+                observe={!fullTable && index >= eagerRows && !anchors?.has(node.id) ? observe : null}
                 selected={rawPicked.has(node.id)} totalCount={drag.order.length}
                 rowClass={meta.className} dragged={meta["data-dragging"]}
                 thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
@@ -321,7 +320,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
       {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}
       {isAdmin && opsTarget && <OpsModal node={nodes.find((n) => n.id === opsTarget.id) ?? opsTarget} onClose={() => setOpsTarget(null)} />}
-      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={nodes.filter((n) => rawPicked.has(n.id))} onClose={() => setBatchDlg(null)} onDone={refresh} />}
+      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={() => setBatchDlg(null)} onDone={refresh} />}
       {batchDlg === "ping-bind" && <BatchPingBindModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
       {batchDlg === "group" && <BatchGroupModal ids={chosenIds} nodes={nodes} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
       {batchDlg === "billing" && <BatchBillingModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
