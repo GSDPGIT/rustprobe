@@ -1,0 +1,328 @@
+{
+  "name": "RustProbe Flagship",
+  "short": "default",
+  "description": "新一代极致轻量、高颜值、五视图合一旗舰状态监控主题 + 14 套精选高定皮肤 (v0.1.0)",
+  "version": "0.1.0",
+  "author": "RustProbe",
+  "url": "https://github.com/GSDPGIT/rustprobe",
+  "config": [
+    {
+      "type": "title",
+      "label": "布局主题与配色"
+    },
+    {
+      "key": "layout",
+      "type": "select",
+      "label": "默认布局主题",
+      "default": "s317",
+      "help": "选择全站默认皮肤（共 14 套布局皮肤，每套均自带明暗双配色并默认跟随系统，访客也可在右侧皮肤栏即时切换）",
+      "options": [
+        { "value": "s317", "label": "精密刻度（默认 · 三列浅色）" },
+        { "value": "s06", "label": "冰川琉璃（三列浅色）" },
+        { "value": "s43", "label": "雾蓝微光（三列横条）" },
+        { "value": "s256", "label": "冰川紧凑（四列浅色）" },
+        { "value": "s684", "label": "Linear 周期环（双列）" },
+        { "value": "s788", "label": "Silicon M4（双列浅色）" },
+        { "value": "s29", "label": "激光锐刃（双列）" },
+        { "value": "s94", "label": "Matrix 终端（三列暗色）" },
+        { "value": "s356", "label": "钛银分舱（双列暗色）" },
+        { "value": "s374", "label": "石墨宽行（单列暗色）" },
+        { "value": "s396", "label": "极客报头（单列）" },
+        { "value": "s495", "label": "铂银导轨（单列）" },
+        { "value": "s516", "label": "Flighty 航电（三列暗色）" },
+        { "value": "s537", "label": "Linear 光边（双列）" }
+      ]
+    },
+    {
+      "key": "palette",
+      "type": "select",
+      "label": "专属配色方案",
+      "default": "p1",
+      "help": "每套布局主题均拥有 6 套独立明暗双色方案（共 42 种不重复组合），访客也可在顶栏调色板实时切换",
+      "options": [
+        { "value": "p1", "label": "配色方案 1（主题默认 · 极光靛蓝 / 经典海蓝 / 灵动天青 / 矩阵磷绿 / 琉璃极光 / 纯粹黑白 / 黑曜荧光绿）" },
+        { "value": "p2", "label": "配色方案 2（奶油暖纸 / 深海青碧 / 薰衣草雾 / 琥珀示波 / 冰川晴空 / 瑞士国际红 / 钴蓝点阵）" },
+        { "value": "p3", "label": "配色方案 3（翡翠森屿 / 丹霞琥珀 / 蜜桃珊瑚 / 赛博霓虹青 / 晚霞珊瑚 / 克莱因蓝 / 极简银墨）" },
+        { "value": "p4", "label": "配色方案 4（曜石黑金 / 极夜石墨 / 薄荷苏打 / 告警赤红 / 幻彩紫晶 / 橄榄纪事 / 暖金精工）" },
+        { "value": "p5", "label": "配色方案 5（樱花绯红 / 翠竹清风 / 星夜靛紫 / 冰川冷白 / 碧海晴波 / 焦糖复古 / 灵动紫晶）" },
+        { "value": "p6", "label": "配色方案 6（暮光紫罗兰 / 玫瑰陶红 / 鎏金黑曜 / 德古拉紫 / 暗夜水银 / 午夜青灰 / 石墨薄荷）" }
+      ]
+    },
+    {
+      "key": "show_summary",
+      "type": "boolean",
+      "label": "显示顶部全局汇总看板",
+      "default": true,
+      "help": "展示在线率环形指示、全网实时带宽火花线、当月总流量及全站总成本与剩余价值卡片"
+    },
+    {
+      "key": "default_view",
+      "type": "select",
+      "label": "默认节点视图",
+      "default": "grid",
+      "help": "访客首次打开状态页时默认呈现的视图布局（手动切换后将记住访客偏好）",
+      "options": [
+        { "value": "grid", "label": "灵动卡片 (Grid)" },
+        { "value": "compact", "label": "紧凑横条 (Compact)" },
+        { "value": "table", "label": "极客表格 (Table)" },
+        { "value": "matrix", "label": "三网延迟矩阵 (Matrix)" },
+        { "value": "map", "label": "全球脉冲地图 (Map)" }
+      ]
+    },
+    {
+      "key": "show_billing",
+      "type": "boolean",
+      "label": "显示账单与剩余价值",
+      "default": true,
+      "help": "在卡片底部固定行、列表及汇总看板中显示续费价格、到期倒计时与汇率折算剩余价值徽章"
+    },
+    {
+      "key": "card_show_routes",
+      "type": "boolean",
+      "label": "卡片显示三网回程路由胶囊",
+      "default": false,
+      "help": "是否在首页节点卡片顶部直接展示电信/联通/移动回程胶囊（默认关闭以保持卡片整洁，悬浮浮窗与详情页仍完整展示）"
+    },
+    {
+      "key": "card_show_unlocks",
+      "type": "boolean",
+      "label": "卡片显示流媒体 / AI 解锁胶囊",
+      "default": false,
+      "help": "是否在首页节点卡片顶部直接展示 Netflix/Disney+/ChatGPT 等解锁胶囊（默认关闭以保持卡片整洁，悬浮浮窗与详情页仍完整展示）"
+    },
+    {
+      "key": "target_currency",
+      "type": "select",
+      "label": "折算目标货币",
+      "default": "CNY",
+      "help": "计算节点剩余价值与全站月均持有成本时自动汇率换算的目标币种",
+      "options": [
+        { "value": "CNY", "label": "人民币 (CNY ¥)" },
+        { "value": "USD", "label": "美元 (USD $)" },
+        { "value": "EUR", "label": "欧元 (EUR €)" },
+        { "value": "HKD", "label": "港币 (HKD HK$)" },
+        { "value": "JPY", "label": "日元 (JPY ¥)" },
+        { "value": "GBP", "label": "英镑 (GBP £)" }
+      ]
+    },
+    {
+      "key": "notice",
+      "type": "text",
+      "label": "顶部站点公告",
+      "default": "",
+      "help": "在状态页顶部展示可折叠的维护或通知横幅，留空则不显示"
+    },
+    {
+      "type": "title",
+      "label": "探测微条与假卡片"
+    },
+    {
+      "key": "probe_strip_bars",
+      "type": "number",
+      "label": "节点探测与假卡片微柱格数",
+      "default": 24,
+      "min": 12,
+      "max": 60,
+      "step": 1,
+      "help": "设置卡片底部节点探测（如 OpenAI 响应）与占位假卡片微柱的显示格数（范围 12–60，默认 24）"
+    },
+    {
+      "key": "push_strip_bars",
+      "type": "number",
+      "label": "动态出口推送监控微柱格数",
+      "default": 24,
+      "min": 12,
+      "max": 60,
+      "step": 1,
+      "help": "独立设置动态绑定推送监控（如家庭→当前出口｜OpenAI）微柱的显示格数（范围 12–60，默认 24）"
+    },
+    {
+      "key": "probe_placeholder_enabled",
+      "type": "boolean",
+      "label": "启用无探测节点占位微条（假卡片）",
+      "default": true,
+      "help": "当节点尚未绑定任何推送监控或卡片探测任务时，渲染等宽占位微条保持整行卡片高度对齐"
+    },
+    {
+      "key": "probe_placeholder_title",
+      "type": "string",
+      "label": "占位微条标题",
+      "default": "OpenAI 响应",
+      "help": "无探测数据节点显示的占位微条左侧标题，例如「OpenAI 响应」或「服务探测」（留空将自动回退为默认值）"
+    },
+    {
+      "key": "probe_placeholder_label",
+      "type": "string",
+      "label": "占位微条状态文案",
+      "default": "关闭",
+      "help": "无探测数据节点显示的占位状态标签，例如「关闭」「未启用」或「待配置」（留空将自动回退为默认值）"
+    },
+    {
+      "key": "probe_placeholder_color",
+      "type": "select",
+      "label": "占位微条色彩",
+      "default": "red",
+      "help": "设置占位假卡片微条状态点与柱状条的配色风格",
+      "options": [
+        { "value": "red", "label": "警示赤红 (Red)" },
+        { "value": "green", "label": "在线翠绿 (Green)" },
+        { "value": "amber", "label": "琥珀暖黄 (Amber)" },
+        { "value": "blue", "label": "经典海蓝 (Blue)" },
+        { "value": "cyan", "label": "霓虹天青 (Cyan)" },
+        { "value": "violet", "label": "暮光紫晶 (Violet)" },
+        { "value": "muted", "label": "静谧浅灰 (Muted)" }
+      ]
+    },
+    {
+      "key": "show_sla",
+      "type": "boolean",
+      "label": "显示近 30 天在线率 (SLA)",
+      "default": true,
+      "help": "控制节点卡片底部是否显示近 30 天在线率状态条（关闭后卡片更精简）"
+    },
+    {
+      "key": "sla_style",
+      "type": "select",
+      "label": "30 天在线率展示样式",
+      "default": "probe_match",
+      "help": "提供 6 套高精度矢量样式，默认「通栏微柱」与上方 OpenAI 探测条左右齐平，强迫症友好",
+      "options": [
+        { "value": "probe_match", "label": "通栏微柱 · 与 OpenAI 同款齐平（推荐）" },
+        { "value": "classic", "label": "经典紧凑 · 30 格等宽矢量细柱" },
+        { "value": "pill_bar", "label": "极简进度条 · 渐变胶囊滑轨" },
+        { "value": "dots", "label": "星点矩阵 · 30 颗等距圆点" },
+        { "value": "heatmap", "label": "热力方块 · GitHub 贡献格" },
+        { "value": "badge_only", "label": "极简徽章 · 仅显示百分比" }
+      ]
+    },
+    {
+      "key": "sla_strip_bars",
+      "type": "number",
+      "label": "30 天在线率展示格数",
+      "default": 30,
+      "min": 7,
+      "max": 60,
+      "step": 1,
+      "help": "控制 30 天在线率条的柱子/圆点/方块数量（范围 7–60；7–30 显示最近 N 天，31–60 按 30 天比例细分，设为 60 可与 60 格 OpenAI 探测条逐柱对齐）"
+    },
+    {
+      "type": "title",
+      "label": "悬浮浮窗内容"
+    },
+    {
+      "key": "hover_enabled",
+      "type": "boolean",
+      "label": "启用卡片悬浮全景浮窗",
+      "default": true,
+      "help": "鼠标悬停在节点卡片上时弹出快捷全景浮窗；关闭后仅点击卡片进入详情页"
+    },
+    {
+      "key": "hover_show_latency",
+      "type": "boolean",
+      "label": "多线路 Ping 延迟图",
+      "default": true,
+      "help": "在悬浮浮窗中展示多探测点实时延迟折线图（关闭本项与资源图后悬浮将零历史接口请求）"
+    },
+    {
+      "key": "hover_show_routes",
+      "type": "boolean",
+      "label": "三网回程路由",
+      "default": true,
+      "help": "在悬浮浮窗中展示电信 / 联通 / 移动回程线路类型、节点详情与 RTT"
+    },
+    {
+      "key": "hover_show_unlocks",
+      "type": "boolean",
+      "label": "流媒体 / AI 解锁",
+      "default": true,
+      "help": "在悬浮浮窗中展示 Netflix、Disney+、YouTube、ChatGPT、Claude、TikTok 等解锁徽章"
+    },
+    {
+      "key": "hover_show_resources",
+      "type": "boolean",
+      "label": "CPU / 内存 / 磁盘 / 网速历史图表",
+      "default": false,
+      "help": "在悬浮浮窗中展示四联系统资源历史趋势图（开启后将随悬浮拉取节点历史指标）"
+    },
+    {
+      "key": "hover_show_hardware",
+      "type": "boolean",
+      "label": "硬件与系统规格",
+      "default": false,
+      "help": "在悬浮浮窗中展示 CPU 型号、核数、系统内核、虚拟化架构、GPU 与磁盘规格"
+    },
+    {
+      "key": "hover_show_traffic",
+      "type": "boolean",
+      "label": "实时速率与流量汇总",
+      "default": false,
+      "help": "在悬浮浮窗中展示实时上下行速率、今日流量、当月用量及累计总流量"
+    },
+    {
+      "key": "hover_show_containers",
+      "type": "boolean",
+      "label": "Docker 容器与进程概览",
+      "default": false,
+      "help": "在悬浮浮窗中展示运行中容器列表、TCP/UDP 连接数与进程数概览"
+    },
+    {
+      "key": "hover_show_alerts",
+      "type": "boolean",
+      "label": "健康告警明细",
+      "default": false,
+      "help": "在悬浮浮窗中展示网络边界诊断、RBL 黑名单、服务守护异常、OOM 及高负载告警"
+    },
+    {
+      "key": "hover_show_billing",
+      "type": "boolean",
+      "label": "资产与账单估值",
+      "default": false,
+      "help": "在悬浮浮窗中展示续费价格、周期折算月费、到期倒计时与剩余价值估值"
+    },
+    {
+      "key": "hover_show_tags",
+      "type": "boolean",
+      "label": "节点标签与备注",
+      "default": false,
+      "help": "在悬浮浮窗中展示节点分组、地区归属与公开备注胶囊标签"
+    },
+    {
+      "type": "title",
+      "label": "背景与自定义样式"
+    },
+    {
+      "key": "wallpaper_url",
+      "type": "string",
+      "label": "毛玻璃壁纸 URL",
+      "default": "",
+      "help": "填入 https:// 或站内 / 路径图片开启亚克力毛玻璃背景工坊，留空保持原生纯净界面与零额外 DOM"
+    },
+    {
+      "key": "wallpaper_blur",
+      "type": "number",
+      "label": "壁纸高斯模糊度 (px)",
+      "default": 16,
+      "min": 0,
+      "max": 64,
+      "step": 1,
+      "help": "仅在设置壁纸 URL 后生效，建议范围 8–28 px"
+    },
+    {
+      "key": "card_opacity",
+      "type": "number",
+      "label": "卡片亚克力不透明度",
+      "default": 0.82,
+      "min": 0.3,
+      "max": 1,
+      "step": 0.01,
+      "help": "仅在设置壁纸 URL 后生效，范围 0.30–1.00（默认 0.82）"
+    },
+    {
+      "key": "custom_css",
+      "type": "text",
+      "label": "安全自定义 CSS",
+      "default": "",
+      "help": "注入额外的页面样式覆盖（最多 16 KB，自动过滤 @import、</style>、javascript: 等危险语法）"
+    }
+  ]
+}

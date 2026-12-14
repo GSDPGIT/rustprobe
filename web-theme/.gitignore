@@ -1,0 +1,5 @@
+node_modules
+dist
+theme.tar.gz
+theme.tar.gz.sha256
+*.tsbuildinfo

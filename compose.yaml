@@ -1,0 +1,21 @@
+services:
+  hub:
+    image: "${RUSTPROBE_IMAGE:-ghcr.io/gsdpgit/rustprobe:latest}"
+    restart: unless-stopped
+    command: ["--listen", "0.0.0.0:28080", "--site", "${RUSTPROBE_SITE:-}"]
+    environment:
+      RUSTPROBE_TRUSTED_PROXY_SECRET: "${RUSTPROBE_TRUSTED_PROXY_SECRET:-}"
+      # Optional: comma-separated trusted reverse proxy IPs (e.g. "127.0.0.1") when not using HMAC proxy attestation headers.
+      # RUSTPROBE_TRUSTED_PROXY_IPS: "${RUSTPROBE_TRUSTED_PROXY_IPS:-}"
+    ports:
+      - "127.0.0.1:${RUSTPROBE_PORT:-28080}:28080"
+    volumes:
+      - hub-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  hub-data:

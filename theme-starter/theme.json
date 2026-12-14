@@ -1,0 +1,9 @@
+{
+  "id": "minimal-starter",
+  "name": "RustProbe Minimal Starter",
+  "version": "1.0.0",
+  "author": "GSDP",
+  "description": "Zero-build sandboxed theme starter for RustProbe with system light/dark auto-switching and built-in offline mock data.",
+  "entry": "index.html",
+  "license": "MIT"
+}
