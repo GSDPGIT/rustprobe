@@ -140,50 +140,44 @@ pub async fn live_ws(
 }
 
 fn subscribe_ticks(app: &Shared) -> tokio::sync::watch::Receiver<u64> {
-    let rx = app.live_tick.subscribe();
-    if app
-        .live_running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let hub = app.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                if hub.live_tick.receiver_count() == 0 {
-                    hub.live_running.store(false, Ordering::Release);
-                    if hub.live_tick.receiver_count() == 0 {
-                        break;
-                    }
-                    if hub
-                        .live_running
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                hub.live_tick.send_modify(|seq| *seq = seq.wrapping_add(1));
-            }
-        });
+    let ticks = app.live_tick.subscribe();
+    if claim_clock(app) {
+        tokio::spawn(drive_clock(app.clone()));
     }
-    rx
+    ticks
 }
 
-async fn wait_next_tick(
-    rx: &mut tokio::sync::watch::Receiver<u64>,
-    socket: &mut WebSocket,
-) -> bool {
+fn claim_clock(hub: &App) -> bool {
+    hub.live_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+async fn drive_clock(hub: Shared) {
+    let mut clock = tokio::time::interval(Duration::from_secs(2));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    clock.tick().await;
+    let idle = || hub.live_tick.receiver_count() == 0;
+    loop {
+        clock.tick().await;
+        if idle() {
+            // A concurrent subscriber either claimed a new clock or saw ours.
+            hub.live_running.store(false, Ordering::Release);
+            if idle() || !claim_clock(&hub) {
+                return;
+            }
+        }
+        hub.live_tick.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+}
+
+async fn wait_next_tick(rx: &mut tokio::sync::watch::Receiver<u64>, socket: &mut WebSocket) -> bool {
     loop {
         tokio::select! {
-            changed = rx.changed() => return changed.is_ok(),
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return false,
-                Some(Ok(_)) => continue,
-            },
+            result = rx.changed() => return result.is_ok(),
+            incoming = socket.recv() => {
+                if matches!(incoming, None | Some(Err(_) | Ok(Message::Close(_)))) {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -295,10 +289,10 @@ pub(crate) struct DeltaState {
     incidents_hash: u64,
 }
 
+// One projection feeds the per-frame fingerprint and every subscriber.
+// Age is wire-only: it advances even without an incoming measurement.
 #[derive(Serialize)]
-struct Counters {
-    online: bool,
-    last_seen: i64,
+struct Meters {
     mute_until: i64,
     day_rx: i64,
     day_tx: i64,
@@ -307,42 +301,74 @@ struct Counters {
     month_used: i64,
     total_rx: i64,
     total_tx: i64,
-    fast: Option<Box<RawValue>>,
 }
 
 struct DeltaNodeEntry {
     id: i64,
-    slow_h: u64,
-    fast_h: u64,
+    online: bool,
+    last_seen: i64,
     last_seen_ago: Option<i64>,
-    counters: Counters,
-    node_raw: Option<Box<RawValue>>,
+    meters: Meters,
+    fast: Option<Box<RawValue>>,
+    node_raw: Box<RawValue>,
+    hashes: (u64, u64),
+}
+
+#[derive(Serialize)]
+struct Upsert<'a> {
+    id: i64,
+    online: bool,
+    last_seen: i64,
+    last_seen_ago: Option<i64>,
+    #[serde(flatten)]
+    meters: &'a Meters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a RawValue>,
 }
 
 impl DeltaNodeEntry {
-    fn from_view(view: &NodeView<'_>) -> Self {
-        let counters = Counters {
+    fn from_view(view: &NodeView<'_>) -> serde_json::Result<Self> {
+        let usage = view.traffic;
+        let meters = Meters {
+            mute_until: view.mute_until(),
+            day_rx: usage.day_rx,
+            day_tx: usage.day_tx,
+            month_rx: usage.month_rx,
+            month_tx: usage.month_tx,
+            month_used: view.month_used,
+            total_rx: usage.total_rx,
+            total_tx: usage.total_tx,
+        };
+        let fast = view.metrics.as_ref()
+            .map(|m| serde_json::value::to_raw_value(&FastMetrics(m.report)))
+            .transpose()?;
+        let changing = fingerprint(&(view.online, view.last_seen, &meters, &fast));
+        Ok(Self {
+            id: view.id(),
             online: view.online,
             last_seen: view.last_seen,
-            mute_until: view.mute_until(),
-            day_rx: view.traffic.day_rx,
-            day_tx: view.traffic.day_tx,
-            month_rx: view.traffic.month_rx,
-            month_tx: view.traffic.month_tx,
-            month_used: view.month_used,
-            total_rx: view.traffic.total_rx,
-            total_tx: view.traffic.total_tx,
-            fast: view.metrics.as_ref()
-                .and_then(|mv| serde_json::value::to_raw_value(&FastMetrics(mv.report)).ok()),
-        };
-        Self {
-            id: view.id(),
-            slow_h: fingerprint(&Metadata(view)),
-            fast_h: fingerprint(&counters),
             last_seen_ago: view.last_seen_ago,
-            counters,
-            node_raw: serde_json::value::to_raw_value(view).ok(),
-        }
+            meters,
+            fast,
+            node_raw: serde_json::value::to_raw_value(view)?,
+            hashes: (fingerprint(&Metadata(view)), changing),
+        })
+    }
+
+    fn change(&self, previous: &NodeHashes) -> Option<Upsert<'_>> {
+        let prior = previous.get(&self.id);
+        let full = prior.is_none_or(|p| p.0 != self.hashes.0);
+        (prior != Some(&self.hashes)).then(|| Upsert {
+            id: self.id,
+            online: self.online,
+            last_seen: self.last_seen,
+            last_seen_ago: self.last_seen_ago,
+            meters: &self.meters,
+            fast: self.fast.as_deref(),
+            node: full.then_some(self.node_raw.as_ref()),
+        })
     }
 }
 
@@ -378,19 +404,14 @@ fn compile_delta_snapshot(
 
     // Encode each node once. The first snapshot and subsequent full upserts
     // refer to exactly the same bytes. Never publish a partial fleet.
-    let entries: Vec<_> = views.iter().map(|view| DeltaNodeEntry::from_view(&view)).collect();
-    let snapshot_json = entries.iter()
-        .map(|entry| entry.node_raw.as_deref())
-        .collect::<Option<Vec<_>>>()
-        .and_then(|nodes| serde_json::to_string(&SnapshotEnvelope {
-            kind: "snapshot",
-            admin,
-            nodes: &nodes,
-            incidents,
-        }).ok())
-        .unwrap_or_default();
-
-    let index = entries.iter().map(|e| (e.id, (e.slow_h, e.fast_h))).collect();
+    let Ok(entries) = views.iter().map(|view| DeltaNodeEntry::from_view(&view))
+        .collect::<serde_json::Result<Vec<_>>>() else {
+        return Arc::default();
+    };
+    let nodes: Vec<_> = entries.iter().map(|e| e.node_raw.as_ref()).collect();
+    let body = SnapshotEnvelope { kind: "snapshot", admin, nodes: &nodes, incidents };
+    let snapshot_json = serde_json::to_string(&body).unwrap_or_default();
+    let index = entries.iter().map(|e| (e.id, e.hashes)).collect();
     Arc::new(DeltaSnapshot {
         hashes: Arc::new(index),
         at_ms: now_ms,
@@ -531,26 +552,6 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
     };
 
     #[derive(Serialize)]
-    struct Upsert<'a> {
-        id: i64,
-        online: bool,
-        last_seen: i64,
-        last_seen_ago: Option<i64>,
-        mute_until: i64,
-        day_rx: i64,
-        day_tx: i64,
-        month_rx: i64,
-        month_tx: i64,
-        month_used: i64,
-        total_rx: i64,
-        total_tx: i64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        fast: Option<&'a RawValue>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        node: Option<&'a RawValue>,
-    }
-
-    #[derive(Serialize)]
     struct DeltaEnvelope<'a> {
         #[serde(rename = "type")]
         kind: &'static str,
@@ -565,29 +566,7 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
     let mut upserts = Vec::new();
     let mut removed = Vec::new();
     if !Arc::ptr_eq(&previous, &snap.hashes) {
-        for entry in &snap.nodes {
-            let prev = previous.get(&entry.id).copied();
-            if prev == Some((entry.slow_h, entry.fast_h)) {
-                continue;
-            }
-            let send_full = prev.is_none_or(|(prev_slow, _)| prev_slow != entry.slow_h);
-            upserts.push(Upsert {
-                id: entry.id,
-                online: entry.counters.online,
-                last_seen: entry.counters.last_seen,
-                last_seen_ago: entry.last_seen_ago,
-                mute_until: entry.counters.mute_until,
-                day_rx: entry.counters.day_rx,
-                day_tx: entry.counters.day_tx,
-                month_rx: entry.counters.month_rx,
-                month_tx: entry.counters.month_tx,
-                month_used: entry.counters.month_used,
-                total_rx: entry.counters.total_rx,
-                total_tx: entry.counters.total_tx,
-                fast: entry.counters.fast.as_deref(),
-                node: if send_full { entry.node_raw.as_deref() } else { None },
-            });
-        }
+        upserts.extend(snap.nodes.iter().filter_map(|entry| entry.change(&previous)));
         removed.extend(previous.keys().filter(|id| !snap.hashes.contains_key(*id)).copied());
         removed.sort_unstable();
     }

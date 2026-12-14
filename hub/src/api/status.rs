@@ -39,47 +39,7 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
-pub(crate) fn deser_string_or_csv<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    match Option::<Value>::deserialize(d)? {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s),
-        Some(Value::Array(items)) => {
-            let joined: Vec<String> = items
-                .into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            Ok(joined.join(","))
-        }
-        _ => Err(serde::de::Error::custom("expected string or array of strings")),
-    }
-}
-
-// Missing fields mean "leave targeting unchanged" on update. A supplied
-// empty list (or null from older clients) still explicitly clears it.
-fn provided_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    deser_string_or_csv(d).map(Some)
-}
-
-fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<i64>>, D::Error> {
-    let mut ids = match Option::<Value>::deserialize(d)? {
-        None | Some(Value::Null) => return Ok(Some(Vec::new())),
-        Some(Value::Array(items)) => items
-            .into_iter()
-            .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            .filter(|&id| id > 0)
-            .collect::<Vec<_>>(),
-        Some(Value::String(raw)) => raw
-            .split(',')
-            .filter_map(|part| part.trim().parse::<i64>().ok())
-            .filter(|&id| id > 0)
-            .collect::<Vec<_>>(),
-        _ => return Err(serde::de::Error::custom("expected array of node ids or CSV string")),
-    };
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(Some(ids))
-}
+use crate::db::deser_id_list;
 
 pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     let authed_same_origin = !is_foreign_origin(&headers) && ViewerUser::from_headers(&app, &headers).is_some();
@@ -287,24 +247,14 @@ pub async fn status_page_rss(
     with_public_cors(([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], feed))
 }
 
-#[derive(Deserialize)]
-pub struct StatusPageBody {
-    pub(crate) slug: String,
-    pub(crate) title: String,
-    #[serde(default)]
-    pub(crate) subtitle: String,
-    #[serde(default)]
-    pub(crate) logo_url: String,
-    #[serde(default)]
-    pub(crate) custom_domain: String,
-    #[serde(default, deserialize_with = "provided_groups")]
-    pub(crate) groups: Option<String>,
-    #[serde(default, deserialize_with = "deser_id_list")]
-    pub(crate) node_ids: Option<Vec<i64>>,
-    #[serde(default)]
-    pub(crate) show_hardware: bool,
-    #[serde(default = "crate::db::defaults::enabled")]
-    pub(crate) show_matrix: bool,
+pub type StatusPageBody = StatusPageInput;
+
+fn caption(text: &str, max: usize, required: bool, error: &'static str) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if (required && trimmed.is_empty()) || trimmed.chars().count() > max || trimmed.chars().any(char::is_control) {
+        return Err(error);
+    }
+    Ok(trimmed.to_owned())
 }
 
 pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInput, &'static str> {
@@ -312,26 +262,15 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
     if !is_valid_slug(&slug) {
         return Err("状态页路径 slug 只能包含小写字母、数字和连字符（1-48 位，首字符为字母或数字）");
     }
-    let title = raw.title.trim().to_owned();
-    if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
-        return Err("状态页标题不能为空，最多 80 个字，且不能含控制字符");
-    }
-    let subtitle = raw.subtitle.trim().to_owned();
-    if subtitle.chars().count() > 200 || subtitle.chars().any(char::is_control) {
-        return Err("状态页副标题最多 200 个字，不能含控制字符");
-    }
-    let logo_url = raw.logo_url.trim().to_owned();
-    if !logo_url.is_empty() {
-        let allowed_logo = logo_url.len() <= 2048
-            && !logo_url.chars().any(char::is_control)
-            && (logo_url.starts_with("https://")
-                || (logo_url.starts_with('/') && !logo_url.starts_with("//"))
-                || logo_url.starts_with("data:image/png;base64,")
-                || logo_url.starts_with("data:image/jpeg;base64,")
-                || logo_url.starts_with("data:image/webp;base64,"));
-        if !allowed_logo {
-            return Err("Logo 地址必须是 https:// 链接、站内相对路径或 PNG/JPEG/WebP 图标");
-        }
+    let title = caption(&raw.title, 80, true, "状态页标题不能为空，最多 80 个字，且不能含控制字符")?;
+    let subtitle = caption(&raw.subtitle, 200, false, "状态页副标题最多 200 个字，不能含控制字符")?;
+    let logo_url = raw.logo_url.trim();
+    let allowed_logo = logo_url.is_empty()
+        || (logo_url.starts_with('/') && !logo_url.starts_with("//"))
+        || ["https://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"]
+            .iter().any(|prefix| logo_url.starts_with(prefix));
+    if !allowed_logo || logo_url.len() > 2048 || logo_url.chars().any(char::is_control) {
+        return Err("Logo 地址必须是 https:// 链接、站内相对路径或 PNG/JPEG/WebP 图标");
     }
     let custom_domain = raw
         .custom_domain
@@ -353,16 +292,10 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
             return Err("自定义域名格式不合法（请填写类似 status.example.com 的纯域名）");
         }
     }
-    let groups = raw
-        .groups
-        .as_deref()
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(",");
-    if groups.len() > 512 || groups.chars().any(char::is_control) {
+    let groups = raw.groups.as_deref().map(|csv| {
+        csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")
+    });
+    if groups.as_ref().is_some_and(|g| g.len() > 512 || g.chars().any(char::is_control)) {
         return Err("状态页分组列表过长或包含控制字符");
     }
     if raw.node_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
@@ -372,12 +305,10 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
         slug,
         title,
         subtitle,
-        logo_url,
-        groups: raw.groups.map(|_| groups),
-        node_ids: raw.node_ids,
-        show_hardware: raw.show_hardware,
-        show_matrix: raw.show_matrix,
+        logo_url: logo_url.to_owned(),
+        groups,
         custom_domain,
+        ..raw
     })
 }
 
@@ -431,10 +362,7 @@ pub struct IncidentBody {
 }
 
 fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
-    let title = raw.title.trim().to_owned();
-    if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
-        return Err("事件标题不能为空，最多 120 个字，不能含控制字符");
-    }
+    let title = caption(&raw.title, 120, true, "事件标题不能为空，最多 120 个字，不能含控制字符")?;
     let body_src = if !raw.body.trim().is_empty() { raw.body } else { raw.message };
     let body = body_src.trim().to_owned();
     if body.chars().count() > 4000

@@ -17,18 +17,40 @@ pub const DEFAULT_TEXT: &str = "{{title}}\n{{message}}";
 
 pub(super) const FLAP_GRACE_SECS: i64 = 1_800;
 
-const NUMERIC_RULES: [(&str, i64, i64, i64, &str); 11] = [
-    ("notify_grace", 1, FLAP_GRACE_SECS / 60, 3, "离线宽限期"),
-    ("notify_traffic", 0, 100, 80, "流量提醒"),
-    ("notify_expiry", 0, 365, 7, "到期提醒"),
-    ("notify_cpu", 0, 100, 0, "CPU 告警阈值"),
-    ("notify_mem", 0, 100, 0, "内存告警阈值"),
-    ("notify_disk", 0, 100, 0, "磁盘告警阈值"),
-    ("notify_loss", 0, 100, 0, "丢包告警阈值"),
-    ("notify_loss_mins", 0, 30, 0, "丢包防抖时长"),
-    ("notify_metric_mins", 0, 30, 0, "负载防抖时长"),
-    ("notify_cert", 0, 365, 14, "证书到期提醒"),
-    ("digest_hour", 0, 23, 9, "简报推送时间"),
+// Defaults, validation, the API snapshot and the sweep share one rule per key.
+struct Limit {
+    key: &'static str,
+    range: std::ops::RangeInclusive<i64>,
+    fallback: i64,
+    label: &'static str,
+}
+
+impl Limit {
+    const fn new(key: &'static str, range: std::ops::RangeInclusive<i64>, fallback: i64, label: &'static str) -> Self {
+        Self { key, range, fallback, label }
+    }
+
+    fn parse(&self, raw: &str) -> Option<i64> {
+        raw.parse::<i64>().ok().filter(|n| self.range.contains(n))
+    }
+
+    fn read(&self, app: &App) -> i64 {
+        app.db.get(self.key).as_deref().and_then(|s| self.parse(s)).unwrap_or(self.fallback)
+    }
+}
+
+const NUMERIC_RULES: &[Limit] = &[
+    Limit::new("notify_grace", 1..=FLAP_GRACE_SECS / 60, 3, "离线宽限期"),
+    Limit::new("notify_traffic", 0..=100, 80, "流量提醒"),
+    Limit::new("notify_expiry", 0..=365, 7, "到期提醒"),
+    Limit::new("notify_cpu", 0..=100, 0, "CPU 告警阈值"),
+    Limit::new("notify_mem", 0..=100, 0, "内存告警阈值"),
+    Limit::new("notify_disk", 0..=100, 0, "磁盘告警阈值"),
+    Limit::new("notify_loss", 0..=100, 0, "丢包告警阈值"),
+    Limit::new("notify_loss_mins", 0..=30, 0, "丢包防抖时长"),
+    Limit::new("notify_metric_mins", 0..=30, 0, "负载防抖时长"),
+    Limit::new("notify_cert", 0..=365, 14, "证书到期提醒"),
+    Limit::new("digest_hour", 0..=23, 9, "简报推送时间"),
 ];
 
 const TOGGLE_RULES: [(&str, bool, &str); 10] = [
@@ -61,14 +83,7 @@ const SUPPORTED_KINDS: [&str; 7] = [
 ];
 
 pub(super) fn read_int(app: &App, key: &str) -> i64 {
-    let Some((_, lo, hi, fallback, _)) = NUMERIC_RULES.iter().copied().find(|(k, ..)| *k == key) else {
-        return 0;
-    };
-    app.db
-        .get(key)
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|n| (lo..=hi).contains(n))
-        .unwrap_or(fallback)
+    NUMERIC_RULES.iter().find(|rule| rule.key == key).map_or(0, |rule| rule.read(app))
 }
 
 pub(super) fn read_nonempty(app: &App, key: &str) -> Option<String> {
@@ -88,32 +103,27 @@ pub(super) fn read_template(app: &App, key: &str, fallback: &str) -> String {
 }
 
 pub fn settings(app: &App, out: &mut serde_json::Map<String, Value>) {
-    for (key, ..) in NUMERIC_RULES {
-        out.insert(key.to_owned(), json!(read_int(app, key).to_string()));
+    for limit in NUMERIC_RULES {
+        out.insert(limit.key.to_owned(), Value::String(limit.read(app).to_string()));
     }
     for (key, default_on, _) in TOGGLE_RULES {
         let state = if read_toggle(app, key, default_on) { "on" } else { "off" };
-        out.insert(key.to_owned(), json!(state));
+        out.insert(key.to_owned(), Value::String(state.to_owned()));
     }
     let sched = app
         .db
         .get("digest_schedule")
         .filter(|v| matches!(v.as_str(), "off" | "daily" | "weekly"))
         .unwrap_or_else(|| "off".to_owned());
-    out.insert("digest_schedule".into(), json!(sched));
-    out.insert("notify_groups".into(), json!(app.db.get("notify_groups").unwrap_or_default()));
-    out.insert(
-        "notify_telegram_chat".into(),
-        json!(app.db.get("notify_telegram_chat").unwrap_or_default()),
-    );
-    out.insert(
-        "notify_telegram_text".into(),
-        json!(read_template(app, "notify_telegram_text", DEFAULT_TEXT)),
-    );
-    out.insert(
-        "notify_webhook_body".into(),
-        json!(read_template(app, "notify_webhook_body", DEFAULT_BODY)),
-    );
+    out.insert("digest_schedule".into(), Value::String(sched));
+    for (key, fallback) in [
+        ("notify_groups", ""),
+        ("notify_telegram_chat", ""),
+        ("notify_telegram_text", DEFAULT_TEXT),
+        ("notify_webhook_body", DEFAULT_BODY),
+    ] {
+        out.insert(key.into(), Value::String(read_template(app, key, fallback)));
+    }
     for key in SECRET_KEYS {
         out.insert(format!("{key}_set"), json!(read_nonempty(app, key).is_some()));
     }
@@ -134,10 +144,15 @@ pub fn unpin_default_text(app: &App) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn webhook_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 pub fn setting_error(key: &str, value: &str) -> Option<String> {
-    if let Some((_, lo, hi, _, label)) = NUMERIC_RULES.iter().find(|(k, ..)| *k == key) {
-        let valid = value.parse::<i64>().is_ok_and(|n| (*lo..=*hi).contains(&n));
-        return (!valid).then(|| format!("{label}要填 {lo} 到 {hi} 之间的整数"));
+    if let Some(rule) = NUMERIC_RULES.iter().find(|r| r.key == key) {
+        return rule.parse(value).is_none().then(|| {
+            format!("{}要填 {} 到 {} 之间的整数", rule.label, rule.range.start(), rule.range.end())
+        });
     }
     if let Some((_, _, err_msg)) = TOGGLE_RULES.iter().find(|(k, ..)| *k == key) {
         return (!matches!(value, "on" | "off")).then(|| (*err_msg).to_owned());
@@ -153,15 +168,8 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
         "digest_schedule" => (!matches!(value, "off" | "daily" | "weekly"))
             .then(|| "定期简报周期只能是 off、daily 或 weekly".to_owned()),
         "notify_webhook_headers" => parse_custom_headers(value).err(),
-        "notify_telegram_token"
-        | "notify_telegram_chat"
-        | "notify_webhook_url"
-        | "notify_telegram_text"
-        | "notify_webhook_body"
-            if value.is_empty() =>
-        {
-            None
-        }
+        "notify_telegram_token" | "notify_telegram_chat" | "notify_webhook_url" | "notify_webhook_body"
+            if value.is_empty() => None,
         "notify_telegram_text" => None,
         "notify_telegram_token" => (!value
             .split_once(':')
@@ -174,8 +182,7 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
             };
             (!ok).then(|| "Telegram Chat ID 要填数字 ID 或 @用户名".to_owned())
         }
-        "notify_webhook_url" => (!reqwest::Url::parse(value)
-            .is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
+        "notify_webhook_url" => (!webhook_url(value))
         .then(|| "Webhook URL 必须以 http:// 或 https:// 开头".to_owned()),
         "notify_webhook_body" => {
             let probe = Note {
@@ -521,29 +528,8 @@ pub(super) fn sign_dingtalk_url(base_url: &str, ts_ms: i64, secret: &str) -> Str
     format!("{base_url}{joiner}timestamp={ts_ms}&sign={pct}")
 }
 
-#[derive(Deserialize)]
-pub struct ChannelWriteBody {
-    pub name: String,
-    pub kind: String,
-    pub target: String,
-    #[serde(default)]
-    pub secret: String,
-    #[serde(default)]
-    pub clear_secret: bool,
-    #[serde(default)]
-    pub groups: String,
-    #[serde(default)]
-    pub events: String,
-    #[serde(default = "yes")]
-    pub enabled: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
 fn validate_channel(
-    body: &ChannelWriteBody,
+    body: NotifyChannelInput,
     already_has_secret: bool,
 ) -> Result<NotifyChannelInput, &'static str> {
     let name = crate::db::reported_text(body.name.trim(), 64);
@@ -572,9 +558,7 @@ fn validate_channel(
             return Err("Telegram Bot Token 的格式应为 123456:ABC-DEF");
         }
     } else {
-        let ok_url =
-            reqwest::Url::parse(&target).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
-        if !ok_url {
+        if !webhook_url(&target) {
             return Err("通知目标 URL 必须以 http:// 或 https:// 开头");
         }
         if kind == "webhook" && !trimmed_secret.is_empty() && parse_custom_headers(trimmed_secret).is_err()
@@ -586,42 +570,20 @@ fn validate_channel(
         name,
         kind,
         target,
-        secret: body.secret.clone(),
-        clear_secret: body.clear_secret,
         groups: crate::db::reported_text(body.groups.trim(), 512),
         events: crate::db::reported_text(body.events.trim(), 256),
-        enabled: body.enabled,
-    })
-}
-
-fn channel_to_json(row: &NotifyChannelRow) -> Value {
-    json!({
-        "id": row.id,
-        "name": row.name,
-        "kind": row.kind,
-        "target": row.target,
-        "secret_set": !row.secret.is_empty(),
-        "groups": row.groups,
-        "events": row.events,
-        "enabled": row.enabled,
-        "created_at": row.created_at,
+        ..body
     })
 }
 
 pub async fn list_channels(Admin(app): Admin) -> Response {
-    match app.db.notify_channels() {
-        Ok(rows) => {
-            let views: Vec<Value> = rows.iter().map(channel_to_json).collect();
-            Json(json!({ "channels": views })).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    reply::field("channels", app.db.notify_channels())
 }
 
 pub async fn save_channel(
     Admin(app): Admin,
     target: Option<Path<i64>>,
-    body: Json<ChannelWriteBody>,
+    body: Json<NotifyChannelInput>,
 ) -> Response {
     let existing = match target {
         Some(Path(id)) => match app.db.notify_channel(id) {
@@ -631,7 +593,7 @@ pub async fn save_channel(
         },
         None => None,
     };
-    let input = match validate_channel(&body.0, existing.is_some_and(|(_, has_secret)| has_secret)) {
+    let input = match validate_channel(body.0, existing.is_some_and(|(_, has_secret)| has_secret)) {
         Ok(input) => input,
         Err(msg) => return answer(StatusCode::BAD_REQUEST, msg),
     };

@@ -184,9 +184,9 @@ fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
             groups.entry(record.get(0)?).or_default().add(latency);
         }
         for (task, mut group) in groups {
-            let midpoint = group.median();
+            let point = group.finish();
             written += save_probe.execute(params![
-                node, task, hour, group.answered(), group.lost, midpoint, group.lo, group.hi
+                node, task, hour, point.answered, point.lost, point.median, point.lo, point.hi
             ])?;
         }
     }
@@ -436,124 +436,98 @@ impl Db {
 
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
         let now = Utc::now().timestamp();
-        let node_ids = history_nodes(&self.conn())?;
-        let raw_cutoff = now - keep_days.min(DETAIL_DAYS) * 86_400;
-        let chunk_cutoff = hour_start(raw_cutoff);
-        let hourly_cutoff = now - keep_days * 86_400;
-
-        let mut removed = 0usize;
-        for id in node_ids {
-            for (table, cutoff, wait_for_rollup) in [
-                ("metric", raw_cutoff, true),
-                ("ping_record", raw_cutoff, true),
-                ("metric_hour", hourly_cutoff, false),
-                ("ping_hour", hourly_cutoff, false),
-            ] {
-                loop {
-                    if halted() {
-                        return Ok(removed);
-                    }
-                    let conn = self.conn();
-                    let bound = if wait_for_rollup {
-                        cutoff.min(rolled_watermark(&conn)?.unwrap_or(i64::MIN))
-                    } else {
-                        cutoff
+        let raw = now - keep_days.min(DETAIL_DAYS) * 86_400;
+        let hourly = now - keep_days * 86_400;
+        // Prepare the four plans once, not once per node and delete slice.
+        let plans = [("metric", true), ("ping_record", true), ("metric_hour", false), ("ping_hour", false)]
+            .map(|(table, detail)| (
+                format!("SELECT MIN(ts) FROM {table} WHERE node_id = ?1"),
+                format!("DELETE FROM {table} WHERE node_id = ?1 AND ts < ?2"),
+                detail,
+            ));
+        let mut removed = 0;
+        let nodes = history_nodes(&self.conn())?;
+        for node in nodes {
+            for (oldest, delete, detail) in &plans {
+                while !halted() {
+                    let count = {
+                        let db = self.conn();
+                        let bound = match detail {
+                            true => raw.min(rolled_watermark(&db)?.unwrap_or(i64::MIN)),
+                            false => hourly,
+                        };
+                        let first: Option<i64> = db.prepare_cached(oldest)?.query_row([node], |r| r.get(0))?;
+                        let Some(start) = first.filter(|&ts| ts < bound) else { break };
+                        let end = if *detail { bound.min(start.saturating_add(86_400)) } else { bound };
+                        let mut stmt = db.prepare_cached(delete)?;
+                        stmt.execute([node, end])?
                     };
-                    let earliest: Option<i64> = conn
-                        .prepare_cached(&format!("SELECT MIN(ts) FROM {table} WHERE node_id = ?1"))?
-                        .query_row([id], |r| r.get(0))?;
-                    let Some(first_ts) = earliest.filter(|&ts| ts < bound) else {
-                        break;
-                    };
-                    let slice_end = if wait_for_rollup { bound.min(first_ts + 86_400) } else { bound };
-                    removed += conn
-                        .prepare_cached(&format!("DELETE FROM {table} WHERE node_id = ?1 AND ts < ?2"))?
-                        .execute(params![id, slice_end])?;
-                    drop(conn);
+                    removed += count;
                     let_waiters_in();
                 }
             }
-            if !halted() {
-                let conn = self.conn();
-                let bound = chunk_cutoff.min(rolled_watermark(&conn)?.unwrap_or(i64::MIN));
-                removed += conn
-                    .prepare_cached("DELETE FROM metric_chunk WHERE node_id = ?1 AND hour_ts < ?2")?
-                    .execute(params![id, bound])?;
-                drop(conn);
-                let_waiters_in();
+            if halted() {
+                return Ok(removed);
             }
+            {
+                let db = self.conn();
+                let bound = hour_start(raw).min(rolled_watermark(&db)?.unwrap_or(i64::MIN));
+                removed += db.prepare_cached("DELETE FROM metric_chunk WHERE node_id = ?1 AND hour_ts < ?2")?
+                    .execute([node, bound])?;
+            }
+            let_waiters_in();
         }
         if !halted() {
-            removed += self
-                .conn()
-                .prepare_cached("DELETE FROM push_sample WHERE ts < ?1")?
+            removed += self.conn().prepare_cached("DELETE FROM push_sample WHERE ts < ?1")?
                 .execute([now.saturating_sub(7 * 86_400)])?;
         }
         Ok(removed)
     }
 
+    fn archived_hours(&self, node: i64, cutoff: i64) -> Result<Vec<i64>> {
+        let db = self.conn();
+        let bound = cutoff.min(rolled_watermark(&db)?.unwrap_or(i64::MIN));
+        let first: Option<i64> = db.prepare_cached("SELECT MIN(ts) FROM metric WHERE node_id = ?1")?
+            .query_row([node], |row| row.get(0))?;
+        let Some(start) = first.filter(|&ts| ts < bound) else { return Ok(Vec::new()) };
+        read_rows(&db, "SELECT hour_ts FROM metric_chunk
+            WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
+            [node, hour_start(start), bound], |row| row.get(0))
+    }
+
+    fn compact_hour(tx: &Connection, node: i64, hour: i64) -> Result<Option<usize>> {
+        let key = [node, hour];
+        let chunk = read_optional(tx, "SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2",
+            key, |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        let Some((count, data)) = chunk else { return Ok(None) };
+        let Ok(samples) = verify_metric_chunk(hour, count, &data) else {
+            warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}");
+            return Ok(None);
+        };
+        // A late replacement can leave the count unchanged. Only remove exact matches.
+        if !matches_archive(tx, node, hour, &samples)? {
+            return Ok(None);
+        }
+        let mut delete = tx.prepare_cached("DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600")?;
+        Ok(Some(delete.execute(key)?))
+    }
+
     pub fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {
-        let node_ids = history_nodes(&self.conn())?;
         let cutoff = hour_start(now - hot_secs.max(0));
-        let mut compacted = 0usize;
-
-        for id in node_ids {
-            if halted() {
-                return Ok(compacted);
-            }
-            let candidate_hours: Vec<i64> = {
-                let conn = self.conn();
-                let Some(mark) = rolled_watermark(&conn)? else { continue };
-                let bound = cutoff.min(mark);
-                let earliest: Option<i64> = conn
-                    .prepare_cached("SELECT MIN(ts) FROM metric WHERE node_id = ?1")?
-                    .query_row([id], |r| r.get(0))?;
-                let Some(first_ts) = earliest.filter(|&ts| ts < bound) else { continue };
-                read_rows(
-                    &conn,
-                    "SELECT hour_ts FROM metric_chunk
-                     WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
-                    [id, hour_start(first_ts), bound],
-                    |row| row.get(0),
-                )?
-            };
-
-            for hour_ts in candidate_hours {
-                if halted() {
-                    return Ok(compacted);
-                }
-                let mut conn = self.conn();
-                let tx = conn.transaction()?;
-                let chunk: Option<(i64, Vec<u8>)> = tx
-                    .query_row(
-                        "SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2",
-                        params![id, hour_ts],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let Some((expected, blob)) = chunk else { continue };
-                let Ok(samples) = verify_metric_chunk(hour_ts, expected, &blob) else {
-                    warn!("retaining raw metrics for corrupt chunk: node={id} hour={hour_ts}");
-                    continue;
-                };
-                // A late replacement can leave the count unchanged. Never discard a
-                // correction, or overwrite a complete chunk with a partial hour.
-                if !matches_archive(&tx, id, hour_ts, &samples)? {
-                    continue;
-                }
-                let deleted = tx.execute(
-                    "DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600",
-                    params![id, hour_ts],
-                )?;
-                tx.commit()?;
-                drop(conn);
-                compacted += deleted;
-                if deleted > 0 {
+        let mut total = 0;
+        let nodes = history_nodes(&self.conn())?;
+        for node in nodes.into_iter().take_while(|_| !halted()) {
+            for hour in self.archived_hours(node, cutoff)?.into_iter().take_while(|_| !halted()) {
+                let deleted = self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
+                    Self::compact_hour(tx, node, hour)
+                })?;
+                if let Some(n) = deleted.filter(|&n| n > 0) {
+                    total += n;
                     let_waiters_in();
                 }
             }
         }
-        Ok(compacted)
+        Ok(total)
     }
 
     pub fn record_hub_stop(&self, stop_ts: i64) -> Result<()> {

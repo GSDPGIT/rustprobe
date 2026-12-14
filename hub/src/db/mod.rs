@@ -27,7 +27,7 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
-pub(crate) use models::{defaults, GitOpsPushCheck, StatusPageRow};
+pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, GitOpsPushCheck, StatusPageRow};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -55,17 +55,18 @@ const LATE: i64 = 3_600 + 60;
 
 const READER_POOL_SIZE: usize = 4;
 
-/// Primary-key-ordered scan for per-minute latency chart buckets.
-const PING_ROWS: &str = "SELECT ts/?3, task_id, latency FROM ping_record
-     WHERE node_id=?1 AND ts>=?2
-           AND task_id IN (SELECT task_id FROM ping_node WHERE node_id=?1)
-     ORDER BY ts";
+// The two cursors must use the same assignment filter and ordering:
+// a removed task must disappear from both raw and archived series.
+macro_rules! ping_series {
+    ($fields:literal, $table:ident $(, $bound:literal)?) => {
+        concat!("SELECT ts/?3, task_id, ", $fields, " FROM ", stringify!($table),
+            " WHERE node_id = ?1 AND ts >= ?2", $($bound,)?
+            " AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts")
+    };
+}
 
-/// Primary-key-ordered scan for hourly latency chart buckets before watermark `?4`.
-const PING_HOURS: &str = "SELECT ts/?3, task_id, answered, lost, latency, lo, hi FROM ping_hour
-     WHERE node_id=?1 AND ts>=?2 AND ts<?4
-           AND task_id IN (SELECT task_id FROM ping_node WHERE node_id=?1)
-     ORDER BY ts";
+const PING_ROWS: &str = ping_series!("latency", ping_record);
+const PING_HOURS: &str = ping_series!("answered, lost, latency, lo, hi", ping_hour, " AND ts < ?4");
 
 static HALTED: AtomicBool = AtomicBool::new(false);
 

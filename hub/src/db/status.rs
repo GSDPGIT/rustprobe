@@ -6,13 +6,10 @@ use std::net::{IpAddr, Ipv6Addr};
 use ring::hmac;
 
 use super::models::{
-    format_id_csv, map_incident_row, mask_subscriber_target, IncidentInput,
+    format_id_csv, mask_subscriber_target, IncidentInput,
     IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, WebPushSubRow,
 };
 use super::schema::next_id;
-
-const INCIDENT_SELECT: &str = "SELECT id, title, body, severity, status, page_slug, node_ids,
-    created_at, updated_at, resolved_at FROM incident";
 
 impl Db {
     pub const MAX_STATUS_PAGES: i64 = 32;
@@ -116,25 +113,15 @@ impl Db {
     }
 
     pub fn incidents(&self) -> Result<Vec<IncidentRow>> {
-        let sql = format!("{INCIDENT_SELECT} ORDER BY created_at DESC, id DESC");
-        read_rows(&self.reader(), &sql, [], map_incident_row)
+        read_rows(&self.reader(), IncidentRow::RECENT, [], IncidentRow::decode)
     }
 
     pub fn public_incidents(&self, slug: Option<&str>, now: i64) -> Result<Vec<IncidentRow>> {
         let snapshot = self.reader();
-        if let Some(page) = slug {
-            let sql = format!(
-                "{INCIDENT_SELECT} WHERE page_slug = '' OR page_slug = ?1
-                 ORDER BY created_at DESC, id DESC LIMIT 50"
-            );
-            return read_rows(&snapshot, &sql, [page], map_incident_row);
+        match slug {
+            Some(page) => read_rows(&snapshot, IncidentRow::PAGE, [page], IncidentRow::decode),
+            None => read_rows(&snapshot, IncidentRow::PUBLIC, [now.saturating_sub(86_400)], IncidentRow::decode),
         }
-        let cutoff = now.saturating_sub(86_400);
-        let sql = format!(
-            "{INCIDENT_SELECT} WHERE page_slug = '' AND (status <> 'resolved' OR resolved_at >= ?1)
-             ORDER BY created_at DESC, id DESC LIMIT 20"
-        );
-        read_rows(&snapshot, &sql, [cutoff], map_incident_row)
     }
 
     pub fn create_incident(&self, input: &IncidentInput) -> Result<i64> {

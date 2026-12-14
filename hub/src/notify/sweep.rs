@@ -101,13 +101,33 @@ impl Presence {
     }
 }
 
+// A complete inventory marks continuing failures in place. Only a
+// reported, complete list retires missing items; absent reports pause it.
+#[derive(Default)]
+struct Failures(HashMap<String, bool>);
+
+impl Failures {
+    fn mark(&mut self, key: &str) -> bool {
+        if let Some(seen) = self.0.get_mut(key) {
+            *seen = true;
+            return false;
+        }
+        self.0.insert(key.to_owned(), true);
+        true
+    }
+
+    fn finish(&mut self) {
+        self.0.retain(|_, seen| std::mem::take(seen));
+    }
+}
+
 #[derive(Default)]
 struct Health {
     gauges: [Latch; GAUGES.len()],
-    containers: HashSet<String>,
-    disks: HashSet<String>,
-    services: HashSet<String>,
-    homelab: HashSet<String>,
+    containers: Failures,
+    disks: Failures,
+    services: Failures,
+    homelab: Failures,
     oom: Option<(String, u64)>,
 }
 
@@ -189,49 +209,45 @@ fn required_sweeps(mins: i64) -> u8 {
 
 type Rows<'a> = Vec<(&'a str, &'a str, String)>;
 
-fn pack_note(
+fn pack_note<'a>(
     event: &'static str,
     icon: &str,
     suffix: &str,
-    entries: Rows<'_>,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, String)>,
 ) -> Option<Note> {
-    let count = entries.len();
-    let first = entries.first()?.0;
-    let title = if count == 1 {
-        format!("{icon} {first} {suffix}")
-    } else {
-        format!("{icon} {count} 台节点{suffix}")
-    };
-    let mut node = String::new();
-    let mut message = String::new();
-    let mut groups = Vec::new();
+    use std::fmt::Write;
+    let mut rows = entries.into_iter().peekable();
+    let first = rows.next()?;
+    let single = rows.peek().is_none();
+    let mut note = Note { event, ..Default::default() };
     let mut seen = HashSet::new();
-    for (i, (name, group, detail)) in entries.into_iter().enumerate() {
-        if i > 0 { node.push_str(", "); }
-        node.push_str(name);
-        if !group.is_empty() && seen.insert(group) {
-            groups.push(group.to_owned());
+    let mut count = 0usize;
+    for (name, group, detail) in std::iter::once(first).chain(rows) {
+        if count > 0 {
+            note.node.push_str(", ");
         }
-        if count == 1 {
-            message = detail;
-        } else if i < MAX_LISTED_ITEMS {
-            if i > 0 { message.push('\n'); }
-            message.push_str(name);
-            message.push_str(" · ");
-            message.push_str(&detail);
+        note.node.push_str(name);
+        if !group.is_empty() && seen.insert(group) {
+            note.groups.push(group.to_owned());
+        }
+        count += 1;
+        if single {
+            note.message = detail;
+        } else if count <= MAX_LISTED_ITEMS {
+            if count > 1 {
+                note.message.push('\n');
+            }
+            write!(note.message, "{name} · {detail}").ok()?;
         }
     }
     if count > MAX_LISTED_ITEMS {
-        message.push_str(&format!("\n……另外 {} 台", count - MAX_LISTED_ITEMS));
+        write!(note.message, "\n……另外 {} 台", count - MAX_LISTED_ITEMS).ok()?;
     }
-    Some(Note {
-        event,
-        node,
-        groups,
-        title,
-        message,
-        ..Default::default()
-    })
+    note.title = match count {
+        1 => format!("{icon} {} {suffix}", note.node),
+        _ => format!("{icon} {count} 台节点{suffix}"),
+    };
+    Some(note)
 }
 
 fn pack_simple(
@@ -240,12 +256,7 @@ fn pack_simple(
     suffix: &str,
     entries: Vec<(&str, String)>,
 ) -> Option<Note> {
-    pack_note(
-        event,
-        icon,
-        suffix,
-        entries.into_iter().map(|(n, d)| (n, "", d)).collect(),
-    )
+    pack_note(event, icon, suffix, entries.into_iter().map(|(n, d)| (n, "", d)))
 }
 
 pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
@@ -273,26 +284,22 @@ pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<N
         return Ok(None);
     }
     let allowed = group_filter(app);
-    let mut upcoming = Vec::new();
-    for node in app.db.nodes()? {
-        if !allowed(&node.group) { continue; }
-        if let Some((end, left)) = due_within(&node, &hub_tz, utc, window) {
-            upcoming.push((end, left, node.name, node.group));
-        }
-    }
-    upcoming.sort();
-    app.db.set(SENT, &today)?;
-    let rows = upcoming
-        .iter()
-        .map(|(exp, left, name, group)| {
-            let tag = if *left == 0 {
-                "今天到期".to_owned()
-            } else {
-                format!("还剩 {left} 天")
-            };
-            (name.as_str(), group.as_str(), format!("{exp} {tag}"))
+    let mut upcoming: Vec<_> = app.db.nodes()?.into_iter()
+        .filter(|n| allowed(&n.group))
+        .filter_map(|n| {
+            let (end, left) = due_within(&n, &hub_tz, utc, window)?;
+            Some((end, left, n.name, n.group))
         })
         .collect();
+    upcoming.sort();
+    app.db.set(SENT, &today)?;
+    let rows = upcoming.iter().map(|(exp, left, name, group)| {
+        let detail = match left {
+            0 => format!("{exp} 今天到期"),
+            _ => format!("{exp} 还剩 {left} 天"),
+        };
+        (name.as_str(), group.as_str(), detail)
+    });
     Ok(pack_note("expiry", "⏳", "即将到期", rows))
 }
 
@@ -471,18 +478,20 @@ fn container_unhealthy(c: &ContainerInfo) -> bool {
     st == "exited" && !c.status.starts_with("Exited (0)") && !c.status.contains("(0)")
 }
 
-fn diagnose_smart(s: &SmartInfo) -> Option<String> {
-    let tag = if s.model.is_empty() {
-        s.device.clone()
-    } else {
-        format!("{} ({})", s.device, s.model)
-    };
-    if matches!(s.health.trim().to_ascii_lowercase().as_str(), "crit" | "bad" | "failed") {
-        return Some(format!("硬盘 {tag} 健康状态危急（{}）", s.health));
+fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
+    let critical = ["crit", "bad", "failed"].iter().any(|v| disk.health.trim().eq_ignore_ascii_case(v));
+    let wear = disk.wear_pct.filter(|&w| w >= 90);
+    if (!critical && wear.is_none()) || !failures.mark(&disk.device) {
+        return None;
     }
-    s.wear_pct
-        .filter(|&w| w >= 90)
-        .map(|w| format!("硬盘 {tag} 寿命已磨损 {w}%"))
+    let tag = match disk.model.as_str() {
+        "" => disk.device.clone(),
+        model => format!("{} ({model})", disk.device),
+    };
+    match wear {
+        Some(w) if !critical => Some(format!("硬盘 {tag} 寿命已磨损 {w}%")),
+        _ => Some(format!("硬盘 {tag} 健康状态危急（{}）", disk.health)),
+    }
 }
 
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
@@ -558,34 +567,35 @@ fn sweep_traffic(
     let mut tracker = parsed.unwrap_or_default();
     tracker.retain(|id, _| active_ids.contains(id));
 
-    let traffic = (armed && pct_limit > 0).then(|| app.db.all_traffic());
-    let alerts = samples
-        .iter()
-        .filter(|s| s.visible() && s.node.traffic_limit > 0)
-        .filter_map(|sample| {
-            let node = sample.node;
-            let t = traffic.as_ref()?.get(&node.id)?;
-            let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
-            let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
-            let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
-            let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
-            if prior != Some(tier) {
-                tracker.insert(node.id, (t.month_start.clone(), tier));
-            }
-            (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
-                (
-                    node.name.as_str(),
-                    node.group.as_str(),
-                    format!(
-                        "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
-                        format_gb(used, node.traffic_base),
-                        format_gb(node.traffic_limit, node.traffic_base),
-                        t.month_start
-                    ),
-                )
-            })
+    let mut candidates = samples.iter()
+        .filter(|s| armed && pct_limit > 0 && s.visible() && s.node.traffic_limit > 0)
+        .peekable();
+    // No quota to check: still prune and persist the tracker, but skip the fleet query.
+    let traffic = candidates.peek().map(|_| app.db.all_traffic());
+    let alerts = candidates.filter_map(|sample| {
+        let node = sample.node;
+        let t = traffic.as_ref()?.get(&node.id)?;
+        let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
+        let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
+        let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
+        let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
+        if prior != Some(tier) {
+            tracker.insert(node.id, (t.month_start.clone(), tier));
+        }
+        (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
+            (
+                node.name.as_str(),
+                node.group.as_str(),
+                format!(
+                    "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
+                    format_gb(used, node.traffic_base),
+                    format_gb(node.traffic_limit, node.traffic_base),
+                    t.month_start
+                ),
+            )
         })
-        .collect();
+    });
+    let note = pack_note("traffic", "⚠️", "流量提醒", alerts);
 
     let serialized = serde_json::to_string(&tracker)?;
     if raw_state.as_ref() != Some(&serialized) {
@@ -595,7 +605,7 @@ fn sweep_traffic(
         }
     }
     st.traffic_err.succeeded();
-    notes.extend(pack_note("traffic", "⚠️", "流量提醒", alerts));
+    notes.extend(note);
     Ok(())
 }
 
@@ -686,14 +696,13 @@ struct ItemSweep<'a> {
 impl ItemSweep<'_> {
     // Record even a suppressed failure. Recovery is independent of cooldown,
     // and a continuing failure must not re-fire when the cooldown expires.
-    fn transition(&mut self, active: &mut HashSet<String>, kind: &str, key: &str, failed: bool) -> Option<bool> {
+    fn transition(&mut self, active: &mut Failures, kind: &str, key: &str, failed: bool) -> Option<bool> {
         if !failed {
-            return active.remove(key).then_some(false);
+            return active.0.remove(key).map(|_| false);
         }
-        if active.contains(key) {
+        if !active.mark(key) {
             return None;
         }
-        active.insert(key.to_owned());
         let item = (self.node_id, format!("{kind}:{key}"));
         // run_sweep prunes expired and future timestamps before checking items.
         match self.cooldowns.entry(item) {
@@ -766,7 +775,7 @@ fn sweep_metrics_and_health(
             (on_homelab, &mut health.homelab),
         ] {
             if !enabled {
-                active.clear();
+                active.0.clear();
             }
         }
         if !on_oom {
@@ -796,9 +805,7 @@ fn sweep_metrics_and_health(
         let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
         if let Some(list) = rep.containers().filter(|_| on_container) {
             let seen = &mut health.containers;
-            let mut current = HashSet::new();
             for c in list.iter().filter(|c| !c.name.is_empty() && container_unhealthy(c)) {
-                current.insert(c.name.as_str());
                 if items.transition(seen, "c", &c.name, true).is_some() {
                     let msg = if c.status.is_empty() {
                         format!("容器 {} 异常（{}）", c.name, c.state)
@@ -808,33 +815,25 @@ fn sweep_metrics_and_health(
                     containers.push((name, group, msg));
                 }
             }
-            seen.retain(|key| current.contains(key.as_str()));
+            seen.finish();
         }
 
         if let Some(list) = rep.smart().filter(|_| on_smart) {
             let seen = &mut health.disks;
-            let mut current = HashSet::new();
             for d in list.iter().filter(|d| !d.device.is_empty()) {
-                if let Some(msg) = diagnose_smart(d) {
-                    current.insert(d.device.as_str());
-                    if seen.insert(d.device.clone()) {
-                        smart.push((name, group, msg));
-                    }
+                if let Some(msg) = disk_alarm(seen, d) {
+                    smart.push((name, group, msg));
                 }
             }
-            seen.retain(|key| current.contains(key.as_str()));
+            seen.finish();
         }
 
         if let Some(list) = rep.services().filter(|_| on_service) {
             let down = &mut health.services;
-            let mut current = HashSet::new();
             for svc in list {
                 let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
                 if key.is_empty() {
                     continue;
-                }
-                if !svc.ok {
-                    current.insert(key.as_str());
                 }
                 let Some(failed) = items.transition(down, "s", key, !svc.ok) else { continue };
                 let full_name;
@@ -853,7 +852,7 @@ fn sweep_metrics_and_health(
                 };
                 services.record(node, failed, msg);
             }
-            down.retain(|key| current.contains(key.as_str()));
+            down.finish();
         }
 
         if on_oom {
@@ -981,6 +980,18 @@ mod tests {
         assert!(tick(6, 90).is_empty());
         app.db.set("notify_groups", "").unwrap();
         assert!(tick(7, 10).is_empty());
+    }
+
+    #[test]
+    fn a_missing_inventory_pauses_but_an_empty_one_clears_failures() {
+        let mut active = Failures::default();
+        assert!(active.mark("disk"));
+        active.finish();
+        assert!(!active.mark("disk"));
+        assert!(!active.mark("disk"));
+        active.finish();
+        active.finish();
+        assert!(active.mark("disk"));
     }
 
     #[test]
@@ -1188,6 +1199,10 @@ mod tests {
         assert!(n1.iter().any(|n| n.event == "service"));
         assert!(n1.iter().any(|n| n.event == "cert"));
         let ch = app.db.notify_channel(ch_id).unwrap().unwrap();
+        let public = serde_json::to_value(&ch).unwrap();
+        assert_eq!(public["secret_set"], true);
+        assert!(public.get("secret").is_none());
+        assert_eq!(public["groups"], "APAC");
         assert!(channel_matches(&ch, n1.iter().find(|n| n.event == "container").unwrap()));
 
         put_rep(86.0, 3, false);

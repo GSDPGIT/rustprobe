@@ -34,15 +34,7 @@ pub struct PushPingQuery {
     title: String,
 }
 
-#[derive(Deserialize)]
-pub struct PushHistoryQuery {
-    #[serde(default = "default_history_hours")]
-    hours: i64,
-}
-
-fn default_history_hours() -> i64 {
-    24
-}
+use super::views::HistoryHours;
 
 pub async fn list_push_checks(viewer: ViewerUser, State(app): State<Shared>) -> Response {
     let reveal_tokens = viewer.0.role == "admin";
@@ -113,7 +105,7 @@ pub async fn public_push_checks((State(app), headers): SiteRequest) -> Response 
 pub async fn push_check_history(
     (State(app), headers): SiteRequest,
     Path(id): Path<i64>,
-    Query(query): Query<PushHistoryQuery>,
+    Query(query): Query<HistoryHours>,
 ) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
@@ -123,7 +115,7 @@ pub async fn push_check_history(
     let Ok(_permit) = HISTORY_GATE.try_acquire() else {
         return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
     };
-    let hours = query.hours.clamp(1, 168);
+    let hours = query.requested().clamp(1, 168);
     let now_ts = Utc::now().timestamp();
     let job = app.db_task(move |db| {
         let allow_private = match &viewer {

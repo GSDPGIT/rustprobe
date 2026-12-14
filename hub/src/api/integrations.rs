@@ -11,7 +11,7 @@ use super::guard::{
     answer, bad, decode_b64_flexible, decode_ed25519_pubkey, decode_ed25519_sig, fail, is_foreign_origin,
     json_answer, no_such_node, with_public_cors, Admin,
 };
-use super::status::deser_string_or_csv;
+use crate::db::deser_string_or_csv;
 use super::views::{cached_sla, export_fleet, with_visible_nodes};
 use crate::agent_ws;
 use crate::auth::authed;

@@ -4,19 +4,12 @@ use super::sql::*;
 use std::collections::HashSet;
 
 use super::models::{
-    map_ddns_rule_row, map_push_check_row, push_sample_stats,
+    push_sample_stats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
     PushCheckInput, PushCheckRow, SessionMeta,
 };
 use super::schema::{next_id, sha256_hex};
 use super::reported_text;
-
-const PUSH_CHECK_SELECT: &str = "id, name, token_enc, group_name, interval_secs, grace_secs, \
-    last_push_at, last_status, last_ping_ms, last_msg, down_since, notify, created_at, \
-    public, node_id, chain, fail_streak, alert_after";
-
-const DDNS_RULE_SELECT: &str = "id, node_id, provider, zone_id, record_name, token_enc, ip_mode, \
-    last_ip, last_sync_at, last_error, enabled, created_at";
 
 impl PushCheckRow {
     pub(crate) fn changed_state(&self, previous_down: i64) -> bool {
@@ -80,9 +73,8 @@ impl Db {
     }
 
     pub fn push_checks(&self, reveal_token: bool) -> Result<Vec<PushCheckRow>> {
-        let sql = format!("SELECT {PUSH_CHECK_SELECT} FROM push_check ORDER BY id");
-        read_rows(&self.reader(), &sql, [], |row| {
-            map_push_check_row(row, &self.keyring, reveal_token)
+        read_rows(&self.reader(), PushCheckRow::ORDERED, [], |row| {
+            PushCheckRow::decode(row, &self.keyring, reveal_token)
         })
     }
 
@@ -96,9 +88,8 @@ impl Db {
         id: i64,
         reveal_token: bool,
     ) -> Result<Option<PushCheckRow>> {
-        let sql = format!("SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE id = ?1");
-        read_optional(conn, &sql, [id], |row| {
-            map_push_check_row(row, &self.keyring, reveal_token)
+        read_optional(conn, PushCheckRow::BY_ID, [id], |row| {
+            PushCheckRow::decode(row, &self.keyring, reveal_token)
         })
     }
 
@@ -181,15 +172,9 @@ impl Db {
         }
         let want = sha256_hex(token);
         self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
-            let found: Option<(PushCheckRow, String)> = tx
-                .prepare_cached(&format!(
-                    "SELECT {PUSH_CHECK_SELECT}, token_hash FROM push_check WHERE token_hash = ?1"
-                ))?
-                .query_row([&want], |r| {
-                    let row = map_push_check_row(r, &self.keyring, false)?;
-                    Ok((row, r.get(18)?))
-                })
-                .optional()?;
+            let found: Option<(PushCheckRow, String)> = read_optional(tx, PushCheckRow::BY_HASH, [&want], |r| {
+                Ok((PushCheckRow::decode(r, &self.keyring, false)?, r.get("token_hash")?))
+            })?;
             let Some((mut row, stored_hash)) = found else {
                 return Ok(None);
             };
@@ -285,12 +270,9 @@ impl Db {
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?
             };
-            let checks: Vec<PushCheckRow> = conn
-                .prepare_cached(&format!(
-                    "SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE public != 0 ORDER BY id"
-                ))?
-                .query_map([], |r| map_push_check_row(r, &self.keyring, false))?
-                .collect::<rusqlite::Result<_>>()?;
+            let checks = read_rows(conn, PushCheckRow::PUBLIC, [], |row| {
+                PushCheckRow::decode(row, &self.keyring, false)
+            })?;
 
             let mut recent_q = conn.prepare_cached(
                 "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE check_id = ?1 ORDER BY ts DESC LIMIT 60",
@@ -349,11 +331,7 @@ impl Db {
         let since = now.saturating_sub(span_hours * 3_600);
         let mut reader = self.reader();
         let conn = reader.transaction()?;
-        let Some(m) = conn
-            .prepare_cached(&format!("SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE id = ?1"))?
-            .query_row([id], |r| map_push_check_row(r, &self.keyring, false))
-            .optional()?
-        else {
+        let Some(m) = self.push_check_in(&conn, id, false)? else {
             return Ok(None);
         };
         if !allow_private && !m.public {
@@ -469,20 +447,15 @@ impl Db {
     }
 
     pub fn ddns_rules(&self) -> Result<Vec<DdnsRuleRow>> {
-        let sql = format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule ORDER BY id");
-        read_rows(&self.reader(), &sql, [], |row| map_ddns_rule_row(row, &self.keyring))
+        read_rows(&self.reader(), DdnsRuleRow::ORDERED, [], |row| DdnsRuleRow::decode(row, &self.keyring))
     }
 
     pub fn ddns_rules_for_node(&self, node_id: i64) -> Result<Vec<DdnsRuleRow>> {
-        let sql = format!(
-            "SELECT {DDNS_RULE_SELECT} FROM ddns_rule WHERE node_id = ?1 AND enabled <> 0 ORDER BY id"
-        );
-        read_rows(&self.reader(), &sql, [node_id], |row| map_ddns_rule_row(row, &self.keyring))
+        read_rows(&self.reader(), DdnsRuleRow::ACTIVE, [node_id], |row| DdnsRuleRow::decode(row, &self.keyring))
     }
 
     pub fn ddns_rule(&self, id: i64) -> Result<Option<DdnsRuleRow>> {
-        let sql = format!("SELECT {DDNS_RULE_SELECT} FROM ddns_rule WHERE id = ?1");
-        read_optional(&self.reader(), &sql, [id], |row| map_ddns_rule_row(row, &self.keyring))
+        read_optional(&self.reader(), DdnsRuleRow::BY_ID, [id], |row| DdnsRuleRow::decode(row, &self.keyring))
     }
 
     pub fn create_ddns_rule(&self, input: &DdnsRuleInput) -> Result<i64> {

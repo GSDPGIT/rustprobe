@@ -23,7 +23,7 @@ use super::{
     report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
 use crate::auth::node_ip;
-use crate::db::Db;
+use crate::db::{Db, Traffic};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
@@ -54,11 +54,39 @@ impl Arrival {
     }
 }
 
-#[derive(Debug)]
-struct RateAnchor {
-    tick: Instant,
-    epoch: String,
+// Both the minute-rate baseline and the pending ledger entry describe
+// the same observation. Borrow the boot ID until a sample needs to live
+// past this frame, and reuse its allocation within an epoch.
+#[derive(Debug, Clone)]
+struct Transfer<E> {
+    epoch: E,
     counters: (i64, i64),
+    arrival: Arrival,
+}
+
+impl Transfer<&str> {
+    fn save(&self) -> Transfer<String> {
+        Transfer { epoch: self.epoch.to_owned(), counters: self.counters, arrival: self.arrival }
+    }
+
+    fn update(&self, target: &mut Transfer<String>) {
+        target.counters = self.counters;
+        target.arrival = self.arrival;
+    }
+
+    fn rate(&self, slot: &mut Option<Transfer<String>>, emit: bool) -> Option<(i64, i64)> {
+        let Some(previous) = slot.as_mut().filter(|p| p.epoch == self.epoch) else {
+            *slot = Some(self.save());
+            return None;
+        };
+        emit.then(|| {
+            let elapsed = self.arrival.tick.saturating_duration_since(previous.arrival.tick);
+            let seconds = elapsed.as_secs_f64().max(1.0);
+            let (rx, tx) = Traffic::growth(self.counters, previous.counters);
+            self.update(previous);
+            ((rx as f64 / seconds) as i64, (tx as f64 / seconds) as i64)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -70,7 +98,7 @@ pub struct Agent {
     pub ops_identity: Option<OpsIdentity>,
     pub metrics: Option<Arc<Report>>,
     pub last_seen: i64,
-    anchor: Option<RateAnchor>,
+    anchor: Option<Transfer<String>>,
     rollup: MinuteRollup,
     cadence: Option<(Instant, Instant, u32)>,
 }
@@ -109,9 +137,7 @@ impl Agent {
 
 #[derive(Debug, Clone)]
 pub struct Reading {
-    epoch: String,
-    counters: (i64, i64),
-    arrival: Arrival,
+    transfer: Transfer<String>,
     booted_at: Option<i64>,
     booked: bool,
     next_reset: i64,
@@ -119,13 +145,14 @@ pub struct Reading {
 
 impl Reading {
     fn book(&self, app: &App, node: i64) -> Result<i64> {
-        let total = app.db.accumulate(node, &self.epoch, self.counters, self.arrival.at, self.booted_at)?;
+        let point = &self.transfer;
+        let total = app.db.accumulate(node, &point.epoch, point.counters, point.arrival.at, self.booted_at)?;
         Ok(total.next_reset)
     }
 
     // A delayed DB result must never mark a replacement sample as written.
     fn confirm(&self, held: &mut HashMap<i64, Reading>, node: i64, reset: Option<i64>) {
-        if let Some(current) = held.get_mut(&node).filter(|r| r.arrival.tick == self.arrival.tick) {
+        if let Some(current) = held.get_mut(&node).filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick) {
             current.booked = true;
             if let Some(reset) = reset {
                 current.next_reset = reset;
@@ -660,33 +687,28 @@ fn lock_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> 
     map
 }
 
-fn record_reading(
-    app: &App,
-    node_id: i64,
-    boot: &str,
-    counters: (i64, i64),
-    arrival: Arrival,
-    booted_at: Option<i64>,
-) -> Result<()> {
+fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
     let (pending, should_book_now, mut reset_ts) = {
         let mut held = lock_readings(app);
-        if let Some(last) = held.get_mut(&node_id) {
-            let restart = boot != last.epoch || counters.0 < last.counters.0 || counters.1 < last.counters.1;
-            let crossed = arrival.minute_slot() != last.arrival.minute_slot();
-            let due = arrival.at.timestamp() >= last.next_reset;
-            let flush = !last.booked && (restart || crossed || due);
-            let book = restart || (crossed && last.booked);
-            if !flush && !book {
-                // Same boot, no write due: keep the epoch buffer and the reset deadline.
-                last.counters = counters;
-                last.arrival = arrival;
-                last.booted_at = booted_at;
-                last.booked = false;
-                return Ok(());
+        match held.get_mut(&node_id) {
+            None => (None, true, i64::MAX),
+            Some(last) => {
+                let prev = &last.transfer;
+                let restart = sample.epoch != prev.epoch
+                    || sample.counters.0 < prev.counters.0
+                    || sample.counters.1 < prev.counters.1;
+                let crossed = sample.arrival.minute_slot() != prev.arrival.minute_slot();
+                let due = sample.arrival.at.timestamp() >= last.next_reset;
+                let flush = !last.booked && (restart || crossed || due);
+                let book = restart || (crossed && last.booked);
+                if !flush && !book {
+                    sample.update(&mut last.transfer);
+                    last.booted_at = booted_at;
+                    last.booked = false;
+                    return Ok(());
+                }
+                (flush.then(|| last.clone()), book, last.next_reset)
             }
-            (flush.then(|| last.clone()), book, last.next_reset)
-        } else {
-            (None, true, i64::MAX)
         }
     };
 
@@ -702,9 +724,7 @@ fn record_reading(
         }
     }
     let mut next = Reading {
-        epoch: boot.to_owned(),
-        counters,
-        arrival,
+        transfer: sample.save(),
         booted_at,
         booked: false,
         next_reset: reset_ts,
@@ -714,7 +734,7 @@ fn record_reading(
     }
 
     let mut held = lock_readings(app);
-    if held.get(&node_id).is_none_or(|cur| cur.arrival.tick <= arrival.tick) {
+    if held.get(&node_id).is_none_or(|cur| cur.transfer.arrival.tick <= sample.arrival.tick) {
         next.booked = should_book_now && app.db.rollback_gen() == gen_snap;
         held.insert(node_id, next);
     }
@@ -762,14 +782,14 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     let now = arrival.at.timestamp();
 
     rep.check_numbers()?;
-    let rx = rep.net_rx_total().and_then(Number::as_i64);
-    let tx = rep.net_tx_total().and_then(Number::as_i64);
-    let totals = rx.zip(tx);
-    let span_info = rep.boot_id_str().zip(totals);
-    if let Some((boot, counters)) = span_info {
-        let uptime = rep.uptime().and_then(Number::as_i64).filter(|seconds| *seconds > 0);
-        let booted_at = uptime.map(|seconds| now - seconds);
-        record_reading(app, node_id, boot, counters, arrival, booted_at)?;
+    let transfer = rep.boot_id_str().and_then(|epoch| {
+        let rx = rep.net_rx_total()?.as_i64()?;
+        let tx = rep.net_tx_total()?.as_i64()?;
+        Some(Transfer { epoch, counters: (rx, tx), arrival })
+    });
+    if let Some(sample) = &transfer {
+        let uptime = rep.uptime().and_then(Number::as_i64).filter(|&seconds| seconds > 0);
+        record_reading(app, node_id, sample, uptime.map(|seconds| now - seconds))?;
     }
 
     let min_slot = arrival.minute_slot();
@@ -790,23 +810,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     });
     entry.rollup.fold(&rep);
 
-    let rates = span_info.and_then(|(epoch, counters)| {
-        let rate = entry.anchor.as_mut().filter(|a| a.epoch == epoch);
-        match rate {
-            Some(anchor) if emit_row => {
-                let secs = arrival.tick.saturating_duration_since(anchor.tick).as_secs_f64().max(1.0);
-                let per_sec = |delta: i64| (delta.max(0) as f64 / secs) as i64;
-                let old = std::mem::replace(&mut anchor.counters, counters);
-                anchor.tick = arrival.tick;
-                Some((per_sec(counters.0 - old.0), per_sec(counters.1 - old.1)))
-            }
-            Some(_) => None,
-            None => {
-                entry.anchor = Some(RateAnchor { tick: arrival.tick, epoch: epoch.to_owned(), counters });
-                None
-            }
-        }
-    });
+    let rates = transfer.and_then(|sample| sample.rate(&mut entry.anchor, emit_row));
     let history_row = emit_row.then(|| {
         let rates = rates.unwrap_or_else(|| rep.instantaneous_rates());
         std::mem::take(&mut entry.rollup).finish(min_slot * 60, rates)
@@ -978,6 +982,20 @@ mod tests {
 
     fn test_app() -> App {
         App::for_test(Db::memory())
+    }
+
+    #[test]
+    fn minute_rate_keeps_the_first_baseline_and_resets_on_a_boot_change() {
+        let mut anchor = None;
+        let mut read = |epoch, seconds, counters, emit| {
+            let point = Transfer { epoch, counters, arrival: arrival_sec(seconds) };
+            point.rate(&mut anchor, emit)
+        };
+        assert_eq!(read("a", 0, (10, 40), false), None);
+        assert_eq!(read("a", 22, (22, 41), false), None);
+        assert_eq!(read("a", 60, (130, 20), true), Some((2, 0)));
+        assert_eq!(read("b", 61, (300, 60), true), None);
+        assert_eq!(read("b", 121, (360, 240), true), Some((1, 3)));
     }
 
     #[test]
@@ -1285,7 +1303,8 @@ mod tests {
                 ("b", 100 + (sec - 150) as i64 * 700, 50 + (sec - 150) as i64 * 200)
             };
             let arr = arrival_sec(sec);
-            record_reading(&app, held, ep, (rx, tx), arr, None).unwrap();
+            let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
+            record_reading(&app, held, &sample, None).unwrap();
             app.db.accumulate(immediate, ep, (rx, tx), arr.at, None).unwrap();
         }
         book_held(&app, Some(held));

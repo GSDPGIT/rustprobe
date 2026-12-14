@@ -729,27 +729,37 @@ pub async fn nodes((State(app), headers): SiteRequest) -> Response {
 
 #[derive(Deserialize)]
 pub struct Window {
-    #[serde(default = "default_history_hours")]
-    hours: i64,
+    hours: Option<i64>,
     points: Option<i64>,
     series: Option<String>,
 }
 
-fn default_history_hours() -> i64 {
-    6
-}
+impl Window {
+    fn span(&self, db: &db::Db, now: i64) -> db::Span {
+        let hours = self.hours.unwrap_or(6).clamp(1, db.retention_days() * 24);
+        let budget = self.points.unwrap_or(1_440).clamp(60, 1_440);
+        let hourly = hours > db::DETAIL_DAYS * 24;
+        let unit = if hourly { 3_600 } else { 60 };
+        let seconds = hours * 3_600;
+        let step = unit * ((seconds / unit + budget - 1) / budget);
+        db::Span { since: (now - seconds).div_euclid(step) * step, step, hourly }
+    }
 
-fn compute_span(hours: i64, points: Option<i64>, now: i64) -> db::Span {
-    const MAX_SAMPLES: i64 = 1_440;
-    let budget = points.unwrap_or(MAX_SAMPLES).clamp(60, MAX_SAMPLES);
-    let hourly = hours > db::DETAIL_DAYS * 24;
-    let unit = if hourly { 3_600 } else { 60 };
-    let total_units = hours * 3_600 / unit;
-    let step = unit * ((total_units + budget - 1) / budget).max(1);
-    db::Span {
-        since: (now - hours * 3_600).div_euclid(step) * step,
-        step,
-        hourly,
+    fn history(&self, db: &db::Db, node: i64, now: i64) -> anyhow::Result<History> {
+        let span = self.span(db, now);
+        let mut output = History { step: span.step, loss: json!({}), ..History::default() };
+        let series = self.series.as_deref();
+        let with_probes = matches!(series, None | Some("ping"));
+        if with_probes {
+            (output.probes, output.probe_meta) = db.ping_labels(node).unwrap_or_default();
+        }
+        if matches!(series, None | Some("metrics")) {
+            output.metrics = db.metrics(node, span)?;
+        }
+        if with_probes {
+            (output.ping, output.loss) = db.ping_records(node, span)?;
+        }
+        Ok(output)
     }
 }
 
@@ -763,17 +773,14 @@ async fn history_query<T: Serialize>(
         return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
     };
     let now = Utc::now().timestamp();
-    let task = tokio::task::spawn_blocking(move || query(now).map(|data| Json(data).into_response()));
-    let resp = match task.await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => fail(err),
-        Err(err) => fail(err),
-    };
+    let resp = tokio::task::spawn_blocking(move || super::reply::json(query(now)))
+        .await
+        .unwrap_or_else(fail);
     if public_cors { with_public_cors(resp) } else { resp }
 }
 
 // Serialize directly in the existing wire order without an intermediate JSON map.
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 struct History {
     loss: Value,
     metrics: Vec<Value>,
@@ -792,57 +799,31 @@ pub async fn metrics(
     if !can_read_node(&app, viewer.as_ref(), id) {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    history_query(viewer.is_none(), move |now| {
-        let hours = window.hours.clamp(1, app.db.retention_days() * 24);
-        let span = compute_span(hours, window.points, now);
-        let series = window.series.as_deref();
-        let ping_source = matches!(series, None | Some("ping")).then_some(&app.db);
-        let (probes, probe_meta) = ping_source.and_then(|db| db.ping_labels(id).ok()).unwrap_or_default();
-        let metrics = match series {
-            None | Some("metrics") => app.db.metrics(id, span)?,
-            _ => Vec::new(),
-        };
-        let (ping, loss) = match ping_source {
-            Some(db) => db.ping_records(id, span)?,
-            None => (Vec::new(), json!({})),
-        };
-        Ok(History { loss, metrics, ping, probe_meta, probes, step: span.step })
-    })
-    .await
+    history_query(viewer.is_none(), move |now| window.history(&app.db, id, now)).await
 }
 
 #[derive(Deserialize)]
-pub struct MatrixWindow {
-    #[serde(default = "default_matrix_hours")]
-    hours: i64,
+pub struct HistoryHours {
+    hours: Option<i64>,
 }
 
-fn default_matrix_hours() -> i64 {
-    24
+impl HistoryHours {
+    pub(super) fn requested(&self) -> i64 {
+        self.hours.unwrap_or(24)
+    }
 }
 
-pub async fn latency_matrix(
-    request: SiteRequest,
-    Query(window): Query<MatrixWindow>,
-) -> Response {
-    probe_response(request, ProbeQuery::Matrix(window.hours)).await
+pub async fn latency_matrix(request: SiteRequest, Query(window): Query<HistoryHours>) -> Response {
+    probe_response(request, ProbeQuery::Matrix(window.requested())).await
 }
 
 #[derive(Deserialize)]
 pub struct FocusProbesQuery {
-    #[serde(default = "default_focus_limit")]
-    limit: usize,
+    limit: Option<usize>,
 }
 
-fn default_focus_limit() -> usize {
-    24
-}
-
-pub async fn focus_probes(
-    request: SiteRequest,
-    Query(query): Query<FocusProbesQuery>,
-) -> Response {
-    probe_response(request, ProbeQuery::Focus(query.limit)).await
+pub async fn focus_probes(request: SiteRequest, Query(query): Query<FocusProbesQuery>) -> Response {
+    probe_response(request, ProbeQuery::Focus(query.limit.unwrap_or(24))).await
 }
 
 enum ProbeQuery {

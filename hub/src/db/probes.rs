@@ -20,26 +20,52 @@ impl ProbeSample {
 }
 
 #[derive(Default)]
-pub(super) struct ProbeTally { medians: Vec<(i64, i64)>, pub lost: i64, pub lo: Option<i64>, pub hi: Option<i64> }
+pub(super) struct ProbeTally {
+    weighted: Vec<(i64, i64)>,
+    answered: i64,
+    lost: i64,
+    low: Option<i64>,
+    high: Option<i64>,
+}
 
 impl ProbeTally {
-    pub(super) fn add(&mut self, s: ProbeSample) {
-        if let Some(med) = s.median { self.medians.push((med, s.answered)); }
-        self.lost += s.lost;
-        self.lo = self.lo.into_iter().chain(s.lo).min();
-        self.hi = self.hi.into_iter().chain(s.hi).max();
+    pub(super) fn add(&mut self, sample: ProbeSample) {
+        if let Some(value) = sample.median {
+            self.weighted.push((value, sample.answered));
+            self.answered += sample.answered;
+        }
+        self.lost += sample.lost;
+        self.low = self.low.into_iter().chain(sample.lo).min();
+        self.high = self.high.max(sample.hi);
     }
 
-    pub(super) fn answered(&self) -> i64 { self.medians.iter().map(|&(_, w)| w).sum() }
+    // Locate both middle ranks in a single pass without expanding hourly weights.
+    fn midpoint(&mut self) -> Option<i64> {
+        self.weighted.sort_unstable();
+        let mut lower = None;
+        let mut through = 0;
+        for &(value, weight) in &self.weighted {
+            through += weight;
+            if through >= (self.answered + 1) / 2 {
+                let left = *lower.get_or_insert(value);
+                if through > self.answered / 2 {
+                    return Some(((i128::from(left) + i128::from(value)) / 2) as i64);
+                }
+            }
+        }
+        None
+    }
 
-    pub(super) fn median(&mut self) -> Option<i64> {
-        self.medians.sort_unstable();
-        let sum = self.answered();
-        let at_rank = |rank: i64| {
-            let mut acc = 0;
-            self.medians.iter().find(|&&(_, w)| { acc += w; acc >= rank })
+    pub(super) fn finish(&mut self) -> ProbeSample {
+        let result = ProbeSample {
+            median: self.midpoint(),
+            answered: std::mem::take(&mut self.answered),
+            lost: std::mem::take(&mut self.lost),
+            lo: self.low.take(),
+            hi: self.high.take(),
         };
-        Some((at_rank((sum + 1) / 2)?.0 + at_rank(sum / 2 + 1)?.0) / 2)
+        self.weighted.clear();
+        result
     }
 }
 
@@ -57,19 +83,15 @@ struct Lane {
 impl Lane {
     fn finish(&mut self, task_id: i64, ts: i64) -> Value {
         self.queued = false;
-        let tally = &mut self.tally;
-        let mut point = json!({ "task_id": task_id, "ts": ts, "latency": tally.median() });
-        if let (Some(lo), Some(hi)) = (tally.lo, tally.hi) {
-            if hi > lo { point["band"] = json!([lo, hi]); }
+        let sample = self.tally.finish();
+        let mut point = json!({ "task_id": task_id, "ts": ts, "latency": sample.median });
+        if let Some((lo, hi)) = sample.lo.zip(sample.hi).filter(|(lo, hi)| hi > lo) {
+            point["band"] = json!([lo, hi]);
         }
-        if tally.lost > 0 {
-            let count = tally.answered() + tally.lost;
-            point["loss"] = ((100 * tally.lost + count - 1) / count).into();
+        if sample.lost > 0 {
+            let count = sample.answered + sample.lost;
+            point["loss"] = ((100 * sample.lost + count - 1) / count).into();
         }
-        tally.medians.clear();
-        tally.lo = None;
-        tally.hi = None;
-        tally.lost = 0;
         point
     }
 }

@@ -2,39 +2,17 @@
 
 use super::sql::*;
 use super::models::{AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
-use crate::crypto::Keyring;
-
-fn decode_notify_channel(row: &Row<'_>, keyring: &Keyring) -> rusqlite::Result<NotifyChannelRow> {
-    let target_enc: String = row.get(3)?;
-    let secret_enc: String = row.get(4)?;
-    Ok(NotifyChannelRow {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        kind: row.get(2)?,
-        target: keyring.open(&target_enc),
-        secret: keyring.open(&secret_enc),
-        groups: row.get(5)?,
-        events: row.get(6)?,
-        enabled: row.get::<_, i64>(7)? != 0,
-        created_at: row.get(8)?,
-    })
-}
-
-const CHANNEL_SELECT: &str =
-    "SELECT id, name, kind, target, secret, groups, events, enabled, created_at FROM notify_channel";
 
 impl Db {
     pub const MAX_NOTIFY_CHANNELS: i64 = 64;
     pub const MAX_ALERT_LOGS: i64 = 500;
 
     pub fn notify_channels(&self) -> Result<Vec<NotifyChannelRow>> {
-        let sql = format!("{CHANNEL_SELECT} ORDER BY id");
-        read_rows(&self.conn(), &sql, [], |row| decode_notify_channel(row, &self.keyring))
+        read_rows(&self.conn(), NotifyChannelRow::ORDERED, [], |row| NotifyChannelRow::decode(row, &self.keyring))
     }
 
     pub fn notify_channel(&self, id: i64) -> Result<Option<NotifyChannelRow>> {
-        let sql = format!("{CHANNEL_SELECT} WHERE id = ?1");
-        read_optional(&self.conn(), &sql, [id], |row| decode_notify_channel(row, &self.keyring))
+        read_optional(&self.conn(), NotifyChannelRow::BY_ID, [id], |row| NotifyChannelRow::decode(row, &self.keyring))
     }
 
     pub fn create_notify_channel(&self, input: &NotifyChannelInput) -> Result<i64> {

@@ -64,10 +64,10 @@ macro_rules! column {
 // Expand the column list once for every fixed query. No SELECT formatting
 // on a list refresh, and no second column order to maintain in a lookup.
 macro_rules! projections {
-    ($model:ident, $columns:expr, $table:ident, { $($key:ident: $tail:literal,)+ }) => {
+    ($model:ident, $columns:expr, $table:ident, { $($key:ident $([$extra:literal])?: $tail:literal,)+ }) => {
         impl $model {
             $(pub(super) const $key: &'static str =
-                concat!("SELECT ", $columns, " FROM ", stringify!($table), " ", $tail);)+
+                concat!("SELECT ", $columns, $($extra,)? " FROM ", stringify!($table), " ", $tail);)+
         }
     };
 }
@@ -269,68 +269,83 @@ impl Traffic {
     }
 }
 
-// Nodes and the edit baseline are request fields, not SQLite columns. Keep
-// their JSON positions while deriving the ordered projection and its reader.
-macro_rules! probe_task {
-    (
-        before_nodes: { $($(#[$head_attr:meta])* $head:ident: $head_ty:ty,)+ }
-        after_nodes: { $($(#[$tail_attr:meta])* $tail:ident: $tail_ty:ty,)+ }
-    ) => {
-        #[derive(Serialize, Deserialize, Debug, Clone)]
-        pub struct PingTask {
-            #[serde(default)]
-            pub id: i64,
-            $($(#[$head_attr])* pub $head: $head_ty,)+
-            #[serde(default)]
-            pub nodes: Vec<i64>,
-            $($(#[$tail_attr])* pub $tail: $tail_ty,)+
-            #[serde(default, skip_serializing)]
-            pub base: Option<Vec<i64>>,
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NotifyChannelInput {
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    #[serde(default)] pub secret: String,
+    #[serde(default)] pub clear_secret: bool,
+    #[serde(default)] pub groups: String,
+    #[serde(default)] pub events: String,
+    #[serde(default = "defaults::enabled")] pub enabled: bool,
+}
+
+// The first field starts the projection. Subsequent fields can map to
+// another column (as col) or derive from prior values without consuming
+// a cell (as _). The latter preserves aliases and request-only fields.
+macro_rules! read_model {
+    ($(#[$extra:meta])* $name:ident from $table:ident ($row:ident $(, $arg:ident: $arg_ty:ty)*) $queries:tt {
+        $(#[$attr:meta])* $first:ident: $first_ty:ty,
+        $($(#[$meta:meta])* $field:ident: $ty:ty $(as $sql:tt)? $(=> $convert:expr)?,)+
+    }) => {
+        $(#[$extra])*
+        #[derive(Debug, Clone)]
+        pub struct $name {
+            $(#[$attr])* pub $first: $first_ty,
+            $($(#[$meta])* pub $field: $ty,)+
         }
 
-        impl PingTask {
-            pub(super) const LIST: &'static str = concat!(
-                "SELECT id",
-                $(", ", stringify!($head),)+
-                $(", ", stringify!($tail),)+
-                " FROM ping_task ORDER BY sort, id"
-            );
+        projections!($name, concat!(stringify!($first), $(read_model!(@column $field $(as $sql)?),)+), $table, $queries);
 
-            pub(super) fn decode(row: &Row<'_>) -> rusqlite::Result<Self> {
-                let mut fields = StrictCursor(row, 0);
-                Ok(Self {
-                    id: fields.next()?,
-                    $($head: fields.next()?,)+
-                    nodes: Vec::new(),
-                    $($tail: fields.next()?,)+
-                    base: None,
-                })
-            }
-        }
-
-        impl Default for PingTask {
-            fn default() -> Self {
-                Self {
-                    id: 0,
-                    $($head: Default::default(),)+
-                    nodes: Vec::new(),
-                    $($tail: probe_task!(@default $tail),)+
-                    base: None,
-                }
+        impl $name {
+            pub(super) fn decode(record: &Row<'_> $(, $arg: $arg_ty)*) -> rusqlite::Result<Self> {
+                let mut $row = StrictCursor(record, 0);
+                let $first: $first_ty = $row.next()?;
+                $(let $field: $ty = read_model!(@cell $row $(, $convert)?);)+
+                Ok(Self { $first, $($field,)+ })
             }
         }
     };
-    (@default kind) => { defaults::protocol() };
-    (@default $other:ident) => { Default::default() };
+    (@column $field:ident as _) => { "" };
+    (@column $field:ident $(as $sql:ident)?) => { concat!(", ", column!($field $(as $sql)?)) };
+    (@cell $row:ident) => { $row.next()? };
+    (@cell $row:ident, $convert:expr) => { $convert };
 }
 
-probe_task! {
-    before_nodes: {
+fn secret_present<S: serde::Serializer>(secret: &str, out: S) -> Result<S::Ok, S::Error> {
+    out.serialize_bool(!secret.is_empty())
+}
+
+read_model! {
+    #[derive(Serialize)]
+    NotifyChannelRow from notify_channel (row, keyring: &Keyring) {
+        ORDERED: "ORDER BY id",
+        BY_ID: "WHERE id = ?1",
+    } {
+        id: i64,
+        name: String,
+        kind: String,
+        target: String => keyring.open(&row.next::<String>()?),
+        #[serde(rename = "secret_set", serialize_with = "secret_present")]
+        secret: String => keyring.open(&row.next::<String>()?),
+        groups: String,
+        events: String,
+        enabled: bool => row.flag()?,
+        created_at: i64,
+    }
+}
+
+read_model! {
+    #[derive(Serialize, Deserialize)]
+    PingTask from ping_task (row) {
+        LIST: "ORDER BY sort, id",
+    } {
+        #[serde(default)] id: i64,
         name: String,
         target: String,
         #[serde(default)] interval: i64,
-    }
-    after_nodes: {
+        #[serde(default)] nodes: Vec<i64> as _ => Vec::new(),
         #[serde(default)] auto_join: bool,
         #[serde(default = "defaults::protocol")] kind: String,
         #[serde(default)] expect_code: i64,
@@ -340,48 +355,30 @@ probe_task! {
         #[serde(default, skip_deserializing)] last_jitter: Option<i64>,
         #[serde(default)] card_pin: bool,
         #[serde(default)] chain: String,
+        #[serde(default, skip_serializing)] base: Option<Vec<i64>> as _ => None,
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct NotifyChannelRow {
-    pub id: i64, pub name: String, pub kind: String, pub target: String, pub secret: String,
-    pub groups: String, pub events: String, pub enabled: bool, pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NotifyChannelInput {
-    pub name: String, pub kind: String, pub target: String, pub secret: String,
-    pub clear_secret: bool, pub groups: String, pub events: String, pub enabled: bool,
-}
-
-// Projection order is the wire order. Generate the SELECT and decoder from
-// the same list so a newly inserted column cannot shift later values.
-macro_rules! read_model {
-    ($(#[$extra:meta])* $name:ident from $table:ident ($row:ident) $queries:tt {
-        $($field:ident: $ty:ty $(=> $convert:expr)?,)+
-    }) => {
-        $(#[$extra])*
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub id: i64,
-            $(pub $field: $ty,)+
+impl Default for PingTask {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            target: String::new(),
+            interval: 0,
+            nodes: Vec::new(),
+            auto_join: false,
+            kind: defaults::protocol(),
+            expect_code: 0,
+            expect_keyword: String::new(),
+            last_cert_days: None,
+            last_status: None,
+            last_jitter: None,
+            card_pin: false,
+            chain: String::new(),
+            base: None,
         }
-
-        projections!($name, concat!("id", $(", ", stringify!($field),)+), $table, $queries);
-
-        impl $name {
-            pub(super) fn decode(record: &Row<'_>) -> rusqlite::Result<Self> {
-                let mut $row = StrictCursor(record, 0);
-                Ok(Self {
-                    id: $row.next()?,
-                    $($field: read_model!(@cell $row $(, $convert)?),)+
-                })
-            }
-        }
-    };
-    (@cell $row:ident) => { $row.next()? };
-    (@cell $row:ident, $convert:expr) => { $convert };
+    }
 }
 
 // Only public projections opt into serialization. Internal records never do.
@@ -390,6 +387,7 @@ read_model! {
     PasskeyInfo from passkey (row) {
         ORDERED: "ORDER BY id",
     } {
+        id: i64,
         name: String,
         created_at: i64,
         last_used: i64,
@@ -400,6 +398,7 @@ read_model! {
     PasskeyRecord from passkey (row) {
         BY_CREDENTIAL: "WHERE cred_id = ?1",
     } {
+        id: i64,
         name: String,
         alg: i64,
         public_key: Vec<u8>,
@@ -412,6 +411,7 @@ read_model! {
     ApiKeyInfo from api_key (row) {
         RECENT: "ORDER BY id DESC",
     } {
+        id: i64,
         name: String,
         prefix: String,
         scopes: String,
@@ -425,6 +425,7 @@ read_model! {
     PanelUserRow from panel_user (row) {
         ORDERED: "ORDER BY id",
     } {
+        id: i64,
         username: String,
         role: String,
         allowed_groups: String,
@@ -437,6 +438,7 @@ read_model! {
     PanelUserRecord from panel_user (row) {
         BY_USER: "WHERE username = ?1",
     } {
+        id: i64,
         username: String,
         password_hash: String,
         role: String,
@@ -449,6 +451,7 @@ read_model! {
     CertificateCheck from ping_task (row) {
         HTTP: "WHERE kind = 'http' ORDER BY sort, id",
     } {
+        id: i64,
         name: String,
         last_cert_days: Option<i64>,
     }
@@ -460,6 +463,7 @@ read_model! {
         RECENT: "ORDER BY id DESC LIMIT ?1",
         BY_ID: "WHERE id = ?1",
     } {
+        id: i64,
         created_at: i64,
         event: String,
         node_name: String,
@@ -487,6 +491,7 @@ read_model! {
         BY_SLUG: "WHERE slug = ?1",
         BY_DOMAIN: "WHERE custom_domain = ?1 LIMIT 1",
     } {
+        id: i64,
         slug: String,
         title: String,
         subtitle: String,
@@ -500,19 +505,74 @@ read_model! {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct StatusPageInput {
-    pub slug: String, pub title: String, pub subtitle: String, pub logo_url: String,
-    pub groups: Option<String>, pub node_ids: Option<Vec<i64>>, pub show_hardware: bool, pub show_matrix: bool,
-    pub custom_domain: String,
+pub(crate) fn deser_string_or_csv<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde_json::Value;
+    match Value::deserialize(d)? {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s),
+        Value::Array(items) => Ok(items.iter().filter_map(Value::as_str)
+            .map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")),
+        _ => Err(serde::de::Error::custom("expected string or array of strings")),
+    }
 }
 
-/// Public incident record (fields sorted alphabetically to keep serialized JSON canonical).
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct IncidentRow {
-    pub body: String, pub created_at: i64, pub id: i64, pub message: String,
-    pub node_ids: Vec<i64>, pub page_slug: String, pub resolved_at: Option<i64>,
-    pub severity: String, pub status: String, pub title: String, pub updated_at: i64,
+// Absent targets preserve links. Explicit null or an empty list clears them.
+fn provided_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    deser_string_or_csv(d).map(Some)
+}
+
+pub(crate) fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<i64>>, D::Error> {
+    use serde_json::Value;
+    let parse = |text: &str| text.trim().parse::<i64>().ok();
+    let mut ids: Vec<_> = match Value::deserialize(d)? {
+        Value::Null => Vec::new(),
+        Value::String(raw) => raw.split(',').filter_map(parse).collect(),
+        Value::Array(items) => items.iter()
+            .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(parse))).collect(),
+        _ => return Err(serde::de::Error::custom("expected array of node ids or CSV string")),
+    };
+    ids.retain(|&id| id > 0);
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(ids))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StatusPageInput {
+    pub slug: String,
+    pub title: String,
+    #[serde(default)] pub subtitle: String,
+    #[serde(default)] pub logo_url: String,
+    #[serde(default)] pub custom_domain: String,
+    #[serde(default, deserialize_with = "provided_groups")]
+    pub groups: Option<String>,
+    #[serde(default, deserialize_with = "deser_id_list")]
+    pub node_ids: Option<Vec<i64>>,
+    #[serde(default)] pub show_hardware: bool,
+    #[serde(default = "defaults::enabled")] pub show_matrix: bool,
+}
+
+// The public incident object has canonical alphabetical field order.
+read_model! {
+    #[derive(Serialize, PartialEq, Eq)]
+    IncidentRow from incident (row) {
+        RECENT: "ORDER BY created_at DESC, id DESC",
+        PAGE: "WHERE page_slug = '' OR page_slug = ?1 ORDER BY created_at DESC, id DESC LIMIT 50",
+        PUBLIC: "WHERE page_slug = '' AND (status <> 'resolved' OR resolved_at >= ?1)
+                 ORDER BY created_at DESC, id DESC LIMIT 20",
+    } {
+        body: String,
+        created_at: i64,
+        id: i64,
+        message: String as _ => body.clone(),
+        node_ids: Vec<i64> => parse_id_csv(&row.next::<String>()?),
+        page_slug: String,
+        resolved_at: Option<i64> => Some(row.next::<i64>()?).filter(|&ts| ts > 0),
+        severity: String,
+        status: String,
+        title: String,
+        updated_at: i64,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -536,6 +596,7 @@ read_model! {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
     } {
+        id: i64,
         name: String,
         domain: String,
         port: u16 => row.next::<i64>()?.clamp(1, 65535) as u16,
@@ -562,15 +623,42 @@ pub struct DomainWatchCheckResult {
     pub resolved_ips: String, pub last_error: String, pub checked_at: i64,
 }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct PushCheckRow {
-    pub id: i64, pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")] pub token: String,
-    #[serde(skip_serializing_if = "String::is_empty")] pub push_url: String,
-    pub group_name: String, pub interval_secs: i64, pub grace_secs: i64, pub last_push_at: i64,
-    pub last_status: String, pub last_ping_ms: Option<i64>, pub last_msg: String, pub down_since: i64,
-    pub notify: bool, pub created_at: i64, pub public: bool, pub node_id: Option<i64>,
-    pub chain: String, pub fail_streak: i64, pub alert_after: i64,
+read_model! {
+    #[derive(Serialize)]
+    PushCheckRow from push_check (row, keyring: &Keyring, reveal: bool) {
+        ORDERED: "ORDER BY id",
+        BY_ID: "WHERE id = ?1",
+        PUBLIC: "WHERE public != 0 ORDER BY id",
+        BY_HASH [", token_hash"]: "WHERE token_hash = ?1",
+    } {
+        id: i64,
+        name: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        token: String as token_enc => {
+            let sealed = row.next::<String>()?;
+            if reveal { keyring.open(&sealed) } else { String::new() }
+        },
+        #[serde(skip_serializing_if = "String::is_empty")]
+        push_url: String as _ => match token.is_empty() {
+            true => String::new(),
+            false => format!("/api/push/{token}"),
+        },
+        group_name: String,
+        interval_secs: i64,
+        grace_secs: i64,
+        last_push_at: i64,
+        last_status: String,
+        last_ping_ms: Option<i64>,
+        last_msg: String,
+        down_since: i64,
+        notify: bool => row.flag()?,
+        created_at: i64,
+        public: bool => row.flag()?,
+        node_id: Option<i64>,
+        chain: String,
+        fail_streak: i64,
+        alert_after: i64 => row.next::<i64>()?.max(1),
+    }
 }
 
 // GitOps binds by name and accepts the two short interval aliases. REST
@@ -635,12 +723,28 @@ pub struct StatusSubscriberRow {
     pub target_mask: String, pub created_at: i64,
 }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct DdnsRuleRow {
-    pub id: i64, pub node_id: i64, pub provider: String, pub zone_id: String, pub record_name: String,
-    #[serde(skip_serializing)] pub token: String,
-    pub token_set: bool, pub ip_mode: String, pub last_ip: String, pub last_sync_at: i64,
-    pub last_error: String, pub enabled: bool, pub created_at: i64,
+read_model! {
+    #[derive(Serialize)]
+    DdnsRuleRow from ddns_rule (row, keyring: &Keyring) {
+        ORDERED: "ORDER BY id",
+        BY_ID: "WHERE id = ?1",
+        ACTIVE: "WHERE node_id = ?1 AND enabled <> 0 ORDER BY id",
+    } {
+        id: i64,
+        node_id: i64,
+        provider: String,
+        zone_id: String,
+        record_name: String,
+        #[serde(skip_serializing)]
+        token: String as token_enc => keyring.open(&row.next::<String>()?),
+        token_set: bool as _ => !token.is_empty(),
+        ip_mode: String,
+        last_ip: String,
+        last_sync_at: i64,
+        last_error: String,
+        enabled: bool => row.flag()?,
+        created_at: i64,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -700,46 +804,6 @@ impl<'a> StrictCursor<'a> {
     fn flag(&mut self) -> rusqlite::Result<bool> {
         Ok(self.next::<i64>()? != 0)
     }
-}
-
-pub(super) fn map_incident_row(row: &Row<'_>) -> rusqlite::Result<IncidentRow> {
-    let mut r = StrictCursor(row, 0);
-    let (id, title, body, severity, status, page_slug) = (r.next()?, r.next()?, r.next::<String>()?, r.next()?, r.next()?, r.next()?);
-    let node_ids = parse_id_csv(&r.next::<String>()?);
-    let (created_at, updated_at, resolved_raw) = (r.next()?, r.next()?, r.next::<i64>()?);
-    Ok(IncidentRow {
-        message: body.clone(), body, created_at, id, node_ids, page_slug,
-        resolved_at: (resolved_raw > 0).then_some(resolved_raw),
-        severity, status, title, updated_at,
-    })
-}
-
-pub(super) fn map_push_check_row(row: &Row<'_>, keyring: &Keyring, reveal_token: bool) -> rusqlite::Result<PushCheckRow> {
-    let mut r = StrictCursor(row, 0);
-    let (id, name, sealed) = (r.next()?, r.next()?, r.next::<String>()?);
-    let token = if reveal_token { keyring.open(&sealed) } else { String::new() };
-    let push_url = if token.is_empty() { String::new() } else { format!("/api/push/{token}") };
-    Ok(PushCheckRow {
-        id, name, token, push_url,
-        group_name: r.next()?, interval_secs: r.next()?, grace_secs: r.next()?,
-        last_push_at: r.next()?, last_status: r.next()?, last_ping_ms: r.next()?,
-        last_msg: r.next()?, down_since: r.next()?, notify: r.flag()?,
-        created_at: r.next()?, public: r.flag()?, node_id: r.next()?,
-        chain: r.next()?, fail_streak: r.next()?, alert_after: r.next::<i64>()?.max(1),
-    })
-}
-
-pub(super) fn map_ddns_rule_row(row: &Row<'_>, keyring: &Keyring) -> rusqlite::Result<DdnsRuleRow> {
-    let mut r = StrictCursor(row, 0);
-    let (id, node_id, provider, zone_id, record_name, sealed) =
-        (r.next()?, r.next()?, r.next()?, r.next()?, r.next()?, r.next::<String>()?);
-    let token = keyring.open(&sealed);
-    let token_set = !token.is_empty();
-    Ok(DdnsRuleRow {
-        id, node_id, provider, zone_id, record_name, token, token_set,
-        ip_mode: r.next()?, last_ip: r.next()?, last_sync_at: r.next()?,
-        last_error: r.next()?, enabled: r.flag()?, created_at: r.next()?,
-    })
 }
 
 pub(super) fn push_sample_stats(

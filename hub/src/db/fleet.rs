@@ -71,6 +71,11 @@ fn next_reset(day: NaiveDate, reset_day: u32, reset_time: u32, zone: &Zone) -> i
 // All readers use the same seven adjacent counters. A display read skips
 // expired buckets; an accounting read keeps them for the rollover decision.
 impl Traffic {
+    // A reset on one interface must not discard growth on the other.
+    pub(crate) fn growth((rx, tx): (i64, i64), prior: (i64, i64)) -> (i64, i64) {
+        (rx.saturating_sub(prior.0).max(0), tx.saturating_sub(prior.1).max(0))
+    }
+
     fn active_period(row: &rusqlite::Row<'_>, start: usize, now: DateTime<Utc>, hub: &Zone) -> rusqlite::Result<String> {
         let zone = Zone::billing(&row.get::<_, String>(start + 2)?, hub);
         let day = billing_date(now, row.get(start + 1)?, &zone);
@@ -108,16 +113,15 @@ impl Traffic {
     }
 
     fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
-        let add = |previous: i64, amount: i64, current| {
-            if current { previous.saturating_add(amount) } else { amount }
-        };
-        self.total_rx = self.total_rx.saturating_add(rx);
-        self.total_tx = self.total_tx.saturating_add(tx);
         let same_month = period == self.month_start;
-        self.month_rx = add(self.month_rx, rx, same_month);
-        self.month_tx = add(self.month_tx, tx, same_month);
-        self.day_rx = add(self.day_rx, rx, same_day);
-        self.day_tx = add(self.day_tx, tx, same_day);
+        for (incoming, outgoing, keep) in [
+            (&mut self.total_rx, &mut self.total_tx, true),
+            (&mut self.month_rx, &mut self.month_tx, same_month),
+            (&mut self.day_rx, &mut self.day_tx, same_day),
+        ] {
+            *incoming = if keep { incoming.saturating_add(rx) } else { rx };
+            *outgoing = if keep { outgoing.saturating_add(tx) } else { tx };
+        }
         self.month_start = period;
     }
 }
@@ -132,6 +136,25 @@ struct TrafficRowState {
     reset_time: u32,
     billing_tz: String,
     hub_tz: Option<String>,
+}
+
+impl TrafficRowState {
+    fn delta(&self, node: i64, boot: &str, totals: (i64, i64), since: Option<i64>) -> (i64, i64) {
+        match self.prev_boot.as_str() {
+            "" => (0, 0),
+            prev if prev == boot => Traffic::growth(totals, self.baseline),
+            prev if prev.split('/').next() != boot.split('/').next()
+                && since.is_some_and(|t| self.last_seen > 0 && t > self.last_seen) =>
+            {
+                info!("node {node} restarted while offline; booking counters since boot");
+                totals
+            }
+            _ => {
+                info!("node {node} boot_id changed; resetting baseline");
+                (0, 0)
+            }
+        }
+    }
 }
 
 fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
@@ -610,21 +633,7 @@ impl Db {
         let hub = Zone::hub(st.hub_tz.as_deref());
         let billing_zone = Zone::billing(&st.billing_tz, &hub);
 
-        let delta = if st.prev_boot.is_empty() {
-            (0, 0)
-        } else if st.prev_boot == boot_id {
-            let growth = |value: i64, prior| value.saturating_sub(prior).max(0);
-            (growth(rx, st.baseline.0), growth(tx, st.baseline.1))
-        } else if st.prev_boot.split('/').next() != boot_id.split('/').next()
-            && booted.is_some_and(|b| st.last_seen > 0 && b > st.last_seen)
-        {
-            info!("node {node_id} restarted while offline; booking counters since boot");
-            (rx, tx)
-        } else {
-            info!("node {node_id} boot_id changed; resetting baseline");
-            (0, 0)
-        };
-
+        let delta = st.delta(node_id, boot_id, (rx, tx), booted);
         let mut totals = st.counters;
         let now = Utc::now();
         // Delayed reports may advance a bucket, never move it back unless
@@ -642,10 +651,9 @@ impl Db {
         let sql = "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4,
                    total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
                    day_rx = ?10, day_tx = ?11, day_start = ?12 WHERE node_id = ?1";
-        let Traffic { total_rx, total_tx, month_rx, month_tx, month_start, day_rx, day_tx, .. } = &totals;
         conn.prepare_cached(sql)?.execute((
-            node_id, boot_id, rx, tx, total_rx, total_tx,
-            month_rx, month_tx, month_start, day_rx, day_tx, day,
+            node_id, boot_id, rx, tx, totals.total_rx, totals.total_tx,
+            totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
         totals.next_reset = next_reset(sample_day, st.reset_day, st.reset_time, &billing_zone);
         Ok(totals)
