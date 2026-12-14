@@ -1,7 +1,7 @@
 //! SQLite storage coordinator: pooled read-only readers, batched telemetry writes, settings cache, and domain submodules.
 
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
-mod models; mod probes; mod schema; mod status; mod telemetry;
+mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 
 use std::{
     collections::HashMap,

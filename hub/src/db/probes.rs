@@ -1,4 +1,4 @@
-//! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, matrix aggregation, and blockage diagnosis.
+//! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, and blockage diagnosis.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,10 +6,10 @@ use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 
-use super::models::{weighted_median, weighted_percentile, PingTask, ProbeDiagSummary, Span};
+use super::models::{PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::rolled_watermark;
-use super::{let_waiters_in, read_rows, Db, DETAIL_DAYS, MAX_RETENTION_DAYS, PING_HOURS, PING_ROWS};
+use super::{let_waiters_in, read_rows, Db, DETAIL_DAYS, PING_HOURS, PING_ROWS};
 
 pub(super) struct ProbeSample { pub answered: i64, pub lost: i64, pub median: Option<i64>, pub lo: Option<i64>, pub hi: Option<i64> }
 
@@ -54,54 +54,6 @@ fn flush_bucket(out: &mut Vec<Value>, open: &mut Vec<(i64, ProbeTally)>, ts: i64
             entry["loss"] = ((100 * tally.lost + denom - 1) / denom).into();
         }
         out.push(entry);
-    }
-}
-
-#[derive(Default)]
-struct MatrixCellAcc {
-    answered: u64, lost: u64, sum_ms: u64, latest_ms: Option<i64>, prev_ms: Option<i64>,
-    jitter_sum: u64, jitter_pairs: u64, weighted: Vec<(i64, u64)>,
-}
-
-impl MatrixCellAcc {
-    fn push_hour(&mut self, answered: u64, lost: u64, median: Option<i64>, hi: Option<i64>) {
-        self.answered += answered;
-        self.lost += lost;
-        if answered == 0 {
-            return;
-        }
-        let Some(m) = median else { return };
-        let m_u64 = m.max(0) as u64;
-        self.latest_ms = Some(m);
-        if answered > 1 {
-            if let Some(h) = hi.filter(|&v| v > m) {
-                self.weighted.push((m, answered - 1));
-                self.weighted.push((h, 1));
-                self.sum_ms = self
-                    .sum_ms
-                    .saturating_add(m_u64.saturating_mul(answered - 1))
-                    .saturating_add(h.max(0) as u64);
-                return;
-            }
-        }
-        self.weighted.push((m, answered));
-        self.sum_ms = self.sum_ms.saturating_add(m_u64.saturating_mul(answered));
-    }
-
-    fn push_raw(&mut self, latency: i64) {
-        if latency < 0 {
-            self.lost += 1;
-            return;
-        }
-        self.answered += 1;
-        self.latest_ms = Some(latency);
-        self.sum_ms = self.sum_ms.saturating_add(latency as u64);
-        if let Some(prev) = self.prev_ms {
-            self.jitter_sum = self.jitter_sum.saturating_add(latency.abs_diff(prev));
-            self.jitter_pairs += 1;
-        }
-        self.prev_ms = Some(latency);
-        self.weighted.push((latency, 1));
     }
 }
 
@@ -664,177 +616,6 @@ impl Db {
             .map(|(tid, (lost, total))| (tid.to_string(), json!(100.0 * lost as f64 / total as f64)))
             .collect();
         Ok((out, Value::Object(loss)))
-    }
-
-    pub fn latency_matrix(&self, hours: i64, full: bool, now: i64) -> Result<Value> {
-        self.latency_matrix_filtered(hours, full, now, None)
-    }
-
-    pub fn latency_matrix_filtered(
-        &self,
-        hours: i64,
-        full: bool,
-        now: i64,
-        only_nodes: Option<&HashSet<i64>>,
-    ) -> Result<Value> {
-        let clamped_hours = hours.clamp(1, MAX_RETENTION_DAYS * 24);
-        let since = now.saturating_sub(clamped_hours * 3_600);
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-
-        let node_sql = if full || only_nodes.is_some() {
-            "SELECT id, name, country FROM node ORDER BY sort, id"
-        } else {
-            "SELECT id, name, country FROM node WHERE public != 0 ORDER BY sort, id"
-        };
-        let mut nodes: Vec<(i64, String, String)> = conn
-            .prepare_cached(node_sql)?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
-        if let Some(allowed) = only_nodes {
-            nodes.retain(|(id, _, _)| allowed.contains(id));
-        }
-        let visible_nodes: HashSet<i64> = nodes.iter().map(|&(id, _, _)| id).collect();
-
-        let mut assigned_tasks = HashSet::new();
-        {
-            let mut stmt = conn.prepare_cached("SELECT task_id, node_id FROM ping_node")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let tid: i64 = r.get(0)?;
-                let nid: i64 = r.get(1)?;
-                if visible_nodes.contains(&nid) {
-                    assigned_tasks.insert(tid);
-                }
-            }
-        }
-
-        let mut tasks_json = Vec::new();
-        let mut visible_tasks = HashSet::new();
-        let mut fallback_jitter: HashMap<i64, Option<i64>> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, name, kind, last_status, last_cert_days, last_jitter, chain
-                 FROM ping_task ORDER BY sort, id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let chain: String = r.get(6)?;
-                if chain.trim().starts_with("push:") || (!full && !assigned_tasks.contains(&id)) {
-                    continue;
-                }
-                let cert_days: Option<i64> = r.get(4)?;
-                let last_jitter: Option<i64> = r.get(5)?;
-                visible_tasks.insert(id);
-                fallback_jitter.insert(id, last_jitter);
-                tasks_json.push(json!({
-                    "id": id,
-                    "name": r.get::<_, String>(1)?,
-                    "kind": r.get::<_, String>(2)?,
-                    "last_status": r.get::<_, Option<i64>>(3)?,
-                    "last_cert_days": cert_days,
-                    "cert_days": cert_days,
-                    "last_jitter": last_jitter,
-                }));
-            }
-        }
-
-        let mut cells_json = Vec::new();
-        let mut nodes_json = Vec::with_capacity(nodes.len());
-        let mut newest_q = conn.prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?;
-        let mut hour_q = conn.prepare_cached(
-            "SELECT task_id, answered, lost, latency, hi FROM ping_hour
-             WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
-               AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)
-             ORDER BY ts",
-        )?;
-        let mut raw_q = conn.prepare_cached(
-            "SELECT task_id, latency FROM ping_record
-             WHERE node_id = ?1 AND ts >= ?2
-               AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)
-             ORDER BY ts",
-        )?;
-
-        for (node_id, name, country) in nodes {
-            let mut by_task: HashMap<i64, MatrixCellAcc> = HashMap::new();
-            let raw_from = if clamped_hours > DETAIL_DAYS * 24 {
-                let newest: Option<i64> = newest_q.query_row([node_id], |r| r.get(0))?;
-                since.max(mark).max(newest.unwrap_or(0) - DETAIL_DAYS * 86_400)
-            } else {
-                since
-            };
-            if raw_from > since {
-                let mut rows = hour_q.query(params![node_id, since, raw_from])?;
-                while let Some(r) = rows.next()? {
-                    let tid: i64 = r.get(0)?;
-                    if !visible_tasks.contains(&tid) {
-                        continue;
-                    }
-                    by_task.entry(tid).or_default().push_hour(
-                        r.get::<_, i64>(1)?.max(0) as u64,
-                        r.get::<_, i64>(2)?.max(0) as u64,
-                        r.get(3)?,
-                        r.get(4)?,
-                    );
-                }
-            }
-            {
-                let mut rows = raw_q.query(params![node_id, raw_from])?;
-                while let Some(r) = rows.next()? {
-                    let tid: i64 = r.get(0)?;
-                    if !visible_tasks.contains(&tid) {
-                        continue;
-                    }
-                    by_task.entry(tid).or_default().push_raw(r.get(1)?);
-                }
-            }
-
-            let mut node_cells = Map::new();
-            let mut tids: Vec<i64> = by_task.keys().copied().collect();
-            tids.sort_unstable();
-            for tid in tids {
-                let Some(mut acc) = by_task.remove(&tid) else { continue };
-                let total = acc.answered + acc.lost;
-                if total == 0 {
-                    continue;
-                }
-                let loss_pct = (acc.lost as f64 * 10_000.0 / total as f64).round() / 100.0;
-                let (med, p95, avg, jitter) = if acc.answered == 0 || acc.weighted.is_empty() {
-                    (None, None, None, None)
-                } else {
-                    acc.weighted.sort_unstable_by_key(|&(lat, _)| lat);
-                    let avg_val = (acc.sum_ms as f64 * 10.0 / acc.answered as f64).round() / 10.0;
-                    let j_val = acc
-                        .jitter_sum
-                        .saturating_add(acc.jitter_pairs / 2)
-                        .checked_div(acc.jitter_pairs)
-                        .map(|v| v as i64)
-                        .or_else(|| fallback_jitter.get(&tid).copied().flatten());
-                    (
-                        Some(weighted_median(&acc.weighted, acc.answered)),
-                        Some(weighted_percentile(&acc.weighted, acc.answered, 95)),
-                        Some(avg_val),
-                        j_val,
-                    )
-                };
-                node_cells.insert(
-                    tid.to_string(),
-                    json!({
-                        "latest": acc.latest_ms, "avg": avg, "median_ms": med, "p95_ms": p95,
-                        "loss": loss_pct, "loss_pct": loss_pct, "samples": total, "jitter": jitter,
-                    }),
-                );
-                cells_json.push(json!({
-                    "node_id": node_id, "task_id": tid, "latest": acc.latest_ms, "avg": avg,
-                    "median_ms": med, "p95_ms": p95, "loss_pct": loss_pct, "samples": total, "jitter": jitter,
-                }));
-            }
-            nodes_json.push(json!({ "id": node_id, "node_id": node_id, "name": name, "country": country, "cells": node_cells }));
-        }
-
-        Ok(json!({ "hours": clamped_hours, "nodes": nodes_json, "tasks": tasks_json, "cells": cells_json }))
     }
 
     fn visit_probe_windows(
