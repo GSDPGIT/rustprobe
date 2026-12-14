@@ -24,16 +24,12 @@ const TRACE_DEADLINE: Duration = Duration::from_secs(10);
 const UNLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct NodeConfig {
-    #[serde(default)]
     pub watch_targets: Vec<String>,
-    #[serde(default)]
     pub enable_route_check: bool,
-    #[serde(default)]
     pub enable_unlock_check: bool,
-    #[serde(default)]
     pub enable_ssh_audit: bool,
-    #[serde(default)]
     pub enable_homelab: bool,
 }
 
@@ -58,86 +54,81 @@ pub fn read_snapshot(shared: &SharedInspector) -> InspectorSnapshot {
 /// When `immediate` is true (e.g. on an admin `reprobe` RPC), route and unlock
 /// checks start immediately without the initial startup stagger delay.
 pub fn respawn_inspector(
-    handles: &mut Vec<tokio::task::JoinHandle<()>>,
-    cfg: NodeConfig,
+    handles: &mut tokio::task::JoinSet<()>,
+    cfg: &NodeConfig,
     shared: &SharedInspector,
     tls_cfg: &Arc<rustls::ClientConfig>,
     immediate: bool,
 ) {
-    for h in handles.drain(..) {
-        h.abort();
-    }
+    *handles = tokio::task::JoinSet::new();
 
     let targets: Vec<String> = cfg
         .watch_targets
-        .into_iter()
-        .map(|s| s.trim().to_owned())
+        .iter()
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty() && s.len() <= 96)
         .take(MAX_WATCH_TARGETS)
+        .map(str::to_owned)
         .collect();
 
-    if targets.is_empty() {
-        if let Ok(mut g) = shared.lock() {
-            g.services.clear();
+    if let Ok(mut snapshot) = shared.lock() {
+        if targets.is_empty() {
+            snapshot.services.clear();
         }
-    } else {
-        let state = Arc::clone(shared);
-        handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(SERVICE_CHECK_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if !cfg.enable_route_check {
+            snapshot.routes.clear();
+        }
+        if !cfg.enable_unlock_check {
+            snapshot.unlocks.clear();
+        }
+    }
+
+    if !targets.is_empty() {
+        let state = shared.clone();
+        handles.spawn(async move {
+            let mut ticker = crate::session::cadence(Duration::ZERO, SERVICE_CHECK_INTERVAL);
             loop {
                 ticker.tick().await;
                 let results = check_all_services(&targets).await;
-                if let Ok(mut g) = state.lock() {
-                    g.services = results;
+                if let Ok(mut snapshot) = state.lock() {
+                    snapshot.services = results;
                 }
             }
-        }));
+        });
     }
 
+    let delay = |seconds| if immediate { Duration::ZERO } else { Duration::from_secs(seconds) };
     if cfg.enable_route_check {
-        let state = Arc::clone(shared);
-        handles.push(tokio::spawn(async move {
-            if !immediate {
-                tokio::time::sleep(Duration::from_secs(12)).await;
-            }
-            let mut ticker = tokio::time::interval(DEEP_PROBE_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let routes = probe_carrier_routes().await;
-                if !routes.is_empty() {
-                    if let Ok(mut g) = state.lock() {
-                        g.routes = routes;
-                    }
-                }
-            }
-        }));
-    } else if let Ok(mut g) = shared.lock() {
-        g.routes.clear();
+        handles.spawn(refresh_deep(shared.clone(), delay(12), probe_carrier_routes, |s| &mut s.routes));
     }
-
     if cfg.enable_unlock_check {
-        let state = Arc::clone(shared);
-        let tls = Arc::clone(tls_cfg);
-        handles.push(tokio::spawn(async move {
-            if !immediate {
-                tokio::time::sleep(Duration::from_secs(16)).await;
+        let (state, tls, wait) = (shared.clone(), tls_cfg.clone(), delay(16));
+        handles.spawn(async move {
+            refresh_deep(state, wait, || probe_unlocks(&tls), |s| &mut s.unlocks).await;
+        });
+    }
+}
+
+// Retain the last successful deep snapshot on an empty sample. Services
+// deliberately differ: their current snapshot may legitimately be empty.
+async fn refresh_deep<T, F: std::future::Future<Output = Vec<T>>>(
+    state: SharedInspector,
+    delay: Duration,
+    read: impl Fn() -> F,
+    field: fn(&mut InspectorSnapshot) -> &mut Vec<T>,
+) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let mut schedule = crate::session::cadence(Duration::ZERO, DEEP_PROBE_INTERVAL);
+    loop {
+        schedule.tick().await;
+        let fresh = read().await;
+        if !fresh.is_empty() {
+            if let Ok(mut snapshot) = state.lock() {
+                *field(&mut snapshot) = fresh;
             }
-            let mut ticker = tokio::time::interval(DEEP_PROBE_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let unlocks = probe_unlocks(&tls).await;
-                if !unlocks.is_empty() {
-                    if let Ok(mut g) = state.lock() {
-                        g.unlocks = unlocks;
-                    }
-                }
-            }
-        }));
-    } else if let Ok(mut g) = shared.lock() {
-        g.unlocks.clear();
+        }
     }
 }
 

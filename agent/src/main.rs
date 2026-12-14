@@ -199,6 +199,17 @@ mod tests {
         assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
     }
 
+    fn scheduled(id: i64, target: &str, interval: u64) -> PingTask {
+        PingTask {
+            id,
+            target: target.into(),
+            interval,
+            kind: "tcp".into(),
+            expect_code: 0,
+            expect_keyword: String::new(),
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn zero_interval_worker_ticks_at_floor_and_stops_on_removal() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -206,28 +217,30 @@ mod tests {
             tx, reply_method: "ping", allow_private: false, use_cbor: false, tls_cfg: shared_tls_config(),
         };
         // A filtered literal produces a result without DNS or a network connection.
-        let task = PingTask {
-            id: 1, target: "127.0.0.1:1".into(), interval: 0, kind: "tcp".into(),
-            expect_code: 0, expect_keyword: String::new(),
-        };
-        let mut workers = Vec::new();
+        let task = scheduled(1, "127.0.0.1:1", 0);
+        let mut workers = std::collections::HashMap::new();
         sync_ping_workers(&mut workers, vec![task.clone()], &ctx);
-        let original = workers[0].2.abort_handle();
+        let original = workers[&1].handle.abort_handle();
         let timeout = Duration::from_secs(6);
-        tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+        let mut next = async || tokio::time::timeout(timeout, rx.recv()).await.unwrap();
+        next().await.unwrap();
         let start = Instant::now();
-        tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+        next().await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(5));
         assert!(!original.is_finished());
 
         let changed = PingTask { interval: 60, ..task };
-        sync_ping_workers(&mut workers, vec![changed], &ctx);
-        tokio::time::timeout(timeout, rx.recv()).await.unwrap().unwrap();
+        sync_ping_workers(&mut workers, vec![changed.clone()], &ctx);
+        next().await.unwrap();
         assert!(original.is_finished());
-        assert!(!workers[0].2.is_finished());
+        let updated = workers[&1].handle.abort_handle();
+        assert!(!updated.is_finished());
+        let conflict = PingTask { interval: 9, ..changed.clone() };
+        sync_ping_workers(&mut workers, vec![conflict, changed], &ctx);
+        assert_eq!(workers[&1].handle.id(), updated.id());
         sync_ping_workers(&mut workers, Vec::new(), &ctx);
         drop(ctx);
-        assert!(tokio::time::timeout(timeout, rx.recv()).await.unwrap().is_none());
+        assert!(next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -276,35 +289,42 @@ mod tests {
         assert_eq!(decode_task_list(wrapped).unwrap().len(), MAX_PING_TASKS);
         assert_eq!(decode_task_list(serde_json::json!(tasks)).unwrap().len(), MAX_PING_TASKS);
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build().unwrap();
+        let rt = super::agent_runtime().unwrap();
         let _guard = rt.enter();
         let (tx, _rx) = mpsc::channel(8);
         let ctx = ProbeRunnerCtx { tx, reply_method: "ping", allow_private: false, use_cbor: true, tls_cfg: shared_tls_config() };
-        let mk = |id, tgt: &str| PingTask { id, target: tgt.into(), interval: 60, kind: "tcp".into(), expect_code: 0, expect_keyword: String::new() };
-        let mut workers = Vec::new();
+        let mk = |id, target: &str| scheduled(id, target, 60);
+        let mut workers = std::collections::HashMap::new();
         sync_ping_workers(&mut workers, vec![mk(1, "a:1"), mk(2, "b:2")], &ctx);
-        let (id1, id2) = (workers[0].2.id(), workers[1].2.id());
+        let (id1, id2) = (workers[&1].handle.id(), workers[&2].handle.id());
         sync_ping_workers(&mut workers, vec![mk(1, "a:1"), mk(2, "c:3"), mk(3, "d:4")], &ctx);
         assert_eq!(workers.len(), 3);
-        assert_eq!(workers[0].2.id(), id1);
-        assert_ne!(workers[1].2.id(), id2);
+        assert_eq!(workers[&1].handle.id(), id1);
+        assert_ne!(workers[&2].handle.id(), id2);
         sync_ping_workers(&mut workers, (0..200).map(|i| mk(i, "f:6")).collect(), &ctx);
         assert_eq!(workers.len(), MAX_PING_TASKS);
+        let previous = workers[&1].handle.id();
+        let renamed = ProbeRunnerCtx { reply_method: "ping.result", ..ctx };
+        sync_ping_workers(&mut workers, vec![mk(1, "f:6")], &renamed);
+        assert_eq!(workers.len(), 1);
+        assert_ne!(workers[&1].handle.id(), previous);
 
         let sample = |disk: u64| Metrics {
-            boot_id: "b".into(), iface: String::new(), uptime: 10, cpu: 1.0,
+            boot_id: "b".into(), uptime: 10, cpu: 1.0,
             cpu_steal: Some(0.2), cpu_iowait: Some(0.3), load: [0.1, 0.2, 0.3],
             mem_total: 100, mem_used: 40, mem_cached: Some(20), swap_total: 0, swap_used: 0,
-            disk_total: disk, disk_used: 2, disk_read: None, disk_write: None, disks: Vec::new(),
-            net_rx_total: 0, net_tx_total: 0, net_rx: 0, net_tx: 0, tcp: 1, udp: 0, procs: 5,
-            temp: None, containers_running: Some(2), containers_total: Some(3),
-            containers: Vec::new(), gpus: Vec::new(),
+            disk_total: disk,
+            disk_used: 2,
+            tcp: 1,
+            procs: 5,
+            containers_running: Some(2),
+            containers_total: Some(3),
             smart: vec![SmartInfo { device: "nvme0n1".into(), model: "SSD".into(), health: "ok".into(), temp: Some(38.0), wear_pct: Some(1), power_hours: Some(100) }],
             oom_kills: Some(0),
             routes: vec![RouteInfo { carrier: "CT".into(), detail: "59.43.*".into(), line: "CN2".into(), rtt_ms: Some(34) }],
-            services: Vec::new(), unlocks: Vec::new(),
             pve: Some(PveInfo { lxc_running: 2, lxc_total: 3, qemu_running: 1, qemu_total: 1 }),
-            ssh_failed: Some(7), ssh_status: None, ups: None, zfs: Vec::new(),
+            ssh_failed: Some(7),
+            ..Metrics::default()
         };
         let decode = |m: Message| -> serde_json::Value {
             let v: serde_json::Value = match m {

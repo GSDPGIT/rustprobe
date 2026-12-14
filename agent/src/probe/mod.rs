@@ -38,7 +38,7 @@ pub struct PingTask {
     pub expect_keyword: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PingResult {
     pub task_id: i64,
     pub latency_ms: i32,
@@ -61,10 +61,7 @@ impl PingResult {
         Self {
             task_id,
             latency_ms,
-            jitter_ms: None,
-            status_code: None,
-            cert_days: None,
-            chain_ok: None,
+            ..Self::default()
         }
     }
 }
@@ -96,15 +93,16 @@ pub async fn execute_probe(
     allow_private: bool,
     tls_cfg: &Arc<rustls::ClientConfig>,
 ) -> Option<PingResult> {
-    if task.kind.eq_ignore_ascii_case("http") || task.kind.eq_ignore_ascii_case("https") {
-        http::run_http_probe(task, allow_private, tls_cfg).await
-    } else if task.kind.eq_ignore_ascii_case("icmp") {
-        let rtt = icmp_ping(&task.target, allow_private).await?;
-        Some(PingResult::simple(task.id, rtt))
-    } else {
-        let rtt = tcp_ping(&task.target, allow_private).await?;
-        Some(PingResult::simple(task.id, rtt))
+    let kind = task.kind.as_str();
+    if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https") {
+        return http::run_http_probe(task, allow_private, tls_cfg).await;
     }
+    let latency = if kind.eq_ignore_ascii_case("icmp") {
+        icmp_ping(&task.target, allow_private).await
+    } else {
+        tcp_ping(&task.target, allow_private).await
+    };
+    latency.map(|ms| PingResult::simple(task.id, ms))
 }
 
 pub async fn tcp_ping(target: &str, allow_private: bool) -> Option<i32> {

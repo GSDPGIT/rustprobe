@@ -129,14 +129,12 @@ pub fn take_snapshot(shared: &SharedHomelab) -> HomelabReport {
 
 /// Spawns or replaces the 60s background tasks for `enable_ssh_audit` and `enable_homelab`.
 pub fn respawn_homelab(
-    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    handles: &mut tokio::task::JoinSet<()>,
     enable_ssh_audit: bool,
     enable_homelab: bool,
     shared: &SharedHomelab,
 ) {
-    for h in handles.drain(..) {
-        h.abort();
-    }
+    *handles = tokio::task::JoinSet::new();
 
     if !enable_ssh_audit {
         if let Ok(mut g) = shared.lock() {
@@ -155,10 +153,9 @@ pub fn respawn_homelab(
     #[cfg(unix)]
     if enable_ssh_audit {
         let state = Arc::clone(shared);
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let mut tracker = SshLogTracker::default();
-            let mut ticker = tokio::time::interval(SLOW_TICK);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ticker = crate::session::cadence(Duration::ZERO, SLOW_TICK);
             loop {
                 ticker.tick().await;
                 let (failed, alerts, status) = tracker.sample_host().await;
@@ -188,7 +185,7 @@ pub fn respawn_homelab(
                     }
                 }
             }
-        }));
+        });
     }
 
     #[cfg(not(unix))]
@@ -200,10 +197,9 @@ pub fn respawn_homelab(
 
     if enable_homelab {
         let state = Arc::clone(shared);
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let mut sampler = HomelabSampler::default();
-            let mut ticker = tokio::time::interval(SLOW_TICK);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ticker = crate::session::cadence(Duration::ZERO, SLOW_TICK);
             loop {
                 ticker.tick().await;
                 let (pve, ups, zfs) = sampler.sample().await;
@@ -213,7 +209,7 @@ pub fn respawn_homelab(
                     g.zfs = zfs;
                 }
             }
-        }));
+        });
     }
 }
 
