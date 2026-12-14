@@ -922,9 +922,9 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
     expect(titles).toEqual(["布局主题与配色", "探测微条与假卡片", "悬浮浮窗内容", "背景与自定义样式"])
   })
 
-  it("registers all 14 final curated Studio Skins cleanly in config and theme.json without # numbers and with s317 as default", () => {
+  it("registers all 19 curated Studio Skins cleanly in config and theme.json without # numbers and with s317 as default", () => {
     expect(DEFAULT_CONFIG.layout).toBe("s317")
-    expect(STUDIO_SKINS).toHaveLength(14)
+    expect(STUDIO_SKINS).toHaveLength(19)
     expect(STUDIO_SKINS.map((s) => s.id)).toEqual([
       "s317",
       "s06",
@@ -940,13 +940,18 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
       "s495",
       "s516",
       "s537",
+      "s701",
+      "s702",
+      "s703",
+      "s704",
+      "s705",
     ])
 
     const layoutField = themeManifest.config.find((entry) => "key" in entry && entry.key === "layout")
     expect(layoutField).toBeDefined()
     const options =
       layoutField && "options" in layoutField && Array.isArray(layoutField.options) ? layoutField.options : []
-    expect(options).toHaveLength(14)
+    expect(options).toHaveLength(19)
     const optionValues = new Set(options.map((o) => o.value))
 
     for (const skin of STUDIO_SKINS) {

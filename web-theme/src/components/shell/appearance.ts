@@ -183,6 +183,12 @@ export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId,
       for (const k of ["rustprobe_layout", "rustprobe_layout_light", "rustprobe_layout_dark", "rustprobe_palette", "skin"]) {
         localStorage.removeItem(k)
       }
+      const url = new URL(location.href)
+      if (url.searchParams.has("layout") || url.searchParams.has("skin")) {
+        url.searchParams.delete("layout")
+        url.searchParams.delete("skin")
+        history.replaceState(history.state, "", url.pathname + url.search + url.hash)
+      }
     } catch {}
     syncAppearanceDom(siteLayout, sitePalette, isDark)
     setOverride({})

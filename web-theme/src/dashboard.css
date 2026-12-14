@@ -100,13 +100,6 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-  /* Uniform 75% desktop visual density across 1K / 2K / 4K screens.
-   * Scoped to .rp-scale-shell so fixed overlays (HoverPanorama, SkinDrawerPanel, Modals) keep exact 1:1 viewport coords. */
-  @media (min-width: 1024px) {
-    .rp-scale-shell {
-      zoom: 0.75;
-    }
-  }
   h1, h2, h3, h4 {
     letter-spacing: -0.02em;
   }
@@ -1639,7 +1632,61 @@
   --qv-heat-4: #99f6e4;
 }
 
-/* 18 Handpicked Curated Studio Skins (#29–#97): intrinsic light/dark canvas & glass harmonization */
+/* Common surfaces; each design keeps its own chart palette and card geometry. */
+[data-studio="1"] {
+  --rp-panel-shadow: 0 2px 3px #17264105, 0 9px 26px -18px #24426d30;
+  --rp-hairline: color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+[data-studio="1"].dark {
+  --rp-panel-shadow: inset 0 1px 0 #ffffff09, 0 9px 30px -18px #0008;
+}
+[data-studio="1"] .skin-header {
+  background: color-mix(in srgb, var(--card) 86%, transparent);
+  border-bottom-color: var(--rp-hairline);
+  backdrop-filter: saturate(145%) blur(20px);
+}
+.skin-header [aria-label="View Mode"] {
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+  border: 1px solid var(--rp-hairline);
+  border-radius: 11px;
+}
+.skin-header [aria-label="View Mode"] button { border-radius: 8px; }
+.skin-header [aria-label="View Mode"] [aria-pressed="true"] {
+  background: var(--card);
+  color: var(--brand);
+  font-weight: 650;
+  box-shadow: 0 1px 3px #0e23341a, inset 0 0 0 1px var(--rp-hairline);
+}
+.rp-overview .surface {
+  min-width: 0;
+  position: relative;
+  box-shadow: var(--rp-panel-shadow);
+}
+.rp-overview .tnum { font-feature-settings: "tnum", "lnum"; }
+.rp-overview .text-xl { font-weight: 660; letter-spacing: -.035em; }
+@media (min-width: 1024px) {
+  .rp-overview .surface { padding: 17px; }
+  .rp-overview .text-xl { font-size: 1.42rem; line-height: 1.32; }
+}
+@media (max-width: 1023px) {
+  .rp-overview > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+[data-skin-fx] h3 { letter-spacing: -.015em; }
+[data-skin-fx="s317"] h3 { font-size: 15px; }
+[data-skin-fx="s317"] .tnum.grid { font-size: 11px; }
+[data-skin-fx] .rp-share { opacity: .74; }
+@media (hover: hover) and (pointer: fine) {
+  [data-skin-fx] .rp-share { opacity: .28; }
+  [data-skin-fx]:hover .rp-share { opacity: .8; }
+}
+[data-skin-fx] .rp-share:is(:hover, :focus-visible) { opacity: 1; background: var(--muted); }
+[data-skin-fx]:focus-visible, [data-skin-fx] .rp-share:focus-visible, .skin-header button:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+[data-studio="1"] .rp-overview .surface:first-child {
+  background: linear-gradient(118deg, color-mix(in srgb, var(--brand) 8%, var(--card)), var(--card));
+}
 [data-studio="1"][data-studio-tone="dark"],
 .dark[data-studio="1"][data-studio-tone="dark"] {
   color-scheme: dark;

@@ -324,6 +324,9 @@ for (const [k, l] of [["monthly", "月付"], ["yearly", "年付"], ["once", "买
   deq(realSecs.map((s) => s.label), ["布局主题与配色", "探测微条与假卡片", "悬浮浮窗内容", "背景与自定义样式"])
   const realFlds = configFields(realTheme.config)
   eq(realFlds.length, 33)
+  for (const layout of ["s701", "s702", "s703", "s704", "s705"]) {
+    eq(configValues(realFlds, { layout }).layout, layout)
+  }
   eq(realSecs.reduce((acc, s) => acc + s.fields.length, 0), 33)
 
   for (const [legacy, exp] of Object.entries(LEGACY_SKIN_MAP)) {

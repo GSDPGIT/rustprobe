@@ -1,6 +1,9 @@
-export type StudioSkinId = "s317" | "s06" | "s43" | "s256" | "s684" | "s788" | "s29" | "s94" | "s356" | "s374" | "s396" | "s495" | "s516" | "s537"
+import { EDITIONS, type EditionStyle, type EditionId } from "./collection"
+
+export type StudioSkinId = EditionId | "s317" | "s06" | "s43" | "s256" | "s684" | "s788" | "s29" | "s94" | "s356" | "s374" | "s396" | "s495" | "s516" | "s537"
 
 export type StudioArch =
+  | EditionStyle
   | "capsule-rings"
   | "capsule-bars"
   | "compact-4col"
@@ -181,6 +184,7 @@ const SKIN_PRESETS: readonly SkinPreset[] = [
     light: { pageBg: "#f3f5f9", bgCss: "radial-gradient(circle at 20% 0%, rgba(100,116,139,0.09), transparent 44%), radial-gradient(circle at 80% 0%, rgba(56,189,248,0.08), transparent 44%), #f5f7fb", cardBg: "linear-gradient(180deg, #ffffff 0%, #fafbfd 100%)", subBg: "#f2f5fa", border: "rgba(15,23,42,0.105)", trackBg: "#e3e8f0", barBotRgb: "100,116,139", swatch: ["#f5f7fb", "#334155", "#059669"] },
     dark: { pageBg: "#08090d", bgCss: "radial-gradient(circle at 20% 0%, rgba(148,163,184,0.10), transparent 44%), radial-gradient(circle at 80% 0%, rgba(125,211,252,0.08), transparent 44%), #08090d", cardBg: "linear-gradient(180deg, #131620 0%, #0e1017 100%)", cardSolid: "#11131b", trackBg: "rgba(255,255,255,0.085)", fg: "#f8fafc", muted: "#9099ab", barTopRgb: "241,245,249", swatch: ["#08090d", "#f1f5f9", "#94a3b8"] },
   },
+  ...EDITIONS,
 ] as const
 
 export const STUDIO_SKINS: readonly StudioSkinDef[] = SKIN_PRESETS.map(hydrateSkin)

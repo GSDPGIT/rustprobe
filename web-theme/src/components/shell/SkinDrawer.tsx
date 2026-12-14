@@ -1,121 +1,173 @@
-import { Row, Split, Stack } from "@/components/Layout"
-import { useEffect, useMemo, useState } from "preact/hooks"
-import { getStudioSkin, resolveStudioSkin, STUDIO_SKINS, type LayoutId } from "@/lib/appearanceSchema"
+import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
+import { EDITIONS } from "@/lib/collection"
 import { IconPalette, IconX } from "@/components/Glyphs"
-import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
+import "./skinLibrary.css"
 
-const CURATED_IDS = new Set<string>(["s317", "s516", "s06", "s94", "s256", "s788", "s356", "s374"])
-const CURATED_LIST = STUDIO_SKINS.filter((s) => CURATED_IDS.has(s.id))
+const editions = new Set<string>(EDITIONS.map(item => item.id))
+const library = [...STUDIO_SKINS.filter(item => editions.has(item.id)), ...STUDIO_SKINS.filter(item => !editions.has(item.id))]
+const groups = ["all", "multi", "wide"] as const
+type Group = typeof groups[number]
 
-export function SkinDrawerTrigger({ activeLayout, open, onToggle }: { activeLayout: LayoutId; open: boolean; onToggle: () => void }) {
-  const { lang, t } = useI18n(), skin = getStudioSkin(activeLayout) ?? STUDIO_SKINS[0]
-  return (
-    <button type="button" title={`${t("skinTitle")} · ${lang.startsWith("en") ? skin.nameEn : skin.shortName}`} aria-label={t("skinTitle")} aria-expanded={open} onClick={onToggle}
-      className="inline-flex h-8 items-center gap-1.5 rounded-lg border bg-card px-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
-      <IconPalette className="size-3.5 text-brand" />
-      <span className="inline-flex items-center -space-x-1">
-        {[skin.swatch[1], skin.swatch[2]].map((bg, i) => <span key={i} className="size-2 rounded-full ring-1 ring-black/15 dark:ring-white/25" style={{ background: bg }} />)}
-      </span>
-    </button>
-  )
+function includesSkin(skin: StudioSkinDef, group: Group) {
+  return group === "all" || (group === "wide") === (skin.gridMode === "grid-1")
 }
 
-export function SkinDrawerPanel({ open, setOpen, activeLayout, defaultLayout, isDark, isCustom, onSelectLayout, onReset }: {
-  open: boolean; setOpen: (v: boolean) => void; activeLayout: LayoutId; defaultLayout: LayoutId
-  isDark: boolean; isCustom: boolean; onSelectLayout: (next: LayoutId) => void; onReset: () => void
-}) {
-  const { lang, t } = useI18n(), en = lang.startsWith("en")
-  const [filterMode, setFilterMode] = useState<"all" | "multi" | "wide">("all"), [query, setQuery] = useState("")
+const counts = groups.map(group => library.filter(item => includesSkin(item, group)).length)
+
+function SampleTile({ skin }: { skin: StudioSkinDef }) {
+  const [panel, ink, detail] = skin.swatch
+  const wide = skin.gridMode === "grid-1"
+  const round = skin.arch === "parallax" || skin.arch === "capsule-rings" || skin.arch === "linear-cycle-2col"
+  return <svg aria-hidden="true" className="rp-miniature" viewBox="0 0 76 54" fill="none">
+    <rect width="76" height="54" rx="9" fill={skin.pageBg} />
+    <rect x="5" y="6" width="66" height="42" rx={skin.sharp ? 2 : 6} fill={panel} stroke={skin.border} />
+    <circle cx="13" cy="14" r="2.5" fill={ink} />
+    <path d="M20 14H39" stroke={skin.fg} stroke-width="2.5" stroke-linecap="round" />
+    <rect x="51" y="12" width="13" height="4" rx="2" fill={detail} />
+    {round ? [18, 38, 58].map((x, i) =>
+      <g key={x}>
+        <circle cx={x} cy="32" r="6" stroke={skin.trackBg} stroke-width="3" />
+        <circle cx={x} cy="32" r="6" stroke={i === 1 ? detail : ink} stroke-width="3" stroke-dasharray={9 + i * 8 + " 40"} />
+      </g>
+    ) : wide ? [23, 31, 39].map((y, i) =>
+      <path key={y} d={`M12 ${y}h13m5 0h${30 - i * 6}`} stroke={i === 1 ? detail : ink} stroke-width="3" />
+    ) : skin.arch === "meridian" ? [19, 38, 57].map(x =>
+      <path key={x} d={`M${x - 7} 35a7 7 0 0 1 14 0`} stroke={ink} stroke-width="3" />
+    ) : skin.arch === "estuary" ?
+      <path d="M11 33Q18 39 25 32T39 30T53 25T66 27" stroke={ink} stroke-width="2" />
+    : [3, 7, 5, 9, 13, 6, 8, 12, 10, 17, 6, 12, 8, 4].map((v, i) =>
+      <path key={i} d={`M${12+i*4} 39v-${v}`} stroke={i % 4 === 0 ? detail : ink} stroke-width="2.5" stroke-linecap={skin.sharp ? "butt" : "round"} />
+    )}
+  </svg>
+}
+
+export function SkinDrawerTrigger({ activeLayout, open, onToggle }: { activeLayout: LayoutId; open: boolean; onToggle: () => void }) {
+  const { lang, t } = useI18n()
+  const skin = resolveStudioSkin(activeLayout, false) ?? STUDIO_SKINS[0]
+  const name = lang.startsWith("en") ? skin.nameEn : skin.shortName
+  return <button type="button" className="rp-chooser" title={t("skinTitle") + " · " + name}
+    aria-label={t("skinTitle")} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? "skin-library" : undefined} onClick={onToggle}>
+    <IconPalette className="size-3.5" />
+    <span aria-hidden="true" className="rp-chip-pair"><i /><i /></span>
+  </button>
+}
+
+type DrawerProps = {
+  open: boolean
+  setOpen: (value: boolean) => void
+  activeLayout: LayoutId
+  defaultLayout: LayoutId
+  isDark: boolean
+  isCustom: boolean
+  onSelectLayout: (layout: LayoutId) => void
+  onReset: () => void
+}
+
+export function SkinDrawerPanel(props: DrawerProps) {
+  const { open, setOpen, activeLayout, defaultLayout, isDark, isCustom, onSelectLayout, onReset } = props
+  const { lang, t } = useI18n()
+  const en = lang.startsWith("en"), ja = lang.startsWith("ja")
+  const label = (zh: string, english: string, japanese: string) => en ? english : ja ? japanese : zh
+  const [filter, setFilter] = useState<Group>("all")
+  const [query, setQuery] = useState("")
+  const panel = useRef<HTMLElement>(null)
+  const current = resolveStudioSkin(activeLayout, isDark) ?? STUDIO_SKINS[0]
+  const choices = useMemo(() => {
+    const term = query.trim().toLowerCase()
+    return library.filter(item => includesSkin(item, filter) &&
+      [item.id, item.name, item.shortName, item.nameEn, item.group, item.desc, item.descEn]
+        .some(field => field.toLowerCase().includes(term)))
+  }, [filter, query])
 
   useEffect(() => {
-    if (!open) return
-    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false) }
-    document.addEventListener("keydown", onEsc)
-    return () => document.removeEventListener("keydown", onEsc)
+    const drawer = panel.current
+    if (!open || !drawer) return
+    const origin = document.activeElement
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = "hidden"
+    drawer.focus({ preventScroll: true })
+    function keyAction(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false)
+      if (event.key !== "Tab" || !drawer) return
+      const controls = drawer.querySelectorAll<HTMLElement>("button:not(:disabled),input")
+      const first = controls[0], last = controls[controls.length - 1]
+      const at = document.activeElement
+      if ((event.shiftKey && (at === first || at === drawer)) || (!event.shiftKey && at === last)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first)?.focus()
+      }
+    }
+    document.addEventListener("keydown", keyAction)
+    return () => {
+      document.removeEventListener("keydown", keyAction)
+      document.body.style.overflow = previousOverflow
+      if (origin instanceof HTMLElement) origin.focus({ preventScroll: true })
+    }
   }, [open, setOpen])
 
-  const current = resolveStudioSkin(activeLayout, isDark) ?? CURATED_LIST[0]
-  const multiCount = CURATED_LIST.filter((s) => s.gridMode !== "grid-1").length, wideCount = CURATED_LIST.length - multiCount
-  const visibleSkins = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return CURATED_LIST.filter((s) =>
-      (filterMode !== "wide" || s.gridMode === "grid-1") &&
-      (filterMode !== "multi" || s.gridMode !== "grid-1") &&
-      (!q || `${s.name} ${s.shortName} ${s.nameEn} ${s.group} ${s.desc} ${s.descEn}`.toLowerCase().includes(q)),
-    )
-  }, [filterMode, query])
-
   if (!open) return null
-  const cycleSkin = (delta: number) => {
-    const pool = visibleSkins.length ? visibleSkins : CURATED_LIST
-    const next = pool[(pool.findIndex((s) => s.id === activeLayout) + delta + pool.length) % pool.length]
-    if (next) onSelectLayout(next.id)
+  const cycle = (step: number) => {
+    const pool = choices.length ? choices : library
+    const index = pool.findIndex(item => item.id === current.id)
+    const next = index < 0 ? (step < 0 ? pool.length - 1 : 0) : (index + step + pool.length) % pool.length
+    onSelectLayout(pool[next].id)
   }
-  const chips = [["all", en ? `All (${CURATED_LIST.length})` : `全部 (${CURATED_LIST.length})`], ["multi", en ? `Grid (${multiCount})` : `多列 (${multiCount})`], ["wide", en ? `Wide (${wideCount})` : `宽行 (${wideCount})`]] as const
+  const labels = [label("全部", "All", "すべて"), label("多列", "Grid", "グリッド"), label("宽行", "Wide", "ワイド")]
+  const hint = label("搜索皮肤名称或风格…", "Search theme name or layout…", "テーマ名・スタイルを検索…")
 
-  return (
-    <>
-      <div aria-hidden="true" onClick={() => setOpen(false)} className="fixed inset-0 z-[48] bg-transparent" />
-      <aside role="dialog" aria-label={en ? "Curated Theme Switcher" : "右侧精选皮肤切换栏"}
-        className="fixed inset-y-0 right-0 z-50 flex h-[100dvh] w-[min(22rem,92vw)] flex-col border-l border-border/80 shadow-[-12px_0_32px_rgba(0,0,0,0.14)]" style={{ backgroundColor: "var(--popover)" }}>
-        <Split className="border-b border-border/70 px-3.5 py-3">
-          <Row shrinkable>
-            <IconPalette className="size-4 shrink-0 text-brand" />
-            <div className="min-w-0">
-              <div className="truncate text-xs font-bold text-foreground">{en ? `Curated Themes · ${CURATED_LIST.length}` : `精选皮肤 · ${CURATED_LIST.length} 套`}</div>
-              <div className="truncate text-[10px] text-muted-foreground">{en ? current.nameEn : current.shortName}</div>
-            </div>
-          </Row>
-          <Row gap={1} className="shrink-0">
-            {([[-1, "←", en ? "Previous theme" : "上一套皮肤"], [1, "→", en ? "Next theme" : "下一套皮肤"]] as const).map(([step, glyph, tip]) => (
-              <button key={glyph} type="button" onClick={() => cycleSkin(step)} title={tip} className="inline-flex h-6 items-center justify-center rounded-md border border-border/70 bg-card/70 px-1.5 text-[11px] text-foreground hover:bg-accent">{glyph}</button>
-            ))}
-            <button type="button" onClick={() => setOpen(false)} aria-label={en ? "Close theme drawer" : "收起皮肤栏"} className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"><IconX className="size-3.5" /></button>
-          </Row>
-        </Split>
-
-        <Stack space={2} className="border-b border-border/70 px-3 py-2.5">
-          <input type="text" value={query} onInput={(e) => setQuery((e.target as HTMLInputElement).value)} placeholder={en ? "Search theme name or layout…" : "搜索皮肤名称或风格…"}
-            className="w-full rounded-lg border border-border/70 bg-card/70 px-2.5 py-1.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground focus:border-brand" />
-          <Split>
-            <Row gap={1} className="text-[10px]">
-              {chips.map(([key, label]) => (
-                <button key={key} type="button" onClick={() => setFilterMode(key)}
-                  className={cn("rounded-full border px-2 py-0.5 font-medium transition-colors", filterMode === key ? "border-brand bg-brand/15 text-brand" : "border-border/70 bg-card/50 text-muted-foreground hover:text-foreground")}>{label}</button>
-              ))}
-            </Row>
-            {isCustom && <button type="button" onClick={onReset} className="text-[10.5px] font-medium text-brand hover:underline">{t("skinReset")}</button>}
-          </Split>
-        </Stack>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
-          <div className="grid grid-cols-1 gap-1.5">
-            {visibleSkins.map((raw) => {
-              const preview = resolveStudioSkin(raw.id, raw.defaultDark) ?? raw, selected = activeLayout === raw.id
-              const label = en ? raw.nameEn : raw.shortName, desc = en ? raw.descEn : raw.desc
-              return (
-                <button key={raw.id} type="button" aria-pressed={selected} onClick={() => { onSelectLayout(raw.id); setOpen(false) }} title={`${label} · ${desc}`}
-                  className={cn("flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-all", selected ? "border-brand bg-brand/10 ring-1 ring-brand/40" : "border-border/70 bg-card/60 hover:border-brand/40 hover:bg-accent/60")}>
-                  <span className="flex size-7 shrink-0 items-end justify-center gap-[2px] rounded-md border border-black/15 p-1 dark:border-white/15" style={{ backgroundColor: preview.swatch[0] }}>
-                    <span className="h-[42%] w-[2.5px] rounded-full opacity-50" style={{ backgroundColor: preview.swatch[1] }} />
-                    <span className="h-[72%] w-[2.5px] rounded-full opacity-85" style={{ backgroundColor: preview.swatch[1] }} />
-                    <span className="h-full w-[2.5px] rounded-full" style={{ backgroundColor: preview.swatch[2] }} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5">
-                      <span className="truncate text-[11.5px] font-semibold text-foreground">{label}</span>
-                      <span className={cn("shrink-0 rounded-full px-1.5 py-px text-[8.5px] font-medium", raw.defaultDark ? "bg-slate-800 text-slate-200 dark:bg-white/12 dark:text-slate-200" : "bg-sky-500/12 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300")}>{raw.defaultDark ? (en ? "Dark" : "暗") : (en ? "Light" : "浅")}</span>
-                      {raw.id === defaultLayout && <span className="shrink-0 rounded-full bg-brand/15 px-1.5 py-px text-[8.5px] font-semibold text-brand">{en ? "Default" : "默认"}</span>}
-                    </span>
-                    <span className="block truncate text-[9.5px] text-muted-foreground">{desc}</span>
-                  </span>
-                </button>
-              )
-            })}
-          </div>
+  return <>
+    <div className="rp-library-scrim" aria-hidden="true" onClick={() => setOpen(false)} />
+    <aside className="rp-library" id="skin-library" ref={panel} tabIndex={-1} role="dialog" aria-modal="true"
+      aria-label={label("右侧精选皮肤切换栏", "Curated Theme Switcher", "テーマを選ぶ")}>
+      <header>
+        <div>
+          <small>RustProbe / {label("外观", "Appearance", "外観")}</small>
+          <h2>{label("皮肤库", "Themes", "テーマ")} <span>{library.length}</span></h2>
         </div>
-      </aside>
-    </>
-  )
+        <button type="button" aria-label={label("收起皮肤栏", "Close theme drawer", "閉じる")} onClick={() => setOpen(false)}>
+          <IconX className="size-4" />
+        </button>
+      </header>
+      <div className="rp-active-skin">
+        <SampleTile skin={current} />
+        <div>
+          <small>{label("当前皮肤", "Current", "適用中")}</small>
+          <strong>{en ? current.nameEn : current.shortName}</strong>
+        </div>
+        <button type="button" title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</button>
+        <button type="button" title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</button>
+      </div>
+      <div className="rp-library-tools">
+        <input type="search" value={query} aria-label={hint} placeholder={hint}
+          onInput={event => setQuery(event.currentTarget.value)} />
+        <div>
+          {groups.map((key, i) => <button key={key} type="button" aria-pressed={filter === key}
+            onClick={() => setFilter(key)}>{labels[i]} <span>{counts[i]}</span></button>)}
+        </div>
+      </div>
+      <div className="rp-library-list">
+        {choices.map(item => {
+          const preview = resolveStudioSkin(item.id, item.defaultDark) ?? item
+          const name = en ? item.nameEn : item.shortName
+          const description = en ? item.descEn : item.desc
+          return <button type="button" key={item.id} className="rp-option" title={name + " · " + description}
+            aria-pressed={current.id === item.id} data-choice={item.id} onClick={() => { onSelectLayout(item.id); setOpen(false) }}>
+            <SampleTile skin={preview} />
+            <span className="rp-option-copy">
+              <strong>{name}
+                {item.id === defaultLayout && <em>{label("默认", "Default", "既定")}</em>}
+                {editions.has(item.id) && <em>{label("新", "New", "新着")}</em>}
+              </strong>
+              <small>{description}</small>
+            </span>
+            <span className="rp-option-mark">{current.id === item.id ? "✓" : item.defaultDark ? "◐" : "○"}</span>
+          </button>
+        })}
+        {!choices.length && <p role="status">{label("没有匹配的皮肤", "No matching themes", "該当するテーマはありません")}</p>}
+      </div>
+      {isCustom && <button type="button" className="rp-reset" onClick={onReset}>{t("skinReset")}</button>}
+    </aside>
+  </>
 }

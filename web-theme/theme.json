@@ -1,7 +1,7 @@
 {
   "name": "RustProbe Flagship",
   "short": "default",
-  "description": "新一代极致轻量、高颜值、五视图合一旗舰状态监控主题 + 14 套精选高定皮肤 (v0.1.0)",
+  "description": "RustProbe 状态面板 · 五种视图与 19 套明暗双配色皮肤",
   "version": "0.1.0",
   "author": "RustProbe",
   "url": "https://github.com/GSDPGIT/rustprobe",
@@ -15,7 +15,7 @@
       "type": "select",
       "label": "默认布局主题",
       "default": "s317",
-      "help": "选择全站默认皮肤（共 14 套布局皮肤，每套均自带明暗双配色并默认跟随系统，访客也可在右侧皮肤栏即时切换）",
+      "help": "选择全站默认皮肤（共 19 套布局皮肤，每套均自带明暗双配色并默认跟随系统，访客也可在右侧皮肤栏即时切换）",
       "options": [
         { "value": "s317", "label": "精密刻度（默认 · 三列浅色）" },
         { "value": "s06", "label": "冰川琉璃（三列浅色）" },
@@ -30,7 +30,12 @@
         { "value": "s396", "label": "极客报头（单列）" },
         { "value": "s495", "label": "铂银导轨（单列）" },
         { "value": "s516", "label": "Flighty 航电（三列暗色）" },
-        { "value": "s537", "label": "Linear 光边（双列）" }
+        { "value": "s537", "label": "Linear 光边（双列）" },
+        { "value": "s701", "label": "潮汐 Estuary（海松青 · 双列）" },
+        { "value": "s702", "label": "日晷 Meridian（砂岩白 · 三列）" },
+        { "value": "s703", "label": "星轨 Parallax（深空蓝 · 双列）" },
+        { "value": "s704", "label": "版式 Folio（朱砂红 · 宽行）" },
+        { "value": "s705", "label": "林间 Canopy（月桂绿 · 三列）" }
       ]
     },
     {

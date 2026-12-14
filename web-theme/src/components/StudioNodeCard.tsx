@@ -1,4 +1,5 @@
 import { Cluster, Row, Split, Tiles } from "@/components/Layout"
+import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
 import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/fleetClient"
@@ -88,7 +89,7 @@ function SparkArea({ samples, stroke, fillRgb, h = 28 }: { samples: Sample[]; st
   return (
     <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} preserveAspectRatio="none" className="block" aria-hidden="true">
       <polygon points={`0,${h} ${pts} ${w},${h}`} fill={`rgba(${fillRgb},0.14)`} />
-      <polyline points={pts} fill="none" stroke={stroke} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      <polyline points={pts} fill="none" stroke={stroke} stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   )
 }
@@ -99,8 +100,8 @@ function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: {
     <div className="flex flex-col items-center gap-1">
       <Row gap={0} className="relative justify-center" style={{ width: size, height: size }}>
         <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }} aria-hidden="true">
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={track} strokeWidth={stroke} />
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={fill} strokeWidth={stroke} strokeLinecap="round" strokeDasharray={c.toFixed(1)} strokeDashoffset={(c * (1 - v / 100)).toFixed(1)} />
+          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={track} stroke-width={stroke} />
+          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={fill} stroke-width={stroke} stroke-linecap="round" stroke-dasharray={c.toFixed(1)} stroke-dashoffset={(c * (1 - v / 100)).toFixed(1)} />
         </svg>
         <span className="tnum absolute text-[10.5px] font-bold" style={{ color: fg }}>{pctVal === null ? "—" : `${v}%`}</span>
       </Row>
@@ -223,7 +224,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     )
   }
 
-  const shareEl = <button type="button" title={en ? "Share node card" : "生成节点卡片分享"} aria-label={en ? "Share node" : "分享节点"} onClick={(e) => { e.stopPropagation(); onShare(node) }} className="inline-flex size-6 items-center justify-center rounded-md opacity-0 transition-opacity group-hover:opacity-80 hover:!opacity-100" style={{ color: skin.muted }}><IconShare className="size-3.5" /></button>
+  const shareEl = <button type="button" title={en ? "Share node card" : "生成节点卡片分享"} aria-label={en ? "Share node" : "分享节点"} onClick={(e) => { e.stopPropagation(); onShare(node) }} className="rp-share inline-flex size-6 items-center justify-center rounded-md transition-opacity" style={{ color: skin.muted }}><IconShare className="size-3.5" /></button>
   const chipRad = skin.sharp ? "3px" : "6px"
   const footBilling = showBilling ? (
     <Split className="tnum mt-auto pt-2 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}>
@@ -245,9 +246,9 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
 
   const baseStyle: Record<string, string | undefined> = {
     background: skin.cardBg, color: skin.fg, border: `1px solid ${skin.border}`, borderTopColor: skin.topHighlight ?? undefined,
-    borderRadius: skin.sharp ? "6px" : skin.glass ? "22px" : "16px",
+    borderRadius: skin.sharp ? "10px" : skin.glass ? "22px" : "16px",
     backdropFilter: skin.glass ? "blur(22px)" : undefined, WebkitBackdropFilter: skin.glass ? "blur(22px)" : undefined,
-    boxShadow: skin.dark ? "inset 0 1px 0 rgba(255,255,255,0.08), 0 14px 34px -10px rgba(0,0,0,0.48)" : "0 1px 2px rgba(15,23,42,0.045), 0 10px 26px -12px rgba(15,23,42,0.10)",
+    boxShadow: "var(--rp-panel-shadow)",
   }
 
   const cardEvents = {
@@ -256,7 +257,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     onMouseMove: (e: MouseEvent) => onHoverEnter?.(node, e.currentTarget as HTMLElement, e.clientY),
     onMouseLeave: (e: MouseEvent) => onHoverLeave?.(node.id, e.clientX, e.clientY, e.relatedTarget),
     onClick: () => { onHoverLeave?.(node.id, -9999, -9999, null); onOpen(node.id) },
-    onKeyDown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(node.id) } },
+    onKeyDown: (e: KeyboardEvent) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onOpen(node.id) } },
   }
 
   const routesBlock = m && (showCardRoutes || showCardUnlocks) ? <RouteUnlockPills routes={showCardRoutes ? m.routes : undefined} unlocks={showCardUnlocks ? m.unlocks : undefined} compact /> : null
@@ -269,6 +270,26 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       <span>{expTag}</span>
     </Split>
   ) : null
+
+  const design = skin.arch
+  if (design === "estuary" || design === "meridian" || design === "parallax" || design === "folio" || design === "canopy") {
+    const metrics = [
+      { label: "CPU", value: cpu },
+      { label: en ? "Memory" : ja ? "メモリ" : "内存", value: mem },
+      { label: en ? "Disk" : ja ? "ディスク" : "磁盘", value: disk },
+      { label: en ? "Traffic" : ja ? "通信量" : "流量", value: tPct },
+    ]
+    return (
+      <article {...cardEvents} className={cn("rp-edition group", "rp-" + design)}>
+        <EditionPanel
+          design={design} node={node} metrics={metrics} language={lang}
+          activity={upTxt} stateColor={stHex} dim={down} monthly={mUsed} base={base}
+          share={shareEl} routes={routesBlock} telemetry={telemetryBlock()}
+          billing={footBilling} mask={downMask}
+        />
+      </article>
+    )
+  }
 
   if (skin.arch === "blade-wide") {
     return (

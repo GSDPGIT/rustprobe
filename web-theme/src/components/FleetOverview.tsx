@@ -92,7 +92,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
 
   return (
     <section aria-label={isEn ? "Fleet Overview" : isJa ? "フリート概要" : "全局状态汇总"}
-      className={cn(isEditorial ? "grid grid-cols-2 gap-px overflow-hidden rounded-[4px] border border-border bg-border" : "grid grid-cols-2 gap-3", hasCostTile ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
+      className={cn("rp-overview", isEditorial ? "grid grid-cols-2 gap-px overflow-hidden rounded-[4px] border border-border bg-border" : "grid grid-cols-2 gap-3", hasCostTile ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
       <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconServer className="size-3.5 text-brand" />} title={isTerminal ? "[HEALTH]" : t("healthTitle")}
         badge={meanSla !== null && <span className="tnum rounded-full bg-online/10 px-1.5 py-0.5 text-[10px] font-medium text-online">SLA {meanSla.toFixed(2)}%</span>}>
         <Split className="mt-2">
