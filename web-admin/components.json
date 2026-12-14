@@ -3,7 +3,7 @@
   "style": "new-york",
   "rsc": false,
   "tsx": true,
-  "tailwind": { "config": "", "css": "src/index.css", "baseColor": "slate", "cssVariables": true },
+  "tailwind": { "config": "", "css": "src/console.css", "baseColor": "slate", "cssVariables": true },
   "iconLibrary": "lucide",
-  "aliases": { "components": "@/components", "utils": "@/lib/utils", "ui": "@/components/ui", "lib": "@/lib", "hooks": "@/hooks" }
+  "aliases": { "components": "@/components", "utils": "@/lib/mergeClasses", "ui": "@/components/ui", "lib": "@/lib", "hooks": "@/hooks" }
 }

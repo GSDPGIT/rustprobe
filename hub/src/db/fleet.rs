@@ -12,7 +12,7 @@ use super::{read_optional, read_rows};
 use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, NODE_SELECT_COLS};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Db, Registration, SessionMeta};
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 
 /// Computes the billing calendar date for `at` in `zone`, stepping back a day before `reset_time`.
 pub fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {

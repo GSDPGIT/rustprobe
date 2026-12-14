@@ -1,8 +1,8 @@
 import { Row, Split, Stack, Tiles } from "@/components/Layout"
 import { useEffect, useState } from "preact/hooks"
-import { api, apiPost } from "@/lib/api"
+import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 
 export type StatusSubscribeModalProps = { slug: string; pageTitle: string; rssUrl: string; onClose: () => void }
 

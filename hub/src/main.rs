@@ -17,7 +17,7 @@ macro_rules! refuse {
 
 mod agent_ws; mod api; mod auth; mod backup_remote; mod cbor_wire; mod crypto; mod db;
 mod ddns; mod egress; mod frontend; mod gitops; mod mcp; mod netdiag; mod notify;
-mod path_probe; mod recurring; mod relay; mod runtime; mod storage_header; mod tsdb; mod webpush; mod zone;
+mod path_probe; mod failure_log; mod relay; mod runtime; mod storage_header; mod tsdb; mod webpush; mod calendar_zone;
 
 use std::{
     collections::HashMap,
@@ -62,7 +62,7 @@ pub struct App {
     pub(crate) proxy_ip_secret: Option<String>, pub http: reqwest::Client,
     pub site: String, pub themes: PathBuf, pub notes: tokio::sync::mpsc::Sender<notify::Note>,
     pub releases: Mutex<Releases>, pub fx_rates: Mutex<FxRatesCache>,
-    pub fx_fetch_lock: tokio::sync::Mutex<()>, pub github_callbacks: recurring::Recurring,
+    pub fx_fetch_lock: tokio::sync::Mutex<()>, pub github_callbacks: failure_log::Recurring,
     pub mcp: mcp::Config,
 }
 
@@ -100,7 +100,7 @@ impl App {
             registrations: auth::Throttle::default(), proxy_ip_secret: auth::proxy_ip_secret_from_env(),
             http, site, themes, notes, releases: Mutex::default(), fx_rates: Mutex::default(),
             fx_fetch_lock: tokio::sync::Mutex::new(()),
-            github_callbacks: recurring::Recurring::new("checking a GitHub sign-in callback"),
+            github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
         }
     }

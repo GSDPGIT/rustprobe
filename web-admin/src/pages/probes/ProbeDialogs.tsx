@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Pencil } from "lucide-react"
 import { toast } from "sonner"
-import { Field, OptionRow, Segments, TextField } from "@/components/common"
-import { CountryBadge } from "@/components/Flag"
-import { GroupFilter, nameText, NodePicker, NodeSearch, ProbePicker, searchNodes, useGroupFilter } from "@/components/pickers"
+import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { CountryBadge } from "@/components/RegionFlag"
+import { GroupFilter, nameText, NodePicker, NodeSearch, ProbePicker, searchNodes, useGroupFilter } from "@/components/ScopePickers"
 import {
   Badge,
   Button,
@@ -19,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui"
-import { api, inGroup, isDomesticOrHkNode, type Node, type PingKind, type PingTask } from "@/lib/api"
+import { api, inGroup, isDomesticOrHkNode, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 

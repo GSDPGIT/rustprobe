@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
-import { Field, Segments, TEXTAREA, TextField } from "@/components/common"
-import { nameText } from "@/components/pickers"
+import { Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { nameText } from "@/components/ScopePickers"
 import {
   Badge,
   Button,
@@ -25,9 +25,9 @@ import {
   TableRow,
   Toolbar,
 } from "@/components/ui"
-import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/api"
+import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
-import { bytes } from "@/lib/format"
+import { bytes } from "@/lib/displayUnits"
 import { StatusPill } from "./fleet/fleetUi"
 import { runRollout, type UpgradeJob, type UpgradeStatus } from "@/lib/rollout"
 

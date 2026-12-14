@@ -1,6 +1,6 @@
 import type { JSX } from "preact"
 import { layouts } from "../../../web-shared/layout"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 
 type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "align" | "ref"> & {
   className?: string

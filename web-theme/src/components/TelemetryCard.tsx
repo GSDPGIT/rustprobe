@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/api"
-import type { LayoutId, ProbePlaceholderConfig, SlaStyle, TargetCurrency } from "@/lib/config"
+import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/fleetClient"
+import type { LayoutId, ProbePlaceholderConfig, SlaStyle, TargetCurrency } from "@/lib/appearanceSchema"
 import { resolveStudioSkin } from "@/lib/studioSkins"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
 

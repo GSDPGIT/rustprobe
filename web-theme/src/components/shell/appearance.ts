@@ -11,7 +11,7 @@ import {
   type PaletteId,
   type SkinId,
   type StudioSkinDef,
-} from "@/lib/config"
+} from "@/lib/appearanceSchema"
 
 export type ThemePref = "light" | "dark" | "system"
 

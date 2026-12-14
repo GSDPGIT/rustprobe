@@ -1,16 +1,16 @@
 import { Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
-import { api, bucketBy, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/api"
-import { CountryFlag, EdgeTelemetryPills, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/Badges"
+import { api, bucketBy, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
+import { CountryFlag, EdgeTelemetryPills, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
 import {
   IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
   IconMoon, IconRefresh, IconRss, IconShield, IconSun, IconSystem, OsIcon,
 } from "@/components/Glyphs"
-import { Meter, UptimeBars } from "@/components/Meter"
+import { Meter, UptimeBars } from "@/components/UsageGauge"
 import type { StatusSubscribeModalProps } from "@/components/StatusSubscribeModal"
-import { cn } from "@/lib/cn"
-import { bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/format"
+import { cn } from "@/lib/classNames"
+import { bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 type ThemePref = "light" | "dark" | "system"

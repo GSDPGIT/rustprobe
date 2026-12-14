@@ -1,11 +1,11 @@
 import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
-import type { Node } from "@/lib/api"
-import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/Badges"
+import type { Node } from "@/lib/fleetClient"
+import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"
-import { Meter, slaBarTone } from "@/components/Meter"
-import { cn } from "@/lib/cn"
-import { bytes, pair, percent, powerHoursText, uptime } from "@/lib/format"
+import { Meter, slaBarTone } from "@/components/UsageGauge"
+import { cn } from "@/lib/classNames"
+import { bytes, pair, percent, powerHoursText, uptime } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 export const hasHomelabTelemetry = (node: Node): boolean => {

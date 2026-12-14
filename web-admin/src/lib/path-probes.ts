@@ -1,4 +1,4 @@
-import { ApiError, type PathProbeMeasurement, type PathProbeNode, type PathProbeRequest } from "./api.ts"
+import { ApiError, type PathProbeMeasurement, type PathProbeNode, type PathProbeRequest } from "./controlClient.ts"
 
 export const MAX_PATH_NODES = 4
 export type PathProbeAction = "latency" | "compare" | "download"

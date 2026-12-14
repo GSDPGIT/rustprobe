@@ -1,6 +1,6 @@
 //! SQLite storage coordinator: pooled read-only readers, batched telemetry writes, settings cache, and domain submodules.
 
-mod alerts; mod auth; mod backup; mod fleet; mod integrations;
+mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod models; mod probes; mod schema; mod status; mod telemetry;
 
 use std::{
@@ -13,7 +13,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio::runtime::RuntimeFlavor;
 
-use crate::{crypto::Keyring, recurring::Recurring, zone::Zone};
+use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
 pub(crate) use models::defaults;

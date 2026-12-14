@@ -17,7 +17,7 @@ import {
   TableRow,
   Toolbar,
 } from "@/components/ui"
-import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/api"
+import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"
 import {
   addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, MAX_PATH_NODES, measurementError, movePathNode,
   nodeLabel, pathProbePlan, targetLabel, type PathProbeAction, type PathProbeOutcome, type PathProbeStep,

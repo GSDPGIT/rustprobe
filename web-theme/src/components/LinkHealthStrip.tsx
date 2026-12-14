@@ -1,8 +1,8 @@
 import { Cluster, Split, Toolbar } from "@/components/Layout"
 import { useState } from "preact/hooks"
-import type { PublicPushCheck } from "@/lib/api"
+import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
 const HHMM = new Intl.DateTimeFormat("zh-CN", {

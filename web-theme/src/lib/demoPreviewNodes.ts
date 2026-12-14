@@ -4,7 +4,7 @@ import type {
   MatrixCell,
   PublicPushCheck,
   PushCheckSample,
-} from "./api"
+} from "./fleetClient"
 import { getLang } from "./i18n"
 import type { Node } from "./wsMerge"
 

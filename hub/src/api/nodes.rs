@@ -21,7 +21,7 @@ use super::views::invalidate_snapshot;
 use crate::agent_ws;
 use crate::auth::{client_ip, random_token};
 use crate::db::{self, Node, NodePatch, TrafficPatch};
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 use crate::{App, Shared};
 
 pub(crate) const MAX_NAME_CHARS: usize = 64;

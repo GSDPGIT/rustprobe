@@ -19,7 +19,7 @@ use tracing::{info, warn};
 use crate::db::Db;
 use crate::{
     agent_ws, api, auth, backup_remote, db, ddns, frontend, gitops, mcp, netdiag, notify,
-    path_probe, recurring, relay, webpush, zone, App, Shared,
+    calendar_zone, failure_log, path_probe, relay, webpush, App, Shared,
 };
 
 #[cfg(unix)]
@@ -85,7 +85,7 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
         else {
             continue;
         };
-        let today = zone::Zone::billing(&node.billing_timezone, &hub_zone).date(now);
+        let today = calendar_zone::Zone::billing(&node.billing_timezone, &hub_zone).date(now);
         let Some(next) = roll_expiry(exp, &node.billing_cycle, today) else {
             continue;
         };
@@ -330,7 +330,7 @@ pub(crate) fn router(app: Shared) -> Router {
         .with_state(app)
 }
 
-async fn handle_accept_error(tracker: &recurring::Recurring, err: std::io::Error) {
+async fn handle_accept_error(tracker: &failure_log::Recurring, err: std::io::Error) {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
     if !matches!(err.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset) {
         tracker.failed(err.raw_os_error(), &err);
@@ -369,7 +369,7 @@ pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     let mut stop_fut = std::pin::pin!(wait_shutdown());
-    let accept_log = recurring::Recurring::new("accepting a connection");
+    let accept_log = failure_log::Recurring::new("accepting a connection");
 
     loop {
         let (stream, peer) = tokio::select! {

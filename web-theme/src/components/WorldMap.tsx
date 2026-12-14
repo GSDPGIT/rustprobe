@@ -1,9 +1,9 @@
 import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
-import type { Node } from "@/lib/api"
-import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/Badges"
+import type { Node } from "@/lib/fleetClient"
+import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
-import { compactRate, isInMaintenance, percent, rate } from "@/lib/format"
+import { compactRate, isInMaintenance, percent, rate } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const W = 1000

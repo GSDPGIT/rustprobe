@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/common"
+import { ConfirmDialog, Field, OptionRow, TEXTAREA, TextField } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -17,7 +17,7 @@ import {
   Switch,
   Toolbar,
 } from "@/components/ui"
-import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/api"
+import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/controlClient"
 import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { DialogFormShell } from "@/pages/fleet/fleetUi"
 

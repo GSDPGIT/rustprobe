@@ -1,10 +1,10 @@
 import { Cluster, Stack, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
-import type { MetricPoint } from "@/lib/api"
-import { cn } from "@/lib/cn"
-import { bytes, rate } from "@/lib/format"
-import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/chartMath"
+import type { MetricPoint } from "@/lib/fleetClient"
+import { cn } from "@/lib/classNames"
+import { bytes, rate } from "@/lib/readings"
+import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatRange,
   linearY, logY, SyncChartCard, TIME_SHORT, useContainerWidth, useTimePlot, type TimeWindow,

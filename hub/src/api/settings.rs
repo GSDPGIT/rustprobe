@@ -15,7 +15,7 @@ use crate::auth::{
     client_ip, current_session, hash_password, save_panel_settings, issued_at, with_cookies,
 };
 use crate::db;
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 use crate::App;
 
 const PUBLIC_SETTING_KEYS: &[&str] = &[

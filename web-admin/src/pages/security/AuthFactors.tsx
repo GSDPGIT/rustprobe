@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, copy, Field, TextField } from "@/components/common"
+import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -19,7 +19,7 @@ import {
   Tiles,
   Toolbar,
 } from "@/components/ui"
-import { api, type PasskeyItem } from "@/lib/api"
+import { api, type PasskeyItem } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
 import { defaultPasskeyName, passkeySupported, registerDevicePasskey } from "@/lib/webauthn"

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/common"
+import { AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
 import { Badge, Button, Card, Cluster, Row, Split, Stack, Toolbar } from "@/components/ui"
-import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem } from "@/lib/api"
+import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 

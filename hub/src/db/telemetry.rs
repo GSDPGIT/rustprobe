@@ -12,7 +12,7 @@ use super::models::{NodeSla, Span};
 use super::probes::{ProbeSample, ProbeTally};
 use super::{halted, let_waiters_in, Db, DETAIL_DAYS, LATE, ROLLED};
 use crate::tsdb::{decode_chunk, encode_chunk, MetricSample};
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 
 const HUB_RESTART_GRACE_SECS: i64 = 180;
 const HUB_RESTARTS_KEY: &str = "hub_restarts";

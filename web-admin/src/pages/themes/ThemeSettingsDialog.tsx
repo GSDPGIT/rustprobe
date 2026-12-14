@@ -1,9 +1,9 @@
 import { type FormEvent, useRef, useState } from "react"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
-import { Field, OptionRow, TEXT_BOX } from "@/components/common"
+import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
-import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/api"
+import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
 export type ThemeItem = {

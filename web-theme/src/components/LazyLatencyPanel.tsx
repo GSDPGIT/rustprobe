@@ -1,8 +1,8 @@
 import { Row } from "@/components/Layout"
 import type { ComponentChildren, ComponentType } from "preact"
 import { useEffect, useState } from "preact/hooks"
-import { fetchNodeHistory, type HistoryResponse, type PingPoint, type ProbeMeta } from "@/lib/api"
-import { cn } from "@/lib/cn"
+import { fetchNodeHistory, type HistoryResponse, type PingPoint, type ProbeMeta } from "@/lib/fleetClient"
+import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
 type LatencyChartWidget = ComponentType<{
@@ -17,7 +17,7 @@ type LatencyChartWidget = ComponentType<{
 }>
 
 let cachedChartLoader: Promise<LatencyChartWidget> | null = null
-const fetchLatencyWidget = () => (cachedChartLoader ??= import("@/components/Charts").then((m) => m.LatencyChart))
+const fetchLatencyWidget = () => (cachedChartLoader ??= import("@/components/TelemetryPlots").then((m) => m.LatencyChart))
 
 const WINDOW_PRESETS = [
   { hours: 1, zh: "1小时", en: "1h", ja: "1時間" },

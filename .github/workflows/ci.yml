@@ -66,7 +66,7 @@ jobs:
       - name: End-to-End Hub + Agent integration test
         run: |
           cargo build --locked --workspace
-          scripts/e2e.sh target/debug/rustprobe-hub target/debug/rustprobe-agent
+          scripts/fleet-roundtrip.sh target/debug/rustprobe-hub target/debug/rustprobe-agent
 
       - name: Exercise signed installer lifecycle under systemd
         run: sh scripts/ci-installer-smoke.sh target/debug/rustprobe-hub target/debug/rustprobe-agent

@@ -1,13 +1,13 @@
 import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import { useEffect, useRef, useState } from "preact/hooks"
-import { incidentBody, type Incident, type MeResponse } from "@/lib/api"
-import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/config"
-import { LangSwitcher } from "@/components/Badges"
+import { incidentBody, type Incident, type MeResponse } from "@/lib/fleetClient"
+import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/appearanceSchema"
+import { LangSwitcher } from "@/components/NodeSignals"
 import {
   IconAlert, IconChevronDown, IconChevronRight, IconGlobe, IconGrid, IconMatrix, IconMegaphone,
   IconMoon, IconRefresh, IconRows, IconSettings, IconShare, IconSun, IconSystem, IconTable, IconX,
 } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 import { SkinDrawerTrigger } from "./SkinDrawer"
 import type { ThemePref } from "./appearance"

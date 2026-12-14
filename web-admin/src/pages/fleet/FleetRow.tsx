@@ -1,9 +1,9 @@
 import { memo, useRef, useState } from "react"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
-import { copy } from "@/components/common"
-import { DragHandle } from "@/components/drag"
-import { CountryBadge } from "@/components/Flag"
-import { nameText, QuickFlagPicker } from "@/components/pickers"
+import { copy } from "@/components/FieldKit"
+import { DragHandle } from "@/components/ReorderList"
+import { CountryBadge } from "@/components/RegionFlag"
+import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
 import {
   Badge,
   Button,
@@ -16,8 +16,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui"
-import { type Node, shortAddress, type Source, type UserRole } from "@/lib/api"
-import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/format"
+import { type Node, shortAddress, type Source, type UserRole } from "@/lib/controlClient"
+import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/displayUnits"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
 
 export interface FleetThresholds { warnAt: number; expiryDays: number; cpuWarn: number; memWarn: number; diskWarn: number; nowSec: number }

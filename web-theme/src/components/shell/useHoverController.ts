@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
-import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/api"
-import type { HoverPanoramaConfig, TargetCurrency } from "@/lib/config"
+import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
+import type { HoverPanoramaConfig, TargetCurrency } from "@/lib/appearanceSchema"
 import {
   computeHoverPopoverLayout,
   HOVER_BRIDGE_GRACE_MS,

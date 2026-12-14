@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, copy, Segments } from "@/components/common"
+import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -13,7 +13,7 @@ import {
   Stack,
   Toolbar,
 } from "@/components/ui"
-import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/api"
+import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"

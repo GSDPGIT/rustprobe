@@ -1,7 +1,7 @@
 import { Split, Stack } from "@/components/Layout"
 import type { ComponentChildren, RefObject } from "preact"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
-import { clampZoomRange, tickClock, timeTicks } from "@/lib/chartMath"
+import { clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12

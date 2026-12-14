@@ -1,11 +1,11 @@
 import { Cluster, Columns, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useId } from "preact/hooks"
-import { speedHistory, type Node } from "@/lib/api"
-import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/config"
+import { speedHistory, type Node } from "@/lib/fleetClient"
+import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/appearanceSchema"
 import { IconActivity, IconArrowDown, IconArrowUp, IconCpu, IconGauge, IconServer, IconWallet } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
-import { bytes, convertCurrency, fleetBilling, fleetParts, pair, rate, shortMoney, useLiveRates } from "@/lib/format"
+import { cn } from "@/lib/classNames"
+import { bytes, convertCurrency, fleetBilling, fleetParts, pair, rate, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const GAUGE_R = 15, GAUGE_C = 2 * Math.PI * GAUGE_R

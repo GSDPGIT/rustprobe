@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest"
-import { readPref, savePref } from "../App"
-import { api, bucketBy } from "./api"
+import { readPref, savePref } from "../PublicDashboard"
+import { api, bucketBy } from "./fleetClient"
 import { applyWsFrame, type Node } from "./wsMerge"
 import { buildSlaSamples } from "./telemetryBars"
 

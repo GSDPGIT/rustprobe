@@ -1,9 +1,9 @@
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
-import { copy, Segments } from "@/components/common"
+import { copy, Segments } from "@/components/FieldKit"
 import { Badge, Button, Cluster, Columns, Row, Split, Stack, Toolbar } from "@/components/ui"
-import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/api"
-import { bytes, uptime } from "@/lib/format"
+import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
+import { bytes, uptime } from "@/lib/displayUnits"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar } from "./fleetUi"
 
 const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "移动", INTL: "国际" }

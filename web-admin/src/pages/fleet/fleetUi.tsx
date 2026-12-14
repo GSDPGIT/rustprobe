@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { Copy, Wrench } from "lucide-react"
-import { Command, copy, Segments } from "@/components/common"
+import { Command, copy, Segments } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -18,7 +18,7 @@ import {
   Stack,
   Toolbar,
 } from "@/components/ui"
-import type { CommandPlatform } from "@/lib/commands"
+import type { CommandPlatform } from "@/lib/agentCommands"
 
 export type PillTone = "ok" | "warn" | "crit" | "info" | "neutral"
 

@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, Segments, TextField } from "@/components/common"
+import { AdvancedFold, Field, Segments, TextField } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -14,7 +14,7 @@ import {
   Stack,
   Toolbar,
 } from "@/components/ui"
-import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/api"
+import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
 import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
 

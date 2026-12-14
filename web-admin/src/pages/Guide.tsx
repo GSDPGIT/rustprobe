@@ -19,7 +19,7 @@ import {
   TableRow,
   Toolbar,
 } from "@/components/ui"
-import type { UserRole } from "@/lib/api"
+import type { UserRole } from "@/lib/controlClient"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
 
 const HOT_TERMS = ["国旗", "三网回程", "流媒体", "卡片监控", "traceroute", "push:", "DDNS", "SLA"]

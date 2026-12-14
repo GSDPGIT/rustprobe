@@ -1,11 +1,11 @@
 import { Cluster, Stack, Tiles, Toolbar } from "@/components/Layout"
-import { memo } from "@/lib/memo"
+import { memo } from "@/lib/renderCache"
 import { useEffect, useMemo, useState } from "preact/hooks"
-import { fetchNodeHistory, fetchPushCheckHistory, type HistoryResponse, type PublicPushCheck, type PushCheckSample } from "@/lib/api"
-import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/Charts"
+import { fetchNodeHistory, fetchPushCheckHistory, type HistoryResponse, type PublicPushCheck, type PushCheckSample } from "@/lib/fleetClient"
+import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconActivity, IconChevronDown, IconChevronRight, IconRefresh } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
-import { percentile, windows } from "@/lib/chartMath"
+import { cn } from "@/lib/classNames"
+import { percentile, windows } from "@/lib/plotScales"
 
 export type DetailTab = "all" | "system" | "ping" | "e2e"
 const fmtMs = (v: number | null) => (v !== null && Number.isFinite(v) ? `${Math.round(v)} ms` : "—")

@@ -15,7 +15,7 @@ PINS = {
     "install.sh": SHELL,
     "install-hub.sh": SHELL,
     "install.ps1": r"^\s*'-----BEGIN PUBLIC KEY-----',\s*'([^']+)',\s*'-----END PUBLIC KEY-----'$",
-    "web-admin/src/lib/commands.ts": r'^\s*"-----BEGIN PUBLIC KEY-----",\s*"([^"]+)",\s*"-----END PUBLIC KEY-----",$',
+    "web-admin/src/lib/agentCommands.ts": r'^\s*"-----BEGIN PUBLIC KEY-----",\s*"([^"]+)",\s*"-----END PUBLIC KEY-----",$',
 }
 RUST = {
     "hub/src/relay.rs": "AGENT_PUBKEY",

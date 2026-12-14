@@ -24,7 +24,7 @@ use super::channels::{
 use super::sweep::build_fleet_digest;
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::AlertLogInput;
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 use crate::{App, Shared};
 
 pub const QUEUE: usize = 64;

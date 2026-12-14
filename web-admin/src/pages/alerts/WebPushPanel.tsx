@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react"
 import { BellRing, Send } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold } from "@/components/common"
+import { AdvancedFold } from "@/components/FieldKit"
 import { Badge, Button, Cluster, Toolbar } from "@/components/ui"
-import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/api"
+import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { fromBase64Url } from "@/lib/webauthn"
 

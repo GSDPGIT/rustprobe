@@ -1,8 +1,8 @@
 import { Row, Split, Stack } from "@/components/Layout"
 import { useState } from "preact/hooks"
-import type { FocusProbeItem, PublicPushCheck } from "@/lib/api"
-import type { PlaceholderColor, ProbePlaceholderConfig } from "@/lib/config"
-import { cn } from "@/lib/cn"
+import type { FocusProbeItem, PublicPushCheck } from "@/lib/fleetClient"
+import type { PlaceholderColor, ProbePlaceholderConfig } from "@/lib/appearanceSchema"
+import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
 type StripBar = {

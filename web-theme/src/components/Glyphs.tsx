@@ -1,7 +1,7 @@
 import type { CSSProperties, JSX } from "preact"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 import { lookupDistroGlyph } from "@/lib/distroGlyphs"
-import { osName } from "@/lib/format"
+import { osName } from "@/lib/readings"
 
 export type GlyphProps = JSX.SVGAttributes<SVGSVGElement> & { className?: string }
 

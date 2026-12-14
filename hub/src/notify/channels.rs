@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::dispatch::{format_clock, Note};
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
-use crate::zone::Zone;
+use crate::calendar_zone::Zone;
 use crate::App;
 
 pub const DEFAULT_BODY: &str =

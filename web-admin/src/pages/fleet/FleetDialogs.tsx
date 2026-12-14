@@ -1,8 +1,8 @@
 import { useState } from "react"
 import { toast } from "sonner"
-import { Field, OptionRow, Segments, TextField } from "@/components/common"
-import { CountryPicker, nameText, NodePicker } from "@/components/pickers"
-import { SuggestInput, ZoneInput } from "@/components/suggest"
+import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
+import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import {
   Button,
   Choice,
@@ -19,10 +19,10 @@ import {
   Switch,
   Tiles,
 } from "@/components/ui"
-import { api, batchNodes, changes, gbOf, trafficCorrection, type Node } from "@/lib/api"
+import { api, batchNodes, changes, gbOf, trafficCorrection, type Node } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { addMonths, clockSeconds, clockTime, cycleMonths, uptime, utcOffset } from "@/lib/format"
-import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
+import { addMonths, clockSeconds, clockTime, cycleMonths, uptime, utcOffset } from "@/lib/displayUnits"
+import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
 

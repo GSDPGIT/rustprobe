@@ -1,10 +1,10 @@
 import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
-import { copy } from "@/components/common"
+import { copy } from "@/components/FieldKit"
 import { Card, Cluster, Row, Split, Tiles } from "@/components/ui"
-import type { FxRates, Node } from "@/lib/api"
-import { bytes, estimateMonthlySpend, rate } from "@/lib/format"
+import type { FxRates, Node } from "@/lib/controlClient"
+import { bytes, estimateMonthlySpend, rate } from "@/lib/displayUnits"
 import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
 
 interface KpiCardSpec {

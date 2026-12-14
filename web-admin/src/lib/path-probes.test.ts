@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
-import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeMeasurement, type PathProbeNode } from "./api.ts"
+import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeMeasurement, type PathProbeNode } from "./controlClient.ts"
 import { addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, measurementError, movePathNode, pathProbePlan } from "./path-probes.ts"
 
 const nodes: PathProbeNode[] = [

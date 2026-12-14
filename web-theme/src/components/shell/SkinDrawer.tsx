@@ -1,8 +1,8 @@
 import { Row, Split, Stack } from "@/components/Layout"
 import { useEffect, useMemo, useState } from "preact/hooks"
-import { getStudioSkin, resolveStudioSkin, STUDIO_SKINS, type LayoutId } from "@/lib/config"
+import { getStudioSkin, resolveStudioSkin, STUDIO_SKINS, type LayoutId } from "@/lib/appearanceSchema"
 import { IconPalette, IconX } from "@/components/Glyphs"
-import { cn } from "@/lib/cn"
+import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
 const CURATED_IDS = new Set<string>(["s317", "s516", "s06", "s94", "s256", "s788", "s356", "s374"])

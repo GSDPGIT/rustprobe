@@ -1,5 +1,5 @@
 import type { FormEvent, ReactNode } from "react"
-import { Command, Segments } from "@/components/common"
+import { Command, Segments } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -12,7 +12,7 @@ import {
   Stack,
   Toolbar,
 } from "@/components/ui"
-import type { CommandPlatform } from "@/lib/commands"
+import type { CommandPlatform } from "@/lib/agentCommands"
 
 export type StatusTone = "ok" | "warn" | "err" | "info" | "cyan" | "violet" | "muted"
 

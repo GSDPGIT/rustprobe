@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, Segments } from "@/components/common"
+import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import {
   Badge,
   Button,
@@ -16,7 +16,7 @@ import {
   TableRow,
   Toolbar,
 } from "@/components/ui"
-import { api, type AlertLogItem } from "@/lib/api"
+import { api, type AlertLogItem } from "@/lib/controlClient"
 import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 
