@@ -12,7 +12,7 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 
 use super::{
-    channels::{has_any_channel, read_int, read_toggle, FLAP_GRACE_SECS},
+    channels::{has_any_channel, selectors, AlertPolicy, FLAP_GRACE_SECS},
     dispatch::{emit, format_clock, send, Note},
 };
 use crate::{agent_ws::{ContainerInfo, Report, SmartInfo}, db::Node, failure_log::Recurring, calendar_zone::Zone, App, Shared};
@@ -189,8 +189,12 @@ impl Sample<'_> {
 }
 
 fn group_filter(app: &App) -> impl Fn(&str) -> bool {
-    let raw = app.db.get("notify_groups").unwrap_or_default();
-    let groups: Vec<_> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    app.db.read_settings(groups_from)
+}
+
+fn groups_from(values: &HashMap<String, String>) -> impl Fn(&str) -> bool + use<> {
+    let raw = values.get("notify_groups").map_or("", String::as_str);
+    let groups: Vec<_> = selectors(raw).map(str::to_owned).collect();
     move |name| groups.is_empty() || groups.iter().any(|g| g.eq_ignore_ascii_case(name.trim()))
 }
 
@@ -260,7 +264,7 @@ fn pack_simple(
 }
 
 pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
-    if read_int(app, "notify_expiry") > 0 {
+    if app.db.read_settings(AlertPolicy::notify_expiry) > 0 {
         if let Some(note) = pack_simple("renew", "🔁", "已自动续期", rolled) {
             send(app, note);
         }
@@ -275,7 +279,7 @@ fn due_within(node: &Node, hub: &Zone, utc: DateTime<Utc>, days: i64) -> Option<
 
 pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
     let utc = now.with_timezone(&Utc);
-    let window = read_int(app, "notify_expiry");
+    let window = app.db.read_settings(AlertPolicy::notify_expiry);
     let hub_tz = app.db.hub_zone();
     let local = hub_tz.local(utc);
     let today = local.date_naive().to_string();
@@ -383,7 +387,7 @@ pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<No
     if !matches!(sched.as_str(), "daily" | "weekly") {
         return Ok(None);
     }
-    let target_hr = read_int(app, "digest_hour") as u32;
+    let target_hr = app.db.read_settings(AlertPolicy::digest_hour) as u32;
     let local = app.db.hub_zone().local(utc);
     let today = local.date_naive();
     if local.hour() < target_hr || (sched == "weekly" && today.weekday() != chrono::Weekday::Mon) {
@@ -402,7 +406,7 @@ fn check_push_watchdogs(app: &App, now: i64) {
     let Ok(list) = app.db.push_checks(false) else {
         return;
     };
-    let push_on = read_toggle(app, "notify_push", true);
+    let push_on = app.db.read_settings(AlertPolicy::notify_push);
     for m in list {
         let limit = m.interval_secs.max(15).saturating_add(m.grace_secs.max(5));
         let anchor = if m.last_push_at > 0 { m.last_push_at } else { m.created_at };
@@ -502,9 +506,9 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
         active_ids.contains(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
     });
 
-    let grace = read_int(app, "notify_grace") * 60;
+    let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
+    let grace = policy.notify_grace * 60;
     let armed = has_any_channel(app);
-    let allowed = group_filter(app);
     let samples: Vec<_> = {
         let agents = app.agents();
         nodes.iter().map(|node| {
@@ -539,8 +543,8 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     }
     let mut notes = Vec::new();
     changes.append_to(&mut notes, ("offline", "🔴", "离线"), ("online", "恢复在线"));
-    sweep_traffic(app, st, &samples, &active_ids, armed, &mut notes)?;
-    sweep_metrics_and_health(app, st, &samples, armed, now, &mut notes);
+    sweep_traffic(app, st, &samples, &active_ids, armed, policy.notify_traffic, &mut notes)?;
+    sweep_metrics_and_health(app, st, &samples, armed, now, &policy, &mut notes);
     Ok(notes)
 }
 
@@ -550,17 +554,10 @@ fn sweep_traffic(
     samples: &[Sample<'_>],
     active_ids: &HashSet<i64>,
     armed: bool,
+    pct_limit: i64,
     notes: &mut Vec<Note>,
 ) -> Result<()> {
-    let pct_limit = read_int(app, "notify_traffic");
-    let raw_state = match app.db.lookup(TRAFFIC_ALERTED) {
-        Ok(s) => s,
-        Err(err) => {
-            st.traffic_err.failed(("read", crate::db::error_code(&err)), err.context("reading them"));
-            return Ok(());
-        }
-    };
-
+    let raw_state = app.db.get(TRAFFIC_ALERTED);
     let parsed: Option<BTreeMap<i64, (String, i64)>> =
         raw_state.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let initialized = parsed.is_some();
@@ -721,24 +718,20 @@ fn sweep_metrics_and_health(
     samples: &[Sample<'_>],
     armed: bool,
     now: i64,
+    policy: &AlertPolicy,
     notes: &mut Vec<Note>,
 ) {
-    let cert_lim = read_int(app, "notify_cert");
-    let metric_req = required_sweeps(read_int(app, "notify_metric_mins"));
+    let cert_lim = policy.notify_cert;
+    let metric_req = required_sweeps(policy.notify_metric_mins);
     let mut thresholds = GAUGES.map(|gauge| {
-        let (key, required) = match gauge {
-            Gauge::Cpu => ("notify_cpu", metric_req),
-            Gauge::Mem => ("notify_mem", metric_req),
-            Gauge::Disk => ("notify_disk", metric_req),
-            Gauge::Loss => ("notify_loss", required_sweeps(read_int(app, "notify_loss_mins"))),
+        let (limit, required) = match gauge {
+            Gauge::Cpu => (policy.notify_cpu, metric_req),
+            Gauge::Mem => (policy.notify_mem, metric_req),
+            Gauge::Disk => (policy.notify_disk, metric_req),
+            Gauge::Loss => (policy.notify_loss, required_sweeps(policy.notify_loss_mins)),
         };
-        Threshold { gauge, limit: read_int(app, key), required, changes: Changes::default() }
+        Threshold { gauge, limit, required, changes: Changes::default() }
     });
-    let on_container = read_toggle(app, "notify_container", false);
-    let on_smart = read_toggle(app, "notify_smart", true);
-    let on_service = read_toggle(app, "notify_service", true);
-    let on_oom = read_toggle(app, "notify_oom", true);
-    let on_homelab = read_toggle(app, "notify_homelab", true);
 
     if cert_lim <= 0 {
         st.cert_days_sent.clear();
@@ -769,16 +762,16 @@ fn sweep_metrics_and_health(
             }
         }
         for (enabled, active) in [
-            (on_container, &mut health.containers),
-            (on_smart, &mut health.disks),
-            (on_service, &mut health.services),
-            (on_homelab, &mut health.homelab),
+            (policy.notify_container, &mut health.containers),
+            (policy.notify_smart, &mut health.disks),
+            (policy.notify_service, &mut health.services),
+            (policy.notify_homelab, &mut health.homelab),
         ] {
             if !enabled {
                 active.0.clear();
             }
         }
-        if !on_oom {
+        if !policy.notify_oom {
             health.oom = None;
         }
         if !armed {
@@ -803,7 +796,7 @@ fn sweep_metrics_and_health(
         }
 
         let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
-        if let Some(list) = rep.containers().filter(|_| on_container) {
+        if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
             let seen = &mut health.containers;
             for c in list.iter().filter(|c| !c.name.is_empty() && container_unhealthy(c)) {
                 if items.transition(seen, "c", &c.name, true).is_some() {
@@ -818,7 +811,7 @@ fn sweep_metrics_and_health(
             seen.finish();
         }
 
-        if let Some(list) = rep.smart().filter(|_| on_smart) {
+        if let Some(list) = rep.smart().filter(|_| policy.notify_smart) {
             let seen = &mut health.disks;
             for d in list.iter().filter(|d| !d.device.is_empty()) {
                 if let Some(msg) = disk_alarm(seen, d) {
@@ -828,7 +821,7 @@ fn sweep_metrics_and_health(
             seen.finish();
         }
 
-        if let Some(list) = rep.services().filter(|_| on_service) {
+        if let Some(list) = rep.services().filter(|_| policy.notify_service) {
             let down = &mut health.services;
             for svc in list {
                 let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
@@ -855,14 +848,14 @@ fn sweep_metrics_and_health(
             down.finish();
         }
 
-        if on_oom {
+        if policy.notify_oom {
             if let Some((delta, kills)) = health.new_kills(rep) {
                 let msg = format!("新增 {delta} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）");
                 oom.push((name, group, msg));
             }
         }
 
-        if on_homelab {
+        if policy.notify_homelab {
             let seen = &mut health.homelab;
             if let Some(ups) = rep.ups() {
                 let on_batt = ups.status.split_whitespace()

@@ -1,5 +1,48 @@
 //! SQLite storage coordinator: pooled read-only readers, batched telemetry writes, settings cache, and domain submodules.
 
+// Named channels and DDNS rules both have one write-only credential.
+// Keep columns and values together. A missing replacement keeps the old
+// ciphertext; an explicit clear supplies a newly sealed empty value.
+macro_rules! sealed_resource {
+    ($table:ident ($db:ident, $input:ident: $ty:ty),
+     create $create:ident, update $update:ident,
+     limit $limit:ident, $message:literal,
+     secret $column:ident = $plain:expr, replace $rotate:expr,
+     error $error:expr,
+     { $($field:ident: $value:expr,)+ }) => {
+        pub fn $create(&$db, $input: &$ty) -> Result<i64> {
+            let sealed = $db.keyring.seal($plain)?;
+            $db.create_limited(
+                stringify!($table), Self::$limit, |cap| format!($message, cap),
+                |tx, id| {
+                    let sql = concat!(
+                        "INSERT INTO ", stringify!($table), " (id, created_at, ", stringify!($column),
+                        $(", ", stringify!($field),)+ ") VALUES (?, ?, ?", $(sealed_resource!(@bind $field),)+ ")"
+                    );
+                    tx.prepare_cached(sql)?
+                        .execute(params![id, Utc::now().timestamp(), sealed, $($value,)+])
+                        .map_err($error)?;
+                    Ok(())
+                },
+            )
+        }
+
+        pub fn $update(&$db, id: i64, $input: &$ty) -> Result<bool> {
+            let sealed = ($rotate).then(|| $db.keyring.seal($plain)).transpose()?;
+            let sql = concat!(
+                "UPDATE ", stringify!($table), " SET ", stringify!($column),
+                " = COALESCE(?, ", stringify!($column), ")",
+                $(", ", stringify!($field), " = ?",)+ " WHERE id = ?"
+            );
+            let writer = $db.conn();
+            let mut update = writer.prepare_cached(sql)?;
+            let changed = update.execute(params![sealed, $($value,)+ id]).map_err($error)?;
+            Ok(changed > 0)
+        }
+    };
+    (@bind $field:ident) => { ", ?" };
+}
+
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 
@@ -132,6 +175,14 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     acquire(mutex.try_lock(), || mutex.lock())
 }
 
+pub(crate) fn db_blocking<R>(work: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current().is_ok_and(|rt| matches!(rt.runtime_flavor(), RuntimeFlavor::MultiThread)) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 /// Shared contention path for mutexes and both modes of a snapshot RwLock.
 pub(crate) fn acquire<G>(
     attempt: std::sync::TryLockResult<G>,
@@ -140,13 +191,7 @@ pub(crate) fn acquire<G>(
     match attempt {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let acquire = || wait().unwrap_or_else(|poison| poison.into_inner());
-            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(acquire),
-                _ => acquire(),
-            }
-        }
+        Err(TryLockError::WouldBlock) => db_blocking(|| wait().unwrap_or_else(|poison| poison.into_inner())),
     }
 }
 
@@ -271,6 +316,12 @@ pub struct Db {
 }
 
 impl Drop for Db { fn drop(&mut self) { self.commit_batch(); } }
+
+// The API de-duplicates IDs. Internal callers may submit the same row
+// twice; only allocate a set if SQLite reports fewer rows than supplied.
+fn covers_selection(ids: &[i64], affected: usize) -> bool {
+    affected == ids.len() || ids.iter().collect::<std::collections::HashSet<_>>().len() == affected
+}
 
 // The caller chooses a read snapshot or the writer (which flushes pending
 // telemetry). Keep that decision explicit even for single-statement reads.
@@ -535,14 +586,25 @@ impl Db {
     }
 
     pub fn retention_days(&self) -> i64 {
-        self.get("retention_days")
+        self.read_settings(Self::retention_from)
+    }
+
+    pub(crate) fn retention_from(settings: &HashMap<String, String>) -> i64 {
+        settings.get("retention_days")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(DEFAULT_RETENTION_DAYS)
             .clamp(1, MAX_RETENTION_DAYS)
     }
 
+    // Only project owned configuration here; never take a DB connection
+    // from inside this callback (writers publish while holding the writer).
+    pub(crate) fn read_settings<T>(&self, project: impl FnOnce(&HashMap<String, String>) -> T) -> T {
+        let settings = self.settings.read().unwrap_or_else(|e| e.into_inner());
+        project(&settings)
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
-        self.settings.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+        self.read_settings(|values| values.get(key).cloned())
     }
 
     pub fn hub_zone(&self) -> Zone {

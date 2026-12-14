@@ -11,6 +11,20 @@ use super::models::{
 };
 use super::schema::next_id;
 
+fn subscription_limit(
+    conn: &Connection,
+    count: &str,
+    filter: &str,
+    cap: i64,
+    message: &str,
+) -> Result<()> {
+    let total: i64 = conn.prepare_cached(count)?.query_row([filter], |row| row.get(0))?;
+    if total >= cap {
+        refuse!("{message}");
+    }
+    Ok(())
+}
+
 impl Db {
     pub const MAX_STATUS_PAGES: i64 = 32;
     pub const MAX_INCIDENTS: i64 = 200;
@@ -72,11 +86,7 @@ impl Db {
     pub(crate) fn update_status_page_in(tx: &Connection, id: i64, input: &StatusPageInput) -> Result<bool> {
         let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let domain = input.custom_domain.trim().to_ascii_lowercase();
-        let Some(prev_slug): Option<String> =
-            tx.query_row("SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0)).optional()?
-        else {
-            return Ok(false);
-        };
+        let Some(prev_slug) = Self::page_slug(tx, id)? else { return Ok(false) };
         Self::ensure_domain_available(tx, &domain, Some(id))?;
         let changed = tx
             .execute(
@@ -91,18 +101,16 @@ impl Db {
         Ok(changed > 0)
     }
 
+    fn page_slug(conn: &Connection, id: i64) -> Result<Option<String>> {
+        read_optional(conn, "SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0))
+    }
+
     pub fn delete_status_page(&self, id: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(slug): Option<String> =
-            tx.query_row("SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0)).optional()?
-        else {
-            return Ok(false);
-        };
-        Self::purge_status_subscriptions(&tx, &slug)?;
-        let removed = tx.execute("DELETE FROM status_page WHERE id = ?1", [id])?;
-        tx.commit()?;
-        Ok(removed > 0)
+        self.write(TransactionBehavior::Immediate, |tx| {
+            let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
+            Self::purge_status_subscriptions(tx, &slug)?;
+            Ok(tx.execute("DELETE FROM status_page WHERE id = ?1", [id])? > 0)
+        })
     }
 
     fn purge_status_subscriptions(conn: &Connection, slug: &str) -> Result<()> {
@@ -223,49 +231,35 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let mut other_source_dup = None;
-        {
-            let mut stmt = tx.prepare(
-                "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2",
+        let duplicate = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2"
             )?;
-            let mut rows = stmt.query(params![page_slug, kind])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let enc: String = r.get(1)?;
-                let owner_hash: String = r.get(2)?;
-                if self.keyring.open(&enc) == target {
-                    if owner_hash == source_hash {
+            let mut rows = stmt.query((page_slug, kind))?;
+            let mut found = None;
+            while let Some(row) = rows.next()? {
+                if self.keyring.open(row.get_ref(1)?.as_str()?) == target {
+                    let id = row.get(0)?;
+                    if row.get_ref(2)?.as_str()? == source_hash {
                         return Ok(id);
                     }
-                    other_source_dup = Some(id);
+                    found = Some(id);
                     break;
                 }
             }
-        }
-
+            found
+        };
         if !source_hash.is_empty() {
-            let by_source: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM status_subscriber WHERE source_hash = ?1",
-                [source_hash],
-                |r| r.get(0),
-            )?;
-            if by_source >= Self::MAX_STATUS_SUBSCRIBERS_PER_SOURCE {
-                refuse!("该来源的状态页订阅数量已达上限");
-            }
+            subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE source_hash = ?1",
+                source_hash, Self::MAX_STATUS_SUBSCRIBERS_PER_SOURCE, "该来源的状态页订阅数量已达上限")?;
         }
-        if let Some(existing_id) = other_source_dup {
-            return Ok(existing_id);
+        if let Some(id) = duplicate {
+            return Ok(id);
         }
-
-        let per_page: i64 =
-            tx.query_row("SELECT COUNT(*) FROM status_subscriber WHERE page_slug = ?1", [page_slug], |r| r.get(0))?;
-        if per_page >= Self::MAX_STATUS_SUBSCRIBERS_PER_PAGE {
-            refuse!("单个状态页订阅数量已达上限");
-        }
-        let global: i64 = tx.query_row("SELECT COUNT(*) FROM status_subscriber", [], |r| r.get(0))?;
-        if global >= Self::MAX_STATUS_SUBSCRIBERS_GLOBAL {
-            refuse!("全局状态页订阅数量已达上限");
-        }
+        subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE page_slug = ?1",
+            page_slug, Self::MAX_STATUS_SUBSCRIBERS_PER_PAGE, "单个状态页订阅数量已达上限")?;
+        super::check_capacity(&tx, "status_subscriber", Self::MAX_STATUS_SUBSCRIBERS_GLOBAL,
+            |_| "全局状态页订阅数量已达上限".to_owned())?;
 
         let id = next_id(&tx, "status_subscriber")?;
         tx.execute(
@@ -335,97 +329,85 @@ impl Db {
     ) -> Result<i64> {
         let p256dh_enc = self.keyring.seal(p256dh)?;
         let auth_enc = self.keyring.seal(auth)?;
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now().timestamp();
-        let is_admin = scope == "admin";
+        self.write(TransactionBehavior::Immediate, |tx| {
+            let now = Utc::now().timestamp();
+            let is_admin = scope == "admin";
 
-        if !is_admin {
-            let Some(slug) = scope.strip_prefix("status:") else {
-                refuse!("状态页不存在");
-            };
-            let exists: bool =
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug], |r| r.get(0))?;
-            if !exists {
-                refuse!("状态页不存在");
+            if !is_admin {
+                let Some(slug) = scope.strip_prefix("status:") else {
+                    refuse!("状态页不存在");
+                };
+                let exists: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug], |r| r.get(0))?;
+                if !exists {
+                    refuse!("状态页不存在");
+                }
             }
-        }
 
-        let owner_sess = session.filter(|_| is_admin).unwrap_or_default();
-        if is_admin {
-            let valid_admin: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE token_hash = ?1 AND expires_at > ?2
-                    AND role = 'admin' AND source <> '')",
-                params![owner_sess, now],
-                |r| r.get(0),
-            )?;
-            if !valid_admin {
-                refuse!("订阅管理端告警需要管理员会话");
+            let owner_sess = session.filter(|_| is_admin).unwrap_or_default();
+            if is_admin {
+                let valid_admin: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE token_hash = ?1 AND expires_at > ?2
+                        AND role = 'admin' AND source <> '')",
+                    params![owner_sess, now],
+                    |r| r.get(0),
+                )?;
+                if !valid_admin {
+                    refuse!("订阅管理端告警需要管理员会话");
+                }
             }
-        }
 
-        tx.execute(
-            "DELETE FROM webpush_subscription WHERE scope = 'admin' AND NOT EXISTS (
-                 SELECT 1 FROM session s WHERE s.token_hash = admin_session
-                   AND s.role = 'admin' AND s.expires_at > ?1 AND s.source <> ''
-             )",
-            [now],
-        )?;
-
-        if let Some((id, stored_auth)) = tx
-            .query_row(
-                "SELECT id, auth FROM webpush_subscription WHERE scope = ?1 AND endpoint = ?2",
-                params![scope, endpoint],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        {
-            if !crate::auth::constant_eq(self.keyring.open(&stored_auth).as_bytes(), auth.as_bytes()) {
-                refuse!("订阅密钥与现有端点不符");
-            }
             tx.execute(
-                "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4 WHERE id = ?1",
-                params![id, p256dh_enc, auth_enc, owner_sess],
+                "DELETE FROM webpush_subscription WHERE scope = 'admin' AND NOT EXISTS (
+                     SELECT 1 FROM session s WHERE s.token_hash = admin_session
+                       AND s.role = 'admin' AND s.expires_at > ?1 AND s.source <> ''
+                 )",
+                [now],
             )?;
-            tx.commit()?;
-            return Ok(id);
-        }
 
-        if !is_admin && !source_hash.is_empty() {
-            let per_src: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM webpush_subscription WHERE scope <> 'admin' AND source_hash = ?1",
-                [source_hash],
-                |r| r.get(0),
+            let existing: Option<(i64, String)> = read_optional(
+                tx,
+                "SELECT id, auth FROM webpush_subscription WHERE scope = ?1 AND endpoint = ?2",
+                (scope, endpoint),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if per_src >= Self::MAX_WEBPUSH_SUBS_PER_SOURCE {
-                refuse!("该来源的 Web Push 订阅数量已达上限");
+            if let Some((id, stored_auth)) = existing {
+                if !crate::auth::constant_eq(self.keyring.open(&stored_auth).as_bytes(), auth.as_bytes()) {
+                    refuse!("订阅密钥与现有端点不符");
+                }
+                tx.execute(
+                    "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4 WHERE id = ?1",
+                    params![id, p256dh_enc, auth_enc, owner_sess],
+                )?;
+                return Ok(id);
             }
-        }
 
-        let total: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM webpush_subscription WHERE (scope = 'admin') = ?1",
-            [is_admin],
-            |r| r.get(0),
-        )?;
-        let per_scope: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM webpush_subscription WHERE scope = ?1",
-            [scope],
-            |r| r.get(0),
-        )?;
-        let (total_cap, scope_cap) = if is_admin { (32, 32) } else { (Self::MAX_WEBPUSH_SUBS, 100) };
-        if total >= total_cap || per_scope >= scope_cap {
-            refuse!("该范围的 Web Push 订阅数量已达上限");
-        }
+            if !is_admin && !source_hash.is_empty() {
+                subscription_limit(tx,
+                    "SELECT COUNT(*) FROM webpush_subscription WHERE scope <> 'admin' AND source_hash = ?1",
+                    source_hash, Self::MAX_WEBPUSH_SUBS_PER_SOURCE, "该来源的 Web Push 订阅数量已达上限")?;
+            }
 
-        let id = next_id(&tx, "webpush_subscription")?;
-        let stored_src = if is_admin { "" } else { source_hash };
-        tx.execute(
-            "INSERT INTO webpush_subscription (id, scope, endpoint, p256dh, auth, admin_session, source_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, scope, endpoint, p256dh_enc, auth_enc, owner_sess, stored_src, now],
-        )?;
-        tx.commit()?;
-        Ok(id)
+            let (total, per_scope): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE scope = ?2)
+                 FROM webpush_subscription WHERE (scope = 'admin') = ?1",
+                (is_admin, scope),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (total_cap, scope_cap) = if is_admin { (32, 32) } else { (Self::MAX_WEBPUSH_SUBS, 100) };
+            if total >= total_cap || per_scope >= scope_cap {
+                refuse!("该范围的 Web Push 订阅数量已达上限");
+            }
+
+            let id = next_id(tx, "webpush_subscription")?;
+            let stored_src = if is_admin { "" } else { source_hash };
+            tx.execute(
+                "INSERT INTO webpush_subscription (id, scope, endpoint, p256dh, auth, admin_session, source_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, scope, endpoint, p256dh_enc, auth_enc, owner_sess, stored_src, now],
+            )?;
+            Ok(id)
+        })
     }
 
     pub fn webpush_delivery_allowed(&self, id: i64) -> Result<bool> {
@@ -451,17 +433,21 @@ impl Db {
         session: Option<&str>,
         current_auth: &str,
     ) -> Result<bool> {
-        let auth: Option<String> = self
-            .reader()
-            .query_row(
-                "SELECT auth FROM webpush_subscription
-                 WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
-                params![scope, endpoint, session.unwrap_or_default()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(auth.is_some_and(|enc| {
-            crate::auth::constant_eq(self.keyring.open(&enc).as_bytes(), current_auth.as_bytes())
+        Ok(self.owned_subscription(&self.reader(), scope, endpoint, session, current_auth)?.is_some())
+    }
+
+    fn owned_subscription(
+        &self, conn: &Connection, scope: &str, endpoint: &str, session: Option<&str>, current_auth: &str,
+    ) -> Result<Option<i64>> {
+        let row: Option<(i64, String)> = read_optional(
+            conn,
+            "SELECT id, auth FROM webpush_subscription
+             WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
+            (scope, endpoint, session.unwrap_or_default()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(row.and_then(|(id, encrypted)| {
+            crate::auth::constant_eq(self.keyring.open(&encrypted).as_bytes(), current_auth.as_bytes()).then_some(id)
         }))
     }
 
@@ -473,18 +459,8 @@ impl Db {
         current_auth: &str,
     ) -> Result<()> {
         self.write(TransactionBehavior::Immediate, |tx| {
-            let found: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT id, auth FROM webpush_subscription
-                     WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
-                    params![scope, endpoint, session.unwrap_or_default()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((id, enc)) = found {
-                if crate::auth::constant_eq(self.keyring.open(&enc).as_bytes(), current_auth.as_bytes()) {
-                    tx.execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
-                }
+            if let Some(id) = self.owned_subscription(tx, scope, endpoint, session, current_auth)? {
+                tx.execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
             }
             Ok(())
         })

@@ -15,57 +15,20 @@ impl Db {
         read_optional(&self.conn(), NotifyChannelRow::BY_ID, [id], |row| NotifyChannelRow::decode(row, &self.keyring))
     }
 
-    pub fn create_notify_channel(&self, input: &NotifyChannelInput) -> Result<i64> {
-        let target_enc = self.keyring.seal(&input.target)?;
-        let secret_enc = self.keyring.seal(&input.secret)?;
-        self.create_limited(
-            "notify_channel",
-            Self::MAX_NOTIFY_CHANNELS,
-            |cap| format!("通知通道最多创建 {cap} 个"),
-            |tx, id| {
-                tx.execute(
-                    "INSERT INTO notify_channel (id, name, kind, target, secret, groups, events, enabled, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        id,
-                        input.name,
-                        input.kind,
-                        target_enc,
-                        secret_enc,
-                        input.groups,
-                        input.events,
-                        i64::from(input.enabled),
-                        Utc::now().timestamp(),
-                    ],
-                )?;
-                Ok(())
-            },
-        )
-    }
-
-    pub fn update_notify_channel(&self, id: i64, input: &NotifyChannelInput) -> Result<bool> {
-        let target_enc = self.keyring.seal(&input.target)?;
-        let update_secret = !input.secret.is_empty() || input.clear_secret;
-        let secret_enc = if update_secret { self.keyring.seal(&input.secret)? } else { String::new() };
-        let changed = self.conn().execute(
-            "UPDATE notify_channel
-             SET name = ?2, kind = ?3, target = ?4,
-                 secret = CASE WHEN ?5 THEN ?6 ELSE secret END,
-                 groups = ?7, events = ?8, enabled = ?9
-             WHERE id = ?1",
-            params![
-                id,
-                input.name,
-                input.kind,
-                target_enc,
-                update_secret,
-                secret_enc,
-                input.groups,
-                input.events,
-                i64::from(input.enabled),
-            ],
-        )?;
-        Ok(changed > 0)
+    sealed_resource! {
+        notify_channel (self, input: NotifyChannelInput),
+        create create_notify_channel, update update_notify_channel,
+        limit MAX_NOTIFY_CHANNELS, "通知通道最多创建 {} 个",
+        secret secret = &input.secret, replace !input.secret.is_empty() || input.clear_secret,
+        error anyhow::Error::from,
+        {
+            name: input.name,
+            kind: input.kind,
+            target: self.keyring.seal(&input.target)?,
+            groups: input.groups,
+            events: input.events,
+            enabled: input.enabled,
+        }
     }
 
     pub fn delete_notify_channel(&self, id: i64) -> Result<bool> {

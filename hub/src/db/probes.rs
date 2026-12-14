@@ -259,10 +259,22 @@ impl Db {
     }
 
     fn check_node_probe_cap(tx: &Transaction<'_>, only_node: Option<i64>) -> Result<()> {
-        let sql = "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
-                   WHERE ?2 IS NULL OR p.node_id = ?2
-                   GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1";
-        let overloaded: Option<String> = read_optional(tx, sql, (Self::MAX_PROBES_PER_NODE, only_node), |row| row.get(0))?;
+        let overloaded: Option<String> = match only_node {
+            Some(id) => read_optional(
+                tx,
+                "SELECT name FROM node WHERE id = ?2
+                 AND (SELECT COUNT(*) FROM ping_node WHERE node_id = ?2) > ?1",
+                [Self::MAX_PROBES_PER_NODE, id],
+                |row| row.get(0),
+            )?,
+            None => read_optional(
+                tx,
+                "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
+                 GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1",
+                [Self::MAX_PROBES_PER_NODE],
+                |row| row.get(0),
+            )?,
+        };
         if let Some(name) = overloaded {
             refuse!(
                 "节点「{name}」会被分配超过 {} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉",
@@ -285,30 +297,29 @@ impl Db {
 
     pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
         self.write(TransactionBehavior::Deferred, |tx| {
-            let require = |sql, ids: &[i64], message: &str| -> Result<()> {
-                let mut query = tx.prepare_cached(sql)?;
-                for &id in ids {
-                    if !query.exists([id])? {
-                        refuse!("{message}");
-                    }
-                }
-                Ok(())
-            };
-            require("SELECT 1 FROM node WHERE id = ?1", node_ids, "有节点已被删除，刷新后重试")?;
-            if bind {
-                require("SELECT 1 FROM ping_task WHERE id = ?1", task_ids, TASK_REMOVED)?;
+            let nodes = serde_json::to_string(node_ids)?;
+            let tasks = serde_json::to_string(task_ids)?;
+            let missing = |sql, selection: &str| tx.prepare_cached(sql)?.exists([selection]);
+            if missing("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM node)", &nodes)? {
+                refuse!("有节点已被删除，刷新后重试");
             }
+            if !bind {
+                let sql = "DELETE FROM ping_node WHERE task_id IN (SELECT value FROM json_each(?1))
+                           AND node_id IN (SELECT value FROM json_each(?2))";
+                return Ok(tx.prepare_cached(sql)?.execute((&tasks, &nodes))?);
+            }
+            if missing("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM ping_task)", &tasks)? {
+                refuse!("{TASK_REMOVED}");
+            }
+            // Keep the first offending node deterministic and cap intermediate
+            // writes at a single node's assignment set, even for large batches.
+            let mut link = tx.prepare_cached(
+                "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT value, ?2 FROM json_each(?1)"
+            )?;
             let mut affected = 0;
-            {
-                let mut statement = tx.prepare_cached(if bind { LINK } else { UNLINK })?;
-                for &node in node_ids {
-                    for &task in task_ids {
-                        affected += statement.execute([task, node])?;
-                    }
-                    if bind {
-                        Self::check_node_probe_cap(tx, Some(node))?;
-                    }
-                }
+            for &node in node_ids {
+                affected += link.execute((&tasks, node))?;
+                Self::check_node_probe_cap(tx, Some(node))?;
             }
             Ok(affected)
         })

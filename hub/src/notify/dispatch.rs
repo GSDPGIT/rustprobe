@@ -3,6 +3,7 @@
 
 use crate::api::endpoint::*;
 use std::net::IpAddr;
+use crate::db::db_blocking;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -13,8 +14,8 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
 
 use super::channels::{
-    build_target, legacy_targets, parse_custom_headers, read_nonempty, read_toggle,
-    render_template, resolve_targets, sign_dingtalk_url, sign_feishu, Target,
+    build_target, legacy_targets, parse_custom_headers, read_nonempty, AlertPolicy,
+    render_template, resolve_targets, sign_dingtalk_url, sign_feishu, Delivery, Target,
 };
 use super::sweep::build_fleet_digest;
 use crate::api::{reply, answer, fail, Admin};
@@ -60,13 +61,6 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-pub(super) fn db_blocking<R>(op: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(op),
-        _ => op(),
-    }
-}
-
 pub(super) fn site_title(app: &App) -> String {
     read_nonempty(app, "site_name").unwrap_or_else(|| "RustProbe".into())
 }
@@ -99,16 +93,14 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
     let heading = format!("[{site}] {}", note.title);
     let (card_tpl, embed_color) = severity_palette(note.event, &note.title);
 
-    let req = match target {
-        Target::Telegram {
-            token, chat, text, ..
-        } => http_client()
+    let req = match &target.delivery {
+        Delivery::Telegram { token, chat, text } => http_client()
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
             .json(&json!({
                 "chat_id": chat,
                 "text": render_template(text, note, &site, zone, false),
             })),
-        Target::Bark { url, secret, .. } => {
+        Delivery::Bark { url, secret } => {
             let mut body = json!({
                 "title": heading,
                 "body": note.message,
@@ -120,7 +112,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
             }
             http_client().post(url).json(&body)
         }
-        Target::Feishu { url, secret, .. } => {
+        Delivery::Feishu { url, secret } => {
             let mut body = json!({
                 "msg_type": "interactive",
                 "card": {
@@ -144,7 +136,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
             }
             http_client().post(url).json(&body)
         }
-        Target::Dingtalk { url, secret, .. } => {
+        Delivery::Dingtalk { url, secret } => {
             let endpoint = if secret.is_empty() {
                 url.clone()
             } else {
@@ -161,7 +153,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 "markdown": { "title": heading, "text": md }
             }))
         }
-        Target::Wecom { url, .. } => {
+        Delivery::Wecom { url } => {
             let md = format!(
                 "**{}**\n{}\n> <font color=\"comment\">{}</font>",
                 heading, note.message, clock()
@@ -170,7 +162,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 .post(url)
                 .json(&json!({ "msgtype": "markdown", "markdown": { "content": md } }))
         }
-        Target::Discord { url, .. } => http_client().post(url).json(&json!({
+        Delivery::Discord { url } => http_client().post(url).json(&json!({
             "embeds": [{
                 "title": heading,
                 "description": note.message,
@@ -178,9 +170,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 "footer": { "text": format!("RustProbe · {}", clock()) }
             }]
         })),
-        Target::Webhook {
-            url, headers, body, ..
-        } => {
+        Delivery::Webhook { url, headers, body } => {
             let mut hdr_map = HeaderMap::new();
             hdr_map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             let custom = parse_custom_headers(headers).map_err(|msg| SendErr {
@@ -210,13 +200,13 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
     let snippet = resp.chunk().await.ok().flatten().unwrap_or_default();
 
     if status.is_success() {
-        if matches!(target, Target::Feishu { .. } | Target::Dingtalk { .. } | Target::Wecom { .. }) {
+        if matches!(target.delivery, Delivery::Feishu { .. } | Delivery::Dingtalk { .. } | Delivery::Wecom { .. }) {
             check_receipt(&snippet, code)?;
         }
         return Ok(code);
     }
 
-    let hint = match (target.is_telegram(), code) {
+    let hint = match (matches!(target.delivery, Delivery::Telegram { .. }), code) {
         (_, 300..=399) => "地址发生了跳转，请填写跳转后的地址",
         (true, 401 | 404) => "Bot Token 不对",
         (true, 400) => "Chat ID 不对，或者 bot 还没有加入这个会话",
@@ -257,9 +247,9 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
     let row = AlertLogInput {
         event: note.event,
         node_name: &note.node,
-        channel_id: target.id(),
-        channel_name: target.name(),
-        channel_kind: target.kind(),
+        channel_id: target.id,
+        channel_name: &target.label,
+        channel_kind: target.delivery.kind(),
         title: &note.title,
         message: &note.message,
         status,
@@ -279,7 +269,7 @@ pub fn send(app: &App, mut note: Note) {
 }
 
 pub(crate) fn push_transition(app: &App, mon: &crate::db::PushCheckRow) {
-    if !mon.notify || app.db.get("notify_push").as_deref() == Some("off") {
+    if !mon.notify || !app.db.read_settings(crate::notify::AlertPolicy::notify_push) {
         return;
     }
     let name = &mon.name;
@@ -325,7 +315,7 @@ pub fn emit(
 }
 
 pub fn signed_in(app: &App, method: &str, ip: IpAddr) {
-    if read_toggle(app, "notify_login", true) {
+    if app.db.read_settings(AlertPolicy::notify_login) {
         emit(app, "login", "", "", "🔑 面板登录".into(), format!("{method} · 来自 {ip}"));
     }
 }
@@ -338,11 +328,11 @@ async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>) {
         drop(slot);
         if let Err(error) = &result {
             if error.retryable && attempt < MAX_ATTEMPTS {
-                debug!("{} alert {:?}, attempt {attempt}: {}", target.name(), note.title, error.detail);
+                debug!("{} alert {:?}, attempt {attempt}: {}", target.label, note.title, error.detail);
                 tokio::time::sleep(RETRY_DELAY).await;
                 continue;
             }
-            warn!("{} alert {:?} not delivered: {}", target.name(), note.title, error.detail);
+            warn!("{} alert {:?} not delivered: {}", target.label, note.title, error.detail);
         }
         log_attempt(&hub, &target, &note, &result);
         return;
@@ -368,7 +358,7 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
         }
         for target in resolve_targets(&app, &note) {
             let Ok(permit) = WORK_SLOTS.try_acquire() else {
-                warn!("{} alert {:?} dropped: delivery concurrency limit reached", target.name(), note.title);
+                warn!("{} alert {:?} dropped: delivery concurrency limit reached", target.label, note.title);
                 let err = Err(SendErr {
                     retryable: false,
                     http_code: 0,
@@ -455,8 +445,8 @@ async fn send_direct_batch(
         let res = send_to_target(app, t, note).await;
         log_attempt(app, t, note, &res);
         if let Err(e) = res {
-            warn!("{} direct alert failed: {}", t.name(), e.detail);
-            errs.push(format!("{}：{}", t.name(), e.shown));
+            warn!("{} direct alert failed: {}", t.label, e.detail);
+            errs.push(format!("{}：{}", t.label, e.shown));
         }
     }
     if errs.is_empty() {
@@ -482,7 +472,7 @@ pub async fn test(Admin(app): Admin) -> Response {
     let note = test_note("收到这条说明通知渠道可用".into());
     let targets = resolve_targets(&app, &note);
     send_direct_batch(&app, &targets, &note, NO_TARGETS, || {
-        Json(json!({ "sent": targets.iter().map(Target::name).collect::<Vec<_>>() })).into_response()
+        Json(json!({ "sent": targets.iter().map(|target| &target.label).collect::<Vec<_>>() })).into_response()
     }).await
 }
 
@@ -551,7 +541,7 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     } else {
         let mut matched: Vec<Target> = legacy_targets(&app)
             .into_iter()
-            .filter(|t| t.kind() == row.channel_kind)
+            .filter(|t| t.delivery.kind() == row.channel_kind)
             .collect();
         if matched.is_empty() {
             matched = resolve_targets(&app, &note);

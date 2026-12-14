@@ -202,6 +202,16 @@ fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option
     Ok(None)
 }
 
+impl super::Batch<'_> {
+    pub fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
+        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
+                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
+                   WHERE id = ?1";
+        self.prepare_cached(sql)?.execute((id, ts, memory, swap, disk))?;
+        Ok(())
+    }
+}
+
 pub(crate) enum MuteResult {
     Updated,
     NotFound,
@@ -220,42 +230,41 @@ impl Db {
         until: Option<i64>,
     ) -> Result<MuteResult> {
         self.commit_if(TransactionBehavior::Immediate, |result| matches!(result, MuteResult::Updated), |tx| {
-            {
-                let mut group = tx.prepare_cached("SELECT group_name FROM node WHERE id = ?1")?;
-                for id in ids {
-                    let name: Option<String> = group.query_row([id], |row| row.get(0)).optional()?;
-                    let Some(name) = name else { return Ok(MuteResult::NotFound) };
-                    if !actor.allows_group(&name) {
-                        return Ok(MuteResult::OutsideScope);
-                    }
+            let selection = serde_json::to_string(ids)?;
+            // A LEFT JOIN preserves missing IDs. Examine them in caller order
+            // so an out-of-scope node and a missing node retain precedence.
+            let mut scope = tx.prepare_cached(
+                "SELECT n.group_name FROM json_each(?1) AS chosen
+                 LEFT JOIN node AS n ON n.id = chosen.value ORDER BY chosen.key"
+            )?;
+            let mut rows = scope.query([&selection])?;
+            while let Some(row) = rows.next()? {
+                let Some(group) = row.get::<_, Option<String>>(0)? else {
+                    return Ok(MuteResult::NotFound);
+                };
+                if !actor.allows_group(&group) {
+                    return Ok(MuteResult::OutsideScope);
                 }
             }
             let Some(until) = until else { return Ok(MuteResult::MissingTime) };
             if until < 0 {
                 return Ok(MuteResult::NegativeTime);
             }
-            {
-                let mut update = tx.prepare_cached("UPDATE node SET mute_until = ?2 WHERE id = ?1")?;
-                for id in ids {
-                    if update.execute([*id, until])? != 1 {
-                        return Ok(MuteResult::NotFound);
-                    }
-                }
-            }
-            Ok(MuteResult::Updated)
+            let affected = tx.prepare_cached(
+                "UPDATE node SET mute_until = ?2 WHERE id IN (SELECT value FROM json_each(?1))"
+            )?.execute((&selection, until))?;
+            Ok(if super::covers_selection(ids, affected) { MuteResult::Updated } else { MuteResult::NotFound })
         })
     }
 
     pub(crate) fn present_nodes(&self, ids: &[i64]) -> Result<Vec<i64>> {
-        let reader = self.reader();
-        let mut lookup = reader.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?;
-        let mut found = Vec::with_capacity(ids.len());
-        for &id in ids {
-            if lookup.exists([id])? {
-                found.push(id);
-            }
-        }
-        Ok(found)
+        read_rows(
+            &self.reader(),
+            "SELECT n.id FROM json_each(?1) AS chosen JOIN node AS n ON n.id = chosen.value
+             ORDER BY chosen.key",
+            [serde_json::to_string(ids)?],
+            |row| row.get(0),
+        )
     }
 
     // Matrix and focus queries need group membership only, not host details.
@@ -372,12 +381,8 @@ impl Db {
         Ok(Registration::Created)
     }
 
-    pub fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
-        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
-                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
-                   WHERE id = ?1";
-        self.batched()?.prepare_cached(sql)?.execute((id, ts, memory, swap, disk))?;
-        Ok(())
+    pub fn touch_seen(&self, id: i64, ts: i64, capacities: [Option<i64>; 3]) -> Result<()> {
+        self.batched()?.touch_seen(id, ts, capacities)
     }
 
     #[cfg(test)]
@@ -399,39 +404,30 @@ impl Db {
     }
 
     fn cluster_into_group(tx: &Transaction<'_>, ids: &[i64], target_group: &str) -> Result<()> {
-        let sql = "SELECT id, group_name FROM node ORDER BY sort, id";
         let selected: HashSet<_> = ids.iter().copied().collect();
-        let mut ordered = tx.prepare_cached(sql)?;
+        let mut ordered = tx.prepare_cached("SELECT id, group_name FROM node ORDER BY sort, id")?;
         let mut moving = Vec::new();
-        let mut remaining = Vec::new();
-        let pairs = ordered.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in pairs {
-            let entry = row?;
-            if selected.contains(&entry.0) && entry.1 != target_group {
-                moving.push(entry);
-            } else {
-                remaining.push(entry);
-            }
+        let mut kept = Vec::new();
+        let mut rows = ordered.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let group: String = row.get(1)?;
+            let bucket = if selected.contains(&id) && group != target_group { &mut moving } else { &mut kept };
+            bucket.push((id, group));
         }
-        let Some((_, origin_group)) = moving.first() else {
-            return Ok(());
-        };
-        let is_full_rename = !origin_group.is_empty()
-            && moving.iter().all(|(_, g)| g == origin_group)
-            && !remaining.iter().any(|(_, g)| g == origin_group || g == target_group);
-        if is_full_rename {
+        let Some((_, from)) = moving.first() else { return Ok(()) };
+        let target_end = kept.iter().rposition(|(_, group)| group == target_group);
+        // Renaming an entire group in place must not shift its position.
+        if target_end.is_none() && !from.is_empty()
+            && moving.iter().all(|(_, group)| group == from)
+            && kept.iter().all(|(_, group)| group != from)
+        {
             return Ok(());
         }
-        let insert_pos = remaining
-            .iter()
-            .rposition(|(_, g)| g == target_group)
-            .map_or(remaining.len(), |idx| idx + 1);
-        remaining.splice(insert_pos..insert_pos, moving);
-        let mut update = tx.prepare("UPDATE node SET sort = ?2 WHERE id = ?1")?;
-        for (pos, (id, _)) in remaining.iter().enumerate() {
-            update.execute(params![id, pos as i64])?;
-        }
-        Ok(())
+        let at = target_end.map_or(kept.len(), |last| last + 1);
+        kept.splice(at..at, moving);
+        let ids: Vec<_> = kept.into_iter().map(|(id, _)| id).collect();
+        Self::store_order(tx, "node", &ids)
     }
 
     fn write_node(&self, sql: &'static str, values: impl rusqlite::Params) -> Result<bool> {
@@ -473,15 +469,20 @@ impl Db {
             if total as usize != ids.len() {
                 refuse!("列表已在别处改动，刷新后再排序");
             }
-            let sql = format!("UPDATE {table} SET sort = ?2 WHERE id = ?1");
-            let mut reorder = tx.prepare_cached(&sql)?;
-            for (order, &id) in ids.iter().enumerate() {
-                if reorder.execute([id, order as i64])? != 1 {
-                    refuse!("列表已在别处改动，刷新后再排序");
-                }
-            }
-            Ok(())
+            Self::store_order(tx, table, ids)
         })
+    }
+
+    fn store_order(tx: &Transaction<'_>, table: &str, ids: &[i64]) -> Result<()> {
+        let sql = format!(
+            "UPDATE {table} SET sort = chosen.key FROM json_each(?1) AS chosen
+             WHERE {table}.id = chosen.value"
+        );
+        let count = tx.prepare_cached(&sql)?.execute([serde_json::to_string(ids)?])?;
+        if count != ids.len() {
+            refuse!("列表已在别处改动，刷新后再排序");
+        }
+        Ok(())
     }
 
     pub fn delete_node(&self, id: i64) -> Result<bool> {
@@ -490,18 +491,11 @@ impl Db {
 
     pub fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
         self.write(TransactionBehavior::Deferred, |tx| {
-            let mut removed = 0;
-            {
-                let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
-                let mut unbind = tx.prepare_cached("UPDATE push_check SET node_id = NULL WHERE node_id = ?1")?;
-                let mut delete = tx.prepare_cached("DELETE FROM node WHERE id = ?1")?;
-                for id in ids {
-                    history.execute([id])?;
-                    unbind.execute([id])?;
-                    removed += delete.execute([id])?;
-                }
-            }
-            Ok(removed)
+            let selection = serde_json::to_string(ids)?;
+            let execute = |sql| tx.prepare_cached(sql)?.execute([&selection]);
+            execute("DELETE FROM ping_record WHERE node_id IN (SELECT value FROM json_each(?1))")?;
+            execute("UPDATE push_check SET node_id = NULL WHERE node_id IN (SELECT value FROM json_each(?1))")?;
+            Ok(execute("DELETE FROM node WHERE id IN (SELECT value FROM json_each(?1))")?)
         })
     }
 

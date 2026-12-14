@@ -4,57 +4,59 @@ use crate::api::endpoint::*;
 use std::net::SocketAddr;
 
 use super::guard::{bad, decode_ed25519_pubkey, fail, Admin};
-use super::nodes::{register_left, unresolved_zones, zone_missing_or};
+use super::nodes::{left_of, unresolved_zones, zone_missing_or};
 use crate::auth::{
     client_ip, current_session, hash_password, save_panel_settings, issued_at, with_cookies,
 };
 use crate::db;
 use crate::calendar_zone::Zone;
 
-const PUBLIC_SETTING_KEYS: &[&str] = &[
-    "site_name",
-    "site_url",
-    "ops_pubkey",
-    "public_page",
-    "github_client_id",
-    "github_allowed_users",
-    "oidc_name",
-    "oidc_issuer",
-    "oidc_auth_url",
-    "oidc_token_url",
-    "oidc_userinfo_url",
-    "oidc_client_id",
-    "oidc_admin_subjects",
-    "retention_days",
-    "theme",
-    "github_proxy",
-    "update_notice",
-    "favicon",
-    "touch_icon",
-    "origin_cdn_only",
-    "timezone",
-    "tsdb_compact",
-    "rbl_enable",
-    "backup_schedule",
-    "backup_hour",
-    "backup_target",
-    "backup_s3_endpoint",
-    "backup_s3_region",
-    "backup_s3_bucket",
-    "backup_s3_access_key",
-    "backup_s3_prefix",
-    "backup_webdav_url",
-    "backup_webdav_user",
-    "backup_telegram_chat_id",
+// The write allowlist is also the read projection. Secrets have a distinct
+// projection: only the configured flag may leave the settings cache.
+const PUBLIC_SETTINGS: &[(&str, &str)] = &[
+    ("site_name", ""),
+    ("site_url", ""),
+    ("ops_pubkey", ""),
+    ("public_page", ""),
+    ("github_client_id", ""),
+    ("github_allowed_users", ""),
+    ("oidc_name", ""),
+    ("oidc_issuer", ""),
+    ("oidc_auth_url", ""),
+    ("oidc_token_url", ""),
+    ("oidc_userinfo_url", ""),
+    ("oidc_client_id", ""),
+    ("oidc_admin_subjects", ""),
+    ("retention_days", ""),
+    ("theme", ""),
+    ("github_proxy", ""),
+    ("update_notice", ""),
+    ("favicon", ""),
+    ("touch_icon", ""),
+    ("origin_cdn_only", ""),
+    ("timezone", ""),
+    ("tsdb_compact", "on"),
+    ("rbl_enable", "off"),
+    ("backup_schedule", "off"),
+    ("backup_hour", "3"),
+    ("backup_target", "s3"),
+    ("backup_s3_endpoint", ""),
+    ("backup_s3_region", ""),
+    ("backup_s3_bucket", ""),
+    ("backup_s3_access_key", ""),
+    ("backup_s3_prefix", ""),
+    ("backup_webdav_url", ""),
+    ("backup_webdav_user", ""),
+    ("backup_telegram_chat_id", ""),
 ];
 
-const WRITE_ONLY_SECRETS: &[&str] = &[
-    "github_client_secret",
-    "oidc_client_secret",
-    "backup_s3_secret_key",
-    "backup_webdav_password",
-    "backup_telegram_token",
-    "backup_passphrase",
+const WRITE_ONLY_SECRETS: &[(&str, &str)] = &[
+    ("github_client_secret", "github_set"),
+    ("oidc_client_secret", "oidc_client_secret_set"),
+    ("backup_s3_secret_key", "backup_s3_secret_key_set"),
+    ("backup_webdav_password", "backup_webdav_password_set"),
+    ("backup_telegram_token", "backup_telegram_token_set"),
+    ("backup_passphrase", "backup_passphrase_set"),
 ];
 
 pub async fn sessions(Admin(app): Admin, headers: HeaderMap) -> Response {
@@ -93,79 +95,45 @@ pub async fn settings(
     map.insert("your_address".to_owned(), json!(client_ip(&app, &headers, peer.ip()).to_string()));
     map.insert("proxy_ip_secret_configured".to_owned(), json!(app.proxy_ip_secret.is_some()));
 
-    for &key in PUBLIC_SETTING_KEYS {
-        map.insert(key.to_owned(), json!(app.db.get(key).unwrap_or_default()));
-    }
-    map.insert("retention_days".to_owned(), json!(app.db.retention_days().to_string()));
-
-    for (key, default_val) in [
-        ("tsdb_compact", "on"),
-        ("rbl_enable", "off"),
-        ("backup_schedule", "off"),
-        ("backup_hour", "3"),
-        ("backup_target", "s3"),
-    ] {
-        if map.get(key).and_then(Value::as_str).is_none_or(str::is_empty) {
-            map.insert(key.to_owned(), json!(default_val));
+    let receipt = app.db.read_settings(|values| {
+        let raw = |key: &str| values.get(key).map(String::as_str).filter(|s| !s.is_empty());
+        for &(key, fallback) in PUBLIC_SETTINGS {
+            map.insert(key.into(), json!(raw(key).unwrap_or(fallback)));
+        }
+        for &(key, flag) in WRITE_ONLY_SECRETS {
+            map.insert(flag.into(), json!(raw(key).is_some()));
+        }
+        crate::notify::settings(values, &mut map);
+        let timestamp = |key| raw(key).and_then(|s| s.parse::<i64>().ok()).unwrap_or_default();
+        let left = left_of(timestamp("register_until"), Utc::now().timestamp());
+        map.insert("register_left".into(), json!(left));
+        map.insert("retention_days".into(), json!(db::Db::retention_from(values).to_string()));
+        map.insert("backup_last_at".into(), json!(timestamp("backup_last_at")));
+        map.insert("backup_last_success_at".into(), json!(timestamp("backup_last_success_at")));
+        for key in ["backup_last_status", "register_key"] {
+            map.insert(key.into(), json!(raw(key).unwrap_or_default()));
+        }
+        values.get("backup_last_receipt").cloned()
+    });
+    // Receipt JSON and zone lookups run after dropping the settings lock.
+    if let Some(record) = receipt.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        if let Some(uploaded) = record["uploaded_at"].as_i64() {
+            map.insert("backup_last_success_at".into(), json!(uploaded));
+        }
+        for field in ["filename", "sha256", "target"] {
+            map.insert(format!("backup_last_{field}"), json!(record[field].as_str().unwrap_or_default()));
         }
     }
-
-    map.insert(
-        "backup_last_at".to_owned(),
-        json!(app.db.get("backup_last_at").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)),
-    );
-    let receipt = app
-        .db
-        .get("backup_last_receipt")
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let last_ok_ts = receipt
-        .as_ref()
-        .and_then(|v| v["uploaded_at"].as_i64())
-        .or_else(|| app.db.get("backup_last_success_at").and_then(|v| v.parse::<i64>().ok()))
-        .unwrap_or(0);
-    map.insert("backup_last_success_at".to_owned(), json!(last_ok_ts));
-    map.insert("backup_last_status".to_owned(), json!(app.db.get("backup_last_status").unwrap_or_default()));
-    if let Some(rec) = receipt {
-        for (out_key, field) in [
-            ("backup_last_filename", "filename"),
-            ("backup_last_sha256", "sha256"),
-            ("backup_last_target", "target"),
-        ] {
-            map.insert(out_key.to_owned(), json!(rec[field].as_str().unwrap_or_default()));
-        }
-    }
-
-    for secret in [
-        "backup_s3_secret_key",
-        "backup_webdav_password",
-        "backup_telegram_token",
-        "backup_passphrase",
-    ] {
-        map.insert(
-            format!("{secret}_set"),
-            json!(app.db.get(secret).is_some_and(|v| !v.is_empty())),
-        );
-    }
-    map.insert(
-        "github_secret_set".to_owned(),
-        json!(app.db.get("github_client_secret").is_some_and(|v| !v.is_empty())),
-    );
-    map.insert(
-        "oidc_client_secret_set".to_owned(),
-        json!(app.db.get("oidc_client_secret").is_some_and(|v| !v.is_empty())),
-    );
-    map.insert("register_key".to_owned(), json!(app.db.get("register_key").unwrap_or_default()));
-    map.insert("register_left".to_owned(), json!(register_left(&app)));
+    let zone = Zone::hub(map["timezone"].as_str());
     map.insert("timezone_system".to_owned(), json!(Zone::system_name()));
     map.insert(
         "timezone_offset".to_owned(),
-        json!(app.db.hub_zone().offset(Utc::now()).local_minus_utc()),
+        json!(zone.offset(Utc::now()).local_minus_utc()),
     );
     map.insert("timezones".to_owned(), json!(Zone::names()));
     let missing_zones: Vec<String> = unresolved_zones(&app).into_iter().map(|(z, _)| z).collect();
     map.insert("timezones_unresolved".to_owned(), json!(missing_zones));
 
-    crate::notify::settings(&app, &mut map);
     Json(Value::Object(map))
 }
 
@@ -259,7 +227,7 @@ fn validate_setting(app: &App, key: &str, raw: &Value) -> Option<String> {
         k if k.starts_with("notify_") || matches!(k, "digest_schedule" | "digest_hour") => {
             crate::notify::setting_error(k, val)
         }
-        k if PUBLIC_SETTING_KEYS.contains(&k) || WRITE_ONLY_SECRETS.contains(&k) => None,
+        k if PUBLIC_SETTINGS.iter().chain(WRITE_ONLY_SECRETS).any(|&(key, _)| key == k) => None,
         _ => Some(format!("没有这个设置项：{key}")),
     }
 }

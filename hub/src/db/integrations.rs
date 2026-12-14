@@ -4,14 +4,71 @@ use super::sql::*;
 use std::collections::HashSet;
 
 use super::models::{
-    push_sample_stats,
+    PushStats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
     PushCheckInput, PushCheckRow, SessionMeta,
 };
 use super::schema::{next_id, sha256_hex};
 use super::reported_text;
 
+#[derive(serde::Serialize)]
+struct Heartbeat {
+    ts: i64,
+    ok: bool,
+    ping_ms: Option<i64>,
+    msg: String,
+}
+
+impl Heartbeat {
+    fn recent(conn: &Connection, id: i64, since: i64, cap: i64) -> Result<Vec<Self>> {
+        let mut samples = read_rows(
+            conn,
+            "SELECT ts, ok, ping_ms, msg FROM push_sample
+             WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
+            (id, since, cap),
+            |row| Ok(Self { ts: row.get(0)?, ok: row.get(1)?, ping_ms: row.get(2)?, msg: row.get(3)? }),
+        )?;
+        samples.reverse();
+        Ok(samples)
+    }
+
+    // Retain the first failure, otherwise use the last timestamp and
+    // message with the mean of valid timings. No timing means JSON null.
+    fn chart(rows: &[Self]) -> Value {
+        const MAX_POINTS: usize = 720;
+        if rows.len() <= MAX_POINTS {
+            return json!(rows);
+        }
+        let points = rows.chunks(rows.len().div_ceil(MAX_POINTS)).map(|bucket| {
+            if let Some(failure) = bucket.iter().find(|point| !point.ok) {
+                return json!(failure);
+            }
+            let (sum, count) = bucket.iter()
+                .filter_map(|point| point.ping_ms.filter(|&ms| ms >= 0))
+                .fold((0i64, 0i64), |(sum, n), ms| (sum.saturating_add(ms), n + 1));
+            let mut point = json!(bucket.last());
+            point["ping_ms"] = json!(sum.checked_div(count));
+            point
+        });
+        Value::Array(points.collect())
+    }
+}
+
 impl PushCheckRow {
+    // Explicit public projection: do not serialize credentials or routing options.
+    fn card(&self, now: i64, node_id: Option<i64>) -> Value {
+        let stale = self.last_push_at > 0
+            && now.saturating_sub(self.last_push_at) > self.interval_secs.saturating_add(self.grace_secs);
+        json!({
+            "id": self.id, "name": self.name, "group_name": self.group_name,
+            "node_id": node_id, "chain": self.chain, "interval_secs": self.interval_secs,
+            "grace_secs": self.grace_secs, "last_push_at": self.last_push_at,
+            "last_status": self.last_status, "last_ping_ms": self.last_ping_ms,
+            "last_msg": self.last_msg, "down_since": self.down_since,
+            "fail_streak": self.fail_streak, "alert_after": self.alert_after, "stale": stale,
+        })
+    }
+
     pub(crate) fn changed_state(&self, previous_down: i64) -> bool {
         (self.down_since > 0) != (previous_down > 0)
     }
@@ -274,46 +331,27 @@ impl Db {
                 PushCheckRow::decode(row, &self.keyring, false)
             })?;
 
-            let mut recent_q = conn.prepare_cached(
-                "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE check_id = ?1 ORDER BY ts DESC LIMIT 60",
-            )?;
-            let mut hour_q = conn.prepare_cached(
-                "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 3600",
-            )?;
-            let since_1h = now.saturating_sub(3_600);
-
-            let mut out = Vec::new();
-            for m in checks {
-                if allowed_groups.is_some_and(|meta| !meta.allows_group(&m.group_name)) {
-                    continue;
-                }
-                let mut recent: Vec<(i64, bool, Option<i64>, String)> = recent_q
-                    .query_map([m.id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                recent.reverse();
-
-                let hour_pts: Vec<(bool, Option<i64>)> = hour_q
-                    .query_map(params![m.id, since_1h], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let (fail_rate_1h, avg_ms_1h, p99_ms_1h, _, _) = push_sample_stats(&hour_pts);
-                let stale = m.last_push_at > 0
-                    && now.saturating_sub(m.last_push_at) > m.interval_secs.saturating_add(m.grace_secs);
-                let visible_node_id = m.node_id.filter(|nid| full || public_nodes.contains(nid));
-                let samples: Vec<Value> = recent
-                    .into_iter()
-                    .map(|(ts, ok, ping_ms, msg)| json!({ "ts": ts, "ok": ok, "ping_ms": ping_ms, "msg": msg }))
-                    .collect();
-
-                out.push(json!({
-                    "id": m.id, "name": m.name, "group_name": m.group_name, "node_id": visible_node_id,
-                    "chain": m.chain, "interval_secs": m.interval_secs, "grace_secs": m.grace_secs,
-                    "last_push_at": m.last_push_at, "last_status": m.last_status, "last_ping_ms": m.last_ping_ms,
-                    "last_msg": m.last_msg, "down_since": m.down_since, "fail_streak": m.fail_streak,
-                    "alert_after": m.alert_after, "stale": stale, "fail_rate_1h": fail_rate_1h,
-                    "avg_ms_1h": avg_ms_1h, "p99_ms_1h": p99_ms_1h, "samples": samples,
-                }));
-            }
-            Ok(out)
+            let since = now.saturating_sub(3_600);
+            checks.into_iter()
+                .filter(|m| allowed_groups.is_none_or(|meta| meta.allows_group(&m.group_name)))
+                .map(|check| {
+                    let visible = check.node_id.filter(|nid| full || public_nodes.contains(nid));
+                    let mut card = check.card(now, visible);
+                    let recent = Heartbeat::recent(conn, check.id, i64::MIN, 60)?;
+                    let hour = read_rows(
+                        conn,
+                        "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2
+                         ORDER BY ts DESC LIMIT 3600",
+                        (check.id, since),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let stats = PushStats::summarize(hour.into_iter().rev());
+                    card["samples"] = json!(recent);
+                    card["fail_rate_1h"] = json!(stats.fail_rate);
+                    card["avg_ms_1h"] = json!(stats.avg_ms);
+                    card["p99_ms_1h"] = json!(stats.p99_ms);
+                    Ok(card)
+                }).collect()
         })
     }
 
@@ -324,107 +362,25 @@ impl Db {
         now: i64,
         allow_private: bool,
     ) -> Result<Option<Value>> {
-        const RAW_CAP: i64 = 15_000;
-        const CHART_CAP: usize = 720;
-
-        let span_hours = hours.clamp(1, 168);
-        let since = now.saturating_sub(span_hours * 3_600);
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let Some(m) = self.push_check_in(&conn, id, false)? else {
-            return Ok(None);
-        };
-        if !allow_private && !m.public {
-            return Ok(None);
-        }
-
-        let mut rows: Vec<(i64, bool, Option<i64>, String)> = conn
-            .prepare_cached(
-                "SELECT ts, ok, ping_ms, msg FROM push_sample
-                 WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
-            )?
-            .query_map(params![id, since, RAW_CAP], |r| {
-                Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        rows.reverse();
-
-        let pairs: Vec<(bool, Option<i64>)> = rows.iter().map(|&(_, ok, ms, _)| (ok, ms)).collect();
-        let (fail_rate, avg_ms, p99_ms, min_ms, max_ms) = push_sample_stats(&pairs);
-        let latest_ms = rows
-            .iter()
-            .rev()
-            .find_map(|&(_, ok, ms, _)| if ok { ms.filter(|&v| v >= 0) } else { None });
-        let count = rows.len();
-
-        let plotted: Vec<(i64, bool, Option<i64>, String)> = if rows.len() <= CHART_CAP {
-            rows
-        } else {
-            let stride = rows.len().div_ceil(CHART_CAP).max(1);
-            rows.chunks(stride)
-                .filter_map(|chunk| {
-                    if let Some(fail) = chunk.iter().find(|p| !p.1) {
-                        return Some(fail.clone());
-                    }
-                    let last = chunk.last()?;
-                    let (sum, hits) = chunk
-                        .iter()
-                        .filter_map(|p| p.2.filter(|&v| v >= 0))
-                        .fold((0i64, 0i64), |(s, n), v| (s.saturating_add(v), n + 1));
-                    Some((last.0, true, (hits > 0).then_some(sum / hits), last.3.clone()))
-                })
-                .collect()
-        };
-
-        let samples: Vec<Value> = plotted
-            .into_iter()
-            .map(|(ts, ok, ping_ms, msg)| json!({ "ts": ts, "ok": ok, "ping_ms": ping_ms, "msg": msg }))
-            .collect();
-        let stale = m.last_push_at > 0
-            && now.saturating_sub(m.last_push_at) > m.interval_secs.saturating_add(m.grace_secs);
-        let visible_node_id = if allow_private {
-            m.node_id
-        } else {
-            m.node_id.filter(|&nid| {
-                conn.prepare_cached("SELECT public FROM node WHERE id = ?1")
-                    .ok()
-                    .and_then(|mut s| s.query_row([nid], |r| r.get::<_, i64>(0)).optional().ok())
-                    .flatten()
-                    .is_some_and(|p| p != 0)
-            })
-        };
-
-        Ok(Some(json!({
-            "check": {
-                "id": m.id,
-                "name": m.name,
-                "group_name": m.group_name,
-                "node_id": visible_node_id,
-                "chain": m.chain,
-                "public": m.public,
-                "interval_secs": m.interval_secs,
-                "grace_secs": m.grace_secs,
-                "last_push_at": m.last_push_at,
-                "last_status": m.last_status,
-                "last_ping_ms": m.last_ping_ms,
-                "last_msg": m.last_msg,
-                "down_since": m.down_since,
-                "fail_streak": m.fail_streak,
-                "alert_after": m.alert_after,
-                "stale": stale,
-            },
-            "hours": span_hours,
-            "stats": {
-                "count": count,
-                "latest_ms": latest_ms,
-                "avg_ms": avg_ms,
-                "p99_ms": p99_ms,
-                "min_ms": min_ms,
-                "max_ms": max_ms,
-                "fail_rate": fail_rate,
-            },
-            "samples": samples,
-        })))
+        let hours = hours.clamp(1, 168);
+        self.snapshot(|conn| {
+            let check = self.push_check_in(conn, id, false)?.filter(|c| allow_private || c.public);
+            let Some(check) = check else { return Ok(None) };
+            let visible = check.node_id.filter(|&node| {
+                allow_private || read_optional(conn, "SELECT public FROM node WHERE id = ?1", [node], |r| r.get(0))
+                    .ok().flatten().unwrap_or(false)
+            });
+            let mut card = check.card(now, visible);
+            card["public"] = json!(check.public);
+            let samples = Heartbeat::recent(conn, id, now.saturating_sub(hours * 3_600), 15_000)?;
+            let stats = PushStats::summarize(samples.iter().map(|p| (p.ok, p.ping_ms)));
+            Ok(Some(json!({
+                "check": card,
+                "hours": hours,
+                "stats": stats,
+                "samples": Heartbeat::chart(&samples),
+            })))
+        })
     }
 
     pub fn set_push_check_down(
@@ -458,59 +414,20 @@ impl Db {
         read_optional(&self.reader(), DdnsRuleRow::BY_ID, [id], |row| DdnsRuleRow::decode(row, &self.keyring))
     }
 
-    pub fn create_ddns_rule(&self, input: &DdnsRuleInput) -> Result<i64> {
-        let sealed = self.keyring.seal(&input.token)?;
-        self.create_limited(
-            "ddns_rule",
-            Self::MAX_DDNS_RULES,
-            |cap| format!("DDNS 规则最多创建 {cap} 条"),
-            |tx, id| {
-                tx.execute(
-                    "INSERT INTO ddns_rule (id, node_id, provider, zone_id, record_name, token_enc, ip_mode, enabled, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        id,
-                        input.node_id,
-                        input.provider,
-                        input.zone_id,
-                        input.record_name,
-                        sealed,
-                        input.ip_mode,
-                        i64::from(input.enabled),
-                        Utc::now().timestamp(),
-                    ],
-                )
-                .map_err(super::constraint("绑定的节点不存在"))?;
-                Ok(())
-            },
-        )
-    }
-
-    pub fn update_ddns_rule(&self, id: i64, input: &DdnsRuleInput) -> Result<bool> {
-        let rotate_tok = !input.token.is_empty();
-        let sealed = if rotate_tok { self.keyring.seal(&input.token)? } else { String::new() };
-        let changed = self
-            .conn()
-            .execute(
-                "UPDATE ddns_rule
-                 SET node_id = ?2, provider = ?3, zone_id = ?4, record_name = ?5,
-                     token_enc = CASE WHEN ?6 THEN ?7 ELSE token_enc END,
-                     ip_mode = ?8, enabled = ?9
-                 WHERE id = ?1",
-                params![
-                    id,
-                    input.node_id,
-                    input.provider,
-                    input.zone_id,
-                    input.record_name,
-                    rotate_tok,
-                    sealed,
-                    input.ip_mode,
-                    i64::from(input.enabled),
-                ],
-            )
-            .map_err(super::constraint("绑定的节点不存在"))?;
-        Ok(changed > 0)
+    sealed_resource! {
+        ddns_rule (self, input: DdnsRuleInput),
+        create create_ddns_rule, update update_ddns_rule,
+        limit MAX_DDNS_RULES, "DDNS 规则最多创建 {} 条",
+        secret token_enc = &input.token, replace !input.token.is_empty(),
+        error super::constraint("绑定的节点不存在"),
+        {
+            node_id: input.node_id,
+            provider: input.provider,
+            zone_id: input.zone_id,
+            record_name: input.record_name,
+            ip_mode: input.ip_mode,
+            enabled: input.enabled,
+        }
     }
 
     pub fn save_ddns_sync_result(&self, id: i64, ip: &str, synced_at: i64, error: &str) -> Result<()> {
@@ -532,6 +449,17 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untimed_heartbeats_survive_the_chart_boundary() {
+        let rows: Vec<_> = (0..721).map(|ts| Heartbeat {
+            ts, ok: ts != 2, ping_ms: (ts == 0).then_some(-1), msg: ts.to_string(),
+        }).collect();
+        let chart = Heartbeat::chart(&rows);
+        assert_eq!(chart[0], json!({ "ts": 1, "ok": true, "ping_ms": null, "msg": "1" }));
+        assert_eq!(chart[1], json!(rows[2]));
+        assert_eq!(chart[360], json!(rows[720]));
+    }
 
     #[test]
     fn push_check_rebinds_nodes_tracks_streak_and_computes_history_stats() {

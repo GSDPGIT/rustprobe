@@ -294,7 +294,7 @@ pub async fn run_node_rbl_check(app: &Shared, node: &Node) -> Result<(Option<Ipv
     let new_hits: Vec<&str> = hits.iter().map(String::as_str).filter(|h| !prev_hits.contains(*h)).collect();
     if !new_hits.is_empty()
         && node.mute_until <= now
-        && app.db.get("notify_rbl").as_deref() != Some("off")
+        && app.db.read_settings(crate::notify::AlertPolicy::notify_rbl)
         && crate::notify::group_allowed(app, &node.group)
     {
         crate::notify::emit(
@@ -625,7 +625,7 @@ pub async fn check_and_record_watch(app: &Shared, w: &DomainWatchRow) -> Result<
     let res = execute_domain_check(w).await;
     app.db.save_domain_watch_result(w.id, &res)?;
 
-    let notify_enabled = w.alert_days > 0 && app.db.get("notify_domain").as_deref() != Some("off");
+    let notify_enabled = w.alert_days > 0 && app.db.read_settings(crate::notify::AlertPolicy::notify_domain);
     if notify_enabled {
         let warn_days = w.alert_days.clamp(1, 365);
         let mut issues = Vec::new();

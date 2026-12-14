@@ -124,18 +124,13 @@ macro_rules! node_changes {
                 let mut statement = tx.prepare_cached(concat!(
                     "UPDATE node SET expires_at = CASE WHEN ? THEN ? ELSE expires_at END",
                     $(", ", column!($field $(as $col)?), " = COALESCE(?, ", column!($field $(as $col)?), ")"),+,
-                    " WHERE id = ?"
+                    " WHERE id IN (SELECT value FROM json_each(?))"
                 ))?;
                 let expiry = self.expires_at.as_ref().and_then(Option::as_deref);
-                for id in ids {
-                    let changed = statement.execute(rusqlite::params![
-                        self.expires_at.is_some(), expiry, $(self.$field,)+ id
-                    ])?;
-                    if changed == 0 {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let affected = statement.execute(rusqlite::params![
+                    self.expires_at.is_some(), expiry, $(self.$field,)+ serde_json::to_string(ids)?
+                ])?;
+                Ok(super::covers_selection(ids, affected))
             }
         }
     };
@@ -285,6 +280,17 @@ pub struct NotifyChannelInput {
 // another column (as col) or derive from prior values without consuming
 // a cell (as _). The latter preserves aliases and request-only fields.
 macro_rules! read_model {
+    // The first two columns of named resources are also the identity
+    // projection used by lists. Keep private records opt-in for serialization.
+    ($(#[$extra:meta])* named $name:ident from $table:ident $args:tt $queries:tt { $($fields:tt)* }) => {
+        read_model! {
+            $(#[$extra])* $name from $table $args $queries {
+                id: i64,
+                name: String,
+                $($fields)*
+            }
+        }
+    };
     ($(#[$extra:meta])* $name:ident from $table:ident ($row:ident $(, $arg:ident: $arg_ty:ty)*) $queries:tt {
         $(#[$attr:meta])* $first:ident: $first_ty:ty,
         $($(#[$meta:meta])* $field:ident: $ty:ty $(as $sql:tt)? $(=> $convert:expr)?,)+
@@ -319,12 +325,10 @@ fn secret_present<S: serde::Serializer>(secret: &str, out: S) -> Result<S::Ok, S
 
 read_model! {
     #[derive(Serialize)]
-    NotifyChannelRow from notify_channel (row, keyring: &Keyring) {
+    named NotifyChannelRow from notify_channel (row, keyring: &Keyring) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
     } {
-        id: i64,
-        name: String,
         kind: String,
         target: String => keyring.open(&row.next::<String>()?),
         #[serde(rename = "secret_set", serialize_with = "secret_present")]
@@ -384,22 +388,18 @@ impl Default for PingTask {
 // Only public projections opt into serialization. Internal records never do.
 read_model! {
     #[derive(Serialize, PartialEq, Eq)]
-    PasskeyInfo from passkey (row) {
+    named PasskeyInfo from passkey (row) {
         ORDERED: "ORDER BY id",
     } {
-        id: i64,
-        name: String,
         created_at: i64,
         last_used: i64,
     }
 }
 
 read_model! {
-    PasskeyRecord from passkey (row) {
+    named PasskeyRecord from passkey (row) {
         BY_CREDENTIAL: "WHERE cred_id = ?1",
     } {
-        id: i64,
-        name: String,
         alg: i64,
         public_key: Vec<u8>,
         sign_count: i64,
@@ -408,11 +408,9 @@ read_model! {
 
 read_model! {
     #[derive(Serialize)]
-    ApiKeyInfo from api_key (row) {
+    named ApiKeyInfo from api_key (row) {
         RECENT: "ORDER BY id DESC",
     } {
-        id: i64,
-        name: String,
         prefix: String,
         scopes: String,
         created_at: i64,
@@ -448,11 +446,9 @@ read_model! {
 
 read_model! {
     #[derive(Serialize)]
-    CertificateCheck from ping_task (row) {
+    named CertificateCheck from ping_task (row) {
         HTTP: "WHERE kind = 'http' ORDER BY sort, id",
     } {
-        id: i64,
-        name: String,
         last_cert_days: Option<i64>,
     }
 }
@@ -592,12 +588,10 @@ pub struct PanelUserInput { pub username: String, pub password_hash: Option<Stri
 
 read_model! {
     #[derive(Serialize)]
-    DomainWatchRow from domain_watch (row) {
+    named DomainWatchRow from domain_watch (row) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
     } {
-        id: i64,
-        name: String,
         domain: String,
         port: u16 => row.next::<i64>()?.clamp(1, 65535) as u16,
         expect_dns: String,
@@ -625,14 +619,12 @@ pub struct DomainWatchCheckResult {
 
 read_model! {
     #[derive(Serialize)]
-    PushCheckRow from push_check (row, keyring: &Keyring, reveal: bool) {
+    named PushCheckRow from push_check (row, keyring: &Keyring, reveal: bool) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
         PUBLIC: "WHERE public != 0 ORDER BY id",
         BY_HASH [", token_hash"]: "WHERE token_hash = ?1",
     } {
-        id: i64,
-        name: String,
         #[serde(skip_serializing_if = "String::is_empty")]
         token: String as token_enc => {
             let sealed = row.next::<String>()?;
@@ -806,34 +798,47 @@ impl<'a> StrictCursor<'a> {
     }
 }
 
-pub(super) fn push_sample_stats(
-    samples: &[(bool, Option<i64>)],
-) -> (f64, Option<f64>, Option<i64>, Option<i64>, Option<i64>) {
-    let count = samples.len();
-    let failed = samples.iter().filter(|(ok, _)| !*ok).count();
-    let fail_rate = if count == 0 {
-        0.0
-    } else {
-        (failed as f64 * 1000.0 / count as f64).round() / 10.0
-    };
-    let mut latencies: Vec<i64> = samples
-        .iter()
-        .filter_map(|&(ok, ms)| if ok { ms.filter(|&v| v >= 0) } else { None })
-        .collect();
-    if latencies.is_empty() {
-        return (fail_rate, None, None, None, None);
+#[derive(Default, Serialize)]
+pub(super) struct PushStats {
+    count: usize,
+    latest_ms: Option<i64>,
+    pub avg_ms: Option<f64>,
+    pub p99_ms: Option<i64>,
+    min_ms: Option<i64>,
+    max_ms: Option<i64>,
+    pub fail_rate: f64,
+}
+
+impl PushStats {
+    // Input is chronological. A successful heartbeat need not have a latency.
+    pub fn summarize(samples: impl Iterator<Item = (bool, Option<i64>)>) -> Self {
+        let mut stats = Self::default();
+        let mut failures = 0usize;
+        let mut total = 0i64;
+        let mut values = Vec::new();
+        for (ok, latency) in samples {
+            stats.count += 1;
+            if !ok {
+                failures += 1;
+            } else if let Some(ms) = latency.filter(|&v| v >= 0) {
+                stats.latest_ms = Some(ms);
+                total = total.saturating_add(ms);
+                values.push(ms);
+            }
+        }
+        if stats.count > 0 {
+            stats.fail_rate = (failures as f64 * 1000.0 / stats.count as f64).round() / 10.0;
+        }
+        let hits = values.len();
+        if hits > 0 {
+            stats.avg_ms = Some((total as f64 * 10.0 / hits as f64).round() / 10.0);
+            stats.min_ms = values.iter().min().copied();
+            stats.max_ms = values.iter().max().copied();
+            let rank = (hits * 99).div_ceil(100) - 1;
+            stats.p99_ms = Some(*values.select_nth_unstable(rank).1);
+        }
+        stats
     }
-    latencies.sort_unstable();
-    let total: i64 = latencies.iter().copied().fold(0i64, i64::saturating_add);
-    let avg = (total as f64 * 10.0 / latencies.len() as f64).round() / 10.0;
-    let p99_idx = latencies.len().saturating_mul(99).div_ceil(100).saturating_sub(1).min(latencies.len() - 1);
-    (
-        fail_rate,
-        Some(avg),
-        Some(latencies[p99_idx]),
-        latencies.first().copied(),
-        latencies.last().copied(),
-    )
 }
 
 fn select_weighted_rank(sorted: &[(i64, u64)], target_rank: u64) -> i64 {

@@ -215,15 +215,6 @@ pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
     }
 }
 
-pub(crate) fn register_left(app: &App) -> i64 {
-    let until = app
-        .db
-        .get("register_until")
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    left_of(until, Utc::now().timestamp())
-}
-
 fn script_error(err: impl Into<anyhow::Error>) -> Response {
     warn!("registration failed: {:#}", err.into());
     answer(
@@ -326,7 +317,7 @@ pub async fn update_node_as(
         if !is_mute_only(&patch) {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态");
         }
-        return operator_mute(&app, &actor, &[id], patch.mute_until, false);
+        return operator_mute(&app, &actor, &[id], patch.mute_until, PatchReply::Single);
     }
     save_patch(&app, &[id], patch, PatchReply::Single)
 }
@@ -338,28 +329,16 @@ fn operator_mute(
     actor: &OperatorUser,
     ids: &[i64],
     until: Option<i64>,
-    batch: bool,
+    reply: PatchReply,
 ) -> Response {
     use db::MuteResult::*;
     match app.db.mute_as_operator(&actor.0, ids, until) {
-        Ok(Updated) => {
-            invalidate_snapshot(app);
-            let mut reply = json!({ "ok": true });
-            if batch {
-                reply["affected"] = ids.len().into();
-            }
-            Json(reply).into_response()
-        }
-        Ok(NotFound) if batch => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
-        Ok(NotFound) => no_such_node(),
-        Ok(OutsideScope) => {
-            let msg = if batch {
-                "包含未授权分组的节点，拒绝批量操作"
-            } else {
-                "无权操作未授权分组的节点"
-            };
-            answer(StatusCode::FORBIDDEN, msg)
-        }
+        Ok(Updated) => reply.saved(app, ids.len()),
+        Ok(NotFound) => reply.missing(),
+        Ok(OutsideScope) => answer(StatusCode::FORBIDDEN, match reply {
+            PatchReply::Single => "无权操作未授权分组的节点",
+            _ => "包含未授权分组的节点，拒绝批量操作",
+        }),
         Ok(MissingTime) => bad("请指定维护截止时间"),
         Ok(NegativeTime) => bad("维护截止时间不能是负数"),
         Err(err) => fail(err),
@@ -379,6 +358,18 @@ enum PatchReply {
 }
 
 impl PatchReply {
+    fn missing(self) -> Response {
+        match self {
+            Self::Single => no_such_node(),
+            _ => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
+        }
+    }
+
+    fn saved(self, app: &Shared, count: usize) -> Response {
+        invalidate_snapshot(app);
+        self.success(count)
+    }
+
     fn success(self, count: usize) -> Response {
         match self {
             Self::Single => reply::ok(),
@@ -397,11 +388,9 @@ fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchRepl
             if patch.watch_targets.is_some() || patch.probe_extra.is_some() {
                 agent_ws::push_node_config(app, ids);
             }
-            invalidate_snapshot(app);
-            format.success(ids.len())
+            format.saved(app, ids.len())
         }
-        Ok(false) if matches!(format, PatchReply::Single) => no_such_node(),
-        Ok(false) => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
+        Ok(false) => format.missing(),
         Err(err) => fail(err),
     }
 }
@@ -587,7 +576,7 @@ pub async fn batch_nodes_as(
         if req.action != "set_mute" {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态");
         }
-        return operator_mute(&app, &actor, &req.ids, req.f.mute_until, true);
+        return operator_mute(&app, &actor, &req.ids, req.f.mute_until, PatchReply::Affected);
     }
 
     match req.action.as_str() {
@@ -605,8 +594,7 @@ pub async fn batch_nodes_as(
             match changes {
                 Ok(affected) => {
                     agent_ws::push_ping_tasks(&app, None);
-                    invalidate_snapshot(&app);
-                    PatchReply::Affected.success(affected)
+                    PatchReply::Affected.saved(&app, affected)
                 }
                 Err(err) => fail(err),
             }

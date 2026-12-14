@@ -58,32 +58,30 @@ impl Arrival {
 // the same observation. Borrow the boot ID until a sample needs to live
 // past this frame, and reuse its allocation within an epoch.
 #[derive(Debug, Clone)]
-struct Transfer<E> {
+struct Transfer<E, Time = Arrival> {
     epoch: E,
     counters: (i64, i64),
-    arrival: Arrival,
+    arrival: Time,
 }
 
 impl Transfer<&str> {
-    fn save(&self) -> Transfer<String> {
-        Transfer { epoch: self.epoch.to_owned(), counters: self.counters, arrival: self.arrival }
+    fn save<T>(&self, arrival: T) -> Transfer<String, T> {
+        Transfer { epoch: self.epoch.to_owned(), counters: self.counters, arrival }
     }
 
-    fn update(&self, target: &mut Transfer<String>) {
-        target.counters = self.counters;
-        target.arrival = self.arrival;
-    }
-
-    fn rate(&self, slot: &mut Option<Transfer<String>>, emit: bool) -> Option<(i64, i64)> {
+    // Only the monotonic clock belongs in the per-agent baseline. Wall
+    // time is needed by the pending ledger but never by the rate divisor.
+    fn rate(&self, slot: &mut Option<Transfer<String, Instant>>, emit: bool) -> Option<(i64, i64)> {
         let Some(previous) = slot.as_mut().filter(|p| p.epoch == self.epoch) else {
-            *slot = Some(self.save());
+            *slot = Some(self.save(self.arrival.tick));
             return None;
         };
         emit.then(|| {
-            let elapsed = self.arrival.tick.saturating_duration_since(previous.arrival.tick);
+            let elapsed = self.arrival.tick.saturating_duration_since(previous.arrival);
             let seconds = elapsed.as_secs_f64().max(1.0);
             let (rx, tx) = Traffic::growth(self.counters, previous.counters);
-            self.update(previous);
+            previous.arrival = self.arrival.tick;
+            previous.counters = self.counters;
             ((rx as f64 / seconds) as i64, (tx as f64 / seconds) as i64)
         })
     }
@@ -98,7 +96,7 @@ pub struct Agent {
     pub ops_identity: Option<OpsIdentity>,
     pub metrics: Option<Arc<Report>>,
     pub last_seen: i64,
-    anchor: Option<Transfer<String>>,
+    anchor: Option<Transfer<String, Instant>>,
     rollup: MinuteRollup,
     cadence: Option<(Instant, Instant, u32)>,
 }
@@ -127,6 +125,37 @@ impl Agent {
     #[cfg(test)]
     pub fn metrics_json(&self) -> Value {
         self.metrics.as_deref().map_or(Value::Null, |m| json!(m))
+    }
+
+    // A boundary report closes the previous accumulation and contributes
+    // to that row. Ship only owned data across the agent/SQLite lock boundary.
+    fn collect_minute(
+        &mut self,
+        arrival: Arrival,
+        report: &Report,
+        transfer: Option<Transfer<&str>>,
+    ) -> Option<crate::tsdb::MetricSample> {
+        let slot = arrival.minute_slot();
+        let tick = arrival.tick;
+        let previous = self.last_seen;
+        self.last_seen = arrival.at.timestamp();
+        let emit = match &mut self.cadence {
+            Some((_, latest, gaps)) => {
+                *latest = tick;
+                *gaps += 1;
+                previous.div_euclid(60) != slot
+            }
+            None => {
+                self.cadence = Some((tick, tick, 0));
+                false
+            }
+        };
+        self.rollup.fold(report);
+        let rates = transfer.and_then(|sample| sample.rate(&mut self.anchor, emit));
+        emit.then(|| std::mem::take(&mut self.rollup).finish(
+            slot * 60,
+            rates.unwrap_or_else(|| report.instantaneous_rates()),
+        ))
     }
 
     pub fn interval(&self) -> Option<u64> {
@@ -702,7 +731,8 @@ fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: O
                 let flush = !last.booked && (restart || crossed || due);
                 let book = restart || (crossed && last.booked);
                 if !flush && !book {
-                    sample.update(&mut last.transfer);
+                    last.transfer.counters = sample.counters;
+                    last.transfer.arrival = sample.arrival;
                     last.booted_at = booted_at;
                     last.booked = false;
                     return Ok(());
@@ -724,7 +754,7 @@ fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: O
         }
     }
     let mut next = Reading {
-        transfer: sample.save(),
+        transfer: sample.save(sample.arrival),
         booted_at,
         booked: false,
         next_reset: reset_ts,
@@ -792,46 +822,39 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         record_reading(app, node_id, sample, uptime.map(|seconds| now - seconds))?;
     }
 
-    let min_slot = arrival.minute_slot();
-    let mut agents = app.agents_mut();
-    let Some(entry) = agents.get_mut(&node_id) else {
-        return Ok(());
+    let (history, capacities) = {
+        let mut agents = app.agents_mut();
+        let Some(agent) = agents.get_mut(&node_id) else { return Ok(()) };
+        let first = agent.last_seen == 0;
+        if first {
+            verify_contract(node_id, &rep);
+        }
+        let history = agent.collect_minute(arrival, &rep, transfer);
+        let capacities = (first || history.is_some()).then(|| rep.capacities());
+        agent.publish_report(rep);
+        (history, capacities)
     };
-    let is_first = entry.last_seen == 0;
-    if is_first {
-        verify_contract(node_id, &rep);
+
+    if capacities.is_some() || ssh_ip.is_some() {
+        run_blocking(|| -> Result<()> {
+            if let Some(seen) = capacities {
+                let writer = app.db.batched()?;
+                if let Some(row) = history {
+                    writer.insert_metric(node_id, &row)?;
+                }
+                writer.touch_seen(node_id, now, seen)?;
+            }
+            if let Some(ip) = ssh_ip {
+                notify_root_login(app, node_id, &ip, now);
+            }
+            Ok(())
+        })?;
     }
-
-    let emit_row = entry.cadence.is_some() && entry.last_seen.div_euclid(60) != min_slot;
-    entry.last_seen = now;
-    entry.cadence = Some(match entry.cadence {
-        Some((first, _, n)) => (first, arrival.tick, n + 1),
-        None => (arrival.tick, arrival.tick, 0),
-    });
-    entry.rollup.fold(&rep);
-
-    let rates = transfer.and_then(|sample| sample.rate(&mut entry.anchor, emit_row));
-    let history_row = emit_row.then(|| {
-        let rates = rates.unwrap_or_else(|| rep.instantaneous_rates());
-        std::mem::take(&mut entry.rollup).finish(min_slot * 60, rates)
-    });
-    let capacities = (emit_row || is_first).then(|| rep.capacities());
-    entry.publish_report(rep);
-    drop(agents);
-
-    if history_row.is_none() && capacities.is_none() && ssh_ip.is_none() {
-        return Ok(());
-    }
-    run_blocking(|| {
-        if let Some(row) = history_row { app.db.insert_metric(node_id, &row)?; }
-        if let Some(seen) = capacities { app.db.touch_seen(node_id, now, seen)?; }
-        if let Some(ip) = ssh_ip { notify_root_login(app, node_id, &ip, now); }
-        Ok(())
-    })
+    Ok(())
 }
 
 fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
-    if app.db.get("notify_ssh").as_deref() == Some("off") {
+    if !app.db.read_settings(crate::notify::AlertPolicy::notify_ssh) {
         return;
     }
     if let Ok(Some(node)) = app.db.node(node_id) {

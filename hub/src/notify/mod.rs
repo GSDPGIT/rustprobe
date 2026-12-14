@@ -5,7 +5,7 @@ mod dispatch;
 mod sweep;
 
 pub(crate) use channels::{
-    delete_channel, list_channels, save_channel, setting_error, settings, stored,
+    delete_channel, list_channels, save_channel, setting_error, settings, stored, AlertPolicy,
     unpin_default_text,
 };
 pub(crate) use dispatch::{

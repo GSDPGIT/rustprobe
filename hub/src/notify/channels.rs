@@ -17,54 +17,87 @@ pub const DEFAULT_TEXT: &str = "{{title}}\n{{message}}";
 
 pub(super) const FLAP_GRACE_SECS: i64 = 1_800;
 
-// Defaults, validation, the API snapshot and the sweep share one rule per key.
-struct Limit {
-    key: &'static str,
-    range: std::ops::RangeInclusive<i64>,
-    fallback: i64,
-    label: &'static str,
+type Settings = std::collections::HashMap<String, String>;
+
+fn bounded(value: &str, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
+    value.parse().ok().filter(|v| range.contains(v))
 }
 
-impl Limit {
-    const fn new(key: &'static str, range: std::ops::RangeInclusive<i64>, fallback: i64, label: &'static str) -> Self {
-        Self { key, range, fallback, label }
-    }
+// A single declaration defines the wire key, the typed sweep field, the
+// validation error, and the string value returned to the settings form.
+macro_rules! alert_policy {
+    (limits { $($num:ident: $range:expr, $default:expr, $label:literal;)+ }
+     switches { $($flag:ident: $enabled:literal, $caption:literal;)+ }) => {
+        pub(crate) struct AlertPolicy {
+            $(pub $num: i64,)+
+            $(pub $flag: bool,)+
+        }
 
-    fn parse(&self, raw: &str) -> Option<i64> {
-        raw.parse::<i64>().ok().filter(|n| self.range.contains(n))
-    }
+        impl AlertPolicy {
+            $(pub(super) fn $num(values: &Settings) -> i64 {
+                values.get(stringify!($num)).and_then(|v| bounded(v, $range)).unwrap_or($default)
+            })+
+            $(pub(crate) fn $flag(values: &Settings) -> bool {
+                match values.get(stringify!($flag)).map(String::as_str) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => $enabled,
+                }
+            })+
 
-    fn read(&self, app: &App) -> i64 {
-        app.db.get(self.key).as_deref().and_then(|s| self.parse(s)).unwrap_or(self.fallback)
-    }
+            pub(super) fn from(values: &Settings) -> Self {
+                Self {
+                    $($num: Self::$num(values),)+
+                    $($flag: Self::$flag(values),)+
+                }
+            }
+
+            fn export(&self, out: &mut serde_json::Map<String, Value>) {
+                $(out.insert(stringify!($num).into(), Value::String(self.$num.to_string()));)+
+                $(out.insert(stringify!($flag).into(), json!(if self.$flag { "on" } else { "off" }));)+
+            }
+        }
+
+        fn policy_error(key: &str, value: &str) -> Option<String> {
+            match key {
+                $(stringify!($num) => bounded(value, $range).is_none().then(|| {
+                    format!("{}要填 {} 到 {} 之间的整数", $label, ($range).start(), ($range).end())
+                }),)+
+                $(stringify!($flag) => (!matches!(value, "on" | "off"))
+                    .then(|| concat!($caption, "只能是 on 或 off").to_owned()),)+
+                _ => Some(format!("没有这个设置项：{key}")),
+            }
+        }
+    };
 }
 
-const NUMERIC_RULES: &[Limit] = &[
-    Limit::new("notify_grace", 1..=FLAP_GRACE_SECS / 60, 3, "离线宽限期"),
-    Limit::new("notify_traffic", 0..=100, 80, "流量提醒"),
-    Limit::new("notify_expiry", 0..=365, 7, "到期提醒"),
-    Limit::new("notify_cpu", 0..=100, 0, "CPU 告警阈值"),
-    Limit::new("notify_mem", 0..=100, 0, "内存告警阈值"),
-    Limit::new("notify_disk", 0..=100, 0, "磁盘告警阈值"),
-    Limit::new("notify_loss", 0..=100, 0, "丢包告警阈值"),
-    Limit::new("notify_loss_mins", 0..=30, 0, "丢包防抖时长"),
-    Limit::new("notify_metric_mins", 0..=30, 0, "负载防抖时长"),
-    Limit::new("notify_cert", 0..=365, 14, "证书到期提醒"),
-    Limit::new("digest_hour", 0..=23, 9, "简报推送时间"),
-];
-
-const TOGGLE_RULES: [(&str, bool, &str); 10] = [
-    ("notify_login", true, "登录提醒只能是 on 或 off"),
-    ("notify_container", false, "容器异常提醒只能是 on 或 off"),
-    ("notify_smart", true, "硬盘 S.M.A.R.T. 提醒只能是 on 或 off"),
-    ("notify_service", true, "守护服务提醒只能是 on 或 off"),
-    ("notify_oom", true, "OOM 击杀提醒只能是 on 或 off"),
-    ("notify_ssh", true, "SSH 爆破提醒只能是 on 或 off"),
-    ("notify_rbl", true, "RBL 黑名单提醒只能是 on 或 off"),
-    ("notify_domain", true, "域名与证书提醒只能是 on 或 off"),
-    ("notify_push", true, "心跳看门狗提醒只能是 on 或 off"),
-    ("notify_homelab", true, "Homelab 硬件提醒只能是 on 或 off"),
-];
+alert_policy! {
+    limits {
+        notify_grace: 1..=FLAP_GRACE_SECS / 60, 3, "离线宽限期";
+        notify_traffic: 0..=100, 80, "流量提醒";
+        notify_expiry: 0..=365, 7, "到期提醒";
+        notify_cpu: 0..=100, 0, "CPU 告警阈值";
+        notify_mem: 0..=100, 0, "内存告警阈值";
+        notify_disk: 0..=100, 0, "磁盘告警阈值";
+        notify_loss: 0..=100, 0, "丢包告警阈值";
+        notify_loss_mins: 0..=30, 0, "丢包防抖时长";
+        notify_metric_mins: 0..=30, 0, "负载防抖时长";
+        notify_cert: 0..=365, 14, "证书到期提醒";
+        digest_hour: 0..=23, 9, "简报推送时间";
+    }
+    switches {
+        notify_login: true, "登录提醒";
+        notify_container: false, "容器异常提醒";
+        notify_smart: true, "硬盘 S.M.A.R.T. 提醒";
+        notify_service: true, "守护服务提醒";
+        notify_oom: true, "OOM 击杀提醒";
+        notify_ssh: true, "SSH 爆破提醒";
+        notify_rbl: true, "RBL 黑名单提醒";
+        notify_domain: true, "域名与证书提醒";
+        notify_push: true, "心跳看门狗提醒";
+        notify_homelab: true, "Homelab 硬件提醒";
+    }
+}
 
 const SECRET_KEYS: [&str; 3] = [
     "notify_telegram_token",
@@ -82,50 +115,29 @@ const SUPPORTED_KINDS: [&str; 7] = [
     "webhook",
 ];
 
-pub(super) fn read_int(app: &App, key: &str) -> i64 {
-    NUMERIC_RULES.iter().find(|rule| rule.key == key).map_or(0, |rule| rule.read(app))
-}
-
 pub(super) fn read_nonempty(app: &App, key: &str) -> Option<String> {
     app.db.get(key).filter(|s| !s.is_empty())
-}
-
-pub(super) fn read_toggle(app: &App, key: &str, default_on: bool) -> bool {
-    match app.db.get(key).as_deref() {
-        Some("on") => true,
-        Some("off") => false,
-        _ => default_on,
-    }
 }
 
 pub(super) fn read_template(app: &App, key: &str, fallback: &str) -> String {
     read_nonempty(app, key).unwrap_or_else(|| fallback.to_owned())
 }
 
-pub fn settings(app: &App, out: &mut serde_json::Map<String, Value>) {
-    for limit in NUMERIC_RULES {
-        out.insert(limit.key.to_owned(), Value::String(limit.read(app).to_string()));
-    }
-    for (key, default_on, _) in TOGGLE_RULES {
-        let state = if read_toggle(app, key, default_on) { "on" } else { "off" };
-        out.insert(key.to_owned(), Value::String(state.to_owned()));
-    }
-    let sched = app
-        .db
-        .get("digest_schedule")
-        .filter(|v| matches!(v.as_str(), "off" | "daily" | "weekly"))
-        .unwrap_or_else(|| "off".to_owned());
-    out.insert("digest_schedule".into(), Value::String(sched));
+pub fn settings(values: &Settings, out: &mut serde_json::Map<String, Value>) {
+    AlertPolicy::from(values).export(out);
+    let text = |key: &str| values.get(key).map(String::as_str).filter(|s| !s.is_empty());
+    let schedule = text("digest_schedule").filter(|v| matches!(*v, "daily" | "weekly")).unwrap_or("off");
     for (key, fallback) in [
         ("notify_groups", ""),
         ("notify_telegram_chat", ""),
         ("notify_telegram_text", DEFAULT_TEXT),
         ("notify_webhook_body", DEFAULT_BODY),
     ] {
-        out.insert(key.into(), Value::String(read_template(app, key, fallback)));
+        out.insert(key.into(), json!(text(key).unwrap_or(fallback)));
     }
+    out.insert("digest_schedule".into(), json!(schedule));
     for key in SECRET_KEYS {
-        out.insert(format!("{key}_set"), json!(read_nonempty(app, key).is_some()));
+        out.insert(format!("{key}_set"), json!(text(key).is_some()));
     }
 }
 
@@ -149,14 +161,6 @@ fn webhook_url(raw: &str) -> bool {
 }
 
 pub fn setting_error(key: &str, value: &str) -> Option<String> {
-    if let Some(rule) = NUMERIC_RULES.iter().find(|r| r.key == key) {
-        return rule.parse(value).is_none().then(|| {
-            format!("{}要填 {} 到 {} 之间的整数", rule.label, rule.range.start(), rule.range.end())
-        });
-    }
-    if let Some((_, _, err_msg)) = TOGGLE_RULES.iter().find(|(k, ..)| *k == key) {
-        return (!matches!(value, "on" | "off")).then(|| (*err_msg).to_owned());
-    }
     let is_alnum_ext = |s: &str, extra: &[u8]| {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
     };
@@ -197,7 +201,7 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
                 .is_err()
                 .then(|| "Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里".to_owned())
         }
-        _ => Some(format!("没有这个设置项：{key}")),
+        _ => policy_error(key, value),
     }
 }
 
@@ -254,64 +258,23 @@ pub(super) fn render_template(
     out
 }
 
-pub(super) enum Target {
-    Telegram {
-        id: i64,
-        label: String,
-        token: String,
-        chat: String,
-        text: String,
-    },
-    Bark {
-        id: i64,
-        label: String,
-        url: String,
-        secret: String,
-    },
-    Feishu {
-        id: i64,
-        label: String,
-        url: String,
-        secret: String,
-    },
-    Dingtalk {
-        id: i64,
-        label: String,
-        url: String,
-        secret: String,
-    },
-    Wecom {
-        id: i64,
-        label: String,
-        url: String,
-    },
-    Discord {
-        id: i64,
-        label: String,
-        url: String,
-    },
-    Webhook {
-        id: i64,
-        label: String,
-        url: String,
-        headers: String,
-        body: String,
-    },
+pub(super) struct Target {
+    pub id: i64,
+    pub label: String,
+    pub delivery: Delivery,
 }
 
-impl Target {
-    pub(super) fn id(&self) -> i64 {
-        match self {
-            Self::Telegram { id, .. }
-            | Self::Bark { id, .. }
-            | Self::Feishu { id, .. }
-            | Self::Dingtalk { id, .. }
-            | Self::Wecom { id, .. }
-            | Self::Discord { id, .. }
-            | Self::Webhook { id, .. } => *id,
-        }
-    }
+pub(super) enum Delivery {
+    Telegram { token: String, chat: String, text: String },
+    Bark { url: String, secret: String },
+    Feishu { url: String, secret: String },
+    Dingtalk { url: String, secret: String },
+    Wecom { url: String },
+    Discord { url: String },
+    Webhook { url: String, headers: String, body: String },
+}
 
+impl Delivery {
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::Telegram { .. } => "telegram",
@@ -324,20 +287,8 @@ impl Target {
         }
     }
 
-    pub(super) fn name(&self) -> &str {
-        match self {
-            Self::Telegram { label, .. }
-            | Self::Bark { label, .. }
-            | Self::Feishu { label, .. }
-            | Self::Dingtalk { label, .. }
-            | Self::Wecom { label, .. }
-            | Self::Discord { label, .. }
-            | Self::Webhook { label, .. } => label.as_str(),
-        }
-    }
-
-    pub(super) fn is_telegram(&self) -> bool {
-        matches!(self, Self::Telegram { .. })
+    fn legacy(self, label: &str) -> Target {
+        Target { id: 0, label: label.to_owned(), delivery: self }
     }
 }
 
@@ -357,150 +308,89 @@ fn event_bucket(ev: &str) -> &'static str {
     }
 }
 
+pub(super) fn selectors(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',').map(str::trim).filter(|item| !item.is_empty())
+}
+
 pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
-    if !row.enabled {
-        return false;
-    }
-    if note.event == "test" {
-        return true;
+    if !row.enabled || note.event == "test" {
+        return row.enabled;
     }
     if !row.events.trim().is_empty() {
         let bucket = event_bucket(note.event);
         let stem = note.event.strip_suffix("_ok");
-        let matched_ev = row
-            .events
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .any(|want| {
-                want.eq_ignore_ascii_case(note.event)
-                    || want.eq_ignore_ascii_case(bucket)
-                    || stem.is_some_and(|base| want.eq_ignore_ascii_case(base))
-            });
-        if !matched_ev {
+        let accepts = |key: &str| {
+            key.eq_ignore_ascii_case(note.event)
+                || key.eq_ignore_ascii_case(bucket)
+                || stem.is_some_and(|base| key.eq_ignore_ascii_case(base))
+        };
+        if !selectors(&row.events).any(accepts) {
             return false;
         }
     }
-    let grp_filter: Vec<&str> = row
-        .groups
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !grp_filter.is_empty() && !note.node.is_empty() {
-        let hit = note.groups.iter().any(|g| {
-            !g.is_empty() && grp_filter.iter().any(|allowed| allowed.eq_ignore_ascii_case(g))
-        });
-        if !hit {
-            return false;
-        }
-    }
-    true
+    let mut groups = selectors(&row.groups).peekable();
+    note.node.is_empty() || groups.peek().is_none()
+        || groups.any(|allowed| note.groups.iter().any(|g| allowed.eq_ignore_ascii_case(g)))
 }
 
 pub(super) fn build_target(app: &App, row: &NotifyChannelRow) -> Option<Target> {
-    let label = if row.name.trim().is_empty() {
-        row.kind.clone()
-    } else {
-        row.name.clone()
-    };
-    let target = row.target.trim().to_owned();
-    let secret = row.secret.trim().to_owned();
-    match row.kind.as_str() {
-        "telegram" => (!target.is_empty() && !secret.is_empty()).then(|| Target::Telegram {
-            id: row.id,
-            label,
-            token: secret,
-            chat: target,
+    let url = row.target.trim().to_owned();
+    let secret = row.secret.trim();
+    let delivery = match row.kind.as_str() {
+        "telegram" if !url.is_empty() && !secret.is_empty() => Delivery::Telegram {
+            token: secret.to_owned(),
+            chat: url,
             text: read_template(app, "notify_telegram_text", DEFAULT_TEXT),
-        }),
-        "bark" => Some(Target::Bark {
-            id: row.id,
-            label,
-            url: target,
-            secret,
-        }),
-        "feishu" => Some(Target::Feishu {
-            id: row.id,
-            label,
-            url: target,
-            secret,
-        }),
-        "dingtalk" => Some(Target::Dingtalk {
-            id: row.id,
-            label,
-            url: target,
-            secret,
-        }),
-        "wecom" => Some(Target::Wecom {
-            id: row.id,
-            label,
-            url: target,
-        }),
-        "discord" => Some(Target::Discord {
-            id: row.id,
-            label,
-            url: target,
-        }),
-        "webhook" => Some(Target::Webhook {
-            id: row.id,
-            label,
-            url: target,
+        },
+        "bark" => Delivery::Bark { url, secret: secret.to_owned() },
+        "feishu" => Delivery::Feishu { url, secret: secret.to_owned() },
+        "dingtalk" => Delivery::Dingtalk { url, secret: secret.to_owned() },
+        "wecom" => Delivery::Wecom { url },
+        "discord" => Delivery::Discord { url },
+        "webhook" => Delivery::Webhook {
+            url,
             headers: row.secret.clone(),
             body: read_template(app, "notify_webhook_body", DEFAULT_BODY),
-        }),
-        _ => None,
-    }
+        },
+        _ => return None,
+    };
+    let label = if row.name.trim().is_empty() { &row.kind } else { &row.name };
+    Some(Target { id: row.id, label: label.clone(), delivery })
 }
 
 pub(super) fn legacy_targets(app: &App) -> Vec<Target> {
-    let mut list = Vec::new();
-    if let (Some(token), Some(chat)) = (
-        read_nonempty(app, "notify_telegram_token"),
-        read_nonempty(app, "notify_telegram_chat"),
-    ) {
-        list.push(Target::Telegram {
-            id: 0,
-            label: "Telegram".into(),
-            token,
-            chat,
-            text: read_template(app, "notify_telegram_text", DEFAULT_TEXT),
-        });
-    }
-    if let Some(url) = read_nonempty(app, "notify_webhook_url") {
-        list.push(Target::Webhook {
-            id: 0,
-            label: "Webhook".into(),
-            url,
-            headers: app.db.get("notify_webhook_headers").unwrap_or_default(),
-            body: read_template(app, "notify_webhook_body", DEFAULT_BODY),
-        });
-    }
-    list
+    app.db.read_settings(|values| {
+        let text = |key: &str| values.get(key).filter(|v| !v.is_empty());
+        let telegram = text("notify_telegram_token").zip(text("notify_telegram_chat"))
+            .map(|(token, chat)| Delivery::Telegram {
+                token: token.clone(),
+                chat: chat.clone(),
+                text: text("notify_telegram_text").map_or(DEFAULT_TEXT, String::as_str).to_owned(),
+            }.legacy("Telegram"));
+        let webhook = text("notify_webhook_url").map(|url| Delivery::Webhook {
+            url: url.clone(),
+            headers: text("notify_webhook_headers").cloned().unwrap_or_default(),
+            body: text("notify_webhook_body").map_or(DEFAULT_BODY, String::as_str).to_owned(),
+        }.legacy("Webhook"));
+        telegram.into_iter().chain(webhook).collect()
+    })
 }
 
 pub(super) fn has_any_channel(app: &App) -> bool {
-    if !legacy_targets(app).is_empty() {
-        return true;
-    }
-    if app.db.webpush_subs("admin").is_ok_and(|s| !s.is_empty()) {
-        return true;
-    }
-    app.db
-        .notify_channels()
-        .is_ok_and(|rows| rows.iter().any(|r| r.enabled && build_target(app, r).is_some()))
+    let legacy = app.db.read_settings(|values| {
+        let configured = |key: &str| values.get(key).is_some_and(|s| !s.is_empty());
+        configured("notify_webhook_url") || (configured("notify_telegram_token") && configured("notify_telegram_chat"))
+    });
+    legacy || app.db.webpush_subs("admin").is_ok_and(|s| !s.is_empty())
+        || app.db.notify_channels().is_ok_and(|rows| {
+            rows.iter().any(|r| r.enabled && build_target(app, r).is_some())
+        })
 }
 
 pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
     let mut list = legacy_targets(app);
     if let Ok(rows) = app.db.notify_channels() {
-        for row in rows {
-            if channel_matches(&row, note) {
-                if let Some(t) = build_target(app, &row) {
-                    list.push(t);
-                }
-            }
-        }
+        list.extend(rows.iter().filter(|row| channel_matches(row, note)).filter_map(|row| build_target(app, row)));
     }
     list
 }

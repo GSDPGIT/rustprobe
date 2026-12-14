@@ -87,15 +87,22 @@ macro_rules! metric_layout {
               ) GROUP BY ts/?3 ORDER BY ts/?3"
         );
 
-        impl Db {
-            pub fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
+        impl super::Batch<'_> {
+            pub(crate) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
                 const INSERT: &str = concat!(
                     "INSERT OR REPLACE INTO metric (node_id, ts", $(", ", stringify!($field),)+
                     ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
                 );
-                self.batched()?.prepare_cached(INSERT)?
+                self.prepare_cached(INSERT)?
                     .execute(params![node_id, sample.ts, $(sample.$field,)+])?;
                 Ok(())
+            }
+        }
+
+        #[cfg(test)]
+        impl Db {
+            pub fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
+                self.batched()?.insert_metric(node_id, sample)
             }
         }
 
@@ -576,96 +583,83 @@ impl Db {
         let window_start = day_edges[0];
         let now_ts = now.timestamp();
 
-        let mut reader = self.reader();
-        let conn = reader.transaction()?;
-        let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-        let restarts = restart_windows(&conn)?;
-        let mut nodes = conn.prepare_cached("SELECT id, created_at, last_seen FROM node")?;
-        let mut fleet = nodes.query([])?;
-        let mut coverage = conn.prepare_cached(
-            "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
-             UNION ALL
-             SELECT ts, 1 FROM metric WHERE node_id = ?1 AND ts >= MAX(?2, ?3) AND ts <= ?4",
-        )?;
-
-        let mut summary = HashMap::new();
-        while let Some(node) = fleet.next()? {
-            let node_id: i64 = node.get(0)?;
-            let created_at: i64 = node.get(1)?;
-            let last_seen: i64 = node.get(2)?;
-            let mut reported = [0i64; 30];
-            let mut first: Option<(i64, i64)> = None;
-            let mut rows = coverage.query([node_id, window_start, mark, now_ts])?;
-            while let Some(row) = rows.next()? {
-                let timestamp: i64 = row.get(0)?;
-                let minutes: i64 = row.get(1)?;
-                if first.is_none_or(|(start, _)| timestamp < start) {
-                    first = Some((timestamp, minutes));
+        self.snapshot(|conn| {
+            let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
+            let restarts = restart_windows(conn)?;
+            let expected = |start: i64, end: i64| {
+                if end <= start {
+                    return 0;
                 }
-                // Both query arms start at or after the first day boundary.
-                let day = day_edges.partition_point(|&edge| edge <= timestamp);
-                if let Some(total) = reported.get_mut(day.saturating_sub(1)) {
-                    *total += minutes.max(0);
-                }
-            }
-
-            if first.is_none() && last_seen <= 0 {
-                summary.insert(node_id, (None, None));
-                continue;
-            }
-
-            let active_from = if created_at > 0 && created_at < window_start {
-                window_start
-            } else {
-                let first_seen = if let Some((h_ts, h_mins)) = first.filter(|&(ts, _)| ts < mark) {
-                    let end = if last_seen > h_ts && last_seen < h_ts + 3_600 {
-                        last_seen
-                    } else {
-                        h_ts + 3_600
-                    };
-                    (end - h_mins.clamp(1, 60) * 60).max(h_ts)
-                } else {
-                    first.map_or(last_seen, |(ts, _)| ts)
-                };
-                if created_at > 0 { first_seen.max(created_at) } else { first_seen }
+                let exempt: i64 = restarts.iter()
+                    .map(|&(a, b)| (b.min(end) - a.max(start)).max(0))
+                    .sum();
+                ((end - start) / 60).max(1) - (exempt + 59) / 60
             };
-
-            let mut bars = [255u8; 30];
-            let mut sum_ok = 0i64;
-            let mut sum_expected = 0i64;
-
-            for d in 0..30 {
-                let start = day_edges[d].max(active_from);
+            // Only the day of first activity can be partial for an individual
+            // node. Intersect the other days with restart windows once per fleet.
+            let days: [_; 30] = std::array::from_fn(|d| {
+                let start = day_edges[d];
                 let end = day_edges[d + 1].min(now_ts);
-                let mut expected = 0;
-                if end > start {
-                    let exempt_secs: i64 = restarts.iter()
-                        .map(|&(ws, we)| (we.min(end) - ws.max(start)).max(0))
-                        .sum();
-                    expected = ((end - start) / 60).max(1) - (exempt_secs + 59) / 60;
-                }
-                // A report still counts as one available minute on an exempt day.
-                if expected <= 0 {
-                    if reported[d] == 0 {
-                        continue;
+                (start, end, expected(start, end))
+            });
+            let mut nodes = conn.prepare_cached("SELECT id, created_at, last_seen FROM node")?;
+            let mut coverage = conn.prepare_cached(
+                "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
+                 UNION ALL
+                 SELECT ts, 1 FROM metric WHERE node_id = ?1 AND ts >= MAX(?2, ?3) AND ts <= ?4",
+            )?;
+            let fleet = nodes.query_map([], |node| {
+                let id: i64 = node.get(0)?;
+                let created: i64 = node.get(1)?;
+                let seen: i64 = node.get(2)?;
+                let mut reported = [0i64; 30];
+                let mut first = None;
+                let mut samples = coverage.query([id, window_start, mark, now_ts])?;
+                while let Some(row) = samples.next()? {
+                    let ts: i64 = row.get(0)?;
+                    let minutes: i64 = row.get(1)?;
+                    if first.is_none_or(|(start, _)| ts < start) {
+                        first = Some((ts, minutes));
                     }
-                    expected = 1;
+                    // The query excludes timestamps before day_edges[0].
+                    let day = day_edges.partition_point(|&edge| edge <= ts) - 1;
+                    if let Some(value) = reported.get_mut(day) {
+                        *value += minutes.max(0);
+                    }
                 }
-                let ok = reported[d].clamp(0, expected);
-                bars[d] = ((ok * 100 + expected / 2) / expected).clamp(0, 100) as u8;
-                sum_ok += ok;
-                sum_expected += expected;
-            }
-
-            if sum_expected == 0 {
-                summary.insert(node_id, (None, None));
-            } else {
-                let pct = ((sum_ok as f64 * 10_000.0 / sum_expected as f64).round() / 100.0)
-                    .clamp(0.0, 100.0);
-                summary.insert(node_id, (Some(pct), Some(bars)));
-            }
-        }
-        Ok(summary)
+                if first.is_none() && seen <= 0 {
+                    return Ok((id, (None, None)));
+                }
+                let active = match first {
+                    _ if created > 0 && created < window_start => window_start,
+                    Some((hour, minutes)) if hour < mark => {
+                        let end = if seen > hour { seen.min(hour + 3_600) } else { hour + 3_600 };
+                        (end - minutes.clamp(1, 60) * 60).max(hour)
+                    }
+                    Some((ts, _)) => ts,
+                    None => seen,
+                };
+                let active = if created > 0 { active.max(created) } else { active };
+                let mut observed = 0;
+                let mut possible = 0;
+                let bars = std::array::from_fn(|d| {
+                    let (start, end, full) = days[d];
+                    let due = if active <= start { full } else { expected(active, end) };
+                    // A report still counts as one available minute on an exempt day.
+                    let span = due.max(i64::from(reported[d] > 0));
+                    if span == 0 {
+                        return 255;
+                    }
+                    let ok = reported[d].min(span);
+                    observed += ok;
+                    possible += span;
+                    ((ok * 100 + span / 2) / span) as u8
+                });
+                let pct = (possible > 0).then(|| (observed as f64 * 10_000.0 / possible as f64).round() / 100.0);
+                Ok((id, (pct, pct.map(|_| bars))))
+            })?;
+            Ok(fleet.collect::<rusqlite::Result<_>>()?)
+        })
     }
 }
 

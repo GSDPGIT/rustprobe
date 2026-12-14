@@ -298,14 +298,8 @@ pub async fn theme_config(
     if !crate::frontend::valid_short(&short) {
         return with_public_cors(StatusCode::NOT_FOUND);
     }
-    let resp = match app.db.lookup(&config_storage_key(&short)) {
-        Ok(saved) => {
-            let body = saved.unwrap_or_else(|| "{}".to_owned());
-            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-        }
-        Err(err) => fail(err),
-    };
-    with_public_cors(resp)
+    let body = app.db.get(&config_storage_key(&short)).unwrap_or_else(|| "{}".to_owned());
+    with_public_cors(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 pub async fn save_theme_config(
