@@ -1632,6 +1632,30 @@
   --qv-heat-4: #99f6e4;
 }
 
+/* Leave the standard presentation untouched, including single-pixel grid seams. */
+[data-node-slot][role=button] {
+  align-items: center;
+  justify-content: center;
+  background: var(--card);
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+[data-density=compact]:not(.gap-px) { gap: 8px; }
+[data-density=comfortable]:not(.gap-px) { gap: 20px; }
+[data-density=compact] .rp-edition { --spacing-card: 12px; }
+[data-density=comfortable] .rp-edition { --spacing-card: 24px; }
+[data-density=compact] article[data-skin-fx]:not(.rp-edition) {
+  padding: 10px;
+  gap: 6px;
+}
+[data-density=comfortable] article[data-skin-fx]:not(.rp-edition) {
+  padding: clamp(16px, 1.6vw, 24px);
+  gap: 16px;
+}
+@media (min-width: 1400px) {
+  [data-density=compact][class~="xl:grid-cols-3"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
 /* Common surfaces; each design keeps its own chart palette and card geometry. */
 [data-studio="1"] {
   --rp-panel-shadow: 0 2px 3px #17264105, 0 9px 26px -18px #24426d30;

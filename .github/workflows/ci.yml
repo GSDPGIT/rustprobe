@@ -39,6 +39,13 @@ jobs:
           npm run build
           ls -lh dist/assets/
 
+      - name: Check all dashboard layouts and large fleet navigation
+        run: |
+          python3 -m venv "$RUNNER_TEMP/layout"
+          "$RUNNER_TEMP/layout/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          export RP_CHROMIUM="$(command -v google-chrome)"
+          "$RUNNER_TEMP/layout/bin/python" scripts/layout-check.py
+
       - name: Build & test admin panel (web-admin)
         working-directory: web-admin
         run: |

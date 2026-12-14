@@ -2,10 +2,10 @@ import { Columns, Row, Split, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
 import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
-import { getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type TargetCurrency, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
+import { resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type TargetCurrency, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
-import { TelemetryCard } from "@/components/TelemetryCard"
+import { densityOf, TelemetryCard, useCardWindow, type Density } from "@/components/TelemetryCard"
 import { FleetOverview } from "@/components/FleetOverview"
 import { cn } from "@/lib/classNames"
 import { countryDisplayName, expiresIn, fetchLiveRates, monthUsage, normalizeRegionCode, percent, remainingValue, useLiveRates } from "@/lib/readings"
@@ -99,7 +99,17 @@ export function App() {
   const defaultLayout: LayoutId = cfg?.layout ?? "s317"
   const { activeLayout, isCustom, selectLayout, resetAppearance } = useAppearanceState(defaultLayout, cfg?.palette ?? "p1", isDark)
   const pickLayout = useCallback((next: LayoutId) => { const s = getStudioSkin(next); if (s) setThemePref(s.defaultDark ? "dark" : "light"); selectLayout(next) }, [selectLayout, setThemePref])
-  const resetStyle = useCallback(() => { const s = getStudioSkin(defaultLayout); if (s) setThemePref(s.defaultDark ? "dark" : "light"); resetAppearance() }, [resetAppearance, setThemePref, defaultLayout])
+  const [density, setDensity] = useState(() => densityOf(readPref("localStorage", "rustprobe_density")))
+  function chooseDensity(value: Density) {
+    setDensity(value)
+    savePref("localStorage", "rustprobe_density", value)
+  }
+  function resetStyle() {
+    const preset = getStudioSkin(defaultLayout)
+    if (preset) setThemePref(preset.defaultDark ? "dark" : "light")
+    chooseDensity("standard")
+    resetAppearance()
+  }
 
   const { nodes: rawNodes, incidents, error, closed, lastSyncedAt, syncDegraded, retryNow } = useNodes(!slug)
   const nodes = useMemo(() => (rawNodes && demoMode ? localizeDemoNodes(rawNodes, lang.startsWith("en")) : rawNodes), [rawNodes, demoMode, lang])
@@ -234,6 +244,7 @@ export function App() {
     return [...hits].sort((a, b) => (sortScore(a, sortBy, currency) - sortScore(b, sortBy, currency)) * dir)
   }, [scopedNodes, q, stFilter, sortBy, asc, currency, fxMeta.updatedAt, lang])
 
+  const windowed = useCardWindow(view === "grid" && nodeId === null && !slug ? visibleNodes.length : 0)
   const liveInc = useMemo(() => incidents.filter(isIncidentActive), [incidents])
   const incKey = useMemo(() => liveInc.map((i) => `${i.id}:${i.status}:${i.updated_at ?? ""}`).join("|"), [liveInc])
 
@@ -252,12 +263,24 @@ export function App() {
   const wpOn = isValidWallpaperUrl(cfg?.wallpaper_url)
   const wpVars = wpOn && cfg ? ({ "--wp-card-opacity": `${Math.round(cfg.card_opacity * 100)}%`, "--wp-blur": `${Math.max(8, Math.round(cfg.wallpaper_blur * 0.85))}px` } as CSSProperties) : undefined
 
+  const skin = resolveStudioSkin(activeLayout, isDark) ?? resolveStudioSkin("s317", isDark)!
+  const eager = new Set(visibleNodes.slice(0, 8).map(node => node.id))
   const cardsOf = (list: Node[]) => {
     const g = gridSpec(activeLayout)
     return (
-      <div className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
+      <div data-density={density} className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
         {list.map((n) => (
-          <TelemetryCard key={n.id} node={n} layout={activeLayout} isDark={isDark} showBilling={cfg!.show_billing} showCardRoutes={cfg!.card_show_routes} showCardUnlocks={cfg!.card_show_unlocks} showSla={cfg!.show_sla} slaStyle={cfg!.sla_style} slaStripBars={cfg!.sla_strip_bars} targetCurrency={cfg!.target_currency} focusProbes={probes[String(n.id)]} pushChecks={pushByNode.get(n.id)} probeStripBars={cfg!.probe_strip_bars} pushStripBars={cfg!.push_strip_bars} probePlaceholder={cfg!} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} onHoverEnter={hoverOn ? hover.onCardEnter : undefined} onHoverLeave={hoverOn ? hover.onCardLeave : undefined} />
+          <TelemetryCard key={n.id} node={n} skin={skin}
+            windowed={windowed} eager={eager.has(n.id)} density={density}
+            showBilling={cfg!.show_billing} targetCurrency={cfg!.target_currency}
+            showCardRoutes={cfg!.card_show_routes} showCardUnlocks={cfg!.card_show_unlocks}
+            showSla={cfg!.show_sla} slaStripBars={cfg!.sla_strip_bars}
+            focusProbes={probes[String(n.id)]} pushChecks={pushByNode.get(n.id)}
+            probeStripBars={cfg!.probe_strip_bars} pushStripBars={cfg!.push_strip_bars}
+            probePlaceholder={cfg!} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail}
+            onHoverEnter={hoverOn ? hover.onCardEnter : undefined}
+            onHoverLeave={hoverOn ? hover.onCardLeave : undefined}
+          />
         ))}
       </div>
     )
@@ -324,7 +347,8 @@ export function App() {
         <SiteFooter />
       </div>
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
-      <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom} onSelectLayout={pickLayout} onReset={resetStyle} />
+      <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom || density !== "standard"}
+        density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />
       {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={(id) => openNode(id, "all")} />}
       {shareNode !== undefined && ShareView && cfg && <ShareView node={shareNode === null ? null : (ordered.find((n) => n.id === shareNode.id) ?? shareNode)} siteName={siteBrand} defaultCurrency={cfg.target_currency} onClose={() => setShareNode(undefined)} />}
     </div>

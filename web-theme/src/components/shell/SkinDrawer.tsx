@@ -3,6 +3,7 @@ import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } fr
 import { EDITIONS } from "@/lib/collection"
 import { IconPalette, IconX } from "@/components/Glyphs"
 import { useI18n } from "@/lib/i18n"
+import type { Density } from "../TelemetryCard"
 import "./skinLibrary.css"
 
 const editions = new Set<string>(EDITIONS.map(item => item.id))
@@ -62,6 +63,8 @@ type DrawerProps = {
   isDark: boolean
   isCustom: boolean
   onSelectLayout: (layout: LayoutId) => void
+  density: Density
+  onDensity: (density: Density) => void
   onReset: () => void
 }
 
@@ -138,6 +141,15 @@ export function SkinDrawerPanel(props: DrawerProps) {
         </div>
         <button type="button" title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</button>
         <button type="button" title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</button>
+      </div>
+      <div className="rp-density" role="group" aria-label={label("卡片密度", "Card density", "カード密度")}>
+        <span>{label("卡片密度", "Density", "密度")}</span>
+        {(["comfortable", "standard", "compact"] as const).map((mode, i) =>
+          <button type="button" key={mode} data-spacing={mode} aria-pressed={props.density === mode}
+            onClick={() => props.onDensity(mode)}>
+            {[label("舒适", "Roomy", "ゆったり"), label("标准", "Normal", "標準"), label("紧凑", "Dense", "コンパクト")][i]}
+          </button>
+        )}
       </div>
       <div className="rp-library-tools">
         <input type="search" value={query} aria-label={hint} placeholder={hint}
