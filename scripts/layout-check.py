@@ -120,6 +120,16 @@ def check_window(page, count):
     page.wait_for_function("n => document.querySelectorAll('[data-skin-fx]').length === n", arg=count)
     page.evaluate("window.dispatchEvent(new Event('afterprint'))")
     page.wait_for_function("document.querySelectorAll('[data-skin-fx]').length < 36")
+    if count == 500:
+        page.goto(ORIGIN + "/?layout=s256")
+        middle = page.locator('[data-node-slot="251"]')
+        middle.evaluate("e => e.scrollIntoView({block: 'center'})")
+        middle.locator('article[data-skin-fx="s256"]').wait_for()
+        page.wait_for_function("""() => document.querySelectorAll('[data-skin-fx]').length < 36 &&
+            [...document.querySelectorAll('[data-node-slot]')].every(e => {
+                const box = e.getBoundingClientRect()
+                return box.bottom <= 0 || box.top >= innerHeight || e.querySelector('article')
+            })""")
 
 
 def main():

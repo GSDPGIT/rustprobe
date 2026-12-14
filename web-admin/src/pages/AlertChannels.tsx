@@ -15,25 +15,15 @@ import {
   Switch,
   Toolbar,
 } from "@/components/ui"
-import { api, batchNodes, groupsOf, useStaticNodes, type Node } from "@/lib/controlClient"
+import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, useSettings } from "@/lib/siteOptions"
+import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection, useSettings, type ThresholdRule } from "@/lib/siteOptions"
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
 import { MultiChannelMatrix, splitCsvList } from "./alerts/ChannelMatrixPanel"
 import { WebPushFold } from "./alerts/WebPushPanel"
 
 const VARS_HINT = "{{title}} {{message}} {{node}} {{event}} {{site}} {{time}}"
 const SAMPLE_VARS = { title: "🔴 香港 · 甲商家 离线", message: "最后上报 09-15 20:13 +08:00", node: "香港 · 甲商家", event: "offline", time: "09-15 20:16 +08:00" }
-
-const THRESHOLD_SPECS = [
-  ["notify_cpu", "CPU 持续高负载阈值（%）", "0–100，持续超限触发告警，填 0 关闭（推荐 90）", 100, "0"],
-  ["notify_mem", "内存高占用阈值（%）", "0–100，已用内存达到该比例时告警，填 0 关闭（推荐 90）", 100, "0"],
-  ["notify_disk", "总盘 / 单分区满载阈值（%）", "0–100，总磁盘或任一挂载分区超限告警，填 0 关闭（推荐 90）", 100, "0"],
-  ["notify_loss", "探测丢包率阈值（%）", "0–100，TCP / ICMP / HTTP 拨测丢包率超限告警，填 0 关闭", 100, "0"],
-  ["notify_loss_mins", "丢包持续防抖（分钟）", "0–30，填 0 默认 90 秒 / 3 次连续确认，填 2–15 分钟可有效过滤短时波动", 30, "0"],
-  ["notify_metric_mins", "CPU / 内存 / 磁盘防抖（分钟）", "0–30，填 0 默认 90 秒 / 3 次连续确认，避免瞬时飙高误报", 30, "0"],
-  ["notify_cert", "HTTPS 证书到期预警（天）", "0–365，SSL 证书剩余天数不足时提醒，默认 14，填 0 关闭", 365, "14"],
-] as const
 
 const MAIN_TOGGLES = [
   ["notify_service", "关键服务异常提醒 (notify_service)", "节点配置的 watch_targets（systemd / 进程 / 端口 / Windows 服务）探活失败或恢复时告警", true],
@@ -83,9 +73,9 @@ function NodeNotifyMatrix() {
   const [edits, setEdits] = useState<Map<number, boolean>>(() => new Map())
   const [saving, save] = useDialogSave()
 
-  const flagOf = (n: Node) => edits.get(n.id) ?? Boolean(n.notify)
-  const onIds = nodes.filter((n) => flagOf(n) && !n.notify).map((n) => n.id)
-  const offIds = nodes.filter((n) => !flagOf(n) && n.notify).map((n) => n.id)
+  const { chosen, enabled, onIds, offIds } = useMemo(
+    () => notificationSelection(nodes, edits), [nodes, edits],
+  )
   const dirty = onIds.length + offIds.length > 0
   if (edits.size && !dirty && !saving) setEdits(new Map())
 
@@ -102,11 +92,11 @@ function NodeNotifyMatrix() {
       <div>
         <h3 className="text-sm font-medium">启用告警的节点</h3>
         <p className="tnum mt-1 text-xs text-muted-foreground">
-          离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {nodes.filter((n) => n.notify).length} / {nodes.length} 台
+          离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {enabled} / {nodes.length} 台
           {diffNotes.length > 0 && <span className="text-foreground">，待保存：{diffNotes.join("、")}</span>}
         </p>
       </div>
-      <NodePicker nodes={nodes} chosen={new Set(nodes.filter(flagOf).map((n) => n.id))} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />
+      <NodePicker nodes={nodes} chosen={chosen} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />
       <div className="flex justify-end gap-2">
         <Button size="sm" variant="ghost" disabled={!dirty || saving} onClick={() => setEdits(new Map())}>撤销</Button>
         <Button size="sm" disabled={!dirty || saving} onClick={commit}>保存节点开关</Button>
@@ -146,6 +136,31 @@ export function Notify() {
     save({ digest_schedule: digestSched, digest_hour: String(hr) }, "舰队管家简报配置已保存")
   }
 
+  const thresholdField = (rule: ThresholdRule, withDefault: boolean) => {
+    const value = withDefault ? rule.fallback : undefined
+    return (
+      <TextField
+        key={rule.key}
+        label={rule.caption}
+        hint={rule.hint}
+        type="number"
+        min={rule.min}
+        max={rule.max}
+        className="tnum"
+        value={get(rule.key, value)}
+        onValue={(text) => set(rule.key, text)}
+        placeholder={value}
+      />
+    )
+  }
+
+  const flag = (key: string, defaultOn = true) => defaultOn ? s[key] !== "off" : s[key] === "on"
+  const switchField = ([key, title, hint, defaultOn]: readonly [string, string, string, boolean?]) => (
+    <OptionRow key={key} title={title} hint={hint} toggle>
+      <Switch checked={flag(key, defaultOn)} onCheckedChange={(on) => set(key, on ? "on" : "off")} />
+    </OptionRow>
+  )
+
   const saveBase = () => {
     const res = normalizeNotifyPatch(NOTIFY_BASE_RULES, (k) => get(k))
     if (!res.ok) return void toast.error(res.error)
@@ -153,12 +168,11 @@ export function Notify() {
   }
 
   const saveMetrics = () => {
-    const res = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (k) => (s[k] === undefined ? NOTIFY_RESOURCE_RULES.find((r) => r.key === k)!.fallback : get(k)))
+    const res = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (key, fallback) => s[key] === undefined ? fallback : get(key))
     if (!res.ok) return void toast.error(res.error)
-    const flags = Object.fromEntries([
-      ...MAIN_TOGGLES.map(([k, , , onByDef]) => [k, onByDef ? (s[k] === "off" ? "off" : "on") : (s[k] === "on" ? "on" : "off")]),
-      ...EXTRA_TOGGLES.map(([k]) => [k, s[k] === "off" ? "off" : "on"]),
-    ])
+    const flags = Object.fromEntries([...MAIN_TOGGLES, ...EXTRA_TOGGLES].map(
+      ([key, , , defaultOn]) => [key, flag(key, defaultOn) ? "on" : "off"],
+    ))
     save({ ...res.patch, notify_groups: [...new Set(pickedGroups)].join(","), ...flags }, "负载、服务守护与安全/宿主机规则已保存")
   }
 
@@ -205,36 +219,7 @@ export function Notify() {
               <p className="mt-1 text-xs text-muted-foreground">控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</p>
             </div>
             <Columns columns={3}>
-              <TextField
-                label="离线宽限期（分钟）"
-                hint="断开超过这么久才算离线，1–30"
-                type="number"
-                min={1}
-                max={30}
-                className="tnum"
-                value={get("notify_grace")}
-                onValue={(value) => set("notify_grace", value)}
-              />
-              <TextField
-                label="流量提醒（%）"
-                hint="本期用量达到该比例和 100% 时各提醒一次，填 0 关闭"
-                type="number"
-                min={0}
-                max={100}
-                className="tnum"
-                value={get("notify_traffic")}
-                onValue={(value) => set("notify_traffic", value)}
-              />
-              <TextField
-                label="到期提醒（天）"
-                hint="每天 9 点汇总这么多天内到期的节点，自动续期时也提醒，填 0 关闭"
-                type="number"
-                min={0}
-                max={365}
-                className="tnum"
-                value={get("notify_expiry")}
-                onValue={(value) => set("notify_expiry", value)}
-              />
+              {NOTIFY_BASE_RULES.map(rule => thresholdField(rule, false))}
             </Columns>
             <Row className="text-sm">
               <Switch aria-labelledby="notify-login-label" checked={s.notify_login !== "off"} onCheckedChange={(v) => set("notify_login", v ? "on" : "off")} />
@@ -249,20 +234,7 @@ export function Notify() {
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</p>
             </div>
             <Columns className="lg:grid-cols-3">
-              {THRESHOLD_SPECS.map(([key, label, hint, max, def]) => (
-                <TextField
-                  key={key}
-                  label={label}
-                  hint={hint}
-                  type="number"
-                  min={0}
-                  max={max}
-                  className="tnum"
-                  value={get(key, def)}
-                  onValue={(value) => set(key, value)}
-                  placeholder={def}
-                />
-              ))}
+              {NOTIFY_RESOURCE_RULES.map(rule => thresholdField(rule, true))}
             </Columns>
             <Field label="全局告警生效节点分组（留空表示全部节点分组）" hint="逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）">
               <Stack space={2}>
@@ -283,15 +255,11 @@ export function Notify() {
               </Stack>
             </Field>
             <Columns gap={3} className="pt-1">
-              {MAIN_TOGGLES.map(([key, title, hint, defOn]) => (
-                <OptionRow key={key} title={title} hint={hint} toggle><Switch checked={defOn ? s[key] !== "off" : s[key] === "on"} onCheckedChange={(v) => set(key, v ? "on" : "off")} /></OptionRow>
-              ))}
+              {MAIN_TOGGLES.map(switchField)}
             </Columns>
             <AdvancedFold variant="inline" title="安全审计、域名看门狗与宿主机深采事件开关" summary="控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒">
               <Columns gap={3}>
-                {EXTRA_TOGGLES.map(([key, title, hint]) => (
-                  <OptionRow key={key} title={title} hint={hint} toggle><Switch checked={s[key] !== "off"} onCheckedChange={(v) => set(key, v ? "on" : "off")} /></OptionRow>
-                ))}
+                {EXTRA_TOGGLES.map(switchField)}
               </Columns>
             </AdvancedFold>
             <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>

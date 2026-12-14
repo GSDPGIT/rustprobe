@@ -15,7 +15,7 @@ let viewport: IntersectionObserver | undefined
 function observe(element: Element, receive: Listener) {
   viewport ??= new IntersectionObserver(entries => {
     for (const entry of entries) listeners.get(entry.target)?.(entry)
-  }, { rootMargin: "900px 0px" })
+  }, { rootMargin: "320px 0px" })
   listeners.set(element, receive)
   viewport.observe(element)
   return () => {

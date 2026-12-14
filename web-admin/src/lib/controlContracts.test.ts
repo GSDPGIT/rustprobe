@@ -18,7 +18,7 @@ import {
 } from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
 import { encodeQr, qrSvgPath } from "./qr.ts"
-import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch } from "./siteOptions.ts"
+import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection } from "./siteOptions.ts"
 import { fromBase64Url, toBase64Url } from "./webauthn.ts"
 
 const eq: typeof assert.equal = assert.equal
@@ -294,6 +294,22 @@ for (const [k, l] of [["monthly", "月付"], ["yearly", "年付"], ["once", "买
   for (const [badKey, badVal, clue] of [["notify_loss_mins", "45", "丢包防抖"], ["notify_cpu", "101", "CPU"], ["notify_cert", "400", "HTTPS 证书"]] as const) {
     ok(normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (k) => (k === badKey ? badVal : "0")).error?.includes(clue))
   }
+}
+
+// A stale edit must not enable an absent node or hide the saved count.
+{
+  const nodes = [{ id: 1, notify: true }, { id: 2 }, { id: 3, notify: 1 }]
+  const changes = new Map([[1, false], [2, true], [3, true], [99, true]])
+  const selection = notificationSelection(nodes, changes)
+  eq(selection.enabled, 2)
+  deq([...selection.chosen], [2, 3])
+  deq(selection.onIds, [2])
+  deq(selection.offIds, [1])
+
+  const defaults = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (_, fallback) => fallback)
+  eq(defaults.patch?.notify_cert, "14")
+  const cleared = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, () => "")
+  eq(cleared.patch?.notify_cert, "0")
 }
 
 // Real web-theme/theme.json schema + legacy skin migration
