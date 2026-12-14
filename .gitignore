@@ -1,0 +1,24 @@
+# Rust workspace
+/target/
+**/*.rs.bk
+
+# Frontend packages
+**/node_modules/
+**/dist/
+!community-themes/*/dist/
+!community-themes/*/dist/**
+**/.vite/
+
+# Runtime & local databases
+*.db
+*.db-shm
+*.db-wal
+/themes/
+/data/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

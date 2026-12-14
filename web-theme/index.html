@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>RustProbe</title>
+    <script>
+      (() => {
+        try {
+          const t = localStorage.getItem("theme");
+          const d = t === "dark" || ((t === "system" || !t) && matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.classList.toggle("dark", d);
+          const L = /^(bento|nezha|komari|terminal|glass|editorial)$/;
+          const P = /^p[1-6]$/;
+          const sl = localStorage.getItem("lp_layout");
+          const sp = localStorage.getItem("lp_palette");
+          let layout = sl && L.test(sl) ? sl : "";
+          let palette = sp && P.test(sp) ? sp : "";
+          if (!layout && !palette) {
+            const s = localStorage.getItem("skin");
+            const m = {
+              aurora: ["bento", "p1"],
+              crystal: ["glass", "p1"],
+              cyber: ["terminal", "p3"],
+              terminal: ["terminal", "p1"],
+              bento: ["bento", "p2"],
+              obsidian: ["bento", "p4"],
+              lumina: ["komari", "p1"],
+            }[s];
+            if (m) {
+              layout = m[0];
+              palette = m[1];
+            }
+          }
+          if (layout) document.documentElement.dataset.layout = layout;
+          if (palette) document.documentElement.dataset.palette = palette;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
