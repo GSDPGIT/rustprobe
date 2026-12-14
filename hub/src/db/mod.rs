@@ -290,7 +290,7 @@ impl Db {
         })?;
 
         let is_fresh = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get::<_, i64>(0))? == 0;
-        conn.execute_batch(schema::SCHEMA)?;
+        schema::initialize(&conn)?;
         restrict_db_files(path);
         schema::migrate(&conn, if is_fresh { schema::SCHEMA_VERSION } else { version }, &keyring)?;
 

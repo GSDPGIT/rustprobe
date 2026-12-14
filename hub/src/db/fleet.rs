@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -14,57 +14,57 @@ use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Db, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
 
-/// Computes the billing calendar date for `at` in `zone`, stepping back a day before `reset_time`.
-pub fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {
+fn reset_clock(seconds: u32) -> NaiveTime {
+    NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0).unwrap_or(NaiveTime::MIN)
+}
+
+fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {
     let day = zone.date(at);
-    let cutoff = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
-    if at < zone.instant(day.and_time(cutoff)) {
+    if at < zone.instant(day.and_time(reset_clock(reset_time))) {
         day.pred_opt().unwrap_or(day)
     } else {
         day
     }
 }
 
-fn clamp_day_in_month(year: i32, month: u32, reset_day: u32) -> NaiveDate {
-    let (next_y, next_m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    let max_day = NaiveDate::from_ymd_opt(next_y, next_m, 1)
-        .and_then(|d| d.pred_opt())
-        .map_or(28, |d| d.day());
-    let target = reset_day.clamp(1, 31).min(max_day);
-    NaiveDate::from_ymd_opt(year, month, target)
-        .or_else(|| NaiveDate::from_ymd_opt(year, month, 1))
-        .unwrap_or(NaiveDate::MIN)
+// Always start from the first of the month. Advancing a clamped February
+// date directly would lose the requested reset day in March.
+fn month_anchor(first: NaiveDate, reset_day: u32) -> NaiveDate {
+    let day = reset_day.clamp(1, 31);
+    NaiveDate::from_ymd_opt(first.year(), first.month(), day)
+        .or_else(|| first.checked_add_months(Months::new(1))?.pred_opt())
+        .unwrap_or(first)
 }
 
-/// Returns the start date of the billing period containing `today`.
-pub fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
-    let anchor = clamp_day_in_month(today.year(), today.month(), reset_day);
+fn month_start(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(NaiveDate::MIN)
+}
+
+fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
+    let first = month_start(today);
+    let anchor = month_anchor(first, reset_day);
     if today >= anchor {
         return anchor;
     }
-    let (prev_y, prev_m) = if today.month() == 1 {
-        (today.year() - 1, 12)
-    } else {
-        (today.year(), today.month() - 1)
-    };
-    clamp_day_in_month(prev_y, prev_m, reset_day)
+    let previous = first.pred_opt().map(month_start).unwrap_or(NaiveDate::MIN);
+    month_anchor(previous, reset_day)
 }
 
-/// Returns the UTC instant at which the next billing period begins after `at`.
-pub fn next_reset(at: DateTime<Utc>, reset_day: u32, reset_time: u32, zone: &Zone) -> DateTime<Utc> {
-    let current = period_start(billing_date(at, reset_time, zone), reset_day);
-    let (ny, nm) = if current.month() == 12 {
-        (current.year() + 1, 1)
-    } else {
-        (current.year(), current.month() + 1)
-    };
-    let cutoff = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
-    zone.instant(clamp_day_in_month(ny, nm, reset_day).and_time(cutoff))
+fn next_reset(day: NaiveDate, reset_day: u32, reset_time: u32, zone: &Zone) -> i64 {
+    let period = period_start(day, reset_day);
+    let next = month_start(period).checked_add_months(Months::new(1)).unwrap_or(NaiveDate::MIN);
+    zone.instant(month_anchor(next, reset_day).and_time(reset_clock(reset_time))).timestamp()
 }
 
 // All readers use the same seven adjacent counters. A display read skips
 // expired buckets; an accounting read keeps them for the rollover decision.
 impl Traffic {
+    fn active_period(row: &rusqlite::Row<'_>, start: usize, now: DateTime<Utc>, hub: &Zone) -> rusqlite::Result<String> {
+        let zone = Zone::billing(&row.get::<_, String>(start + 2)?, hub);
+        let day = billing_date(now, row.get(start + 1)?, &zone);
+        Ok(period_start(day, row.get(start)?).to_string())
+    }
+
     fn read(row: &rusqlite::Row<'_>, base: usize, active: Option<(String, &str)>) -> rusqlite::Result<Self> {
         let stored: String = row.get(base + 4)?;
         let pair = |index: usize, current: bool| -> rusqlite::Result<(i64, i64)> {
@@ -124,39 +124,34 @@ struct TrafficRowState {
 }
 
 fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
-    let found = conn
-        .prepare_cached(
-            "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx, \
-             t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen, \
-             n.traffic_reset_time, n.billing_timezone, (SELECT value FROM setting WHERE key = 'timezone') \
-             FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1",
-        )?
-        .query_row([node_id], |r| {
-            Ok(TrafficRowState {
-                prev_boot: r.get(0)?, last_rx: r.get(1)?, last_tx: r.get(2)?,
-                counters: Traffic::read(r, 3, None)?,
-                day_start: r.get(10)?,
-                reset_day: r.get(11)?, last_seen: r.get(12)?, reset_time: r.get(13)?,
-                billing_tz: r.get(14)?, hub_tz: r.get(15)?,
-            })
+    let mut statement = conn.prepare_cached(
+        "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx,
+                t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen,
+                n.traffic_reset_time, n.billing_timezone, (SELECT value FROM setting WHERE key = 'timezone')
+         FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1",
+    )?;
+    let decode = |row: &rusqlite::Row<'_>| {
+        Ok(TrafficRowState {
+            prev_boot: row.get(0)?,
+            last_rx: row.get(1)?,
+            last_tx: row.get(2)?,
+            counters: Traffic::read(row, 3, None)?,
+            day_start: row.get(10)?,
+            reset_day: row.get(11)?,
+            last_seen: row.get(12)?,
+            reset_time: row.get(13)?,
+            billing_tz: row.get(14)?,
+            hub_tz: row.get(15)?,
         })
-        .optional()?;
-    if let Some(state) = found { return Ok(state); }
-    let (reset_day, last_seen, reset_time, billing_tz, hub_tz) = conn
-        .prepare_cached(
-            "SELECT n.traffic_reset_day, n.last_seen, n.traffic_reset_time, n.billing_timezone, \
-             (SELECT value FROM setting WHERE key = 'timezone') FROM node n WHERE n.id = ?1",
-        )?
-        .query_row([node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-    conn.prepare_cached("INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)")?.execute([node_id])?;
-    warn!("node {node_id}: healed missing traffic row");
-    Ok(TrafficRowState {
-        prev_boot: String::new(),
-        last_rx: 0,
-        last_tx: 0,
-        counters: Traffic::default(),
-        day_start: String::new(), reset_day, last_seen, reset_time, billing_tz, hub_tz,
-    })
+    };
+    if let Some(state) = statement.query_row([node_id], decode).optional()? {
+        return Ok(state);
+    }
+    // Repair only an existing node, then read the real database defaults.
+    if conn.execute("INSERT OR IGNORE INTO traffic (node_id) SELECT id FROM node WHERE id = ?1", [node_id])? > 0 {
+        warn!("node {node_id}: healed missing traffic row");
+    }
+    Ok(statement.query_row([node_id], decode)?)
 }
 
 fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option<Registration>> {
@@ -265,6 +260,8 @@ impl Db {
             anyhow::ensure!(!duplicate, "duplicate node token");
         }
         let id = next_id(tx, "node")?;
+        let generated = node.name.is_empty().then(|| format!("节点 {id}"));
+        let name = generated.as_ref().unwrap_or(&node.name);
         tx.execute(
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle, \
              expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at, group_name, \
@@ -272,7 +269,7 @@ impl Db {
              VALUES (?1, ?2, ?3, (SELECT COALESCE(MIN(sort), 1) - 1 FROM node), ?4, ?5, ?6, ?7, \
              ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
-                id, node.name, sealed, node.public, node.price, node.currency, node.billing_cycle,
+                id, name, sealed, node.public, node.price, node.currency, node.billing_cycle,
                 node.expires_at, node.remark, node.traffic_limit, node.traffic_mode, node.traffic_reset_day,
                 Utc::now().timestamp(), node.traffic_reset_time, node.billing_timezone, node.traffic_base,
                 node.mute_until, digest, node.watch_targets, node.probe_extra,
@@ -281,9 +278,6 @@ impl Db {
         if !node.group.is_empty() {
             Self::cluster_into_group(tx, &[id], &node.group)?;
             tx.execute("UPDATE node SET group_name = ?1 WHERE id = ?2", params![node.group, id])?;
-        }
-        if node.name.is_empty() {
-            tx.execute("UPDATE node SET name = ?1 WHERE id = ?2", params![format!("节点 {id}"), id])?;
         }
         tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
         tx.execute(
@@ -556,24 +550,22 @@ impl Db {
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
         let hub = self.hub_zone();
         let conn = self.conn();
-        let Ok(mut stmt) = conn.prepare_cached(
-            "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
-                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
-                    n.billing_timezone
-             FROM traffic t JOIN node n ON n.id = t.node_id",
-        ) else {
-            return HashMap::new();
-        };
         let now = Utc::now();
-        let today_str = hub.date(now).to_string();
-        let rows = stmt.query_map([], |r| {
-            let billing_zone = Zone::billing(&r.get::<_, String>(11)?, &hub);
-            let active_period =
-                period_start(billing_date(now, r.get(10)?, &billing_zone), r.get(9)?).to_string();
-            let counters = Traffic::read(r, 1, Some((active_period, &today_str)))?;
-            Ok((r.get::<_, i64>(0)?, counters))
-        });
-        rows.map(|iter| iter.flatten().collect()).unwrap_or_default()
+        let today = hub.date(now).to_string();
+        let mut counters = HashMap::new();
+        let sql = "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
+                          t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
+                          n.billing_timezone FROM traffic t JOIN node n ON n.id = t.node_id";
+        if let Ok(mut query) = conn.prepare_cached(sql) {
+            let rows = query.query_map([], |row| {
+                let period = Traffic::active_period(row, 9, now, &hub)?;
+                Ok((row.get(0)?, Traffic::read(row, 1, Some((period, &today)))?))
+            });
+            if let Ok(rows) = rows {
+                counters.extend(rows.flatten());
+            }
+        }
+        counters
     }
 
     #[cfg(test)]
@@ -626,9 +618,10 @@ impl Db {
                 .filter(|d| *d <= today)
                 .map_or(sample_date, |d| d.max(sample_date))
         };
+        let sample_day = billing_date(at_utc, st.reset_time, &billing_zone);
         let billed_day = clamp_period_date(
             &totals.month_start,
-            billing_date(at_utc, st.reset_time, &billing_zone),
+            sample_day,
             billing_date(now, st.reset_time, &billing_zone),
         );
         let period_str = period_start(billed_day, st.reset_day).to_string();
@@ -655,25 +648,20 @@ impl Db {
             totals.day_tx,
             day_str,
         ])?;
-        totals.next_reset = next_reset(at_utc, st.reset_day, st.reset_time, &billing_zone).timestamp();
+        totals.next_reset = next_reset(sample_day, st.reset_day, st.reset_time, &billing_zone);
         Ok(totals)
     }
 
     pub fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {
         let hub = self.hub_zone();
         let conn = self.conn();
-        let Some((reset_day, reset_time, billing_tz)): Option<(u32, u32, String)> = conn
-            .query_row(
-                "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id = ?1",
-                [node_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        let billing_zone = Zone::billing(&billing_tz, &hub);
-        let period = period_start(billing_date(Utc::now(), reset_time, &billing_zone), reset_day).to_string();
+        let schedule = read_optional(
+            &conn,
+            "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id = ?1",
+            [node_id],
+            |row| Traffic::active_period(row, 0, Utc::now(), &hub),
+        )?;
+        let Some(period) = schedule else { return Ok(false) };
         conn.execute("INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
         conn.execute(
             "UPDATE traffic
@@ -778,6 +766,8 @@ mod tests {
         let ts_at = Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0).unwrap();
         assert_eq!(billing_date(ts_before, 8 * 3_600, &utc), d("2026-03-09"));
         assert_eq!(billing_date(ts_at, 8 * 3_600, &utc), d("2026-03-10"));
+        let march = Utc.with_ymd_and_hms(2028, 3, 31, 8, 0, 0).unwrap();
+        assert_eq!(next_reset(d("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
     }
 
     #[test]

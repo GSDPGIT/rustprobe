@@ -211,7 +211,10 @@ pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) 
     })
 }
 
-pub(super) const SCHEMA: &str = r#"
+// Startup and restore share the canonical DDL. Restore runs only the table
+// groups introduced after the backup version so missing required tables in
+// a current database are still detected by validation.
+const CORE: &str = r#"
 PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864;
 PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576;
@@ -286,7 +289,9 @@ CREATE TABLE IF NOT EXISTS ping_record (
   node_id INTEGER NOT NULL, task_id INTEGER NOT NULL, ts INTEGER NOT NULL,
   latency INTEGER NOT NULL, PRIMARY KEY (node_id, ts, task_id)
 ) WITHOUT ROWID;
+"#;
 
+const HOURLY: &str = r#"
 CREATE TABLE IF NOT EXISTS metric_hour (
   node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
   ts INTEGER NOT NULL, minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL,
@@ -303,14 +308,18 @@ CREATE TABLE IF NOT EXISTS ping_hour (
   ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
   latency INTEGER, lo INTEGER, hi INTEGER, PRIMARY KEY (node_id, ts, task_id)
 ) WITHOUT ROWID;
+"#;
 
+const SESSIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS session (
   token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL,
   user_id INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'admin', allowed_groups TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT ''
 );
+"#;
 
+const CHANNELS: &str = r#"
 CREATE TABLE IF NOT EXISTS notify_channel (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
   secret TEXT NOT NULL DEFAULT '', groups TEXT NOT NULL DEFAULT '',
@@ -322,7 +331,9 @@ CREATE TABLE IF NOT EXISTS passkey (
   alg INTEGER NOT NULL, public_key BLOB NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, last_used INTEGER NOT NULL DEFAULT 0
 );
+"#;
 
+const PUBLISHING: &str = r#"
 CREATE TABLE IF NOT EXISTS alert_log (
   id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, event TEXT NOT NULL,
   node_name TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL DEFAULT 0,
@@ -352,7 +363,9 @@ CREATE TABLE IF NOT EXISTS api_key (
   key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL DEFAULT 'read',
   created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL DEFAULT 0
 );
+"#;
 
+const INTEGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS metric_chunk (
   node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
   hour_ts INTEGER NOT NULL, samples INTEGER NOT NULL, data BLOB NOT NULL,
@@ -378,13 +391,17 @@ CREATE TABLE IF NOT EXISTS push_check (
   public INTEGER NOT NULL DEFAULT 0, node_id INTEGER, chain TEXT NOT NULL DEFAULT '',
   fail_streak INTEGER NOT NULL DEFAULT 0, alert_after INTEGER NOT NULL DEFAULT 3
 );
+"#;
 
+const SAMPLES: &str = r#"
 CREATE TABLE IF NOT EXISTS push_sample (
   check_id INTEGER NOT NULL REFERENCES push_check(id) ON DELETE CASCADE,
   ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER,
   msg TEXT NOT NULL DEFAULT '', PRIMARY KEY (check_id, ts)
 ) WITHOUT ROWID;
+"#;
 
+const SUBSCRIPTIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS panel_user (
   id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'viewer', allowed_groups TEXT NOT NULL DEFAULT '',
@@ -409,19 +426,33 @@ CREATE TABLE IF NOT EXISTS webpush_sub (
   id INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'admin', endpoint TEXT NOT NULL UNIQUE,
   p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+"#;
 
+const WEB_PUSH: &str = r#"
 CREATE TABLE IF NOT EXISTS webpush_subscription (
   id INTEGER PRIMARY KEY, scope TEXT NOT NULL, endpoint TEXT NOT NULL,
   p256dh TEXT NOT NULL, auth TEXT NOT NULL, admin_session TEXT NOT NULL DEFAULT '',
   source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE(scope, endpoint)
 );
+"#;
 
+const EVENTS: &str = r#"
 CREATE TABLE IF NOT EXISTS agent_event (
   node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, event_key TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
   received_at INTEGER NOT NULL, PRIMARY KEY (node_id, kind, event_key)
 ) WITHOUT ROWID;
 "#;
+
+pub(super) fn initialize(conn: &Connection) -> Result<()> {
+    for sql in [
+        CORE, HOURLY, SESSIONS, CHANNELS, PUBLISHING, INTEGRATIONS, SAMPLES,
+        SUBSCRIPTIONS, WEB_PUSH, EVENTS,
+    ] {
+        conn.execute_batch(sql)?;
+    }
+    Ok(())
+}
 
 fn seal_plaintext_settings(conn: &Connection, keyring: &Keyring) -> Result<()> {
     for key in ENCRYPTED_SETTINGS {
@@ -484,35 +515,7 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
             "probe_extra INTEGER NOT NULL DEFAULT 0",
         ],
     )?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS alert_log (
-           id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, event TEXT NOT NULL,
-           node_name TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL DEFAULT 0,
-           channel_name TEXT NOT NULL DEFAULT '', channel_kind TEXT NOT NULL DEFAULT '',
-           title TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
-           status TEXT NOT NULL DEFAULT 'ok', http_code INTEGER NOT NULL DEFAULT 0,
-           error_msg TEXT NOT NULL DEFAULT ''
-         );
-         CREATE TABLE IF NOT EXISTS status_page (
-           id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
-           subtitle TEXT NOT NULL DEFAULT '', logo_url TEXT NOT NULL DEFAULT '',
-           groups TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
-           show_hardware INTEGER NOT NULL DEFAULT 0, show_matrix INTEGER NOT NULL DEFAULT 1,
-           created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS incident (
-           id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
-           severity TEXT NOT NULL DEFAULT 'warning', status TEXT NOT NULL DEFAULT 'investigating',
-           page_slug TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
-           created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-           resolved_at INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS api_key (
-           id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
-           key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL DEFAULT 'read',
-           created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL DEFAULT 0
-         );",
-    )?;
+    conn.execute_batch(PUBLISHING)?;
 
     let nodes: Vec<(i64, String, String)> = conn
         .prepare("SELECT id, token, token_hash FROM node")?
@@ -582,51 +585,8 @@ fn step_v19(conn: &Connection, keyring: &Keyring) -> Result<()> {
         ],
     )?;
     add_column(conn, "status_page", "custom_domain TEXT NOT NULL DEFAULT ''")?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS metric_chunk (
-           node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-           hour_ts INTEGER NOT NULL, samples INTEGER NOT NULL, data BLOB NOT NULL,
-           PRIMARY KEY (node_id, hour_ts)
-         ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS domain_watch (
-           id INTEGER PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL,
-           port INTEGER NOT NULL DEFAULT 443, expect_dns TEXT NOT NULL DEFAULT '',
-           interval_secs INTEGER NOT NULL DEFAULT 3600, domain_days INTEGER, cert_days INTEGER,
-           chain_ok INTEGER, dns_ok INTEGER, resolved_ips TEXT NOT NULL DEFAULT '',
-           last_error TEXT NOT NULL DEFAULT '', last_check_at INTEGER NOT NULL DEFAULT 0,
-           alert_days INTEGER NOT NULL DEFAULT 14, created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS push_check (
-           id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_enc TEXT NOT NULL,
-           token_hash TEXT NOT NULL UNIQUE, group_name TEXT NOT NULL DEFAULT '',
-           interval_secs INTEGER NOT NULL DEFAULT 300, grace_secs INTEGER NOT NULL DEFAULT 60,
-           last_push_at INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT 'pending',
-           last_ping_ms INTEGER, last_msg TEXT NOT NULL DEFAULT '', down_since INTEGER NOT NULL DEFAULT 0,
-           notify INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS panel_user (
-           id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
-           role TEXT NOT NULL DEFAULT 'viewer', allowed_groups TEXT NOT NULL DEFAULT '',
-           created_at INTEGER NOT NULL, last_login_at INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE IF NOT EXISTS status_subscriber (
-           id INTEGER PRIMARY KEY, page_slug TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'webhook',
-           target_enc TEXT NOT NULL, target_mask TEXT NOT NULL, source_hash TEXT NOT NULL DEFAULT '',
-           created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS ddns_rule (
-           id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-           provider TEXT NOT NULL DEFAULT 'cloudflare', zone_id TEXT NOT NULL DEFAULT '',
-           record_name TEXT NOT NULL, token_enc TEXT NOT NULL, ip_mode TEXT NOT NULL DEFAULT 'ipv4',
-           last_ip TEXT NOT NULL DEFAULT '', last_sync_at INTEGER NOT NULL DEFAULT 0,
-           last_error TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
-           created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS webpush_sub (
-           id INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'admin', endpoint TEXT NOT NULL UNIQUE,
-           p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL
-         );",
-    )?;
+    conn.execute_batch(INTEGRATIONS)?;
+    conn.execute_batch(SUBSCRIPTIONS)?;
     seal_plaintext_settings(conn, keyring)
 }
 
@@ -640,78 +600,47 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
     if from_ver < 2 && schema_contains(&tx, "metric", "load1")? {
         tx.execute("ALTER TABLE metric DROP COLUMN load1", [])?;
     }
-    if from_ver < 3 {
-        add_column(&tx, "node", "country TEXT NOT NULL DEFAULT ''")?;
-    }
-    if from_ver < 4 {
-        add_columns(&tx, "node", &["notify INTEGER NOT NULL DEFAULT 0", "down_since INTEGER NOT NULL DEFAULT 0"])?;
-    }
+    // Additive migrations keep their introduction version and column order.
+    let extend = |changes: &[(i64, &str, &str)]| -> Result<()> {
+        for &(version, table, column) in changes {
+            if from_ver < version {
+                add_column(&tx, table, column)?;
+            }
+        }
+        Ok(())
+    };
+    extend(&[
+        (3, "node", "country TEXT NOT NULL DEFAULT ''"),
+        (4, "node", "notify INTEGER NOT NULL DEFAULT 0"),
+        (4, "node", "down_since INTEGER NOT NULL DEFAULT 0"),
+        (5, "node", "country_ip TEXT NOT NULL DEFAULT ''"),
+        (5, "node", "country_pin TEXT NOT NULL DEFAULT ''"),
+        (5, "node", "ipv4_pin TEXT NOT NULL DEFAULT ''"),
+        (5, "node", "ipv6_pin TEXT NOT NULL DEFAULT ''"),
+    ])?;
     if from_ver < 5 {
-        add_columns(
-            &tx,
-            "node",
-            &[
-                "country_ip TEXT NOT NULL DEFAULT ''",
-                "country_pin TEXT NOT NULL DEFAULT ''",
-                "ipv4_pin TEXT NOT NULL DEFAULT ''",
-                "ipv6_pin TEXT NOT NULL DEFAULT ''",
-            ],
-        )?;
         tx.execute("UPDATE node SET country_ip = ip WHERE country != ''", [])?;
     }
-    if from_ver < 6 {
-        add_column(&tx, "ping_task", "auto_join INTEGER NOT NULL DEFAULT 0")?;
-    }
-    if from_ver < 7 {
-        add_column(&tx, "node", "group_name TEXT NOT NULL DEFAULT ''")?;
-    }
-    if from_ver < 8 {
-        add_columns(&tx, "node", &["country_prev_ip TEXT NOT NULL DEFAULT ''", "country_prev TEXT NOT NULL DEFAULT ''"])?;
-    }
-    if from_ver < 9 {
-        add_column(&tx, "ping_task", "sort INTEGER NOT NULL DEFAULT 0")?;
-    }
-    if from_ver < 10 {
-        add_columns(&tx, "metric", &["net_rx_max INTEGER NOT NULL DEFAULT 0", "net_tx_max INTEGER NOT NULL DEFAULT 0"])?;
-    }
+    extend(&[
+        (6, "ping_task", "auto_join INTEGER NOT NULL DEFAULT 0"),
+        (7, "node", "group_name TEXT NOT NULL DEFAULT ''"),
+        (8, "node", "country_prev_ip TEXT NOT NULL DEFAULT ''"),
+        (8, "node", "country_prev TEXT NOT NULL DEFAULT ''"),
+        (9, "ping_task", "sort INTEGER NOT NULL DEFAULT 0"),
+        (10, "metric", "net_rx_max INTEGER NOT NULL DEFAULT 0"),
+        (10, "metric", "net_tx_max INTEGER NOT NULL DEFAULT 0"),
+    ])?;
     if from_ver < 11 {
         add_column(&tx, "metric", "cpu_max REAL NOT NULL DEFAULT 0")?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS metric_hour (
-               node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-               ts INTEGER NOT NULL, minutes INTEGER NOT NULL,
-               cpu REAL NOT NULL, cpu_max REAL NOT NULL,
-               mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL,
-               net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL,
-               net_rx_max INTEGER NOT NULL, net_tx_max INTEGER NOT NULL,
-               tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
-               PRIMARY KEY (node_id, ts)
-             ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS ping_hour (
-               node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-               task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
-               ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
-               latency INTEGER, lo INTEGER, hi INTEGER,
-               PRIMARY KEY (node_id, ts, task_id)
-             ) WITHOUT ROWID;",
-        )?;
+        tx.execute_batch(HOURLY)?;
     }
-    if from_ver < 12 {
-        add_column(&tx, "node", "public_remark TEXT NOT NULL DEFAULT ''")?;
-    }
-    if from_ver < 13 {
-        add_column(&tx, "node", "ip_other TEXT NOT NULL DEFAULT ''")?;
-    }
-    if from_ver < 14 {
-        add_columns(
-            &tx,
-            "node",
-            &["traffic_reset_time INTEGER NOT NULL DEFAULT 0", "billing_timezone TEXT NOT NULL DEFAULT ''"],
-        )?;
-    }
-    if from_ver < 15 {
-        add_column(&tx, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")?;
-    }
+    extend(&[
+        (12, "node", "public_remark TEXT NOT NULL DEFAULT ''"),
+        (13, "node", "ip_other TEXT NOT NULL DEFAULT ''"),
+        (14, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0"),
+        (14, "node", "billing_timezone TEXT NOT NULL DEFAULT ''"),
+        (15, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024"),
+    ])?;
     if from_ver < 16 {
         let extra_metric_cols = [
             "disk_read INTEGER NOT NULL DEFAULT 0",
@@ -737,20 +666,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
     if from_ver < 17 {
         add_column(&tx, "node", "mute_until INTEGER NOT NULL DEFAULT 0")?;
         add_column(&tx, "ping_task", "last_jitter INTEGER")?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS notify_channel (
-               id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
-               secret TEXT NOT NULL DEFAULT '', groups TEXT NOT NULL DEFAULT '',
-               events TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
-               created_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS passkey (
-               id INTEGER PRIMARY KEY, name TEXT NOT NULL, cred_id TEXT NOT NULL UNIQUE,
-               alg INTEGER NOT NULL, public_key BLOB NOT NULL,
-               sign_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-               last_used INTEGER NOT NULL DEFAULT 0
-             );",
-        )?;
+        tx.execute_batch(CHANNELS)?;
     }
     if from_ver < 18 {
         step_v18(&tx, keyring)?;
@@ -759,14 +675,9 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
         step_v19(&tx, keyring)?;
     }
     if from_ver < 20 {
+        tx.execute_batch(WEB_PUSH)?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS webpush_subscription (
-               id INTEGER PRIMARY KEY, scope TEXT NOT NULL, endpoint TEXT NOT NULL,
-               p256dh TEXT NOT NULL, auth TEXT NOT NULL, admin_session TEXT NOT NULL DEFAULT '',
-               source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-               UNIQUE(scope, endpoint)
-             );
-             INSERT OR IGNORE INTO webpush_subscription(id, scope, endpoint, p256dh, auth, created_at)
+            "INSERT OR IGNORE INTO webpush_subscription(id, scope, endpoint, p256dh, auth, created_at)
              SELECT id, 'status:' || scope, endpoint, p256dh, auth, created_at
              FROM webpush_sub WHERE scope <> 'admin'
                AND NOT EXISTS (SELECT 1 FROM setting WHERE key = 'webpush_scope_migrated');
@@ -781,14 +692,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
         }
     }
     if from_ver < 21 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS agent_event (
-               node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-               kind TEXT NOT NULL, event_key TEXT NOT NULL,
-               detail TEXT NOT NULL DEFAULT '', received_at INTEGER NOT NULL,
-               PRIMARY KEY (node_id, kind, event_key)
-             ) WITHOUT ROWID;",
-        )?;
+        tx.execute_batch(EVENTS)?;
     }
     if from_ver < 22 {
         if let Some(secret) = setting(&tx, "github_client_secret")?
@@ -820,14 +724,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                 ],
             )?;
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS push_sample (
-               check_id INTEGER NOT NULL REFERENCES push_check(id) ON DELETE CASCADE,
-               ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER,
-               msg TEXT NOT NULL DEFAULT '',
-               PRIMARY KEY (check_id, ts)
-             ) WITHOUT ROWID;",
-        )?;
+        tx.execute_batch(SAMPLES)?;
     }
     if from_ver < 25 && !columns_of(&tx, "node")?.is_empty() {
         add_column(&tx, "node", "ip_rir_country TEXT NOT NULL DEFAULT ''")?;

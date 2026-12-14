@@ -185,10 +185,8 @@ pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
     if let Some(msg) = patch.name.as_mut().and_then(clean_name) {
         return Some(msg);
     }
-    if let Some(group) = &mut patch.group {
-        if let Some(msg) = clean_group(group) {
-            return Some(msg);
-        }
+    if let Some(msg) = patch.group.as_mut().and_then(clean_group) {
+        return Some(msg);
     }
     if let Some(remark) = &mut patch.public_remark {
         *remark = remark.trim().to_owned();
@@ -481,23 +479,62 @@ pub async fn update_nodes(
     save_patch(&app, &ids, changes, PatchReply::Updated)
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct BatchFields {
-    public: Option<bool>,
-    group: Option<String>,
-    notify: Option<bool>,
-    billing_cycle: Option<String>,
-    currency: Option<String>,
-    price: Option<f64>,
-    traffic_limit: Option<i64>,
-    traffic_mode: Option<String>,
-    traffic_reset_day: Option<u32>,
-    traffic_base: Option<u32>,
-    mute_until: Option<i64>,
-    watch_targets: Option<String>,
-    probe_extra: Option<i64>,
-    task_ids: Vec<i64>,
+// Each action lists exactly the columns it may update. Keep the wire types
+// and the nonempty check together, including false and zero as valid edits.
+macro_rules! batch_edits {
+    ($($action:pat => $message:literal { $($field:ident: $kind:ty),+ $(,)? })+) => {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct BatchFields {
+            group: Option<String>,
+            task_ids: Vec<i64>,
+            $($($field: Option<$kind>,)+)+
+        }
+
+        impl BatchFields {
+            fn patch(self, action: &str) -> Result<NodePatch, &'static str> {
+                let mut patch = NodePatch::default();
+                match action {
+                    "set_group" => patch.group = Some(self.group.unwrap_or_default()),
+                    $($action => {
+                        if $(self.$field.is_none())&&+ {
+                            return Err($message);
+                        }
+                        $(patch.$field = self.$field;)+
+                    })+
+                    _ => return Err("不支持的批量操作"),
+                }
+                Ok(patch)
+            }
+        }
+    };
+}
+
+batch_edits! {
+    "set_public" => "请指定公开状态" { public: bool }
+    "set_notify" => "请指定通知开关" { notify: bool }
+    "set_mute" => "请指定维护截止时间" { mute_until: i64 }
+    "set_probe_config" | "set_probe" => "请指定服务监控目标或扩展探测开关" {
+        watch_targets: String,
+        probe_extra: i64,
+    }
+    "set_billing" => "请指定要修改的计费或流量字段" {
+        billing_cycle: String,
+        currency: String,
+        price: f64,
+        traffic_limit: i64,
+        traffic_mode: String,
+        traffic_reset_day: u32,
+        traffic_base: u32,
+    }
+}
+
+#[test]
+fn batch_actions_only_apply_requested_columns() {
+    let fields = || BatchFields { notify: Some(false), price: Some(0.0), ..Default::default() };
+    assert!(fields().patch("set_public").is_err());
+    assert!(fields().patch("set_notify").unwrap() == NodePatch { notify: Some(false), ..Default::default() });
+    assert!(fields().patch("set_billing").unwrap() == NodePatch { price: Some(0.0), ..Default::default() });
 }
 
 #[derive(Deserialize)]
@@ -627,45 +664,10 @@ pub async fn batch_nodes_as(
         _ => {}
     }
 
-    let f = req.f;
-    let patch = match req.action.as_str() {
-        "set_public" => match f.public {
-            Some(v) => NodePatch { public: Some(v), ..Default::default() },
-            None => return bad("请指定公开状态"),
-        },
-        "set_group" => NodePatch { group: Some(f.group.unwrap_or_default()), ..Default::default() },
-        "set_notify" => match f.notify {
-            Some(v) => NodePatch { notify: Some(v), ..Default::default() },
-            None => return bad("请指定通知开关"),
-        },
-        "set_billing" => {
-            if f.billing_cycle.is_none() && f.currency.is_none() && f.price.is_none()
-                && f.traffic_limit.is_none() && f.traffic_mode.is_none()
-                && f.traffic_reset_day.is_none() && f.traffic_base.is_none()
-            {
-                return bad("请指定要修改的计费或流量字段");
-            }
-            NodePatch {
-                billing_cycle: f.billing_cycle, currency: f.currency, price: f.price,
-                traffic_limit: f.traffic_limit, traffic_mode: f.traffic_mode,
-                traffic_reset_day: f.traffic_reset_day, traffic_base: f.traffic_base,
-                ..Default::default()
-            }
-        }
-        "set_mute" => match f.mute_until {
-            Some(ts) => NodePatch { mute_until: Some(ts), ..Default::default() },
-            None => return bad("请指定维护截止时间"),
-        },
-        "set_probe_config" | "set_probe" => {
-            if f.watch_targets.is_none() && f.probe_extra.is_none() {
-                return bad("请指定服务监控目标或扩展探测开关");
-            }
-            NodePatch { watch_targets: f.watch_targets, probe_extra: f.probe_extra, ..Default::default() }
-        }
-        _ => return bad("不支持的批量操作"),
-    };
-
-    save_patch(&app, &req.ids, patch, PatchReply::Affected)
+    match req.f.patch(&req.action) {
+        Ok(patch) => save_patch(&app, &req.ids, patch, PatchReply::Affected),
+        Err(message) => bad(message),
+    }
 }
 
 #[derive(Deserialize)]

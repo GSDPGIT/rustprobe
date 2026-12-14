@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use super::schema::{
     check_encrypted_credentials, columns_of, issued, managed_tables, migrate, put_setting, ID_TABLES,
-    SCHEMA, SCHEMA_VERSION, V1_TABLES,
+    initialize, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
 use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only, Db};
@@ -144,7 +144,7 @@ impl Db {
         let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 
         let reference = Connection::open_in_memory()?;
-        reference.execute_batch(SCHEMA)?;
+        initialize(&reference)?;
         let ref_keyring = Keyring::from_bytes([0u8; 32])?;
         migrate(&reference, SCHEMA_VERSION, &ref_keyring)?;
         for table in managed_tables() {
@@ -184,6 +184,21 @@ impl Db {
 mod tests {
     use super::*;
     use crate::db::Node;
+
+    #[test]
+    fn offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup() -> Result<()> {
+        let dir = crate::TempDir::new("legacy-schema");
+        let file = dir.0.join("snapshot.db");
+        let legacy = Connection::open(&file)?;
+        legacy.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
+        legacy.execute_batch("PRAGMA user_version = 3")?;
+        drop(legacy);
+        Db::check_offline_backup(&file, [0; 32])?;
+        Db::check_offline_backup(&file, [0; 32])?;
+        Connection::open(&file)?.execute_batch("DROP TABLE push_sample")?;
+        assert!(Db::check_offline_backup(&file, [0; 32]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn backup_validate_and_restore_round_trip_preserves_id_marks() {
