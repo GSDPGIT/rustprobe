@@ -124,23 +124,34 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
   a.length === b.length && a.every(({ address, source }, i) => address === b[i].address && source === b[i].source)
 )
 
-const IpColumn = memo(function IpColumn({ items }: { items: Addresses }) {
-  if (!items.length) return <span className="text-sm text-muted-foreground">—</span>
+// Keep the same trigger through focus and hover. Only build the portal on
+// first open; afterwards Radix manages dismissal and exit animations.
+function AddressAction({ address, source }: Addresses[number]) {
+  const [opened, setOpened] = useState(false)
   return (
-    <div className="grid w-fit gap-y-0.5">
-      {items.map(({ address, source }) => (
-        <Tooltip key={address} disableHoverableContent>
-          <TooltipTrigger asChild>
-            <button type="button" onClick={() => copy(address, `已复制 ${address}`)} aria-label={`复制 ${address}`} className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground">
-              {shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={6} className="max-w-xs"><div className="tnum">{address}</div><div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div></TooltipContent>
-        </Tooltip>
-      ))}
-    </div>
+    <Tooltip disableHoverableContent onOpenChange={open => { if (open) setOpened(true) }}>
+      <TooltipTrigger asChild>
+        <button type="button" onClick={() => copy(address, `已复制 ${address}`)}
+          aria-label={`复制 ${address}`} className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground">
+          {shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+        </button>
+      </TooltipTrigger>
+      {opened && (
+        <TooltipContent side="right" sideOffset={6} className="max-w-xs">
+          <div className="tnum">{address}</div>
+          <div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div>
+        </TooltipContent>
+      )}
+    </Tooltip>
   )
-}, (a, b) => sameAddresses(a.items, b.items))
+}
+
+const missingValue = <span className="text-sm text-muted-foreground">—</span>
+const IpColumn = memo(({ items }: { items: Addresses }) => items.length ? (
+  <div className="grid w-fit gap-y-0.5">
+    {items.map(item => <AddressAction key={item.address} {...item} />)}
+  </div>
+) : missingValue, (a, b) => sameAddresses(a.items, b.items))
 
 function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: number; max: number; name: string; onCommit: (id: number, targetRank: number) => void }) {
   const [draft, setDraft] = useState<string | null>(null)
@@ -218,7 +229,7 @@ export function widthAnchors(rows: Node[]) {
 }
 
 // Commit one intersection delivery as a unit before the next paint.
-const observeSlot = slotObserver(flushSync)
+const observeSlot = slotObserver(20, flushSync)
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
@@ -317,7 +328,7 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
           </Stack>
         ) : offWarn?.length ? (
           <Flow wrap gap={1}>{offWarn.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
-        ) : <span className="text-sm text-muted-foreground">—</span>}
+        ) : missingValue}
       </TableCell>
       <TableCell className="tnum text-sm whitespace-normal"><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></TableCell>
       <TableCell className="tnum text-sm">

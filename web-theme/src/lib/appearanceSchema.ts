@@ -12,14 +12,19 @@ import {
 
 export { getStudioSkin, isStudioSkin, resolveStudioSkin, STUDIO_SKIN_IDS, STUDIO_SKINS, type StudioSkinDef, type StudioSkinId }
 
-export type ViewMode = "grid" | "compact" | "table" | "matrix" | "map"
-export type TargetCurrency = "CNY" | "USD" | "EUR" | "HKD" | "JPY" | "GBP"
+const viewModes = ["grid", "compact", "table", "matrix", "map"] as const
+export type ViewMode = typeof viewModes[number]
+const currencies = ["CNY", "USD", "EUR", "HKD", "JPY", "GBP"] as const
+export type TargetCurrency = typeof currencies[number]
 export type LegacyLayoutId = "bento" | "nezha" | "komari" | "terminal" | "glass" | "editorial" | "quitaview"
 export type LayoutId = LegacyLayoutId | StudioSkinId
-export type PaletteId = "p1" | "p2" | "p3" | "p4" | "p5" | "p6"
+const paletteIds = ["p1", "p2", "p3", "p4", "p5", "p6"] as const
+export type PaletteId = typeof paletteIds[number]
 export type SkinId = "rustprobe" | "crystal" | "cyber" | "terminal" | "bento" | "obsidian" | "lumina"
-export type PlaceholderColor = "red" | "green" | "amber" | "blue" | "cyan" | "violet" | "muted"
-export type SlaStyle = "probe_match" | "classic" | "pill_bar" | "dots" | "heatmap" | "badge_only"
+const placeholderColors = ["red", "green", "amber", "blue", "cyan", "violet", "muted"] as const
+export type PlaceholderColor = typeof placeholderColors[number]
+const slaStyles = ["probe_match", "classic", "pill_bar", "dots", "heatmap", "badge_only"] as const
+export type SlaStyle = typeof slaStyles[number]
 
 export type LayoutMeta = {
   id: LegacyLayoutId
@@ -50,9 +55,9 @@ export const LAYOUTS: readonly LayoutMeta[] = [
 ] as const
 
 export const LAYOUT_IDS = new Set<string>([...LAYOUTS.map((l) => l.id), ...STUDIO_SKIN_IDS])
-export const PALETTE_IDS = new Set<string>(["p1", "p2", "p3", "p4", "p5", "p6"])
-export const PLACEHOLDER_COLORS = new Set<string>(["red", "green", "amber", "blue", "cyan", "violet", "muted"])
-export const SLA_STYLES = new Set<string>(["probe_match", "classic", "pill_bar", "dots", "heatmap", "badge_only"])
+export const PALETTE_IDS = new Set<string>(paletteIds)
+export const PLACEHOLDER_COLORS = new Set<string>(placeholderColors)
+export const SLA_STYLES = new Set<string>(slaStyles)
 
 export const PALETTES_BY_LAYOUT: Record<LegacyLayoutId, readonly PaletteMeta[]> = {
   bento: [
@@ -146,75 +151,12 @@ export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId):
   return "rustprobe"
 }
 
-export type HoverPanoramaConfig = {
-  hover_enabled: boolean
-  hover_show_latency: boolean
-  hover_show_routes: boolean
-  hover_show_unlocks: boolean
-  hover_show_resources: boolean
-  hover_show_hardware: boolean
-  hover_show_traffic: boolean
-  hover_show_containers: boolean
-  hover_show_alerts: boolean
-  hover_show_billing: boolean
-  hover_show_tags: boolean
-}
-
-export type ProbePlaceholderConfig = {
-  probe_placeholder_enabled: boolean
-  probe_placeholder_title: string
-  probe_placeholder_label: string
-  probe_placeholder_color: PlaceholderColor
-}
-
-export type ThemeConfig = {
-  layout: LayoutId
-  palette: PaletteId
-  skin: SkinId
-  show_summary: boolean
-  default_view: ViewMode
-  show_billing: boolean
-  card_show_routes: boolean
-  card_show_unlocks: boolean
-  target_currency: TargetCurrency
-  probe_strip_bars: number
-  push_strip_bars: number
-  show_sla: boolean
-  sla_style: SlaStyle
-  sla_strip_bars: number
-  notice: string
-  wallpaper_url: string
-  wallpaper_blur: number
-  card_opacity: number
-  custom_css: string
-} & ProbePlaceholderConfig &
-  HoverPanoramaConfig
-
-const VIEWS = new Set<string>(["grid", "compact", "table", "matrix", "map"])
-const CURRENCIES = new Set<string>(["CNY", "USD", "EUR", "HKD", "JPY", "GBP"])
+const VIEWS = new Set<string>(viewModes)
+const CURRENCIES = new Set<string>(currencies)
 
 export const MAX_CUSTOM_CSS_LEN = 16_384
 
-export const DEFAULT_CONFIG: ThemeConfig = {
-  layout: "s317",
-  palette: "p1",
-  skin: "rustprobe",
-  show_summary: true,
-  default_view: "grid",
-  show_billing: true,
-  card_show_routes: false,
-  card_show_unlocks: false,
-  target_currency: "CNY",
-  probe_strip_bars: 24,
-  push_strip_bars: 24,
-  probe_placeholder_enabled: true,
-  probe_placeholder_title: "OpenAI 响应",
-  probe_placeholder_label: "关闭",
-  probe_placeholder_color: "red",
-  show_sla: true,
-  sla_style: "probe_match",
-  sla_strip_bars: 30,
-  hover_enabled: true,
+const hoverSections = {
   hover_show_latency: true,
   hover_show_routes: true,
   hover_show_unlocks: true,
@@ -225,12 +167,44 @@ export const DEFAULT_CONFIG: ThemeConfig = {
   hover_show_alerts: false,
   hover_show_billing: false,
   hover_show_tags: false,
+}
+const hoverKeys = Object.keys(hoverSections) as (keyof typeof hoverSections)[]
+
+export const DEFAULT_CONFIG = {
+  layout: "s317" as LayoutId,
+  palette: "p1" as PaletteId,
+  skin: "rustprobe" as SkinId,
+  show_summary: true,
+  default_view: "grid" as ViewMode,
+  show_billing: true,
+  card_show_routes: false,
+  card_show_unlocks: false,
+  target_currency: "CNY" as TargetCurrency,
+  probe_strip_bars: 24,
+  push_strip_bars: 24,
+  probe_placeholder_enabled: true,
+  probe_placeholder_title: "OpenAI 响应",
+  probe_placeholder_label: "关闭",
+  probe_placeholder_color: "red" as PlaceholderColor,
+  show_sla: true,
+  sla_style: "probe_match" as SlaStyle,
+  sla_strip_bars: 30,
+  hover_enabled: true,
+  ...hoverSections,
   notice: "",
   wallpaper_url: "",
   wallpaper_blur: 16,
   card_opacity: 0.82,
   custom_css: "",
 }
+
+export type ThemeConfig = typeof DEFAULT_CONFIG
+export type HoverPanoramaConfig = Pick<ThemeConfig, `hover_${string}` & keyof ThemeConfig>
+export type ProbePlaceholderConfig = Pick<ThemeConfig, `probe_placeholder_${string}` & keyof ThemeConfig>
+
+type Flag = { [K in keyof ThemeConfig]: ThemeConfig[K] extends boolean ? K : never }[keyof ThemeConfig]
+const flags = (Object.keys(DEFAULT_CONFIG) as (keyof ThemeConfig)[])
+  .filter((key): key is Flag => typeof DEFAULT_CONFIG[key] === "boolean")
 
 export function isValidWallpaperUrl(raw?: string | null): boolean {
   if (!raw) return false
@@ -437,19 +411,7 @@ export function sanitizeCustomCss(raw: string): string {
 }
 
 export function hasAnyHoverSection(cfg: HoverPanoramaConfig): boolean {
-  return (
-    cfg.hover_enabled &&
-    (cfg.hover_show_latency ||
-      cfg.hover_show_routes ||
-      cfg.hover_show_unlocks ||
-      cfg.hover_show_resources ||
-      cfg.hover_show_hardware ||
-      cfg.hover_show_traffic ||
-      cfg.hover_show_containers ||
-      cfg.hover_show_alerts ||
-      cfg.hover_show_billing ||
-      cfg.hover_show_tags)
-  )
+  return cfg.hover_enabled && hoverKeys.some(key => cfg[key])
 }
 
 function clampNum(val: unknown, fallback: number, min: number, max: number): number {
@@ -458,8 +420,8 @@ function clampNum(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, n))
 }
 
-function pickBool(val: unknown, fallback: boolean): boolean {
-  return typeof val === "boolean" ? val : fallback
+function choice<T extends string>(value: unknown, valid: ReadonlySet<string>, fallback: T): T {
+  return typeof value === "string" && valid.has(value) ? value as T : fallback
 }
 
 function pickNonEmptyString(val: unknown, fallback: string): string {
@@ -488,54 +450,26 @@ export function normalizeConfig(saved: Record<string, unknown>): ThemeConfig {
       : DEFAULT_CONFIG.palette
   const skin: SkinId = hasValidLegacySkin ? (saved.skin as SkinId) : layoutPaletteToLegacySkin(layout, palette)
 
-  return {
-    layout,
-    palette,
-    skin,
-    show_summary: pickBool(saved.show_summary, DEFAULT_CONFIG.show_summary),
-    default_view:
-      typeof saved.default_view === "string" && VIEWS.has(saved.default_view)
-        ? (saved.default_view as ViewMode)
-        : DEFAULT_CONFIG.default_view,
-    show_billing: pickBool(saved.show_billing, DEFAULT_CONFIG.show_billing),
-    card_show_routes: pickBool(saved.card_show_routes, DEFAULT_CONFIG.card_show_routes),
-    card_show_unlocks: pickBool(saved.card_show_unlocks, DEFAULT_CONFIG.card_show_unlocks),
-    target_currency:
-      typeof saved.target_currency === "string" && CURRENCIES.has(saved.target_currency)
-        ? (saved.target_currency as TargetCurrency)
-        : DEFAULT_CONFIG.target_currency,
-    probe_strip_bars: Math.round(clampNum(saved.probe_strip_bars, DEFAULT_CONFIG.probe_strip_bars, 12, 60)),
-    push_strip_bars: Math.round(clampNum(saved.push_strip_bars, DEFAULT_CONFIG.push_strip_bars, 12, 60)),
-    probe_placeholder_enabled: pickBool(saved.probe_placeholder_enabled, DEFAULT_CONFIG.probe_placeholder_enabled),
-    probe_placeholder_title: pickNonEmptyString(saved.probe_placeholder_title, DEFAULT_CONFIG.probe_placeholder_title),
-    probe_placeholder_label: pickNonEmptyString(saved.probe_placeholder_label, DEFAULT_CONFIG.probe_placeholder_label),
-    probe_placeholder_color:
-      typeof saved.probe_placeholder_color === "string" && PLACEHOLDER_COLORS.has(saved.probe_placeholder_color)
-        ? (saved.probe_placeholder_color as PlaceholderColor)
-        : DEFAULT_CONFIG.probe_placeholder_color,
-    show_sla: pickBool(saved.show_sla, DEFAULT_CONFIG.show_sla),
-    sla_style:
-      typeof saved.sla_style === "string" && SLA_STYLES.has(saved.sla_style)
-        ? (saved.sla_style as SlaStyle)
-        : DEFAULT_CONFIG.sla_style,
-    sla_strip_bars: Math.round(clampNum(saved.sla_strip_bars, DEFAULT_CONFIG.sla_strip_bars, 7, 60)),
-    hover_enabled: pickBool(saved.hover_enabled, DEFAULT_CONFIG.hover_enabled),
-    hover_show_latency: pickBool(saved.hover_show_latency, DEFAULT_CONFIG.hover_show_latency),
-    hover_show_routes: pickBool(saved.hover_show_routes, DEFAULT_CONFIG.hover_show_routes),
-    hover_show_unlocks: pickBool(saved.hover_show_unlocks, DEFAULT_CONFIG.hover_show_unlocks),
-    hover_show_resources: pickBool(saved.hover_show_resources, DEFAULT_CONFIG.hover_show_resources),
-    hover_show_hardware: pickBool(saved.hover_show_hardware, DEFAULT_CONFIG.hover_show_hardware),
-    hover_show_traffic: pickBool(saved.hover_show_traffic, DEFAULT_CONFIG.hover_show_traffic),
-    hover_show_containers: pickBool(saved.hover_show_containers, DEFAULT_CONFIG.hover_show_containers),
-    hover_show_alerts: pickBool(saved.hover_show_alerts, DEFAULT_CONFIG.hover_show_alerts),
-    hover_show_billing: pickBool(saved.hover_show_billing, DEFAULT_CONFIG.hover_show_billing),
-    hover_show_tags: pickBool(saved.hover_show_tags, DEFAULT_CONFIG.hover_show_tags),
-    notice: typeof saved.notice === "string" ? saved.notice.trim() : DEFAULT_CONFIG.notice,
-    wallpaper_url: isValidWallpaperUrl(rawWp) ? rawWp : "",
-    wallpaper_blur: clampNum(saved.wallpaper_blur, DEFAULT_CONFIG.wallpaper_blur, 0, 64),
-    card_opacity: clampNum(saved.card_opacity, DEFAULT_CONFIG.card_opacity, 0.3, 1),
-    custom_css: typeof saved.custom_css === "string" ? sanitizeCustomCss(saved.custom_css) : DEFAULT_CONFIG.custom_css,
+  const cfg = { ...DEFAULT_CONFIG, layout, palette, skin }
+  for (const key of flags) {
+    const value = saved[key]
+    if (typeof value === "boolean") cfg[key] = value
   }
+  cfg.default_view = choice(saved.default_view, VIEWS, cfg.default_view)
+  cfg.target_currency = choice(saved.target_currency, CURRENCIES, cfg.target_currency)
+  cfg.probe_placeholder_color = choice(saved.probe_placeholder_color, PLACEHOLDER_COLORS, cfg.probe_placeholder_color)
+  cfg.sla_style = choice(saved.sla_style, SLA_STYLES, cfg.sla_style)
+  cfg.probe_placeholder_title = pickNonEmptyString(saved.probe_placeholder_title, cfg.probe_placeholder_title)
+  cfg.probe_placeholder_label = pickNonEmptyString(saved.probe_placeholder_label, cfg.probe_placeholder_label)
+  for (const key of ["probe_strip_bars", "push_strip_bars", "sla_strip_bars"] as const) {
+    cfg[key] = Math.round(clampNum(saved[key], cfg[key], key === "sla_strip_bars" ? 7 : 12, 60))
+  }
+  cfg.wallpaper_url = isValidWallpaperUrl(rawWp) ? rawWp : ""
+  cfg.wallpaper_blur = clampNum(saved.wallpaper_blur, cfg.wallpaper_blur, 0, 64)
+  cfg.card_opacity = clampNum(saved.card_opacity, cfg.card_opacity, 0.3, 1)
+  if (typeof saved.notice === "string") cfg.notice = saved.notice.trim()
+  if (typeof saved.custom_css === "string") cfg.custom_css = sanitizeCustomCss(saved.custom_css)
+  return cfg
 }
 
 export function loadConfig(): Promise<ThemeConfig> {

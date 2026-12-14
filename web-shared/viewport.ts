@@ -1,7 +1,7 @@
-// One shared observer per document. Preload one table row, not a full
-// screen of cells or charts on every jump.
+// Keep a small positive lead for incremental scrolling. A full extra row
+// on both edges can mean two more rows of charts on a jump.
 type Listener = (visible: boolean, height: number) => void
-export function slotObserver(batch: (apply: () => void) => void = apply => apply()) {
+export function slotObserver(lead: number, batch: (apply: () => void) => void = apply => apply()) {
   const targets = new Map<Element, Listener>()
   let observer: IntersectionObserver | undefined
 
@@ -10,7 +10,7 @@ export function slotObserver(batch: (apply: () => void) => void = apply => apply
       for (const { target, isIntersecting, boundingClientRect } of entries) {
         targets.get(target)?.(isIntersecting, boundingClientRect.height)
       }
-    }), { rootMargin: "84px 0px" })
+    }), { rootMargin: `${lead}px 0px` })
     targets.set(element, visit)
     observer.observe(element)
     return () => {
