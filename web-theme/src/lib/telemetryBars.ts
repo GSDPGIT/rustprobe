@@ -12,43 +12,44 @@ export type LatencyGradientRgb = {
   hex: string
 }
 
-/**
- * Scales latency samples combining absolute millisecond magnitude (so 60ms vs 220ms vs 450ms
- * have genuinely different heights) with gentle local variance so intra-node jitter remains legible.
- */
+// Primary bars show local variation. The second track mixes magnitude
+// with jitter. Both share the same sample window, language and alignment.
 export function normalizeLatencySamples(
   raw: { ms: number | null; ok: boolean }[],
   slots: number,
   lang = "zh-CN",
+  mode: "absolute" | "local" = "absolute",
 ): TelemetryBarSample[] {
-  const isEn = lang.startsWith("en")
-  const isJa = lang.startsWith("ja")
-  const noDataTip = isEn ? "No data" : isJa ? "データなし" : "无数据"
-  const timeoutTip = isEn ? "Timeout" : isJa ? "タイムアウト" : "超时"
-  const failTip = isEn ? "Failed" : isJa ? "失敗" : "失败"
-  const sliced = raw.slice(-slots)
-  const pad = Math.max(0, slots - sliced.length)
-  const padded = [
-    ...Array.from({ length: pad }, () => ({ ms: null as number | null, ok: true })),
-    ...sliced,
-  ]
-  const valid = padded.map((b) => b.ms).filter((v): v is number => v !== null && v > 0)
-  const minMs = valid.length ? Math.min(...valid) : 0
-  const maxMs = valid.length ? Math.max(...valid) : 100
-  const avgMs = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : 0
-  const span = Math.max(25, maxMs - minMs)
-
-  return padded.map((b) => {
-    if (b.ms === null) {
-      return { pct: b.ok ? 14 : 78, ok: b.ok, ms: null, tip: b.ok ? noDataTip : timeoutTip }
+  const local = mode === "local"
+  const [missing, timeout, failed] = lang.startsWith("en") ? ["No data", "Timeout", "Failed"]
+    : lang.startsWith("ja") ? ["データなし", "タイムアウト", "失敗"] : ["无数据", "超时", "失败"]
+  const tail = raw.length > slots ? raw.slice(-slots) : raw
+  let low = Infinity, high = 0, sum = 0, count = 0
+  for (const { ms } of tail) {
+    if (ms === null || !(ms > 0)) continue
+    low = Math.min(low, ms)
+    high = Math.max(high, ms)
+    sum += ms
+    count++
+  }
+  const start = count ? low : 0
+  const span = Math.max(local ? 12 : 25, (count ? high : 100) - start)
+  const mean = count ? sum / count : 0
+  const pad = Math.max(0, Math.trunc(slots - tail.length))
+  return Array.from({ length: pad + tail.length }, (_, i) => {
+    const point = tail[i - pad]
+    const ok = point?.ok ?? true
+    const ms = point?.ms ?? null
+    if (ms === null) {
+      const tip = ok ? missing : timeout
+      return local ? { pct: ok ? 16 : 68, ok, tip } : { pct: ok ? 14 : 78, ok, ms, tip }
     }
-    if (!b.ok) {
-      return { pct: 86, ok: false, ms: b.ms, tip: failTip }
-    }
-    const absPct = 14 + (Math.min(Math.max(b.ms, 0), 550) / 550) * 80
-    const localDelta = ((b.ms - avgMs) / span) * 14
-    const pct = Math.max(16, Math.min(98, Math.round(absPct + localDelta)))
-    return { pct, ok: true, ms: b.ms, tip: `${Math.round(b.ms)} ms` }
+    if (!ok) return { pct: local ? 80 : 86, ok, ms, tip: failed }
+    const value = local
+      ? 20 + ((ms - start) / span) * 76
+      : 14 + (Math.min(Math.max(ms, 0), 550) / 550) * 80 + ((ms - mean) / span) * 14
+    const pct = Math.max(local ? 14 : 16, Math.min(98, Math.round(value)))
+    return { pct, ok, ms, tip: `${local ? ms : Math.round(ms)} ms` }
   })
 }
 
@@ -93,14 +94,9 @@ export function buildSlaSamples(
   const fullTip = isEn ? "Full uptime" : isJa ? "終日稼働" : "全天在线"
   const offTip = isEn ? "0.0% · Offline" : isJa ? "0.0% · オフライン" : "0.0% · 离线"
   const partialTip = isEn ? "Partial outage" : isJa ? "一部断絶" : "在线未满"
-  const hasBars = Boolean(uptimeBars && uptimeBars.length > 0)
-  const src: (number | null)[] = hasBars
-    ? uptimeBars!
-    : Array.from({ length: slots }, () => fallbackPct)
   const out: TelemetryBarSample[] = []
   for (let i = 0; i < slots; i++) {
-    const idx = slaDayIndex(src.length, slots, i)
-    const val = src[idx]
+    const val = uptimeBars?.length ? uptimeBars[slaDayIndex(uptimeBars.length, slots, i)] : fallbackPct
     // `255` is the hub sentinel for days before a node had recorded uptime history.
     const isNoData =
       val == null || typeof val !== "number" || !Number.isFinite(val) || val < 0 || val === 255

@@ -141,9 +141,11 @@ export function rateAxis(minVal: number, maxVal: number): { domain: [number, num
 
 export function despike(series: (number | null)[], windowSize = 7, sigmaLimit = 3): (number | null)[] {
   const radius = windowSize >> 1
+  const sample: number[] = []
+  const deviations: number[] = []
   return series.map((val, idx) => {
     if (val === null) return null
-    const sample: number[] = []
+    sample.length = 0
     const lo = Math.max(0, idx - radius)
     const hi = Math.min(series.length - 1, idx + radius)
     for (let j = lo; j <= hi; j++) {
@@ -152,7 +154,9 @@ export function despike(series: (number | null)[], windowSize = 7, sigmaLimit = 
     }
     if (!sample.length) return val
     const center = sortedMedian(sample)
-    const mad = Math.max(1, sortedMedian(sample.map((x) => Math.abs(x - center))))
+    deviations.length = sample.length
+    for (let i = 0; i < sample.length; i++) deviations[i] = Math.abs(sample[i] - center)
+    const mad = Math.max(1, sortedMedian(deviations))
     return Math.abs(val - center) > sigmaLimit * 1.4826 * mad ? center : val
   })
 }
@@ -167,13 +171,14 @@ export function despikeWindow(points: { ts: number }[]): number {
   return Math.min(15, Math.max(3, Math.round(420 / minStep) | 1))
 }
 
-export function percentile(nums: number[], quantile: number): number | null {
-  if (!nums.length) return null
-  const asc = nums.slice().sort((a, b) => a - b)
-  const q = Math.min(1, Math.max(0, quantile))
-  const rank = Math.min(asc.length - 1, Math.max(0, Math.ceil(q * asc.length) - 1))
-  return asc[rank]
+function ranked(values: number[], quantile: number): number | null {
+  if (!values.length) return null
+  values.sort((a, b) => a - b)
+  const fraction = Math.min(1, Math.max(0, quantile))
+  return values[Math.max(0, Math.ceil(fraction * values.length) - 1)]
 }
+
+export const percentile = (nums: number[], quantile: number) => ranked(nums.slice(), quantile)
 
 export function inferIntervalSec(points: { ts: number }[]): number | null {
   if (points.length < 2) return null
@@ -186,70 +191,48 @@ export function inferIntervalSec(points: { ts: number }[]): number | null {
   return steps.length ? Math.max(1, Math.round(sortedMedian(steps))) : null
 }
 
-export type SeriesStats = {
-  latest: number | null
-  avg: number | null
-  p99: number | null
-  min: number | null
-  max: number | null
-  jitter: number | null
-  loss: number
-  count: number
-  interval: number | null
-}
+export type SeriesStats = ReturnType<typeof computeSeriesStats>
 
 export function computeSeriesStats(
   points: { ts: number; raw: number | null; loss?: number }[],
   fallbackLoss?: number,
   metaInterval?: number,
-): SeriesStats {
-  const samples: number[] = []
-  let latest: number | null = null
-  let low = Infinity
-  let high = -Infinity
-  let total = 0
-  let deltaSum = 0
-  let deltaCount = 0
-  let lastValid: number | null = null
-  let drops = 0
-  let bucketLossSum = 0
-  let bucketLossCount = 0
-
-  for (const pt of points) {
-    if (pt.raw !== null && Number.isFinite(pt.raw) && pt.raw >= 0) {
-      samples.push(pt.raw)
-      latest = pt.raw
-      total += pt.raw
-      if (pt.raw < low) low = pt.raw
-      if (pt.raw > high) high = pt.raw
-      if (lastValid !== null) {
-        deltaSum += Math.abs(pt.raw - lastValid)
-        deltaCount++
-      }
-      lastValid = pt.raw
-    } else {
-      drops++
+) {
+  const valid: number[] = []
+  let sum = 0
+  let variation = 0
+  let lossSum = 0
+  let buckets = 0
+  for (const { raw, loss } of points) {
+    if (raw !== null && Number.isFinite(raw) && raw >= 0) {
+      if (valid.length) variation += Math.abs(raw - valid[valid.length - 1])
+      sum += raw
+      valid.push(raw)
     }
-    if (typeof pt.loss === "number" && Number.isFinite(pt.loss)) {
-      bucketLossSum += pt.loss
-      bucketLossCount++
+    if (typeof loss === "number" && Number.isFinite(loss)) {
+      lossSum += loss
+      buckets++
     }
   }
 
-  const loss =
-    points.length > 0
-      ? Math.max((drops / points.length) * 100, bucketLossCount > 0 ? bucketLossSum / bucketLossCount : 0)
-      : (fallbackLoss ?? 0)
-
+  const count = points.length
+  const n = valid.length
+  const latest = valid.at(-1) ?? null
+  // This buffer is private. One sort supplies p99 and both extrema.
+  const p99 = ranked(valid, 0.99)
+  const loss = count
+    ? Math.max((count - n) / count * 100, buckets ? lossSum / buckets : 0)
+    : fallbackLoss ?? 0
   return {
     latest,
-    avg: samples.length ? total / samples.length : null,
-    p99: percentile(samples, 0.99),
-    min: samples.length ? low : null,
-    max: samples.length ? high : null,
-    jitter: deltaCount ? deltaSum / deltaCount : null,
+    avg: n ? sum / n : null,
+    p99,
+    min: n ? valid[0] : null,
+    // When all readings are zero, retain the first zero’s sign as before.
+    max: n ? valid[n - 1] || valid[0] : null,
+    jitter: n > 1 ? variation / (n - 1) : null,
     loss,
-    count: points.length,
+    count,
     interval: metaInterval && metaInterval > 0 ? metaInterval : inferIntervalSec(points),
   }
 }

@@ -1,7 +1,7 @@
 import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
-import type { PingPoint, ProbeMeta, PushCheckSample } from "@/lib/fleetClient"
+import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
@@ -34,6 +34,18 @@ const ToggleChip = ({ checked, label, compactPadding = false, onChange }: {
   </label>
 )
 
+function useLatencyView(data: readonly unknown[], hours: number, fallback: number) {
+  const uid = useId()
+  const [boxRef, width] = useContainerWidth(fallback)
+  const [smooth, setSmooth] = useState(true)
+  const [connectGaps, setConnectGaps] = useState(false)
+  const [syncTs, setSyncTs] = useState<number | null>(null)
+  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null)
+  useEffect(() => { setZoomRange(null) }, [hours, data])
+  const view = { hours, syncTs, setSyncTs, zoomRange, setZoomRange }
+  return { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view }
+}
+
 export interface LatencyChartProps {
   ping: PingPoint[]; probes: Record<string, string>; loss?: Record<string, number>
   probeMeta?: Record<string, ProbeMeta>; hours: number; compact?: boolean; embedded?: boolean
@@ -41,59 +53,53 @@ export interface LatencyChartProps {
 }
 
 export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = false, embedded = false, headerExtra, onRefresh }: LatencyChartProps) {
-  const uid = useId()
-  const [boxRef, width] = useContainerWidth(compact ? 640 : 760)
-  const [smooth, setSmooth] = useState(true)
-  const [connectGaps, setConnectGaps] = useState(false)
+  const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(ping, hours, compact ? 640 : 760)
+  const { zoomRange, setZoomRange } = view
   const [hiddenIds, setHiddenIds] = useState<number[]>([])
   const [focusedId, setFocusedId] = useState<number | null>(null)
-  const [hoverTs, setHoverTs] = useState<number | null>(null)
-  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null)
-
-  useEffect(() => { setZoomRange(null) }, [hours, ping])
 
   const seriesAll = useMemo(() => {
-    const byTask = new Map<number, PingPoint[]>()
-    for (const p of ping) {
-      const bucket = byTask.get(p.task_id) ?? []
-      bucket.push(p)
-      byTask.set(p.task_id, bucket)
+    const byTask = bucketBy(ping, point => point.task_id)
+    const counts: number[] = []
+    const nextColor = (family: number) => {
+      const count = counts[family] ?? 0
+      counts[family] = count + 1
+      return count
     }
-    const tally = { ct: 0, cu: 0, cm: 0 }
-    let idx = 0
-    return [...byTask.entries()].flatMap(([id, raw]) => {
+    return Array.from(byTask, ([id, raw], index) => {
       raw.sort((a, b) => a.ts - b.ts)
       const name = probes[id] ?? `探测 ${id}`
       const meta = probeMeta?.[String(id)]
-      const ord = /电信|telecom|\bct\b|cn2/i.test(name) ? tally.ct++
-        : /联通|unicom|\bcu\b|9929/i.test(name) ? tally.cu++
-        : /移动|mobile|\bcm\b|cmi/i.test(name) ? tally.cm++ : idx
       const win = despikeWindow(raw)
       const smLat = despike(raw.map((p) => p.latency), win)
-      const smLo = despike(raw.map((p) => p.band?.[0] ?? p.latency), win)
-      const smHi = despike(raw.map((p) => p.band?.[1] ?? p.latency), win)
+      const hasBand = raw.some(point => point.band != null)
+      const smLo = hasBand ? despike(raw.map(p => p.band?.[0] ?? p.latency), win) : smLat
+      const smHi = hasBand ? despike(raw.map(p => p.band?.[1] ?? p.latency), win) : smLat
       const points = raw.map((p, i) => ({
         ts: p.ts * 1000, raw: p.latency, smooth: smLat[i], loss: p.loss ?? 0, rawBand: p.band ?? null,
         smoothBand: smLo[i] !== null && smHi[i] !== null && smLat[i] !== null
           ? ([Math.min(smLo[i]!, smHi[i]!, smLat[i]!), Math.max(smLo[i]!, smHi[i]!, smLat[i]!)] as [number, number]) : null,
       }))
-      const curIdx = idx++
-      return points.length ? [{
+      const windowLoss = loss?.[id] ?? 0
+      return {
         id, name, kind: meta?.kind ?? "", chain: meta?.chain ?? "", metaInterval: meta?.interval,
-        color: probeColor(name, curIdx, ord), windowLoss: loss?.[id] ?? 0, points,
-      }] : []
+        color: probeColor(name, index, nextColor), windowLoss, visiblePoints: points,
+        stats: computeSeriesStats(points, windowLoss, meta?.interval),
+      }
     })
   }, [ping, probes, loss, probeMeta])
 
   const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds])
   const seriesZoomed = useMemo(() => {
-    if (!zoomRange) return seriesAll.map((s) => ({ ...s, visiblePoints: s.points, stats: computeSeriesStats(s.points, s.windowLoss, s.metaInterval) }))
-    const sliced = seriesAll.map((s) => ({ s, pts: s.points.filter((p) => p.ts >= zoomRange[0] && p.ts <= zoomRange[1]) }))
-    const valid = sliced.reduce((sum, c) => sum + (hiddenSet.has(c.s.id) ? 0 : c.pts.length), 0) >= 2
-    return sliced.map(({ s, pts }) => {
-      const effective = valid ? pts : s.points
-      return { ...s, visiblePoints: effective, stats: computeSeriesStats(effective, s.windowLoss, s.metaInterval) }
-    })
+    if (!zoomRange) return seriesAll
+    const slices = seriesAll.map(s => s.visiblePoints.filter(p => p.ts >= zoomRange[0] && p.ts <= zoomRange[1]))
+    const count = slices.reduce((n, pts, i) => hiddenSet.has(seriesAll[i].id) ? n : n + pts.length, 0)
+    if (count < 2) return seriesAll
+    return seriesAll.map((s, i) => ({
+      ...s,
+      visiblePoints: slices[i],
+      stats: computeSeriesStats(slices[i], s.windowLoss, s.metaInterval),
+    }))
   }, [seriesAll, zoomRange, hiddenSet])
 
   const visible = useMemo(() => seriesZoomed.filter((s) => !hiddenSet.has(s.id)), [seriesZoomed, hiddenSet])
@@ -114,13 +120,13 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   const height = compact ? 206 : 278
   const {
     minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
-  } = useTimePlot({ rows: timeline, hours, zoomRange, setZoomRange, syncTs: hoverTs, setSyncTs: setHoverTs },
+  } = useTimePlot({ rows: timeline, ...view },
     width, height, { capture: true })
   const { dragRect, handlers } = controls()
 
+  const spotlight = visible.length === 1 ? visible[0].id : focusedId
   const yScale = useMemo(() => {
     let lo = Infinity, hi = -Infinity
-    const spotlight = visible.length === 1 ? visible[0].id : focusedId
     for (const s of visible) for (const p of s.visiblePoints) {
       const v = smooth ? p.smooth : p.raw
       if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
@@ -130,20 +136,19 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
       }
     }
     return computeMsScale(lo, hi, 100, 4, 5)
-  }, [visible, smooth, focusedId])
+  }, [visible, smooth, spotlight])
 
   const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - yScale.domainMin) / Math.max(yScale.domainMax - yScale.domainMin, 1))) * plotH
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
 
   const geos = useMemo(() => {
-    const spotlight = visible.length === 1 ? visible[0].id : focusedId
     return visible.map((s) => {
       const prepared = connectGaps ? s.visiblePoints : withGaps(s.visiblePoints)
       const geo = buildCurveAndArea(prepared, xOf, (r) => { if (!("raw" in r)) return null; const v = smooth ? r.smooth : r.raw; return v !== null ? yOf(v) : null }, baseY, smooth, connectGaps)
       const band = s.id === spotlight ? buildBand(prepared, xOf, (r) => { if (!("raw" in r)) return null; const b = smooth ? r.smoothBand : r.rawBand; return b ? [yOf(b[0]), yOf(b[1])] : null }, connectGaps) : ""
       return { ...s, geo, band, failedXs: s.visiblePoints.filter((p) => p.raw === null).map((p) => xOf(p.ts)) }
     })
-  }, [visible, smooth, connectGaps, focusedId, plotW, yScale, minTs, spanTs])
+  }, [visible, smooth, connectGaps, spotlight, plotW, yScale, minTs, spanTs])
 
   const chains = useMemo(() => {
     const seen = new Set<string>()
@@ -317,14 +322,8 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
 export interface E2EChartProps { samples: PushCheckSample[]; hours: number; name: string; color?: string }
 
 export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" }: E2EChartProps) {
-  const uid = useId()
-  const [boxRef, width] = useContainerWidth(720)
-  const [smooth, setSmooth] = useState(true)
-  const [connectGaps, setConnectGaps] = useState(false)
-  const [hoverTs, setHoverTs] = useState<number | null>(null)
-  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null)
-
-  useEffect(() => { setZoomRange(null) }, [hours, samples])
+  const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(samples, hours, 720)
+  const { zoomRange, setZoomRange } = view
 
   const allRows = useMemo(() =>
     samples.map((s) => ({ ...s, ts: s.ts > 0 && s.ts < 1e12 ? s.ts * 1000 : s.ts, val: s.ok && s.ping_ms !== null && Number.isFinite(s.ping_ms) ? s.ping_ms : null })).sort((a, b) => a.ts - b.ts),
@@ -334,7 +333,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   const height = 256
   const {
     minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
-  } = useTimePlot({ rows, hours, zoomRange, setZoomRange, syncTs: hoverTs, setSyncTs: setHoverTs }, width, height)
+  } = useTimePlot({ rows, ...view }, width, height)
   const { dragRect, handlers } = controls()
 
   const yScale = useMemo(() => {

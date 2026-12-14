@@ -1,3 +1,4 @@
+import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
 import { Cluster, Row, Stack, Toolbar } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, type LatencyMatrixResponse, type Node } from "@/lib/fleetClient"
@@ -11,20 +12,7 @@ import {
 } from "@/lib/readings"
 
 const CURRENCIES: TargetCurrency[] = ["CNY", "USD", "HKD", "EUR", "GBP", "JPY"]
-const FONT_SANS = `"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`
 type ProbeSnap = { name: string; ms: number | null; jitter?: number | null; loss: number }
-
-function traceRounded(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r)
-  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath()
-}
-
-function fitText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
-  if (ctx.measureText(text).width <= maxW) return text
-  let out = text
-  while (out.length > 1 && ctx.measureText(`${out}…`).width > maxW) out = out.slice(0, -1)
-  return `${out}…`
-}
 
 function drawPoster(
   canvas: HTMLCanvasElement, node: Node, currency: TargetCurrency, probes: ProbeSnap[],
@@ -40,9 +28,7 @@ function drawPoster(
   else ctx.clearRect(0, 0, W * scale, H * scale)
   ctx.save(); ctx.scale(scale, scale)
 
-  const txt = (s: string, x: number, y: number, font: string, color: string, maxW?: number) => {
-    ctx.font = `${font} ${FONT_SANS}`; ctx.fillStyle = color; ctx.fillText(maxW ? fitText(ctx, s, maxW) : s, x, y)
-  }
+  const txt = posterText(ctx)
   const box = (x: number, y: number, w: number, h: number, r: number, fill: string | CanvasGradient, stroke?: string, lw = 1) => {
     traceRounded(ctx, x, y, w, h, r); ctx.fillStyle = fill; ctx.fill()
     if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke() }
@@ -220,7 +206,8 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
   const copyText = async (key: string, val: string) => { try { await navigator.clipboard.writeText(val); flashCopied(key) } catch {} }
   const downloadPoster = () => {
     if (!canvasRef.current || !node) return
-    const a = document.createElement("a"); a.download = `${node.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}-card.png`; a.href = canvasRef.current.toDataURL("image/png"); a.click()
+    const filename = node.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_") + "-card.png"
+    download(canvasRef.current.toDataURL("image/png"), filename)
   }
   const copyPosterImage = () => {
     if (!canvasRef.current || typeof ClipboardItem === "undefined") return

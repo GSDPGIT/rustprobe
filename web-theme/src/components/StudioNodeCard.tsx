@@ -19,19 +19,6 @@ const ERR_RGB = "248,113,113"
 const pctText = (v: number | null) => (v !== null ? `${Math.round(v)}%` : "—")
 const clampPct = (v: number | null) => (v === null ? 0 : Math.min(100, Math.max(0, Math.round(v))))
 
-function scaleSamples(raw: { ms: number | null; ok: boolean }[], slots: number, lang = "zh-CN"): Sample[] {
-  const en = lang.startsWith("en"), ja = lang.startsWith("ja")
-  const [noData, timeout, fail] = en ? ["No data", "Timeout", "Failed"] : ja ? ["データなし", "タイムアウト", "失敗"] : ["无数据", "超时", "失败"]
-  const tail = raw.slice(-slots)
-  const padded = [...Array.from({ length: Math.max(0, slots - tail.length) }, () => ({ ms: null as number | null, ok: true })), ...tail]
-  const vals = padded.map((b) => b.ms).filter((v): v is number => v !== null && v > 0)
-  const lo = vals.length ? Math.min(...vals) : 0
-  const span = Math.max(12, (vals.length ? Math.max(...vals) : 100) - lo)
-  return padded.map((b) => b.ms === null
-    ? { pct: b.ok ? 16 : 68, ok: b.ok, tip: b.ok ? noData : timeout }
-    : { pct: Math.max(14, Math.min(98, !b.ok ? 80 : Math.round(20 + ((b.ms - lo) / span) * 76))), ok: b.ok, ms: b.ms, tip: b.ok ? `${b.ms} ms` : fail })
-}
-
 function BarSeries(p: { samples: Sample[]; rgbTop: string; rgbBot: string; glowRgb: string | null; h: number; mode: "needle" | "bold"; wPx?: number; sharp?: boolean; latColor?: boolean }) {
   const n = Math.max(1, p.samples.length)
   const needle = p.mode === "needle"
@@ -159,9 +146,10 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const r1Ms = push0 ? (push0.last_ping_ms != null ? `${push0.last_ping_ms} ms` : push0.last_status === "ok" ? (en ? "OK" : "正常") : (en ? "Timeout" : ja ? "タイムアウト" : "超时"))
     : probe0 ? (probe0.latest_ms != null && probe0.latest_ms >= 0 ? `${probe0.latest_ms} ms` : (en ? "Offline" : ja ? "オフライン" : "离线")) : "—"
   const r1Loss = push0 ? `${failLbl} ${(push0.fail_rate_1h ?? 0).toFixed(1)}%` : probe0 ? `${failLbl} ${(probe0.fail_rate ?? 0).toFixed(1)}%` : (en ? "No data" : ja ? "データなし" : "无数据")
-  const r1Bars = push0 ? scaleSamples((push0.samples ?? []).map((s) => ({ ms: s.ping_ms ?? null, ok: s.ok })), n1, lang)
-    : probe0 ? scaleSamples((probe0.bars ?? []).map((b) => ({ ms: b.ms, ok: b.ok })), n1, lang)
-    : Array.from({ length: n1 }, () => ({ pct: 18, ok: true, tip: en ? "No data" : ja ? "データなし" : "无数据" }))
+  const primary = push0
+    ? push0.samples?.slice(-n1).map(s => ({ ms: s.ping_ms ?? null, ok: s.ok }))
+    : probe0?.bars
+  const r1Bars = r1On ? normalizeLatencySamples(primary ?? [], n1, lang, "local") : []
 
   const phOn = probePlaceholder?.probe_placeholder_enabled ?? true
   const phTitle = en ? "OpenAI API" : (probePlaceholder?.probe_placeholder_title?.trim() || "OpenAI 响应")
@@ -175,7 +163,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const r2Right = r2Bound ? `${failLbl} ${r2Fail.toFixed(1)}%` : phLabel
   const r2RightHex = r2Bound && r2Fail >= 20 ? (skin.dark ? "#fbbf24" : "#d97706") : skin.okHex
   const n2 = Math.max(12, Math.min(36, probeStripBars))
-  const r2Bars = probe1 ? normalizeLatencySamples((probe1.bars ?? []).map((b) => ({ ms: b.ms, ok: b.ok })), n2, lang) : Array.from({ length: n2 }, (_, i) => ({ pct: 22 + (i % 3) * 8, ok: true, tip: phLabel }))
+  const r2Bars = probe1 ? normalizeLatencySamples(probe1.bars ?? [], n2, lang) : Array.from({ length: n2 }, (_, i) => ({ pct: 22 + (i % 3) * 8, ok: true, tip: phLabel }))
   const r2Lat = r2Bound ? latencyGradientFor(probe1!.latest_ms, r2Ok, skin.barTopRgb, skin.barBotRgb, ERR_RGB, skin.dark) : null
   const r2Rgb = r2Lat ? r2Lat.topRgb : phTone.rgb, r2Hex = r2Lat ? r2Lat.hex : phTone.hex
   const slaVal = node.sla_30d ?? null

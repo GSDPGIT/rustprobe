@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 
-import { bytes as formatBytes, duration } from "../../../web-shared/units.ts"
+import { bytes as formatBytes, cachedIntl, duration } from "../../../web-shared/units.ts"
 export { FOREVER, money, pair } from "../../../web-shared/units.ts"
 
 const DAY_MS = 86_400_000
@@ -111,20 +111,23 @@ export function applyRatesPayload(raw: unknown): RatesMeta {
   const table = (body.rates && typeof body.rates === "object" ? body.rates : body) as Record<string, unknown>
   const baseCode = typeof body.base === "string" ? body.base.toUpperCase() : ""
 
-  const parsed: Record<string, number> = {}
-  for (const [k, v] of Object.entries(table)) {
-    const iso = k.toUpperCase()
-    const num = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN
-    if (/^[A-Z]{3}$/.test(iso) && Number.isFinite(num) && num > 0) parsed[iso] = num
+  const quotes = new Map<string, number>()
+  for (const [key, value] of Object.entries(table)) {
+    const code = key.toUpperCase()
+    if (!/^[A-Z]{3}$/.test(code) || (typeof value !== "string" && typeof value !== "number")) continue
+    const rate = Number(value)
+    if (Number.isFinite(rate) && rate > 0) quotes.set(code, rate)
   }
-  if (!Object.keys(parsed).length) return currentRates
+  if (!quotes.size) return currentRates
 
-  const perUsd = baseCode === "USD" && parsed.CNY > 1
-  const perCny = baseCode === "CNY" && parsed.USD < 1
-  if (perUsd) FX_TO_CNY.USD = parsed.CNY
-  for (const [iso, rate] of Object.entries(parsed)) {
-    if (iso !== "CNY" && iso !== "RMB") {
-      FX_TO_CNY[iso] = perUsd ? parsed.CNY / rate : perCny ? 1 / rate : rate
+  // A quote table can be either already normalized or units per base.
+  const usd = quotes.get("CNY") ?? 0
+  const perDollar = baseCode === "USD" && usd > 1
+  const perYuan = baseCode === "CNY" && (quotes.get("USD") ?? 1) < 1
+  if (perDollar) FX_TO_CNY.USD = usd
+  for (const [code, price] of quotes) {
+    if (code !== "CNY" && code !== "RMB") {
+      FX_TO_CNY[code] = perDollar ? usd / price : perYuan ? 1 / price : price
     }
   }
   FX_TO_CNY.CNY = FX_TO_CNY.RMB = 1
@@ -156,70 +159,73 @@ export function convertCurrency(amount: number, from: string, to: string): numbe
 }
 
 const CYCLE_LEN: Record<string, number> = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12, biennial: 24, triennial: 36 }
-const CYCLE_FULL_ZH: Record<number, string> = { 1: "月付", 3: "季付", 6: "半年付", 12: "年付" }
-const CYCLE_TINY_ZH: Record<number, string> = { 1: "月", 3: "季", 6: "半年", 12: "年" }
+const PERIODS: Record<number, { days: number; unit: string }> = {
+  1: { days: 30, unit: "月" },
+  3: { days: 91, unit: "季" },
+  6: { days: 182.5, unit: "半年" },
+  12: { days: 365, unit: "年" },
+}
 
 export function cycleMonths(plan: string): number | null {
-  if (!plan || plan === "once") return null
-  const len = CYCLE_LEN[plan] ?? Number(/^(\d+)m$/.exec(plan)?.[1])
-  return len > 0 ? len : null
+  const months = CYCLE_LEN[plan] ?? Number(/^(\d+)m$/.exec(plan)?.[1])
+  return months > 0 ? months : null
 }
+
+const periodDays = (months: number) =>
+  PERIODS[months]?.days ?? (months % 12 === 0 ? months / 12 * 365 : months * 30.4375)
 
 export function cycleDays(plan: string): number | null {
-  const m = cycleMonths(plan)
-  if (!m) return null
-  if (m === 1) return 30
-  if (m === 3) return 91
-  if (m === 6) return 182.5
-  return m % 12 === 0 ? (m / 12) * 365 : m * 30.4375
+  const months = cycleMonths(plan)
+  return months ? periodDays(months) : null
 }
 
-export function cycle(plan: string): string {
-  if (plan === "once") return "一次性"
-  const m = cycleMonths(plan)
-  return !m ? plan : (CYCLE_FULL_ZH[m] ?? (m % 12 ? `${m} 个月付` : `${m / 12} 年付`))
+function cycleText(plan: string, compact: boolean) {
+  if (plan === "once") return compact ? "买断" : "一次性"
+  const months = cycleMonths(plan)
+  if (!months) return plan
+  const unit = PERIODS[months]?.unit
+  if (unit) return compact ? unit : unit + "付"
+  const years = months % 12 === 0
+  const count = years ? months / 12 : months
+  return compact ? count + (years ? "年" : "月") : count + (years ? " 年付" : " 个月付")
 }
 
-export function cycleShort(plan: string): string {
-  if (plan === "once") return "买断"
-  const m = cycleMonths(plan)
-  return !m ? plan : (CYCLE_TINY_ZH[m] ?? (m % 12 ? `${m}月` : `${m / 12}年`))
+export const cycle = (plan: string) => cycleText(plan, false)
+export const cycleShort = (plan: string) => cycleText(plan, true)
+
+type Price = Pick<Node, "price" | "currency" | "billing_cycle">
+type Bill = Price & Pick<Node, "expires_at" | "expires_in">
+
+function balance(node: Price, target: TargetCurrency, months: number | null, left: number | null) {
+  if (!months || left === null) return null
+  const fraction = left / periodDays(months)
+  return left <= 0 ? 0 : convertCurrency(node.price * fraction, node.currency, target)
 }
 
-export function remainingValue(
-  node: Pick<Node, "price" | "currency" | "billing_cycle" | "expires_at" | "expires_in">,
-  targetCurrency: TargetCurrency = "CNY",
-): number | null {
-  if (!node.price || node.price <= 0) return null
-  const spanDays = cycleDays(node.billing_cycle)
-  const left = expiresIn(node)
-  if (!spanDays || left === null) return null
-  return left <= 0 ? 0 : convertCurrency(node.price * (left / spanDays), node.currency, targetCurrency)
-}
+const paidPeriod = (node: Price) => node.price > 0 ? cycleMonths(node.billing_cycle) : null
+const perMonth = (node: Price, target: TargetCurrency, months: number | null) =>
+  months ? convertCurrency(node.price / months, node.currency, target) : 0
 
-export function monthlyCost(
-  node: Pick<Node, "price" | "currency" | "billing_cycle">,
-  targetCurrency: TargetCurrency = "CNY",
-): number {
-  const m = node.price > 0 ? cycleMonths(node.billing_cycle) : null
-  return m ? convertCurrency(node.price / m, node.currency, targetCurrency) : 0
-}
+export const remainingValue = (node: Bill, target: TargetCurrency = "CNY") =>
+  balance(node, target, paidPeriod(node), expiresIn(node))
 
-export function fleetBilling(nodes: Node[], targetCurrency: TargetCurrency = "CNY") {
-  let monthly = 0
-  let remaining = 0
-  let paidCount = 0
-  let expiringSoon = 0
-  for (const n of nodes) {
-    if (n.price > 0) paidCount++
-    monthly += monthlyCost(n, targetCurrency)
-    const rem = remainingValue(n, targetCurrency)
-    if (rem !== null) remaining += rem
-    const left = expiresIn(n)
-    if (left !== null && left <= 7) expiringSoon++
+export const monthlyCost = (node: Price, target: TargetCurrency = "CNY") =>
+  perMonth(node, target, paidPeriod(node))
+
+export function fleetBilling(nodes: Node[], target: TargetCurrency = "CNY") {
+  const totals = { monthly: 0, annual: 0, daily: 0, remaining: 0, paidCount: 0, expiringSoon: 0 }
+  for (const node of nodes) {
+    const left = expiresIn(node)
+    if (left !== null && left <= 7) totals.expiringSoon++
+    if (!(node.price > 0)) continue
+    totals.paidCount++
+    const months = cycleMonths(node.billing_cycle)
+    totals.monthly += perMonth(node, target, months)
+    totals.remaining += balance(node, target, months, left) ?? 0
   }
-  const annual = monthly * 12
-  return { monthly, annual, daily: annual / 365, remaining, paidCount, expiringSoon }
+  totals.annual = totals.monthly * 12
+  totals.daily = totals.annual / 365
+  return totals
 }
 
 export const osName = (raw: string): string =>
@@ -278,7 +284,7 @@ const ZH_REGIONS: Record<string, string> = {
   BR: "巴西", AE: "阿联酋", ZA: "南非",
 }
 
-const intlRegionCache = new Map<string, Intl.DisplayNames | null>()
+const regionNames = cachedIntl(lang => new Intl.DisplayNames([lang], { type: "region" }))
 
 export function normalizeRegionCode(code?: string | null): string {
   const up = (code ?? "").trim().toUpperCase()
@@ -290,18 +296,11 @@ export function countryDisplayName(code?: string | null, lang = "zh-CN"): string
   if (!iso) return lang.startsWith("en") ? "Other" : lang.startsWith("ja") ? "その他" : "未知地区"
   if (lang.startsWith("zh") && ZH_REGIONS[iso]) return ZH_REGIONS[iso]
   if (/^[A-Z]{2}$/.test(iso)) {
-    if (!intlRegionCache.has(lang)) {
-      try {
-        intlRegionCache.set(lang, typeof Intl?.DisplayNames === "function" ? new Intl.DisplayNames([lang], { type: "region" }) : null)
-      } catch {
-        intlRegionCache.set(lang, null)
-      }
-    }
     try {
-      const name = intlRegionCache.get(lang)?.of(iso)
+      const name = regionNames(lang)?.of(iso)
       if (name && name !== iso) return name
     } catch {
-      // Fall back to static map or ISO code.
+      // Some runtimes reject unrecognized regions.
     }
   }
   return lang.startsWith("zh") ? (ZH_REGIONS[iso] ?? iso) : iso

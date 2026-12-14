@@ -103,6 +103,22 @@ export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
   return [...seen]
 }
 
+// Intersect the response with the page's node list, preserving both node
+// and task order. Sparse matrices need no per-column scan of every node.
+export function matrixScope(nodes: readonly Node[], data?: LatencyMatrixResponse | null) {
+  const cellMap = new Map((data?.nodes ?? []).map(row => [row.node_id, row.cells]))
+  const missing = new Set(data?.tasks?.map(task => String(task.id)))
+  const tracked = nodes.filter(node => {
+    const cells = cellMap.get(node.id)
+    if (!cells) return false
+    const keys = Object.keys(cells)
+    if (missing.size) for (const key of keys) if (cells[key]) missing.delete(key)
+    return keys.length > 0
+  })
+  const tasks = data?.tasks?.filter(task => !missing.has(String(task.id))) ?? []
+  return { cellMap, tracked, tasks }
+}
+
 /** Group a fresh result without repeatedly copying large buckets. Null keys opt out. */
 export function bucketBy<T, K>(items: readonly T[], keyOf: (item: T) => K | null): Map<K, T[]> {
   const buckets = new Map<K, T[]>()

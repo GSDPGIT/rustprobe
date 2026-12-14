@@ -1,8 +1,9 @@
+import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
 import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
-import { api, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
+import { api, bucketBy, matrixScope, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
 import { buildDemoLatencyMatrix, isDemoShowcaseHost } from "@/lib/demoPreviewNodes"
 import { CountryFlag } from "@/components/NodeSignals"
 import { IconDownload, IconLock, IconRefresh } from "@/components/Glyphs"
@@ -70,20 +71,6 @@ export function sortMatrixNodes<T extends { id: number }>(
     .map(({ node }) => node)
 }
 
-function rrect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  const rad = Math.min(r, w / 2, h / 2)
-  ctx.beginPath(); ctx.moveTo(x + rad, y)
-  ctx.arcTo(x + w, y, x + w, y + h, rad); ctx.arcTo(x + w, y + h, x, y + h, rad); ctx.arcTo(x, y + h, x, y, rad); ctx.arcTo(x, y, x + w, y, rad)
-  ctx.closePath()
-}
-
-function ellipsize(ctx: CanvasRenderingContext2D, s: string, maxW: number): string {
-  if (ctx.measureText(s).width <= maxW) return s
-  let n = s.length
-  while (n > 1 && ctx.measureText(`${s.slice(0, n)}…`).width > maxW) n--
-  return `${s.slice(0, n)}…`
-}
-
 function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly LatencyMatrixResponse["tasks"][number][]; cellMap: ReadonlyMap<number, Record<string, MatrixCell>>; taskIds: readonly number[]; hoursLabel: string; carrierLabel: string; fleetAvgScore: number | null }) {
   if (typeof document === "undefined") return
   const root = document.documentElement
@@ -108,7 +95,7 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
   const mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
   const cW = W - pad * 2, cH = H - pad * 2, tTop = pad + hdH
   ctx.fillStyle = p.bg; ctx.fillRect(0, 0, W, H)
-  rrect(ctx, pad, pad, cW, cH, 14); ctx.fillStyle = p.card; ctx.fill(); ctx.strokeStyle = p.bd; ctx.lineWidth = 1; ctx.stroke()
+  traceRounded(ctx, pad, pad, cW, cH, Math.min(14, cW / 2, cH / 2)); ctx.fillStyle = p.card; ctx.fill(); ctx.strokeStyle = p.bd; ctx.lineWidth = 1; ctx.stroke()
 
   ctx.textBaseline = "middle"; ctx.textAlign = "left"; ctx.fillStyle = p.fg; ctx.font = `700 17px ${sans}`
   ctx.fillText("三网延迟与节点健康评分对比图", pad + 20, pad + 26)
@@ -124,14 +111,14 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
   ctx.textAlign = "center"; ctx.fillText("健康分", xH + hW / 2, tTop + thH / 2); ctx.fillText("综合均值", xA + aW / 2, tTop + thH / 2)
   cols.forEach((t, i) => {
     const cx = xT + i * tW + tW / 2
-    ctx.fillStyle = p.fg; ctx.font = `600 11.5px ${sans}`; ctx.fillText(ellipsize(ctx, String(t.name ?? ""), tW - 14), cx, tTop + 15)
+    ctx.fillStyle = p.fg; ctx.font = `600 11.5px ${sans}`; ctx.fillText(fitText(ctx, String(t.name ?? ""), tW - 14), cx, tTop + 15)
     ctx.fillStyle = p.mut; ctx.font = `500 10px ${mono}`; ctx.fillText(String(t.kind ?? "tcp").toUpperCase(), cx, tTop + 30)
   })
 
   const cPal = (c?: MatrixCell) => (!c || c.latest === null || c.latest < 0 || c.loss >= 100 || c.latest >= 220 || c.loss >= 10) ? p.r : (c.latest >= 120 || c.loss >= 3) ? p.a : c.latest >= 50 ? p.c : p.g
   const sPal = (s: number) => (s >= 85 ? p.g : s >= 65 ? p.c : s >= 45 ? p.a : p.r)
   const pill = (x: number, y: number, w: number, h: number, [bg, fg]: string[], txt: string, bold = false) => {
-    rrect(ctx, x, y, w, h, 6); ctx.fillStyle = bg; ctx.fill(); ctx.fillStyle = fg; ctx.font = `${bold ? 700 : 600} 11px ${mono}`; ctx.textAlign = "center"; ctx.fillText(txt, x + w / 2, y + h / 2 + 0.5)
+    traceRounded(ctx, x, y, w, h, Math.min(6, w / 2, h / 2)); ctx.fillStyle = bg; ctx.fill(); ctx.fillStyle = fg; ctx.font = `${bold ? 700 : 600} 11px ${mono}`; ctx.textAlign = "center"; ctx.fillText(txt, x + w / 2, y + h / 2 + 0.5)
   }
 
   opts.nodes.forEach((node, ri) => {
@@ -145,7 +132,7 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
     ctx.beginPath(); ctx.arc(pad + 18, ry + rH / 2, 3.5, 0, 6.2832); ctx.fillStyle = node.online ? p.g[1] : p.r[1]; ctx.fill()
     const cc = (node.country ?? "").trim().toUpperCase()
     ctx.fillStyle = p.fg; ctx.font = `600 12px ${sans}`; ctx.textAlign = "left"
-    ctx.fillText(ellipsize(ctx, cc ? `[${cc}] ${node.name}` : String(node.name ?? ""), nW - 34), pad + 28, ry + rH / 2 + 0.5)
+    ctx.fillText(fitText(ctx, cc ? `[${cc}] ${node.name}` : String(node.name ?? ""), nW - 34), pad + 28, ry + rH / 2 + 0.5)
 
     if (h) pill(xH + 12, ry + 7, hW - 24, rH - 14, sPal(h.score), `${h.score}`, true)
     else { ctx.fillStyle = p.mut; ctx.textAlign = "center"; ctx.fillText("—", xH + hW / 2, ry + rH / 2) }
@@ -169,9 +156,11 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
   ctx.textAlign = "right"; ctx.fillText("健康分 0-100 综合评估延迟 / 抖动 / 丢包率", pad + cW - 20, fy)
 
   const fname = `rustprobe-matrix-${opts.hoursLabel.replace(/\s+/g, "")}.png`
-  const dl = (u: string, rev: boolean) => { const a = document.createElement("a"); a.href = u; a.download = fname; a.click(); if (rev) setTimeout(() => URL.revokeObjectURL(u), 5000) }
-  if (typeof cvs.toBlob === "function") cvs.toBlob((b) => (b ? dl(URL.createObjectURL(b), true) : (() => { try { dl(cvs.toDataURL("image/png"), false) } catch {} })()), "image/png")
-  else { try { dl(cvs.toDataURL("image/png"), false) } catch {} }
+  const fallback = () => {
+    try { download(cvs.toDataURL("image/png"), fname) } catch {}
+  }
+  if (typeof cvs.toBlob !== "function") return fallback()
+  cvs.toBlob(blob => blob ? download(URL.createObjectURL(blob), fname, 5000) : fallback(), "image/png")
 }
 
 export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; onOpen: (id: number) => void; onWarmDetail: () => void }) {
@@ -207,18 +196,14 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
     return () => { seqRef.current++; clearInterval(iv) }
   }, [hours, load])
 
-  const cellMap = useMemo(() => new Map((data?.nodes ?? []).map((r) => [r.node_id, r.cells])), [data])
-  const allTracked = useMemo(() => nodes.filter((n) => Object.keys(cellMap.get(n.id) ?? {}).length > 0), [nodes, cellMap])
-  const allTasks = useMemo(() => (!data?.tasks.length || !allTracked.length) ? [] : data.tasks.filter((t) => allTracked.some((n) => Boolean(cellMap.get(n.id)?.[String(t.id)]))), [data, allTracked, cellMap])
-
-  const counts = useMemo(() => {
-    const c: Record<MatrixCarrierCategory, number> = { all: allTasks.length, ct: 0, cu: 0, cm: 0, ai: 0, other: 0 }
-    for (const t of allTasks) c[classifyMatrixTask(t)]++
-    return c
+  const { cellMap, tracked: allTracked, tasks: allTasks } = useMemo(() => matrixScope(nodes, data), [nodes, data])
+  const families = useMemo(() => {
+    const groups = bucketBy(allTasks, (task): MatrixCarrierCategory => classifyMatrixTask(task))
+    groups.set("all", allTasks)
+    return groups
   }, [allTasks])
-
-  const activeCarrier: MatrixCarrierCategory = carrier === "all" || counts[carrier] > 0 ? carrier : "all"
-  const tasks = useMemo(() => (activeCarrier === "all" ? allTasks : allTasks.filter((t) => classifyMatrixTask(t) === activeCarrier)), [allTasks, activeCarrier])
+  const activeCarrier = families.has(carrier) ? carrier : "all"
+  const tasks = families.get(activeCarrier) ?? allTasks
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks])
   const { readings, overview } = useMemo(
     () => matrixReport(allTracked, cellMap, taskIds), [allTracked, cellMap, taskIds],
@@ -289,9 +274,9 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
         <div className="surface flex flex-col gap-2.5 px-4 py-2.5 text-xs">
           <Toolbar>
             <Cluster gap={1.5} role="group" aria-label="线路运营商筛选">
-              {CARRIERS.filter((c) => c.key === "all" || counts[c.key] > 0).map((c) => {
+              {CARRIERS.filter(c => families.has(c.key)).map((c) => {
                 const on = activeCarrier === c.key
-                return <button key={c.key} type="button" aria-pressed={on} onClick={() => setCarrier(c.key)} className={cn("inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors", on ? "bg-primary text-primary-foreground shadow-2xs" : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground")}><span>{c.label}</span><span className={cn("tnum text-[10.5px]", on ? "opacity-85" : "opacity-65")}>{counts[c.key]}</span></button>
+                return <button key={c.key} type="button" aria-pressed={on} onClick={() => setCarrier(c.key)} className={cn("inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors", on ? "bg-primary text-primary-foreground shadow-2xs" : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground")}><span>{c.label}</span><span className={cn("tnum text-[10.5px]", on ? "opacity-85" : "opacity-65")}>{families.get(c.key)?.length}</span></button>
               })}
             </Cluster>
             {overview.fleetAvgScore !== null && (

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { viewportObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
 
 export type Density = "compact" | "standard" | "comfortable"
@@ -7,52 +8,16 @@ export function densityOf(value: string): Density {
   return value === "compact" || value === "comfortable" ? value : "standard"
 }
 
-// One observer for the entire dashboard, including regional sub-grids.
-type Listener = (entry: IntersectionObserverEntry) => void
-const listeners = new Map<Element, Listener>()
-let viewport: IntersectionObserver | undefined
+const observe = viewportObserver(320)
 
-function observe(element: Element, receive: Listener) {
-  viewport ??= new IntersectionObserver(entries => {
-    for (const entry of entries) listeners.get(entry.target)?.(entry)
-  }, { rootMargin: "320px 0px" })
-  listeners.set(element, receive)
-  viewport.observe(element)
-  return () => {
-    listeners.delete(element)
-    viewport?.unobserve(element)
-    if (!listeners.size) {
-      viewport?.disconnect()
-      viewport = undefined
-    }
-  }
-}
-
-// A browser find or print needs the complete document, not just the visible cards.
 export function useCardWindow(count: number) {
   const large = count > 36 && typeof IntersectionObserver !== "undefined"
-  const [finding, setFinding] = useState(false)
-  const [printing, setPrinting] = useState(false)
+  const [full, setFull] = useState(false)
   useEffect(() => {
-    if (!large) return
-    const key = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") setFinding(true)
-      if (event.key === "Escape") setFinding(false)
-    }
-    const before = () => setPrinting(true)
-    const after = () => setPrinting(false)
-    window.addEventListener("keydown", key)
-    window.addEventListener("beforeprint", before)
-    window.addEventListener("afterprint", after)
-    return () => {
-      window.removeEventListener("keydown", key)
-      window.removeEventListener("beforeprint", before)
-      window.removeEventListener("afterprint", after)
-      setPrinting(false)
-      setFinding(false)
-    }
+    if (large) return watchFullDocument(setFull)
+    setFull(false)
   }, [large])
-  return large && !finding && !printing
+  return large && !full
 }
 
 type CardProps = Parameters<typeof StudioNodeCard>[0] & {

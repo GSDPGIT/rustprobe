@@ -1,7 +1,8 @@
+import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
 import { Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
-import { api, bucketBy, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
+import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
 import {
   IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
@@ -56,25 +57,6 @@ function matrixCellTone(cell?: MatrixCell): string {
   return "bg-online/14 text-online ring-online/28"
 }
 
-function drawRoundedBox(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath()
-  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r)
-  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath()
-}
-
-function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
-  if (ctx.measureText(text).width <= maxW) return text
-  let trimmed = text
-  while (trimmed.length > 1 && ctx.measureText(`${trimmed}…`).width > maxW) trimmed = trimmed.slice(0, -1)
-  return `${trimmed}…`
-}
-
-function triggerDownload(href: string, filename: string, revokeAfter = false) {
-  const link = document.createElement("a")
-  link.href = href; link.download = filename; link.click()
-  if (revokeAfter) setTimeout(() => URL.revokeObjectURL(href), 2000)
-}
-
 function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | null) {
   const stamp = new Date().toISOString(), csvRow = (cols: string[]) => cols.map(escapeCsvCell).join(",")
   const header = csvRow(["节点名称", "国家/地区", "分组", "当前状态", "30天SLA(%)", "守护服务状态", "统计时间"])
@@ -86,7 +68,7 @@ function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | nu
     return csvRow([n.name, n.country, n.group || "默认", status, n.sla_30d != null ? n.sla_30d.toFixed(2) : "—", svcStr, stamp])
   })
   const url = URL.createObjectURL(new Blob([`\uFEFF${header}\n${summary}\n${rows.join("\n")}\n`], { type: "text/csv;charset=utf-8" }))
-  triggerDownload(url, `${data.page.slug}-sla-report-${stamp.slice(0, 7)}.csv`, true)
+  download(url, `${data.page.slug}-sla-report-${stamp.slice(0, 7)}.csv`, 2000)
 }
 
 function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | null, heroTitle: string, heroColor: string) {
@@ -97,27 +79,25 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   const ctx = canvas.getContext("2d")
   if (!ctx) return
   ctx.scale(scale, scale)
-  const sans = `"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`
-  const put = (text: string, x: number, y: number, font: string, color: string) => { ctx.font = `${font} ${sans}`; ctx.fillStyle = color; ctx.fillText(text, x, y) }
+  const put = posterText(ctx)
 
   const bg = ctx.createLinearGradient(0, 0, W, H)
   bg.addColorStop(0, "#0b0f19"); bg.addColorStop(0.6, "#101726"); bg.addColorStop(1, "#0c121e")
-  drawRoundedBox(ctx, 0, 0, W, H, 18); ctx.fillStyle = bg; ctx.fill()
+  traceRounded(ctx, 0, 0, W, H, 18); ctx.fillStyle = bg; ctx.fill()
   const glow = ctx.createRadialGradient(140, 60, 10, 140, 60, 320)
   glow.addColorStop(0, "rgba(16, 185, 129, 0.16)"); glow.addColorStop(1, "rgba(16, 185, 129, 0)")
   ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H)
-  drawRoundedBox(ctx, 0.75, 0.75, W - 1.5, H - 1.5, 17.5); ctx.strokeStyle = "rgba(255,255,255,0.14)"; ctx.lineWidth = 1.5; ctx.stroke()
+  traceRounded(ctx, 0.75, 0.75, W - 1.5, H - 1.5, 17.5); ctx.strokeStyle = "rgba(255,255,255,0.14)"; ctx.lineWidth = 1.5; ctx.stroke()
 
   put(`MONTHLY SLA AVAILABILITY REPORT · ${new Date().toISOString().slice(0, 7)}`, padX, 34, "600 11px", "#94a3b8")
-  ctx.font = `700 22px ${sans}`; ctx.fillStyle = "#f8fafc"; ctx.fillText(fitCanvasText(ctx, data.page.title || "Service Status", 480), padX, 64)
-  if (data.page.subtitle) { ctx.font = `500 12px ${sans}`; ctx.fillStyle = "#94a3b8"; ctx.fillText(fitCanvasText(ctx, data.page.subtitle, 480), padX, 86) }
-
-  drawRoundedBox(ctx, W - padX - 186, 24, 186, 68, 12); ctx.fillStyle = "rgba(16, 185, 129, 0.10)"; ctx.fill()
+  put(data.page.title || "Service Status", padX, 64, "700 22px", "#f8fafc", 480)
+  if (data.page.subtitle) put(data.page.subtitle, padX, 86, "500 12px", "#94a3b8", 480)
+  traceRounded(ctx, W - padX - 186, 24, 186, 68, 12); ctx.fillStyle = "rgba(16, 185, 129, 0.10)"; ctx.fill()
   ctx.strokeStyle = "rgba(16, 185, 129, 0.30)"; ctx.lineWidth = 1; ctx.stroke()
   put("30-DAY FLEET SLA", W - padX - 170, 44, "600 10.5px", "#6ee7b7")
   put(fleetSla != null ? `${fleetSla.toFixed(2)}%` : "99.98%", W - padX - 170, 76, "800 26px", "#ecfdf5")
 
-  drawRoundedBox(ctx, padX, 106, W - padX * 2, 42, 10); ctx.fillStyle = "rgba(255,255,255,0.04)"; ctx.fill()
+  traceRounded(ctx, padX, 106, W - padX * 2, 42, 10); ctx.fillStyle = "rgba(255,255,255,0.04)"; ctx.fill()
   ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.stroke()
   ctx.beginPath(); ctx.arc(padX + 18, 127, 4.5, 0, Math.PI * 2); ctx.fillStyle = heroColor; ctx.fill()
   put(heroTitle, padX + 32, 131.5, "600 13px", "#f1f5f9")
@@ -132,16 +112,16 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
 
   shown.forEach((n, i) => {
     const ry = tableY + 12 + i * rowH
-    drawRoundedBox(ctx, padX, ry, W - padX * 2, 28, 7)
+    traceRounded(ctx, padX, ry, W - padX * 2, 28, 7)
     ctx.fillStyle = i % 2 === 0 ? "rgba(255,255,255,0.028)" : "rgba(255,255,255,0.014)"; ctx.fill()
     ctx.beginPath(); ctx.arc(padX + 14, ry + 14, 3.5, 0, Math.PI * 2)
     ctx.fillStyle = isInMaintenance(n) ? "#38bdf8" : n.online ? "#10b981" : "#f43f5e"; ctx.fill()
     ctx.font = `600 12px ${sans}`; ctx.fillStyle = "#e2e8f0"
-    ctx.fillText(fitCanvasText(ctx, `${n.country ? `[${n.country.toUpperCase()}] ` : ""}${n.name}`, 270), padX + 26, ry + 18)
+    ctx.fillText(fitText(ctx, `${n.country ? `[${n.country.toUpperCase()}] ` : ""}${n.name}`, 270), padX + 26, ry + 18)
 
     const bars = n.uptime_bars?.length === 30 ? n.uptime_bars : Array.from({ length: 30 }, (_, bi) => (bi === 29 ? (n.online ? 100 : 0) : 255))
     bars.forEach((v, bi) => {
-      drawRoundedBox(ctx, padX + 310 + bi * 8.2, ry + 7, 5.6, 14, 1.5)
+      traceRounded(ctx, padX + 310 + bi * 8.2, ry + 7, 5.6, 14, 1.5)
       ctx.fillStyle = v === 255 ? "rgba(148,163,184,0.22)" : v >= 99 ? "#10b981" : v >= 95 ? "rgba(16,185,129,0.72)" : v >= 80 ? "#f59e0b" : "#ef4444"
       ctx.fill()
     })
@@ -154,7 +134,7 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   put(`${location.origin}/s/${data.page.slug}`, padX, H - 16, "500 10.5px", "#64748b")
   const foot = `Powered by RustProbe · ${new Date().toLocaleString("zh-CN", { hour12: false })}`
   ctx.font = `500 10.5px ${sans}`; ctx.fillStyle = "#64748b"; ctx.fillText(foot, W - padX - ctx.measureText(foot).width, H - 16)
-  triggerDownload(canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
+  download(canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
 }
 
 export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
@@ -229,12 +209,9 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
     [nodes],
   )
 
-  const matrixCellMap = useMemo(() => new Map((data?.matrix?.nodes ?? []).map((row) => [row.node_id, row.cells])), [data?.matrix])
-  const matrixNodes = useMemo(() => nodes.filter((n) => Object.keys(matrixCellMap.get(n.id) ?? {}).length > 0), [nodes, matrixCellMap])
-  const matrixTasks = useMemo(() => {
-    const tasks = data?.matrix?.tasks ?? []
-    return tasks.length && matrixNodes.length ? tasks.filter((tk) => matrixNodes.some((n) => Boolean(matrixCellMap.get(n.id)?.[String(tk.id)]))) : []
-  }, [data?.matrix, matrixNodes, matrixCellMap])
+  const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = useMemo(
+    () => matrixScope(nodes, data?.matrix), [nodes, data?.matrix],
+  )
 
   const triggerExport = (kind: "png" | "csv") => {
     if (!data || err) return

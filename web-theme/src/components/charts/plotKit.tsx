@@ -21,9 +21,12 @@ const CARRIER_PALETTES: readonly [RegExp, readonly string[]][] = [
   ]],
 ]
 
-export function probeColor(name: string, index: number, carrierOrdinal = index): string {
-  const matched = CARRIER_PALETTES.find(([pattern]) => pattern.test(name))
-  return matched ? matched[1][carrierOrdinal % matched[1].length] : PROBE_PALETTE[index % PROBE_PALETTE.length]
+export function probeColor(name: string, index: number, ordinal: number | ((family: number) => number) = index): string {
+  const family = CARRIER_PALETTES.findIndex(([pattern]) => pattern.test(name))
+  if (family < 0) return PROBE_PALETTE[index % PROBE_PALETTE.length]
+  const colors = CARRIER_PALETTES[family][1]
+  const position = typeof ordinal === "number" ? ordinal : ordinal(family)
+  return colors[position % colors.length]
 }
 
 const FMT_BASE: Intl.DateTimeFormatOptions = { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }
@@ -52,18 +55,20 @@ export function useContainerWidth(fallback = 520) {
 }
 
 export function findNearest<T extends { ts: number }>(rows: T[], target: number): T | null {
-  const count = rows.length
-  if (!count) return null
-  let lo = 0, hi = count - 1
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (rows[mid].ts < target) lo = mid + 1
-    else hi = mid
+  if (!rows.length) return null
+  // Lower bound, preferring the newer point for exact midpoint ties.
+  let start = 0
+  let end = rows.length
+  while (start < end) {
+    const pivot = (start + end) >>> 1
+    if (rows[pivot].ts < target) start = pivot + 1
+    else end = pivot
   }
-  const right = rows[lo], left = lo > 0 ? rows[lo - 1] : right
-  const closest = Math.abs(right.ts - target) <= Math.abs(left.ts - target) ? right : left
-  const tolerance = Math.max(rows[count - 1].ts - rows[0].ts, 60_000) * 0.08
-  return Math.abs(closest.ts - target) <= tolerance ? closest : null
+  const before = rows[start - 1]
+  const after = rows[start]
+  const nearest = !after || (before && target - before.ts < after.ts - target) ? before : after
+  const range = rows[rows.length - 1].ts - rows[0].ts
+  return Math.abs(nearest.ts - target) <= Math.max(range, 60_000) * 0.08 ? nearest : null
 }
 
 type XY = { x: number; y: number }
@@ -75,33 +80,40 @@ function monotoneCurve(pts: XY[], smooth: boolean): string {
   if (n === 1) return `M${xyStr(pts[0])}`
   if (!smooth || n === 2) return pts.reduce((acc, pt, idx) => `${acc}${idx ? "L" : "M"}${xyStr(pt)}`, "")
 
-  const span = new Float64Array(n - 1), slope = new Float64Array(n - 1)
-  for (let i = 0; i < n - 1; i++) {
-    span[i] = pts[i + 1].x - pts[i].x
-    slope[i] = span[i] > 1e-6 ? (pts[i + 1].y - pts[i].y) / span[i] : 0
-  }
+  // Adjacent secants suffice to compute each tangent. Keep just the
+  // tangents: limiting an interval can still change both its endpoints.
   const tang = new Float64Array(n)
-  tang[0] = slope[0]
-  tang[n - 1] = slope[n - 2]
-  for (let i = 1; i < n - 1; i++) {
-    if (slope[i - 1] * slope[i] > 0) {
-      const w0 = 2 * span[i] + span[i - 1], w1 = span[i] + 2 * span[i - 1]
-      tang[i] = (w0 + w1) / (w0 / slope[i - 1] + w1 / slope[i])
+  const slopeAt = (i: number, dx: number) => dx > 1e-6 ? (pts[i + 1].y - pts[i].y) / dx : 0
+  let span = pts[1].x - pts[0].x
+  let slope = slopeAt(0, span)
+  tang[0] = slope
+  for (let i = 1; i < n; i++) {
+    const nextSpan = i + 1 < n ? pts[i + 1].x - pts[i].x : 0
+    const nextSlope = slopeAt(i, nextSpan)
+    if (i === n - 1) tang[i] = slope
+    else if (slope * nextSlope > 0) {
+      const a = 2 * nextSpan + span
+      const b = nextSpan + 2 * span
+      tang[i] = (a + b) / (a / slope + b / nextSlope)
     }
-  }
-  for (let i = 0; i < n - 1; i++) {
-    const s = slope[i]
-    if (Math.abs(s) < 1e-9) { tang[i] = tang[i + 1] = 0; continue }
-    const a = tang[i] / s, b = tang[i + 1] / s, normSq = a * a + b * b
-    if (normSq > 9) {
-      const scale = 3 / Math.sqrt(normSq)
-      tang[i] = scale * a * s
-      tang[i + 1] = scale * b * s
+    if (Math.abs(slope) < 1e-9) tang[i - 1] = tang[i] = 0
+    else {
+      const left = tang[i - 1] / slope
+      const right = tang[i] / slope
+      const squared = left * left + right * right
+      if (squared > 9) {
+        const factor = 3 / Math.sqrt(squared)
+        tang[i - 1] = factor * left * slope
+        tang[i] = factor * right * slope
+      }
     }
+    slope = nextSlope
+    span = nextSpan
   }
   let path = `M${xyStr(pts[0])}`
   for (let i = 0; i < n - 1; i++) {
-    const step = span[i] / 3, a = pts[i], b = pts[i + 1]
+    const a = pts[i], b = pts[i + 1]
+    const step = (b.x - a.x) / 3
     path += `C${(a.x + step).toFixed(1)},${(a.y + tang[i] * step).toFixed(1)} ${(b.x - step).toFixed(1)},${(b.y - tang[i + 1] * step).toFixed(1)} ${xyStr(b)}`
   }
   return path
@@ -109,50 +121,64 @@ function monotoneCurve(pts: XY[], smooth: boolean): string {
 
 export interface SeriesGeometry { line: string; area: string; dots: XY[] }
 
-export function buildCurveAndArea<T extends { ts: number; gap?: boolean }>(
+type Timed = { ts: number; gap?: boolean }
+
+// Reuse a single segment buffer. An explicit gap and an invalid reading
+// break both the curve and the envelope unless the caller bridges gaps.
+function segments<T extends Timed, P>(rows: T[], bridge: boolean, project: (row: T) => P | null, emit: (run: P[]) => void) {
+  const run: P[] = []
+  for (const row of rows) {
+    const point = row.gap ? null : project(row)
+    if (point !== null) run.push(point)
+    else if (!bridge && run.length) {
+      emit(run)
+      run.length = 0
+    }
+  }
+  if (run.length) emit(run)
+}
+
+export function buildCurveAndArea<T extends Timed>(
   rows: T[], xOf: (ts: number) => number, yOf: (row: T) => number | null,
   baseY: number, smooth = true, bridgeGaps = false,
 ): SeriesGeometry {
-  let line = "", area = ""
-  const dots: XY[] = []
-  let segPts: XY[] = []
-  const flush = () => {
-    if (segPts.length === 1) dots.push(segPts[0])
-    else if (segPts.length > 1) {
-      const curve = monotoneCurve(segPts, smooth)
-      line += curve
-      area += `${curve}L${segPts[segPts.length - 1].x.toFixed(1)},${baseY.toFixed(1)}L${segPts[0].x.toFixed(1)},${baseY.toFixed(1)}Z`
-    }
-    segPts = []
-  }
-  for (const r of rows) {
-    const y = r.gap ? null : yOf(r)
-    if (y === null || !Number.isFinite(y)) { if (!bridgeGaps) flush(); continue }
-    segPts.push({ x: xOf(r.ts), y })
-  }
-  flush()
-  return { line, area, dots }
+  const paths: SeriesGeometry = { line: "", area: "", dots: [] }
+  const baseline = baseY.toFixed(1)
+  segments(rows, bridgeGaps, row => {
+    const y = yOf(row)
+    return y !== null && Number.isFinite(y) ? { x: xOf(row.ts), y } : null
+  }, points => {
+    if (points.length === 1) return void paths.dots.push(points[0])
+    const curve = monotoneCurve(points, smooth)
+    const first = points[0].x.toFixed(1)
+    const last = points[points.length - 1].x.toFixed(1)
+    paths.line += curve
+    paths.area += `${curve}L${last},${baseline}L${first},${baseline}Z`
+  })
+  return paths
 }
 
-export function buildBand<T extends { ts: number; gap?: boolean }>(
+export function buildBand<T extends Timed>(
   rows: T[], xOf: (ts: number) => number, rangeOf: (row: T) => [number, number] | null, bridgeGaps = false,
 ): string {
-  let out = "", seg: { x: number; lo: number; hi: number }[] = []
-  const flush = () => {
-    if (seg.length >= 2) {
-      const top = seg.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.hi.toFixed(1)}`).join("")
-      const bot = [...seg].reverse().map((p) => `L${p.x.toFixed(1)},${p.lo.toFixed(1)}`).join("")
-      out += `${top}${bot}Z`
+  let path = ""
+  segments(rows, bridgeGaps, row => {
+    const range = rangeOf(row)
+    if (!range || !Number.isFinite(range[0]) || !Number.isFinite(range[1])) return null
+    return { x: xOf(row.ts).toFixed(1), lo: range[0], hi: range[1] }
+  }, points => {
+    if (points.length < 2) return
+    let command = "M"
+    for (const point of points) {
+      path += `${command}${point.x},${point.hi.toFixed(1)}`
+      command = "L"
     }
-    seg = []
-  }
-  for (const r of rows) {
-    const pair = r.gap ? null : rangeOf(r)
-    if (!pair || !Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) { if (!bridgeGaps) flush(); continue }
-    seg.push({ x: xOf(r.ts), lo: pair[0], hi: pair[1] })
-  }
-  flush()
-  return out
+    for (let i = points.length - 1; i >= 0; i--) {
+      path += `L${points[i].x},${points[i].lo.toFixed(1)}`
+    }
+    path += "Z"
+  })
+  return path
 }
 
 export function svgXOf(ev: PointerEvent, svgWidth: number): number {
