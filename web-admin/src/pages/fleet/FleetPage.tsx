@@ -3,6 +3,7 @@ import { watchFullDocument } from "../../../../web-shared/viewport"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
+import { buttonProps } from "@/components/ui/ActionButton"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
@@ -20,6 +21,13 @@ import { CreateNode, GroupDialog, NodeForm } from "@/pages/fleet/FleetDialogs"
 import { ATTENTION_FILTERS, FleetRow, fleetWindow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
+
+const batchMute = {
+  ...buttonProps({ size: "xs", variant: "outline" }),
+  type: "button" as const,
+  children: <><Wrench className="size-3.5" /> 维护静默</>,
+}
+const muteUntil = (hours: number) => hours > 0 ? Math.floor(Date.now() / 1000) + hours * 3600 : 0
 
 type BatchModal = "group" | "billing" | "ping-bind" | "delete" | "ops-upgrade" | null
 
@@ -99,11 +107,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
-    drag.order.forEach((node, i) => ranks.set(node.id, i + 1))
+    drag.ids.forEach((id, i) => ranks.set(id, i + 1))
     return ranks
-  }, [drag.order])
+  }, [drag.ids])
   const chosenIds = useMemo(() => [...rawPicked].filter((id) => rankMap.has(id)), [rawPicked, rankMap])
-  const visIds = useMemo(() => visible.map((n) => n.id), [visible])
+  const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
   const visHit = rawPicked.size && visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
   const allOn = visIds.length > 0 && visHit === visIds.length
   const halfOn = visHit > 0 && !allOn
@@ -171,7 +179,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         onKeyDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onKeyDown(e),
       }),
       changeRank: (id, rank) => {
-        const ids = ctxRef.current.drag.order.map((n) => n.id)
+        const { ids } = ctxRef.current.drag
         const next = moveIdToRank(ids, id, rank)
         if (!next) return
         const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
@@ -179,7 +187,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       },
       triggerAction: (act, id) => { const n = ctxRef.current.nodes.find((x) => x.id === id); if (n) pickModal[act](n) },
       applyMute: (id, hours) => {
-        const mute_until = hours > 0 ? Math.floor(Date.now() / 1000) + hours * 3600 : 0
+        const mute_until = muteUntil(hours)
         const label = hours > 0 ? `已开启 ${hours} 小时计划维护静默` : "已取消维护窗口"
         void ctxRef.current.updateNode(id, { mute_until }, label)
       },
@@ -204,7 +212,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const doAlphaSort = async () => {
     setAlphaAsk(false)
     const tbody = headRef.current!.closest("table")!.tBodies[0]
-    const prev = drag.order.map((n) => n.id)
+    const prev = drag.ids
     if (!(await drag.arrange(byName(drag.order).map((n) => n.id), tbody))) return
     toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, ctxRef.current.drag.order).map((n) => n.id), tbody) } })
   }
@@ -280,18 +288,15 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
           </>
         }>
-          {visible.map((node, index) => {
-            const meta = drag.row(node.id)
-            return (
-              <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-                observe={!fullTable && index >= eagerRows && !anchors?.has(node.id) ? observe : null}
-                selected={rawPicked.has(node.id)} totalCount={drag.order.length}
-                rowClass={meta.className} dragged={meta["data-dragging"]}
-                thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
-                role={role} handlers={handlers}
-              />
-            )
-          })}
+          {visible.map((node, index) => (
+            <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
+              observe={!fullTable && index >= eagerRows && !anchors?.has(node.id) ? observe : null}
+              selected={rawPicked.has(node.id)} totalCount={drag.ids.length}
+              rowClass={drag.rowClass} dragged={drag.activeId === node.id || undefined}
+              thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
+              role={role} handlers={handlers}
+            />
+          ))}
         </DataGrid>
         {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
       </Card>
@@ -310,7 +315,13 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: false }, `已关闭 ${chosenIds.length} 台节点的告警通知`)}><BellOff className="size-3.5" /> 关告警</Button>
             </>
           )}
-          <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel trigger={<Button type="button" size="xs" variant="outline" disabled={batchRunning}><Wrench className="size-3.5" /> 维护静默</Button>} onSelect={(hrs) => void runBatch({ ids: chosenIds, action: "set_mute", mute_until: hrs > 0 ? Math.floor(Date.now() / 1000) + hrs * 3600 : 0 }, hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`)} />
+          <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel
+            trigger={{ ...batchMute, disabled: batchRunning }}
+            onSelect={(hrs) => void runBatch(
+              { ids: chosenIds, action: "set_mute", mute_until: muteUntil(hrs) },
+              hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`,
+            )}
+          />
           {isAdmin && (
             <>
               <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ping-bind")}><Link2 className="size-3.5" /> 绑定探测</Button>

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
-import { cellProps } from "@/components/ui/DataGrid"
+import { cellProps, rowProps } from "@/components/ui/DataGrid"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
@@ -12,7 +12,6 @@ import {
   Flow,
   Badge,
   Stack,
-  TableRow,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -244,13 +243,15 @@ export function widthAnchors(rows: Node[]) {
 
 // One observer per table keeps a jump in one synchronous commit. A table
 // with variable-height rows must also measure its preceding boundary row.
-const compactSlots = slotObserver(20, flushSync)
-const variableSlots = slotObserver(84, flushSync, 20)
+const compactSlots = slotObserver(8, flushSync)
+const variableSlots = slotObserver(84, flushSync, 8)
 const variableHeight = (n: Node) => Boolean(n.metrics) || (n.addresses?.length ?? 0) > 1
 export const fleetWindow = (nodes: Node[]) => nodes.some(variableHeight) ? variableSlots : compactSlots
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
+const placeholder = { "data-slot": "table-row", className: "border-b" }
+
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const { node, dragged, selected, observe, rowClass } = props
   const [spacer, setSpacer] = useState<number | null>(0)
@@ -261,13 +262,17 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
     }
   }), [observe])
   const mount = !observe || dragged || spacer === null
+  // Offscreen slots only need their border and height, not a stacking
+  // context, transitions or descendant selectors. Keep the same tr on entry.
+  const appearance = mount
+    ? rowProps(selected ? `${rowClass} bg-primary/[0.03] dark:bg-primary/[0.06]` : rowClass)
+    : placeholder
   return (
-    <TableRow ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
+    <tr {...appearance} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
-      style={mount ? undefined : { height: spacer || (variableHeight(node) ? 81 : 61) }}
-      className={`${rowClass} ${selected ? "bg-primary/[0.03] dark:bg-primary/[0.06]" : ""}`}>
+      style={mount ? undefined : { height: spacer || (variableHeight(node) ? 81 : 61) }}>
       {mount && <FleetCells row={buildRowModel(props)} />}
-    </TableRow>
+    </tr>
   )
 })
 

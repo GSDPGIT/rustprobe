@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ComponentProps, type Keyboar
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
 import { toast } from "sonner"
-import { api, keepOrder } from "@/lib/controlClient"
+import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/controlClient"
 
 function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
   if (!tbody || matchMedia("(prefers-reduced-motion: reduce)").matches) return flushSync(mutate)
@@ -30,7 +30,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   const saveChain = useRef<Promise<unknown>>(Promise.resolve())
 
   const order = useMemo(() => keepOrder(draftOrder, items), [draftOrder, items])
-  const currentIds = () => order.map((x) => x.id)
+  const ids = useMemo(() => order.map(row => row.id), [order])
 
   if (activeId === null && draftOrder.length && order.every((row, i) => items[i] === row)) {
     setDraftOrder([])
@@ -38,47 +38,47 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
 
   function persistOrder(nextIds: number[]) {
     snapshotRef.current = nextIds
-    const write = () => api(`/${endpoint}/order`, { method: "PUT", body: JSON.stringify({ ids: nextIds }) })
-    const done = saveChain.current.then(write).then(
-      () => {
-        reload()
-        return true
-      },
+    const write = () => api(`/${endpoint}/order`, jsonInit("PUT", { ids: nextIds }))
+    const saved = saveChain.current.then(write).then(
+      () => true,
       (err: Error) => {
         setDraftOrder([])
-        reload()
         toast.error(err.message)
         return false
       },
-    )
-    saveChain.current = done
-    return done
+    ).finally(() => { reload() })
+    saveChain.current = saved
+    return saved
+  }
+
+  function preview(next: number[], body = tbodyRef.current) {
+    flipRows(body, () => setDraftOrder(next))
   }
 
   function shiftRow(id: number, destIndex: number) {
-    const ids = currentIds()
-    const srcIndex = ids.indexOf(id)
-    if (srcIndex < 0 || destIndex < 0 || destIndex >= ids.length || srcIndex === destIndex) return
-    ids.splice(destIndex, 0, ...ids.splice(srcIndex, 1))
-    flipRows(tbodyRef.current, () => setDraftOrder(ids))
-    return ids
+    const next = moveIdToRank(ids, id, destIndex + 1)
+    if (next) preview(next)
+    return next
   }
 
   function abortDrag() {
     setActiveId(null)
-    if (snapshotRef.current.length) flipRows(tbodyRef.current, () => setDraftOrder(snapshotRef.current))
+    if (snapshotRef.current.length) preview(snapshotRef.current)
   }
 
   function finishDrag(nextIds: number[]) {
     setActiveId(null)
     const before = snapshotRef.current
-    const held = new Set(before)
-    if (!before.length || nextIds.filter((id) => held.has(id)).join() === before.join()) return
+    // Ignore arrivals during a drag without copying and stringifying both lists.
+    const original = new Set(before)
+    let cursor = 0
+    const changed = nextIds.some(id => original.has(id) && id !== before[cursor++])
+    if (!changed && cursor === before.length) return
     void persistOrder(nextIds).then((ok) => ok && toast.success("默认排序已更新", { id: "order-saved", duration: 2000 }))
   }
 
   function arrange(nextIds: number[], tbody: HTMLTableSectionElement | null) {
-    flipRows(tbody, () => setDraftOrder(nextIds))
+    preview(nextIds, tbody)
     return persistOrder(nextIds)
   }
 
@@ -120,7 +120,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       p.x = ev.clientX
       p.y = ev.clientY
       if (ev.type === "pointermove" && ev.buttons) syncHit()
-      else if (ev.type === "pointerup" && withinTable()) finishDrag(currentIds())
+      else if (ev.type === "pointerup" && withinTable()) finishDrag(ids)
       else abortDrag()
     }
     const onEsc = (ev: KeyboardEvent) => ev.key === "Escape" && abortDrag()
@@ -157,32 +157,33 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     }
   }, [activeId])
 
+  function begin(target: HTMLButtonElement) {
+    snapshotRef.current = ids
+    tbodyRef.current = target.closest("tbody")
+  }
+
+  const rowClass = `relative z-1 bg-card transition-opacity data-[dragging]:z-0 data-[dragging]:opacity-40${activeId === null ? "" : " hover:bg-card"}`
   return {
     order,
+    ids,
     arrange,
-    row: (id: number) => ({
-      "data-id": id,
-      "data-dragging": activeId === id || undefined,
-      className: `relative z-1 bg-card transition-opacity data-[dragging]:z-0 data-[dragging]:opacity-40 ${
-        activeId === null ? "" : "hover:bg-card"
-      }`,
-    }),
+    activeId,
+    rowClass,
+    row: (id: number) => ({ "data-id": id, "data-dragging": activeId === id || undefined, className: rowClass }),
     handle: (id: number) => ({
       onPointerDown: (ev: ReactPointerEvent<HTMLButtonElement>) => {
         if (activeId !== null || ev.button !== 0) return
-        snapshotRef.current = currentIds()
-        tbodyRef.current = ev.currentTarget.closest("tbody")!
-        tbodyRef.current.setPointerCapture(ev.pointerId)
+        begin(ev.currentTarget)
+        tbodyRef.current?.setPointerCapture(ev.pointerId)
         ptrRef.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, originY: ev.clientY }
         setActiveId(id)
       },
-      onKeyDown: (ev: ReactKeyboardEvent) => {
+      onKeyDown: (ev: ReactKeyboardEvent<HTMLButtonElement>) => {
         const step = ev.key === "ArrowUp" ? -1 : ev.key === "ArrowDown" ? 1 : 0
         if (!step) return
         ev.preventDefault()
-        snapshotRef.current = currentIds()
-        tbodyRef.current = ev.currentTarget.closest("tbody")
-        const moved = shiftRow(id, currentIds().indexOf(id) + step)
+        begin(ev.currentTarget)
+        const moved = shiftRow(id, ids.indexOf(id) + step)
         if (moved) finishDrag(moved)
       },
     }),

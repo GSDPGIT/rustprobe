@@ -1,4 +1,5 @@
-import type { ReactNode } from "react"
+import type { ComponentProps, ReactNode } from "react"
+import { buttonProps } from "@/components/ui/ActionButton"
 import { Copy, Wrench } from "lucide-react"
 import { Command, copy, Segments } from "@/components/FieldKit"
 import {
@@ -52,7 +53,7 @@ export const InfoCard = ({ className = "", title, children }: { className?: stri
 
 export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {
   includeCancel?: boolean; align?: "start" | "center" | "end"
-  side?: "top" | "bottom" | "left" | "right"; widthClass?: string; onSelect: (hours: number) => void; trigger: ReactNode
+  side?: "top" | "bottom" | "left" | "right"; widthClass?: string; onSelect: (hours: number) => void; trigger: ComponentProps<typeof ActionMenu>["trigger"]
 }) => (
   <ActionMenu trigger={trigger} onSelect={onSelect} align={align} side={side} className={`${widthClass} p-1`}>
     {(choose) => MUTE_WINDOWS.map(({ hours, label }) => hours > 0 || includeCancel ? (
@@ -61,10 +62,20 @@ export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, wid
   </ActionMenu>
 )
 
+function muteTrigger(muted: boolean) {
+  return {
+    ...buttonProps({ variant: "ghost", size: "icon", className: muted ? "text-cyan-600 dark:text-cyan-400" : "" }),
+    type: "button" as const,
+    title: muted ? "维护静默中（点击调整或取消）" : "设置计划维护静默窗口",
+    "aria-label": "设置计划维护静默窗口",
+    children: <Wrench />,
+  }
+}
+
+const mute = muteTrigger(false)
+const unmute = muteTrigger(true)
 export const RowMuteButton = ({ muted, onPick }: { muted: boolean; onPick: (hours: number) => void }) => (
-  <MuteMenuPopover includeCancel={muted} onSelect={onPick} trigger={
-    <Button type="button" variant="ghost" size="icon" title={muted ? "维护静默中（点击调整或取消）" : "设置计划维护静默窗口"} aria-label="设置计划维护静默窗口" className={muted ? "text-cyan-600 dark:text-cyan-400" : ""}><Wrench /></Button>
-  } />
+  <MuteMenuPopover includeCancel={muted} onSelect={onPick} trigger={muted ? unmute : mute} />
 )
 
 export function UninstallSnippet({ heading, command, platform, onPlatformChange, showHint = false }: {

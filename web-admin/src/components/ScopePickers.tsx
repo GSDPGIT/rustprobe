@@ -196,13 +196,21 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
 type FlagChoice = { code: string; pinned: boolean; auto?: string; onPick: (nextPin: string) => void }
 
 export function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
-  const trigger = (
-    <button type="button" title={code ? `${regionName(code)}（${pinned ? "手动指定国旗" : "按 IP 自动识别"}）· 点击修改国旗` : "未识别地区 · 点击手动指定国旗"} aria-label="点击修改节点国旗" className="inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none">
-      {code ? <CountryBadge code={code} pinned={pinned} /> : <span className="rounded border border-dashed border-muted-foreground/40 px-1 text-[10px] font-normal text-muted-foreground">设国旗</span>}
-    </button>
-  )
+  const title = code
+    ? `${regionName(code)}（${pinned ? "手动指定国旗" : "按 IP 自动识别"}）· 点击修改国旗`
+    : "未识别地区 · 点击手动指定国旗"
+  const badge = code
+    ? <CountryBadge code={code} pinned={pinned} />
+    : <span className="rounded border border-dashed border-muted-foreground/40 px-1 text-[10px] font-normal text-muted-foreground">设国旗</span>
+
   return (
-    <ActionMenu trigger={trigger} onSelect={onPick} align="start" className="w-60 p-2">
+    <ActionMenu onSelect={onPick} align="start" className="w-60 p-2" trigger={{
+      type: "button",
+      title,
+      "aria-label": "点击修改节点国旗",
+      className: "inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
+      children: badge,
+    }}>
       {(pick) => <FlagSearch code={code} pinned={pinned} auto={auto} onPick={pick} />}
     </ActionMenu>
   )

@@ -19,14 +19,15 @@ export const DataGrid = ({ className, columns, headRef, children, ...attrs }: Gr
   </div>
 )
 
+export function rowProps(className?: string) {
+  return {
+    "data-slot": "table-row",
+    className: cn("border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted", className),
+  }
+}
+
 export function TableRow({ className, ...rest }: ComponentProps<"tr">) {
-  return (
-    <tr
-      data-slot="table-row"
-      className={cn("border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted", className)}
-      {...rest}
-    />
-  )
+  return <tr {...rowProps(className)} {...rest} />
 }
 
 export function TableHead({ className, ...rest }: ComponentProps<"th">) {
@@ -40,13 +41,13 @@ export function TableHead({ className, ...rest }: ComponentProps<"th">) {
   )
 }
 
-export function cellProps(className?: string) {
+export function cellProps(className?: string, checkbox = false) {
   return {
     "data-slot": "table-cell",
-    className: cn("p-2 align-middle whitespace-nowrap", CELL_CHECKBOX_CLS, className),
+    className: cn("p-2 align-middle whitespace-nowrap", checkbox && CELL_CHECKBOX_CLS, className),
   }
 }
 
 export function TableCell({ className, ...rest }: ComponentProps<"td">) {
-  return <td {...cellProps(className)} {...rest} />
+  return <td {...cellProps(className, true)} {...rest} />
 }
