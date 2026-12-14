@@ -2,11 +2,24 @@
 use flate2::{write::GzEncoder, Compression};
 use tar::{Builder, EntryType, Header};
 
+pub(super) fn app_at(root: &std::path::Path) -> crate::Shared {
+    let mut app = crate::App::for_test(crate::db::Db::open(":memory:").unwrap());
+    app.themes = root.to_owned();
+    std::sync::Arc::new(app)
+}
+
 pub(super) struct Package(Builder<GzEncoder<Vec<u8>>>);
 
 impl Package {
     pub(super) fn new() -> Self {
         Self(Builder::new(GzEncoder::new(Vec::new(), Compression::fast())))
+    }
+
+    pub(super) fn theme(manifest: &[u8], index: &[u8], mode: u32) -> Self {
+        let mut archive = Self::new();
+        archive.file("theme.json", manifest, mode);
+        archive.file("dist/index.html", index, mode);
+        archive
     }
 
     pub(super) fn file(&mut self, path: &str, bytes: &[u8], mode: u32) {

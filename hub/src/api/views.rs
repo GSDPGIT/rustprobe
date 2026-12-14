@@ -575,7 +575,7 @@ pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
     parts.join(",")
 }
 
-pub(super) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
+pub(crate) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(raw).ok()?;
     enc.finish().ok().map(Into::into)

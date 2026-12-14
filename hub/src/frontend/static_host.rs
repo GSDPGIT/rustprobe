@@ -370,6 +370,28 @@ fn is_html_doc(path: &str) -> bool {
     })
 }
 
+const INDEX: &str = "index.html";
+
+fn asset_path(requested: &str) -> &str {
+    if requested.is_empty() { INDEX } else { requested }
+}
+
+// Only navigations fall back to the SPA. Missing icons on disk must pass
+// through to the embedded bundle, which handles its own icon fallback.
+fn resolve_asset<T>(
+    path: &str,
+    external: bool,
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<(&str, T)> {
+    if let Some(asset) = read(path) {
+        return Some((path, asset));
+    }
+    if is_hashed_asset(path) || (external && ICON_MAP.iter().any(|&(icon, _)| icon == path)) {
+        return None;
+    }
+    read(INDEX).map(|asset| (INDEX, asset))
+}
+
 fn serve_embedded<B: RustEmbed>(
     requested: &str,
     missing_msg: &str,
@@ -378,21 +400,18 @@ fn serve_embedded<B: RustEmbed>(
     req_headers: &HeaderMap,
     rewrite: HtmlRewriter,
 ) -> Response {
-    let path = if requested.is_empty() { "index.html" } else { requested };
+    let path = asset_path(requested);
     if let Some(res) = serve_precompressed(table, path, req_headers) {
         return res;
     }
-    let (path, file) = match B::get(path) {
-        Some(file) => (path, file),
-        None if is_hashed_asset(path) => {
-            return answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}"));
-        }
-        None => match B::get("index.html") {
-            Some(index) => ("index.html", index),
-            None => return answer(StatusCode::NOT_FOUND, missing_msg),
-        },
+    let Some((path, file)) = resolve_asset(path, false, B::get) else {
+        return if is_hashed_asset(path) {
+            answer(StatusCode::NOT_FOUND, format!("没有这个文件：/{path}"))
+        } else {
+            answer(StatusCode::NOT_FOUND, missing_msg)
+        };
     };
-    let body = if path == "index.html" {
+    let body = if path == INDEX {
         Bytes::from(rewrite(file.data.into_owned()))
     } else {
         embedded_bytes(file.data)
@@ -441,7 +460,7 @@ fn serve_disk_theme(
     req_headers: &HeaderMap,
     rewrite: HtmlRewriter,
 ) -> Option<Response> {
-    let path = if requested.is_empty() { "index.html" } else { requested };
+    let path = asset_path(requested);
     if is_hashed_asset(path) && !path.ends_with(".gz") {
         // A sidecar never stands in for a missing or out-of-root original.
         let raw = dist.file(path)?;
@@ -457,14 +476,10 @@ fn serve_disk_theme(
         return Some(asset_headers(res, AssetPolicy::Sandbox { document: false }));
     }
 
-    let (path, raw) = match dist.read(path) {
-        Some(raw) => (path, raw),
-        None if is_hashed_asset(path) || ICON_MAP.iter().any(|&(icon, _)| icon == path) => return None,
-        None => ("index.html", dist.read("index.html")?),
-    };
+    let (path, raw) = resolve_asset(path, true, |key| dist.read(key))?;
     let document = is_html_doc(path);
     let body = if document {
-        let html = if path == "index.html" { rewrite(raw) } else { raw };
+        let html = if path == INDEX { rewrite(raw) } else { raw };
         insert_after_head_tag(html, SANDBOX_SHIM, true)
     } else {
         raw
@@ -475,27 +490,19 @@ fn serve_disk_theme(
 fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
     let body: Bytes = data.into();
     let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let content = (header::CONTENT_TYPE, mime.as_ref());
     if is_hashed_asset(path) {
-        return (
-            [
-                (header::CONTENT_TYPE, mime.as_ref()),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            body,
-        )
-            .into_response();
+        let immutable = (header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+        return ([content, immutable], body).into_response();
     }
+
     let digest = Sha256::digest(&body);
     let etag = format!("\"{}\"", hex::encode(&digest[..16]));
-    let hdrs = [
-        (header::CONTENT_TYPE, mime.as_ref()),
-        (header::CACHE_CONTROL, "no-cache"),
-        (header::ETAG, etag.as_str()),
-    ];
-    if known == Some(etag.as_str()) {
-        return (StatusCode::NOT_MODIFIED, hdrs).into_response();
+    let headers = [content, (header::CACHE_CONTROL, "no-cache"), (header::ETAG, etag.as_str())];
+    match known {
+        Some(tag) if tag == etag => (StatusCode::NOT_MODIFIED, headers).into_response(),
+        _ => (headers, body).into_response(),
     }
-    (hdrs, body).into_response()
 }
 
 #[cfg(test)]
@@ -504,14 +511,19 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use crate::frontend::fixture::Package;
+    use crate::frontend::fixture::{app_at, Package};
     use crate::frontend::theme_pkg::{install, themes};
 
-    fn run_sync<F: std::future::Future>(fut: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(fut)
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().build().unwrap()
+    }
+
+    fn header_value(res: &Response, key: header::HeaderName) -> Option<String> {
+        res.headers().get(key).map(|v| v.to_str().unwrap().to_owned())
+    }
+
+    async fn response_bytes(res: Response) -> Bytes {
+        axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()
     }
 
     #[test]
@@ -526,19 +538,17 @@ mod tests {
             ("assets/b.png", Body::Plain(b"png bytes")),
         ];
 
+        let rt = runtime();
         let fetch = |ae: &str| {
             let mut h = HeaderMap::new();
             if !ae.is_empty() {
                 h.insert(header::ACCEPT_ENCODING, ae.parse().unwrap());
             }
             let res = serve_precompressed(tbl, "assets/a.js", &h).unwrap();
-            let enc = res
-                .headers()
-                .get(header::CONTENT_ENCODING)
-                .map(|v| v.to_str().unwrap().to_owned());
+            let enc = header_value(&res, header::CONTENT_ENCODING);
             assert_eq!(res.headers()[header::VARY], "accept-encoding");
             assert_eq!(res.headers()[header::CONTENT_TYPE], "text/javascript");
-            let bytes = run_sync(axum::body::to_bytes(res.into_body(), usize::MAX)).unwrap();
+            let bytes = rt.block_on(response_bytes(res));
             (enc, bytes.to_vec())
         };
 
@@ -554,63 +564,50 @@ mod tests {
         assert!(serve_precompressed(tbl, "assets/none.js", &HeaderMap::new()).is_none());
     }
 
-    #[test]
-    fn sandbox_shim_csp_and_sidecar_gzip_for_external_theme() {
+    #[tokio::test]
+    async fn sandbox_shim_csp_and_sidecar_gzip_for_external_theme() {
         let tmp = crate::TempDir::new("sandbox-theme");
         let base = tmp.0.clone();
         let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#;
         let html = b"<!doctype html><html><head><title>RustProbe</title></head><body>ok</body></html>";
         let js = b"console.log('sample theme bundle');".repeat(32);
 
-        let mut archive = Package::new();
-        for (name, bytes) in [
-            ("theme.json", manifest.as_bytes()),
-            ("dist/index.html", &html[..]),
-            ("dist/assets/app-123.js", &js[..]),
-        ] {
-            archive.file(name, bytes, 0o644);
-        }
-        let archive = archive.finish();
-        install(&base, &archive[..], None).unwrap();
+        let mut archive = Package::theme(manifest.as_bytes(), html, 0o644);
+        archive.file("dist/assets/app-123.js", &js, 0o644);
+        install(&base, archive.finish().as_slice(), None).unwrap();
         assert!(base.join("sample/dist/assets/app-123.js.gz").is_file());
 
-        let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
-        app.themes = base;
-        app.db.set("theme", "sample").unwrap();
-        let shared = std::sync::Arc::new(app);
-
-        let doc_res = run_sync(serve(State(shared.clone()), HeaderMap::new(), "/".parse().unwrap()));
+        let shared = app_at(&base);
+        shared.db.set("theme", "sample").unwrap();
+        let get = |path: &str, headers| serve(State(shared.clone()), headers, path.parse().unwrap());
+        let doc_res = get("/", HeaderMap::new()).await;
         let csp = doc_res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("sandbox allow-scripts") && !csp.contains("allow-same-origin"));
         assert_eq!(doc_res.headers()[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(doc_res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(doc_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
-        let doc_bytes = run_sync(axum::body::to_bytes(doc_res.into_body(), usize::MAX)).unwrap();
+        let doc_bytes = response_bytes(doc_res).await;
         let doc_text = String::from_utf8(doc_bytes.to_vec()).unwrap();
         assert!(doc_text.contains("<head><script>(function(){"));
         assert!(doc_text.contains("localStorage") && doc_text.contains("pushState"));
 
         let mut gz_hdr = HeaderMap::new();
         gz_hdr.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let js_res = run_sync(serve(State(shared.clone()), gz_hdr, "/assets/app-123.js".parse().unwrap()));
+        let js_res = get("/assets/app-123.js", gz_hdr).await;
         assert_eq!(js_res.headers()[header::CONTENT_ENCODING], "gzip");
         assert_eq!(js_res.headers()[header::VARY], "accept-encoding");
-        let js_gz = run_sync(axum::body::to_bytes(js_res.into_body(), usize::MAX)).unwrap();
+        let js_gz = response_bytes(js_res).await;
         let mut inflated = Vec::new();
         flate2::read::GzDecoder::new(&js_gz[..]).read_to_end(&mut inflated).unwrap();
         assert_eq!(inflated, js);
 
-        let admin_res = run_sync(serve(State(shared), HeaderMap::new(), "/admin/nodes".parse().unwrap()));
+        let admin_res = get("/admin/nodes", HeaderMap::new()).await;
         assert_eq!(admin_res.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
     }
 
     #[test]
     fn etag_revalidation_and_icon_validation_and_stamping() {
-        let etag_of = |r: &Response| {
-            r.headers()
-                .get(header::ETAG)
-                .map(|v| v.to_str().unwrap().to_owned())
-        };
+        let etag_of = |res: &Response| header_value(res, header::ETAG);
         let r1 = build_file_response("index.html", b"<html>default</html>".to_vec(), None);
         let tag = etag_of(&r1).unwrap();
         assert_eq!(build_file_response("index.html", b"<html>default</html>".to_vec(), Some(&tag)).status(), StatusCode::NOT_MODIFIED);
@@ -679,13 +676,13 @@ mod tests {
             std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
         }
 
-        let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
-        app.themes = base;
-        let shared = std::sync::Arc::new(app);
+        let shared = app_at(&base);
+        let rt = runtime();
         let fetch = |path: &str| {
-            let r = run_sync(serve(State(shared.clone()), HeaderMap::new(), path.parse().unwrap()));
-            let st = r.status();
-            let b = run_sync(axum::body::to_bytes(r.into_body(), usize::MAX)).unwrap();
+            let request = serve(State(shared.clone()), HeaderMap::new(), path.parse().unwrap());
+            let response = rt.block_on(request);
+            let st = response.status();
+            let b = rt.block_on(response_bytes(response));
             (st, String::from_utf8_lossy(&b).into_owned(), b.to_vec())
         };
         let builtin_html = fetch("/").1;

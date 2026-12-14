@@ -87,20 +87,9 @@ pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<Strin
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn add_column(conn: &Connection, table: &str, column_def: &str) -> Result<()> {
-    match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_def}"), []) {
-        Ok(_) => Ok(()),
-        Err(err) if err.to_string().contains("duplicate column name") => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn add_columns(conn: &Connection, table: &str, defs: &[&str]) -> Result<()> {
-    for def in defs {
-        add_column(conn, table, def)?;
-    }
-    Ok(())
-}
+const EMPTY: &str = "TEXT NOT NULL DEFAULT ''";
+const ZERO: &str = "INTEGER NOT NULL DEFAULT 0";
+const REAL_ZERO: &str = "REAL NOT NULL DEFAULT 0";
 
 fn schema_contains(conn: &Connection, table: &str, fragment: &str) -> Result<bool> {
     Ok(conn.query_row(
@@ -466,24 +455,6 @@ fn seal_plaintext_settings(conn: &Connection, keyring: &Keyring) -> Result<()> {
 }
 
 fn step_v1(conn: &Connection) -> Result<()> {
-    add_columns(
-        conn,
-        "traffic",
-        &[
-            "day_rx INTEGER NOT NULL DEFAULT 0",
-            "day_tx INTEGER NOT NULL DEFAULT 0",
-            "day_start TEXT NOT NULL DEFAULT ''",
-        ],
-    )?;
-    add_columns(
-        conn,
-        "node",
-        &[
-            "ipv4 TEXT NOT NULL DEFAULT ''",
-            "ipv6 TEXT NOT NULL DEFAULT ''",
-            "last_seen INTEGER NOT NULL DEFAULT 0",
-        ],
-    )?;
     let node_cols = columns_of(conn, "node")?;
     if node_cols.contains("token_hash") && !node_cols.contains("token") {
         conn.execute("ALTER TABLE node RENAME COLUMN token_hash TO token", [])?;
@@ -506,15 +477,6 @@ fn step_v1(conn: &Connection) -> Result<()> {
 }
 
 fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
-    add_columns(
-        conn,
-        "node",
-        &[
-            "token_hash TEXT NOT NULL DEFAULT ''",
-            "watch_targets TEXT NOT NULL DEFAULT ''",
-            "probe_extra INTEGER NOT NULL DEFAULT 0",
-        ],
-    )?;
     conn.execute_batch(PUBLISHING)?;
 
     let nodes: Vec<(i64, String, String)> = conn
@@ -568,184 +530,152 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
     Ok(())
 }
 
-fn step_v19(conn: &Connection, keyring: &Keyring) -> Result<()> {
-    add_columns(
-        conn,
-        "node",
-        &["rbl_hits TEXT NOT NULL DEFAULT ''", "rbl_checked_at INTEGER NOT NULL DEFAULT 0"],
-    )?;
-    add_columns(
-        conn,
-        "session",
-        &[
-            "user_id INTEGER NOT NULL DEFAULT 0",
-            "username TEXT NOT NULL DEFAULT ''",
-            "role TEXT NOT NULL DEFAULT 'admin'",
-            "allowed_groups TEXT NOT NULL DEFAULT ''",
-        ],
-    )?;
-    add_column(conn, "status_page", "custom_domain TEXT NOT NULL DEFAULT ''")?;
-    conn.execute_batch(INTEGRATIONS)?;
-    conn.execute_batch(SUBSCRIPTIONS)?;
-    seal_plaintext_settings(conn, keyring)
-}
-
 /// Applies every pending schema step atomically inside one transaction and stamps `SCHEMA_VERSION`.
 pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
 
-    if from_ver < 1 {
-        step_v1(&tx)?;
-    }
-    if from_ver < 2 && schema_contains(&tx, "metric", "load1")? {
-        tx.execute("ALTER TABLE metric DROP COLUMN load1", [])?;
-    }
-    // Additive migrations keep their introduction version and column order.
-    let extend = |changes: &[(i64, &str, &str)]| -> Result<()> {
-        for &(version, table, column) in changes {
-            if from_ver < version {
-                add_column(&tx, table, column)?;
+    // Only static migration declarations supply identifiers and SQL types.
+    // Read a table's columns once per group; interrupted upgrades can already
+    // contain some of them. Missing required tables must still fail the ALTER.
+    let append = |table: &str, fields: &[(&str, &str)], optional: bool| -> Result<()> {
+        let present = columns_of(&tx, table)?;
+        if optional && present.is_empty() {
+            return Ok(());
+        }
+        for &(name, spec) in fields {
+            if !present.iter().any(|col| col.eq_ignore_ascii_case(name)) {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {spec}"), [])?;
             }
         }
         Ok(())
     };
-    extend(&[
-        (3, "node", "country TEXT NOT NULL DEFAULT ''"),
-        (4, "node", "notify INTEGER NOT NULL DEFAULT 0"),
-        (4, "node", "down_since INTEGER NOT NULL DEFAULT 0"),
-        (5, "node", "country_ip TEXT NOT NULL DEFAULT ''"),
-        (5, "node", "country_pin TEXT NOT NULL DEFAULT ''"),
-        (5, "node", "ipv4_pin TEXT NOT NULL DEFAULT ''"),
-        (5, "node", "ipv6_pin TEXT NOT NULL DEFAULT ''"),
-    ])?;
-    if from_ver < 5 {
-        tx.execute("UPDATE node SET country_ip = ip WHERE country != ''", [])?;
-    }
-    extend(&[
-        (6, "ping_task", "auto_join INTEGER NOT NULL DEFAULT 0"),
-        (7, "node", "group_name TEXT NOT NULL DEFAULT ''"),
-        (8, "node", "country_prev_ip TEXT NOT NULL DEFAULT ''"),
-        (8, "node", "country_prev TEXT NOT NULL DEFAULT ''"),
-        (9, "ping_task", "sort INTEGER NOT NULL DEFAULT 0"),
-        (10, "metric", "net_rx_max INTEGER NOT NULL DEFAULT 0"),
-        (10, "metric", "net_tx_max INTEGER NOT NULL DEFAULT 0"),
-    ])?;
-    if from_ver < 11 {
-        add_column(&tx, "metric", "cpu_max REAL NOT NULL DEFAULT 0")?;
-        tx.execute_batch(HOURLY)?;
-    }
-    extend(&[
-        (12, "node", "public_remark TEXT NOT NULL DEFAULT ''"),
-        (13, "node", "ip_other TEXT NOT NULL DEFAULT ''"),
-        (14, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0"),
-        (14, "node", "billing_timezone TEXT NOT NULL DEFAULT ''"),
-        (15, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024"),
-    ])?;
-    if from_ver < 16 {
-        let extra_metric_cols = [
-            "disk_read INTEGER NOT NULL DEFAULT 0",
-            "disk_write INTEGER NOT NULL DEFAULT 0",
-            "temp REAL NOT NULL DEFAULT 0",
-            "cpu_steal REAL NOT NULL DEFAULT 0",
-        ];
-        add_columns(&tx, "metric", &extra_metric_cols)?;
-        add_columns(&tx, "metric_hour", &extra_metric_cols)?;
-        add_columns(
-            &tx,
-            "ping_task",
-            &[
-                "kind TEXT NOT NULL DEFAULT 'tcp'",
-                "expect_code INTEGER NOT NULL DEFAULT 0",
-                "expect_keyword TEXT NOT NULL DEFAULT ''",
-                "last_cert_days INTEGER",
-                "last_status INTEGER",
-            ],
-        )?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);")?;
-    }
-    if from_ver < 17 {
-        add_column(&tx, "node", "mute_until INTEGER NOT NULL DEFAULT 0")?;
-        add_column(&tx, "ping_task", "last_jitter INTEGER")?;
-        tx.execute_batch(CHANNELS)?;
-    }
-    if from_ver < 18 {
-        step_v18(&tx, keyring)?;
-    }
-    if from_ver < 19 {
-        step_v19(&tx, keyring)?;
-    }
-    if from_ver < 20 {
-        tx.execute_batch(WEB_PUSH)?;
-        tx.execute_batch(
-            "INSERT OR IGNORE INTO webpush_subscription(id, scope, endpoint, p256dh, auth, created_at)
-             SELECT id, 'status:' || scope, endpoint, p256dh, auth, created_at
-             FROM webpush_sub WHERE scope <> 'admin'
-               AND NOT EXISTS (SELECT 1 FROM setting WHERE key = 'webpush_scope_migrated');
-             DELETE FROM webpush_sub WHERE scope = 'admin';",
-        )?;
-        put_setting(&tx, "webpush_scope_migrated", "1")?;
-        add_columns(&tx, "session", &["source TEXT NOT NULL DEFAULT ''", "source_id TEXT NOT NULL DEFAULT ''"])?;
-        tx.execute("DELETE FROM session WHERE source = ''", [])?;
-        if setting(&tx, "register_key_hash")?.is_none() && setting(&tx, "register_key")?.is_some() {
-            put_setting(&tx, "register_key", "")?;
-            put_setting(&tx, "register_until", "0")?;
+    let add = |table, fields: &[(&str, &str)]| append(table, fields, false);
+    let node = |fields: &[(&str, &str)]| add("node", fields);
+    let task = |fields: &[(&str, &str)]| add("ping_task", fields);
+
+    for version in (1..=SCHEMA_VERSION).filter(|&v| v > from_ver) {
+        match version {
+            1 => {
+                add("traffic", &[("day_rx", ZERO), ("day_tx", ZERO), ("day_start", EMPTY)])?;
+                node(&[("ipv4", EMPTY), ("ipv6", EMPTY), ("last_seen", ZERO)])?;
+                step_v1(&tx)?;
+            }
+            2 if schema_contains(&tx, "metric", "load1")? => {
+                tx.execute("ALTER TABLE metric DROP COLUMN load1", [])?;
+            }
+            3 => node(&[("country", EMPTY)])?,
+            4 => node(&[("notify", ZERO), ("down_since", ZERO)])?,
+            5 => {
+                node(&[
+                    ("country_ip", EMPTY), ("country_pin", EMPTY),
+                    ("ipv4_pin", EMPTY), ("ipv6_pin", EMPTY),
+                ])?;
+                tx.execute("UPDATE node SET country_ip = ip WHERE country != ''", [])?;
+            }
+            6 => task(&[("auto_join", ZERO)])?,
+            7 => node(&[("group_name", EMPTY)])?,
+            8 => node(&[("country_prev_ip", EMPTY), ("country_prev", EMPTY)])?,
+            9 => task(&[("sort", ZERO)])?,
+            10 => add("metric", &[("net_rx_max", ZERO), ("net_tx_max", ZERO)])?,
+            11 => {
+                add("metric", &[("cpu_max", REAL_ZERO)])?;
+                tx.execute_batch(HOURLY)?;
+            }
+            12 => node(&[("public_remark", EMPTY)])?,
+            13 => node(&[("ip_other", EMPTY)])?,
+            14 => node(&[("traffic_reset_time", ZERO), ("billing_timezone", EMPTY)])?,
+            15 => node(&[("traffic_base", "INTEGER NOT NULL DEFAULT 1024")])?,
+            16 => {
+                for table in ["metric", "metric_hour"] {
+                    add(table, &[
+                        ("disk_read", ZERO), ("disk_write", ZERO),
+                        ("temp", REAL_ZERO), ("cpu_steal", REAL_ZERO),
+                    ])?;
+                }
+                task(&[
+                    ("kind", "TEXT NOT NULL DEFAULT 'tcp'"),
+                    ("expect_code", ZERO), ("expect_keyword", EMPTY),
+                    ("last_cert_days", "INTEGER"), ("last_status", "INTEGER"),
+                ])?;
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);")?;
+            }
+            17 => {
+                node(&[("mute_until", ZERO)])?;
+                task(&[("last_jitter", "INTEGER")])?;
+                tx.execute_batch(CHANNELS)?;
+            }
+            18 => {
+                node(&[("token_hash", EMPTY), ("watch_targets", EMPTY), ("probe_extra", ZERO)])?;
+                step_v18(&tx, keyring)?;
+            }
+            19 => {
+                node(&[("rbl_hits", EMPTY), ("rbl_checked_at", ZERO)])?;
+                add("session", &[
+                    ("user_id", ZERO), ("username", EMPTY),
+                    ("role", "TEXT NOT NULL DEFAULT 'admin'"), ("allowed_groups", EMPTY),
+                ])?;
+                add("status_page", &[("custom_domain", EMPTY)])?;
+                tx.execute_batch(INTEGRATIONS)?;
+                tx.execute_batch(SUBSCRIPTIONS)?;
+                seal_plaintext_settings(&tx, keyring)?;
+            }
+            20 => {
+                tx.execute_batch(WEB_PUSH)?;
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO webpush_subscription(id, scope, endpoint, p256dh, auth, created_at)
+                     SELECT id, 'status:' || scope, endpoint, p256dh, auth, created_at
+                     FROM webpush_sub WHERE scope <> 'admin'
+                       AND NOT EXISTS (SELECT 1 FROM setting WHERE key = 'webpush_scope_migrated');
+                     DELETE FROM webpush_sub WHERE scope = 'admin';",
+                )?;
+                put_setting(&tx, "webpush_scope_migrated", "1")?;
+                add("session", &[("source", EMPTY), ("source_id", EMPTY)])?;
+                tx.execute("DELETE FROM session WHERE source = ''", [])?;
+                if setting(&tx, "register_key_hash")?.is_none() && setting(&tx, "register_key")?.is_some() {
+                    put_setting(&tx, "register_key", "")?;
+                    put_setting(&tx, "register_until", "0")?;
+                }
+            }
+            21 => tx.execute_batch(EVENTS)?,
+            22 => {
+                if let Some(secret) = setting(&tx, "github_client_secret")?
+                    .filter(|v| !v.is_empty() && !v.starts_with(ENC_PREFIX))
+                {
+                    put_setting(&tx, "github_client_secret", &keyring.seal(&secret)?)?;
+                }
+            }
+            23 => {
+                let source = &[("source_hash", EMPTY)];
+                add("status_subscriber", source)?;
+                append("webpush_subscription", source, true)?;
+            }
+            24 => {
+                append("ping_task", &[("card_pin", ZERO), ("chain", EMPTY)], true)?;
+                append("push_check", &[
+                    ("public", ZERO), ("node_id", "INTEGER"), ("chain", EMPTY),
+                    ("fail_streak", ZERO), ("alert_after", "INTEGER NOT NULL DEFAULT 3"),
+                ], true)?;
+                tx.execute_batch(SAMPLES)?;
+            }
+            25 => append("node", &[("ip_rir_country", EMPTY)], true)?,
+            _ => {} // No column changes for v2 without load1, or for v26.
         }
-    }
-    if from_ver < 21 {
-        tx.execute_batch(EVENTS)?;
-    }
-    if from_ver < 22 {
-        if let Some(secret) = setting(&tx, "github_client_secret")?
-            .filter(|v| !v.is_empty() && !v.starts_with(ENC_PREFIX))
-        {
-            put_setting(&tx, "github_client_secret", &keyring.seal(&secret)?)?;
-        }
-    }
-    if from_ver < 23 {
-        add_column(&tx, "status_subscriber", "source_hash TEXT NOT NULL DEFAULT ''")?;
-        if !columns_of(&tx, "webpush_subscription")?.is_empty() {
-            add_column(&tx, "webpush_subscription", "source_hash TEXT NOT NULL DEFAULT ''")?;
-        }
-    }
-    if from_ver < 24 {
-        if !columns_of(&tx, "ping_task")?.is_empty() {
-            add_columns(&tx, "ping_task", &["card_pin INTEGER NOT NULL DEFAULT 0", "chain TEXT NOT NULL DEFAULT ''"])?;
-        }
-        if !columns_of(&tx, "push_check")?.is_empty() {
-            add_columns(
-                &tx,
-                "push_check",
-                &[
-                    "public INTEGER NOT NULL DEFAULT 0",
-                    "node_id INTEGER",
-                    "chain TEXT NOT NULL DEFAULT ''",
-                    "fail_streak INTEGER NOT NULL DEFAULT 0",
-                    "alert_after INTEGER NOT NULL DEFAULT 3",
-                ],
-            )?;
-        }
-        tx.execute_batch(SAMPLES)?;
-    }
-    if from_ver < 25 && !columns_of(&tx, "node")?.is_empty() {
-        add_column(&tx, "node", "ip_rir_country TEXT NOT NULL DEFAULT ''")?;
     }
 
-    const CONDITIONAL_INDEXES: [(&str, &str, &str); 5] = [
-        ("node", "token_hash", "CREATE INDEX IF NOT EXISTS idx_node_token_hash ON node(token_hash);"),
-        ("status_page", "custom_domain", "CREATE INDEX IF NOT EXISTS idx_status_page_domain ON status_page(custom_domain);"),
-        ("push_check", "token_hash", "CREATE INDEX IF NOT EXISTS idx_push_check_token ON push_check(token_hash);"),
-        ("status_subscriber", "source_hash", "CREATE INDEX IF NOT EXISTS idx_status_subscriber_source ON status_subscriber(source_hash);"),
-        ("webpush_subscription", "source_hash", "CREATE INDEX IF NOT EXISTS idx_webpush_subscription_source ON webpush_subscription(source_hash);"),
-    ];
-    for (table, col, ddl) in CONDITIONAL_INDEXES {
-        if columns_of(&tx, table)?.contains(col) {
-            tx.execute_batch(ddl)?;
+    for (table, column, index) in [
+        ("node", "token_hash", "idx_node_token_hash"),
+        ("status_page", "custom_domain", "idx_status_page_domain"),
+        ("push_check", "token_hash", "idx_push_check_token"),
+        ("status_subscriber", "source_hash", "idx_status_subscriber_source"),
+        ("webpush_subscription", "source_hash", "idx_webpush_subscription_source"),
+    ] {
+        if columns_of(&tx, table)?.contains(column) {
+            tx.execute(&format!("CREATE INDEX IF NOT EXISTS {index} ON {table}({column})"), [])?;
         }
     }
 
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
-    tx.commit()?;
-    Ok(())
+    tx.commit().map_err(Into::into)
 }
 
 #[cfg(test)]

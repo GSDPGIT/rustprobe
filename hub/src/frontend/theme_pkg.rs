@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -32,7 +32,7 @@ const ERR_NOT_GZIP: &str = "选的不是主题包：到主题仓库的 Releases 
 #[include = "preview.png"]
 struct EmbeddedPreview;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Theme {
     pub name: String, pub short: String, pub description: String,
     pub version: String, pub author: String, pub url: String,
@@ -88,14 +88,17 @@ pub(super) fn external_theme_dist(themes_dir: &Path, short: &str) -> Option<Them
     ThemeDir(themes_dir.canonicalize().ok()?).directory(key)?.dist()
 }
 
-fn load_manifest(pkg_dir: &ThemeDir, short: &str) -> Option<Theme> {
-    let raw = pkg_dir.read("theme.json")?;
+fn decode_manifest(raw: &[u8]) -> Result<Theme> {
     if raw.len() > MAX_MANIFEST_BYTES {
-        return None;
+        refuse!("theme.json 过大");
     }
-    let mut meta: Theme = serde_json::from_slice(&raw)
+    serde_json::from_slice(raw).context(crate::Shown("theme.json 格式不对".into()))
+}
+
+fn load_manifest(pkg_dir: &ThemeDir, short: &str) -> Option<Theme> {
+    let mut meta = decode_manifest(&pkg_dir.read("theme.json")?)
         .inspect_err(|err| {
-            tracing::warn!("{short}/theme.json is not a valid manifest; the theme is left out: {err}");
+            tracing::warn!("{short}/theme.json is not a valid manifest; the theme is left out: {err:#}");
         })
         .ok()?;
     let trimmed = meta.url.trim();
@@ -106,11 +109,15 @@ fn load_manifest(pkg_dir: &ThemeDir, short: &str) -> Option<Theme> {
 }
 
 fn builtin_theme() -> Theme {
-    let embedded = serde_json::from_str::<Theme>(include_str!("../../../web-theme/theme.json")).unwrap_or_else(|_| Theme {
-        name: "Default".into(), short: "default".into(), description: String::new(), version: "1.0.0".into(),
-        author: String::new(), url: String::new(), config: None, selected: false, builtin: true, preview: false,
-    });
-    Theme { builtin: true, ..embedded }
+    let mut theme = serde_json::from_str(include_str!("../../../web-theme/theme.json"))
+        .unwrap_or_else(|_| Theme {
+            name: "Default".into(),
+            short: "default".into(),
+            version: "1.0.0".into(),
+            ..Theme::default()
+        });
+    theme.builtin = true;
+    theme
 }
 
 // Keep directory-entry matching (including case and symlink handling) identical
@@ -244,16 +251,11 @@ fn unpack_bounded<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -> Result
         if kind.is_file() {
             file_count += 1;
         }
-        let mut cur_dir = if kind.is_dir() {
-            Some(rel_path.as_path())
-        } else {
-            rel_path.parent()
-        };
-        while let Some(d) = cur_dir {
-            if d.file_name().is_none() || !dir_set.insert(d.to_path_buf()) {
+        // A file contributes its parents; a directory also counts itself.
+        for dir in rel_path.ancestors().skip(usize::from(kind.is_file())) {
+            if dir.file_name().is_none() || !dir_set.insert(dir.to_owned()) {
                 break;
             }
-            cur_dir = d.parent();
         }
         if file_count + dir_set.len() > MAX_ENTRIES {
             refuse!("主题包里的文件和目录超过 {MAX_ENTRIES} 个");
@@ -266,56 +268,39 @@ fn unpack_bounded<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -> Result
 }
 
 fn generate_gzip_sidecars(dir: &Path) {
-    let Ok(iter) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in iter.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        let path = entry.path();
-        if ft.is_dir() {
-            generate_gzip_sidecars(&path);
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if fname.ends_with(".gz") || fname.ends_with(".br") {
-            continue;
-        }
-        let Ok(raw) = fs::read(&path) else { continue };
-        if raw.is_empty() {
-            continue;
-        }
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        if enc.write_all(&raw).is_err() {
-            continue;
-        }
-        let Ok(gz) = enc.finish() else { continue };
-        if gz.len() < raw.len() {
-            let out_path = PathBuf::from(format!("{}.gz", path.display()));
-            if fs::write(&out_path, gz).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o644));
-                }
-            }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            generate_gzip_sidecars(&entry.path());
+        } else if kind.is_file() {
+            let _ = compress_asset(&entry.path());
         }
     }
+}
+
+fn compress_asset(path: &Path) -> Option<()> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with(".gz") || name.ends_with(".br") {
+        return None;
+    }
+    let raw = fs::read(path).ok().filter(|bytes| !bytes.is_empty())?;
+    let gzip = crate::api::gzip_bytes(&raw).filter(|bytes| bytes.len() < raw.len())?;
+    let output = path.with_file_name(format!("{name}.gz"));
+    fs::write(&output, gzip).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
+    }
+    Some(())
 }
 
 fn promote_theme(themes_dir: &Path, staging: &Path, expect: Option<&str>) -> Result<Theme> {
     let Some(raw) = read_inside(staging, "theme.json") else {
         refuse!("主题包里没有 theme.json，下载的若是 Source code，换成 Releases 里的 theme.tar.gz");
     };
-    if raw.len() > MAX_MANIFEST_BYTES {
-        refuse!("theme.json 过大");
-    }
-    let meta: Theme =
-        serde_json::from_slice(&raw).context(crate::Shown("theme.json 格式不对".into()))?;
+    let meta = decode_manifest(&raw)?;
     if !valid_short(&meta.short) {
         refuse!("theme.json 里的 short 不能作为目录名：{:?}", meta.short);
     }
@@ -406,15 +391,8 @@ mod tests {
     use super::*;
     use crate::frontend::fixture::Package;
 
-    fn build_tar_gz(files: &[(&str, &[u8])], symlink: Option<(&str, &str)>) -> Vec<u8> {
-        let mut archive = Package::new();
-        for &(name, bytes) in files {
-            archive.file(name, bytes, 0o666);
-        }
-        if let Some((link, target)) = symlink {
-            archive.symlink(link, target);
-        }
-        archive.finish()
+    fn shown(result: Result<Theme>) -> String {
+        result.unwrap_err().downcast::<crate::Shown>().unwrap().0
     }
 
     #[test]
@@ -442,35 +420,29 @@ mod tests {
         let base = tmp.0.clone();
         let manifest = br#"{"name":"x","short":"x","description":"","version":"1","author":"a","url":""}"#;
 
-        let make_sized = |sizes: &[u64]| {
-            let mut archive = Package::new();
+        let install_sizes = |sizes: &[u64]| {
+            let mut archive = Package::theme(manifest, b"x", 0o644);
             archive.directory("dist/");
-            archive.file("theme.json", manifest, 0o644);
-            archive.file("dist/index.html", b"x", 0o644);
             for (i, &size) in sizes.iter().enumerate() {
                 archive.file(&format!("dist/{i}.bin"), &vec![0; size as usize], 0o644);
             }
-            archive.finish()
+            install(&base, archive.finish().as_slice(), None)
         };
 
         let headroom = MAX_TOTAL_EXPANDED - (manifest.len() as u64 + 1);
-        assert!(install(&base, &make_sized(&[MAX_SINGLE_FILE])[..], None).is_ok());
-        assert!(install(&base, &make_sized(&[MAX_SINGLE_FILE + 1])[..], None).is_err());
-        let full: Vec<u64> = [MAX_SINGLE_FILE; 7]
-            .into_iter()
-            .chain([headroom - 7 * MAX_SINGLE_FILE])
-            .collect();
-        assert!(install(&base, &make_sized(&full)[..], None).is_ok());
-        let over: Vec<u64> = full.iter().copied().chain([1]).collect();
-        assert!(install(&base, &make_sized(&over)[..], None).is_err());
+        assert!(install_sizes(&[MAX_SINGLE_FILE]).is_ok());
+        assert!(install_sizes(&[MAX_SINGLE_FILE + 1]).is_err());
+        let mut sizes = vec![MAX_SINGLE_FILE; 7];
+        sizes.push(headroom - 7 * MAX_SINGLE_FILE);
+        assert!(install_sizes(&sizes).is_ok());
+        sizes.push(1);
+        assert!(install_sizes(&sizes).is_err());
 
         let pack_entries = |total: usize| {
             let extra = (total - 3) % 2 == 1;
             let spread = (total - 3 - usize::from(extra)) / 2;
-            let mut archive = Package::new();
-            archive.file("theme.json", manifest, 0o644);
+            let mut archive = Package::theme(manifest, b"x", 0o644);
             archive.directory("dist/");
-            archive.file("dist/index.html", b"x", 0o644);
             if extra {
                 archive.file("dist/extra", b"x", 0o644);
             }
@@ -480,13 +452,12 @@ mod tests {
                 }
                 archive.file(&format!("d{i}/f"), b"x", 0o644);
             }
-            archive.finish()
+            install(&base, archive.finish().as_slice(), None)
         };
-        assert!(install(&base, &pack_entries(MAX_ENTRIES)[..], None).is_ok());
-        let err = install(&base, &pack_entries(MAX_ENTRIES + 1)[..], None).unwrap_err();
+        assert!(pack_entries(MAX_ENTRIES).is_ok());
         assert_eq!(
-            err.downcast_ref::<crate::Shown>().map(|s| s.0.as_str()),
-            Some(format!("主题包里的文件和目录超过 {MAX_ENTRIES} 个").as_str())
+            shown(pack_entries(MAX_ENTRIES + 1)),
+            format!("主题包里的文件和目录超过 {MAX_ENTRIES} 个")
         );
     }
 
@@ -496,8 +467,10 @@ mod tests {
         let base = tmp.0.clone();
         let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#.as_bytes();
 
-        let ok = install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v1")], None)[..], None).unwrap();
-        assert_eq!(ok.short, "sample");
+        let load = |bytes: &[u8]| install(&base, bytes, None);
+        let sample = |index: &[u8]| Package::theme(manifest, index, 0o666);
+        let publish = |archive: Package| load(&archive.finish()).unwrap();
+        assert_eq!(publish(sample(b"v1")).short, "sample");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -505,39 +478,39 @@ mod tests {
             assert_eq!(mode, 0o644);
         }
 
-        install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v2"), ("dist/old.js", b"x")], None)[..], None).unwrap();
-        install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v3")], None)[..], None).unwrap();
+        let mut second = sample(b"v2");
+        second.file("dist/old.js", b"x", 0o666);
+        publish(second);
+        publish(sample(b"v3"));
         assert!(!base.join("sample/dist/old.js").exists());
 
-        // Bad archives, symlinks, mismatched expect, non-gzip, truncated/CRC tampered, oversized trailer
-        assert!(install(&base, &build_tar_gz(&[("theme.json", manifest)], None)[..], None).is_err());
-        assert!(install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"x")], Some(("dist/l", "/etc/passwd")))[..], None).is_err());
-        assert!(install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v4")], None)[..], Some("other")).is_err());
-        assert_eq!(
-            install(&base, &b"PK\x03\x04"[..], None).unwrap_err().downcast_ref::<crate::Shown>().map(|s| s.0.as_str()),
-            Some(ERR_NOT_GZIP)
-        );
-        let full = build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v9")], None);
-        assert_eq!(
-            install(&base, &full[..full.len() / 2][..], None).unwrap_err().downcast_ref::<crate::Shown>().map(|s| s.0.as_str()),
-            Some(ERR_CORRUPT)
-        );
-        let mut flipped = full.clone();
-        let idx = flipped.len() - 8;
-        flipped[idx] ^= 1;
-        assert_eq!(
-            install(&base, &flipped[..], None).unwrap_err().downcast_ref::<crate::Shown>().map(|s| s.0.as_str()),
-            Some(ERR_CORRUPT)
-        );
+        let mut incomplete = Package::new();
+        incomplete.file("theme.json", manifest, 0o666);
+        assert!(load(&incomplete.finish()).is_err());
+        let mut linked = sample(b"x");
+        linked.symlink("dist/l", "/etc/passwd");
+        assert!(load(&linked.finish()).is_err());
+        assert!(install(&base, sample(b"v4").finish().as_slice(), Some("other")).is_err());
+        assert_eq!(shown(load(b"PK\x03\x04")), ERR_NOT_GZIP);
 
-        // Preview & default override & removal
-        install(&base, &build_tar_gz(&[("theme.json", manifest), ("dist/index.html", b"v3"), ("preview.png", b"PNG")], None)[..], None).unwrap();
+        let mut damaged = sample(b"v9").finish();
+        assert_eq!(shown(load(&damaged[..damaged.len() / 2])), ERR_CORRUPT);
+        let crc = damaged.len() - 8;
+        damaged[crc] ^= 1;
+        assert_eq!(shown(load(&damaged)), ERR_CORRUPT);
+        assert_eq!(fs::read(base.join("sample/dist/index.html")).unwrap(), b"v3");
+
+        let mut previewed = sample(b"v3");
+        previewed.file("preview.png", b"PNG", 0o666);
+        publish(previewed);
         assert_eq!(preview(&base, "sample").unwrap(), b"PNG");
 
         let def_m = r#"{"name":"默认主题","short":"default","description":"","version":"9","author":"a","url":""}"#.as_bytes();
-        install(&base, &build_tar_gz(&[("theme.json", def_m), ("dist/index.html", b"d1"), ("preview.png", b"DISK")], None)[..], None).unwrap();
-        let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
-        app.themes = base.clone();
+        let mut replacement = Package::theme(def_m, b"d1", 0o666);
+        replacement.file("preview.png", b"DISK", 0o666);
+        publish(replacement);
+        assert_eq!(preview(&base, "default").unwrap(), b"DISK");
+        let app = crate::frontend::fixture::app_at(&base);
         let list = themes(&app).unwrap();
         assert_eq!(list.iter().filter(|t| t.short == "default").count(), 1);
         assert!(!list[0].builtin && list[0].version == "9");
