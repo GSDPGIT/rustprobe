@@ -1,5 +1,5 @@
 import { memo, useCallback, useRef, useState } from "react"
-import { viewportObserver } from "../../../../web-shared/viewport"
+import { observeSlot } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
@@ -210,17 +210,15 @@ export function widthAnchors(rows: Node[]) {
   return anchors
 }
 
-const observeRow = viewportObserver(320)
-
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const { node, dragged, selected, deferred, rowClass } = props
   const [spacer, setSpacer] = useState<number | null>(0)
-  const watch = useCallback((row: HTMLTableRowElement) => observeRow(row, entry => {
-    if (entry.isIntersecting) setSpacer(null)
+  const watch = useCallback((row: HTMLTableRowElement) => observeSlot(row, (visible, height) => {
+    if (visible) setSpacer(null)
     else if (row.cells.length && !row.matches(":focus-within") && !row.querySelector('[aria-expanded="true"]')) {
-      setSpacer(entry.boundingClientRect.height)
+      setSpacer(height)
     }
   }), [])
   const mount = !deferred || dragged || spacer === null

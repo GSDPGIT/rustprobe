@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { viewportObserver, watchFullDocument } from "../../../web-shared/viewport"
+import { observeSlot, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
 
 export type Density = "compact" | "standard" | "comfortable"
@@ -7,8 +7,6 @@ export type Density = "compact" | "standard" | "comfortable"
 export function densityOf(value: string): Density {
   return value === "compact" || value === "comfortable" ? value : "standard"
 }
-
-const observe = viewportObserver(320)
 
 export function useCardWindow(count: number) {
   const large = count > 36 && typeof IntersectionObserver !== "undefined"
@@ -36,11 +34,9 @@ export function TelemetryCard({ windowed, eager, density, ...card }: CardProps) 
 
   useLayoutEffect(() => {
     if (!windowed || !host.current) return
-    return observe(host.current, entry => {
-      if (!entry.isIntersecting && entry.target.firstElementChild && entry.boundingClientRect.height > 0) {
-        measured.current = { key: geometry, height: entry.boundingClientRect.height }
-      }
-      setNear(entry.isIntersecting)
+    return observeSlot(host.current, (visible, height) => {
+      if (!visible && host.current?.firstElementChild && height > 0) measured.current = { key: geometry, height }
+      setNear(visible)
     })
   }, [windowed, geometry])
 

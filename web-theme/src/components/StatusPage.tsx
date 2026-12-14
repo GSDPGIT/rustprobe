@@ -1,5 +1,5 @@
 import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
+import { MatrixTable, Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
 import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
@@ -445,46 +445,43 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                   <span className="text-[11px] text-muted-foreground">24h RTT / Jitter</span>
                 </Split>
                 <div className="surface overflow-x-auto">
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-border/80 bg-muted/35">
-                        <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
-                        {matrixTasks.map((task) => (
-                          <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
-                            <div className="flex flex-col items-center gap-0.5">
-                              <span>{task.name}</span>
-                              {task.cert_days !== null && <span className="tnum inline-flex items-center gap-0.5 text-[10px] font-normal text-muted-foreground"><IconLock className="size-2.5" />SSL {task.cert_days}天</span>}
-                            </div>
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/60">
-                      {matrixNodes.map((node) => {
-                        const cells = matrixCellMap.get(node.id) ?? {}
-                        return (
-                          <tr key={node.id} className="hover:bg-accent/30">
-                            <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
-                              <Row><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Row>
-                            </td>
-                            {matrixTasks.map((task) => {
-                              const c = cells[String(task.id)], ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
-                              return (
-                                <td key={task.id} className="p-1.5 text-center">
-                                  {c ? (
-                                    <span className={cn("tnum inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 font-medium ring-1 ring-inset", matrixCellTone(c))}>
-                                      <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
-                                      {ok && c.jitter != null && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
-                                    </span>
-                                  ) : <span className="text-muted-foreground/45">—</span>}
-                                </td>
-                              )
-                            })}
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
+                  <MatrixTable columns={
+                    <>
+                      <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
+                      {matrixTasks.map((task) => (
+                        <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span>{task.name}</span>
+                            {task.cert_days !== null && <span className="tnum inline-flex items-center gap-0.5 text-[10px] font-normal text-muted-foreground"><IconLock className="size-2.5" />SSL {task.cert_days}天</span>}
+                          </div>
+                        </th>
+                      ))}
+                    </>
+                  }>
+                    {matrixNodes.map((node) => {
+                      const cells = matrixCellMap.get(node.id) ?? {}
+                      return (
+                        <tr key={node.id} className="hover:bg-accent/30">
+                          <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
+                            <Row><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Row>
+                          </td>
+                          {matrixTasks.map((task) => {
+                            const c = cells[String(task.id)], ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
+                            return (
+                              <td key={task.id} className="p-1.5 text-center">
+                                {c ? (
+                                  <span className={cn("tnum inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 font-medium ring-1 ring-inset", matrixCellTone(c))}>
+                                    <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
+                                    {ok && c.jitter != null && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
+                                  </span>
+                                ) : <span className="text-muted-foreground/45">—</span>}
+                              </td>
+                            )
+                          })}
+                        </tr>
+                      )
+                    })}
+                  </MatrixTable>
                 </div>
               </section>
             )}

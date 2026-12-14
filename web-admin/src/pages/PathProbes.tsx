@@ -9,11 +9,9 @@ import {
   SelectItem,
   Skeleton,
   Stack,
-  Table,
-  TableBody,
+  DataGrid,
   TableCell,
   TableHead,
-  TableHeader,
   TableRow,
   Toolbar,
 } from "@/components/ui"
@@ -48,23 +46,24 @@ function ProbeResults({ run, busy }: { run: Run; busy: boolean }) {
         <p className="text-sm text-muted-foreground">{dl && run.target === "cloudflare" ? "Cloudflare 下载（speed.cloudflare.com）" : targetLabel(run.target)}</p>
       </header>
       <div role="status" className="sr-only">{busy ? `已结束 ${run.outcomes.filter((o) => o.kind === "result" || o.kind === "failed").length} 条链路测试` : "链路测速结束"}</div>
-      <Table>
-        <TableHeader><TableRow><TableHead scope="col">链路</TableHead>{dl ? <><TableHead scope="col">下载速率</TableHead><TableHead scope="col">样本 / 耗时</TableHead></> : <><TableHead scope="col">整条链路 RTT</TableHead><TableHead scope="col">出口 ICMP RTT</TableHead></>}<TableHead scope="col">状态</TableHead></TableRow></TableHeader>
-        <TableBody>
-          {run.plan.map((step, i) => {
-            const out = run.outcomes[i], m = out.kind === "result" ? out.measurement : null, st = describeOutcome(step, out)
-            const sample = m?.bytes != null && m.elapsed_us != null ? `${(m.bytes / 1024 / 1024).toFixed(2)} MiB / ${(m.elapsed_us / 1_000_000).toFixed(2)} s` : "—"
-            return (
-              <TableRow key={step.path.length}>
-                <TableCell className="min-w-36 font-medium whitespace-normal break-words" title={step.path.map((n) => n.alias).join(" → ")}>{step.path.map(nodeLabel).join(" → ")}</TableCell>
-                {dl ? <><TableCell className="tnum font-medium">{m ? formatProbeSpeed(m) : "—"}</TableCell><TableCell className="tnum text-muted-foreground">{sample}</TableCell></>
-                  : <><TableCell className="tnum font-medium">{formatProbeRtt(m?.end_to_end_us ?? null)}</TableCell><TableCell className="tnum">{formatProbeRtt(m?.exit_rtt_us ?? null)}</TableCell></>}
-                <TableCell className={`min-w-32 whitespace-normal ${st.failed ? "text-destructive" : "text-muted-foreground"}`}>{st.text}</TableCell>
-              </TableRow>
-            )
-          })}
-        </TableBody>
-      </Table>
+      <DataGrid columns={
+        <>
+          <TableHead scope="col">链路</TableHead>{dl ? <><TableHead scope="col">下载速率</TableHead><TableHead scope="col">样本 / 耗时</TableHead></> : <><TableHead scope="col">整条链路 RTT</TableHead><TableHead scope="col">出口 ICMP RTT</TableHead></>}<TableHead scope="col">状态</TableHead>
+        </>
+      }>
+        {run.plan.map((step, i) => {
+          const out = run.outcomes[i], m = out.kind === "result" ? out.measurement : null, st = describeOutcome(step, out)
+          const sample = m?.bytes != null && m.elapsed_us != null ? `${(m.bytes / 1024 / 1024).toFixed(2)} MiB / ${(m.elapsed_us / 1_000_000).toFixed(2)} s` : "—"
+          return (
+            <TableRow key={step.path.length}>
+              <TableCell className="min-w-36 font-medium whitespace-normal break-words" title={step.path.map((n) => n.alias).join(" → ")}>{step.path.map(nodeLabel).join(" → ")}</TableCell>
+              {dl ? <><TableCell className="tnum font-medium">{m ? formatProbeSpeed(m) : "—"}</TableCell><TableCell className="tnum text-muted-foreground">{sample}</TableCell></>
+                : <><TableCell className="tnum font-medium">{formatProbeRtt(m?.end_to_end_us ?? null)}</TableCell><TableCell className="tnum">{formatProbeRtt(m?.exit_rtt_us ?? null)}</TableCell></>}
+              <TableCell className={`min-w-32 whitespace-normal ${st.failed ? "text-destructive" : "text-muted-foreground"}`}>{st.text}</TableCell>
+            </TableRow>
+          )
+        })}
+      </DataGrid>
     </Card>
   )
 }

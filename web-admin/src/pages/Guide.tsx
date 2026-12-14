@@ -11,11 +11,9 @@ import {
   Row,
   Split,
   Stack,
-  Table,
-  TableBody,
+  DataGrid,
   TableCell,
   TableHead,
-  TableHeader,
   TableRow,
   Toolbar,
 } from "@/components/ui"
@@ -89,10 +87,11 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
     if (b.type === "code") return <CodeBlock key={idx} title={b.title} lang={b.lang} code={b.code} site={site} />
     if (b.type === "table") return (
       <div key={idx} className="overflow-x-auto rounded-lg border">
-        <Table>
-          <TableHeader><TableRow>{b.headers.map((h) => <TableHead key={h} className="whitespace-nowrap text-xs">{h}</TableHead>)}</TableRow></TableHeader>
-          <TableBody>{b.rows.map((row, r) => <TableRow key={r}>{row.map((c, j) => <TableCell key={j} className={`text-xs leading-relaxed ${j === 0 ? "font-medium text-foreground" : "text-muted-foreground"}`}>{c}</TableCell>)}</TableRow>)}</TableBody>
-        </Table>
+        <DataGrid columns={
+          b.headers.map((h) => <TableHead key={h} className="whitespace-nowrap text-xs">{h}</TableHead>)
+        }>
+          {b.rows.map((row, r) => <TableRow key={r}>{row.map((c, j) => <TableCell key={j} className={`text-xs leading-relaxed ${j === 0 ? "font-medium text-foreground" : "text-muted-foreground"}`}>{c}</TableCell>)}</TableRow>)}
+        </DataGrid>
       </div>
     )
     if (b.type === "steps") return (

@@ -1,7 +1,7 @@
 import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
-import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
+import { MatrixTable, Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, bucketBy, matrixScope, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
 import { buildDemoLatencyMatrix, isDemoShowcaseHost } from "@/lib/demoPreviewNodes"
@@ -316,77 +316,74 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
         <div className="surface relative overflow-hidden">
           {overflow && <Split gap={0} className="border-b border-border/60 bg-muted/25 px-3 py-1.5 text-[11px] text-muted-foreground sm:hidden"><span>共 {tasks.length} 条线路 · 点击列头可排序</span><span className="font-medium text-brand">{moreRight ? "左右滑动 →" : "已滑到底"}</span></Split>}
           <div ref={scrollerRef} onScroll={syncScroll} className="overflow-x-auto">
-            <table className="w-full border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-border/80 bg-muted/35">
-                  <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-3 text-left font-semibold text-foreground backdrop-blur-xs">监控节点 ({sorted.length})</th>
-                  {([["health", "健康分", "0–100", "点击按节点综合健康评分 (0–100) 排序", "min-w-20 bg-muted/45 px-2 py-2.5 text-center align-top"], ["avg", "综合均值", "跨线路平均", "点击按各节点综合均延迟排序", "min-w-26 border-r border-border/60 bg-muted/45 px-2.5 py-2.5 text-center align-top"]] as const).map(([key, title, sub, tip, thCls]) => {
-                    const on = activeSort === key
-                    return (
-                      <th key={key} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className={thCls}>
-                        <button type="button" onClick={() => toggleSort(key)} title={tip} className={cn("group mx-auto flex w-full flex-col items-center gap-0.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
-                          <span className="flex items-center gap-1 font-semibold text-foreground"><span>{title}</span>{sortArrow(on)}</span>
-                          <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
-                        </button>
-                      </th>
-                    )
-                  })}
-                  {tasks.map((t) => {
-                    const on = activeSort === t.id
-                    return (
-                      <th key={t.id} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className="min-w-34 px-2 py-2 text-center align-top sm:min-w-36 sm:px-2.5 sm:py-2.5">
-                        <button type="button" onClick={() => toggleSort(t.id)} title={`点击按「${t.name}」延迟排序`} className={cn("group mx-auto flex w-full flex-col items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
-                          <Row gap={1} className="font-semibold text-foreground"><span>{t.name}</span><span className={cn("rounded px-1.5 py-px text-[9px] font-semibold uppercase", protoStyle(t.kind))}>{t.kind}</span>{sortArrow(on)}</Row>
-                          {(t.last_status !== null || t.cert_days !== null || t.last_jitter != null) && (
-                            <Cluster gap={1} className="tnum justify-center text-[10px]">
-                              {t.last_status !== null && <span className={cn("rounded px-1.5 py-px font-medium ring-1 ring-inset", httpStyle(t.last_status))}>{t.last_status} {t.last_status >= 200 && t.last_status < 300 ? "OK" : ""}</span>}
-                              {t.cert_days !== null && <span title={`HTTPS TLS 证书剩余有效期 ${t.cert_days} 天`} className={cn("inline-flex items-center gap-0.5 rounded px-1.5 py-px font-medium ring-1 ring-inset", t.cert_days < 0 ? "bg-danger/15 text-danger ring-danger/30" : t.cert_days < 14 ? "bg-warn/18 text-warn ring-warn/35" : "bg-muted/80 text-muted-foreground ring-border")}><IconLock className="size-2.5" />{t.cert_days < 0 ? `过期${-t.cert_days}天` : `${t.cert_days}天`}</span>}
-                              {t.last_jitter != null && t.last_status === null && <span className="text-muted-foreground">均值抖动 ±{Math.round(t.last_jitter)}ms</span>}
-                            </Cluster>
-                          )}
-                        </button>
-                      </th>
-                    )
-                  })}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {sorted.map((node) => {
-                  const cells = cellMap.get(node.id) ?? {}
-                  const maint = isInMaintenance(node)
-                  const { health: rh, average: ra } = readings.get(node.id) ?? {}
-                  const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
+            <MatrixTable columns={
+              <>
+                <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-3 text-left font-semibold text-foreground backdrop-blur-xs">监控节点 ({sorted.length})</th>
+                {([["health", "健康分", "0–100", "点击按节点综合健康评分 (0–100) 排序", "min-w-20 bg-muted/45 px-2 py-2.5 text-center align-top"], ["avg", "综合均值", "跨线路平均", "点击按各节点综合均延迟排序", "min-w-26 border-r border-border/60 bg-muted/45 px-2.5 py-2.5 text-center align-top"]] as const).map(([key, title, sub, tip, thCls]) => {
+                  const on = activeSort === key
                   return (
-                    <tr key={node.id} className="transition-colors hover:bg-accent/40">
-                      <td onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand">
-                        <Row><span className={cn("size-2 shrink-0 rounded-full", maint ? "bg-maint" : node.online ? "bg-online" : "bg-danger")} /><CountryFlag code={node.country} /><span className="max-w-32 truncate sm:max-w-44" title={node.name}>{node.name}</span></Row>
-                      </td>
-                      <td className="bg-muted/15 p-1.5 text-center">
-                        {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
-                      </td>
-                      <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
-                        {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
-                      </td>
-                      {tasks.map((t) => {
-                        const c = cells[String(t.id)]
-                        const ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
-                        return (
-                          <td key={t.id} className="p-1.5 text-center">
-                            {c ? (
-                              <div onClick={() => onOpen(node.id)} title={ok ? `${node.name} → ${t.name} (${t.kind.toUpperCase()})\n最新: ${c.latest} ms · 均值: ${c.avg ?? "—"} ms${c.jitter != null ? ` · 抖动: ±${c.jitter} ms` : ""} · 丢包: ${c.loss.toFixed(1)}%` : `${node.name} → ${t.name}\n探测超时或节点离线 (丢包 ${c.loss.toFixed(0)}%)`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(c))}>
-                                <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
-                                {ok && c.jitter != null && c.jitter >= 0 && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
-                                {c.loss >= 0.05 && ok && <span className="text-[10px] font-semibold opacity-90">· {c.loss.toFixed(1)}%</span>}
-                              </div>
-                            ) : <span className="text-muted-foreground/45">—</span>}
-                          </td>
-                        )
-                      })}
-                    </tr>
+                    <th key={key} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className={thCls}>
+                      <button type="button" onClick={() => toggleSort(key)} title={tip} className={cn("group mx-auto flex w-full flex-col items-center gap-0.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
+                        <span className="flex items-center gap-1 font-semibold text-foreground"><span>{title}</span>{sortArrow(on)}</span>
+                        <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
+                      </button>
+                    </th>
                   )
                 })}
-              </tbody>
-            </table>
+                {tasks.map((t) => {
+                  const on = activeSort === t.id
+                  return (
+                    <th key={t.id} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className="min-w-34 px-2 py-2 text-center align-top sm:min-w-36 sm:px-2.5 sm:py-2.5">
+                      <button type="button" onClick={() => toggleSort(t.id)} title={`点击按「${t.name}」延迟排序`} className={cn("group mx-auto flex w-full flex-col items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
+                        <Row gap={1} className="font-semibold text-foreground"><span>{t.name}</span><span className={cn("rounded px-1.5 py-px text-[9px] font-semibold uppercase", protoStyle(t.kind))}>{t.kind}</span>{sortArrow(on)}</Row>
+                        {(t.last_status !== null || t.cert_days !== null || t.last_jitter != null) && (
+                          <Cluster gap={1} className="tnum justify-center text-[10px]">
+                            {t.last_status !== null && <span className={cn("rounded px-1.5 py-px font-medium ring-1 ring-inset", httpStyle(t.last_status))}>{t.last_status} {t.last_status >= 200 && t.last_status < 300 ? "OK" : ""}</span>}
+                            {t.cert_days !== null && <span title={`HTTPS TLS 证书剩余有效期 ${t.cert_days} 天`} className={cn("inline-flex items-center gap-0.5 rounded px-1.5 py-px font-medium ring-1 ring-inset", t.cert_days < 0 ? "bg-danger/15 text-danger ring-danger/30" : t.cert_days < 14 ? "bg-warn/18 text-warn ring-warn/35" : "bg-muted/80 text-muted-foreground ring-border")}><IconLock className="size-2.5" />{t.cert_days < 0 ? `过期${-t.cert_days}天` : `${t.cert_days}天`}</span>}
+                            {t.last_jitter != null && t.last_status === null && <span className="text-muted-foreground">均值抖动 ±{Math.round(t.last_jitter)}ms</span>}
+                          </Cluster>
+                        )}
+                      </button>
+                    </th>
+                  )
+                })}
+              </>
+            }>
+              {sorted.map((node) => {
+                const cells = cellMap.get(node.id) ?? {}
+                const maint = isInMaintenance(node)
+                const { health: rh, average: ra } = readings.get(node.id) ?? {}
+                const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
+                return (
+                  <tr key={node.id} className="transition-colors hover:bg-accent/40">
+                    <td onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand">
+                      <Row><span className={cn("size-2 shrink-0 rounded-full", maint ? "bg-maint" : node.online ? "bg-online" : "bg-danger")} /><CountryFlag code={node.country} /><span className="max-w-32 truncate sm:max-w-44" title={node.name}>{node.name}</span></Row>
+                    </td>
+                    <td className="bg-muted/15 p-1.5 text-center">
+                      {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
+                    </td>
+                    <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
+                      {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
+                    </td>
+                    {tasks.map((t) => {
+                      const c = cells[String(t.id)]
+                      const ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
+                      return (
+                        <td key={t.id} className="p-1.5 text-center">
+                          {c ? (
+                            <div onClick={() => onOpen(node.id)} title={ok ? `${node.name} → ${t.name} (${t.kind.toUpperCase()})\n最新: ${c.latest} ms · 均值: ${c.avg ?? "—"} ms${c.jitter != null ? ` · 抖动: ±${c.jitter} ms` : ""} · 丢包: ${c.loss.toFixed(1)}%` : `${node.name} → ${t.name}\n探测超时或节点离线 (丢包 ${c.loss.toFixed(0)}%)`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(c))}>
+                              <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
+                              {ok && c.jitter != null && c.jitter >= 0 && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
+                              {c.loss >= 0.05 && ok && <span className="text-[10px] font-semibold opacity-90">· {c.loss.toFixed(1)}%</span>}
+                            </div>
+                          ) : <span className="text-muted-foreground/45">—</span>}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                )
+              })}
+            </MatrixTable>
           </div>
           {moreRight && <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card/90 to-transparent sm:hidden" />}
         </div>

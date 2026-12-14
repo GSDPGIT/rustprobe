@@ -11,11 +11,9 @@ import {
   Split,
   Stack,
   Switch,
-  Table,
-  TableBody,
+  DataGrid,
   TableCell,
   TableHead,
-  TableHeader,
   TableRow,
 } from "@/components/ui"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
@@ -230,24 +228,21 @@ export function ProbeTable({ view, isAdmin, empty, children }: {
   const actions = view === "node" ? "w-13 text-right" : "text-right"
   return (
     <Card variant="table">
-      <Table>
-        <TableHeader>
+      <DataGrid columns={
+        <>
+          {columns.map(([label, width]) => <TableHead key={label} className={width}>{label}</TableHead>)}
+          {isAdmin && <TableHead className={actions}>操作</TableHead>}
+        </>
+      }>
+        {children}
+        {empty && (
           <TableRow>
-            {columns.map(([label, width]) => <TableHead key={label} className={width}>{label}</TableHead>)}
-            {isAdmin && <TableHead className={actions}>操作</TableHead>}
+            <TableCell colSpan={columns.length + Number(isAdmin)} className="py-10 text-center text-sm text-muted-foreground">
+              {empty}
+            </TableCell>
           </TableRow>
-        </TableHeader>
-        <TableBody>
-          {children}
-          {empty && (
-            <TableRow>
-              <TableCell colSpan={columns.length + Number(isAdmin)} className="py-10 text-center text-sm text-muted-foreground">
-                {empty}
-              </TableCell>
-            </TableRow>
-          )}
-        </TableBody>
-      </Table>
+        )}
+      </DataGrid>
     </Card>
   )
 }

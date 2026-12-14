@@ -7,7 +7,7 @@ import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
-import { Button, Card, Cluster, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
+import { Button, Card, Cluster, DataGrid, TableHead } from "@/components/ui"
 import { api, batchNodes, byName, changeSelection, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
@@ -245,47 +245,44 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       </Cluster>
 
       <Card variant="table">
-        <Table className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined}>
-          <TableHeader>
-            <TableRow ref={headRef}>
-              {canOp && (
-                <TableHead className="w-9 pr-0" style={colW(0)}>
-                  <input ref={masterCheck} type="checkbox" checked={allOn} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
-                    pick(visIds, e.target.checked)
-                  }} />
-                </TableHead>
-              )}
-              {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
-              <TableHead className="w-[19%]" style={colW(offsetCol)}>
-                {isAdmin && nodes.length > 1 ? (
-                  <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
-                    名称 <ArrowDownAZ className="size-3.5" />
-                  </button>
-                ) : "名称"}
+        <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef} columns={
+          <>
+            {canOp && (
+              <TableHead className="w-9 pr-0" style={colW(0)}>
+                <input ref={masterCheck} type="checkbox" checked={allOn} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
+                  pick(visIds, e.target.checked)
+                }} />
               </TableHead>
-              <TableHead className="w-[14%]" style={colW(offsetCol + 1)}>IP</TableHead>
-              <TableHead className="w-[8%]" style={colW(offsetCol + 2)}>状态</TableHead>
-              <TableHead className="w-[21%]" style={colW(offsetCol + 3)}>实时负载 / 容器 / GPU</TableHead>
-              <TableHead className="w-[12%]" style={colW(offsetCol + 4)}>流量</TableHead>
-              <TableHead className="w-[11%]" style={colW(offsetCol + 5)}>价格 / 到期</TableHead>
-              <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {visible.map((node, index) => {
-              const meta = drag.row(node.id)
-              return (
-                <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-                  deferred={large && !fullTable && index >= 24 && !anchors?.has(node.id)}
-                  selected={rawPicked.has(node.id)} totalCount={drag.order.length}
-                  rowClass={meta.className} dragged={meta["data-dragging"]}
-                  thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
-                  role={role} handlers={handlers}
-                />
-              )
-            })}
-          </TableBody>
-        </Table>
+            )}
+            {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
+            <TableHead className="w-[19%]" style={colW(offsetCol)}>
+              {isAdmin && nodes.length > 1 ? (
+                <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
+                  名称 <ArrowDownAZ className="size-3.5" />
+                </button>
+              ) : "名称"}
+            </TableHead>
+            <TableHead className="w-[14%]" style={colW(offsetCol + 1)}>IP</TableHead>
+            <TableHead className="w-[8%]" style={colW(offsetCol + 2)}>状态</TableHead>
+            <TableHead className="w-[21%]" style={colW(offsetCol + 3)}>实时负载 / 容器 / GPU</TableHead>
+            <TableHead className="w-[12%]" style={colW(offsetCol + 4)}>流量</TableHead>
+            <TableHead className="w-[11%]" style={colW(offsetCol + 5)}>价格 / 到期</TableHead>
+            <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
+          </>
+        }>
+          {visible.map((node, index) => {
+            const meta = drag.row(node.id)
+            return (
+              <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
+                deferred={large && !fullTable && index >= 24 && !anchors?.has(node.id)}
+                selected={rawPicked.has(node.id)} totalCount={drag.order.length}
+                rowClass={meta.className} dragged={meta["data-dragging"]}
+                thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
+                role={role} handlers={handlers}
+              />
+            )
+          })}
+        </DataGrid>
         {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
       </Card>
 

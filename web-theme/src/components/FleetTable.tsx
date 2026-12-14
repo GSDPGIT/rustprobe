@@ -1,4 +1,4 @@
-import { Cluster, Columns, Row, Stack, Toolbar } from "@/components/Layout"
+import { MatrixTable, Cluster, Columns, Row, Stack, Toolbar } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
@@ -66,29 +66,26 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
   const spanCount = showBilling ? 11 : 10
   return (
     <div className="surface overflow-x-auto">
-      <table className="w-full min-w-[780px] border-collapse text-xs">
-        <thead>
-          <tr className="border-b border-border/80 bg-muted/35">
-            {th("name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5")}
-            <th className="px-2 py-2.5 text-left text-[11px] font-semibold text-muted-foreground max-lg:hidden">OS</th>
-            {th("uptime", t("online"), "max-md:hidden")}
-            {th("load", t("loadLabel"), "max-xl:hidden")}
-            {th("speed", `${t("sortSpeed")} ↓|↑`)}
-            {th("cpu", "CPU", "w-24")}
-            {th("mem", t("mem"), "w-24")}
-            {th("disk", t("storage"), "w-24 max-sm:hidden")}
-            {th("traffic", t("monthTraffic"), "w-32")}
-            {th("sla", "30d SLA", "max-lg:hidden")}
-            {showBilling && th("value", t("sortValue"), "pr-3.5 text-right")}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/60">
-          {ordered.map((node) => (
-            <FleetTableRow key={node.id} node={node} spanCount={spanCount} showBilling={showBilling} targetCurrency={targetCurrency}
-              isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
-          ))}
-        </tbody>
-      </table>
+      <MatrixTable wide columns={
+        <>
+          {th("name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5")}
+          <th className="px-2 py-2.5 text-left text-[11px] font-semibold text-muted-foreground max-lg:hidden">OS</th>
+          {th("uptime", t("online"), "max-md:hidden")}
+          {th("load", t("loadLabel"), "max-xl:hidden")}
+          {th("speed", `${t("sortSpeed")} ↓|↑`)}
+          {th("cpu", "CPU", "w-24")}
+          {th("mem", t("mem"), "w-24")}
+          {th("disk", t("storage"), "w-24 max-sm:hidden")}
+          {th("traffic", t("monthTraffic"), "w-32")}
+          {th("sla", "30d SLA", "max-lg:hidden")}
+          {showBilling && th("value", t("sortValue"), "pr-3.5 text-right")}
+        </>
+      }>
+        {ordered.map((node) => (
+          <FleetTableRow key={node.id} node={node} spanCount={spanCount} showBilling={showBilling} targetCurrency={targetCurrency}
+            isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
+        ))}
+      </MatrixTable>
     </div>
   )
 }

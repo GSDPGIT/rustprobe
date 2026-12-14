@@ -1,22 +1,23 @@
-// Share one observer across the rows/cards in a view, not one per node.
-type Listener = (entry: IntersectionObserverEntry) => void
+// One shared observer per document. Preload one table row, not a full
+// screen of cells or charts on every jump.
+type Listener = (visible: boolean, height: number) => void
+const targets = new Map<Element, Listener>()
+let observer: IntersectionObserver | undefined
 
-export function viewportObserver(margin: number) {
-  const targets = new Map<Element, Listener>()
-  let observer: IntersectionObserver | undefined
-  return (element: Element, visit: Listener) => {
-    observer ??= new IntersectionObserver(entries => {
-      for (const entry of entries) targets.get(entry.target)?.(entry)
-    }, { rootMargin: `${margin}px 0px` })
-    targets.set(element, visit)
-    observer.observe(element)
-    return () => {
-      targets.delete(element)
-      observer?.unobserve(element)
-      if (!targets.size) {
-        observer?.disconnect()
-        observer = undefined
-      }
+export function observeSlot(element: Element, visit: Listener) {
+  observer ??= new IntersectionObserver(entries => {
+    for (const { target, isIntersecting, boundingClientRect } of entries) {
+      targets.get(target)?.(isIntersecting, boundingClientRect.height)
+    }
+  }, { rootMargin: "84px 0px" })
+  targets.set(element, visit)
+  observer.observe(element)
+  return () => {
+    targets.delete(element)
+    observer?.unobserve(element)
+    if (!targets.size) {
+      observer?.disconnect()
+      observer = undefined
     }
   }
 }
