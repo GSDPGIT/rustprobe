@@ -9,19 +9,19 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use super::models::{NodeSla, Span};
+use super::schema::{put_setting, setting};
 use super::probes::{ProbeSample, ProbeTally};
-use super::{halted, let_waiters_in, Db, DETAIL_DAYS, LATE, ROLLED};
+use super::{halted, let_waiters_in, read_rows, Db, DETAIL_DAYS, LATE, ROLLED};
 use crate::tsdb::{decode_chunk, encode_chunk, MetricSample};
 use crate::calendar_zone::Zone;
 
+const DETAIL_TABLES: &[&str] = &["metric", "ping_record"];
 const HUB_RESTART_GRACE_SECS: i64 = 180;
 const HUB_RESTARTS_KEY: &str = "hub_restarts";
 const HUB_LAST_STOP_KEY: &str = "hub_last_stop";
 
 pub(super) fn rolled_watermark(conn: &Connection) -> Result<Option<i64>> {
-    let raw: Option<String> =
-        conn.query_row("SELECT value FROM setting WHERE key = ?1", [ROLLED], |r| r.get(0)).optional()?;
-    Ok(raw.and_then(|v| v.parse().ok()))
+    Ok(setting(conn, ROLLED)?.and_then(|mark| mark.parse().ok()))
 }
 
 pub(super) fn oldest_timestamp(conn: &Connection, tables: &[&str]) -> Result<Option<i64>> {
@@ -44,6 +44,10 @@ fn boundary_timestamp(conn: &Connection, tables: &[&str], latest: bool, from_ts:
     Ok(conn.query_row(&sql, [from_ts], |r| r.get(0))?)
 }
 
+fn hour_start(ts: i64) -> i64 {
+    ts.div_euclid(3_600) * 3_600
+}
+
 fn verify_metric_chunk(hour_ts: i64, expected_count: i64, blob: &[u8]) -> Result<Vec<MetricSample>> {
     let rows = decode_chunk(blob)?;
     anyhow::ensure!(expected_count > 0 && rows.len() as i64 == expected_count, "invalid metric chunk row count");
@@ -53,34 +57,97 @@ fn verify_metric_chunk(hour_ts: i64, expected_count: i64, blob: &[u8]) -> Result
     Ok(rows)
 }
 
-fn decode_metric_sample_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSample> {
-    Ok(MetricSample {
-        ts: row.get(0)?, cpu: row.get(1)?, cpu_max: row.get(2)?, mem_used: row.get(3)?,
-        swap_used: row.get(4)?, disk_used: row.get(5)?, net_rx: row.get(6)?, net_tx: row.get(7)?,
-        net_rx_max: row.get(8)?, net_tx_max: row.get(9)?, tcp: row.get(10)?, udp: row.get(11)?,
-        procs: row.get(12)?, disk_read: row.get(13)?, disk_write: row.get(14)?,
-        temp: row.get(15)?, cpu_steal: row.get(16)?,
-    })
+// One ordered layout for writing minutes, reading samples, and producing both
+// chart resolutions. All SQL is static so the statement cache can be reused.
+macro_rules! metric_layout {
+    ($($index:literal $field:ident => $minute:literal, $weighted:literal $(, $peak:literal)?;)+) => {
+        const HOUR_SAMPLES: &str = concat!(
+            "SELECT ts", $(", ", stringify!($field),)+
+            " FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600 ORDER BY ts"
+        );
+        const LIVE_SAMPLES: &str = concat!(
+            "SELECT ts", $(", ", stringify!($field),)+
+            " FROM metric WHERE node_id = ?1 AND ts >= ?2 ORDER BY ts"
+        );
+        const REDUCE_HOUR: &str = concat!(
+            "INSERT OR REPLACE INTO metric_hour (node_id, ts, minutes", $(", ", stringify!($field),)+
+            ") SELECT node_id, ?1, COUNT(*)", $(", ", $minute,)+
+            " FROM metric WHERE node_id IN (SELECT id FROM node) AND ts >= ?1 AND ts < ?1 + 3600
+              GROUP BY node_id"
+        );
+        const MINUTE_CHART: &str = concat!(
+            "SELECT (MIN(ts)/?3)*?3", $(", ", $minute,)+ ", COUNT(*)
+             FROM metric WHERE node_id = ?1 AND ts >= ?2 GROUP BY ts/?3 ORDER BY ts/?3"
+        );
+        const HOURLY_CHART: &str = concat!(
+            "SELECT (MIN(ts)/?3)*?3", $(", ", $weighted,)+ ", SUM(w) FROM (
+                SELECT ts, minutes AS w", $(", ", stringify!($field),)+
+               " FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?4
+                UNION ALL SELECT ts, 1", $(", ", live_column!($field $(, $peak)?),)+
+               " FROM metric WHERE node_id = ?1
+                   AND ts >= MAX(?2, ?4, (SELECT MAX(ts) FROM metric WHERE node_id = ?1) - ?5)
+              ) GROUP BY ts/?3 ORDER BY ts/?3"
+        );
+
+        impl Db {
+            pub fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
+                const INSERT: &str = concat!(
+                    "INSERT OR REPLACE INTO metric (node_id, ts", $(", ", stringify!($field),)+
+                    ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
+                );
+                self.batched()?.prepare_cached(INSERT)?
+                    .execute(params![node_id, sample.ts, $(sample.$field,)+])?;
+                Ok(())
+            }
+        }
+
+        fn decode_metric_sample_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSample> {
+            Ok(MetricSample {
+                ts: row.get(0)?,
+                $($field: row.get($index)?,)+
+            })
+        }
+
+        fn map_chart_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+            let point = decode_metric_sample_row(row)?;
+            Ok(json!({
+                "ts": point.ts,
+                $((stringify!($field)): point.$field,)+
+                "minutes": row.get::<_, i64>(17)?,
+            }))
+        }
+    };
 }
 
-fn map_chart_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
-        "ts": r.get::<_, i64>(0)?, "cpu": r.get::<_, f64>(1)?, "mem_used": r.get::<_, i64>(2)?,
-        "disk_used": r.get::<_, i64>(3)?, "net_rx": r.get::<_, i64>(4)?, "net_tx": r.get::<_, i64>(5)?,
-        "net_rx_max": r.get::<_, i64>(6)?, "net_tx_max": r.get::<_, i64>(7)?, "cpu_max": r.get::<_, f64>(8)?,
-        "minutes": r.get::<_, i64>(9)?, "swap_used": r.get::<_, i64>(10)?, "tcp": r.get::<_, i64>(11)?,
-        "udp": r.get::<_, i64>(12)?, "procs": r.get::<_, i64>(13)?, "disk_read": r.get::<_, i64>(14)?,
-        "disk_write": r.get::<_, i64>(15)?, "temp": r.get::<_, f64>(16)?, "cpu_steal": r.get::<_, f64>(17)?,
-    }))
+// Minute maxima may be missing on older rows. Already folded hours use
+// their stored peak directly, without applying the fallback a second time.
+macro_rules! live_column {
+    ($name:ident) => { stringify!($name) };
+    ($name:ident, $expression:literal) => { $expression };
 }
 
-const HOUR_SAMPLES: &str =
-    "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
-            net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-     FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600 ORDER BY ts";
+metric_layout! {
+    1 cpu => "AVG(cpu)", "SUM(cpu*w)/SUM(w)";
+    2 cpu_max => "MAX(MAX(cpu, cpu_max))", "MAX(cpu_max)", "MAX(cpu, cpu_max)";
+    3 mem_used => "CAST(AVG(mem_used) AS INTEGER)", "SUM(mem_used*w)/SUM(w)";
+    4 swap_used => "CAST(AVG(swap_used) AS INTEGER)", "SUM(swap_used*w)/SUM(w)";
+    5 disk_used => "CAST(AVG(disk_used) AS INTEGER)", "SUM(disk_used*w)/SUM(w)";
+    6 net_rx => "CAST(AVG(net_rx) AS INTEGER)", "SUM(net_rx*w)/SUM(w)";
+    7 net_tx => "CAST(AVG(net_tx) AS INTEGER)", "SUM(net_tx*w)/SUM(w)";
+    8 net_rx_max => "MAX(MAX(net_rx, net_rx_max))", "MAX(net_rx_max)", "MAX(net_rx, net_rx_max)";
+    9 net_tx_max => "MAX(MAX(net_tx, net_tx_max))", "MAX(net_tx_max)", "MAX(net_tx, net_tx_max)";
+    10 tcp => "CAST(ROUND(AVG(tcp)) AS INTEGER)", "CAST(ROUND(SUM(tcp*w)*1.0/SUM(w)) AS INTEGER)";
+    11 udp => "CAST(ROUND(AVG(udp)) AS INTEGER)", "CAST(ROUND(SUM(udp*w)*1.0/SUM(w)) AS INTEGER)";
+    12 procs => "CAST(ROUND(AVG(procs)) AS INTEGER)", "CAST(ROUND(SUM(procs*w)*1.0/SUM(w)) AS INTEGER)";
+    13 disk_read => "CAST(AVG(disk_read) AS INTEGER)", "SUM(disk_read*w)/SUM(w)";
+    14 disk_write => "CAST(AVG(disk_write) AS INTEGER)", "SUM(disk_write*w)/SUM(w)";
+    15 temp => "COALESCE(AVG(NULLIF(temp, 0)), 0.0)",
+        "COALESCE(SUM(CASE WHEN temp > 0 THEN temp*w END)/NULLIF(SUM(CASE WHEN temp > 0 THEN w END), 0), 0.0)";
+    16 cpu_steal => "AVG(cpu_steal)", "SUM(cpu_steal*w)/SUM(w)";
+}
 
 fn history_nodes(conn: &Connection) -> Result<Vec<i64>> {
-    super::read_rows(conn, "SELECT id FROM node", [], |record| record.get(0))
+    read_rows(conn, "SELECT id FROM node", [], |record| record.get(0))
 }
 
 // The caller holds the hour's transaction. Reuse the prepared statements and
@@ -235,99 +302,32 @@ fn merge_intervals(mut pairs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     merged
 }
 
-fn parse_restart_windows(raw: Option<&str>) -> Vec<(i64, i64)> {
-    let Some(text) = raw else { return Vec::new() };
-    let Ok(items) = serde_json::from_str::<Vec<[i64; 2]>>(text) else {
-        return Vec::new();
-    };
-    merge_intervals(items.into_iter().map(|[a, b]| (a, b)).collect())
+fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+    let encoded = setting(conn, HUB_RESTARTS_KEY)?;
+    let windows = encoded.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    Ok(merge_intervals(windows.unwrap_or_default()))
 }
 
 impl Db {
-    pub fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
-        self.batched()?
-            .prepare_cached(
-                "INSERT OR REPLACE INTO metric (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, \
-                 tcp, udp, procs, net_rx_max, net_tx_max, cpu_max, disk_read, disk_write, temp, cpu_steal) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-            )?
-            .execute(params![
-                node_id,
-                sample.ts,
-                sample.cpu,
-                sample.mem_used,
-                sample.swap_used,
-                sample.disk_used,
-                sample.net_rx,
-                sample.net_tx,
-                sample.tcp,
-                sample.udp,
-                sample.procs,
-                sample.net_rx_max,
-                sample.net_tx_max,
-                sample.cpu_max,
-                sample.disk_read,
-                sample.disk_write,
-                sample.temp,
-                sample.cpu_steal,
-            ])?;
-        Ok(())
-    }
-
     pub fn metrics(&self, node_id: i64, span: Span) -> Result<Vec<Value>> {
         let mut reader = self.reader();
         let conn = reader.transaction()?;
-        if !span.hourly {
-            let chunked: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
-                params![node_id, span.since.saturating_sub(3599)],
-                |r| r.get(0),
-            )?;
-            if chunked {
-                return Self::metrics_combined_chunks(&conn, node_id, span);
-            }
-            let mut stmt = conn.prepare_cached(
-                "SELECT (MIN(ts)/?3)*?3, AVG(cpu), CAST(AVG(mem_used) AS INTEGER),
-                        CAST(AVG(disk_used) AS INTEGER),
-                        CAST(AVG(net_rx) AS INTEGER), CAST(AVG(net_tx) AS INTEGER),
-                        MAX(MAX(net_rx, net_rx_max)), MAX(MAX(net_tx, net_tx_max)),
-                        MAX(MAX(cpu, cpu_max)), COUNT(*), CAST(AVG(swap_used) AS INTEGER),
-                        CAST(ROUND(AVG(tcp)) AS INTEGER), CAST(ROUND(AVG(udp)) AS INTEGER),
-                        CAST(ROUND(AVG(procs)) AS INTEGER),
-                        CAST(AVG(disk_read) AS INTEGER), CAST(AVG(disk_write) AS INTEGER),
-                        COALESCE(AVG(NULLIF(temp, 0)), 0.0), AVG(cpu_steal)
-                 FROM metric WHERE node_id = ?1 AND ts >= ?2 GROUP BY ts/?3 ORDER BY ts/?3",
-            )?;
-            let rows = stmt.query_map(params![node_id, span.since, span.step], map_chart_row)?;
-            return Ok(rows.collect::<Result<_, _>>()?);
+        if span.hourly {
+            let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
+            let args = [node_id, span.since, span.step, mark, DETAIL_DAYS * 86_400];
+            return read_rows(&conn, HOURLY_CHART, args, map_chart_row);
         }
 
-        let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-        let mut stmt = conn.prepare_cached(
-            "SELECT (MIN(ts)/?3)*?3, SUM(cpu*w)/SUM(w), SUM(mem_used*w)/SUM(w), SUM(disk_used*w)/SUM(w),
-                    SUM(net_rx*w)/SUM(w), SUM(net_tx*w)/SUM(w), MAX(rx_max), MAX(tx_max), MAX(cpu_top), SUM(w),
-                    SUM(swap_used*w)/SUM(w), CAST(ROUND(SUM(tcp*w)*1.0/SUM(w)) AS INTEGER),
-                    CAST(ROUND(SUM(udp*w)*1.0/SUM(w)) AS INTEGER),
-                    CAST(ROUND(SUM(procs*w)*1.0/SUM(w)) AS INTEGER),
-                    SUM(disk_read*w)/SUM(w), SUM(disk_write*w)/SUM(w),
-                    COALESCE(SUM(CASE WHEN temp > 0 THEN temp*w END)/NULLIF(SUM(CASE WHEN temp > 0 THEN w END), 0), 0.0),
-                    SUM(cpu_steal*w)/SUM(w)
-             FROM (
-                SELECT ts, minutes AS w, cpu, mem_used, disk_used, net_rx, net_tx,
-                       net_rx_max AS rx_max, net_tx_max AS tx_max, cpu_max AS cpu_top,
-                       swap_used, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-                FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?4
-                UNION ALL
-                SELECT ts, 1, cpu, mem_used, disk_used, net_rx, net_tx,
-                       MAX(net_rx, net_rx_max), MAX(net_tx, net_tx_max), MAX(cpu, cpu_max),
-                       swap_used, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-                FROM metric WHERE node_id = ?1
-                  AND ts >= MAX(?2, ?4, (SELECT MAX(ts) FROM metric WHERE node_id = ?1) - ?5)
-             )
-             GROUP BY ts/?3 ORDER BY ts/?3",
+        let chunked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
+            [node_id, span.since.saturating_sub(3599)],
+            |row| row.get(0),
         )?;
-        let rows = stmt.query_map(params![node_id, span.since, span.step, mark, DETAIL_DAYS * 86_400], map_chart_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        if chunked {
+            Self::metrics_combined_chunks(&conn, node_id, span)
+        } else {
+            read_rows(&conn, MINUTE_CHART, [node_id, span.since, span.step], map_chart_row)
+        }
     }
 
     fn metrics_combined_chunks(conn: &Connection, node_id: i64, span: Span) -> Result<Vec<Value>> {
@@ -335,11 +335,7 @@ impl Db {
             "SELECT hour_ts, samples, data FROM metric_chunk
              WHERE node_id = ?1 AND hour_ts >= ?2 ORDER BY hour_ts",
         )?;
-        let mut raw = conn.prepare_cached(
-            "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
-                    net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-             FROM metric WHERE node_id = ?1 AND ts >= ?2 ORDER BY ts",
-        )?;
+        let mut raw = conn.prepare_cached(LIVE_SAMPLES)?;
         let mut archives = blocks.query(params![node_id, span.since.saturating_sub(3599)])?;
         let mut corrections = raw.query_map(params![node_id, span.since], decode_metric_sample_row)?;
         let mut live = corrections.next().transpose()?;
@@ -390,26 +386,28 @@ impl Db {
         Ok(chart.points)
     }
 
+    // Keep the writer guard until the committed watermark is visible in memory.
+    fn commit_watermark(&self, tx: rusqlite::Transaction<'_>, timestamp: i64) -> Result<()> {
+        let value = timestamp.to_string();
+        put_setting(&tx, ROLLED, &value)?;
+        tx.commit()?;
+        let mut cache = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        cache.insert(ROLLED.to_owned(), value);
+        Ok(())
+    }
+
     pub fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
         let newest = {
-            let conn = self.conn();
+            let mut conn = self.conn();
             if rolled_watermark(&conn)?.is_none() {
-                if let Some(first) = oldest_timestamp(&conn, &["metric", "ping_record"])? {
-                    let aligned = (first.div_euclid(3_600) * 3_600).to_string();
-                    conn.execute(
-                        "INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)",
-                        params![ROLLED, &aligned],
-                    )?;
-                    self.settings
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(ROLLED.to_owned(), aligned);
+                if let Some(first) = oldest_timestamp(&conn, DETAIL_TABLES)? {
+                    self.commit_watermark(conn.transaction()?, hour_start(first))?;
                 }
             }
-            newest_timestamp(&conn, &["metric", "ping_record"])?
+            newest_timestamp(&conn, DETAIL_TABLES)?
         };
         let Some(latest_ts) = newest else { return Ok(0) };
-        let floor = (now - keep_days * 86_400).div_euclid(3_600) * 3_600;
+        let floor = hour_start(now - keep_days * 86_400);
         let limit = (now - 3_600 - LATE).min(latest_ts - 3_600);
         let mut folded = 0usize;
         while !halted() && self.fold_one_hour(floor, limit)? {
@@ -426,41 +424,15 @@ impl Db {
             return Ok(false);
         };
 
-        let mut written = tx
-            .prepare_cached(
-                "INSERT OR REPLACE INTO metric_hour
-                   (node_id, ts, minutes, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
-                    net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal)
-                 SELECT node_id, ?1, COUNT(*), AVG(cpu), MAX(MAX(cpu, cpu_max)),
-                        CAST(AVG(mem_used) AS INTEGER), CAST(AVG(swap_used) AS INTEGER),
-                        CAST(AVG(disk_used) AS INTEGER), CAST(AVG(net_rx) AS INTEGER),
-                        CAST(AVG(net_tx) AS INTEGER), MAX(MAX(net_rx, net_rx_max)),
-                        MAX(MAX(net_tx, net_tx_max)), CAST(ROUND(AVG(tcp)) AS INTEGER),
-                        CAST(ROUND(AVG(udp)) AS INTEGER), CAST(ROUND(AVG(procs)) AS INTEGER),
-                        CAST(AVG(disk_read) AS INTEGER), CAST(AVG(disk_write) AS INTEGER),
-                        COALESCE(AVG(NULLIF(temp, 0)), 0.0), AVG(cpu_steal)
-                 FROM metric WHERE node_id IN (SELECT id FROM node) AND ts >= ?1 AND ts < ?1 + 3600
-                 GROUP BY node_id",
-            )?
-            .execute([hour])?;
-
-        written += archive_hour(&tx, hour)?;
+        let metrics = tx.prepare_cached(REDUCE_HOUR)?.execute([hour])?;
+        let written = metrics + archive_hour(&tx, hour)?;
         let next_hour = if written == 0 {
-            boundary_timestamp(&tx, &["metric", "ping_record"], false, hour + 3_600)?
-                .map_or(hour + 3_600, |ts| (ts.div_euclid(3_600) * 3_600).max(hour + 3_600))
+            boundary_timestamp(&tx, DETAIL_TABLES, false, hour + 3_600)?
+                .map_or(hour + 3_600, |ts| hour_start(ts).max(hour + 3_600))
         } else {
             hour + 3_600
         };
-        let mark_str = next_hour.to_string();
-        tx.execute(
-            "INSERT OR REPLACE INTO setting (key, value) VALUES (?1, ?2)",
-            params![ROLLED, &mark_str],
-        )?;
-        tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(ROLLED.to_owned(), mark_str);
+        self.commit_watermark(tx, next_hour)?;
         Ok(true)
     }
 
@@ -468,7 +440,7 @@ impl Db {
         let now = Utc::now().timestamp();
         let node_ids = history_nodes(&self.conn())?;
         let raw_cutoff = now - keep_days.min(DETAIL_DAYS) * 86_400;
-        let chunk_cutoff = raw_cutoff.div_euclid(3_600) * 3_600;
+        let chunk_cutoff = hour_start(raw_cutoff);
         let hourly_cutoff = now - keep_days * 86_400;
 
         let mut removed = 0usize;
@@ -524,7 +496,7 @@ impl Db {
 
     pub fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {
         let node_ids = history_nodes(&self.conn())?;
-        let cutoff = (now - hot_secs.max(0)).div_euclid(3_600) * 3_600;
+        let cutoff = hour_start(now - hot_secs.max(0));
         let mut compacted = 0usize;
 
         for id in node_ids {
@@ -539,15 +511,13 @@ impl Db {
                     .prepare_cached("SELECT MIN(ts) FROM metric WHERE node_id = ?1")?
                     .query_row([id], |r| r.get(0))?;
                 let Some(first_ts) = earliest.filter(|&ts| ts < bound) else { continue };
-                let start_hour = first_ts.div_euclid(3_600) * 3_600;
-                let hours = conn
-                    .prepare_cached(
-                        "SELECT hour_ts FROM metric_chunk
-                         WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
-                    )?
-                    .query_map(params![id, start_hour, bound], |r| r.get(0))?
-                    .collect::<Result<Vec<i64>, _>>()?;
-                hours
+                read_rows(
+                    &conn,
+                    "SELECT hour_ts FROM metric_chunk
+                     WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
+                    [id, hour_start(first_ts), bound],
+                    |row| row.get(0),
+                )?
             };
 
             for hour_ts in candidate_hours {
@@ -594,11 +564,7 @@ impl Db {
 
     pub fn record_hub_restart(&self, start_ts: i64) -> Result<()> {
         let conn = self.conn();
-        let last_stop = conn
-            .query_row("SELECT value FROM setting WHERE key = ?1", [HUB_LAST_STOP_KEY], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
+        let last_stop = setting(&conn, HUB_LAST_STOP_KEY)?
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|&s| s > 0 && s <= start_ts && start_ts - s <= 7 * 86_400);
 
@@ -616,104 +582,62 @@ impl Db {
         }
 
         let stop_ts = last_stop.unwrap_or_else(|| start_ts.saturating_sub(60));
-        let existing: Option<String> = conn
-            .query_row("SELECT value FROM setting WHERE key = ?1", [HUB_RESTARTS_KEY], |r| r.get(0))
-            .optional()?;
-        let mut windows = parse_restart_windows(existing.as_deref());
+        let mut windows = restart_windows(&conn)?;
         windows.push((stop_ts, start_ts.saturating_add(HUB_RESTART_GRACE_SECS)));
 
         let cutoff = start_ts.saturating_sub(31 * 86_400);
         windows.retain(|&(_, end)| end >= cutoff);
-        let mut merged: Vec<[i64; 2]> = merge_intervals(windows).into_iter().map(|(s, e)| [s, e]).collect();
-        if merged.len() > 256 {
-            merged.drain(0..(merged.len() - 256));
-        }
-
-        let encoded = serde_json::to_string(&merged)?;
-        conn.execute(
-            "INSERT INTO setting (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![HUB_RESTARTS_KEY, encoded],
-        )?;
+        let merged = merge_intervals(windows);
+        let recent = &merged[merged.len().saturating_sub(256)..];
+        put_setting(&conn, HUB_RESTARTS_KEY, &serde_json::to_string(recent)?)?;
         conn.execute("DELETE FROM setting WHERE key = ?1", [HUB_LAST_STOP_KEY])?;
         Ok(())
     }
 
     pub fn sla_summary(&self, now: DateTime<Utc>, hub: &Zone) -> Result<HashMap<i64, NodeSla>> {
         let today = hub.date(now);
-        let mut day_edges = [0i64; 31];
-        for (idx, edge) in day_edges.iter_mut().enumerate() {
-            let offset = idx as i64 - 29;
-            let day = if offset < 0 {
-                today.checked_sub_days(chrono::Days::new((-offset) as u64)).unwrap_or(today)
-            } else {
-                today.checked_add_days(chrono::Days::new(offset as u64)).unwrap_or(today)
-            };
-            *edge = hub.instant(day.and_time(NaiveTime::MIN)).timestamp();
-        }
+        let day_edges: [i64; 31] = std::array::from_fn(|day| {
+            let offset = chrono::Duration::days(day as i64 - 29);
+            let date = today.checked_add_signed(offset).unwrap_or(today);
+            hub.instant(date.and_time(NaiveTime::MIN)).timestamp()
+        });
         let window_start = day_edges[0];
         let now_ts = now.timestamp();
 
         let mut reader = self.reader();
         let conn = reader.transaction()?;
         let mark = rolled_watermark(&conn)?.unwrap_or(i64::MIN);
-        let restarts = parse_restart_windows(
-            conn.query_row("SELECT value FROM setting WHERE key = ?1", [HUB_RESTARTS_KEY], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-            .as_deref(),
-        );
-        let nodes: Vec<(i64, i64, i64)> = conn
-            .prepare_cached("SELECT id, created_at, last_seen FROM node")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
-
-        let day_index = |ts: i64| -> Option<usize> {
-            let pos = day_edges.partition_point(|&b| b <= ts).checked_sub(1)?;
-            (pos < 30).then_some(pos)
-        };
-
-        let mut summary = HashMap::with_capacity(nodes.len());
-        let mut hour_q = conn.prepare_cached(
-            "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3",
-        )?;
-        let mut min_q = conn.prepare_cached(
-            "SELECT ts FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts <= ?3",
+        let restarts = restart_windows(&conn)?;
+        let mut nodes = conn.prepare_cached("SELECT id, created_at, last_seen FROM node")?;
+        let mut fleet = nodes.query([])?;
+        let mut coverage = conn.prepare_cached(
+            "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
+             UNION ALL
+             SELECT ts, 1 FROM metric WHERE node_id = ?1 AND ts >= MAX(?2, ?3) AND ts <= ?4",
         )?;
 
-        for (node_id, created_at, last_seen) in nodes {
+        let mut summary = HashMap::new();
+        while let Some(node) = fleet.next()? {
+            let node_id: i64 = node.get(0)?;
+            let created_at: i64 = node.get(1)?;
+            let last_seen: i64 = node.get(2)?;
             let mut reported = [0i64; 30];
-            let mut first_hour: Option<(i64, i64)> = None;
-            let mut first_min: Option<i64> = None;
-
-            if mark > window_start {
-                let mut rows = hour_q.query(params![node_id, window_start, mark])?;
-                while let Some(r) = rows.next()? {
-                    let ts: i64 = r.get(0)?;
-                    let mins: i64 = r.get(1)?;
-                    if first_hour.is_none_or(|(f, _)| ts < f) {
-                        first_hour = Some((ts, mins));
-                    }
-                    if let Some(d) = day_index(ts) {
-                        reported[d] += mins.max(0);
-                    }
+            let mut first: Option<(i64, i64)> = None;
+            let mut rows = coverage.query([node_id, window_start, mark, now_ts])?;
+            while let Some(row) = rows.next()? {
+                let timestamp: i64 = row.get(0)?;
+                let minutes: i64 = row.get(1)?;
+                if first.is_none_or(|(start, _)| timestamp < start) {
+                    first = Some((timestamp, minutes));
+                }
+                // Both query arms start at or after the first day boundary.
+                let day = day_edges.partition_point(|&edge| edge <= timestamp);
+                if let Some(total) = reported.get_mut(day.saturating_sub(1)) {
+                    *total += minutes.max(0);
                 }
             }
 
-            let raw_start = window_start.max(mark);
-            if raw_start <= now_ts {
-                let mut rows = min_q.query(params![node_id, raw_start, now_ts])?;
-                while let Some(r) = rows.next()? {
-                    let ts: i64 = r.get(0)?;
-                    first_min = Some(first_min.map_or(ts, |f| f.min(ts)));
-                    if let Some(d) = day_index(ts) {
-                        reported[d] += 1;
-                    }
-                }
-            }
-
-            if first_hour.is_none() && first_min.is_none() && last_seen <= 0 {
+            if first.is_none() && last_seen <= 0 {
                 summary.insert(node_id, (None, None));
                 continue;
             }
@@ -721,7 +645,7 @@ impl Db {
             let active_from = if created_at > 0 && created_at < window_start {
                 window_start
             } else {
-                let first_seen = if let Some((h_ts, h_mins)) = first_hour {
+                let first_seen = if let Some((h_ts, h_mins)) = first.filter(|&(ts, _)| ts < mark) {
                     let end = if last_seen > h_ts && last_seen < h_ts + 3_600 {
                         last_seen
                     } else {
@@ -729,7 +653,7 @@ impl Db {
                     };
                     (end - h_mins.clamp(1, 60) * 60).max(h_ts)
                 } else {
-                    first_min.unwrap_or(last_seen)
+                    first.map_or(last_seen, |(ts, _)| ts)
                 };
                 if created_at > 0 { first_seen.max(created_at) } else { first_seen }
             };
@@ -741,27 +665,19 @@ impl Db {
             for d in 0..30 {
                 let start = day_edges[d].max(active_from);
                 let end = day_edges[d + 1].min(now_ts);
-                if end <= start {
-                    if reported[d] > 0 {
-                        bars[d] = 100;
-                        sum_ok += 1;
-                        sum_expected += 1;
-                    }
-                    continue;
+                let mut expected = 0;
+                if end > start {
+                    let exempt_secs: i64 = restarts.iter()
+                        .map(|&(ws, we)| (we.min(end) - ws.max(start)).max(0))
+                        .sum();
+                    expected = ((end - start) / 60).max(1) - (exempt_secs + 59) / 60;
                 }
-                let base_expected = ((end - start) / 60).max(1);
-                let exempt_secs: i64 = restarts
-                    .iter()
-                    .map(|&(ws, we)| (we.min(end) - ws.max(start)).max(0))
-                    .sum();
-                let expected = (base_expected - (exempt_secs + 59) / 60).max(0);
-                if expected == 0 {
-                    if reported[d] > 0 {
-                        bars[d] = 100;
-                        sum_ok += 1;
-                        sum_expected += 1;
+                // A report still counts as one available minute on an exempt day.
+                if expected <= 0 {
+                    if reported[d] == 0 {
+                        continue;
                     }
-                    continue;
+                    expected = 1;
                 }
                 let ok = reported[d].clamp(0, expected);
                 bars[d] = ((ok * 100 + expected / 2) / expected).clamp(0, 100) as u8;
