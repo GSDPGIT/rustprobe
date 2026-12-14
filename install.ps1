@@ -31,15 +31,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:RUSTPROBE_REPO) { $env:RUSTPROBE_REPO } elseif ($env:LEE_PROBE_REPO) { $env:LEE_PROBE_REPO } else { "GSDPGIT/rustprobe" }
-$Root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Monitor"
-$BinPath = Join-Path $Root "monitor-agent.exe"
-$OldBinPath = Join-Path $Root "monitor-agent.exe.old"
+$Root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "RustProbe"
+$BinPath = Join-Path $Root "rustprobe-agent.exe"
+$OldBinPath = Join-Path $Root "rustprobe-agent.exe.old"
 $EnvFile = Join-Path $Root "agent.env"
 $ReleaseFile = Join-Path $Root "agent.release-version"
 $StateDir = Join-Path $Root "state"
 $ReadyPid = Join-Path $StateDir "ready.pid"
 $RecoveryDir = Join-Path $Root ".agent-recovery"
-$ServiceName = "LeeProbeAgent"
+$ServiceName = "RustProbeAgent"
 $LegacyTaskName = "LeeProbeAgent"
 $ServiceAccount = "NT SERVICE\$ServiceName"
 $ServiceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
@@ -359,7 +359,7 @@ try {
             if ($legacy.State -eq "Running") { Stop-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" }
             Unregister-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" -Confirm:$false
         }
-        Get-Process -Name "monitor-agent" -ErrorAction SilentlyContinue |
+        Get-Process -Name "rustprobe-agent" -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $BinPath } |
             Stop-Process -Force -PassThru |
             Wait-Process -Timeout 15
@@ -368,7 +368,7 @@ try {
                 Remove-Item -LiteralPath $f -Force
             }
         }
-        Write-Host "monitor-agent uninstalled"
+        Write-Host "rustprobe-agent uninstalled"
         exit 0
     }
 
@@ -378,11 +378,11 @@ try {
         if ($Token -or $Register) {
             Fail "-Upgrade takes neither -Token nor -Register; it reuses $EnvFile"
         }
-        if (-not $Server -and $prevEnv.ContainsKey("MONITOR_SERVER")) {
-            $Server = $prevEnv["MONITOR_SERVER"]
+        if (-not $Server -and $prevEnv.ContainsKey("RUSTPROBE_SERVER")) {
+            $Server = $prevEnv["RUSTPROBE_SERVER"]
         }
-        if ($prevEnv.ContainsKey("MONITOR_TOKEN")) {
-            $Token = $prevEnv["MONITOR_TOKEN"]
+        if ($prevEnv.ContainsKey("RUSTPROBE_TOKEN")) {
+            $Token = $prevEnv["RUSTPROBE_TOKEN"]
         }
         if (-not $Server -or -not $Token) {
             Fail "no existing installation found in $EnvFile; run a full install first"
@@ -405,8 +405,8 @@ try {
     }
 
     if ($Interval -eq 0) {
-        if ($prevEnv.ContainsKey("MONITOR_INTERVAL") -and $prevEnv["MONITOR_INTERVAL"] -match '^\d+$') {
-            $Interval = [int]$prevEnv["MONITOR_INTERVAL"]
+        if ($prevEnv.ContainsKey("RUSTPROBE_INTERVAL") -and $prevEnv["RUSTPROBE_INTERVAL"] -match '^\d+$') {
+            $Interval = [int]$prevEnv["RUSTPROBE_INTERVAL"]
             Write-Host "keeping -Interval $Interval from previous install"
         } else {
             $Interval = 1
@@ -416,26 +416,26 @@ try {
         Fail "-Interval must be between 1 and 3600"
     }
 
-    if (-not $PSBoundParameters.ContainsKey("Iface") -and $prevEnv.ContainsKey("MONITOR_IFACE")) {
-        $Iface = $prevEnv["MONITOR_IFACE"]
+    if (-not $PSBoundParameters.ContainsKey("Iface") -and $prevEnv.ContainsKey("RUSTPROBE_IFACE")) {
+        $Iface = $prevEnv["RUSTPROBE_IFACE"]
         if ($Iface) { Write-Host "keeping -Iface '$Iface' from previous install" }
     }
     Assert-ValidIface $Iface
 
-    if (-not $AllowPrivatePing -and $prevEnv["MONITOR_ALLOW_PRIVATE_PING"] -eq "1") {
+    if (-not $AllowPrivatePing -and $prevEnv["RUSTPROBE_ALLOW_PRIVATE_PING"] -eq "1") {
         $AllowPrivatePing = [switch]::Present
         Write-Host "keeping -AllowPrivatePing from previous install"
     }
-    if (-not $NoCbor -and $prevEnv.ContainsKey("MONITOR_CBOR") -and $prevEnv["MONITOR_CBOR"] -match '^(0|false|no|off)$') {
+    if (-not $NoCbor -and $prevEnv.ContainsKey("RUSTPROBE_CBOR") -and $prevEnv["RUSTPROBE_CBOR"] -match '^(0|false|no|off)$') {
         $NoCbor = [switch]::Present
         Write-Host "keeping -NoCbor from previous install"
     }
-    if ($Upgrade -and -not $PSBoundParameters.ContainsKey("Insecure") -and $prevEnv["MONITOR_INSECURE"] -eq "1") {
+    if ($Upgrade -and -not $PSBoundParameters.ContainsKey("Insecure") -and $prevEnv["RUSTPROBE_INSECURE"] -eq "1") {
         $Insecure = [switch]::Present
         Write-Host "keeping -Insecure from previous install"
     }
-    if (-not $PSBoundParameters.ContainsKey("AdminPubkey") -and $prevEnv.ContainsKey("MONITOR_ADMIN_PUBKEY")) {
-        $AdminPubkey = $prevEnv["MONITOR_ADMIN_PUBKEY"]
+    if (-not $PSBoundParameters.ContainsKey("AdminPubkey") -and $prevEnv.ContainsKey("RUSTPROBE_ADMIN_PUBKEY")) {
+        $AdminPubkey = $prevEnv["RUSTPROBE_ADMIN_PUBKEY"]
         if ($AdminPubkey) { Write-Host "keeping -AdminPubkey from previous install" }
     }
     Assert-ValidPubkey $AdminPubkey
@@ -473,11 +473,11 @@ try {
         default { Fail "unsupported Windows architecture: $archRaw" }
     }
 
-    $AssetName = "monitor-agent-$Arch-pc-windows-msvc.exe"
+    $AssetName = "rustprobe-agent-$Arch-pc-windows-msvc.exe"
     $HubDownloadUrl = "$Server/agent/windows-$Arch"
     $GhDownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
 
-    $StageExe = Join-Path $Stage "monitor-agent.exe"
+    $StageExe = Join-Path $Stage "rustprobe-agent.exe"
     $SigFile = Join-Path $Stage "agent.sig"
     $ManifestFile = Join-Path $Stage "agent.release"
     $ManifestSig = Join-Path $Stage "agent.release.sig"
@@ -513,7 +513,7 @@ try {
             '-----END PUBLIC KEY-----'
         ) | Set-Content -LiteralPath $releasePem -Encoding Ascii
 
-        Write-Host "downloading monitor-agent (windows/$Arch)"
+        Write-Host "downloading rustprobe-agent (windows/$Arch)"
         $download = $null
         try {
             $download = Invoke-WebRequest -Uri $HubDownloadUrl -OutFile $StageExe -PassThru -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0
@@ -570,8 +570,8 @@ try {
 
     if (-not $Token) {
         $held = ""
-        if ($prevEnv.ContainsKey("MONITOR_SERVER") -and $prevEnv["MONITOR_SERVER"].TrimEnd('/') -ieq $Server) {
-            $cand = $prevEnv["MONITOR_TOKEN"]
+        if ($prevEnv.ContainsKey("RUSTPROBE_SERVER") -and $prevEnv["RUSTPROBE_SERVER"].TrimEnd('/') -ieq $Server) {
+            $cand = $prevEnv["RUSTPROBE_TOKEN"]
             if ($cand -and $cand -match '^[A-Za-z0-9._~+/=-]+$') {
                 $held = $cand
             }
@@ -593,29 +593,29 @@ try {
     $stagedVersion = Join-Path $Stage "agent.release-version"
 
     $envLines = @(
-        "MONITOR_SERVER=$Server"
-        "MONITOR_TOKEN=$Token"
-        "MONITOR_INTERVAL=$Interval"
-        "MONITOR_OPS_STATE_DIR=$StateDir"
+        "RUSTPROBE_SERVER=$Server"
+        "RUSTPROBE_TOKEN=$Token"
+        "RUSTPROBE_INTERVAL=$Interval"
+        "RUSTPROBE_OPS_STATE_DIR=$StateDir"
     )
-    if ($Iface) { $envLines += "MONITOR_IFACE=$Iface" }
-    if ($Insecure) { $envLines += "MONITOR_INSECURE=1" }
-    if ($AllowPrivatePing) { $envLines += "MONITOR_ALLOW_PRIVATE_PING=1" }
-    if ($NoCbor) { $envLines += "MONITOR_CBOR=0" }
-    if ($AdminPubkey) { $envLines += "MONITOR_ADMIN_PUBKEY=$AdminPubkey" }
-    if ($prevEnv.ContainsKey("MONITOR_OPS_RESTART_ALLOWLIST") -and $prevEnv["MONITOR_OPS_RESTART_ALLOWLIST"]) {
-        $allowlist = $prevEnv["MONITOR_OPS_RESTART_ALLOWLIST"]
+    if ($Iface) { $envLines += "RUSTPROBE_IFACE=$Iface" }
+    if ($Insecure) { $envLines += "RUSTPROBE_INSECURE=1" }
+    if ($AllowPrivatePing) { $envLines += "RUSTPROBE_ALLOW_PRIVATE_PING=1" }
+    if ($NoCbor) { $envLines += "RUSTPROBE_CBOR=0" }
+    if ($AdminPubkey) { $envLines += "RUSTPROBE_ADMIN_PUBKEY=$AdminPubkey" }
+    if ($prevEnv.ContainsKey("RUSTPROBE_OPS_RESTART_ALLOWLIST") -and $prevEnv["RUSTPROBE_OPS_RESTART_ALLOWLIST"]) {
+        $allowlist = $prevEnv["RUSTPROBE_OPS_RESTART_ALLOWLIST"]
         if ($allowlist -match '[\x00-\x1f\x7f]') {
-            Fail "invalid MONITOR_OPS_RESTART_ALLOWLIST in ${EnvFile}: must not contain control characters"
+            Fail "invalid RUSTPROBE_OPS_RESTART_ALLOWLIST in ${EnvFile}: must not contain control characters"
         }
-        $envLines += "MONITOR_OPS_RESTART_ALLOWLIST=$allowlist"
+        $envLines += "RUSTPROBE_OPS_RESTART_ALLOWLIST=$allowlist"
     }
-    if ($prevEnv.ContainsKey("MONITOR_PATH_CONFIG") -and $prevEnv["MONITOR_PATH_CONFIG"]) {
-        $pathConfig = $prevEnv["MONITOR_PATH_CONFIG"]
+    if ($prevEnv.ContainsKey("RUSTPROBE_PATH_CONFIG") -and $prevEnv["RUSTPROBE_PATH_CONFIG"]) {
+        $pathConfig = $prevEnv["RUSTPROBE_PATH_CONFIG"]
         if ($pathConfig -match '[\x00-\x1f\x7f]') {
-            Fail "invalid MONITOR_PATH_CONFIG in ${EnvFile}: must not contain control characters"
+            Fail "invalid RUSTPROBE_PATH_CONFIG in ${EnvFile}: must not contain control characters"
         }
-        $envLines += "MONITOR_PATH_CONFIG=$pathConfig"
+        $envLines += "RUSTPROBE_PATH_CONFIG=$pathConfig"
     }
     [System.IO.File]::WriteAllLines($stagedEnv, $envLines, [System.Text.UTF8Encoding]::new($false))
     if ($version) { [IO.File]::WriteAllText($stagedVersion, $version) }
@@ -669,9 +669,9 @@ try {
     }
     if (Test-Path -LiteralPath $OldBinPath) { Remove-Item -LiteralPath $OldBinPath -Force -ErrorAction Continue }
     if ((Get-AgentServiceState) -eq "Running") {
-        Write-Host "monitor-agent installed, running, and connected to the Hub"
+        Write-Host "rustprobe-agent installed, running, and connected to the Hub"
     } else {
-        Write-Host "monitor-agent connected to the Hub during verification; existing stopped service state preserved"
+        Write-Host "rustprobe-agent connected to the Hub during verification; existing stopped service state preserved"
     }
 } finally {
     try {

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import { classifyMatrixTask, computeDegradationHighlights, computeNodeHealth, computeRowAverage, sortMatrixNodes } from "@/components/LatencyMatrix"
 import { readStatusSlug } from "../App"
 import { carrierName, collectEdgePills, hasDnsCrossRegionUnlock, ipNativeStatus, isCrossRegionUnlock, routePillClass, unlockShortLabel } from "../components/Badges"
-import { selectTopStripMonitors } from "../components/LinkHealthStrip"
+import { selectTopStripChecks } from "../components/LinkHealthStrip"
 import { hasHomelabTelemetry, hasNetSecurityTelemetry } from "../components/NodeDetail"
 import { formatIncidentTimestamp, incidentSeverityMeta, incidentStatusMeta } from "../components/StatusPage"
 import themeManifest from "../../theme.json"
@@ -231,7 +231,7 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     const inc: Incident = {
       id: 10,
       title: "Planned Route Optimization",
-      status: "monitoring",
+      status: "watching",
       severity: "maintenance",
       message: "BGP convergence test",
       created_at: 1764615000,
@@ -376,9 +376,9 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     expect(isIncidentActive({ id: 1, title: "A", status: "investigating", created_at: 1000 })).toBe(true)
     expect(isIncidentActive({ id: 2, title: "B", status: "resolved", created_at: 1000 })).toBe(false)
     expect(
-      isIncidentActive({ id: 3, title: "C", status: "monitoring", created_at: 1000, resolved_at: 1200 }),
+      isIncidentActive({ id: 3, title: "C", status: "watching", created_at: 1000, resolved_at: 1200 }),
     ).toBe(false)
-    expect(incidentBody({ id: 1, title: "A", status: "monitoring", created_at: 1, body: "  hello  " })).toBe("hello")
+    expect(incidentBody({ id: 1, title: "A", status: "watching", created_at: 1, body: "  hello  " })).toBe("hello")
     expect(incidentStatusMeta("investigating").label).toBe("正在排查")
     expect(incidentSeverityMeta("critical")?.label).toBe("严重故障")
     expect(formatIncidentTimestamp(1764615000)).toMatch(/\d{2}/)
@@ -865,7 +865,7 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
     expect(bad.sla_strip_bars).toBe(30)
   })
 
-  it("selectTopStripMonitors hides card-only monitors and deduplicates whichever standby exit is active", () => {
+  it("selectTopStripChecks hides card-only checks and deduplicates whichever standby exit is active", () => {
     const mk = (id: number, name: string, group_name: string, node_id: number | null = null) => ({
       id,
       name,
@@ -901,15 +901,15 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
     ]
 
     // Active = DMIT-MALIBU -> #6 hidden from top bar, #7/#8/#9 hidden (card-only) => exactly 5 pills
-    expect(selectTopStripMonitors(base).map((m) => m.id)).toEqual([1, 2, 3, 4, 5])
+    expect(selectTopStripChecks(base).map((m) => m.id)).toEqual([1, 2, 3, 4, 5])
 
     // Active switches to PO0-HK -> #3 hidden, #6 appears in slot 5 => still exactly 5 pills
     const hkActive = [{ ...base[0], name: "家庭→当前出口(PO0-HK)" }, ...base.slice(1)]
-    expect(selectTopStripMonitors(hkActive).map((m) => m.id)).toEqual([1, 2, 4, 5, 6])
+    expect(selectTopStripChecks(hkActive).map((m) => m.id)).toEqual([1, 2, 4, 5, 6])
 
     // Active switches to KFC-JP -> #4 hidden, #3 & #6 appear => still exactly 5 pills
     const jpActive = [{ ...base[0], name: "家庭→当前出口(KFC-JP)" }, ...base.slice(1)]
-    expect(selectTopStripMonitors(jpActive).map((m) => m.id)).toEqual([1, 2, 3, 5, 6])
+    expect(selectTopStripChecks(jpActive).map((m) => m.id)).toEqual([1, 2, 3, 5, 6])
   })
 
   it("organizes theme.json into 4 exact titled navigation sections", () => {

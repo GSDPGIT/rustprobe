@@ -5,15 +5,15 @@ set -eu
 bundle=$(realpath "$1")
 installer=$(realpath install-hub.sh)
 agent_installer=$(realpath install.sh)
-unit=monitor-hub.service
+unit=rustprobe-hub.service
 dropin=/etc/systemd/system/$unit.d
 stamp=/run/lee-probe-installer-fail-once
-agent_dropin=/etc/systemd/system/monitor-agent.service.d
+agent_dropin=/etc/systemd/system/rustprobe-agent.service.d
 agent_stamp=/run/lee-probe-agent-fail-once
 [ "$(id -u)" = 0 ]
-[ ! -e /opt/monitor ]
+[ ! -e /opt/rustprobe ]
 [ ! -e "/etc/systemd/system/$unit" ] && [ ! -e "$dropin" ] && [ ! -e "$stamp" ]
-[ ! -e /etc/systemd/system/monitor-agent.service ] && [ ! -e "$agent_dropin" ] && [ ! -e "$agent_stamp" ]
+[ ! -e /etc/systemd/system/rustprobe-agent.service ] && [ ! -e "$agent_dropin" ] && [ ! -e "$agent_stamp" ]
 
 work=$(mktemp -d)
 opt_mode=$(stat -c %a /opt)
@@ -21,7 +21,7 @@ cleanup() {
 	status=$?
 	trap - EXIT
 	if [ "$status" -ne 0 ]; then
-		journalctl -u "$unit" -u monitor-agent -n 35 --no-pager >&2 || true
+		journalctl -u "$unit" -u rustprobe-agent -n 35 --no-pager >&2 || true
 		tail -30 "$work/install.log" | sed 's/密码.*/密码 [redacted]/' >&2 || true
 	fi
 	rm -f "$stamp" "$agent_stamp"
@@ -41,7 +41,7 @@ chmod go-w /opt
 verify() {
 	systemctl is-active --quiet "$unit"
 	systemctl is-enabled --quiet "$unit"
-	/opt/monitor/monitor-hub --healthcheck --listen "127.0.0.1:$1"
+	/opt/rustprobe/rustprobe-hub --healthcheck --listen "127.0.0.1:$1"
 }
 
 install_hub() {
@@ -59,23 +59,23 @@ panel() {
 }
 login=$(jq -nc --arg p "$password" '{username:"admin",password:$p}')
 cookie=$(panel -D - -o /dev/null -H 'content-type: application/json' -d "$login" "$url/api/auth/login" |
-	tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(monitor_session=[^;]*\).*/\1/p')
+	tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(rustprobe_session=[^;]*\).*/\1/p')
 [ -n "$cookie" ]
 panel -H "Cookie: $cookie" -H 'content-type: application/json' -d '{"name":"installer-smoke"}' "$url/api/nodes" >/dev/null
 node=$(panel -H "Cookie: $cookie" "$url/api/nodes" | jq -er '.nodes[0].id')
 token=$(panel -H "Cookie: $cookie" "$url/api/nodes/$node/token" | jq -er '.token')
-[ -s /opt/monitor/data/monitor.db.key ]
-[ "$(stat -c %a /opt/monitor/data/monitor.db.key)" = 600 ]
-key_hash=$(sha256sum /opt/monitor/data/monitor.db.key)
+[ -s /opt/rustprobe/data/rustprobe.db.key ]
+[ "$(stat -c %a /opt/rustprobe/data/rustprobe.db.key)" = 600 ]
+key_hash=$(sha256sum /opt/rustprobe/data/rustprobe.db.key)
 install_hub --port 28181
 verify 28181
 systemctl cat "$unit" | grep -F -- '--site https://status.example.com' >/dev/null
-[ "$(sha256sum /opt/monitor/data/monitor.db.key)" = "$key_hash" ]
-[ -f /opt/monitor/.hub-rollback/monitor.db ]
+[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
+[ -f /opt/rustprobe/.hub-rollback/rustprobe.db ]
 
 sh "$installer" --rollback --yes
 verify 28180
-[ "$(sha256sum /opt/monitor/data/monitor.db.key)" = "$key_hash" ]
+[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
 
 mkdir -m 0755 "$dropin"
 cat > "$dropin/fail-once.conf" <<'CONF'
@@ -89,23 +89,23 @@ if install_hub --port 28182; then
 fi
 [ ! -e "$stamp" ]
 verify 28180
-[ "$(sha256sum /opt/monitor/data/monitor.db.key)" = "$key_hash" ]
+[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
 rm -f "$dropin/fail-once.conf"
 systemctl daemon-reload
 
 agent_ready() {
-	systemctl is-active --quiet monitor-agent &&
-		[ "$(cat /opt/monitor/state/ready.pid 2>/dev/null)" = "$(systemctl show -p MainPID --value monitor-agent)" ]
+	systemctl is-active --quiet rustprobe-agent &&
+		[ "$(cat /opt/rustprobe/state/ready.pid 2>/dev/null)" = "$(systemctl show -p MainPID --value rustprobe-agent)" ]
 }
 
 sh "$agent_installer" --bundle "$bundle" --server "$url" --insecure --token "$token" --interval 1
 agent_ready
-[ "$(stat -c %a /opt/monitor/agent.env)" = 600 ]
-[ "$(stat -c %a /opt/monitor/agent.release-version)" = 644 ]
-env_hash=$(sha256sum /opt/monitor/agent.env)
+[ "$(stat -c %a /opt/rustprobe/agent.env)" = 600 ]
+[ "$(stat -c %a /opt/rustprobe/agent.release-version)" = 644 ]
+env_hash=$(sha256sum /opt/rustprobe/agent.env)
 sh "$agent_installer" --upgrade --bundle "$bundle"
 agent_ready
-[ "$(sha256sum /opt/monitor/agent.env)" = "$env_hash" ]
+[ "$(sha256sum /opt/rustprobe/agent.env)" = "$env_hash" ]
 
 mkdir -m 0755 "$agent_dropin"
 cat > "$agent_dropin/fail-once.conf" <<'CONF'
@@ -124,11 +124,11 @@ until agent_ready; do
 	[ "$attempt" -lt 20 ]
 	sleep 1
 done
-[ "$(sha256sum /opt/monitor/agent.env)" = "$env_hash" ]
+[ "$(sha256sum /opt/rustprobe/agent.env)" = "$env_hash" ]
 sh "$agent_installer" --uninstall
-[ ! -e /opt/monitor/monitor-agent ]
+[ ! -e /opt/rustprobe/rustprobe-agent ]
 
 sh "$installer" --uninstall --yes
-[ -s /opt/monitor/data/monitor.db ]
-[ ! -e /opt/monitor/monitor-hub ]
+[ -s /opt/rustprobe/data/rustprobe.db ]
+[ ! -e /opt/rustprobe/rustprobe-hub ]
 echo 'Signed Hub and Agent install, upgrade, automatic rollback, authenticated reporting and uninstall passed.'

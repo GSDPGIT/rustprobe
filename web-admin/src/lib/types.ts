@@ -3,7 +3,7 @@ export type UserRole = "admin" | "operator" | "viewer"
 export type PingKind = "tcp" | "http" | "icmp"
 export type NotifyChannelKind = "telegram" | "bark" | "feishu" | "dingtalk" | "wecom" | "discord" | "webhook"
 export type IncidentSeverity = "info" | "warning" | "maintenance" | "critical"
-export type IncidentStatus = "investigating" | "identified" | "monitoring" | "scheduled" | "resolved"
+export type IncidentStatus = "investigating" | "identified" | "watching" | "scheduled" | "resolved"
 export type DdnsProvider = "cloudflare" | "dnspod" | "aliyun" | "webhook"
 export type DdnsIpMode = "ipv4" | "ipv6" | "both"
 export type GitopsFormat = "yaml" | "json"
@@ -114,9 +114,9 @@ export interface PanelUser { id: number; username: string; role: UserRole; allow
 export interface PanelUserPayload { username?: string; password?: string; role: UserRole; allowed_groups: string }
 export interface DomainWatchPayload { name: string; domain: string; port: number; expect_dns: string; interval_secs: number; alert_days: number }
 export interface DomainWatch extends DomainWatchPayload { id: number; domain_days?: number | null; cert_days?: number | null; chain_ok?: boolean | number | null; dns_ok?: boolean | number | null; resolved_ips?: string; last_error?: string; last_check_at?: number; created_at?: number }
-export interface PushMonitorPayload { name: string; group_name?: string; interval_secs: number; grace_secs: number; notify?: boolean; public?: boolean; node_id?: number | null; chain?: string; alert_after?: number }
-export interface PushMonitorUpdatePayload extends Partial<Omit<PushMonitorPayload, "name">> { name: string }
-export interface PushMonitor extends PushMonitorPayload { id: number; token?: string; push_url?: string; url?: string; last_push_at: number; last_status: string; last_ping_ms?: number | null; last_msg?: string; down_since?: number; created_at?: number; fail_streak?: number }
+export interface PushCheckPayload { name: string; group_name?: string; interval_secs: number; grace_secs: number; notify?: boolean; public?: boolean; node_id?: number | null; chain?: string; alert_after?: number }
+export interface PushCheckUpdatePayload extends Partial<Omit<PushCheckPayload, "name">> { name: string }
+export interface PushCheck extends PushCheckPayload { id: number; token?: string; push_url?: string; url?: string; last_push_at: number; last_status: string; last_ping_ms?: number | null; last_msg?: string; down_since?: number; created_at?: number; fail_streak?: number }
 export interface DdnsRulePayload { node_id: number; provider: DdnsProvider; zone_id: string; record_name: string; token?: string; ip_mode: DdnsIpMode; enabled: boolean }
 export interface DdnsRule { id: number; node_id: number; provider: DdnsProvider; zone_id: string; record_name: string; token_set?: boolean; ip_mode: DdnsIpMode; last_ip: string; last_sync_at: number; last_error: string; enabled: boolean | number; created_at?: number }
 export interface GitopsImportResult { ok: boolean; applied?: Record<string, number> }

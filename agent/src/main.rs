@@ -1,4 +1,4 @@
-//! RustProbe Agent entrypoint (`monitor-agent`): collects telemetry across
+//! RustProbe Agent entrypoint (`rustprobe-agent`): collects telemetry across
 //! Linux, Windows, macOS, and FreeBSD and streams signed/CBOR updates to the Hub.
 
 mod cbor_wire;
@@ -32,13 +32,13 @@ fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
         Some("ops-keygen") => {
-            ensure!(argv.len() == 2, "usage: monitor-agent ops-keygen <new-key.pem>");
+            ensure!(argv.len() == 2, "usage: rustprobe-agent ops-keygen <new-key.pem>");
             return ops::generate_signing_key(Path::new(&argv[1]));
         }
         Some("ops-sign") => {
             ensure!(
                 (4..=5).contains(&argv.len()),
-                "usage: monitor-agent ops-sign <key.pem> <trusted-node-identity.json> <action> [target]"
+                "usage: rustprobe-agent ops-sign <key.pem> <trusted-node-identity.json> <action> [target]"
             );
             return ops::sign_operation(
                 Path::new(&argv[1]),
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
     let ws_url = cli::build_ws_url(&cfg.server, cfg.insecure)?;
 
     if identity_only {
-        let dir = cfg.ops_state_dir.as_deref().context("set MONITOR_OPS_STATE_DIR")?;
+        let dir = cfg.ops_state_dir.as_deref().context("set RUSTPROBE_OPS_STATE_DIR")?;
         let install_id = ops::installation_id(dir, false)
             .context("run the Agent once before exporting its operations identity")?;
         let id = ops::OpsIdentity::new(&cfg.token, &ws_url, &install_id);
@@ -157,11 +157,11 @@ mod tests {
         assert_eq!(auth.headers()["authorization"], "Bearer s3cret");
         assert!(!auth.uri().to_string().contains("s3cret"));
 
-        let env = parse_env_file("# c\nMONITOR_SERVER = https://a.test\nMONITOR_TOKEN=\"tk\"\nMONITOR_IFACE='eth0'\nMONITOR_ALLOW_PRIVATE_PING=1\n");
-        assert_eq!(env.get("MONITOR_SERVER").map(String::as_str), Some("https://a.test"));
-        assert_eq!(env.get("MONITOR_TOKEN").map(String::as_str), Some("tk"));
-        assert_eq!(env.get("MONITOR_IFACE").map(String::as_str), Some("eth0"));
-        assert!(parse_truthy(env.get("MONITOR_ALLOW_PRIVATE_PING").unwrap()));
+        let env = parse_env_file("# c\nRUSTPROBE_SERVER = https://a.test\nRUSTPROBE_TOKEN=\"tk\"\nRUSTPROBE_IFACE='eth0'\nRUSTPROBE_ALLOW_PRIVATE_PING=1\n");
+        assert_eq!(env.get("RUSTPROBE_SERVER").map(String::as_str), Some("https://a.test"));
+        assert_eq!(env.get("RUSTPROBE_TOKEN").map(String::as_str), Some("tk"));
+        assert_eq!(env.get("RUSTPROBE_IFACE").map(String::as_str), Some("eth0"));
+        assert!(parse_truthy(env.get("RUSTPROBE_ALLOW_PRIVATE_PING").unwrap()));
         assert!(cbor_flag_enabled(None) && cbor_flag_enabled(Some("true")) && !cbor_flag_enabled(Some("OFF")));
     }
 

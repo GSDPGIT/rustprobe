@@ -2,8 +2,8 @@ import type {
   FocusProbesMap,
   LatencyMatrixResponse,
   MatrixCell,
-  PublicPushMonitor,
-  PushMonitorSample,
+  PublicPushCheck,
+  PushCheckSample,
 } from "./api"
 import { getLang } from "./i18n"
 import type { Node } from "./wsMerge"
@@ -379,7 +379,7 @@ function realisticLatency(baseMs: number, ts: number, seed: number, i: number, p
   return Number(Math.max(3.2, baseMs + peakBump + n1 + n2 + spike).toFixed(1))
 }
 
-function makePushSamples(baseMs: number, seed: number, count = 24, stepSec = 180): PushMonitorSample[] {
+function makePushSamples(baseMs: number, seed: number, count = 24, stepSec = 180): PushCheckSample[] {
   const now = NOW()
   return Array.from({ length: count }, (_, i) => {
     const ts = now - (count - 1 - i) * stepSec
@@ -393,10 +393,10 @@ function makePushSamples(baseMs: number, seed: number, count = 24, stepSec = 180
   })
 }
 
-/** Realistic direct + selective relay-to-landing monitors:
+/** Realistic direct + selective relay-to-landing checks:
  *  - 5 concise top-bar key-link pills (balanced width, never truncated on desktop)
- *  - 7 card-only (`group_name: "card"`) monitors (2 more relay hops + 5 direct links) so all 12 cards show Row 1 telemetry. */
-export function buildDemoPublicPushMonitors(): PublicPushMonitor[] {
+ *  - 7 card-only (`group_name: "card"`) checks (2 more relay hops + 5 direct links) so all 12 cards show Row 1 telemetry. */
+export function buildDemoPublicPushChecks(): PublicPushCheck[] {
   const en = isEnglishDemo()
   const now = NOW()
   const defs = [
@@ -452,7 +452,7 @@ export function buildDemoPublicPushMonitors(): PublicPushMonitor[] {
       baseMs: 158,
     },
 
-    // --- Card-only monitors (2 clear relay examples + 5 clean direct links) ---
+    // --- Card-only checks (2 clear relay examples + 5 clean direct links) ---
     {
       id: 906,
       nameZh: "港中转→圣何塞",
@@ -550,7 +550,7 @@ export function buildDemoPublicPushMonitors(): PublicPushMonitor[] {
   })
 }
 
-export function buildDemoPushMonitorHistory(id: number, hours: number): PushMonitorSample[] {
+export function buildDemoPushCheckHistory(id: number, hours: number): PushCheckSample[] {
   const baseMap: Record<number, number> = {
     901: 32, 902: 54, 903: 148, 904: 74, 905: 158, 906: 124,
     907: 169, 908: 46, 909: 163, 910: 42, 911: 179, 912: 38,

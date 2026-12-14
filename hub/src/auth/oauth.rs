@@ -26,8 +26,8 @@ use crate::{App, Shared, Shown};
 
 pub const GITHUB_IDS: &str = "github_user_ids";
 
-const GH_STATE_COOKIE: &str = "monitor_oauth_state";
-const OIDC_STATE_COOKIE: &str = "monitor_oidc_state";
+const GH_STATE_COOKIE: &str = "rustprobe_oauth_state";
+const OIDC_STATE_COOKIE: &str = "rustprobe_oidc_state";
 const OIDC_MAX_BODY: usize = 64 * 1024;
 const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const OIDC_MAX_PENDING: usize = 1024;
@@ -183,7 +183,7 @@ async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<(String, Str
         .http
         .get("https://api.github.com/user")
         .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-        .header(header::USER_AGENT, "monitor-hub")
+        .header(header::USER_AGENT, "rustprobe-hub")
         .send()
         .await
         .map_err(gh_http_err)?;

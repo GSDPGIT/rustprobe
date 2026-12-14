@@ -5,15 +5,15 @@ import {
   api, ApiError, badIfaceName, batchNodes, behind, buildSanitizedThemePreset, buildScriptableWidget,
   byName, changes, checkDomainWatch, checkNodeRbl, CHUNK, computeAdminNodeHealth, configFields,
   configForm, configOverrides, configSections, configValues, createDdnsRule, createDomainWatch,
-  createPushMonitor, createUser, currentIface, deleteDdnsRule, deleteDomainWatch, deletePushMonitor,
+  createPushCheck, createUser, currentIface, deleteDdnsRule, deleteDomainWatch, deletePushCheck,
   deleteStatusSubscriber, deleteUser, exportGitops, fetchFxRates, fetchLatencyMatrix, fits, gbOf, getVapidPublicKey, GIB,
   groupsOf, ifaceChoice, ifaceSpec, importGitops, inGroup, isDomesticOrHkNode, keepOrder,
-  LEGACY_SKIN_MAP, listDdnsRules, listDomainWatches, listPushMonitors, listStatusSubscribers,
+  LEGACY_SKIN_MAP, listDdnsRules, listDomainWatches, listPushChecks, listStatusSubscribers,
   listUsers, login, loopbackOrigin, moveIdToRank, normalizeGroupsCsv, normalizePingSeries,
-  outdatedAgents, parseThemePresetImport, provisioningSite, provisionRefusal, pushMonitorCurl,
-  pushMonitorE2EScript, scriptableEndpoint, shortAddress, staticNodeKey, subscribeWebPush,
+  outdatedAgents, parseThemePresetImport, provisioningSite, provisionRefusal, pushCheckCurl,
+  pushCheckE2EScript, scriptableEndpoint, shortAddress, staticNodeKey, subscribeWebPush,
   summarizeLatencyHealth, syncDdnsRule, testWebPush, trafficCorrection, triggerRemoteBackup,
-  updateDdnsRule, updateDomainWatch, updatePushMonitor, updateUser, upload,
+  updateDdnsRule, updateDomainWatch, updatePushCheck, updateUser, upload,
   statusPages, incidents, saveIncident, saveStatusPage,
 } from "./api.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./format.ts"
@@ -67,24 +67,24 @@ deq(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3"
 deq(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
 
 // Provisioning site & loopback origin validation
-eq(provisioningSite("https://monitor.example.com:8443/"), "https://monitor.example.com:8443")
+eq(provisioningSite("https://rustprobe.example.com:8443/"), "https://rustprobe.example.com:8443")
 for (const badSite of [
-  "http://monitor.example.com", "https://127.0.0.1", "https://[::1]", "https://2130706433",
-  "https://0x7f000001", "https://localhost", "https://user@monitor.example.com", "https://monitor.example.com/path",
+  "http://rustprobe.example.com", "https://127.0.0.1", "https://[::1]", "https://2130706433",
+  "https://0x7f000001", "https://localhost", "https://user@rustprobe.example.com", "https://rustprobe.example.com/path",
 ]) eq(provisioningSite(badSite), "", badSite)
 
 for (const [origin, expected] of [
   ["http://127.0.0.1:9911", true], ["http://localhost:9911", true], ["http://[::1]:9911", true], ["https://127.0.0.1", true],
-  ["https://monitor.example.com", false], ["http://127.0.0.1.example.com", false], ["ftp://127.0.0.1", false], ["nonsense", false],
+  ["https://rustprobe.example.com", false], ["http://127.0.0.1.example.com", false], ["ftp://127.0.0.1", false], ["nonsense", false],
 ] as const) eq(loopbackOrigin(origin), expected, origin)
 
 for (const [origin, site, clue] of [
-  ["https://monitor.example.com", "", ""],
-  ["https://monitor.example.com", "https://hub.example.com", ""],
+  ["https://rustprobe.example.com", "", ""],
+  ["https://rustprobe.example.com", "https://hub.example.com", ""],
   ["http://127.0.0.1:9911", "https://hub.example.com", ""],
   ["http://127.0.0.1:9911", "", "加 --site"],
   ["http://127.0.0.1:9911", "http://127.0.0.1:28080", "不是 https 域名"],
-  ["https://monitor.example.com", "https://198.51.100.1", "不是 https 域名"],
+  ["https://rustprobe.example.com", "https://198.51.100.1", "不是 https 域名"],
   ["http://198.51.100.1:28080", "https://hub.example.com", "请通过 HTTPS 域名"],
 ]) {
   const msg = provisionRefusal(origin, site)
@@ -362,12 +362,12 @@ await import("./ed25519.test.ts")
   eq(svg.size, otpQr.length + 4); ok(svg.d.startsWith("M"))
 }
 
-// RBAC, push monitors, DDNS, GitOps, WebPush, health scoring & theme presets
+// RBAC, push checks, DDNS, GitOps, WebPush, health scoring & theme presets
 {
   eq(normalizeGroupsCsv([" 香港 ", "东京", "香港", ""]), "香港,东京")
   eq(normalizeGroupsCsv(" 亚太 , 美西 , 亚太 "), "亚太,美西")
-  eq(pushMonitorCurl("https://probe.example.com/", { token: "abc123" }), 'curl -fsS "https://probe.example.com/api/push/abc123?status=ok"')
-  eq(pushMonitorCurl("https://probe.example.com", { push_url: "/api/push/tok99?status=ok" }), 'curl -fsS "https://probe.example.com/api/push/tok99?status=ok"')
+  eq(pushCheckCurl("https://probe.example.com/", { token: "abc123" }), 'curl -fsS "https://probe.example.com/api/push/abc123?status=ok"')
+  eq(pushCheckCurl("https://probe.example.com", { push_url: "/api/push/tok99?status=ok" }), 'curl -fsS "https://probe.example.com/api/push/tok99?status=ok"')
   eq(scriptableEndpoint("https://probe.example.com/"), "https://probe.example.com/api/v1/scriptable.js")
 
   const widget = buildScriptableWidget("https://probe.example.com/", "lp_secret", "My Fleet")
@@ -397,7 +397,7 @@ await import("./ed25519.test.ts")
     calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null })
     if (url === "/api/users" && method === "GET") return jsonRes({ users: [{ id: 2, username: "ops", role: "operator", allowed_groups: "亚太", created_at: 1700000000 }] })
     if (url === "/api/domain-watches" && method === "GET") return jsonRes([{ id: 10, name: "主站", domain: "example.com", port: 443, expect_dns: "", interval_secs: 3600, alert_days: 14 }])
-    if (url === "/api/push-monitors" && method === "GET") return jsonRes({ monitors: [{ id: 7, name: "Cron", interval_secs: 300, grace_secs: 60, last_push_at: 0, last_status: "pending" }] })
+    if (url === "/api/push-checks" && method === "GET") return jsonRes({ checks: [{ id: 7, name: "Cron", interval_secs: 300, grace_secs: 60, last_push_at: 0, last_status: "pending" }] })
     if (url === "/api/ddns-rules" && method === "GET") {
       return jsonRes({ rules: [{ id: 1, node_id: 5, provider: "cloudflare", zone_id: "z1", record_name: "hk.example.com", ip_mode: "ipv4", last_ip: "", last_sync_at: 0, last_error: "", enabled: 1 }, { id: 2, node_id: 9, provider: "aliyun", zone_id: "ak", record_name: "jp.example.com", ip_mode: "both", last_ip: "", last_sync_at: 0, last_error: "", enabled: 1 }] })
     }
@@ -426,16 +426,16 @@ await import("./ed25519.test.ts")
   await checkDomainWatch(10)
   await deleteDomainWatch(10)
 
-  eq((await listPushMonitors())[0].name, "Cron")
-  await createPushMonitor({ name: "Backup", interval_secs: 3600, grace_secs: 120, public: true, node_id: 5, chain: "家中 Debian → 品川 HTTPS → WireGuard → 落地服务", alert_after: 3 })
+  eq((await listPushChecks())[0].name, "Cron")
+  await createPushCheck({ name: "Backup", interval_secs: 3600, grace_secs: 120, public: true, node_id: 5, chain: "家中 Debian → 品川 HTTPS → WireGuard → 落地服务", alert_after: 3 })
   const pmUpdate = { name: "Backup-v2", interval_secs: 60, grace_secs: 30, public: true, node_id: null, chain: "OVH → PROWEE → ATT5 → OpenAI API", alert_after: 5 }
-  await updatePushMonitor(7, pmUpdate)
-  await deletePushMonitor(7)
-  deq(calls.find((c) => c.url === "/api/push-monitors/7" && c.method === "PUT")?.body, pmUpdate)
+  await updatePushCheck(7, pmUpdate)
+  await deletePushCheck(7)
+  deq(calls.find((c) => c.url === "/api/push-checks/7" && c.method === "PUT")?.body, pmUpdate)
 
-  const e2eDef = pushMonitorE2EScript("https://probe.example.com/", "tok_e2e_1")
+  const e2eDef = pushCheckE2EScript("https://probe.example.com/", "tok_e2e_1")
   for (const s of ["PUSH_URL='https://probe.example.com/api/push/tok_e2e_1'", "TARGET='https://www.google.com/generate_204'", "LC_ALL=C", "time_total", "?status=ok&ping=${MS}", "?status=fail&ping=${MS:-0}&msg=${MSG}"]) ok(e2eDef.includes(s))
-  const e2eAlt = pushMonitorE2EScript("https://probe.example.com", "/api/push/tok_e2e_2?status=ok", "https://api.openai.com/v1/models")
+  const e2eAlt = pushCheckE2EScript("https://probe.example.com", "/api/push/tok_e2e_2?status=ok", "https://api.openai.com/v1/models")
   ok(e2eAlt.includes("PUSH_URL='https://probe.example.com/api/push/tok_e2e_2'") && e2eAlt.includes("TARGET='https://api.openai.com/v1/models'"))
 
   const n5Rules = await listDdnsRules(5)
@@ -498,7 +498,7 @@ await import("./ed25519.test.ts")
   deq(writes[1].body.node_ids, [])
   const incident = {
     id: 42, page_slug: "vip", severity: "warning", status: "investigating",
-    node_ids: [5], title: "Incident", body: "Monitoring", created_at: 12,
+    node_ids: [5], title: "Incident", body: "Observing", created_at: 12,
   } as const
   globalThis.fetch = async () => jsonRes({ incidents: [incident] })
   const event = (await incidents.list())[0]

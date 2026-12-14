@@ -46,7 +46,7 @@ const EXTRA_TOGGLES = [
   ["notify_ssh", "SSH 安全审计告警 (notify_ssh)", "检测到外部异常 Root 登录或高频 SSH 暴力破解风险时推送通知"],
   ["notify_rbl", "IP 黑名单命中告警 (notify_rbl)", "节点公网 IP 新增命中主流 DNSBL / RBL 黑名单时告警"],
   ["notify_domain", "域名到期 / DNS 防劫持 / 证书链告警 (notify_domain)", "RDAP 注册临期、中间证书链缺失或权威 DNS 解析偏离期望 IP 时告警"],
-  ["notify_push", "被动心跳看门狗失联告警 (notify_push)", "Push Monitor / Cron 打卡任务超出期望周期与宽限缓冲仍未上报时告警"],
+  ["notify_push", "被动心跳看门狗失联告警 (notify_push)", "Push Check / Cron 打卡任务超出期望周期与宽限缓冲仍未上报时告警"],
   ["notify_homelab", "Homelab 宿主机告警 (notify_homelab)", "ZFS 存储池降级 (DEGRADED/FAULTED) 或 UPS 切换电池供电 (OB/LB) 时立即告警"],
 ] as const
 

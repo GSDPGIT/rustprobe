@@ -21,7 +21,7 @@ export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey
     <Card variant="panel">
       <div className="min-w-0">
         <Row><ShieldCheck className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">零信任安全轻运维公钥 (ops_pubkey)</h3><Badge variant={pubkey.trim() ? "secondary" : "outline"}>{pubkey.trim() ? "已配置公钥" : "未配置"}</Badge></Row>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">在管理员电脑的受保护目录运行 <code>monitor-agent ops-keygen ops-key.pem</code>，将输出的公钥填在下方。私钥文件由本机签名器使用。</p>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">在管理员电脑的受保护目录运行 <code>rustprobe-agent ops-keygen ops-key.pem</code>，将输出的公钥填在下方。私钥文件由本机签名器使用。</p>
       </div>
       <TextField
         label="管理员 Ed25519 公钥"

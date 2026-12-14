@@ -35,8 +35,8 @@ pub use probes::{
     set_node_ping_tasks, update_ping_task,
 };
 pub use push::{
-    delete_push_monitor, list_push_monitors, public_push_monitors, push_heartbeat,
-    push_monitor_history, save_push_monitor,
+    delete_push_check, list_push_checks, public_push_checks, push_heartbeat,
+    push_check_history, save_push_check,
 };
 pub use settings::{delete_session, save_settings, sessions, settings};
 pub(crate) use status::validate_status_page;

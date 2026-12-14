@@ -2,7 +2,7 @@ import { defineConfig } from "vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 
-const hub = process.env.MONITOR_HUB || "http://127.0.0.1:28080"
+const hub = process.env.RUSTPROBE_HUB || "http://127.0.0.1:28080"
 
 export default defineConfig({
   // Served under /admin/ so its hashed assets cannot collide with a theme's.

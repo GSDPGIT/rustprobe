@@ -248,8 +248,8 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
   }, [hours, load])
 
   const cellMap = useMemo(() => new Map((data?.nodes ?? []).map((r) => [r.node_id, r.cells])), [data])
-  const allMonitored = useMemo(() => nodes.filter((n) => Object.keys(cellMap.get(n.id) ?? {}).length > 0), [nodes, cellMap])
-  const allTasks = useMemo(() => (!data?.tasks.length || !allMonitored.length) ? [] : data.tasks.filter((t) => allMonitored.some((n) => Boolean(cellMap.get(n.id)?.[String(t.id)]))), [data, allMonitored, cellMap])
+  const allTracked = useMemo(() => nodes.filter((n) => Object.keys(cellMap.get(n.id) ?? {}).length > 0), [nodes, cellMap])
+  const allTasks = useMemo(() => (!data?.tasks.length || !allTracked.length) ? [] : data.tasks.filter((t) => allTracked.some((n) => Boolean(cellMap.get(n.id)?.[String(t.id)]))), [data, allTracked, cellMap])
 
   const counts = useMemo(() => {
     const c: Record<MatrixCarrierCategory, number> = { all: allTasks.length, ct: 0, cu: 0, cm: 0, ai: 0, other: 0 }
@@ -260,10 +260,10 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
   const activeCarrier: MatrixCarrierCategory = carrier === "all" || counts[carrier] > 0 ? carrier : "all"
   const tasks = useMemo(() => (activeCarrier === "all" ? allTasks : allTasks.filter((t) => classifyMatrixTask(t) === activeCarrier)), [allTasks, activeCarrier])
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks])
-  const monitored = useMemo(() => (taskIds.length ? allMonitored.filter((n) => { const c = cellMap.get(n.id); return Boolean(c && taskIds.some((id) => Boolean(c[String(id)]))) }) : []), [allMonitored, cellMap, taskIds])
+  const tracked = useMemo(() => (taskIds.length ? allTracked.filter((n) => { const c = cellMap.get(n.id); return Boolean(c && taskIds.some((id) => Boolean(c[String(id)]))) }) : []), [allTracked, cellMap, taskIds])
   const activeSort: MatrixSortKey = typeof sortKey === "number" && !taskIds.includes(sortKey) ? "default" : sortKey
-  const sorted = useMemo(() => sortMatrixNodes(monitored, cellMap, taskIds, activeSort, sortDir), [monitored, cellMap, taskIds, activeSort, sortDir])
-  const overview = useMemo(() => computeDegradationHighlights(monitored, cellMap, taskIds), [monitored, cellMap, taskIds])
+  const sorted = useMemo(() => sortMatrixNodes(tracked, cellMap, taskIds, activeSort, sortDir), [tracked, cellMap, taskIds, activeSort, sortDir])
+  const overview = useMemo(() => computeDegradationHighlights(tracked, cellMap, taskIds), [tracked, cellMap, taskIds])
 
   const toggleSort = useCallback((k: "health" | "avg" | number) => {
     const first: MatrixSortDir = k === "health" ? "desc" : "asc"
@@ -273,7 +273,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
     else { setSortKey("default"); setSortDir("asc") }
   }, [activeSort, sortDir])
 
-  const ready = !err && Boolean(data) && monitored.length > 0 && tasks.length > 0
+  const ready = !err && Boolean(data) && tracked.length > 0 && tasks.length > 0
   const syncScroll = useCallback(() => {
     const el = scrollerRef.current
     if (!el) { setOverflow(false); setMoreRight(false); return }
@@ -361,7 +361,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
         <div className="surface py-12 text-center text-sm text-danger">获取延迟矩阵失败：{err}<button type="button" onClick={() => load(hours)} className="ml-2 underline">重试</button></div>
       ) : !data && loading ? <div className="surface h-64 animate-pulse bg-muted/40" />
       : !data || !data.tasks.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">暂未配置探测任务，可在管理后台「探测任务」中添加三网 TCP / ICMP 或 HTTPS 服务监控。</div>
-      : !monitored.length || !tasks.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</div>
+      : !tracked.length || !tasks.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</div>
       : (
         <div className="surface relative overflow-hidden">
           {overflow && <Split gap={0} className="border-b border-border/60 bg-muted/25 px-3 py-1.5 text-[11px] text-muted-foreground sm:hidden"><span>共 {tasks.length} 条线路 · 点击列头可排序</span><span className="font-medium text-brand">{moreRight ? "左右滑动 →" : "已滑到底"}</span></Split>}

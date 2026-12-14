@@ -1,4 +1,4 @@
-//! SQLite DDL, incremental schema migrations (v1..v25), credential encryption audit, and monotonic ID issuance.
+//! SQLite DDL, incremental schema migrations (v1..v26), credential encryption audit, and monotonic ID issuance.
 
 use std::collections::HashSet;
 
@@ -10,7 +10,7 @@ use tracing::info;
 use crate::crypto::{Keyring, ENC_PREFIX};
 
 /// Current SQLite `PRAGMA user_version` stamped by this Hub build.
-pub(super) const SCHEMA_VERSION: i64 = 25;
+pub(super) const SCHEMA_VERSION: i64 = 26;
 
 /// Settings keys sealed with AEAD at rest and hydrated into memory on load.
 pub const ENCRYPTED_SETTINGS: [&str; 12] = [
@@ -31,7 +31,7 @@ pub(super) fn managed_tables() -> impl Iterator<Item = &'static str> {
 /// Tables introduced after v1.0.0 so legacy backups missing them remain restorable.
 const ADDED_TABLES: [&str; 18] = [
     "metric_hour", "ping_hour", "notify_channel", "passkey", "alert_log", "status_page",
-    "incident", "api_key", "metric_chunk", "domain_watch", "push_monitor", "push_sample",
+    "incident", "api_key", "metric_chunk", "domain_watch", "push_check", "push_sample",
     "panel_user", "status_subscriber", "ddns_rule", "webpush_sub", "webpush_subscription",
     "agent_event",
 ];
@@ -39,7 +39,7 @@ const ADDED_TABLES: [&str; 18] = [
 /// Tables whose primary keys are allocated monotonically via `next_id` so deleted IDs are never reused.
 pub(crate) const ID_TABLES: [&str; 14] = [
     "node", "ping_task", "notify_channel", "passkey", "status_page", "incident", "api_key",
-    "domain_watch", "push_monitor", "panel_user", "status_subscriber", "ddns_rule",
+    "domain_watch", "push_check", "panel_user", "status_subscriber", "ddns_rule",
     "webpush_sub", "webpush_subscription",
 ];
 
@@ -110,6 +110,61 @@ fn schema_contains(conn: &Connection, table: &str, fragment: &str) -> Result<boo
     )? > 0)
 }
 
+/// Identify the pre-v26 heartbeat table by its schema, not a product name.
+/// Run before creating tables, or an empty replacement could hide existing rows.
+/// A missing/wrong key must roll back the rename as well as the ID watermark.
+pub(super) fn prepare_credentials<T>(
+    conn: &Connection,
+    version: i64,
+    verify: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    if version >= 26 {
+        return verify(conn);
+    }
+    let parent: Option<String> = conn.query_row(
+        "SELECT s.name FROM sqlite_schema s
+         WHERE s.type = 'table' AND s.name GLOB 'push_*' AND s.name != 'push_check'
+         AND s.name NOT GLOB '*[^a-z_]*'
+         AND (SELECT count(*) FROM pragma_table_info(s.name)
+              WHERE name IN ('token_enc','token_hash','last_push_at','interval_secs')) = 4",
+        [],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(table) = parent else { return verify(conn) };
+    let tx = conn.unchecked_transaction()?;
+    let stem = &table["push_".len()..];
+    let foreign_key: Option<String> = tx.query_row(
+        "SELECT \"from\" FROM pragma_foreign_key_list('push_sample')
+         WHERE \"table\" = ?1 AND \"to\" = 'id'",
+        [&table], |row| row.get(0),
+    ).optional()?;
+    // Only interpolate validated identifiers; the input can be an uploaded backup.
+    anyhow::ensure!(table.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'), "invalid table name");
+    tx.execute_batch(&format!(
+        "DROP INDEX IF EXISTS idx_{table}_token;
+         ALTER TABLE {table} RENAME TO push_check;"
+    ))?;
+    if let Some(key) = foreign_key {
+        anyhow::ensure!(key == format!("{stem}_id"), "unexpected heartbeat reference");
+        tx.execute_batch(&format!("ALTER TABLE push_sample RENAME COLUMN {key} TO check_id"))?;
+    }
+    tx.execute(
+        "UPDATE setting SET key = 'push_check_id_issued' WHERE key = ?1",
+        [format!("{table}_id_issued")],
+    )?;
+    tx.execute(
+        "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
+         AND lower(trim(value)) IN (?1, 'aurora ' || ?1)",
+        [stem],
+    )?;
+    if columns_of(&tx, "incident")?.contains("status") {
+        tx.execute("UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
+    }
+    let result = verify(&tx)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 /// Iterates over every sealed `enc:v1:*` value stored in settings or credential tables.
 pub(super) fn visit_encrypted_credentials(
     conn: &Connection,
@@ -126,7 +181,7 @@ pub(super) fn visit_encrypted_credentials(
     const CRED_COLUMNS: [(&str, &[&str]); 7] = [
         ("node", &["token"]),
         ("notify_channel", &["target", "secret"]),
-        ("push_monitor", &["token_enc"]),
+        ("push_check", &["token_enc"]),
         ("status_subscriber", &["target_enc"]),
         ("ddns_rule", &["token_enc"]),
         ("webpush_sub", &["p256dh", "auth"]),
@@ -313,7 +368,7 @@ CREATE TABLE IF NOT EXISTS domain_watch (
   alert_days INTEGER NOT NULL DEFAULT 14, created_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS push_monitor (
+CREATE TABLE IF NOT EXISTS push_check (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_enc TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE, group_name TEXT NOT NULL DEFAULT '',
   interval_secs INTEGER NOT NULL DEFAULT 300, grace_secs INTEGER NOT NULL DEFAULT 60,
@@ -325,9 +380,9 @@ CREATE TABLE IF NOT EXISTS push_monitor (
 );
 
 CREATE TABLE IF NOT EXISTS push_sample (
-  monitor_id INTEGER NOT NULL REFERENCES push_monitor(id) ON DELETE CASCADE,
+  check_id INTEGER NOT NULL REFERENCES push_check(id) ON DELETE CASCADE,
   ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER,
-  msg TEXT NOT NULL DEFAULT '', PRIMARY KEY (monitor_id, ts)
+  msg TEXT NOT NULL DEFAULT '', PRIMARY KEY (check_id, ts)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS panel_user (
@@ -541,7 +596,7 @@ fn step_v19(conn: &Connection, keyring: &Keyring) -> Result<()> {
            last_error TEXT NOT NULL DEFAULT '', last_check_at INTEGER NOT NULL DEFAULT 0,
            alert_days INTEGER NOT NULL DEFAULT 14, created_at INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS push_monitor (
+         CREATE TABLE IF NOT EXISTS push_check (
            id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_enc TEXT NOT NULL,
            token_hash TEXT NOT NULL UNIQUE, group_name TEXT NOT NULL DEFAULT '',
            interval_secs INTEGER NOT NULL DEFAULT 300, grace_secs INTEGER NOT NULL DEFAULT 60,
@@ -752,10 +807,10 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
         if !columns_of(&tx, "ping_task")?.is_empty() {
             add_columns(&tx, "ping_task", &["card_pin INTEGER NOT NULL DEFAULT 0", "chain TEXT NOT NULL DEFAULT ''"])?;
         }
-        if !columns_of(&tx, "push_monitor")?.is_empty() {
+        if !columns_of(&tx, "push_check")?.is_empty() {
             add_columns(
                 &tx,
-                "push_monitor",
+                "push_check",
                 &[
                     "public INTEGER NOT NULL DEFAULT 0",
                     "node_id INTEGER",
@@ -767,10 +822,10 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS push_sample (
-               monitor_id INTEGER NOT NULL REFERENCES push_monitor(id) ON DELETE CASCADE,
+               check_id INTEGER NOT NULL REFERENCES push_check(id) ON DELETE CASCADE,
                ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER,
                msg TEXT NOT NULL DEFAULT '',
-               PRIMARY KEY (monitor_id, ts)
+               PRIMARY KEY (check_id, ts)
              ) WITHOUT ROWID;",
         )?;
     }
@@ -781,7 +836,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
     const CONDITIONAL_INDEXES: [(&str, &str, &str); 5] = [
         ("node", "token_hash", "CREATE INDEX IF NOT EXISTS idx_node_token_hash ON node(token_hash);"),
         ("status_page", "custom_domain", "CREATE INDEX IF NOT EXISTS idx_status_page_domain ON status_page(custom_domain);"),
-        ("push_monitor", "token_hash", "CREATE INDEX IF NOT EXISTS idx_push_monitor_token ON push_monitor(token_hash);"),
+        ("push_check", "token_hash", "CREATE INDEX IF NOT EXISTS idx_push_check_token ON push_check(token_hash);"),
         ("status_subscriber", "source_hash", "CREATE INDEX IF NOT EXISTS idx_status_subscriber_source ON status_subscriber(source_hash);"),
         ("webpush_subscription", "source_hash", "CREATE INDEX IF NOT EXISTS idx_webpush_subscription_source ON webpush_subscription(source_hash);"),
     ];
@@ -800,6 +855,42 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    #[test]
+    fn heartbeat_rename_preserves_tokens_samples_and_deleted_ids() -> Result<()> {
+        let dir = crate::TempDir::new("push-upgrade");
+        let file = dir.0.join("pre-v26.db");
+        let path = file.to_str().unwrap();
+        let db = Db::open(path)?;
+        let input = super::super::PushCheckInput { name: "daily".into(), ..Default::default() };
+        let (id, token) = db.create_push_check(&input)?;
+        let later = db.create_push_check(&input)?.0;
+        assert!(db.delete_push_check(later)?);
+        drop(db);
+
+        let conn = Connection::open(path)?;
+        conn.execute("INSERT INTO push_sample (check_id, ts, ok) VALUES (?1, 123, 1)", [id])?;
+        conn.execute_batch(
+            "DROP INDEX idx_push_check_token;
+             ALTER TABLE push_check RENAME TO push_watch;
+             ALTER TABLE push_sample RENAME COLUMN check_id TO watch_id;
+             UPDATE setting SET key='push_watch_id_issued' WHERE key='push_check_id_issued';
+             PRAGMA user_version = 25;"
+        )?;
+        let rejected = prepare_credentials(&conn, 25, |_| -> Result<()> { anyhow::bail!("wrong key") });
+        assert!(rejected.is_err());
+        assert!(columns_of(&conn, "push_sample")?.contains("watch_id"));
+        drop(conn);
+
+        let db = Db::open(path)?;
+        assert_eq!(db.push_check(id, true)?.unwrap().token, token);
+        assert_eq!(db.create_push_check(&input)?.0, later + 1);
+        let read = || db.conn().query_row("SELECT count(*) FROM push_sample WHERE check_id = ?1", [id], |r| r.get::<_, i64>(0));
+        assert_eq!(read()?, 1);
+        assert!(db.delete_push_check(id)?);
+        assert_eq!(read()?, 0);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_v1_upgrade_preserves_schema_and_node_data() {

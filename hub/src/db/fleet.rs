@@ -446,7 +446,7 @@ impl Db {
             let mut removed = 0;
             {
                 let mut history = tx.prepare_cached("DELETE FROM ping_record WHERE node_id = ?1")?;
-                let mut unbind = tx.prepare_cached("UPDATE push_monitor SET node_id = NULL WHERE node_id = ?1")?;
+                let mut unbind = tx.prepare_cached("UPDATE push_check SET node_id = NULL WHERE node_id = ?1")?;
                 let mut delete = tx.prepare_cached("DELETE FROM node WHERE id = ?1")?;
                 for id in ids {
                     history.execute([id])?;

@@ -265,7 +265,7 @@
 
   const incidentList = (now) => [
     {
-      id: 2, title: "法兰克福可用区 (DE-CIX) 9929 回程路由演练观察", status: "monitoring", severity: "maintenance",
+      id: 2, title: "法兰克福可用区 (DE-CIX) 9929 回程路由演练观察", status: "watching", severity: "maintenance",
       message: "法兰克福节点正在执行例行 BGP / 9929 回程收敛优化演练，亚太与北美主力可用区流量零受影响。",
       created_at: now - 2400, updated_at: now - 480, resolved_at: null,
     },
@@ -504,7 +504,7 @@
       }
     }
     return {
-      monitors: [
+      checks: [
         mk(1, "SNI/TLS 握手", "", null, "家庭软路由 → 入口 SNI/TLS 1.3 + HTTP/2 探测", 60, 185, () => ({ last_push_at: now - 15, last_status: "ok", last_ping_ms: 42, last_msg: "SNI/TLS 1.3 + HTTP2 正常", stale: false })),
         mk(2, "家庭→东京→OpenAI", "亚太主力", 1, "家中 Debian → 东京软银 Reality → WireGuard → OpenAI API", 60, 268, (s) => ({ last_push_at: now - 12, last_status: "ok", last_ping_ms: s[s.length - 1]?.ping_ms ?? 265, last_msg: "HTTPS 200 出口校验通过", stale: false })),
         mk(3, "家庭→洛杉矶备用", "北美核心", 5, "家中 Debian → 洛杉矶 CN2 GIA 备用隧道", 40, 176, () => ({ last_push_at: now - 240, last_status: "ok", last_ping_ms: 176, last_msg: "上次心跳已超时", stale: true, fail_rate_1h: 0, avg_ms_1h: 176, p99_ms_1h: 192 })),
@@ -513,7 +513,7 @@
   }
 
   const pushHistoryData = (id, hours) => {
-    const mon = publicPushData().monitors.find((m) => m.id === id)
+    const mon = publicPushData().checks.find((m) => m.id === id)
     if (!mon) return null
     const win = clamp(hours || 24, 1, 168)
     const stepSec = win <= 6 ? 60 : win <= 24 ? 300 : 1800
@@ -521,7 +521,7 @@
     const samples = pushSamples(id, count, stepSec, id === 2 ? 268 : 176)
     const st = statsFromSamples(samples)
     return {
-      monitor: mon, hours: win, samples,
+      check: mon, hours: win, samples,
       stats: {
         count: samples.length, latest_ms: st.okMs.length ? st.okMs[st.okMs.length - 1] : null,
         avg_ms: st.avg, p99_ms: st.p99, min_ms: st.okMs[0] ?? null, max_ms: st.okMs[st.okMs.length - 1] ?? null, fail_rate: st.failRate,
@@ -560,7 +560,7 @@
     if (p === "/api/me") return respondJson({ authed: false, github: false, history_days: DAYS_CAP, public_page: true, site: url.origin, site_name: "RustProbe · 预览站", totp_enabled: true, passkey_enabled: true, oidc_enabled: false, oidc_name: "" })
     if (p === "/api/nodes") return respondJson(fleetSnapshot())
     if (p === "/api/nodes/focus-probes") return respondJson(focusProbesData(+(url.searchParams.get("limit") || 24)))
-    if (p === "/api/push-monitors/public") return respondJson(publicPushData())
+    if (p === "/api/push-checks/public") return respondJson(publicPushData())
     if (p === "/api/rates") return respondJson({ base: "USD", updated_at: unixNow() - 1800, source: "live", rates: { USD: 1, CNY: 7.24, EUR: 0.922, HKD: 7.78, JPY: 153.6, GBP: 0.788 } })
     if (p === "/api/incidents") return respondJson({ incidents: incidentList(unixNow()) })
     if (p === "/api/latency-matrix") return respondJson(matrixPayload(url))
@@ -576,7 +576,7 @@
     }
 
     let hit
-    if ((hit = /^\/api\/push-monitors\/(\d+)\/history$/.exec(p))) {
+    if ((hit = /^\/api\/push-checks\/(\d+)\/history$/.exec(p))) {
       const body = pushHistoryData(+hit[1], +(url.searchParams.get("hours") || 24))
       return body ? respondJson(body) : respondText(404, "被动心跳监控不存在")
     }

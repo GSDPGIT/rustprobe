@@ -1,6 +1,6 @@
 import { Cluster, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { useMemo } from "preact/hooks"
-import type { Node, PublicPushMonitor } from "@/lib/api"
+import type { Node, PublicPushCheck } from "@/lib/api"
 import type { TargetCurrency } from "@/lib/config"
 import { CountryFlag, EdgeTelemetryPills, IpNativeBadge, RemarkPills, StatusBadge, TempBadge, WorkloadBadges } from "@/components/Badges"
 import { IconActivity, IconArrowLeft, IconCpu, IconGpu, IconHardDrive, IconServer, IconShare, OsIcon } from "@/components/Glyphs"
@@ -20,8 +20,8 @@ const StatMini = ({ label, value, level }: { label: string; value: string; level
   </div>
 )
 
-export function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushMonitors?: PublicPushMonitor[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
-  const { node, historyDays, showBilling, targetCurrency, publicPushMonitors, initialTab, onBack, onShare } = p
+export function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
+  const { node, historyDays, showBilling, targetCurrency, publicPushChecks, initialTab, onBack, onShare } = p
   const { t } = useI18n()
   useLiveRates()
 
@@ -32,7 +32,7 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
   const rem = remainingValue(node, targetCurrency)
   const monthly = monthlyCost(node, targetCurrency)
   const gpus = m?.gpus ?? []
-  const nodePushes = useMemo(() => (publicPushMonitors ?? []).filter((pm) => pm.node_id === node.id), [publicPushMonitors, node.id])
+  const nodePushes = useMemo(() => (publicPushChecks ?? []).filter((pm) => pm.node_id === node.id), [publicPushChecks, node.id])
   const billNote = rem !== null && rem > 0 ? `剩 ${shortMoney(rem, targetCurrency)} (${leftDays}天)` : monthly > 0 ? `月均 ${shortMoney(monthly, targetCurrency)}` : leftDays !== null ? `${leftDays}天后到期` : "长期有效"
 
   return (
@@ -120,7 +120,7 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
       <HomelabAndSecurityGrid node={node} />
       <RouteUnlockGrid node={node} />
       <ServiceAndHardwarePanels node={node} />
-      <NodeHistoryPane nodeId={node.id} historyDays={historyDays} memTotal={node.mem_total} swapTotal={node.swap_total} diskTotal={node.disk_total} nodePushMonitors={nodePushes} initialTab={initialTab} />
+      <NodeHistoryPane nodeId={node.id} historyDays={historyDays} memTotal={node.mem_total} swapTotal={node.swap_total} diskTotal={node.disk_total} nodePushChecks={nodePushes} initialTab={initialTab} />
     </Stack>
   )
 }

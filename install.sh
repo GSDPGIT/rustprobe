@@ -6,16 +6,16 @@ export PATH
 
 REPO="${RUSTPROBE_REPO:-${LEE_PROBE_REPO:-GSDPGIT/rustprobe}}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
-INSTALL_ROOT="/opt/monitor"
-AGENT_BIN="$INSTALL_ROOT/monitor-agent"
+INSTALL_ROOT="/opt/rustprobe"
+AGENT_BIN="$INSTALL_ROOT/rustprobe-agent"
 ENV_PATH="$INSTALL_ROOT/agent.env"
 STATE_PATH="$INSTALL_ROOT/state"
 VER_FILE="$INSTALL_ROOT/agent.release-version"
-SYSTEMD_UNIT="/etc/systemd/system/monitor-agent.service"
-INITD_SCRIPT="/etc/init.d/monitor-agent"
+SYSTEMD_UNIT="/etc/systemd/system/rustprobe-agent.service"
+INITD_SCRIPT="/etc/init.d/rustprobe-agent"
 MAC_PLIST="/Library/LaunchDaemons/com.leeprobe.agent.plist"
-BSD_SCRIPT="/usr/local/etc/rc.d/monitor_agent"
-AGENT_LOG="/var/log/monitor-agent.log"
+BSD_SCRIPT="/usr/local/etc/rc.d/rustprobe_agent"
+AGENT_LOG="/var/log/rustprobe-agent.log"
 
 OPT_SERVER="" OPT_TOKEN="" OPT_REGISTER="" OPT_NAME=""
 OPT_IFACE="" OPT_IFACE_SET="" OPT_INTERVAL=""
@@ -203,29 +203,29 @@ if [ -n "$OPT_UNINSTALL" ]; then
 		launchctl bootout system "$MAC_PLIST" 2>/dev/null || launchctl unload "$MAC_PLIST" 2>/dev/null || true
 	fi
 	if [ -x "$BSD_SCRIPT" ]; then
-		service monitor_agent stop 2>/dev/null || "$BSD_SCRIPT" onestop 2>/dev/null || true
-		sysrc -x monitor_agent_enable >/dev/null 2>&1 || true
+		service rustprobe_agent stop 2>/dev/null || "$BSD_SCRIPT" onestop 2>/dev/null || true
+		sysrc -x rustprobe_agent_enable >/dev/null 2>&1 || true
 	fi
 	if [ -f /etc/rc.common ] && [ -x "$INITD_SCRIPT" ]; then
 		"$INITD_SCRIPT" stop 2>/dev/null || true
 		"$INITD_SCRIPT" disable 2>/dev/null || true
 	fi
-	rc-service monitor-agent stop 2>/dev/null || true
-	rc-update del monitor-agent default >/dev/null 2>&1 || true
-	systemctl disable --now monitor-agent 2>/dev/null || true
+	rc-service rustprobe-agent stop 2>/dev/null || true
+	rc-update del rustprobe-agent default >/dev/null 2>&1 || true
+	systemctl disable --now rustprobe-agent 2>/dev/null || true
 	rm -f "$SYSTEMD_UNIT" "$INITD_SCRIPT" "$MAC_PLIST" "$BSD_SCRIPT" \
-		"$AGENT_LOG" "$AGENT_LOG.1" /var/run/monitor_agent.pid \
+		"$AGENT_LOG" "$AGENT_LOG.1" /var/run/rustprobe_agent.pid \
 		"$AGENT_BIN" "$AGENT_BIN.old" "$ENV_PATH" "$VER_FILE" \
 		"$SYSTEMD_UNIT".install-* "$INITD_SCRIPT".install-* "$MAC_PLIST".install-* "$BSD_SCRIPT".install-*
 	systemctl daemon-reload 2>/dev/null || true
-	echo "monitor-agent uninstalled"
+	echo "rustprobe-agent uninstalled"
 	exit 0
 fi
 
 if [ -n "$OPT_UPGRADE" ]; then
 	[ -z "$OPT_TOKEN$OPT_REGISTER" ] || fail "--upgrade reuses existing credentials; omit --token and --register" 2
-	OPT_TOKEN=$(read_env_key MONITOR_TOKEN)
-	[ -n "$OPT_SERVER" ] || OPT_SERVER=$(read_env_key MONITOR_SERVER)
+	OPT_TOKEN=$(read_env_key RUSTPROBE_TOKEN)
+	[ -n "$OPT_SERVER" ] || OPT_SERVER=$(read_env_key RUSTPROBE_SERVER)
 	if [ -z "$OPT_TOKEN" ] || [ -z "$OPT_SERVER" ]; then
 		fail "no existing agent configuration in $ENV_PATH; run a fresh install instead" 2
 	fi
@@ -252,7 +252,7 @@ fi
 [ -z "$OPT_NAME" ] || [ -z "$OPT_TOKEN" ] || fail "--name is only valid with --register" 2
 
 if [ -z "$OPT_INTERVAL" ]; then
-	OPT_INTERVAL=$(read_env_key MONITOR_INTERVAL)
+	OPT_INTERVAL=$(read_env_key RUSTPROBE_INTERVAL)
 	if [ -z "$OPT_INTERVAL" ]; then
 		OPT_INTERVAL=$(cat "$SYSTEMD_UNIT" "$INITD_SCRIPT" "$BSD_SCRIPT" 2>/dev/null | sed -n \
 			-e 's/^ExecStart=.* --interval \([0-9][0-9]*\).*/\1/p' \
@@ -269,20 +269,20 @@ case "$OPT_INTERVAL" in "" | *[!0-9]*) fail "interval must be an integer 1..3600
 [ "$OPT_INTERVAL" -ge 1 ] && [ "$OPT_INTERVAL" -le 3600 ] || fail "interval must be 1..3600" 2
 
 if [ -z "$OPT_IFACE_SET" ]; then
-	OPT_IFACE=$(read_env_key MONITOR_IFACE)
+	OPT_IFACE=$(read_env_key RUSTPROBE_IFACE)
 	validate_iface "$OPT_IFACE"
 	[ -z "$OPT_IFACE" ] || echo "keeping --iface $OPT_IFACE from previous install"
 else
 	validate_iface "$OPT_IFACE"
 fi
 
-if [ -z "$OPT_ALLOW_PRIV" ] && [ "$(read_env_key MONITOR_ALLOW_PRIVATE_PING)" = "1" ]; then
+if [ -z "$OPT_ALLOW_PRIV" ] && [ "$(read_env_key RUSTPROBE_ALLOW_PRIVATE_PING)" = "1" ]; then
 	OPT_ALLOW_PRIV=1
 	echo "keeping --allow-private-ping from previous install"
 fi
 
 if [ -z "$OPT_NO_CBOR" ]; then
-	case "$(read_env_key MONITOR_CBOR)" in
+	case "$(read_env_key RUSTPROBE_CBOR)" in
 	0 | false | FALSE | no | NO | off | OFF)
 		OPT_NO_CBOR=1
 		echo "keeping --no-cbor from previous install" ;;
@@ -290,21 +290,21 @@ if [ -z "$OPT_NO_CBOR" ]; then
 fi
 
 if [ -z "$OPT_PUBKEY_SET" ]; then
-	OPT_PUBKEY=$(read_env_key MONITOR_ADMIN_PUBKEY)
+	OPT_PUBKEY=$(read_env_key RUSTPROBE_ADMIN_PUBKEY)
 	validate_pubkey "$OPT_PUBKEY"
 	[ -z "$OPT_PUBKEY" ] || echo "keeping --admin-pubkey from previous install"
 else
 	validate_pubkey "$OPT_PUBKEY"
 fi
 
-if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$(read_env_key MONITOR_INSECURE)" = "1" ]; then
+if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$(read_env_key RUSTPROBE_INSECURE)" = "1" ]; then
 	OPT_INSECURE=1
 fi
 
-SAVED_ALLOWLIST=$(read_env_key MONITOR_OPS_RESTART_ALLOWLIST)
-check_no_ctrl MONITOR_OPS_RESTART_ALLOWLIST "$SAVED_ALLOWLIST"
-SAVED_PATH_CFG=$(read_env_key MONITOR_PATH_CONFIG)
-check_no_ctrl MONITOR_PATH_CONFIG "$SAVED_PATH_CFG"
+SAVED_ALLOWLIST=$(read_env_key RUSTPROBE_OPS_RESTART_ALLOWLIST)
+check_no_ctrl RUSTPROBE_OPS_RESTART_ALLOWLIST "$SAVED_ALLOWLIST"
+SAVED_PATH_CFG=$(read_env_key RUSTPROBE_PATH_CONFIG)
+check_no_ctrl RUSTPROBE_PATH_CONFIG "$SAVED_PATH_CFG"
 
 SCHEME="https"
 [ -z "$OPT_INSECURE" ] || SCHEME="http"
@@ -353,11 +353,11 @@ esac
 
 ensure_service_user() {
 	if [ "$KERNEL_OS" = "FreeBSD" ] && command -v pw >/dev/null 2>&1; then
-		pw useradd monitor-agent -d /nonexistent -s /usr/sbin/nologin -c "RustProbe Agent"
+		pw useradd rustprobe-agent -d /nonexistent -s /usr/sbin/nologin -c "RustProbe Agent"
 	elif command -v useradd >/dev/null 2>&1; then
-		useradd --system --no-create-home --shell /usr/sbin/nologin monitor-agent
+		useradd --system --no-create-home --shell /usr/sbin/nologin rustprobe-agent
 	elif command -v adduser >/dev/null 2>&1; then
-		adduser -S -D -H -s /sbin/nologin monitor-agent
+		adduser -S -D -H -s /sbin/nologin rustprobe-agent
 	else
 		return 1
 	fi
@@ -365,10 +365,10 @@ ensure_service_user() {
 
 HAS_SVC_USER=""
 if [ "$INIT_SYS" != launchd ]; then
-	if id -u monitor-agent >/dev/null 2>&1 || ensure_service_user; then
+	if id -u rustprobe-agent >/dev/null 2>&1 || ensure_service_user; then
 		HAS_SVC_USER=1
 	elif [ "$INIT_SYS" != procd ] && [ "$INIT_SYS" != freebsd_rc ]; then
-		fail "cannot create system user monitor-agent"
+		fail "cannot create system user rustprobe-agent"
 	fi
 fi
 
@@ -382,21 +382,21 @@ esac
 case "$KERNEL_OS" in
 Darwin)
 	RELAY_URL="${OPT_SERVER%/}/agent/darwin-$CPU_ARCH"
-	ASSET_NAME="monitor-agent-$CPU_ARCH-apple-darwin" ;;
+	ASSET_NAME="rustprobe-agent-$CPU_ARCH-apple-darwin" ;;
 FreeBSD)
 	[ -n "$OPT_BINARY" ] || fail "FreeBSD requires a local binary passed via --binary FILE" 2
 	RELAY_URL="" ASSET_NAME="" ;;
 *)
 	RELAY_URL="${OPT_SERVER%/}/agent/$CPU_ARCH"
 	case "$CPU_ARCH" in
-	armv7) ASSET_NAME="monitor-agent-armv7-unknown-linux-musleabihf" ;;
-	*) ASSET_NAME="monitor-agent-$CPU_ARCH-unknown-linux-musl" ;;
+	armv7) ASSET_NAME="rustprobe-agent-armv7-unknown-linux-musleabihf" ;;
+	*) ASSET_NAME="rustprobe-agent-$CPU_ARCH-unknown-linux-musl" ;;
 	esac ;;
 esac
 RELEASE_FALLBACK="https://github.com/$REPO/releases/latest/download/${ASSET_NAME}"
 
 STAGE_DIR=$(mktemp -d "$INSTALL_ROOT/.install-XXXXXX")
-STAGED_BIN="$STAGE_DIR/monitor-agent"
+STAGED_BIN="$STAGE_DIR/rustprobe-agent"
 
 decode_sig_header() {
 	raw_val=$(awk -v k="$1:" 'tolower($1) == k { print $2 }' "$STAGE_DIR/download.headers" | tail -n 1 | tr -d '\r')
@@ -405,7 +405,7 @@ decode_sig_header() {
 }
 
 verify_signed_agent() {
-	for pair in "monitor-agent binary.sig" "agent.release agent.release.sig"; do
+	for pair in "rustprobe-agent binary.sig" "agent.release agent.release.sig"; do
 		"$BIN_OPENSSL" pkeyutl -verify -rawin -pubin -inkey "$STAGE_DIR/release.pem" \
 			-in "$STAGE_DIR/${pair% *}" -sigfile "$STAGE_DIR/${pair#* }" >/dev/null ||
 			fail "agent release signature verification failed"
@@ -440,12 +440,12 @@ else
 	printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$PINNED_PUBKEY" '-----END PUBLIC KEY-----' >"$STAGE_DIR/release.pem"
 
 	if [ -n "$OPT_BUNDLE" ]; then
-		for pair in "$ASSET_NAME monitor-agent" "$ASSET_NAME.sig binary.sig" \
+		for pair in "$ASSET_NAME rustprobe-agent" "$ASSET_NAME.sig binary.sig" \
 			"$ASSET_NAME.release agent.release" "$ASSET_NAME.release.sig agent.release.sig"; do
 			cp "$OPT_BUNDLE/${pair% *}" "$STAGE_DIR/${pair#* }" || fail "missing bundle asset: ${pair% *}"
 		done
 	else
-		echo "downloading monitor-agent ($KERNEL_OS/$CPU_ARCH)"
+		echo "downloading rustprobe-agent ($KERNEL_OS/$CPU_ARCH)"
 		retry_idx=0
 		while :; do
 			dl_rc=0 dl_note=""
@@ -512,9 +512,9 @@ chmod 0755 "$STAGED_BIN"
 if [ -z "$OPT_TOKEN" ]; then
 	command -v "$BIN_CURL" >/dev/null 2>&1 || fail "curl is required for registration"
 	PREV_TOKEN=""
-	PREV_SRV=$(read_env_key MONITOR_SERVER)
+	PREV_SRV=$(read_env_key RUSTPROBE_SERVER)
 	if [ -n "$PREV_SRV" ] && [ "$(normalize_scheme "${PREV_SRV%/}")" = "${OPT_SERVER%/}" ]; then
-		cand=$(read_env_key MONITOR_TOKEN)
+		cand=$(read_env_key RUSTPROBE_TOKEN)
 		case "$cand" in
 		"" | *"$CH_NL"* | *"$CH_CR"* | *[!A-Za-z0-9._~+/=-]*) ;;
 		*) PREV_TOKEN="$cand" ;;
@@ -537,15 +537,15 @@ fi
 
 install -m 0600 /dev/null "$STAGE_DIR/agent.env"
 {
-	printf 'MONITOR_SERVER=%s\nMONITOR_TOKEN=%s\nMONITOR_INTERVAL=%s\nMONITOR_OPS_STATE_DIR=%s\n' \
+	printf 'RUSTPROBE_SERVER=%s\nRUSTPROBE_TOKEN=%s\nRUSTPROBE_INTERVAL=%s\nRUSTPROBE_OPS_STATE_DIR=%s\n' \
 		"$OPT_SERVER" "$OPT_TOKEN" "$OPT_INTERVAL" "$STATE_PATH"
-	[ -z "$OPT_IFACE" ] || printf 'MONITOR_IFACE=%s\n' "$OPT_IFACE"
-	[ -z "$OPT_INSECURE" ] || printf 'MONITOR_INSECURE=1\n'
-	[ -z "$OPT_ALLOW_PRIV" ] || printf 'MONITOR_ALLOW_PRIVATE_PING=1\n'
-	[ -z "$OPT_NO_CBOR" ] || printf 'MONITOR_CBOR=0\n'
-	[ -z "$OPT_PUBKEY" ] || printf 'MONITOR_ADMIN_PUBKEY=%s\n' "$OPT_PUBKEY"
-	[ -z "$SAVED_ALLOWLIST" ] || printf 'MONITOR_OPS_RESTART_ALLOWLIST=%s\n' "$SAVED_ALLOWLIST"
-	[ -z "$SAVED_PATH_CFG" ] || printf 'MONITOR_PATH_CONFIG=%s\n' "$SAVED_PATH_CFG"
+	[ -z "$OPT_IFACE" ] || printf 'RUSTPROBE_IFACE=%s\n' "$OPT_IFACE"
+	[ -z "$OPT_INSECURE" ] || printf 'RUSTPROBE_INSECURE=1\n'
+	[ -z "$OPT_ALLOW_PRIV" ] || printf 'RUSTPROBE_ALLOW_PRIVATE_PING=1\n'
+	[ -z "$OPT_NO_CBOR" ] || printf 'RUSTPROBE_CBOR=0\n'
+	[ -z "$OPT_PUBKEY" ] || printf 'RUSTPROBE_ADMIN_PUBKEY=%s\n' "$OPT_PUBKEY"
+	[ -z "$SAVED_ALLOWLIST" ] || printf 'RUSTPROBE_OPS_RESTART_ALLOWLIST=%s\n' "$SAVED_ALLOWLIST"
+	[ -z "$SAVED_PATH_CFG" ] || printf 'RUSTPROBE_PATH_CONFIG=%s\n' "$SAVED_PATH_CFG"
 } >"$STAGE_DIR/agent.env"
 
 AGENT_FLAGS="--interval $OPT_INTERVAL${OPT_INSECURE:+ --insecure}${OPT_ALLOW_PRIV:+ --allow-private-ping}"
@@ -556,7 +556,7 @@ emit_env_loader_snippet() {
 	if [ -f "$ENV_PATH" ]; then
 		while IFS='=' read -r k v || [ -n "\$k" ]; do
 			case "\$k" in
-			MONITOR_SERVER | MONITOR_TOKEN | MONITOR_IFACE | MONITOR_ALLOW_PRIVATE_PING | MONITOR_ADMIN_PUBKEY | MONITOR_CBOR | MONITOR_OPS_STATE_DIR | MONITOR_OPS_RESTART_ALLOWLIST | MONITOR_PATH_CONFIG)
+			RUSTPROBE_SERVER | RUSTPROBE_TOKEN | RUSTPROBE_IFACE | RUSTPROBE_ALLOW_PRIVATE_PING | RUSTPROBE_ADMIN_PUBKEY | RUSTPROBE_CBOR | RUSTPROBE_OPS_STATE_DIR | RUSTPROBE_OPS_RESTART_ALLOWLIST | RUSTPROBE_PATH_CONFIG)
 				v=\$(sed -n "s/^\$k=//p" "$ENV_PATH" | tail -n 1)
 				$action_cmd "\$k=\$v"
 				;;
@@ -596,27 +596,27 @@ freebsd_rc)
 	{
 		cat <<BSDRC
 #!/bin/sh
-# PROVIDE: monitor_agent
+# PROVIDE: rustprobe_agent
 # REQUIRE: LOGIN NETWORKING
 # KEYWORD: shutdown
 
 . /etc/rc.subr
-name="monitor_agent"
-rcvar="monitor_agent_enable"
+name="rustprobe_agent"
+rcvar="rustprobe_agent_enable"
 pidfile="/var/run/\${name}.pid"
 procname="$AGENT_BIN"
 command="/usr/sbin/daemon"
-command_args="-f -r -P \${pidfile} -o $AGENT_LOG ${HAS_SVC_USER:+-u monitor-agent }$AGENT_BIN $AGENT_FLAGS"
+command_args="-f -r -P \${pidfile} -o $AGENT_LOG ${HAS_SVC_USER:+-u rustprobe-agent }$AGENT_BIN $AGENT_FLAGS"
 start_precmd="\${name}_prestart"
 
-monitor_agent_prestart() {
-	install -m 0600 ${HAS_SVC_USER:+-o monitor-agent }/dev/null "$AGENT_LOG" 2>/dev/null || true
+rustprobe_agent_prestart() {
+	install -m 0600 ${HAS_SVC_USER:+-o rustprobe-agent }/dev/null "$AGENT_LOG" 2>/dev/null || true
 BSDRC
 		emit_env_loader_snippet "export"
 		cat <<'BSDRC_END'
 }
 load_rc_config $name
-: ${monitor_agent_enable:="NO"}
+: ${rustprobe_agent_enable:="NO"}
 run_rc_command "$1"
 BSDRC_END
 	} >"$NEW_SVC_FILE" ;;
@@ -630,7 +630,7 @@ description="RustProbe Agent"
 command="$AGENT_BIN"
 command_args="$AGENT_FLAGS"
 supervisor="supervise-daemon"
-command_user="monitor-agent"
+command_user="rustprobe-agent"
 respawn_delay=5
 output_log="$AGENT_LOG"
 error_log="$AGENT_LOG"
@@ -642,7 +642,7 @@ start_pre() {
 		case "\$sz" in '' | *[!0-9]*) sz=0 ;; esac
 		[ "\$sz" -le 5242880 ] || mv -f "$AGENT_LOG" "$AGENT_LOG.1"
 	fi
-	checkpath --file --owner monitor-agent --mode 0600 "$AGENT_LOG"
+	checkpath --file --owner rustprobe-agent --mode 0600 "$AGENT_LOG"
 RC_HEAD
 		emit_env_loader_snippet "export"
 		printf '}\n'
@@ -662,7 +662,7 @@ start_service() {
 	procd_set_param command "$AGENT_BIN" $AGENT_FLAGS
 PROCD_HEAD
 		emit_env_loader_snippet "procd_append_param env"
-		[ -z "$HAS_SVC_USER" ] || printf '\tprocd_set_param user monitor-agent\n'
+		[ -z "$HAS_SVC_USER" ] || printf '\tprocd_set_param user rustprobe-agent\n'
 		cat <<'PROCD_TAIL'
 	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-0}"
 	procd_set_param stdout 1
@@ -686,7 +686,7 @@ EnvironmentFile=$ENV_PATH
 ExecStart=$AGENT_BIN $AGENT_FLAGS
 Restart=always
 RestartSec=5
-User=monitor-agent
+User=rustprobe-agent
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 ProtectSystem=strict
@@ -713,30 +713,30 @@ svc_stop() {
 		launchctl bootout system/com.leeprobe.agent 2>/dev/null ||
 			launchctl unload "$MAC_PLIST" 2>/dev/null ||
 			! launchctl print system/com.leeprobe.agent >/dev/null 2>&1 ;;
-	freebsd_rc) service monitor_agent onestop ;;
-	openrc) rc-service monitor-agent stop ;;
+	freebsd_rc) service rustprobe_agent onestop ;;
+	openrc) rc-service rustprobe-agent stop ;;
 	procd) "$INITD_SCRIPT" stop ;;
-	systemd) systemctl stop monitor-agent ;;
+	systemd) systemctl stop rustprobe-agent ;;
 	esac
 }
 
 svc_start() {
 	case "$INIT_SYS" in
 	launchd) launchctl bootstrap system "$MAC_PLIST" 2>/dev/null || launchctl load -w "$MAC_PLIST" ;;
-	freebsd_rc) service monitor_agent onestart ;;
-	openrc) rc-service monitor-agent start ;;
+	freebsd_rc) service rustprobe_agent onestart ;;
+	openrc) rc-service rustprobe-agent start ;;
 	procd) "$INITD_SCRIPT" start ;;
-	systemd) systemctl start monitor-agent ;;
+	systemd) systemctl start rustprobe-agent ;;
 	esac
 }
 
 svc_running() {
 	case "$INIT_SYS" in
 	launchd) launchctl print system/com.leeprobe.agent 2>/dev/null | grep -q 'state = running' ;;
-	freebsd_rc) service monitor_agent onestatus >/dev/null 2>&1 ;;
-	openrc) rc-service monitor-agent status >/dev/null 2>&1 ;;
+	freebsd_rc) service rustprobe_agent onestatus >/dev/null 2>&1 ;;
+	openrc) rc-service rustprobe-agent status >/dev/null 2>&1 ;;
 	procd) "$INITD_SCRIPT" running >/dev/null 2>&1 ;;
-	systemd) systemctl is-active --quiet monitor-agent ;;
+	systemd) systemctl is-active --quiet rustprobe-agent ;;
 	esac
 }
 
@@ -744,11 +744,11 @@ svc_enable() {
 	case "$INIT_SYS" in
 	launchd) : ;;
 	freebsd_rc)
-		command -v sysrc >/dev/null 2>&1 || fail "sysrc is required to enable monitor_agent"
-		sysrc monitor_agent_enable=YES >/dev/null ;;
-	openrc) rc-update add monitor-agent default >/dev/null ;;
+		command -v sysrc >/dev/null 2>&1 || fail "sysrc is required to enable rustprobe_agent"
+		sysrc rustprobe_agent_enable=YES >/dev/null ;;
+	openrc) rc-update add rustprobe-agent default >/dev/null ;;
 	procd) "$INITD_SCRIPT" enable ;;
-	systemd) systemctl enable monitor-agent >/dev/null ;;
+	systemd) systemctl enable rustprobe-agent >/dev/null ;;
 	esac
 }
 
@@ -768,7 +768,7 @@ rollback_agent() {
 		restore_if_present "$STAGE_DIR/prev/service" "$SVC_TARGET" || return 1
 	[ "$INIT_SYS" != systemd ] || systemctl daemon-reload || return 1
 	if [ -n "$PREV_RUNNING" ]; then
-		[ "$INIT_SYS" != systemd ] || systemctl reset-failed monitor-agent 2>/dev/null || true
+		[ "$INIT_SYS" != systemd ] || systemctl reset-failed rustprobe-agent 2>/dev/null || true
 		svc_start || return 1
 	fi
 	echo "restored previous agent binary, env, and service file" >&2
@@ -799,10 +799,10 @@ mkdir "$STAGE_DIR/prev"
 [ ! -L "$STATE_PATH" ] && { [ ! -e "$STATE_PATH" ] || [ -d "$STATE_PATH" ]; } || fail "state path must be a directory"
 mkdir -p "$STATE_PATH"
 chmod 0700 "$STATE_PATH"
-[ -z "$HAS_SVC_USER" ] || chown monitor-agent "$STATE_PATH"
+[ -z "$HAS_SVC_USER" ] || chown rustprobe-agent "$STATE_PATH"
 
 if [ "$INIT_SYS" = systemd ] && [ -f "$SVC_TARGET" ]; then
-	case "$(systemctl show -p ActiveState --value monitor-agent)" in
+	case "$(systemctl show -p ActiveState --value rustprobe-agent)" in
 	active | activating | reloading) PREV_RUNNING=1 ;;
 	esac
 	svc_stop
@@ -835,7 +835,7 @@ while :; do
 	'' | *[!0-9]*) ;;
 	*)
 		expected_pid="$pid_ready"
-		[ "$INIT_SYS" != systemd ] || expected_pid=$(systemctl show -p MainPID --value monitor-agent)
+		[ "$INIT_SYS" != systemd ] || expected_pid=$(systemctl show -p MainPID --value rustprobe-agent)
 		if [ "$pid_ready" = "$expected_pid" ] && [ "$pid_ready" -gt 1 ] &&
 			svc_running && kill -0 "$pid_ready" 2>/dev/null; then
 			break
@@ -849,4 +849,4 @@ done
 svc_enable
 TX_SWAPPED=""
 rm -f "$AGENT_BIN.old"
-echo "monitor-agent installed, running, and connected to the Hub"
+echo "rustprobe-agent installed, running, and connected to the Hub"

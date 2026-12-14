@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::api::{answer, err, BodyResult, Shared};
 use crate::auth::Admin;
-use crate::db::{defaults, Db, Node, NodePatch, PingTask, PushMonitorInput};
+use crate::db::{defaults, Db, Node, NodePatch, PingTask, PushCheckInput};
 pub use crate::netdiag::DomainWatchBody as GitOpsDomainWatch;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -29,7 +29,7 @@ pub struct GitOpsConfig {
     pub nodes: Vec<GitOpsNode>,
     pub ping_tasks: Vec<GitOpsPingTask>,
     pub domain_watches: Vec<GitOpsDomainWatch>,
-    pub push_monitors: Vec<GitOpsPushMonitor>,
+    pub push_checks: Vec<GitOpsPushCheck>,
     pub status_pages: Vec<GitOpsStatusPage>,
 }
 
@@ -226,7 +226,7 @@ pub struct GitOpsPingTask {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct GitOpsPushMonitor {
+pub struct GitOpsPushCheck {
     pub name: String,
     #[serde(default)]
     pub group_name: String,
@@ -697,14 +697,40 @@ fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, min_indent: usize, dept
     }
 }
 
+// Earlier exports used a different heartbeat section name. Identify the
+// collection by the fields emitted by the exporter, never by an arbitrary
+// unknown array. Reject ambiguous input rather than discarding any checks.
+fn decode_config(mut data: Value) -> Result<GitOpsConfig> {
+    if let Some(fields) = data.as_object_mut() {
+        let legacy: Vec<_> = fields.keys()
+            .filter(|name| name.starts_with("push_") && name.as_str() != "push_checks")
+            .cloned()
+            .collect();
+        if let Some(name) = legacy.first() {
+            if legacy.len() != 1 || fields.contains_key("push_checks") {
+                bail!("心跳配置重复，请只保留 push_checks");
+            }
+            let rows = fields.remove(name).unwrap_or_default();
+            let is_export = rows.as_array().is_some_and(|items| items.iter().all(|item| {
+                item["name"].is_string() && item["interval_secs"].is_i64() && item["grace_secs"].is_i64()
+            }));
+            if !is_export {
+                bail!("请核对心跳配置，并使用 push_checks 字段");
+            }
+            fields.insert("push_checks".to_owned(), rows);
+        }
+    }
+    Ok(serde_json::from_value(data)?)
+}
+
 pub fn parse_yaml_or_json(format_hint: &str, content: &str) -> Result<GitOpsConfig> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         bail!("配置内容不能为空");
     }
     if format_hint.eq_ignore_ascii_case("json") || trimmed.starts_with('{') {
-        let cfg: GitOpsConfig = serde_json::from_str(trimmed).map_err(|e| anyhow!("JSON 解析失败: {e}"))?;
-        return Ok(cfg);
+        let data = serde_json::from_str(trimmed).map_err(|e| anyhow!("JSON 解析失败: {e}"))?;
+        return decode_config(data);
     }
     let lines = preprocess_yaml(trimmed)?;
     if lines.is_empty() {
@@ -712,7 +738,7 @@ pub fn parse_yaml_or_json(format_hint: &str, content: &str) -> Result<GitOpsConf
     }
     let mut pos = 0usize;
     let val = parse_yaml_block(&lines, &mut pos, 0, 0)?;
-    serde_json::from_value(val).map_err(|e| anyhow!("YAML 结构校验失败: {e}"))
+    decode_config(val).map_err(|e| anyhow!("YAML 结构校验失败: {e}"))
 }
 
 // ---- Export / Import Engine ----
@@ -781,11 +807,11 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
         })
         .collect();
 
-    let push_monitors = app
+    let push_checks = app
         .db
-        .push_monitors(false)?
+        .push_checks(false)?
         .into_iter()
-        .map(|p| GitOpsPushMonitor {
+        .map(|p| GitOpsPushCheck {
             name: p.name,
             group_name: p.group_name,
             interval_secs: p.interval_secs,
@@ -829,7 +855,7 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
         nodes: git_nodes,
         ping_tasks,
         domain_watches,
-        push_monitors,
+        push_checks,
         status_pages,
     })
 }
@@ -838,7 +864,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
     if cfg.nodes.len() > 500
         || cfg.ping_tasks.len() > 256
         || cfg.domain_watches.len() > 128
-        || cfg.push_monitors.len() > 128
+        || cfg.push_checks.len() > 128
         || cfg.status_pages.len() > 32
     {
         bail!("GitOps 配置条目数量超出安全上限");
@@ -956,9 +982,9 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             }
         }
 
-        let mut existing_pms = config_ids(tx, "push_monitor", "name")?;
-        let applied_pms = cfg.push_monitors.len();
-        for pm in cfg.push_monitors {
+        let mut existing_pms = config_ids(tx, "push_check", "name")?;
+        let applied_pms = cfg.push_checks.len();
+        for pm in cfg.push_checks {
             let name = pm.name.trim().to_owned();
             if name.is_empty() || name.chars().count() > 64 {
                 bail!("被动心跳监控名称不合法");
@@ -970,7 +996,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             let node_id = (!pm.node_name.trim().is_empty())
                 .then(|| resolve_node(&pm.node_name))
                 .transpose()?;
-            let input = PushMonitorInput {
+            let input = PushCheckInput {
                 name: name.clone(),
                 group_name: pm.group_name.trim().to_owned(),
                 interval_secs: pm.interval_secs,
@@ -982,9 +1008,9 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 alert_after: pm.alert_after,
             }.bounded();
             if let Some(&id) = existing_pms.get(&name) {
-                Db::update_push_monitor_in(tx, id, &input)?;
+                Db::update_push_check_in(tx, id, &input)?;
             } else {
-                let id = app.db.create_push_monitor_in(tx, &input)?.0;
+                let id = app.db.create_push_check_in(tx, &input)?.0;
                 existing_pms.insert(name, id);
             }
         }
@@ -1033,7 +1059,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             "nodes": applied_nodes,
             "ping_tasks": applied_pings,
             "domain_watches": applied_watches,
-            "push_monitors": applied_pms,
+            "push_checks": applied_pms,
             "status_pages": applied_sps,
             "theme_config": applied_theme,
         }))
@@ -1134,6 +1160,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_heartbeat_exports_round_trip_without_duplicate_sections() {
+        let input = r#"{"push_jobs":[{"name":"daily","interval_secs":600,"grace_secs":60}]}"#;
+        let cfg = parse_yaml_or_json("json", input).unwrap();
+        assert_eq!(cfg.push_checks[0].name, "daily");
+        let yaml = to_yaml_string(&cfg).unwrap();
+        assert!(yaml.contains("push_checks:") && !yaml.contains("push_jobs:"));
+        assert_eq!(parse_yaml_or_json("yaml", &yaml).unwrap().push_checks[0].interval_secs, 600);
+        assert!(parse_yaml_or_json("json", r#"{"push_jobs":[],"push_checks":[]}"#).is_err());
+    }
+
+    #[test]
     fn failed_import_leaves_existing_privacy_and_nodes_intact() {
         let db = Db::open(":memory:").unwrap();
         let app = std::sync::Arc::new(crate::App::for_test(db));
@@ -1203,7 +1240,7 @@ mod tests {
                 interval_secs: 3600,
                 alert_days: 14,
             }],
-            push_monitors: vec![GitOpsPushMonitor {
+            push_checks: vec![GitOpsPushCheck {
                 name: "Nightly Restic".into(),
                 group_name: "Backup".into(),
                 interval_secs: 86400,
@@ -1236,7 +1273,7 @@ mod tests {
         assert_eq!(decoded.nodes[0].probe_extra, 15);
         assert_eq!(decoded.ping_tasks[0].nodes, vec!["HK-Edge-01".to_owned()]);
         assert_eq!(decoded.domain_watches[0].domain, "status.example.com");
-        assert_eq!(decoded.push_monitors[0].interval_secs, 86400);
+        assert_eq!(decoded.push_checks[0].interval_secs, 86400);
         assert_eq!(decoded.status_pages[0].custom_domain, "status.example.com");
         let tc = decoded.theme_config.expect("theme_config should round-trip in YAML");
         assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));

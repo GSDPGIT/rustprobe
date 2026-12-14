@@ -1,4 +1,4 @@
--- The schema monitor v1.0.0 created, verbatim: schema version 3, the oldest a
+-- The schema the v1.0.0 release created, verbatim: schema version 3, the oldest a
 -- released hub has written. Frozen; `db::tests` upgrades it through `Db::open`.
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;

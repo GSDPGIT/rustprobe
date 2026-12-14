@@ -21,7 +21,7 @@ assert.ok(routeHits.some((s) => s.id === "probe-extra"))
 assert.ok(routeHits.some((s) => s.id === "faq"))
 
 const pushHits = filterGuideSections("push:12")
-assert.ok(pushHits.some((s) => s.id === "network-monitors"))
+assert.ok(pushHits.some((s) => s.id === "network-checks"))
 
 const emptyHits = filterGuideSections("definitely-nonexistent-keyword-xyz")
 assert.equal(emptyHits.length, 0)

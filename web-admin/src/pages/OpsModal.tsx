@@ -102,10 +102,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
       <Stack className="min-h-0 flex-1 overflow-y-auto pr-1 [scrollbar-gutter:stable]">
         {identity && (
           <Stack space={2} className="rounded-xl border p-3 text-xs">
-            <p>通过可信渠道从节点导出 <code>/opt/monitor/monitor-agent ops-identity --env-file /opt/monitor/agent.env</code>（Windows 节点路径为 <code>C:\ProgramData\Monitor\monitor-agent.exe ops-identity --env-file C:\ProgramData\Monitor\agent.env</code>）生成的 JSON。核对节点值后，在管理员电脑签名。</p>
+            <p>通过可信渠道从节点导出 <code>/opt/rustprobe/rustprobe-agent ops-identity --env-file /opt/rustprobe/agent.env</code>（Windows 节点路径为 <code>C:\ProgramData\RustProbe\rustprobe-agent.exe ops-identity --env-file C:\ProgramData\RustProbe\agent.env</code>）生成的 JSON。核对节点值后，在管理员电脑签名。</p>
             <p className="break-all">节点标识 <code>{identity.node}</code></p>
             <p className="break-all">部署标识 <code>{identity.deployment}</code></p>
-            <code className="block break-all select-all">monitor-agent ops-sign ops-key.pem trusted-node-identity.json {signPreview}</code>
+            <code className="block break-all select-all">rustprobe-agent ops-sign ops-key.pem trusted-node-identity.json {signPreview}</code>
             <label className="block" htmlFor="signed-ops-envelope">本地签名产生的 JSON</label>
             <textarea id="signed-ops-envelope" rows={3} className={TEXTAREA} placeholder="粘贴包含 payload_b64、sig_b64 和 pubkey_b64 的 JSON" value={envelopeText} onChange={(e) => setEnvelopeText(e.target.value)} />
           </Stack>
@@ -304,7 +304,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
             )
           })}
         </div>
-        <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 monitor-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
+        <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
           <textarea rows={5} className={TEXTAREA} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onChange={(e) => setBatchText(e.target.value)} />
         </Field>
       </Stack>

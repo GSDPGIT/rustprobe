@@ -1,7 +1,7 @@
 import { Cluster, Columns, Row, Split, Stack, Tiles, Toolbar } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
-import type { PingPoint, ProbeMeta, PushMonitorSample } from "@/lib/api"
+import type { PingPoint, ProbeMeta, PushCheckSample } from "@/lib/api"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/cn"
 import { clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/chartMath"
@@ -314,7 +314,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   )
 }
 
-export interface E2EChartProps { samples: PushMonitorSample[]; hours: number; name: string; color?: string }
+export interface E2EChartProps { samples: PushCheckSample[]; hours: number; name: string; color?: string }
 
 export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" }: E2EChartProps) {
   const uid = useId()

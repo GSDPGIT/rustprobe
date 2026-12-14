@@ -1,6 +1,6 @@
 import { Cluster, Split, Toolbar } from "@/components/Layout"
 import { useState } from "preact/hooks"
-import type { PublicPushMonitor } from "@/lib/api"
+import type { PublicPushCheck } from "@/lib/api"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/cn"
 import { useI18n } from "@/lib/i18n"
@@ -17,7 +17,7 @@ function formatPushClock(ts: number): string {
   return HHMM.format(ms)
 }
 
-function monitorStatus(m: PublicPushMonitor, isEn: boolean, isJa: boolean) {
+function checkStatus(m: PublicPushCheck, isEn: boolean, isJa: boolean) {
   if (m.last_status === "fail" || m.last_status === "down") {
     return {
       tone: "fail" as const,
@@ -47,21 +47,21 @@ function monitorStatus(m: PublicPushMonitor, isEn: boolean, isJa: boolean) {
 }
 
 /**
- * Selects monitors visible in the top key-link strip:
- * 1. Hides card-only monitors (`group_name === "card"`), which stay on their bound node cards.
- * 2. When an `active` monitor carries the active exit tag in parentheses (e.g. `家庭→当前出口(DMIT-MALIBU)`),
- *    deduplicates the matching standby `exit:<TAG>` monitor from the top bar so the active exit appears
+ * Selects checks visible in the top key-link strip:
+ * 1. Hides card-only checks (`group_name === "card"`), which stay on their bound node cards.
+ * 2. When an `active` check carries the active exit tag in parentheses (e.g. `家庭→当前出口(DMIT-MALIBU)`),
+ *    deduplicates the matching standby `exit:<TAG>` check from the top bar so the active exit appears
  *    only once in slot #1 while the remaining standby exits fill the other slots cleanly.
  */
-export function selectTopStripMonitors(monitors: PublicPushMonitor[]): PublicPushMonitor[] {
-  const activeMonitor = monitors.find((m) => (m.group_name || "").trim().toLowerCase() === "active")
+export function selectTopStripChecks(checks: PublicPushCheck[]): PublicPushCheck[] {
+  const activeCheck = checks.find((m) => (m.group_name || "").trim().toLowerCase() === "active")
   let activeExitKey = ""
-  if (activeMonitor) {
-    const match = activeMonitor.name.match(/[（(]([^()（）]+)[）)]/)
+  if (activeCheck) {
+    const match = activeCheck.name.match(/[（(]([^()（）]+)[）)]/)
     if (match && match[1]) activeExitKey = match[1].trim().toLowerCase()
   }
 
-  return monitors.filter((m) => {
+  return checks.filter((m) => {
     const grp = (m.group_name || "").trim().toLowerCase()
     if (grp === "card") return false
     if (activeExitKey && grp.startsWith("exit:")) {
@@ -77,10 +77,10 @@ export function selectTopStripMonitors(monitors: PublicPushMonitor[]): PublicPus
  * Rendered in normal document flow right above `<Summary>` — NEVER fixed/floating.
  */
 export function LinkHealthStrip({
-  monitors,
+  checks,
   onOpenNode,
 }: {
-  monitors: PublicPushMonitor[]
+  checks: PublicPushCheck[]
   onOpenNode: (nodeId: number, tab?: "e2e") => void
 }) {
   const [hoveredId, setHoveredId] = useState<number | null>(null)
@@ -88,7 +88,7 @@ export function LinkHealthStrip({
   const isEn = lang.startsWith("en")
   const isJa = lang.startsWith("ja")
 
-  const visible = selectTopStripMonitors(monitors)
+  const visible = selectTopStripChecks(checks)
   if (visible.length === 0) return null
 
   return (
@@ -106,7 +106,7 @@ export function LinkHealthStrip({
 
         <Cluster shrinkable gap={1} className="flex-1 md:flex-nowrap">
           {visible.map((m, idx) => {
-            const st = monitorStatus(m, isEn, isJa)
+            const st = checkStatus(m, isEn, isJa)
             const clockText = formatPushClock(m.last_push_at)
             const clickable = m.node_id !== null && m.node_id > 0
 

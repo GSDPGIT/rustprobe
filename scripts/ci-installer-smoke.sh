@@ -8,8 +8,8 @@ hub=$(realpath "$1")
 agent=$(realpath "$2")
 project=$(pwd -P)
 tag="v$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' agent/Cargo.toml | head -1)"
-hub_name=monitor-hub-x86_64-unknown-linux-musl
-agent_name=monitor-agent-x86_64-unknown-linux-musl
+hub_name=rustprobe-hub-x86_64-unknown-linux-musl
+agent_name=rustprobe-agent-x86_64-unknown-linux-musl
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM

@@ -16,9 +16,9 @@ import type {
   PathProbeMeasurement,
   PathProbeNode,
   PathProbeRequest,
-  PushMonitor,
-  PushMonitorPayload,
-  PushMonitorUpdatePayload,
+  PushCheck,
+  PushCheckPayload,
+  PushCheckUpdatePayload,
   RemoteBackupResult,
   ReprobeNodeResponse,
   StatusPageItem,
@@ -132,25 +132,25 @@ export const updateDomainWatch = watchesClient.update
 export const deleteDomainWatch = watchesClient.remove
 export const checkDomainWatch = (id: number) => api<DomainWatch | { ok?: boolean }>(`/domain-watches/${id}/check`, jsonInit("POST"))
 
-const pushClient = crudApi<PushMonitor, PushMonitorPayload, PushMonitorUpdatePayload>("/push-monitors", "monitors", "push_monitors")
-export const listPushMonitors = pushClient.list
-export const createPushMonitor = pushClient.create
-export const updatePushMonitor = pushClient.update
-export const deletePushMonitor = pushClient.remove
+const pushClient = crudApi<PushCheck, PushCheckPayload, PushCheckUpdatePayload>("/push-checks", "checks", "push_checks")
+export const listPushChecks = pushClient.list
+export const createPushCheck = pushClient.create
+export const updatePushCheck = pushClient.update
+export const deletePushCheck = pushClient.remove
 
-export function pushMonitorCurl(site: string, monitor: Pick<PushMonitor, "token" | "push_url" | "url">): string {
+export function pushCheckCurl(site: string, check: Pick<PushCheck, "token" | "push_url" | "url">): string {
   const origin = site.replace(/\/$/, "")
   const raw =
-    monitor.push_url?.trim() ||
-    monitor.url?.trim() ||
-    `${origin}/api/push/${monitor.token?.trim() || "<TOKEN>"}`
+    check.push_url?.trim() ||
+    check.url?.trim() ||
+    `${origin}/api/push/${check.token?.trim() || "<TOKEN>"}`
   const resolved = raw.startsWith("/") ? `${origin}${raw}` : raw
   return `curl -fsS "${resolved.includes("?") ? resolved : `${resolved}?status=ok`}"`
 }
 
 const shSingleQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
 
-export function pushMonitorE2EScript(origin: string, token: string, targetUrl = "https://www.google.com/generate_204"): string {
+export function pushCheckE2EScript(origin: string, token: string, targetUrl = "https://www.google.com/generate_204"): string {
   const base = origin.replace(/\/$/, "")
   const raw = token.trim()
   const endpoint = /^https?:\/\//.test(raw)

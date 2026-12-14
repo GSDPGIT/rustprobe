@@ -149,7 +149,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   useLayoutEffect(() => { ctxRef.current = { drag, filtering, blockDrag, nodes, visIds, muteOne, pinFlag } })
 
   const [handlers] = useState<FleetRowHandlers>(() => {
-    const pickModal = { monitor: setInspectNode, ops: setOpsTarget, install: setDeployTarget, edit: setEditNode, delete: setDelTarget }
+    const pickModal = { inspect: setInspectNode, ops: setOpsTarget, install: setDeployTarget, edit: setEditNode, delete: setDelTarget }
     return {
       dragHandle: (id) => ({
         onPointerDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onPointerDown(e),

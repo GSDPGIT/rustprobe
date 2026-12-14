@@ -16,7 +16,7 @@ import {
   Tiles,
   Toolbar,
 } from "@/components/ui"
-import { createPushMonitor, deletePushMonitor, listPushMonitors, pushMonitorCurl, pushMonitorE2EScript, updatePushMonitor, type Node, type PushMonitor } from "@/lib/api"
+import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/api"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { DialogFormShell, StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
@@ -41,10 +41,10 @@ function placeBadge(groupName?: string, nodeId?: number | null): { label: string
   return { label: nodeId != null ? "顶栏 + 卡片" : "仅顶栏展示", cls: "border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300" }
 }
 
-function SnippetPanel({ origin, monitor, defaultMode = "curl" }: { origin: string; monitor: PushMonitor; defaultMode?: "curl" | "e2e" }) {
+function SnippetPanel({ origin, check, defaultMode = "curl" }: { origin: string; check: PushCheck; defaultMode?: "curl" | "e2e" }) {
   const [tab, setTab] = useState<"curl" | "e2e">(defaultMode), [probeUrl, setProbeUrl] = useState("https://www.google.com/generate_204")
-  const tokenOrUrl = monitor.token?.trim() || monitor.push_url?.trim() || monitor.url?.trim() || ""
-  const snippet = tab === "curl" ? pushMonitorCurl(origin, monitor) : pushMonitorE2EScript(origin, tokenOrUrl, probeUrl)
+  const tokenOrUrl = check.token?.trim() || check.push_url?.trim() || check.url?.trim() || ""
+  const snippet = tab === "curl" ? pushCheckCurl(origin, check) : pushCheckE2EScript(origin, tokenOrUrl, probeUrl)
   return (
     <Stack space={2.5} className="rounded-lg border bg-background/80 p-3 text-xs">
       <Toolbar>
@@ -71,7 +71,7 @@ function SnippetPanel({ origin, monitor, defaultMode = "curl" }: { origin: strin
   )
 }
 
-function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: Partial<PushMonitor>; nodes: Node[]; onClose: () => void; onSaved: (created?: PushMonitor) => void }) {
+function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Partial<PushCheck>; nodes: Node[]; onClose: () => void; onSaved: (created?: PushCheck) => void }) {
   const editing = typeof initial.id === "number", initPlace = parsePlace(initial.group_name)
   const [name, setName] = useState(initial.name ?? ""), [intervalStr, setIntervalStr] = useState(String(initial.interval_secs ?? 60))
   const [graceStr, setGraceStr] = useState(String(initial.grace_secs ?? 60)), [thresholdStr, setThresholdStr] = useState(String(initial.alert_after ?? 3))
@@ -94,10 +94,10 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
     const payload = { name: cleanName, group_name: groupName, interval_secs: iv, grace_secs: gr, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: th }
     return save(async () => {
       if (editing) {
-        await updatePushMonitor(initial.id!, { ...payload, ...(initial.notify !== undefined ? { notify: initial.notify } : {}) })
+        await updatePushCheck(initial.id!, { ...payload, ...(initial.notify !== undefined ? { notify: initial.notify } : {}) })
         toast.success(`心跳监控「${cleanName}」已更新`); onClose(); onSaved()
       } else {
-        const created = await createPushMonitor(payload)
+        const created = await createPushCheck(payload)
         toast.success(`被动心跳「${cleanName}」已创建`); onClose()
         onSaved({ ...payload, ...created, name: created.name || cleanName, group_name: created.group_name ?? groupName, last_push_at: created.last_push_at ?? 0, last_status: created.last_status ?? "pending" })
       }
@@ -185,20 +185,20 @@ function PushMonitorFormDialog({ initial, nodes, onClose, onSaved }: { initial: 
   )
 }
 
-export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes: Node[]; isAdmin: boolean }) {
+export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: Node[]; isAdmin: boolean }) {
   const origin = (site || location.origin).replace(/\/$/, "")
-  const [rows, setRows] = useState<PushMonitor[]>([]), [draft, setDraft] = useState<Partial<PushMonitor> | null>(null)
-  const [freshIssued, setFreshIssued] = useState<PushMonitor | null>(null), [issuedCache, setIssuedCache] = useState<Record<number, PushMonitor>>({})
-  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null), [toDelete, setToDelete] = useState<PushMonitor | null>(null)
+  const [rows, setRows] = useState<PushCheck[]>([]), [draft, setDraft] = useState<Partial<PushCheck> | null>(null)
+  const [freshIssued, setFreshIssued] = useState<PushCheck | null>(null), [issuedCache, setIssuedCache] = useState<Record<number, PushCheck>>({})
+  const [openSnippetId, setOpenSnippetId] = useState<number | null>(null), [toDelete, setToDelete] = useState<PushCheck | null>(null)
   const [deleteBusy, remove] = useDialogSave()
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
-  const refresh = useCallback(() => { listPushMonitors().then(setRows).catch(() => {}) }, [])
+  const refresh = useCallback(() => { listPushChecks().then(setRows).catch(() => {}) }, [])
   useEffect(() => { refresh() }, [refresh])
 
   function confirmDelete() {
     if (!toDelete) return
     return remove(async () => {
-      await deletePushMonitor(toDelete.id); toast.success(`已删除心跳看门狗「${toDelete.name}」`)
+      await deletePushCheck(toDelete.id); toast.success(`已删除心跳看门狗「${toDelete.name}」`)
       if (freshIssued?.id === toDelete.id) setFreshIssued(null)
       if (openSnippetId === toDelete.id) setOpenSnippetId(null)
       setToDelete(null); refresh()
@@ -207,7 +207,7 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
 
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
   return (
-    <AdvancedFold title="被动心跳看门狗 · 端到端链路监控 (Push Monitor / E2E)" summary="反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警" onOpen={refresh}
+    <AdvancedFold title="被动心跳看门狗 · 端到端链路监控 (Push Check / E2E)" summary="反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警" onOpen={refresh}
       badge={<Row gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Row>}>
       <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
         <Row gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Row>
@@ -237,14 +237,14 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
       {freshIssued && (
         <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
           <div className="font-medium text-emerald-700 dark:text-emerald-300">「{freshIssued.name}」专属上报凭证已生成，可直接复制一行 curl 或端到端探测脚本：</div>
-          <SnippetPanel origin={origin} monitor={freshIssued} />
+          <SnippetPanel origin={origin} check={freshIssued} />
         </Stack>
       )}
 
       {rows.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
           {rows.map((raw) => {
-            const cached = issuedCache[raw.id], item: PushMonitor = { ...cached, ...raw, token: raw.token || cached?.token, push_url: raw.push_url || cached?.push_url }
+            const cached = issuedCache[raw.id], item: PushCheck = { ...cached, ...raw, token: raw.token || cached?.token, push_url: raw.push_url || cached?.push_url }
             const ok = item.last_status === "ok" || item.last_status === "up", down = item.last_status === "down" || item.last_status === "fail"
             const linked = item.node_id != null ? nodeMap.get(item.node_id) : undefined, open = openSnippetId === item.id
             const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
@@ -271,21 +271,21 @@ export function PushMonitorsFold({ site, nodes, isAdmin }: { site: string; nodes
                   </Stack>
                   {isAdmin && (
                     <Row gap={1} className="shrink-0">
-                      {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushMonitorCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
+                      {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushCheckCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
                       <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
                       <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
                       <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
                     </Row>
                   )}
                 </Toolbar>
-                {isAdmin && open && <SnippetPanel origin={origin} monitor={item} defaultMode="e2e" />}
+                {isAdmin && open && <SnippetPanel origin={origin} check={item} defaultMode="e2e" />}
               </Stack>
             )
           })}
         </div>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建被动心跳看门狗。点击「新建心跳看门狗」可获取一行式 curl 打卡命令与家庭→中转→落地 E2E 探测脚本。</div>}
 
-      {isAdmin && draft && <PushMonitorFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}
+      {isAdmin && draft && <PushCheckFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}
       {isAdmin && toDelete && <ConfirmDialog title={`删除心跳看门狗「${toDelete.name}」？`} description="删除后对应的 /api/push/<token> 地址将立即失效。" confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
     </AdvancedFold>
   )

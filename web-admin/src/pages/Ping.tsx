@@ -24,7 +24,7 @@ import { api, fetchLatencyMatrix, summarizeLatencyHealth, type LatencyMatrixResp
 import { useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
 import { CertDaysBadge, JitterBadge, PingByNode, PingForm, StatusBadge } from "./probes/ProbeDialogs"
-import { PushMonitorsFold } from "./probes/PushMonitorsPanel"
+import { PushChecksFold } from "./probes/PushChecksPanel"
 
 const LazyPathProbes = lazy(() => import("@/pages/PathProbes").then((m) => ({ default: m.PathProbes })))
 
@@ -190,7 +190,7 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
             </Card>
           )}
           {isAdmin && <DomainWatchesFold isAdmin />}
-          <PushMonitorsFold site={site} nodes={nodes} isAdmin={isAdmin} />
+          <PushChecksFold site={site} nodes={nodes} isAdmin={isAdmin} />
           {isAdmin && editing && <PingForm task={editing} nodes={nodes} onClose={() => setEditing(null)} onSaved={() => void reload()} />}
           {isAdmin && removing && <ConfirmDialog title={`删除监控「${removing.name}」？`} description="该监控及其历史延迟与证书记录一并删除，不可恢复。" confirmLabel="删除监控" busy={delBusy} onClose={() => setRemoving(null)} onConfirm={doDelete} />}
         </>

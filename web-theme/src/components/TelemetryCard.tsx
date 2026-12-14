@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks"
-import type { FocusProbeItem, Node, PublicPushMonitor } from "@/lib/api"
+import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/api"
 import type { LayoutId, ProbePlaceholderConfig, SlaStyle, TargetCurrency } from "@/lib/config"
 import { resolveStudioSkin } from "@/lib/studioSkins"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
@@ -16,7 +16,7 @@ export type TelemetryCardProps = {
   slaStripBars?: number
   targetCurrency: TargetCurrency
   focusProbes?: FocusProbeItem[]
-  pushMonitors?: PublicPushMonitor[]
+  pushChecks?: PublicPushCheck[]
   probeStripBars?: number
   pushStripBars?: number
   probePlaceholder?: ProbePlaceholderConfig
@@ -43,7 +43,7 @@ export function TelemetryCard({
   slaStripBars = 30,
   targetCurrency,
   focusProbes,
-  pushMonitors,
+  pushChecks,
   probeStripBars,
   pushStripBars,
   probePlaceholder,
@@ -84,7 +84,7 @@ export function TelemetryCard({
         slaStripBars={slaStripBars}
         targetCurrency={targetCurrency}
         focusProbes={focusProbes}
-        pushMonitors={pushMonitors}
+        pushChecks={pushChecks}
         probeStripBars={probeStripBars}
         pushStripBars={pushStripBars}
         probePlaceholder={probePlaceholder}

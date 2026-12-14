@@ -529,10 +529,10 @@ struct RecoveryCredentials {
 impl RecoveryCredentials {
     fn from_environment() -> Self {
         Self {
-            passphrase: std::env::var("MONITOR_BACKUP_PASSPHRASE")
+            passphrase: std::env::var("RUSTPROBE_BACKUP_PASSPHRASE")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
-            legacy_key: std::env::var_os("MONITOR_BACKUP_KEY_FILE").map(PathBuf::from),
+            legacy_key: std::env::var_os("RUSTPROBE_BACKUP_KEY_FILE").map(PathBuf::from),
         }
     }
 }
@@ -561,12 +561,12 @@ fn open_backup(
             format::unseal_v2(
                 &mut input,
                 &mut output,
-                passphrase.ok_or_else(|| anyhow!("请设置 MONITOR_BACKUP_PASSPHRASE"))?,
+                passphrase.ok_or_else(|| anyhow!("请设置 RUSTPROBE_BACKUP_PASSPHRASE"))?,
             )?,
         ),
         format::LEGACY => {
             let path =
-                legacy_key.ok_or_else(|| anyhow!("恢复旧版备份需要 MONITOR_BACKUP_KEY_FILE 指向源机密钥"))?;
+                legacy_key.ok_or_else(|| anyhow!("恢复旧版备份需要 RUSTPROBE_BACKUP_KEY_FILE 指向源机密钥"))?;
             let key_text = std::fs::read_to_string(path)?;
             anyhow::ensure!(!key_text.trim().is_empty(), "旧版备份的源机密钥文件为空");
             let key = crate::crypto::decode_key_text(&key_text);

@@ -53,7 +53,7 @@ jobs:
           components: clippy
 
       - name: Check standalone Agent without dev dependencies
-        run: cargo check --locked -p monitor-agent
+        run: cargo check --locked -p rustprobe-agent
 
       - name: Rust Clippy & Workspace Unit Tests
         run: |
@@ -66,10 +66,10 @@ jobs:
       - name: End-to-End Hub + Agent integration test
         run: |
           cargo build --locked --workspace
-          scripts/e2e.sh target/debug/monitor-hub target/debug/monitor-agent
+          scripts/e2e.sh target/debug/rustprobe-hub target/debug/rustprobe-agent
 
       - name: Exercise signed installer lifecycle under systemd
-        run: sh scripts/ci-installer-smoke.sh target/debug/monitor-hub target/debug/monitor-agent
+        run: sh scripts/ci-installer-smoke.sh target/debug/rustprobe-hub target/debug/rustprobe-agent
 
   agent-windows:
     runs-on: windows-latest
@@ -88,8 +88,8 @@ jobs:
 
       - name: Clippy & Unit Tests for native Windows Agent
         run: |
-          cargo clippy --locked -p monitor-agent --all-targets --keep-going -- -D warnings
-          cargo test --locked -p monitor-agent --no-fail-fast
+          cargo clippy --locked -p rustprobe-agent --all-targets --keep-going -- -D warnings
+          cargo test --locked -p rustprobe-agent --no-fail-fast
 
   agent-macos:
     runs-on: macos-15-intel
@@ -104,5 +104,5 @@ jobs:
           components: clippy
       - name: Clippy & Unit Tests for native macOS Agent
         run: |
-          cargo clippy --locked -p monitor-agent --all-targets --keep-going -- -D warnings
-          cargo test --locked -p monitor-agent --no-fail-fast
+          cargo clippy --locked -p rustprobe-agent --all-targets --keep-going -- -D warnings
+          cargo test --locked -p rustprobe-agent --no-fail-fast

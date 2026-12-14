@@ -500,10 +500,10 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
     let status = match raw.status.trim().to_ascii_lowercase().as_str() {
         "" | "investigating" => "investigating",
         "identified" => "identified",
-        "monitoring" => "monitoring",
+        "watching" => "watching",
         "scheduled" | "maintenance" => "scheduled",
         "resolved" => "resolved",
-        _ => return Err("事件状态只能是 investigating、identified、monitoring、scheduled 或 resolved"),
+        _ => return Err("事件状态只能是 investigating、identified、watching、scheduled 或 resolved"),
     }
     .to_owned();
     let page_slug = raw.page_slug.trim().to_ascii_lowercase();

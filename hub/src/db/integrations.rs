@@ -1,4 +1,4 @@
-//! External domain watches, passive push monitors with history downsampling, and native DDNS bindings.
+//! External domain watches, passive push checks with history downsampling, and native DDNS bindings.
 
 use std::collections::HashSet;
 
@@ -9,14 +9,14 @@ use serde_json::{json, Value};
 
 use super::{read_optional, read_rows};
 use super::models::{
-    map_ddns_rule_row, map_domain_watch_row, map_push_monitor_row, push_sample_stats,
+    map_ddns_rule_row, map_domain_watch_row, map_push_check_row, push_sample_stats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
-    PushMonitorInput, PushMonitorRow, SessionMeta,
+    PushCheckInput, PushCheckRow, SessionMeta,
 };
 use super::schema::{next_id, sha256_hex};
 use super::{reported_text, Db};
 
-const PUSH_MONITOR_SELECT: &str = "id, name, token_enc, group_name, interval_secs, grace_secs, \
+const PUSH_CHECK_SELECT: &str = "id, name, token_enc, group_name, interval_secs, grace_secs, \
     last_push_at, last_status, last_ping_ms, last_msg, down_since, notify, created_at, \
     public, node_id, chain, fail_streak, alert_after";
 
@@ -26,7 +26,7 @@ const DOMAIN_WATCH_SELECT: &str = "id, name, domain, port, expect_dns, interval_
 const DDNS_RULE_SELECT: &str = "id, node_id, provider, zone_id, record_name, token_enc, ip_mode, \
     last_ip, last_sync_at, last_error, enabled, created_at";
 
-impl PushMonitorRow {
+impl PushCheckRow {
     pub(crate) fn changed_state(&self, previous_down: i64) -> bool {
         (self.down_since > 0) != (previous_down > 0)
     }
@@ -34,7 +34,7 @@ impl PushMonitorRow {
 
 impl Db {
     pub const MAX_DOMAIN_WATCHES: i64 = 128;
-    pub const MAX_PUSH_MONITORS: i64 = 128;
+    pub const MAX_PUSH_CHECKS: i64 = 128;
     pub const MAX_DDNS_RULES: i64 = 128;
 
     pub fn domain_watches(&self) -> Result<Vec<DomainWatchRow>> {
@@ -89,62 +89,62 @@ impl Db {
         Ok(self.conn().execute("DELETE FROM domain_watch WHERE id = ?1", [id])? > 0)
     }
 
-    pub fn push_monitors(&self, reveal_token: bool) -> Result<Vec<PushMonitorRow>> {
-        let sql = format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor ORDER BY id");
+    pub fn push_checks(&self, reveal_token: bool) -> Result<Vec<PushCheckRow>> {
+        let sql = format!("SELECT {PUSH_CHECK_SELECT} FROM push_check ORDER BY id");
         read_rows(&self.reader(), &sql, [], |row| {
-            map_push_monitor_row(row, &self.keyring, reveal_token)
+            map_push_check_row(row, &self.keyring, reveal_token)
         })
     }
 
-    pub fn push_monitor(&self, id: i64, reveal_token: bool) -> Result<Option<PushMonitorRow>> {
-        self.push_monitor_in(&self.reader(), id, reveal_token)
+    pub fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
+        self.push_check_in(&self.reader(), id, reveal_token)
     }
 
-    pub(super) fn push_monitor_in(
+    pub(super) fn push_check_in(
         &self,
         conn: &Connection,
         id: i64,
         reveal_token: bool,
-    ) -> Result<Option<PushMonitorRow>> {
-        let sql = format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE id = ?1");
+    ) -> Result<Option<PushCheckRow>> {
+        let sql = format!("SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE id = ?1");
         read_optional(conn, &sql, [id], |row| {
-            map_push_monitor_row(row, &self.keyring, reveal_token)
+            map_push_check_row(row, &self.keyring, reveal_token)
         })
     }
 
-    pub fn create_push_monitor(&self, input: &PushMonitorInput) -> Result<(i64, String)> {
+    pub fn create_push_check(&self, input: &PushCheckInput) -> Result<(i64, String)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let (id, token) = self.create_push_monitor_in(&tx, input)?;
-        self.commit_issued(tx, "push_monitor", id)?;
+        let (id, token) = self.create_push_check_in(&tx, input)?;
+        self.commit_issued(tx, "push_check", id)?;
         Ok((id, token))
     }
 
-    pub(crate) fn create_push_monitor_in(
+    pub(crate) fn create_push_check_in(
         &self,
         tx: &Transaction<'_>,
-        input: &PushMonitorInput,
+        input: &PushCheckInput,
     ) -> Result<(i64, String)> {
         let token = format!("pm_{}", hex::encode(rand::random::<[u8; 20]>()));
         let digest = sha256_hex(&token);
         let sealed = self.keyring.seal(&token)?;
-        super::check_capacity(tx, "push_monitor", Self::MAX_PUSH_MONITORS, |cap| format!("被动心跳监控最多创建 {cap} 个"))?;
-        let id = next_id(tx, "push_monitor")?;
+        super::check_capacity(tx, "push_check", Self::MAX_PUSH_CHECKS, |cap| format!("被动心跳监控最多创建 {cap} 个"))?;
+        let id = next_id(tx, "push_check")?;
         tx.execute(
-            "INSERT INTO push_monitor (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
+            "INSERT INTO push_check (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![id, input.name, digest, sealed, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), Utc::now().timestamp(), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
         )?;
         Ok((id, token))
     }
 
-    pub fn update_push_monitor(&self, id: i64, input: &PushMonitorInput) -> Result<bool> {
-        Self::update_push_monitor_in(&self.conn(), id, input)
+    pub fn update_push_check(&self, id: i64, input: &PushCheckInput) -> Result<bool> {
+        Self::update_push_check_in(&self.conn(), id, input)
     }
 
-    pub(crate) fn update_push_monitor_in(tx: &Connection, id: i64, input: &PushMonitorInput) -> Result<bool> {
+    pub(crate) fn update_push_check_in(tx: &Connection, id: i64, input: &PushCheckInput) -> Result<bool> {
         let changed = tx.execute(
-            "UPDATE push_monitor SET name = ?2, group_name = ?3, interval_secs = ?4, grace_secs = ?5, notify = ?6, public = ?7, node_id = ?8, chain = ?9, alert_after = ?10 WHERE id = ?1",
+            "UPDATE push_check SET name = ?2, group_name = ?3, interval_secs = ?4, grace_secs = ?5, notify = ?6, public = ?7, node_id = ?8, chain = ?9, alert_after = ?10 WHERE id = ?1",
             params![id, input.name, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
         )?;
         Ok(changed > 0)
@@ -158,7 +158,7 @@ impl Db {
         latency: Option<i64>,
         msg: &str,
         now: i64,
-    ) -> Result<Option<(PushMonitorRow, i64, bool)>> {
+    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
         self.record_push_ping_with_options(token, status, latency, msg, None, None, now)
     }
 
@@ -171,7 +171,7 @@ impl Db {
         msg: &str,
         node_name: Option<&str>,
         now: i64,
-    ) -> Result<Option<(PushMonitorRow, i64, bool)>> {
+    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
         self.record_push_ping_with_options(token, status, latency, msg, node_name, None, now)
     }
 
@@ -185,19 +185,19 @@ impl Db {
         node_name: Option<&str>,
         title: Option<&str>,
         now: i64,
-    ) -> Result<Option<(PushMonitorRow, i64, bool)>> {
+    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
         if token.is_empty() || token.len() > 128 {
             return Ok(None);
         }
         let want = sha256_hex(token);
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let found: Option<(PushMonitorRow, String)> = tx
+        let found: Option<(PushCheckRow, String)> = tx
             .prepare_cached(&format!(
-                "SELECT {PUSH_MONITOR_SELECT}, token_hash FROM push_monitor WHERE token_hash = ?1"
+                "SELECT {PUSH_CHECK_SELECT}, token_hash FROM push_check WHERE token_hash = ?1"
             ))?
             .query_row([&want], |r| {
-                let row = map_push_monitor_row(r, &self.keyring, false)?;
+                let row = map_push_check_row(r, &self.keyring, false)?;
                 Ok((row, r.get(18)?))
             })
             .optional()?;
@@ -227,12 +227,12 @@ impl Db {
 
     pub(super) fn record_push_sample(
         tx: &Connection,
-        mut row: PushMonitorRow,
+        mut row: PushCheckRow,
         status: &str,
         latency: Option<i64>,
         msg: &str,
         now: i64,
-    ) -> Result<(PushMonitorRow, i64, bool)> {
+    ) -> Result<(PushCheckRow, i64, bool)> {
         let prev_down = row.down_since;
         let clean_msg = reported_text(msg, 240);
         let (next_streak, next_down, should_alert) = if status == "fail" {
@@ -250,7 +250,7 @@ impl Db {
         };
 
         tx.execute(
-            "UPDATE push_monitor
+            "UPDATE push_check
              SET last_push_at = ?2, last_status = ?3, last_ping_ms = ?4, last_msg = ?5,
                  down_since = ?6, fail_streak = ?7, node_id = ?8, name = ?9
              WHERE id = ?1",
@@ -267,11 +267,11 @@ impl Db {
             ],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO push_sample (monitor_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO push_sample (check_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![row.id, now, i64::from(status == "ok"), latency, &clean_msg],
         )?;
         tx.execute(
-            "DELETE FROM push_sample WHERE monitor_id = ?1 AND ts < ?2",
+            "DELETE FROM push_sample WHERE check_id = ?1 AND ts < ?2",
             params![row.id, now.saturating_sub(7 * 86_400)],
         )?;
         row.last_push_at = now;
@@ -283,7 +283,7 @@ impl Db {
         Ok((row, prev_down, should_alert))
     }
 
-    pub fn public_push_monitors(
+    pub fn public_push_checks(
         &self,
         now: i64,
         full: bool,
@@ -298,23 +298,23 @@ impl Db {
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let monitors: Vec<PushMonitorRow> = conn
+        let checks: Vec<PushCheckRow> = conn
             .prepare_cached(&format!(
-                "SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE public != 0 ORDER BY id"
+                "SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE public != 0 ORDER BY id"
             ))?
-            .query_map([], |r| map_push_monitor_row(r, &self.keyring, false))?
+            .query_map([], |r| map_push_check_row(r, &self.keyring, false))?
             .collect::<rusqlite::Result<_>>()?;
 
         let mut recent_q = conn.prepare_cached(
-            "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE monitor_id = ?1 ORDER BY ts DESC LIMIT 60",
+            "SELECT ts, ok, ping_ms, msg FROM push_sample WHERE check_id = ?1 ORDER BY ts DESC LIMIT 60",
         )?;
         let mut hour_q = conn.prepare_cached(
-            "SELECT ok, ping_ms FROM push_sample WHERE monitor_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 3600",
+            "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 3600",
         )?;
         let since_1h = now.saturating_sub(3_600);
 
         let mut out = Vec::new();
-        for m in monitors {
+        for m in checks {
             if allowed_groups.is_some_and(|meta| !meta.allows_group(&m.group_name)) {
                 continue;
             }
@@ -347,7 +347,7 @@ impl Db {
         Ok(out)
     }
 
-    pub fn push_monitor_history(
+    pub fn push_check_history(
         &self,
         id: i64,
         hours: i64,
@@ -362,8 +362,8 @@ impl Db {
         let mut reader = self.reader();
         let conn = reader.transaction()?;
         let Some(m) = conn
-            .prepare_cached(&format!("SELECT {PUSH_MONITOR_SELECT} FROM push_monitor WHERE id = ?1"))?
-            .query_row([id], |r| map_push_monitor_row(r, &self.keyring, false))
+            .prepare_cached(&format!("SELECT {PUSH_CHECK_SELECT} FROM push_check WHERE id = ?1"))?
+            .query_row([id], |r| map_push_check_row(r, &self.keyring, false))
             .optional()?
         else {
             return Ok(None);
@@ -375,7 +375,7 @@ impl Db {
         let mut rows: Vec<(i64, bool, Option<i64>, String)> = conn
             .prepare_cached(
                 "SELECT ts, ok, ping_ms, msg FROM push_sample
-                 WHERE monitor_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
+                 WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
             )?
             .query_map(params![id, since, RAW_CAP], |r| {
                 Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?))
@@ -429,7 +429,7 @@ impl Db {
         };
 
         Ok(Some(json!({
-            "monitor": {
+            "check": {
                 "id": m.id,
                 "name": m.name,
                 "group_name": m.group_name,
@@ -461,7 +461,7 @@ impl Db {
         })))
     }
 
-    pub fn set_push_monitor_down(
+    pub fn set_push_check_down(
         &self,
         id: i64,
         expected_last_push_at: i64,
@@ -469,15 +469,15 @@ impl Db {
         status: &str,
     ) -> Result<bool> {
         let changed = self.conn().execute(
-            "UPDATE push_monitor SET down_since = ?3, last_status = ?4
+            "UPDATE push_check SET down_since = ?3, last_status = ?4
              WHERE id = ?1 AND last_push_at = ?2 AND down_since = 0",
             params![id, expected_last_push_at, down_since, status],
         )?;
         Ok(changed > 0)
     }
 
-    pub fn delete_push_monitor(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM push_monitor WHERE id = ?1", [id])? > 0)
+    pub fn delete_push_check(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM push_check WHERE id = ?1", [id])? > 0)
     }
 
     pub fn ddns_rules(&self) -> Result<Vec<DdnsRuleRow>> {
@@ -574,12 +574,12 @@ mod tests {
     use crate::db::Node;
 
     #[test]
-    fn push_monitor_rebinds_nodes_tracks_streak_and_computes_history_stats() {
+    fn push_check_rebinds_nodes_tracks_streak_and_computes_history_stats() {
         let db = Db::open(":memory:").unwrap();
         let a = db.create_node(&Node { name: "PO0-HK".into(), public: true, ..Default::default() }, "t-a").unwrap();
         let b = db.create_node(&Node { name: "PO0-JP".into(), public: true, ..Default::default() }, "t-b").unwrap();
         let (pm_id, tok) = db
-            .create_push_monitor(&PushMonitorInput {
+            .create_push_check(&PushCheckInput {
                 name: "Home->Exit".into(),
                 group_name: "Home".into(),
                 interval_secs: 60,
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(r3.node_id, Some(b));
         assert_eq!(r3.name, "Home→JP");
 
-        let hist = db.push_monitor_history(pm_id, 24, t0 + 180, false).unwrap().unwrap();
+        let hist = db.push_check_history(pm_id, 24, t0 + 180, false).unwrap().unwrap();
         assert_eq!(hist["stats"]["count"], 3);
         assert_eq!(hist["stats"]["latest_ms"], 50);
         assert!(!hist.to_string().contains(&tok));

@@ -39,13 +39,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       - run: cargo install --locked cross --version 0.2.5
-      - run: cross build --release --locked -p monitor-hub --target ${{ matrix.target }}
-      - run: cp "target/${{ matrix.target }}/release/monitor-hub" "monitor-hub-${{ matrix.target }}"
+      - run: cross build --release --locked -p rustprobe-hub --target ${{ matrix.target }}
+      - run: cp "target/${{ matrix.target }}/release/rustprobe-hub" "rustprobe-hub-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hub-${{ matrix.target }}
-          path: monitor-hub-${{ matrix.target }}
+          path: rustprobe-hub-${{ matrix.target }}
 
   build-agent-linux:
     runs-on: ubuntu-latest
@@ -64,12 +64,12 @@ jobs:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - run: cargo install --locked cross --version 0.2.5
-      - run: cross build --release --locked -p monitor-agent --target ${{ matrix.target }}
-      - run: cp "target/${{ matrix.target }}/release/monitor-agent" "monitor-agent-${{ matrix.target }}"
+      - run: cross build --release --locked -p rustprobe-agent --target ${{ matrix.target }}
+      - run: cp "target/${{ matrix.target }}/release/rustprobe-agent" "rustprobe-agent-${{ matrix.target }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-${{ matrix.target }}
-          path: monitor-agent-${{ matrix.target }}
+          path: rustprobe-agent-${{ matrix.target }}
 
   build-agent-windows:
     runs-on: windows-latest
@@ -84,12 +84,12 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
-      - run: cargo build --locked --release -p monitor-agent --target ${{ matrix.target }}
-      - run: Copy-Item "target/${{ matrix.target }}/release/monitor-agent.exe" "monitor-agent-${{ matrix.target }}.exe"
+      - run: cargo build --locked --release -p rustprobe-agent --target ${{ matrix.target }}
+      - run: Copy-Item "target/${{ matrix.target }}/release/rustprobe-agent.exe" "rustprobe-agent-${{ matrix.target }}.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-${{ matrix.target }}
-          path: monitor-agent-${{ matrix.target }}.exe
+          path: rustprobe-agent-${{ matrix.target }}.exe
 
   build-agent-macos:
     runs-on: macos-15-intel
@@ -102,16 +102,16 @@ jobs:
           toolchain: 1.100.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: |
-          cargo build --locked --release -p monitor-agent --target aarch64-apple-darwin
-          cargo build --locked --release -p monitor-agent --target x86_64-apple-darwin
-          cp "target/aarch64-apple-darwin/release/monitor-agent" "monitor-agent-aarch64-apple-darwin"
-          cp "target/x86_64-apple-darwin/release/monitor-agent" "monitor-agent-x86_64-apple-darwin"
+          cargo build --locked --release -p rustprobe-agent --target aarch64-apple-darwin
+          cargo build --locked --release -p rustprobe-agent --target x86_64-apple-darwin
+          cp "target/aarch64-apple-darwin/release/rustprobe-agent" "rustprobe-agent-aarch64-apple-darwin"
+          cp "target/x86_64-apple-darwin/release/rustprobe-agent" "rustprobe-agent-x86_64-apple-darwin"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-macos
           path: |
-            monitor-agent-aarch64-apple-darwin
-            monitor-agent-x86_64-apple-darwin
+            rustprobe-agent-aarch64-apple-darwin
+            rustprobe-agent-x86_64-apple-darwin
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -136,8 +136,8 @@ jobs:
       - name: Build portable container archives
         run: |
           set -euo pipefail
-          cp bin/monitor-hub-x86_64-unknown-linux-musl monitor-hub-amd64
-          cp bin/monitor-hub-aarch64-unknown-linux-musl monitor-hub-arm64
+          cp bin/rustprobe-hub-x86_64-unknown-linux-musl rustprobe-hub-amd64
+          cp bin/rustprobe-hub-aarch64-unknown-linux-musl rustprobe-hub-arm64
           docker buildx create --use --driver docker-container
           VERSION="${GITHUB_REF_NAME#v}"
           for arch in amd64 arm64; do
@@ -164,10 +164,10 @@ jobs:
               "${pkg}" "${VERSION}" "${arch}" "${desc}" > "$root/DEBIAN/control"
             dpkg-deb --root-owner-group --build "$root" "bin/${pkg}_${VERSION}_${arch}.deb"
           }
-          build_deb rustprobe-hub bin/monitor-hub-x86_64-unknown-linux-musl monitor-hub amd64 "Ultra-lightweight Rust server monitoring Hub (Zero WebShell, Read-Only MCP)"
-          build_deb rustprobe-hub bin/monitor-hub-aarch64-unknown-linux-musl monitor-hub arm64 "Ultra-lightweight Rust server monitoring Hub (Zero WebShell, Read-Only MCP)"
-          build_deb rustprobe-agent bin/monitor-agent-x86_64-unknown-linux-musl monitor-agent amd64 "Ultra-lightweight Rust server monitoring Agent (~4.5 MiB RSS)"
-          build_deb rustprobe-agent bin/monitor-agent-aarch64-unknown-linux-musl monitor-agent arm64 "Ultra-lightweight Rust server monitoring Agent (~4.5 MiB RSS)"
+          build_deb rustprobe-hub bin/rustprobe-hub-x86_64-unknown-linux-musl rustprobe-hub amd64 "Ultra-lightweight Rust server telemetry Hub (Zero WebShell, Read-Only MCP)"
+          build_deb rustprobe-hub bin/rustprobe-hub-aarch64-unknown-linux-musl rustprobe-hub arm64 "Ultra-lightweight Rust server telemetry Hub (Zero WebShell, Read-Only MCP)"
+          build_deb rustprobe-agent bin/rustprobe-agent-x86_64-unknown-linux-musl rustprobe-agent amd64 "Ultra-lightweight Rust server telemetry Agent (~4.5 MiB RSS)"
+          build_deb rustprobe-agent bin/rustprobe-agent-aarch64-unknown-linux-musl rustprobe-agent arm64 "Ultra-lightweight Rust server telemetry Agent (~4.5 MiB RSS)"
 
       - name: Sign release artifacts
         env:
@@ -194,15 +194,15 @@ jobs:
           cp scripts/install.sh bin/rustprobe-install.sh
           cd bin
           printf '%s\n' "$GITHUB_REF_NAME" > release-version.txt
-          sha256sum monitor-hub-* monitor-agent-* install.sh install.ps1 install-hub.sh \
+          sha256sum rustprobe-hub-* rustprobe-agent-* install.sh install.ps1 install-hub.sh \
             rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb release-version.txt > sha256sums.txt
           sha256sum -c sha256sums.txt
-          for file in monitor-hub-* monitor-agent-* install.sh install.ps1 install-hub.sh \
+          for file in rustprobe-hub-* rustprobe-agent-* install.sh install.ps1 install-hub.sh \
             rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb sha256sums.txt; do
             openssl pkeyutl -sign -rawin -inkey "$key" -in "$file" -out "$file.sig"
             openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$file" -sigfile "$file.sig" >/dev/null
           done
-          for file in monitor-agent-*; do
+          for file in rustprobe-agent-*; do
             [[ "$file" != *.sig ]] || continue
             { printf '%s\n' "$GITHUB_REF_NAME"; sha256sum "$file"; } > "$file.release"
             openssl pkeyutl -sign -rawin -inkey "$key" -in "$file.release" -out "$file.release.sig"
@@ -216,7 +216,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           docker load -i bin/rustprobe-container-linux-amd64.tar.gz
-          docker run --rm --entrypoint /monitor-hub "rustprobe:$VERSION" --version | grep -Fx "$VERSION"
+          docker run --rm --entrypoint /rustprobe-hub "rustprobe:$VERSION" --version | grep -Fx "$VERSION"
           export RUSTPROBE_IMAGE="rustprobe:$VERSION"
           trap 'docker compose down --volumes' EXIT
           docker compose up --pull never -d --wait --wait-timeout 75

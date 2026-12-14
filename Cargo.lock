@@ -994,69 +994,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "monitor-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "futures-util",
- "if-addrs",
- "libc",
- "net-policy",
- "ring",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.30.0",
- "webpki-roots 1.0.12",
- "windows-sys 0.59.0",
- "wire-codec",
-]
-
-[[package]]
-name = "monitor-hub"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "argon2",
- "axum",
- "base64 0.22.1",
- "brotli",
- "chrono",
- "flate2",
- "futures-core",
- "hex",
- "hyper",
- "hyper-util",
- "mime_guess",
- "net-policy",
- "rand 0.9.5",
- "reqwest",
- "ring",
- "rusqlite",
- "rust-embed",
- "rustix",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "tar",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "tz-rs",
- "webpki-roots 1.0.12",
- "wire-codec",
-]
-
-[[package]]
 name = "net-policy"
 version = "0.1.0"
 
@@ -1463,6 +1400,69 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustprobe-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "if-addrs",
+ "libc",
+ "net-policy",
+ "ring",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.59.0",
+ "wire-codec",
+]
+
+[[package]]
+name = "rustprobe-hub"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "brotli",
+ "chrono",
+ "flate2",
+ "futures-core",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "mime_guess",
+ "net-policy",
+ "rand 0.9.5",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rust-embed",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tar",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "tz-rs",
+ "webpki-roots 1.0.12",
+ "wire-codec",
 ]
 
 [[package]]

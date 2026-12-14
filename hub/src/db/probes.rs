@@ -542,7 +542,7 @@ impl Db {
         &self,
         node_id: i64,
         results: &[(i64, i64, i64)],
-    ) -> Result<Vec<super::PushMonitorRow>> {
+    ) -> Result<Vec<super::PushCheckRow>> {
         let mut batch = self.batched()?;
         let mut changes = Vec::new();
         // Roll back this packet (including any pending transitions) on a
@@ -566,7 +566,7 @@ impl Db {
                     insert.execute(params![node_id, task_id, ts, latency])?;
                     continue;
                 };
-                let Some(row) = self.push_monitor_in(&packet, id, false)? else {
+                let Some(row) = self.push_check_in(&packet, id, false)? else {
                     continue;
                 };
                 let (status, ping, msg) = if latency >= 0 {
@@ -574,10 +574,10 @@ impl Db {
                 } else {
                     ("fail", None, "AGENT_PROBE_TIMEOUT")
                 };
-                let (monitor, previous, _) =
+                let (check, previous, _) =
                     Self::record_push_sample(&packet, row, status, ping, msg, ts)?;
-                if monitor.changed_state(previous) {
-                    changes.push(monitor);
+                if check.changed_state(previous) {
+                    changes.push(check);
                 }
             }
         }
@@ -938,7 +938,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Node, PushMonitorInput};
+    use crate::db::{Node, PushCheckInput};
 
     #[test]
     fn edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets() -> Result<()> {
@@ -1010,12 +1010,12 @@ mod tests {
     }
 
     #[test]
-    fn ping_relay_feeds_push_monitor_and_stays_hidden_from_matrix() {
+    fn ping_relay_feeds_push_check_and_stays_hidden_from_matrix() {
         let db = Db::open(":memory:").unwrap();
         let src = db.create_node(&Node { name: "SRC".into(), public: true, ..Default::default() }, "t1").unwrap();
         let dst = db.create_node(&Node { name: "DST".into(), public: true, ..Default::default() }, "t2").unwrap();
         let (pm_id, _) = db
-            .create_push_monitor(&PushMonitorInput {
+            .create_push_check(&PushCheckInput {
                 name: "Relay".into(),
                 group_name: "card".into(),
                 interval_secs: 60,
@@ -1040,7 +1040,7 @@ mod tests {
             .unwrap();
         let now = 1_770_000_600i64;
         db.insert_pings(src, &[(tid, now, 32)]).unwrap();
-        let pms = db.public_push_monitors(now + 5, true, None).unwrap();
+        let pms = db.public_push_checks(now + 5, true, None).unwrap();
         let hit = pms.iter().find(|v| v["id"].as_i64() == Some(pm_id)).unwrap();
         assert_eq!(hit["last_ping_ms"].as_i64(), Some(32));
         let matrix = db.latency_matrix(1, true, now + 5).unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
         );
         assert!(db.insert_pings(src, &samples).is_err());
         db.execute_for_test("DROP TRIGGER reject_fourth");
-        let prior = db.push_monitor(pm_id, false).unwrap().unwrap();
+        let prior = db.push_check(pm_id, false).unwrap().unwrap();
         assert_eq!((prior.last_push_at, prior.fail_streak), (now, 0));
 
         let generation = db.rollback_gen();

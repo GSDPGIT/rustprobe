@@ -334,7 +334,7 @@ pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<No
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
-    let Ok(list) = app.db.push_monitors(false) else {
+    let Ok(list) = app.db.push_checks(false) else {
         return;
     };
     let push_on = read_toggle(app, "notify_push", true);
@@ -346,7 +346,7 @@ fn check_push_watchdogs(app: &App, now: i64) {
         }
         let flipped = app
             .db
-            .set_push_monitor_down(m.id, m.last_push_at, now, "down")
+            .set_push_check_down(m.id, m.last_push_at, now, "down")
             .unwrap_or(false);
         if flipped && m.notify && push_on {
             emit(

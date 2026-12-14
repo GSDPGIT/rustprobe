@@ -66,7 +66,7 @@ export const EN_DICT: I18nDict = {
   sortValue: "Rem. Value",
   resetFilter: "Reset",
   noMatch: "No nodes match the current filters.",
-  noNodes: "No monitored nodes yet. Add servers in the admin console.",
+  noNodes: "No tracked nodes yet. Add servers in the admin console.",
   connecting: "Connecting to telemetry hub…",
   retry: "Reconnect",
 

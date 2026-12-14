@@ -1,7 +1,7 @@
 import { Cluster, Stack, Tiles, Toolbar } from "@/components/Layout"
 import { memo } from "@/lib/memo"
 import { useEffect, useMemo, useState } from "preact/hooks"
-import { fetchNodeHistory, fetchPushMonitorHistory, type HistoryResponse, type PublicPushMonitor, type PushMonitorSample } from "@/lib/api"
+import { fetchNodeHistory, fetchPushCheckHistory, type HistoryResponse, type PublicPushCheck, type PushCheckSample } from "@/lib/api"
 import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/Charts"
 import { IconActivity, IconChevronDown, IconChevronRight, IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/cn"
@@ -17,16 +17,16 @@ const E2EKpiTile = ({ label, value, valueClass }: { label: string; value: string
   </div>
 )
 
-function E2EPanel({ monitors, hours, refreshSeq }: { monitors: PublicPushMonitor[]; hours: number; refreshSeq: number }) {
-  const [selectedId, setSelectedId] = useState<number>(() => monitors[0]?.id ?? 0)
-  const target = useMemo(() => monitors.find((m) => m.id === selectedId) ?? monitors[0] ?? null, [monitors, selectedId])
+function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; hours: number; refreshSeq: number }) {
+  const [selectedId, setSelectedId] = useState<number>(() => checks[0]?.id ?? 0)
+  const target = useMemo(() => checks.find((m) => m.id === selectedId) ?? checks[0] ?? null, [checks, selectedId])
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
-  const [reply, setReply] = useState<{ key: string; rows: PushMonitorSample[] | null }>({ key: "", rows: null })
+  const [reply, setReply] = useState<{ key: string; rows: PushCheckSample[] | null }>({ key: "", rows: null })
 
   useEffect(() => {
     if (!target) return
     let live = true
-    fetchPushMonitorHistory(target.id, hours).then((rows) => { if (live) setReply({ key, rows }) }).catch(() => { if (live) setReply({ key, rows: null }) })
+    fetchPushCheckHistory(target.id, hours).then((rows) => { if (live) setReply({ key, rows }) }).catch(() => { if (live) setReply({ key, rows: null }) })
     return () => { live = false }
   }, [key, target?.id, hours])
 
@@ -60,9 +60,9 @@ function E2EPanel({ monitors, hours, refreshSeq }: { monitors: PublicPushMonitor
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
           {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
         </Cluster>
-        {monitors.length > 1 && (
+        {checks.length > 1 && (
           <div className="inline-flex flex-wrap rounded-lg bg-muted p-0.5 text-xs">
-            {monitors.map((pm) => (
+            {checks.map((pm) => (
               <button key={pm.id} type="button" onClick={() => setSelectedId(pm.id)}
                 className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</button>
             ))}
@@ -85,20 +85,20 @@ function E2EPanel({ monitors, hours, refreshSeq }: { monitors: PublicPushMonitor
   )
 }
 
-export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDays, memTotal, swapTotal, diskTotal, nodePushMonitors, initialTab }: {
-  nodeId: number; historyDays: number; memTotal: number; swapTotal: number; diskTotal: number; nodePushMonitors: PublicPushMonitor[]; initialTab?: DetailTab
+export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDays, memTotal, swapTotal, diskTotal, nodePushChecks, initialTab }: {
+  nodeId: number; historyDays: number; memTotal: number; swapTotal: number; diskTotal: number; nodePushChecks: PublicPushCheck[]; initialTab?: DetailTab
 }) {
   const ranges = useMemo(() => windows(Math.max(historyDays, 1)), [historyDays])
   const [hours, setHours] = useState(() => (ranges.some((r) => r.hours === 24) ? 24 : ranges[0].hours))
-  const [tab, setTab] = useState<DetailTab>(() => initialTab === "e2e" && nodePushMonitors.length > 0 ? "e2e" : initialTab && initialTab !== "e2e" ? initialTab : "all")
+  const [tab, setTab] = useState<DetailTab>(() => initialTab === "e2e" && nodePushChecks.length > 0 ? "e2e" : initialTab && initialTab !== "e2e" ? initialTab : "all")
   const [reloadTick, setReloadTick] = useState(0), [showExtended, setShowExtended] = useState(true)
   const [syncTs, setSyncTs] = useState<number | null>(null), [zoomRange, setZoomRange] = useState<[number, number] | null>(null), [connectGaps, setConnectGaps] = useState(false)
 
   useEffect(() => {
-    if (initialTab === "e2e" && nodePushMonitors.length > 0) setTab("e2e")
+    if (initialTab === "e2e" && nodePushChecks.length > 0) setTab("e2e")
     else if (initialTab && initialTab !== "e2e") setTab(initialTab)
-  }, [initialTab, nodeId, nodePushMonitors.length])
-  useEffect(() => { if (tab === "e2e" && !nodePushMonitors.length) setTab("all") }, [tab, nodePushMonitors.length])
+  }, [initialTab, nodeId, nodePushChecks.length])
+  useEffect(() => { if (tab === "e2e" && !nodePushChecks.length) setTab("all") }, [tab, nodePushChecks.length])
 
   const seriesKind = tab === "system" ? "metrics" : tab === "ping" ? "ping" : "all"
   const reqKey = `${nodeId}/${hours}/${seriesKind}/${reloadTick}`
@@ -117,7 +117,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
   const loading = tab !== "e2e" && resp.key !== reqKey, data = resp.key === reqKey ? resp.data : null, err = resp.key === reqKey ? resp.err : ""
   const tabItems: { key: DetailTab; label: string }[] = [
     { key: "all", label: "全景视图" }, { key: "system", label: "系统遥测 (4图联动)" }, { key: "ping", label: "三网延迟与丢包" },
-    ...(nodePushMonitors.length ? [{ key: "e2e" as const, label: "端到端响应 (E2E)" }] : []),
+    ...(nodePushChecks.length ? [{ key: "e2e" as const, label: "端到端响应 (E2E)" }] : []),
   ]
   const refresh = () => setReloadTick((n) => n + 1)
 
@@ -141,12 +141,12 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
         </Cluster>
       </Toolbar>
 
-      {tab === "e2e" ? <E2EPanel monitors={nodePushMonitors} hours={hours} refreshSeq={reloadTick} />
+      {tab === "e2e" ? <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
         : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-52 animate-pulse bg-muted/40" />)}</div>
         : err ? <div className="surface py-12 text-center text-sm text-danger">读取历史监控数据失败：{err}<button type="button" onClick={refresh} className="ml-2 underline">重试</button></div>
         : data ? (
           <Stack>
-            {tab === "all" && nodePushMonitors.length > 0 && <E2EPanel monitors={nodePushMonitors} hours={hours} refreshSeq={reloadTick} />}
+            {tab === "all" && nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />}
             {tab !== "ping" && (data.metrics.length > 0 ? (
               <Stack space={3.5}>
                 <ResourceCharts

@@ -170,7 +170,7 @@ pub(super) fn locate_cgroup_dir() -> Option<PathBuf> {
     let text = read_small_str("/proc/self/cgroup", &mut scratch)?;
     for row in text.lines() {
         let Some(subpath) = row.strip_prefix("0::/").map(str::trim) else { continue };
-        if !subpath.is_empty() && !subpath.ends_with("monitor-agent.service") {
+        if !subpath.is_empty() && !subpath.ends_with("rustprobe-agent.service") {
             let dir = base.join(subpath);
             if dir.exists() {
                 return Some(dir);

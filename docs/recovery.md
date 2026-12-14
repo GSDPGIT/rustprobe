@@ -14,22 +14,22 @@
 
 ```bash
 (
-  read -rs -p '备份口令: ' MONITOR_BACKUP_PASSPHRASE
+  read -rs -p '备份口令: ' RUSTPROBE_BACKUP_PASSPHRASE
   printf '\n'
-  export MONITOR_BACKUP_PASSPHRASE
-  monitor-hub --verify-backup /path/to/backup.db.gz.lpbk
+  export RUSTPROBE_BACKUP_PASSPHRASE
+  rustprobe-hub --verify-backup /path/to/backup.db.gz.lpbk
 )
 ```
 
 退出码 0 表示归档通过认证，解包后的数据库通过完整性、架构迁移和加密凭据检查。标准输出是一行 JSON，包含 `format`、`bytes` 和归档 `sha256`。将 SHA-256 与记录的上传回执比较。校验使用临时副本，正常结束后删除工作目录。若进程被强制终止，检查临时目录里的 `.leeprobe-backup-*` 残留，按敏感数据处理。
 
-新版 LPBK2 归档使用备份口令，归档内带有加密的源数据库密钥。旧版 LPBK1 同时需要 `MONITOR_BACKUP_KEY_FILE` 指向原数据库的密钥，使用自定义归档口令时也提供当时的 `MONITOR_BACKUP_PASSPHRASE`。仅用数据库密钥生成的 LPBK1 归档应取消设置备份口令。若旧源服务使用 `MONITOR_SECRET_KEY`，密钥文件须保存该配置实际派生出的 32 字节密钥的十六进制表示。LPBK1 恢复需要为整个密文预留内存。
+新版 LPBK2 归档使用备份口令，归档内带有加密的源数据库密钥。旧版 LPBK1 同时需要 `RUSTPROBE_BACKUP_KEY_FILE` 指向原数据库的密钥，使用自定义归档口令时也提供当时的 `RUSTPROBE_BACKUP_PASSPHRASE`。仅用数据库密钥生成的 LPBK1 归档应取消设置备份口令。若旧源服务使用 `RUSTPROBE_SECRET_KEY`，密钥文件须保存该配置实际派生出的 32 字节密钥的十六进制表示。LPBK1 恢复需要为整个密文预留内存。
 
 ## 演练恢复与切换
 
-1. 在私有目录选一个全新的数据库文件名。准备足够的磁盘空间，目标文件系统需要支持硬链接。同名数据库、密钥、SQLite 日志或链接会让命令退出。用上面的方式提供口令，再运行 `monitor-hub --unseal-backup /path/to/backup.db.gz.lpbk --db /private/rehearsal/restored.db`。
-2. 确认生成 `restored.db` 和 `restored.db.key`，且服务账户有适当权限。旧会话和管理端 Web Push 订阅已清除，演练时重新登录。若运行环境仍设置了源服务的 `MONITOR_SECRET_KEY`，确认它与恢复出的密钥一致，或者先取消该配置以使用配套的 `.key` 文件。
-3. 演练时用不同端口在回环地址启动恢复后的 Hub，隔离入站和外网出站，避免引起生产通知、DDNS 更新或远端备份写入。用 `monitor-hub --healthcheck --listen 127.0.0.1:28081` 检查就绪，随后用管理端核对关键节点、探测、历史记录和账号。记录该对象的备份时间与恢复耗时。
+1. 在私有目录选一个全新的数据库文件名。准备足够的磁盘空间，目标文件系统需要支持硬链接。同名数据库、密钥、SQLite 日志或链接会让命令退出。用上面的方式提供口令，再运行 `rustprobe-hub --unseal-backup /path/to/backup.db.gz.lpbk --db /private/rehearsal/restored.db`。
+2. 确认生成 `restored.db` 和 `restored.db.key`，且服务账户有适当权限。旧会话和管理端 Web Push 订阅已清除，演练时重新登录。若运行环境仍设置了源服务的 `RUSTPROBE_SECRET_KEY`，确认它与恢复出的密钥一致，或者先取消该配置以使用配套的 `.key` 文件。
+3. 演练时用不同端口在回环地址启动恢复后的 Hub，隔离入站和外网出站，避免引起生产通知、DDNS 更新或远端备份写入。用 `rustprobe-hub --healthcheck --listen 127.0.0.1:28081` 检查就绪，随后用管理端核对关键节点、探测、历史记录和账号。记录该对象的备份时间与恢复耗时。
 4. 正式切换前暂停流量并停止原服务。保留原数据库、配套密钥和原服务配置。把服务的数据库参数改为已验证的新路径，保证路径对应的密钥可读。启动后先检查健康状态、管理员重新登录和代表性节点重新连接，再恢复流量和启用对外集成。
 5. 如需回滚，停止新服务并将参数改回原数据库及其配套密钥，使用与原数据库兼容的二进制重新启动。记录切换后的写入是否需要另外保留。
 

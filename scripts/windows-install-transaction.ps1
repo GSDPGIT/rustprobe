@@ -86,7 +86,7 @@ $Fixture = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("lee-probe-install-test
 try {
     $Stage = Join-Path $Fixture "stage"
     [void][IO.Directory]::CreateDirectory($Stage)
-    $BinPath = Join-Path $Fixture "monitor-agent.exe"
+    $BinPath = Join-Path $Fixture "rustprobe-agent.exe"
     $EnvFile = Join-Path $Fixture "agent.env"
     $ReleaseFile = Join-Path $Fixture "agent.release-version"
     $RecoveryDir = Join-Path $Fixture ".agent-recovery"

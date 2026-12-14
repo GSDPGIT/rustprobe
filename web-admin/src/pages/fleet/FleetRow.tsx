@@ -21,7 +21,7 @@ import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/format"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
 
 export interface FleetThresholds { warnAt: number; expiryDays: number; cpuWarn: number; memWarn: number; diskWarn: number; nowSec: number }
-export type FleetRowAction = "monitor" | "ops" | "install" | "edit" | "delete"
+export type FleetRowAction = "inspect" | "ops" | "install" | "edit" | "delete"
 export interface FleetRowHandlers {
   dragHandle: (id: number) => Pick<React.ComponentProps<"button">, "onPointerDown" | "onKeyDown">
   changeRank: (id: number, targetRank: number) => void
@@ -231,7 +231,7 @@ export const FleetRow = memo(function FleetRow(row: FleetRowModel) {
         <div className={`text-xs whitespace-nowrap ${row.expiryTone || "text-muted-foreground"}`}>{row.expiryText}</div>
       </TableCell>
       <TableCell className="text-right whitespace-nowrap">
-        <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("monitor", row.id)} title="实时监控与硬件/容器抽屉" aria-label="实时监控与硬件/容器抽屉"><Activity /></Button>
+        <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("inspect", row.id)} title="实时监控与硬件/容器抽屉" aria-label="实时监控与硬件/容器抽屉"><Activity /></Button>
         {isAdmin && <Button variant="ghost" size="icon" disabled={!row.online} onClick={() => row.handlers.triggerAction("ops", row.id)} title={row.online ? "安全轻运维 (Zero-Trust Ops)" : "节点离线，无法执行实时轻运维"} aria-label="安全轻运维"><Terminal /></Button>}
         {canOp && <RowMuteButton muted={Boolean(row.mutedFor)} open={muteMenu} onOpenChange={setMuteMenu} onPick={(hrs) => row.handlers.applyMute(row.id, hrs)} />}
         {isAdmin && (

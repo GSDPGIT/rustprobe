@@ -186,7 +186,7 @@ fn parse_cli() -> Result<CliOpts> {
             }
             "-h" | "--help" => {
                 println!(
-                    "RustProbe hub {}\n\nUsage: monitor-hub [--listen {DEFAULT_LISTEN}] [--db monitor.db] [--themes themes] [--site https://hub.example.com]\n       monitor-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       monitor-hub --db monitor.db --reset-password\n       monitor-hub --verify-backup ARCHIVE\n       monitor-hub --unseal-backup ARCHIVE --db NEW_DB",
+                    "RustProbe hub {}\n\nUsage: rustprobe-hub [--listen {DEFAULT_LISTEN}] [--db rustprobe.db] [--themes themes] [--site https://hub.example.com]\n       rustprobe-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       rustprobe-hub --db rustprobe.db --reset-password\n       rustprobe-hub --verify-backup ARCHIVE\n       rustprobe-hub --unseal-backup ARCHIVE --db NEW_DB",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -201,7 +201,7 @@ fn parse_cli() -> Result<CliOpts> {
         !matches!(mode, RunMode::UnsealBackup(_)) || db_raw.as_ref().is_some_and(|p| !p.is_empty()),
         "--unseal-backup requires an explicit new --db path"
     );
-    let database = db_raw.unwrap_or_else(|| "monitor.db".to_owned());
+    let database = db_raw.unwrap_or_else(|| "rustprobe.db".to_owned());
     let themes = themes_dir.unwrap_or_else(|| {
         std::path::Path::new(&database).parent().unwrap_or_else(|| std::path::Path::new(".")).join("themes")
     });
@@ -237,8 +237,8 @@ fn main() -> Result<()> {
 }
 
 async fn boot(opts: CliOpts) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("MONITOR_LOG")
-        .unwrap_or_else(|_| "monitor_hub=info,tower_http=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTPROBE_LOG")
+        .unwrap_or_else(|_| "rustprobe_hub=info,tower_http=warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     match opts.mode {

@@ -1,6 +1,6 @@
 //! Native Windows Service Control Manager (`StartServiceCtrlDispatcherW`) integration
-//! so `monitor-agent.exe --service --env-file C:\ProgramData\Monitor\agent.env` runs as
-//! a first-class Windows Service (`LeeProbeAgent`) with graceful stop/shutdown support.
+//! so `rustprobe-agent.exe --service --env-file C:\ProgramData\RustProbe\agent.env` runs as
+//! a first-class Windows Service (`RustProbeAgent`) with graceful stop/shutdown support.
 
 use std::ffi::c_void;
 use std::sync::{atomic::{AtomicIsize, Ordering}, OnceLock};
@@ -40,7 +40,7 @@ where
         work: std::sync::Mutex::new(Some(Box::new(run_fn))),
     });
 
-    let mut svc_name: Vec<u16> = "LeeProbeAgent\0".encode_utf16().collect();
+    let mut svc_name: Vec<u16> = "RustProbeAgent\0".encode_utf16().collect();
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: svc_name.as_mut_ptr(),
@@ -60,7 +60,7 @@ where
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-    let svc_name: Vec<u16> = "LeeProbeAgent\0".encode_utf16().collect();
+    let svc_name: Vec<u16> = "RustProbeAgent\0".encode_utf16().collect();
     let handle = unsafe {
         RegisterServiceCtrlHandlerExW(svc_name.as_ptr(), Some(service_ctrl_handler), std::ptr::null_mut())
     };

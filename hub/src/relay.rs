@@ -170,13 +170,13 @@ async fn serve_installer_sig(app: &Shared, asset_name: &str, payload: &[u8]) -> 
 
 fn asset_for_arch(arch: &str) -> Option<&'static str> {
     Some(match arch {
-        "x86_64" => "monitor-agent-x86_64-unknown-linux-musl",
-        "aarch64" => "monitor-agent-aarch64-unknown-linux-musl",
-        "armv7" => "monitor-agent-armv7-unknown-linux-musleabihf",
-        "darwin-x86_64" => "monitor-agent-x86_64-apple-darwin",
-        "darwin-aarch64" => "monitor-agent-aarch64-apple-darwin",
-        "windows-x86_64" => "monitor-agent-x86_64-pc-windows-msvc.exe",
-        "windows-aarch64" => "monitor-agent-aarch64-pc-windows-msvc.exe",
+        "x86_64" => "rustprobe-agent-x86_64-unknown-linux-musl",
+        "aarch64" => "rustprobe-agent-aarch64-unknown-linux-musl",
+        "armv7" => "rustprobe-agent-armv7-unknown-linux-musleabihf",
+        "darwin-x86_64" => "rustprobe-agent-x86_64-apple-darwin",
+        "darwin-aarch64" => "rustprobe-agent-aarch64-apple-darwin",
+        "windows-x86_64" => "rustprobe-agent-x86_64-pc-windows-msvc.exe",
+        "windows-aarch64" => "rustprobe-agent-aarch64-pc-windows-msvc.exe",
         _ => return None,
     })
 }

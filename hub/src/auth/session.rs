@@ -16,8 +16,8 @@ use tracing::warn;
 use super::totp::{consume_recovery_code, decode_base32, verify_totp_step, TOTP_LAST_STEP, TOTP_SECRET};
 use crate::{api::{answer, fail, json_answer}, db::SessionMeta, App, Shared};
 
-pub const COOKIE: &str = "monitor_session";
-pub(super) const FAILURE_COOKIE: &str = "monitor_login_error";
+pub const COOKIE: &str = "rustprobe_session";
+pub(super) const FAILURE_COOKIE: &str = "rustprobe_login_error";
 const SESSION_LIFETIME_DAYS: i64 = 14;
 const FAIL_LIMIT: u32 = 5;
 const LOCKOUT_SECS: Duration = Duration::from_secs(900);
@@ -436,12 +436,12 @@ pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 pub fn proxy_ip_secret_from_env() -> Option<String> {
-    let val = std::env::var("MONITOR_TRUSTED_PROXY_SECRET").ok()?;
+    let val = std::env::var("RUSTPROBE_TRUSTED_PROXY_SECRET").ok()?;
     if val.is_empty() {
         return None;
     }
     if val.trim().len() < 32 {
-        warn!("MONITOR_TRUSTED_PROXY_SECRET must contain at least 32 bytes; forwarded client IP headers will be ignored");
+        warn!("RUSTPROBE_TRUSTED_PROXY_SECRET must contain at least 32 bytes; forwarded client IP headers will be ignored");
         return None;
     }
     Some(val)
@@ -450,7 +450,7 @@ pub fn proxy_ip_secret_from_env() -> Option<String> {
 fn trusted_proxies() -> &'static [IpAddr] {
     static LIST: OnceLock<Vec<IpAddr>> = OnceLock::new();
     LIST.get_or_init(|| {
-        std::env::var("MONITOR_TRUSTED_PROXY_IPS")
+        std::env::var("RUSTPROBE_TRUSTED_PROXY_IPS")
             .unwrap_or_default()
             .split(',')
             .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))

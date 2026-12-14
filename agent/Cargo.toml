@@ -1,9 +1,9 @@
 [package]
-name = "monitor-agent"
+name = "rustprobe-agent"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Cross-platform monitoring agent for RustProbe"
+description = "Cross-platform telemetry agent for RustProbe"
 repository = "https://github.com/GSDPGIT/rustprobe"
 
 [dependencies]

@@ -21,7 +21,7 @@ it("survives denied access to the storage property, before getItem or setItem", 
   }
 })
 
-it("keeps encounter order, skips unbound monitors and preserves unknown regions", () => {
+it("keeps encounter order, skips unbound checks and preserves unknown regions", () => {
   const values = ["HK", "", "HK", "JP", null] as const
   expect([...bucketBy(values, (key) => key)]).toEqual([
     ["HK", ["HK", "HK"]], ["", [""]], ["JP", ["JP"]],

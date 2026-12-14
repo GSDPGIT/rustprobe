@@ -61,7 +61,7 @@ post_json() {
 auth_cookie() {
 	req=$(jq -nc --arg u "$1" --arg p "$2" '{username:$u,password:$p}')
 	hdrs=$(admin_curl -D - -o /dev/null -H 'content-type: application/json' -d "$req" "${BASE_URL}/api/auth/login") || return 1
-	printf '%s\n' "$hdrs" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(monitor_session=[^;]*\).*/\1/p'
+	printf '%s\n' "$hdrs" | tr -d '\r' | sed -n 's/^[Ss]et-[Cc]ookie: \(rustprobe_session=[^;]*\).*/\1/p'
 }
 
 node_online() {
@@ -90,11 +90,11 @@ NODE_TOKEN=$(admin_curl -H "Cookie: ${ADMIN_COOKIE}" "${BASE_URL}/api/nodes/${NO
 
 mkdir -m 0700 "${TMP_ROOT}/state"
 cat >"${TMP_ROOT}/agent.env" <<EOF
-MONITOR_SERVER=${BASE_URL}
-MONITOR_TOKEN=${NODE_TOKEN}
-MONITOR_INTERVAL=1
-MONITOR_ALLOW_PRIVATE_PING=1
-MONITOR_OPS_STATE_DIR=${TMP_ROOT}/state
+RUSTPROBE_SERVER=${BASE_URL}
+RUSTPROBE_TOKEN=${NODE_TOKEN}
+RUSTPROBE_INTERVAL=1
+RUSTPROBE_ALLOW_PRIVATE_PING=1
+RUSTPROBE_OPS_STATE_DIR=${TMP_ROOT}/state
 EOF
 
 "$AGENT_BIN" --env-file "${TMP_ROOT}/agent.env" >"${TMP_ROOT}/agent.log" 2>&1 &
@@ -144,11 +144,11 @@ curl -fsS "${BASE_URL}/api/status-pages/e2e-status/rss.xml" | grep -q '<rss' || 
 curl -fsS "${BASE_URL}/manifest.webmanifest" | jq -e '.display == "standalone"' >/dev/null || die "manifest invalid"
 curl -fsS "${BASE_URL}/api/webpush/vapid-public-key" | jq -e '(.public_key // "") != ""' >/dev/null || die "vapid key missing"
 
-PUSH_TOK=$(post_json "$ADMIN_COOKIE" "/api/push-monitors" '{"name":"e2e-cron","interval_secs":300,"grace_secs":60}' | jq -r '.token // empty')
-[ -n "$PUSH_TOK" ] || die "push monitor token missing"
+PUSH_TOK=$(post_json "$ADMIN_COOKIE" "/api/push-checks" '{"name":"e2e-cron","interval_secs":300,"grace_secs":60}' | jq -r '.token // empty')
+[ -n "$PUSH_TOK" ] || die "push check token missing"
 curl -fsS "${BASE_URL}/api/push/${PUSH_TOK}?status=ok&ping=42&msg=ok" | jq -e '.ok == true' >/dev/null || die "push check-in failed"
-admin_curl -H "Cookie: ${ADMIN_COOKIE}" "${BASE_URL}/api/admin/gitops/export?format=yaml" | grep -q 'push_monitors:' ||
-	die "gitops export missing push_monitors"
+admin_curl -H "Cookie: ${ADMIN_COOKIE}" "${BASE_URL}/api/admin/gitops/export?format=yaml" | grep -q 'push_checks:' ||
+	die "gitops export missing push_checks"
 
 post_json "$ADMIN_COOKIE" "/api/nodes" '{"name":"e2e-private","group":"e2e-west","public":false}' >/dev/null ||
 	die "create private node failed"

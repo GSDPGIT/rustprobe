@@ -27,8 +27,8 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
-        let enabled = std::env::var("MONITOR_ENABLE_MCP").is_ok_and(|v| v == "1");
-        let token_hash = std::env::var("MONITOR_MCP_TOKEN")
+        let enabled = std::env::var("RUSTPROBE_ENABLE_MCP").is_ok_and(|v| v == "1");
+        let token_hash = std::env::var("RUSTPROBE_MCP_TOKEN")
             .ok()
             .filter(|v| !v.is_empty())
             .map(|token| Sha256::digest(token.as_bytes()).into());
@@ -94,7 +94,7 @@ pub async fn handle(State(app): State<Shared>, headers: HeaderMap, body: Bytes) 
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "rustprobe-hub", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Read-only monitoring data. All tools only query the Hub.",
+                "instructions": "Read-only telemetry data. All tools only query the Hub.",
             })
         }
         "tools/list" => json!({"tools": tools()}),

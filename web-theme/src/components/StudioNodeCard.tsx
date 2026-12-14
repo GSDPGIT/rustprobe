@@ -1,7 +1,7 @@
 import { Cluster, Row, Split, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/memo"
 import { cn } from "@/lib/cn"
-import type { FocusProbeItem, Node, PublicPushMonitor } from "@/lib/api"
+import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/api"
 import type { ProbePlaceholderConfig, TargetCurrency } from "@/lib/config"
 import type { StudioSkinDef } from "@/lib/studioSkins"
 import { CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/Badges"
@@ -111,12 +111,12 @@ function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: {
 
 export const StudioNodeCard = memo(function StudioNodeCard(p: {
   node: Node; skin: StudioSkinDef; showBilling: boolean; showCardRoutes?: boolean; showCardUnlocks?: boolean; showSla?: boolean; slaStripBars?: number
-  targetCurrency: TargetCurrency; focusProbes?: FocusProbeItem[]; pushMonitors?: PublicPushMonitor[]; probeStripBars?: number; pushStripBars?: number
+  targetCurrency: TargetCurrency; focusProbes?: FocusProbeItem[]; pushChecks?: PublicPushCheck[]; probeStripBars?: number; pushStripBars?: number
   probePlaceholder?: ProbePlaceholderConfig; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
   onHoverEnter?: (node: Node, el: HTMLElement, clientY: number) => void
   onHoverLeave?: (nodeId: number, clientX: number, clientY: number, relatedTarget: EventTarget | null) => void
 }) {
-  const { node, skin, showBilling, showCardRoutes = false, showCardUnlocks = false, showSla = true, slaStripBars = 30, targetCurrency, focusProbes, pushMonitors, probeStripBars = 24, pushStripBars = 24, probePlaceholder, onOpen, onShare, onWarmDetail, onHoverEnter, onHoverLeave } = p
+  const { node, skin, showBilling, showCardRoutes = false, showCardUnlocks = false, showSla = true, slaStripBars = 30, targetCurrency, focusProbes, pushChecks, probeStripBars = 24, pushStripBars = 24, probePlaceholder, onOpen, onShare, onWarmDetail, onHoverEnter, onHoverLeave } = p
   const { lang } = useI18n()
   const en = lang.startsWith("en"), ja = lang.startsWith("ja")
   const m = node.metrics
@@ -151,10 +151,10 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const stRgb = node.online ? skin.okRgb : maint ? "56,189,248" : skin.offRgb
   const failLbl = en ? "Fail" : ja ? "失敗率" : "请求失败率"
 
-  const push0 = pushMonitors?.[0], probe0 = !push0 ? focusProbes?.[0] : undefined, probe1 = push0 ? focusProbes?.[0] : focusProbes?.[1]
+  const push0 = pushChecks?.[0], probe0 = !push0 ? focusProbes?.[0] : undefined, probe1 = push0 ? focusProbes?.[0] : focusProbes?.[1]
   const n1 = Math.max(12, Math.min(36, push0 ? pushStripBars : probeStripBars))
   const r1On = Boolean(push0 || probe0)
-  const r1Name = push0?.name || probe0?.name || (en ? "Link Monitor" : ja ? "リンク監視" : "链路监控")
+  const r1Name = push0?.name || probe0?.name || (en ? "Link Health" : ja ? "リンク監視" : "链路监控")
   const r1Ms = push0 ? (push0.last_ping_ms != null ? `${push0.last_ping_ms} ms` : push0.last_status === "ok" ? (en ? "OK" : "正常") : (en ? "Timeout" : ja ? "タイムアウト" : "超时"))
     : probe0 ? (probe0.latest_ms != null && probe0.latest_ms >= 0 ? `${probe0.latest_ms} ms` : (en ? "Offline" : ja ? "オフライン" : "离线")) : "—"
   const r1Loss = push0 ? `${failLbl} ${(push0.fail_rate_1h ?? 0).toFixed(1)}%` : probe0 ? `${failLbl} ${(probe0.fail_rate ?? 0).toFixed(1)}%` : (en ? "No data" : ja ? "データなし" : "无数据")

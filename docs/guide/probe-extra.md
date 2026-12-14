@@ -31,24 +31,24 @@
 
 > **最常见原因（95% 都是这个）**：目标 VPS 是最小化 Debian / Ubuntu 系统镜像，**系统里未预装 `traceroute` 命令行工具**。
 
-Agent 执行三网回程探测时会调用系统的 `traceroute`（UDP 模式，普通非特权 `monitor-agent` 用户即可安全执行，无需 root 权限）。在缺失 `traceroute` 的机器上执行以下一行命令即可秒出结果：
+Agent 执行三网回程探测时会调用系统的 `traceroute`（UDP 模式，普通非特权 `rustprobe-agent` 用户即可安全执行，无需 root 权限）。在缺失 `traceroute` 的机器上执行以下一行命令即可秒出结果：
 
 ### Debian / Ubuntu
 
 ```bash
-apt-get update -qq && apt-get install -y traceroute && systemctl restart monitor-agent
+apt-get update -qq && apt-get install -y traceroute && systemctl restart rustprobe-agent
 ```
 
 ### CentOS / Rocky / AlmaLinux / Fedora
 
 ```bash
-yum install -y traceroute && systemctl restart monitor-agent
+yum install -y traceroute && systemctl restart rustprobe-agent
 ```
 
 ### Alpine Linux
 
 ```bash
-apk add --no-cache traceroute && rc-service monitor-agent restart
+apk add --no-cache traceroute && rc-service rustprobe-agent restart
 ```
 
 执行后等待 **15–30 秒**刷新面板即可看到三网回程路由指纹。
@@ -69,7 +69,7 @@ apk add --no-cache traceroute && rc-service monitor-agent restart
 - 支持协议：IPv4 (`A`)、IPv6 (`AAAA`) 或双栈
 - 触发机制：节点公网 IP 变化后由 Hub 秒级调用 API 自动更新 DNS 解析，无需在节点额外安装 DDNS 客户端。
 
-> 若 Hub 前面挂了反向代理，请确认按 [README 中的 DDNS 安全来源说明](../../README.md#4-安全配置-ddns-地址来源) 配置 `MONITOR_DDNS_PROXY_IPS`。
+> 若 Hub 前面挂了反向代理，请确认按 [README 中的 DDNS 安全来源说明](../../README.md#4-安全配置-ddns-地址来源) 配置 `RUSTPROBE_DDNS_PROXY_IPS`。
 
 ---
 

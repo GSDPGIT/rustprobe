@@ -1,9 +1,9 @@
 [package]
-name = "monitor-hub"
+name = "rustprobe-hub"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lightweight server monitoring hub"
+description = "Lightweight server telemetry hub"
 repository = "https://github.com/GSDPGIT/rustprobe"
 
 [dependencies]

@@ -12,8 +12,8 @@ import {
   buildDemoFocusProbes,
   buildDemoNodeHistory,
   buildDemoPreviewNodes,
-  buildDemoPublicPushMonitors,
-  buildDemoPushMonitorHistory,
+  buildDemoPublicPushChecks,
+  buildDemoPushCheckHistory,
   isDemoShowcaseHost,
 } from "./demoPreviewNodes"
 
@@ -59,12 +59,12 @@ export interface FocusProbeItem {
   interval: number; latest_ms: number | null; fail_rate: number; bars: FocusProbeBar[]
 }
 export type FocusProbesMap = Record<string, FocusProbeItem[]>
-export interface PushMonitorSample { ts: number; ok: boolean; ping_ms: number | null; msg: string }
-export interface PublicPushMonitor {
+export interface PushCheckSample { ts: number; ok: boolean; ping_ms: number | null; msg: string }
+export interface PublicPushCheck {
   id: number; name: string; group_name: string; node_id: number | null; chain: string
   interval_secs: number; grace_secs: number; last_push_at: number; last_status: string
   last_ping_ms: number | null; last_msg: string; stale: boolean; alert_after: number
-  fail_rate_1h: number | null; avg_ms_1h: number | null; p99_ms_1h: number | null; samples: PushMonitorSample[]
+  fail_rate_1h: number | null; avg_ms_1h: number | null; p99_ms_1h: number | null; samples: PushCheckSample[]
 }
 export interface MatrixTask { id: number; name: string; kind: "tcp" | "http" | "icmp"; cert_days: number | null; last_status: number | null; last_jitter?: number | null }
 export interface MatrixCell { latest: number | null; avg: number | null; loss: number; jitter?: number | null }
@@ -276,23 +276,23 @@ export async function fetchFocusProbes(limit = 24): Promise<FocusProbesMap | nul
   }
 }
 
-export async function fetchPublicPushMonitors(): Promise<PublicPushMonitor[] | null> {
+export async function fetchPublicPushChecks(): Promise<PublicPushCheck[] | null> {
   try {
-    const raw = await api<unknown>("/push-monitors/public")
-    const items = unwrapArray<PublicPushMonitor>(raw, "monitors", "items")
-    return !items.length && isDemoShowcaseHost() ? buildDemoPublicPushMonitors() : items
+    const raw = await api<unknown>("/push-checks/public")
+    const items = unwrapArray<PublicPushCheck>(raw, "checks", "items")
+    return !items.length && isDemoShowcaseHost() ? buildDemoPublicPushChecks() : items
   } catch {
-    return isDemoShowcaseHost() ? buildDemoPublicPushMonitors() : null
+    return isDemoShowcaseHost() ? buildDemoPublicPushChecks() : null
   }
 }
 
-export async function fetchPushMonitorHistory(id: number, hours: number): Promise<PushMonitorSample[]> {
+export async function fetchPushCheckHistory(id: number, hours: number): Promise<PushCheckSample[]> {
   try {
-    const raw = await api<unknown>(`/push-monitors/${id}/history?hours=${hours}`)
-    const rows = unwrapArray<PushMonitorSample>(raw, "samples", "history")
-    return !rows.length && isDemoShowcaseHost() ? buildDemoPushMonitorHistory(id, hours) : rows
+    const raw = await api<unknown>(`/push-checks/${id}/history?hours=${hours}`)
+    const rows = unwrapArray<PushCheckSample>(raw, "samples", "history")
+    return !rows.length && isDemoShowcaseHost() ? buildDemoPushCheckHistory(id, hours) : rows
   } catch (err) {
-    if (isDemoShowcaseHost()) return buildDemoPushMonitorHistory(id, hours)
+    if (isDemoShowcaseHost()) return buildDemoPushCheckHistory(id, hours)
     throw err
   }
 }

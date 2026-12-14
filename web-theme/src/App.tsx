@@ -1,7 +1,7 @@
 import { Columns, Row, Split, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
-import { api, bucketBy, fetchFocusProbes, fetchPublicPushMonitors, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushMonitor } from "@/lib/api"
+import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/api"
 import { getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type TargetCurrency, type ThemeConfig, type ViewMode } from "@/lib/config"
 import { CountryFlag } from "@/components/Badges"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
@@ -18,7 +18,7 @@ import { AppHeader, DemoBannerPill, SiteFooter, SystemBanners } from "@/componen
 import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/shell/FleetToolbar"
 
 type DetailTab = "all" | "system" | "ping" | "e2e"
-type DetailProps = { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushMonitors?: PublicPushMonitor[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }
+type DetailProps = { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }
 type ViewsProps = { mode: "compact" | "table" | "matrix"; nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void }
 type MapProps = { nodes: Node[]; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void }
 type ShareProps = { node: Node | null; siteName: string; defaultCurrency: TargetCurrency; onClose: () => void }
@@ -118,7 +118,7 @@ export function App() {
   const [nodeId, navNode] = useDetailRoute()
   const [tab, setTab] = useState<DetailTab>("all")
   const [probes, setProbes] = useState<FocusProbesMap>({})
-  const [pushes, setPushes] = useState<PublicPushMonitor[]>([])
+  const [pushes, setPushes] = useState<PublicPushCheck[]>([])
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [shareNode, setShareNode] = useState<Node | null | undefined>(undefined)
 
@@ -145,7 +145,7 @@ export function App() {
     const pull = () => {
       if (typeof document !== "undefined" && document.hidden) return
       void fetchFocusProbes(stripBars).then((r) => live && r !== null && setProbes(r))
-      void fetchPublicPushMonitors().then((r) => live && r !== null && setPushes(r))
+      void fetchPublicPushChecks().then((r) => live && r !== null && setPushes(r))
     }
     pull()
     const iv = window.setInterval(pull, 60_000)
@@ -201,7 +201,7 @@ export function App() {
 
   const ordered = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [nodes])
   const current = useMemo(() => ordered.find((n) => n.id === nodeId) ?? null, [ordered, nodeId])
-  const siteBrand = !me?.site_name?.trim() || /^(monitor|aurora monitor|lee-probe)$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
+  const siteBrand = !me?.site_name?.trim() || /^(rustprobe|lee-probe)$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
   useEffect(() => { if (!slug) document.title = [current?.name, siteBrand].filter(Boolean).join(" · ") }, [current?.name, siteBrand, slug])
 
   const groups = useMemo(() => groupsOf(ordered), [ordered])
@@ -257,7 +257,7 @@ export function App() {
     return (
       <div className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
         {list.map((n) => (
-          <TelemetryCard key={n.id} node={n} layout={activeLayout} isDark={isDark} showBilling={cfg!.show_billing} showCardRoutes={cfg!.card_show_routes} showCardUnlocks={cfg!.card_show_unlocks} showSla={cfg!.show_sla} slaStyle={cfg!.sla_style} slaStripBars={cfg!.sla_strip_bars} targetCurrency={cfg!.target_currency} focusProbes={probes[String(n.id)]} pushMonitors={pushByNode.get(n.id)} probeStripBars={cfg!.probe_strip_bars} pushStripBars={cfg!.push_strip_bars} probePlaceholder={cfg!} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} onHoverEnter={hoverOn ? hover.onCardEnter : undefined} onHoverLeave={hoverOn ? hover.onCardLeave : undefined} />
+          <TelemetryCard key={n.id} node={n} layout={activeLayout} isDark={isDark} showBilling={cfg!.show_billing} showCardRoutes={cfg!.card_show_routes} showCardUnlocks={cfg!.card_show_unlocks} showSla={cfg!.show_sla} slaStyle={cfg!.sla_style} slaStripBars={cfg!.sla_strip_bars} targetCurrency={cfg!.target_currency} focusProbes={probes[String(n.id)]} pushChecks={pushByNode.get(n.id)} probeStripBars={cfg!.probe_strip_bars} pushStripBars={cfg!.push_strip_bars} probePlaceholder={cfg!} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} onHoverEnter={hoverOn ? hover.onCardEnter : undefined} onHoverLeave={hoverOn ? hover.onCardLeave : undefined} />
         ))}
       </div>
     )
@@ -304,13 +304,13 @@ export function App() {
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => { setMutedInc(incKey); savePref("sessionStorage", "dismissed_incidents", incKey) }} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) { setMutedNotice(cfg.notice); savePref("sessionStorage", "dismissed_notice", cfg.notice) } }} />
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><div className="surface h-20 animate-pulse bg-muted/40" /><div className="surface h-80 animate-pulse bg-muted/40" /></Stack>
-              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushMonitors={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><div className="surface h-24 animate-pulse bg-muted/40" /><div className="grid gap-4 lg:grid-cols-2"><div className="surface h-52 animate-pulse bg-muted/40" /><div className="surface h-52 animate-pulse bg-muted/40" /></div></Stack>)
+              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><div className="surface h-24 animate-pulse bg-muted/40" /><div className="grid gap-4 lg:grid-cols-2"><div className="surface h-52 animate-pulse bg-muted/40" /><div className="surface h-52 animate-pulse bg-muted/40" /></div></Stack>)
               : <div className="surface py-16 text-center text-sm text-muted-foreground">节点不存在或未公开显示。<button type="button" onClick={() => openNode(null)} className="ml-2 text-brand underline">返回节点列表</button></div>
           ) : !nodes || !cfg ? (
             <Columns gap={3.5} className="lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-64 animate-pulse bg-muted/40" />)}</Columns>
           ) : (
             <>
-              <LinkHealthStrip monitors={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
+              <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
               <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={(m) => { setGrpMode(m); savePref("localStorage", "lp_group_mode", m) }} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={q} onQueryChange={setQ} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
               {!ordered.length ? <div className="surface py-16 text-center text-sm text-muted-foreground">{t("noNodes")}</div>

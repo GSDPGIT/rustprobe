@@ -160,9 +160,9 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         type: "table",
         headers: ["路径 / 项", "默认位置", "说明"],
         rows: [
-          ["主程序二进制", "/opt/monitor/monitor-hub", "systemd 服务启动入口"],
-          ["SQLite 数据库", "/opt/monitor/data/monitor.db", "包含节点、监控与压缩时序块"],
-          ["信封加密密钥", "/opt/monitor/data/monitor.db.key", "ChaCha20-Poly1305 密钥，迁移时必须连同 DB 一起备份"],
+          ["主程序二进制", "/opt/rustprobe/rustprobe-hub", "systemd 服务启动入口"],
+          ["SQLite 数据库", "/opt/rustprobe/data/rustprobe.db", "包含节点、监控与压缩时序块"],
+          ["信封加密密钥", "/opt/rustprobe/data/rustprobe.db.key", "ChaCha20-Poly1305 密钥，迁移时必须连同 DB 一起备份"],
           ["默认监听地址", "127.0.0.1:28080", "仅本地回环监听，通过反代对外提供 HTTPS"],
         ],
       },
@@ -184,7 +184,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         type: "code",
         title: "systemd 升级 / 回滚 / 验收命令",
         lang: "bash",
-        code: `# 升级到指定签名版本（复用已有配置并自动建检查点）\nsudo sh ./install-hub.sh --version v0.1.0 --yes\n\n# 如需回滚到升级前的检查点（含数据库）\nsudo sh ./install-hub.sh --rollback --yes\n\n# 验收服务状态与健康检查（正常返回 204）\nsystemctl is-active monitor-hub\n/opt/monitor/monitor-hub --version\ncurl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:28080/healthz`,
+        code: `# 升级到指定签名版本（复用已有配置并自动建检查点）\nsudo sh ./install-hub.sh --version v0.1.0 --yes\n\n# 如需回滚到升级前的检查点（含数据库）\nsudo sh ./install-hub.sh --rollback --yes\n\n# 验收服务状态与健康检查（正常返回 204）\nsystemctl is-active rustprobe-hub\n/opt/rustprobe/rustprobe-hub --version\ncurl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:28080/healthz`,
       },
       {
         type: "callout",
@@ -286,13 +286,13 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         type: "code",
         title: "Debian / Ubuntu 一行补装并立刻触发首报",
         lang: "bash",
-        code: `apt-get update -qq && apt-get install -y traceroute && systemctl restart monitor-agent`,
+        code: `apt-get update -qq && apt-get install -y traceroute && systemctl restart rustprobe-agent`,
       },
       {
         type: "code",
         title: "CentOS / Rocky / AlmaLinux 或 Alpine",
         lang: "bash",
-        code: `# CentOS / Rocky / AlmaLinux\nyum install -y traceroute && systemctl restart monitor-agent\n\n# Alpine Linux\napk add --no-cache traceroute && rc-service monitor-agent restart`,
+        code: `# CentOS / Rocky / AlmaLinux\nyum install -y traceroute && systemctl restart rustprobe-agent\n\n# Alpine Linux\napk add --no-cache traceroute && rc-service rustprobe-agent restart`,
       },
       {
         type: "heading",
@@ -314,7 +314,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     ],
   },
   {
-    id: "network-monitors",
+    id: "network-checks",
     group: "核心配置",
     title: "04. 网络监控：三网延迟矩阵、顶部关键链路与卡片专属监控",
     shortTitle: "04. 顶栏与卡片监控",
@@ -488,9 +488,9 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       },
       {
         type: "code",
-        title: "本地校验与解封 .lpb 加密备份（同时还原 monitor.db 与 .key）",
+        title: "本地校验与解封 .lpb 加密备份（同时还原 rustprobe.db 与 .key）",
         lang: "bash",
-        code: `export MONITOR_BACKUP_PASSPHRASE='你的备份口令'\n\n# 校验归档完整性\n/opt/monitor/monitor-hub --verify-backup backup.lpb\n\n# 解封恢复到新路径\n/opt/monitor/monitor-hub --unseal-backup backup.lpb --db /opt/monitor/data/monitor-restored.db`,
+        code: `export RUSTPROBE_BACKUP_PASSPHRASE='你的备份口令'\n\n# 校验归档完整性\n/opt/rustprobe/rustprobe-hub --verify-backup backup.lpb\n\n# 解封恢复到新路径\n/opt/rustprobe/rustprobe-hub --unseal-backup backup.lpb --db /opt/rustprobe/data/rustprobe-restored.db`,
       },
     ],
   },
@@ -508,7 +508,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         items: [
           {
             title: "Q1：开了三网回程路由，为什么还是显示「暂无回程路由数据」？",
-            detail: "首先确认已在「节点 → 编辑 → 安全审计、宿主机深采与原生 DDNS」勾选了三网回程路由；若已勾选，95% 是该 VPS 精简系统未安装 traceroute。在目标机运行 apt-get update -qq && apt-get install -y traceroute && systemctl restart monitor-agent，等 15–30 秒即可恢复。",
+            detail: "首先确认已在「节点 → 编辑 → 安全审计、宿主机深采与原生 DDNS」勾选了三网回程路由；若已勾选，95% 是该 VPS 精简系统未安装 traceroute。在目标机运行 apt-get update -qq && apt-get install -y traceroute && systemctl restart rustprobe-agent，等 15–30 秒即可恢复。",
             action: { label: "查看补装命令", path: "/admin/guide#probe-extra" },
           },
           {
@@ -529,8 +529,8 @@ export const GUIDE_SECTIONS: GuideSection[] = [
             detail: "确保定时周期 ≤ 监控周期（如都是 60 秒）并保留 60 秒宽限期；脚本里给每个 curl/测速加 6–10 秒超时并用后台并行 (& + wait) + flock 防重入，避免单条超时拖慢整轮上报。",
           },
           {
-            title: "Q6：迁移主控时只拷贝了 monitor.db，为什么所有令牌都失效了？",
-            detail: "敏感令牌使用 ChaCha20-Poly1305 独立信封加密，密钥存放在 /opt/monitor/data/monitor.db.key。迁移或备份时必须同时保留 monitor.db 与 monitor.db.key（或直接使用后台加密备份归档）。",
+            title: "Q6：迁移主控时只拷贝了 rustprobe.db，为什么所有令牌都失效了？",
+            detail: "敏感令牌使用 ChaCha20-Poly1305 独立信封加密，密钥存放在 /opt/rustprobe/data/rustprobe.db.key。迁移或备份时必须同时保留 rustprobe.db 与 rustprobe.db.key（或直接使用后台加密备份归档）。",
           },
         ],
       },

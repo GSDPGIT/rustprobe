@@ -1023,7 +1023,7 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("monitor-homelab-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("rustprobe-homelab-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)

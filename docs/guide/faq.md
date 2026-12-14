@@ -9,7 +9,7 @@
 1. **确认后台已开启开关**：进入 `后台 → 节点 → 编辑该节点 → 展开「安全审计、宿主机深采与原生 DDNS」`，勾选 **三网回程路由** 并保存。
 2. **确认目标 VPS 装了 `traceroute`**：很多精简版 Debian / Ubuntu 镜像默认未装 `traceroute`。登录该 VPS 执行：
    ```bash
-   apt-get update -qq && apt-get install -y traceroute && systemctl restart monitor-agent
+   apt-get update -qq && apt-get install -y traceroute && systemctl restart rustprobe-agent
    ```
    等待 15–30 秒刷新面板即可看到三网回程结果。
 
@@ -55,16 +55,16 @@
 登录运行 Hub 的服务器，停止服务或直接查看服务日志/使用 CLI 重置（具体以当前版本 `--help` 为准）：
 
 ```bash
-/opt/monitor/monitor-hub --help
+/opt/rustprobe/rustprobe-hub --help
 ```
 
 日常建议在 `后台 → 安全` 绑定 Passkey 或开启加密异地备份。
 
 ---
 
-## Q7：重装或迁移主控时，为什么要同时保留 `monitor.db` 和 `monitor.db.key`？
+## Q7：重装或迁移主控时，为什么要同时保留 `rustprobe.db` 和 `rustprobe.db.key`？
 
-RustProbe 对数据库里的所有敏感凭据（节点令牌、推送监控令牌、通知密钥、DDNS 密钥）采用独立的 `ChaCha20-Poly1305` 信封加密，密钥存放在 `monitor.db.key`。如果只拷走了 `monitor.db` 丢了 `.key`，已保存的令牌将无法解密。使用后台内置的加密备份功能会自动把两者打包在一起。
+RustProbe 对数据库里的所有敏感凭据（节点令牌、推送监控令牌、通知密钥、DDNS 密钥）采用独立的 `ChaCha20-Poly1305` 信封加密，密钥存放在 `rustprobe.db.key`。如果只拷走了 `rustprobe.db` 丢了 `.key`，已保存的令牌将无法解密。使用后台内置的加密备份功能会自动把两者打包在一起。
 
 ---
 

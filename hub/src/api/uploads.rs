@@ -217,7 +217,7 @@ pub async fn db_backup(Admin(app): Admin) -> Response {
                 (header::CACHE_CONTROL, "no-store".to_owned()),
                 (
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"monitor-{stamp}.db\""),
+                    format!("attachment; filename=\"rustprobe-{stamp}.db\""),
                 ),
             ],
             Body::from_stream(tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file))),

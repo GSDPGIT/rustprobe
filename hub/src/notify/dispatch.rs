@@ -293,7 +293,7 @@ pub fn send(app: &App, mut note: Note) {
     }
 }
 
-pub(crate) fn push_transition(app: &App, mon: &crate::db::PushMonitorRow) {
+pub(crate) fn push_transition(app: &App, mon: &crate::db::PushCheckRow) {
     if !mon.notify || app.db.get("notify_push").as_deref() == Some("off") {
         return;
     }

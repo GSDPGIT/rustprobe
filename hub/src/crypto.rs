@@ -3,7 +3,7 @@
 //! settings).
 //!
 //! Master key resolution order:
-//! 1. `MONITOR_SECRET_KEY` environment variable (SHA-256 hashed to 32 bytes);
+//! 1. `RUSTPROBE_SECRET_KEY` environment variable (SHA-256 hashed to 32 bytes);
 //! 2. `<db_path>.key` beside the SQLite file (64-char hex of 32 random bytes,
 //!    created automatically with `0600` permissions on Unix);
 //! 3. Ephemeral 32 random bytes for `:memory:` databases.
@@ -37,7 +37,7 @@ impl Keyring {
     }
 
     pub fn load_or_create(db_path: &str, ensure_new_key_safe: impl FnOnce() -> Result<()>) -> Result<Self> {
-        if let Ok(env_secret) = std::env::var("MONITOR_SECRET_KEY") {
+        if let Ok(env_secret) = std::env::var("RUSTPROBE_SECRET_KEY") {
             let trimmed = env_secret.trim();
             if !trimmed.is_empty() {
                 let raw: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
@@ -72,7 +72,7 @@ impl Keyring {
     /// without the prefix are returned unchanged for seamless migration.
     pub fn open(&self, stored: &str) -> String {
         self.open_checked(stored).unwrap_or_else(|error| {
-            warn!("{error}; check MONITOR_SECRET_KEY or the .key file");
+            warn!("{error}; check RUSTPROBE_SECRET_KEY or the .key file");
             String::new()
         })
     }
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn key_file_is_persisted_beside_database_and_reused_across_reopens() {
         let dir = crate::TempDir::new("keyring");
-        let db_path = dir.0.join("monitor.db").to_string_lossy().into_owned();
+        let db_path = dir.0.join("rustprobe.db").to_string_lossy().into_owned();
         let k1 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
         let ct = k1.seal("persisted-secret").unwrap();
         assert!(std::path::Path::new(&format!("{db_path}.key")).is_file());

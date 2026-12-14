@@ -3,7 +3,7 @@
 //! Security model:
 //! - The Hub NEVER holds the admin's Ed25519 private key.
 //! - Each Agent verifies every incoming `OpsExecParams` directly against its
-//!   locally pinned 32-byte `MONITOR_ADMIN_PUBKEY` (`--admin-pubkey`), enforcing
+//!   locally pinned 32-byte `RUSTPROBE_ADMIN_PUBKEY` (`--admin-pubkey`), enforcing
 //!   that the request is bound to this node and deployment. A local journal
 //!   records an operation before executing it and answers retries by request ID.
 //! - The agent can inspect processes or restart a resource on its local allowlist.
@@ -287,7 +287,7 @@ impl OpsVerifier {
         let Some(pubkey) = self.pinned_pubkey else {
             return Err(OpsResult::err(
                 untrusted_req_id,
-                "该节点未配置管理员公钥 (--admin-pubkey / MONITOR_ADMIN_PUBKEY)，零信任运维默认关闭",
+                "该节点未配置管理员公钥 (--admin-pubkey / RUSTPROBE_ADMIN_PUBKEY)，零信任运维默认关闭",
             ));
         };
 
@@ -296,7 +296,7 @@ impl OpsVerifier {
                 if caller_pub != pubkey {
                     return Err(OpsResult::err(
                         untrusted_req_id,
-                        "浏览器签名公钥与该节点锁定的 MONITOR_ADMIN_PUBKEY 不匹配",
+                        "浏览器签名公钥与该节点锁定的 RUSTPROBE_ADMIN_PUBKEY 不匹配",
                     ));
                 }
             }
@@ -591,19 +591,19 @@ async fn execute_ops(
 
 fn current_agent_target() -> Option<(&'static str, &'static str)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Some(("x86_64", "monitor-agent-x86_64-unknown-linux-musl"));
+    return Some(("x86_64", "rustprobe-agent-x86_64-unknown-linux-musl"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return Some(("aarch64", "monitor-agent-aarch64-unknown-linux-musl"));
+    return Some(("aarch64", "rustprobe-agent-aarch64-unknown-linux-musl"));
     #[cfg(all(target_os = "linux", target_arch = "arm"))]
-    return Some(("armv7", "monitor-agent-armv7-unknown-linux-musleabihf"));
+    return Some(("armv7", "rustprobe-agent-armv7-unknown-linux-musleabihf"));
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return Some(("darwin-x86_64", "monitor-agent-x86_64-apple-darwin"));
+    return Some(("darwin-x86_64", "rustprobe-agent-x86_64-apple-darwin"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Some(("darwin-aarch64", "monitor-agent-aarch64-apple-darwin"));
+    return Some(("darwin-aarch64", "rustprobe-agent-aarch64-apple-darwin"));
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return Some(("windows-x86_64", "monitor-agent-x86_64-pc-windows-msvc.exe"));
+    return Some(("windows-x86_64", "rustprobe-agent-x86_64-pc-windows-msvc.exe"));
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    return Some(("windows-aarch64", "monitor-agent-aarch64-pc-windows-msvc.exe"));
+    return Some(("windows-aarch64", "rustprobe-agent-aarch64-pc-windows-msvc.exe"));
     #[allow(unreachable_code)]
     None
 }
@@ -728,7 +728,7 @@ async fn fetch_hub_agent_release(
     };
     let base_prefix = ctx.base_path.trim_end_matches('/');
     let req = format!(
-        "GET {base_prefix}/agent/{route_arch} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: monitor-agent/{}\r\nConnection: close\r\n\r\n",
+        "GET {base_prefix}/agent/{route_arch} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: rustprobe-agent/{}\r\nConnection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
     let max_total = MAX_AGENT_BINARY + 32 * 1024;
@@ -1235,7 +1235,7 @@ impl From<&str> for RestartFailure {
 async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Result<String, RestartFailure> {
     let trimmed = raw_target.trim();
     if !allowlist.iter().any(|allowed| allowed == trimmed) {
-        return Err("Restart target is not in the node's MONITOR_OPS_RESTART_ALLOWLIST".into());
+        return Err("Restart target is not in the node's RUSTPROBE_OPS_RESTART_ALLOWLIST".into());
     }
     let (kind, name) = trimmed
         .split_once(':')
@@ -1252,8 +1252,8 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
             #[cfg(target_os = "linux")]
             {
                 let unit = if name.ends_with(".service") { name.to_owned() } else { format!("{name}.service") };
-                if unit == "monitor-agent.service" {
-                    return Err("The monitoring Agent cannot restart its own service through this connection".into());
+                if unit == "rustprobe-agent.service" {
+                    return Err("The RustProbe Agent cannot restart its own service through this connection".into());
                 }
                 let out = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -1285,8 +1285,8 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
         "win_svc" => {
             #[cfg(windows)]
             {
-                if name.eq_ignore_ascii_case("LeeProbeAgent") {
-                    return Err("The monitoring Agent cannot restart its own service through this connection".into());
+                if name.eq_ignore_ascii_case("RustProbeAgent") {
+                    return Err("The RustProbe Agent cannot restart its own service through this connection".into());
                 }
                 let service = name.to_owned();
                 tokio::task::spawn_blocking(move || crate::service_win::restart(&service))
@@ -1350,7 +1350,7 @@ mod tests {
         let rng = SystemRandom::new();
         let mut random_name = [0u8; 16];
         rng.fill(&mut random_name).unwrap();
-        let dir = std::env::temp_dir().join(format!("monitor-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
+        let dir = std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
         fs::create_dir(&dir).unwrap();
         let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
@@ -1476,8 +1476,8 @@ mod tests {
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
 
-        let binary = b"\x7fELFfake-monitor-agent-binary";
-        let asset = "monitor-agent-x86_64-unknown-linux-musl";
+        let binary = b"\x7fELFfake-rustprobe-agent-binary";
+        let asset = "rustprobe-agent-x86_64-unknown-linux-musl";
         let manifest = format!("v9.9.9\n{}  {asset}\n", sha256_hex(binary));
         let bin_sig = kp.sign(binary);
         let man_sig = kp.sign(manifest.as_bytes());
@@ -1501,7 +1501,7 @@ mod tests {
             bin_sig.as_ref(),
             manifest.as_bytes(),
             man_sig.as_ref(),
-            "monitor-agent-aarch64-unknown-linux-musl",
+            "rustprobe-agent-aarch64-unknown-linux-musl",
         )
         .is_err());
         assert!(verify_signed_release(

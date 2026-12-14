@@ -55,7 +55,7 @@ pub(crate) fn is_release_fresh(cached: &crate::Releases, now_ts: i64) -> bool {
 async fn query_latest_release(app: &App, slug: &str) -> reqwest::Result<GhRelease> {
     app.http
         .get(format!("https://api.github.com/repos/{slug}/releases/latest"))
-        .header(header::USER_AGENT, "monitor-hub")
+        .header(header::USER_AGENT, "rustprobe-hub")
         .send()
         .await?
         .error_for_status()?

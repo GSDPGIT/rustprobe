@@ -43,13 +43,13 @@
 - **验证与灾难恢复命令**：
 
 ```bash
-export MONITOR_BACKUP_PASSPHRASE='你的备份口令'
+export RUSTPROBE_BACKUP_PASSPHRASE='你的备份口令'
 
 # 1. 校验备份归档完整性与 SHA-256
-/opt/monitor/monitor-hub --verify-backup backup-2026-xx-xx.lpb
+/opt/rustprobe/rustprobe-hub --verify-backup backup-2026-xx-xx.lpb
 
 # 2. 解密还原到新路径（同时自动还原配套 .key）
-/opt/monitor/monitor-hub --unseal-backup backup-2026-xx-xx.lpb --db /opt/monitor/data/monitor-restored.db
+/opt/rustprobe/rustprobe-hub --unseal-backup backup-2026-xx-xx.lpb --db /opt/rustprobe/data/rustprobe-restored.db
 ```
 
 完整切换与演练步骤见 [异地备份和恢复手册](../recovery.md)。

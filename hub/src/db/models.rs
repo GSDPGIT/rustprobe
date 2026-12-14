@@ -406,7 +406,7 @@ pub struct DomainWatchCheckResult {
 }
 
 #[derive(Serialize, Debug, Clone)]
-pub struct PushMonitorRow {
+pub struct PushCheckRow {
     pub id: i64, pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")] pub token: String,
     #[serde(skip_serializing_if = "String::is_empty")] pub push_url: String,
@@ -417,7 +417,7 @@ pub struct PushMonitorRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct PushMonitorInput {
+pub struct PushCheckInput {
     pub name: String,
     #[serde(default)]
     pub group_name: String,
@@ -436,7 +436,7 @@ pub struct PushMonitorInput {
     pub alert_after: i64,
 }
 
-impl Default for PushMonitorInput {
+impl Default for PushCheckInput {
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -452,7 +452,7 @@ impl Default for PushMonitorInput {
     }
 }
 
-impl PushMonitorInput {
+impl PushCheckInput {
     pub(crate) fn bounded(mut self) -> Self {
         self.interval_secs = self.interval_secs.clamp(15, 30 * 86_400);
         self.grace_secs = self.grace_secs.clamp(5, 86_400);
@@ -573,12 +573,12 @@ pub(super) fn map_domain_watch_row(row: &Row<'_>) -> rusqlite::Result<DomainWatc
     })
 }
 
-pub(super) fn map_push_monitor_row(row: &Row<'_>, keyring: &Keyring, reveal_token: bool) -> rusqlite::Result<PushMonitorRow> {
+pub(super) fn map_push_check_row(row: &Row<'_>, keyring: &Keyring, reveal_token: bool) -> rusqlite::Result<PushCheckRow> {
     let mut r = StrictCursor(row, 0);
     let (id, name, sealed) = (r.next()?, r.next()?, r.next::<String>()?);
     let token = if reveal_token { keyring.open(&sealed) } else { String::new() };
     let push_url = if token.is_empty() { String::new() } else { format!("/api/push/{token}") };
-    Ok(PushMonitorRow {
+    Ok(PushCheckRow {
         id, name, token, push_url,
         group_name: r.next()?, interval_secs: r.next()?, grace_secs: r.next()?,
         last_push_at: r.next()?, last_status: r.next()?, last_ping_ms: r.next()?,

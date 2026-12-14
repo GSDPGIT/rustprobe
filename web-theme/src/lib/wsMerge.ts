@@ -39,7 +39,7 @@ export type NodeData = Node
 
 export type Incident = {
   id: number; title: string
-  status: "investigating" | "identified" | "monitoring" | "resolved" | "maintenance" | string
+  status: "investigating" | "identified" | "watching" | "resolved" | "maintenance" | string
   severity?: "minor" | "major" | "critical" | "maintenance" | "info" | string
   message?: string; body?: string; summary?: string
   created_at: number | string; updated_at?: number | string | null; resolved_at?: number | string | null; active?: boolean

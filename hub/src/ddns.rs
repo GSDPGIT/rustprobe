@@ -42,7 +42,7 @@ pub fn trusted_observed_address(peer: IpAddr, headers: &axum::http::HeaderMap) -
 
     static TRUSTED: OnceLock<Vec<IpAddr>> = OnceLock::new();
     let trusted = TRUSTED.get_or_init(|| {
-        std::env::var("MONITOR_DDNS_PROXY_IPS")
+        std::env::var("RUSTPROBE_DDNS_PROXY_IPS")
             .unwrap_or_default()
             .split(',')
             .filter_map(|address| address.trim().parse::<IpAddr>().ok())
@@ -68,7 +68,7 @@ pub fn trusted_observed_address(peer: IpAddr, headers: &axum::http::HeaderMap) -
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
                     peer = %peer,
-                    "DDNS ignored peer IP behind untrusted proxy headers; configure MONITOR_DDNS_PROXY_IPS to trust your reverse proxy"
+                    "DDNS ignored peer IP behind untrusted proxy headers; configure RUSTPROBE_DDNS_PROXY_IPS to trust your reverse proxy"
                 );
             }
             return None;

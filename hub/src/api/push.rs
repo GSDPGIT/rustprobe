@@ -1,4 +1,4 @@
-//! Passive heartbeat push monitors CRUD, public summaries, history, and check-in endpoint.
+//! Passive heartbeat push checks CRUD, public summaries, history, and check-in endpoint.
 
 use axum::{
     extract::{Path, Query, State},
@@ -12,10 +12,10 @@ use serde_json::json;
 
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser, HISTORY_GATE};
-use crate::db::PushMonitorInput;
+use crate::db::PushCheckInput;
 use crate::Shared;
 
-fn validate_push_monitor(raw: PushMonitorInput) -> Result<PushMonitorInput, Response> {
+fn validate_push_check(raw: PushCheckInput) -> Result<PushCheckInput, Response> {
     let name = raw.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err(bad("监控名称不能为空，最多 80 个字，不能含控制字符"));
@@ -31,7 +31,7 @@ fn validate_push_monitor(raw: PushMonitorInput) -> Result<PushMonitorInput, Resp
     if raw.node_id.is_some_and(|id| id <= 0) {
         return Err(bad("关联节点 ID 无效"));
     }
-    Ok(PushMonitorInput { name, group_name, chain, ..raw }.bounded())
+    Ok(PushCheckInput { name, group_name, chain, ..raw }.bounded())
 }
 
 #[derive(Deserialize, Default)]
@@ -54,26 +54,26 @@ fn default_history_hours() -> i64 {
     24
 }
 
-pub async fn list_push_monitors(viewer: ViewerUser, State(app): State<Shared>) -> Response {
+pub async fn list_push_checks(viewer: ViewerUser, State(app): State<Shared>) -> Response {
     let reveal_tokens = viewer.0.role == "admin";
-    match app.db.push_monitors(reveal_tokens) {
+    match app.db.push_checks(reveal_tokens) {
         Ok(mut rows) => {
             rows.retain(|row| viewer.0.allows_group(&row.group_name));
-            Json(json!({ "monitors": rows })).into_response()
+            Json(json!({ "checks": rows })).into_response()
         }
         Err(err) => fail(err),
     }
 }
 
-pub async fn save_push_monitor(
+pub async fn save_push_check(
     Admin(app): Admin,
     target: Option<Path<i64>>,
-    body: super::BodyResult<PushMonitorInput>,
+    body: super::BodyResult<PushCheckInput>,
 ) -> Response {
     let Ok(Json(raw)) = body else {
         return bad("被动心跳监控参数格式不对");
     };
-    let input = match validate_push_monitor(raw) {
+    let input = match validate_push_check(raw) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -85,9 +85,9 @@ pub async fn save_push_monitor(
         }
     }
     if let Some(Path(id)) = target {
-        return super::updated(app.db.update_push_monitor(id, &input), id, "被动心跳监控不存在");
+        return super::updated(app.db.update_push_check(id, &input), id, "被动心跳监控不存在");
     }
-    match app.db.create_push_monitor(&input) {
+    match app.db.create_push_check(&input) {
         Ok((id, token)) => Json(json!({
             "ok": true,
             "id": id,
@@ -99,11 +99,11 @@ pub async fn save_push_monitor(
     }
 }
 
-pub async fn delete_push_monitor(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    crate::api::changed(app.db.delete_push_monitor(id), Some("被动心跳监控不存在"))
+pub async fn delete_push_check(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    crate::api::changed(app.db.delete_push_check(id), Some("被动心跳监控不存在"))
 }
 
-pub async fn public_push_monitors(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn public_push_checks(State(app): State<Shared>, headers: HeaderMap) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
@@ -115,14 +115,14 @@ pub async fn public_push_monitors(State(app): State<Shared>, headers: HeaderMap)
     let now_ts = Utc::now().timestamp();
     let job = tokio::task::spawn_blocking(move || {
         let scope = viewer.as_ref().map(|viewer| &viewer.0).filter(|meta| meta.role != "admin");
-        app.db.public_push_monitors(now_ts, authed, scope)
+        app.db.public_push_checks(now_ts, authed, scope)
     })
     .await;
-    let resp = reply::field("monitors", job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r));
+    let resp = reply::field("checks", job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r));
     if authed { resp } else { with_public_cors(resp) }
 }
 
-pub async fn push_monitor_history(
+pub async fn push_check_history(
     State(app): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<i64>,
@@ -142,7 +142,7 @@ pub async fn push_monitor_history(
         let allow_private = match &viewer {
             Some(ViewerUser(meta)) if meta.role == "admin" => true,
             Some(ViewerUser(meta)) => {
-                let Some(mon) = app.db.push_monitor(id, false)? else {
+                let Some(mon) = app.db.push_check(id, false)? else {
                     return anyhow::Ok(None);
                 };
                 if !meta.allows_group(&mon.group_name) {
@@ -152,7 +152,7 @@ pub async fn push_monitor_history(
             }
             None => false,
         };
-        app.db.push_monitor_history(id, hours, now_ts, allow_private)
+        app.db.push_check_history(id, hours, now_ts, allow_private)
     })
     .await;
     let resp = match job.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r) {

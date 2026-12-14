@@ -1,6 +1,6 @@
 import { Row, Split, Stack } from "@/components/Layout"
 import { useState } from "preact/hooks"
-import type { FocusProbeItem, PublicPushMonitor } from "@/lib/api"
+import type { FocusProbeItem, PublicPushCheck } from "@/lib/api"
 import type { PlaceholderColor, ProbePlaceholderConfig } from "@/lib/config"
 import { cn } from "@/lib/cn"
 import { useI18n } from "@/lib/i18n"
@@ -311,20 +311,20 @@ function PlaceholderProbeStrip({
 
 /**
  * Home card focus probe micro-bar strip (Item 1) + uniform placeholder strip ("假卡片").
- * Renders bound E2E push monitors first, then pinned ping probes, using a unified
+ * Renders bound E2E push checks first, then pinned ping probes, using a unified
  * customizable bar slot count (12–60, default 24) capped at 2 compact strips.
- * When a node has neither pushMonitors nor focusProbes and `placeholder.probe_placeholder_enabled`
+ * When a node has neither pushChecks nor focusProbes and `placeholder.probe_placeholder_enabled`
  * is true, renders a clean uniform placeholder bar strip without failure tooltips.
  */
 export function FocusProbeStrip({
-  pushMonitors,
+  pushChecks,
   focusProbes,
   slots = 24,
   pushSlots,
   placeholder,
   className,
 }: {
-  pushMonitors?: PublicPushMonitor[]
+  pushChecks?: PublicPushCheck[]
   focusProbes?: FocusProbeItem[]
   slots?: number
   pushSlots?: number
@@ -340,8 +340,8 @@ export function FocusProbeStrip({
   )
   const strips: NormalizedStrip[] = []
 
-  if (pushMonitors && pushMonitors.length > 0) {
-    for (const pm of pushMonitors) {
+  if (pushChecks && pushChecks.length > 0) {
+    for (const pm of pushChecks) {
       if (strips.length >= 2) break
       const samples = Array.isArray(pm.samples) ? pm.samples : []
       const failCount = samples.filter((s) => !s.ok).length

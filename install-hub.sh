@@ -7,14 +7,14 @@ trap 'exit 1' HUP INT TERM
 
 REPO="${RUSTPROBE_REPO:-${LEE_PROBE_REPO:-GSDPGIT/rustprobe}}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
-SVC_NAME="monitor-hub"
-UNIT_PATH="/etc/systemd/system/monitor-hub.service"
-HUB_ROOT="/opt/monitor"
-HUB_BIN="$HUB_ROOT/monitor-hub"
+SVC_NAME="rustprobe-hub"
+UNIT_PATH="/etc/systemd/system/rustprobe-hub.service"
+HUB_ROOT="/opt/rustprobe"
+HUB_BIN="$HUB_ROOT/rustprobe-hub"
 VER_RECORD="$HUB_ROOT/hub.release-version"
 ROLLBACK_DIR="$HUB_ROOT/.hub-rollback"
 DATA_DIR="$HUB_ROOT/data"
-SVC_USER="monitor"
+SVC_USER="rustprobe"
 
 OPT_VERSION="" OPT_BUNDLE="" OPT_PORT="28080" OPT_PORT_SET=""
 OPT_SITE="" OPT_SITE_SET="" OPT_YES="" OPT_PURGE="" OPT_ACTION=""
@@ -168,7 +168,7 @@ find_dropped_flags() {
 	while [ $# -gt 0 ]; do
 		if [ $# -ge 2 ] && { [ "$1" = --site ] ||
 			{ [ "$1" = --listen ] && case "$2" in 127.0.0.1:*) true ;; *) false ;; esac; } ||
-			{ [ "$1" = --db ] && [ "$2" = "$DATA_DIR/monitor.db" ]; }; }; then
+			{ [ "$1" = --db ] && [ "$2" = "$DATA_DIR/rustprobe.db" ]; }; }; then
 			shift 2
 		else
 			kept="$kept $1"
@@ -184,10 +184,10 @@ copy_or_remove() {
 
 apply_snapshot() {
 	snap="$1"
-	for db_item in monitor.db monitor.db-wal monitor.db-shm monitor.db.key; do
+	for db_item in rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key; do
 		copy_or_remove "$snap/$db_item" "$DATA_DIR/$db_item" || return 1
 	done
-	copy_or_remove "$snap/monitor-hub" "$HUB_BIN" || return 1
+	copy_or_remove "$snap/rustprobe-hub" "$HUB_BIN" || return 1
 	copy_or_remove "$snap/unit" "$UNIT_PATH" || return 1
 	copy_or_remove "$snap/release-version" "$VER_RECORD" || return 1
 	systemctl daemon-reload
@@ -256,7 +256,7 @@ snapshot_current() {
 		[ ! -L "$path" ] || abort "安装文件不能是符号链接：$path"
 		[ ! -e "$path" ] || [ -f "$path" ] || abort "安装文件不是普通文件：$path"
 	done
-	[ ! -f "$HUB_BIN" ] || cp -p "$HUB_BIN" "$tx_stage/previous/monitor-hub"
+	[ ! -f "$HUB_BIN" ] || cp -p "$HUB_BIN" "$tx_stage/previous/rustprobe-hub"
 	if [ -f "$UNIT_PATH" ]; then
 		tx_had_unit=1
 		cp -p "$UNIT_PATH" "$tx_stage/previous/unit"
@@ -269,7 +269,7 @@ snapshot_current() {
 		tx_stopped=1
 		systemctl stop "$SVC_NAME"
 	fi
-	for db_item in monitor.db monitor.db-wal monitor.db-shm monitor.db.key; do
+	for db_item in rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key; do
 		[ ! -L "$DATA_DIR/$db_item" ] || abort "数据库路径不能是符号链接：$DATA_DIR/$db_item"
 		[ ! -e "$DATA_DIR/$db_item" ] || [ -f "$DATA_DIR/$db_item" ] || abort "数据库路径不是普通文件：$DATA_DIR/$db_item"
 		[ ! -f "$DATA_DIR/$db_item" ] || cp -p "$DATA_DIR/$db_item" "$tx_stage/previous/$db_item"
@@ -277,7 +277,7 @@ snapshot_current() {
 }
 
 finish_tx() {
-	if [ -f "$tx_stage/previous/monitor-hub" ] && [ -f "$tx_stage/previous/unit" ]; then
+	if [ -f "$tx_stage/previous/rustprobe-hub" ] && [ -f "$tx_stage/previous/unit" ]; then
 		trap '' HUP INT TERM
 		[ ! -e "$ROLLBACK_DIR" ] || mv "$ROLLBACK_DIR" "$tx_stage/older"
 		mv "$tx_stage/previous" "$ROLLBACK_DIR"
@@ -291,7 +291,7 @@ finish_tx() {
 
 issue_emergency_pw() {
 	command -v runuser >/dev/null 2>&1 || abort "需要 runuser（请安装 util-linux）"
-	out=$(runuser -u "$SVC_USER" -- "$HUB_BIN" --db "$DATA_DIR/monitor.db" --reset-password) || return 1
+	out=$(runuser -u "$SVC_USER" -- "$HUB_BIN" --db "$DATA_DIR/rustprobe.db" --reset-password) || return 1
 	printf '%s\n' "$out" | sed -n 's/^Emergency password: //p'
 }
 
@@ -301,7 +301,7 @@ do_install() {
 	aarch64 | arm64) arch=aarch64 ;;
 	*) abort "不支持的架构：$(uname -m)" ;;
 	esac
-	asset="monitor-hub-$arch-unknown-linux-musl"
+	asset="rustprobe-hub-$arch-unknown-linux-musl"
 	acquire_hub_lock
 	log_ok "架构" "$arch"
 
@@ -320,8 +320,8 @@ do_install() {
 	fi
 
 	prev_db=$(read_unit_flag --db)
-	[ -z "$prev_db" ] || [ "$prev_db" = "$DATA_DIR/monitor.db" ] ||
-		abort "当前单元使用 $prev_db，与 $DATA_DIR/monitor.db 不一致，请先迁移数据库"
+	[ -z "$prev_db" ] || [ "$prev_db" = "$DATA_DIR/rustprobe.db" ] ||
+		abort "当前单元使用 $prev_db，与 $DATA_DIR/rustprobe.db 不一致，请先迁移数据库"
 	extra=$(find_dropped_flags)
 	[ -z "$extra" ] || log_warn "旧单元中的 $extra 不会保留，如需自定义请使用 systemctl edit $SVC_NAME"
 	for dropin in "$UNIT_PATH.d"/*.conf; do
@@ -344,7 +344,7 @@ do_install() {
 	[ ! -L "$DATA_DIR" ] || abort "数据目录不能是符号链接：$DATA_DIR"
 	install -d -m 0700 -o "$SVC_USER" "$DATA_DIR"
 	is_fresh=""
-	[ -f "$DATA_DIR/monitor.db" ] || is_fresh=1
+	[ -f "$DATA_DIR/rustprobe.db" ] || is_fresh=1
 
 	begin_tx
 	printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$PINNED_PUBKEY" '-----END PUBLIC KEY-----' >"$tx_stage/release.pem"
@@ -382,7 +382,7 @@ do_install() {
 	fi
 	log_ok "校验" "签名、版本和 SHA-256 全部通过"
 
-	exec_args="--listen 127.0.0.1:$OPT_PORT --db $DATA_DIR/monitor.db"
+	exec_args="--listen 127.0.0.1:$OPT_PORT --db $DATA_DIR/rustprobe.db"
 	[ -z "$OPT_SITE" ] || exec_args="$exec_args --site $OPT_SITE"
 	tx_unit_tmp=$(mktemp "$UNIT_PATH.install-XXXXXX")
 	cat >"$tx_unit_tmp" <<UNIT
@@ -425,13 +425,13 @@ UNIT
 	mv -f "$tx_stage/$asset" "$HUB_BIN"
 	mv -f "$tx_unit_tmp" "$UNIT_PATH"
 
-	if [ -f "$DATA_DIR/monitor.db.key" ]; then
-		chown "$SVC_USER" "$DATA_DIR/monitor.db.key"
-		chmod 0600 "$DATA_DIR/monitor.db.key"
+	if [ -f "$DATA_DIR/rustprobe.db.key" ]; then
+		chown "$SVC_USER" "$DATA_DIR/rustprobe.db.key"
+		chmod 0600 "$DATA_DIR/rustprobe.db.key"
 	fi
 	init_pw=""
 	if [ -n "$is_fresh" ]; then
-		install -m 0600 -o "$SVC_USER" /dev/null "$DATA_DIR/monitor.db"
+		install -m 0600 -o "$SVC_USER" /dev/null "$DATA_DIR/rustprobe.db"
 		init_pw=$(issue_emergency_pw)
 		[ -n "$init_pw" ] || abort "无法初始化管理员密码"
 	fi
@@ -460,7 +460,7 @@ UNIT
 		log_kv "密码" "$init_pw"
 		log_kv "    " "${C_DIM}请妥善保存，登录后在「安全」页修改${C_RST}"
 	fi
-	log_kv "数据" "$DATA_DIR/monitor.db"
+	log_kv "数据" "$DATA_DIR/rustprobe.db"
 	log_kv "服务" "systemctl status $SVC_NAME"
 	log_kv "日志" "journalctl -u $SVC_NAME -f"
 	printf '\n  面板仅监听 127.0.0.1:%s，请通过反向代理启用 TLS 与 WebSocket 转发。\n' "$OPT_PORT"
@@ -469,8 +469,8 @@ UNIT
 do_rollback() {
 	ask_yes "回滚到上一份检查点？当前数据库会被替换，当前版本将保留为新的回滚点" || return 0
 	acquire_hub_lock
-	[ -d "$ROLLBACK_DIR" ] && [ ! -L "$ROLLBACK_DIR" ] && [ -f "$ROLLBACK_DIR/monitor-hub" ] &&
-		[ -f "$ROLLBACK_DIR/unit" ] && [ -f "$ROLLBACK_DIR/monitor.db" ] || abort "没有可用的回滚检查点"
+	[ -d "$ROLLBACK_DIR" ] && [ ! -L "$ROLLBACK_DIR" ] && [ -f "$ROLLBACK_DIR/rustprobe-hub" ] &&
+		[ -f "$ROLLBACK_DIR/unit" ] && [ -f "$ROLLBACK_DIR/rustprobe.db" ] || abort "没有可用的回滚检查点"
 	[ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ] || abort "数据目录异常：$DATA_DIR"
 	[ -f "$HUB_BIN" ] && [ -f "$UNIT_PATH" ] || abort "未检测到当前 Hub 安装"
 	begin_tx
@@ -486,7 +486,7 @@ do_rollback() {
 }
 
 do_reset_pw() {
-	[ -f "$HUB_BIN" ] && [ -f "$DATA_DIR/monitor.db" ] || abort "本机尚未安装 RustProbe Hub"
+	[ -f "$HUB_BIN" ] && [ -f "$DATA_DIR/rustprobe.db" ] || abort "本机尚未安装 RustProbe Hub"
 	ask_yes "重置面板密码？所有已登录会话都将失效" || return 0
 	pw=$(issue_emergency_pw)
 	[ -n "$pw" ] || abort "重置失败，请先升级到最新版 Hub"

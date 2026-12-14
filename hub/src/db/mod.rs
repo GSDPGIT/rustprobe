@@ -20,8 +20,8 @@ pub(crate) use models::defaults;
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
-    NotifyChannelRow, PanelUserInput, PasskeyRecord, PingTask, ProbeDiagSummary, PushMonitorInput,
-    PushMonitorRow, Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
+    NotifyChannelRow, PanelUserInput, PasskeyRecord, PingTask, ProbeDiagSummary, PushCheckInput,
+    PushCheckRow, Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
 };
 
 /// Maximum duration agent report writes stay buffered in the open batch transaction.
@@ -281,10 +281,13 @@ impl Db {
         let conn = Connection::open(path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         anyhow::ensure!(version <= schema::SCHEMA_VERSION, "数据库版本 {version} 高于此 Hub 支持的 {}", schema::SCHEMA_VERSION);
-        let keyring = Keyring::load_or_create(path, || {
-            schema::visit_encrypted_credentials(&conn, |_, _| anyhow::bail!("数据库已有加密凭据，请提供原数据库 .key 或 MONITOR_SECRET_KEY"))
+        let keyring = schema::prepare_credentials(&conn, version, |db| {
+            let keyring = Keyring::load_or_create(path, || {
+                schema::visit_encrypted_credentials(db, |_, _| anyhow::bail!("数据库已有加密凭据，请提供原数据库 .key 或 RUSTPROBE_SECRET_KEY"))
+            })?;
+            schema::check_encrypted_credentials(db, &keyring)?;
+            Ok(keyring)
         })?;
-        schema::check_encrypted_credentials(&conn, &keyring)?;
 
         let is_fresh = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get::<_, i64>(0))? == 0;
         conn.execute_batch(schema::SCHEMA)?;
@@ -620,7 +623,7 @@ impl Db {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = apply(&tx)?;
         let mut updated = Vec::new();
-        for table in ["node", "ping_task", "domain_watch", "push_monitor", "status_page"] {
+        for table in ["node", "ping_task", "domain_watch", "push_check", "status_page"] {
             let key = format!("{table}_id_issued");
             if let Some(val) = schema::setting(&tx, &key)? {
                 updated.push((key, val));

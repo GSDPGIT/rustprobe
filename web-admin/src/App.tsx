@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
-import { BookOpen, ExternalLink, LogOut, Monitor, Moon, Sun } from "lucide-react"
+import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/Admin"
 import { Login } from "@/components/Login"
@@ -9,6 +9,16 @@ import { clearSessionPrivateKey } from "@/lib/ed25519"
 
 clearSessionPrivateKey()
 export type { Me }
+
+function SystemDisplay() {
+  return (
+    <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4" />
+    </svg>
+  )
+}
 
 type ThemeChoice = "light" | "dark" | "system"
 const ROLE_LABELS: Record<UserRole, string> = { admin: "Admin", operator: "Operator", viewer: "Viewer" }
@@ -111,7 +121,7 @@ export default function App() {
   const role: UserRole = me.role ?? "admin"
   const isSub = role !== "admin" || Boolean(me.username && me.username !== "admin")
   const scopeTitle = me.allowed_groups?.length ? `授权分组：${me.allowed_groups.join("、")}` : "授权范围：全部分组"
-  const siteTitle = me.site_name && !/^(monitor|aurora monitor|lee-probe)$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
+  const siteTitle = me.site_name && !/^(rustprobe|lee-probe)$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -124,7 +134,7 @@ export default function App() {
             <div className="flex-1" />
             <Button variant={path === "/admin/guide" ? "secondary" : "ghost"} size="sm" onClick={() => go("/admin/guide")} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
             <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
-            <Button variant="ghost" size="icon" onClick={step} title={THEME_TOOLTIPS[choice]} aria-label={THEME_TOOLTIPS[choice]}>{choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <Monitor />}</Button>
+            <Button variant="ghost" size="icon" onClick={step} title={THEME_TOOLTIPS[choice]} aria-label={THEME_TOOLTIPS[choice]}>{choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <SystemDisplay />}</Button>
             <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
           </Row>
         </header>

@@ -16,7 +16,7 @@
 
 1. Hub 和参与测量的节点都使用支持链路测速的版本。Agent 使用 HTTPS 连接远程 Hub。同机测试可用回环地址。运维人员只需在各 Agent 主机配置一次相邻连接候选，支持云内网、专线、WireGuard、公网直连和现有 TCP 转发，且同一链路可混用。用户之后只需在面板选服务器顺序和目标。若同一邻居同时配置内网和公网候选，Agent 自动优先拨内网地址。
 2. 每条相邻边单独执行一次 `openssl rand -base64 32`。将生成的密钥仅放入这条边两端的配置文件。面板填写顺序和目标别名，链路地址与密钥保存在 Agent 主机。
-3. 在安装器部署的 Unix 节点创建 `/opt/monitor/path-probe.json`。服务用户须可读，例如属主为 root、属组为 Agent 服务账号所属组，模式为 `0640`。Windows 默认读取 `%ProgramData%\Monitor\path-probe.json`，保留安装器配置目录的 ACL，并让 Agent 服务身份拥有读取权限。手动部署可用 `MONITOR_PATH_CONFIG` 指向配置。文件更改后重启 Agent。
+3. 在安装器部署的 Unix 节点创建 `/opt/rustprobe/path-probe.json`。服务用户须可读，例如属主为 root、属组为 Agent 服务账号所属组，模式为 `0640`。Windows 默认读取 `%ProgramData%\RustProbe\path-probe.json`，保留安装器配置目录的 ACL，并让 Agent 服务身份拥有读取权限。手动部署可用 `RUSTPROBE_PATH_CONFIG` 指向配置。文件更改后重启 Agent。
 4. 防火墙仅允许选定邻居或 TCP 转发器访问测速监听端口。每个本机源 IP 配一个监听端口。每条相邻边的随机密钥两端保持一致。配置错误会记入 Agent 日志，常规心跳继续。
 
 下面仅以这些节点和地址举例。换成你的节点别名、实际地址及每条边的密钥。

@@ -10,7 +10,7 @@ Use RustProbe's native read-only JSON-RPC 2.0 MCP server (`POST /mcp`) to diagno
 ## Hard Safety Boundaries
 
 - **Strictly read-only**: RustProbe exposes only 5 read-only query tools. Never attempt to run shell commands, restart services, or mutate node configuration via MCP (unapproved tools return JSON-RPC `-32602`).
-- **Privacy by construction**: Hub responses strip raw node IPs and agent tokens automatically. Never ask the user to paste `MONITOR_MCP_TOKEN` into public logs or commit it to git.
+- **Privacy by construction**: Hub responses strip raw node IPs and agent tokens automatically. Never ask the user to paste `RUSTPROBE_MCP_TOKEN` into public logs or commit it to git.
 - **Rate budget**: Respect the `120 req/min` rolling window; batch queries with `list_nodes` before calling `get_node_detail` on specific node IDs.
 
 ## Available MCP Tools (`hub/src/mcp.rs`)

@@ -8,6 +8,8 @@
 
 > v0.1.0 是独立发行通道。5.x 用户请先按[迁移说明](../releases/v0.1.0.md)备份，在独立环境验证后切换；下列命令面向新装或同通道升级。
 
+> 已使用 v0.1.0 首发包的用户也请先看迁移说明。重新签名后的版本使用新的程序名和数据目录，旧服务需手动停用和迁移，避免重复上报或误用空数据库。
+
 ### 方式 A：Linux `systemd` 签名一键安装（推荐）
 
 准备 `systemd`、`curl`、`openssl`（OpenSSL 3）、`coreutils`、`util-linux`，保存官方发行公钥 `rustprobe-release.pem` 后执行（将 `VERSION` 替换为 [GitHub Releases](https://github.com/GSDPGIT/rustprobe/releases) 最新版本号）：
@@ -26,10 +28,10 @@ openssl pkeyutl -verify -rawin -pubin -inkey rustprobe-release.pem -in install-h
 sudo sh ./install-hub.sh --version "$VERSION" --yes --site https://status.example.com
 ```
 
-> **重要路径说明**：默认安装目录为 `/opt/monitor/`：
-> - 主程序：`/opt/monitor/monitor-hub`
-> - 数据库：`/opt/monitor/data/monitor.db`
-> - 信封加密密钥：`/opt/monitor/data/monitor.db.key`（**务必与数据库一起妥善备份**）
+> **重要路径说明**：默认安装目录为 `/opt/rustprobe/`：
+> - 主程序：`/opt/rustprobe/rustprobe-hub`
+> - 数据库：`/opt/rustprobe/data/rustprobe.db`
+> - 信封加密密钥：`/opt/rustprobe/data/rustprobe.db.key`（**务必与数据库一起妥善备份**）
 > - 默认监听：`127.0.0.1:28080`
 
 ### 方式 B：Docker Compose 部署
@@ -118,9 +120,9 @@ sudo sh ./install-hub.sh --rollback --yes
 ### 健康检查命令
 
 ```bash
-systemctl status monitor-hub
+systemctl status rustprobe-hub
 curl -i http://127.0.0.1:28080/healthz   # 正常返回 HTTP 204
-/opt/monitor/monitor-hub --version
+/opt/rustprobe/rustprobe-hub --version
 ```
 
 ---

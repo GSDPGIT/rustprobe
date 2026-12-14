@@ -27,7 +27,7 @@ export const SEVERITY_INFO: Record<IncidentSeverity, { label: string; tone: Stat
 }
 export const STATUS_INFO: Record<IncidentStatus, { label: string; tone: StatusTone }> = {
   investigating: { label: "排查中", tone: "err" }, identified: { label: "已定位", tone: "warn" },
-  monitoring: { label: "观察中", tone: "info" }, scheduled: { label: "计划维护", tone: "cyan" }, resolved: { label: "已恢复", tone: "ok" },
+  watching: { label: "观察中", tone: "info" }, scheduled: { label: "计划维护", tone: "cyan" }, resolved: { label: "已恢复", tone: "ok" },
 }
 export const extractPageNodeIds = (item: Partial<StatusPageItem>): number[] =>
   Array.isArray(item.node_ids) ? item.node_ids : Array.isArray(item.nodes) ? item.nodes : []

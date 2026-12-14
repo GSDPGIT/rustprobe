@@ -561,7 +561,7 @@ mod tests {
 
     impl ScopedTempDir {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("monitor-agent-v3-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("rustprobe-agent-v3-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Self(p)

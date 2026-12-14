@@ -20,7 +20,7 @@ const fetchSubModal = () => (subModalPromise ??= import("@/components/StatusSubs
 const STATUS_MAP: Record<string, { label: string; cls: string; dot: string }> = {
   investigating: { label: "正在排查", cls: "bg-danger/14 text-danger ring-danger/30", dot: "bg-danger" },
   identified: { label: "根因已定位", cls: "bg-warn/16 text-warn ring-warn/32", dot: "bg-warn" },
-  monitoring: { label: "恢复观察中", cls: "bg-brand/14 text-brand ring-brand/30", dot: "bg-brand" },
+  watching: { label: "恢复观察中", cls: "bg-brand/14 text-brand ring-brand/30", dot: "bg-brand" },
   scheduled: { label: "计划维护", cls: "bg-maint/15 text-maint ring-maint/32", dot: "bg-maint" },
   maintenance: { label: "计划维护", cls: "bg-maint/15 text-maint ring-maint/32", dot: "bg-maint" },
   resolved: { label: "已恢复", cls: "bg-online/12 text-online ring-online/25", dot: "bg-online" },

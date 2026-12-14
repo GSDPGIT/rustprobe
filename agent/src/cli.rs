@@ -44,12 +44,12 @@ pub struct AgentConfig {
 
 pub fn print_usage_and_exit() -> ! {
     eprintln!(
-        "monitor-agent {}\n\n\
-         Usage: monitor-agent (--server <url> --token <token> | --env-file <path>) [options]\n\n\
+        "rustprobe-agent {}\n\n\
+         Usage: rustprobe-agent (--server <url> --token <token> | --env-file <path>) [options]\n\n\
          Options:\n  \
            --server <url>        Hub base URL, e.g. https://hub.example.com\n  \
            --token <token>       Node token from the hub panel\n  \
-           --env-file <path>     Load MONITOR_* settings from restricted file\n  \
+           --env-file <path>     Load RUSTPROBE_* settings from restricted file\n  \
            --admin-pubkey <key>  Pin 32-byte Ed25519 admin public key (hex/base64url)\n  \
            --interval <secs>     Report interval (default 1)\n  \
            --iface <list>        Comma-separated interface allow/deny list (`-name` excludes)\n  \
@@ -141,25 +141,25 @@ pub fn parse_cli(argv: Vec<String>) -> Result<AgentConfig> {
         env_map.get(key).cloned().or_else(|| std::env::var(key).ok()).filter(|v| !v.is_empty())
     };
 
-    insecure |= get_var("MONITOR_INSECURE").is_some_and(|v| parse_truthy(&v));
-    allow_private_ping |= get_var("MONITOR_ALLOW_PRIVATE_PING").is_some_and(|v| parse_truthy(&v));
+    insecure |= get_var("RUSTPROBE_INSECURE").is_some_and(|v| parse_truthy(&v));
+    allow_private_ping |= get_var("RUSTPROBE_ALLOW_PRIVATE_PING").is_some_and(|v| parse_truthy(&v));
     let interval = interval
-        .or_else(|| get_var("MONITOR_INTERVAL").and_then(|v| v.trim().parse::<u64>().ok()))
+        .or_else(|| get_var("RUSTPROBE_INTERVAL").and_then(|v| v.trim().parse::<u64>().ok()))
         .unwrap_or(1)
         .clamp(1, 3600);
-    let server = server.or_else(|| get_var("MONITOR_SERVER")).unwrap_or_else(|| print_usage_and_exit());
-    let token = token.or_else(|| get_var("MONITOR_TOKEN")).unwrap_or_else(|| print_usage_and_exit());
-    let iface_raw = iface.or_else(|| get_var("MONITOR_IFACE")).unwrap_or_default();
+    let server = server.or_else(|| get_var("RUSTPROBE_SERVER")).unwrap_or_else(|| print_usage_and_exit());
+    let token = token.or_else(|| get_var("RUSTPROBE_TOKEN")).unwrap_or_else(|| print_usage_and_exit());
+    let iface_raw = iface.or_else(|| get_var("RUSTPROBE_IFACE")).unwrap_or_default();
     let ifaces = collect::Ifaces::parse(&iface_raw).map_err(anyhow::Error::msg)?;
-    let use_cbor = !no_cbor && cbor_flag_enabled(get_var("MONITOR_CBOR").as_deref());
+    let use_cbor = !no_cbor && cbor_flag_enabled(get_var("RUSTPROBE_CBOR").as_deref());
 
-    let admin_pubkey = match pubkey_raw.or_else(|| get_var("MONITOR_ADMIN_PUBKEY")) {
+    let admin_pubkey = match pubkey_raw.or_else(|| get_var("RUSTPROBE_ADMIN_PUBKEY")) {
         Some(raw) if !raw.trim().is_empty() => {
             Some(ops::parse_admin_pubkey(&raw).map_err(anyhow::Error::msg)?)
         }
         _ => None,
     };
-    let ops_restart_allowlist = get_var("MONITOR_OPS_RESTART_ALLOWLIST")
+    let ops_restart_allowlist = get_var("RUSTPROBE_OPS_RESTART_ALLOWLIST")
         .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect())
         .unwrap_or_default();
 
@@ -172,9 +172,9 @@ pub fn parse_cli(argv: Vec<String>) -> Result<AgentConfig> {
         allow_private_ping,
         use_cbor,
         admin_pubkey,
-        ops_state_dir: get_var("MONITOR_OPS_STATE_DIR").map(PathBuf::from),
+        ops_state_dir: get_var("RUSTPROBE_OPS_STATE_DIR").map(PathBuf::from),
         ops_restart_allowlist,
-        path_config: get_var("MONITOR_PATH_CONFIG").map(PathBuf::from),
+        path_config: get_var("RUSTPROBE_PATH_CONFIG").map(PathBuf::from),
         #[cfg(windows)]
         service,
     })

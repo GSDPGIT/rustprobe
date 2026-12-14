@@ -439,7 +439,7 @@ fn read_memory(host_port: libc::mach_port_t, page_size: u64) -> (u64, u64, Optio
     if kr != libc::KERN_SUCCESS {
         return (total, 0, None);
     }
-    // Activity Monitor formula: App Memory (internal - purgeable) + Wired + Compressed.
+    // macOS app memory formula: App Memory (internal - purgeable) + Wired + Compressed.
     let app_pages = u64::from(vm.internal_page_count).saturating_sub(u64::from(vm.purgeable_count));
     let used_pages = if vm.internal_page_count > 0 {
         app_pages

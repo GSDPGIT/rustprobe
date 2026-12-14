@@ -139,7 +139,7 @@ impl Db {
             refuse!("备份的页大小是 {src_page_size} 字节，这台 hub 是 {target_ps} 字节，无法恢复");
         }
 
-        check_encrypted_credentials(&candidate, keyring)?;
+        super::schema::prepare_credentials(&candidate, version, |db| check_encrypted_credentials(db, keyring))?;
         migrate(&candidate, version, keyring)?;
         let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 

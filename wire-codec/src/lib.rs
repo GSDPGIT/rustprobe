@@ -1,4 +1,4 @@
-//! Shared monitoring frame format with endpoint-specific reader policies.
+//! Shared telemetry frame format with endpoint-specific reader policies.
 use anyhow::{bail, Result};
 use serde_json::Value;
 

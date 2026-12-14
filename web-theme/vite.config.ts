@@ -41,7 +41,7 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": { target: process.env.MONITOR_HUB ?? "http://127.0.0.1:28080", changeOrigin: true, ws: true },
+      "/api": { target: process.env.RUSTPROBE_HUB ?? "http://127.0.0.1:28080", changeOrigin: true, ws: true },
     },
   },
 })
