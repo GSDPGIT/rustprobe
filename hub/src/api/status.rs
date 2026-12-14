@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reply;
@@ -19,9 +19,9 @@ use super::guard::{
     answer, bad, fail, is_foreign_origin, parse_host_port, with_public_cors, Admin, ViewerUser,
     HISTORY_GATE,
 };
-use super::views::{build_node_view, cached_sla};
+use super::views::export_fleet;
 use crate::auth::client_ip;
-use crate::db::{IncidentInput, StatusPageInput, Traffic};
+use crate::db::{IncidentInput, IncidentRow, StatusPageInput};
 use crate::{App, Shared};
 
 fn is_valid_slug(slug: &str) -> bool {
@@ -132,67 +132,19 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
     let target_ids: HashSet<i64> = page.node_ids.iter().copied().collect();
     let include_all_public = target_groups.is_empty() && target_ids.is_empty();
 
-    let traffic_map = app.db.all_traffic();
-    let hub_zone = app.db.hub_zone();
-    let sla_map = cached_sla(&app, now, &hub_zone);
-
-    let (nodes_json, selected_ids, fleet_sla_30d) = {
-        let agents = app.agents();
-        let zero = Traffic::default();
-        let mut rendered = Vec::new();
-        let mut ids = HashSet::new();
-        let mut sla_total = 0.0_f64;
-        let mut sla_samples = 0_usize;
-
-        for node in &all_nodes {
-            let group_hit = !node.group.is_empty()
-                && target_groups.iter().any(|g| g.eq_ignore_ascii_case(&node.group));
-            if !(node.public && (include_all_public || target_ids.contains(&node.id) || group_hit)) {
-                continue;
-            }
-            ids.insert(node.id);
-            let node_sla = sla_map.get(&node.id).copied().unwrap_or((None, None));
-            if let Some(pct) = node_sla.0 {
-                sla_total += pct;
-                sla_samples += 1;
-            }
-            let mut view = build_node_view(
-                node,
-                agents.get(&node.id),
-                traffic_map.get(&node.id).unwrap_or(&zero),
-                node_sla,
-                false,
-                now,
-                &hub_zone,
-                None,
-            );
-            if !page.show_hardware {
-                view.price = 0.0;
-                view.currency = "";
-                view.billing_cycle = "";
-                view.expires_at = None;
-                view.expires_in = None;
-                view.cpu_name = "";
-                view.os = "";
-                view.kernel = "";
-                view.virt = "";
-                if let Some(mv) = &mut view.metrics {
-                    mv.strip_hardware = true;
-                }
-            }
-            if let Ok(val) = serde_json::to_value(&view) {
-                rendered.push(val);
-            }
+    let selected = all_nodes.iter().filter(|node| {
+        node.public && (include_all_public
+            || target_ids.contains(&node.id)
+            || target_groups.iter().any(|group| group.eq_ignore_ascii_case(&node.group)))
+    });
+    let mut selected_ids = HashSet::new();
+    let rows = selected.inspect(|node| {
+        if page.show_matrix {
+            selected_ids.insert(node.id);
         }
-        let fleet_sla = if sla_samples > 0 {
-            Some(((sla_total * 100.0) / sla_samples as f64).round() / 100.0)
-        } else {
-            None
-        };
-        (rendered, ids, fleet_sla)
-    };
-
-    let matrix = if page.show_matrix && !selected_ids.is_empty() {
+    });
+    let fleet = export_fleet(&app, now, rows, page.show_hardware);
+    let matrix = if !selected_ids.is_empty() {
         if let Ok(_permit) = HISTORY_GATE.try_acquire() {
             let hub = app.clone();
             tokio::task::spawn_blocking(move || {
@@ -234,8 +186,23 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         })
         .collect();
 
-    with_public_cors(Json(json!({
-        "page": {
+    #[derive(Serialize)]
+    struct PublicStatus {
+        domain_watches: Vec<Value>,
+        fleet_sla_30d: Option<f64>,
+        incidents: Vec<IncidentRow>,
+        matrix: Value,
+        nodes: Vec<Box<serde_json::value::RawValue>>,
+        page: Value,
+    }
+
+    with_public_cors(Json(PublicStatus {
+        domain_watches,
+        fleet_sla_30d: fleet.sla,
+        incidents,
+        matrix,
+        nodes: fleet.nodes,
+        page: json!({
             "id": page.id,
             "slug": page.slug,
             "title": page.title,
@@ -244,13 +211,8 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
             "custom_domain": page.custom_domain,
             "show_hardware": page.show_hardware,
             "show_matrix": page.show_matrix,
-        },
-        "fleet_sla_30d": fleet_sla_30d,
-        "nodes": nodes_json,
-        "incidents": incidents,
-        "domain_watches": domain_watches,
-        "matrix": matrix,
-    })))
+        }),
+    }))
 }
 
 pub async fn status_page_by_host(State(app): State<Shared>, headers: HeaderMap) -> Response {

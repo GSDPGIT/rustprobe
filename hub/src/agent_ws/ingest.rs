@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     net::IpAddr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::{Duration, Instant},
 };
 
@@ -78,7 +78,7 @@ pub struct Agent {
     pub cmd_tx: Option<mpsc::Sender<String>>,
     pub(crate) path: Option<crate::path_probe::Participant>,
     pub ops_identity: Option<OpsIdentity>,
-    pub metrics: Option<Report>,
+    pub metrics: Option<Arc<Report>>,
     pub last_seen: i64,
     last_minute: Option<i64>,
     anchor: Option<RateAnchor>,
@@ -98,9 +98,18 @@ impl Agent {
         Self { cmd_tx: Some(cmd_tx), ..Self::new(session, tx) }
     }
 
+    // Sweeps can keep a stable sample without holding the agent lock. Reuse
+    // the existing allocation on the much more common unshared write path.
+    pub(crate) fn publish_report(&mut self, sample: Report) {
+        match self.metrics.as_mut().and_then(Arc::get_mut) {
+            Some(slot) => *slot = sample,
+            None => self.metrics = Some(Arc::new(sample)),
+        }
+    }
+
     #[cfg(test)]
     pub fn metrics_json(&self) -> Value {
-        self.metrics.as_ref().map_or(Value::Null, |m| json!(m))
+        self.metrics.as_deref().map_or(Value::Null, |m| json!(m))
     }
 
     pub fn interval(&self) -> Option<u64> {
@@ -330,7 +339,7 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     };
     book_held(app, Some(node_id));
     if agent.last_seen > 0 {
-        let capacity = agent.metrics.as_ref().map(Report::capacities).unwrap_or_default();
+        let capacity = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
         if let Err(err) = app.db.touch_seen(node_id, agent.last_seen, capacity) {
             warn!("node {node_id}: recording when it was last seen failed: {err:#}");
         }
@@ -841,7 +850,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     }
 
     let capacities = (emit_row || is_first).then(|| rep.capacities());
-    entry.metrics = Some(rep);
+    entry.publish_report(rep);
     drop(agents);
 
     if let Some(row) = &history_row {
@@ -1023,6 +1032,20 @@ mod tests {
 
     fn test_app() -> App {
         App::for_test(Db::open(":memory:").unwrap())
+    }
+
+    #[test]
+    fn publishing_reuses_private_storage_and_preserves_inflight_samples() -> Result<()> {
+        let mut agent = Agent::new(1, mpsc::channel(1).0);
+        agent.publish_report(Report::parse(r#"{"cpu":1}"#)?);
+        let slot = Arc::as_ptr(agent.metrics.as_ref().unwrap());
+        agent.publish_report(Report::parse(r#"{"cpu":2}"#)?);
+        let reading = agent.metrics.clone().unwrap();
+        assert_eq!(slot, Arc::as_ptr(&reading));
+        agent.publish_report(Report::parse(r#"{"cpu":3}"#)?);
+        assert_eq!(reading.figure("cpu").and_then(Number::as_u64), Some(2));
+        assert_eq!(agent.metrics_json()["cpu"], 3);
+        Ok(())
     }
 
     #[test]

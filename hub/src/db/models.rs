@@ -329,11 +329,57 @@ pub struct PasskeyInfo { pub id: i64, pub name: String, pub created_at: i64, pub
 #[derive(Debug, Clone)]
 pub struct PasskeyRecord { pub id: i64, pub name: String, pub alg: i64, pub public_key: Vec<u8>, pub sign_count: i64 }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct AlertLogRow {
-    pub id: i64, pub created_at: i64, pub event: String, pub node_name: String,
-    pub channel_id: i64, pub channel_name: String, pub channel_kind: String,
-    pub title: String, pub message: String, pub status: String, pub http_code: i64, pub error_msg: String,
+// Projection order is the wire order. Generate the SELECT and decoder from
+// the same list so a newly inserted column cannot shift later values.
+macro_rules! read_model {
+    ($name:ident from $table:ident ($row:ident) {
+        $($field:ident: $ty:ty $(=> $convert:expr)?,)+
+    }) => {
+        #[derive(Serialize, Debug, Clone)]
+        pub struct $name {
+            pub id: i64,
+            $(pub $field: $ty,)+
+        }
+
+        impl $name {
+            pub(super) const SELECT: &'static str = concat!(
+                "SELECT id", $(", ", stringify!($field),)+ " FROM ", stringify!($table)
+            );
+
+            pub(super) fn decode(record: &Row<'_>) -> rusqlite::Result<Self> {
+                let mut $row = StrictCursor(record, 0);
+                Ok(Self {
+                    id: $row.next()?,
+                    $($field: read_model!(@cell $row $(, $convert)?),)+
+                })
+            }
+        }
+    };
+    (@cell $row:ident) => { $row.next()? };
+    (@cell $row:ident, $convert:expr) => { $convert };
+}
+
+read_model! {
+    CertificateCheck from ping_task (row) {
+        name: String,
+        last_cert_days: Option<i64>,
+    }
+}
+
+read_model! {
+    AlertLogRow from alert_log (row) {
+        created_at: i64,
+        event: String,
+        node_name: String,
+        channel_id: i64,
+        channel_name: String,
+        channel_kind: String,
+        title: String,
+        message: String,
+        status: String,
+        http_code: i64,
+        error_msg: String,
+    }
 }
 
 pub struct AlertLogInput<'a> {
@@ -342,11 +388,19 @@ pub struct AlertLogInput<'a> {
     pub http_code: i64, pub error_msg: &'a str,
 }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct StatusPageRow {
-    pub id: i64, pub slug: String, pub title: String, pub subtitle: String, pub logo_url: String,
-    pub groups: String, pub node_ids: Vec<i64>, pub show_hardware: bool, pub show_matrix: bool,
-    pub custom_domain: String, pub created_at: i64,
+read_model! {
+    StatusPageRow from status_page (row) {
+        slug: String,
+        title: String,
+        subtitle: String,
+        logo_url: String,
+        groups: String,
+        node_ids: Vec<i64> => parse_id_csv(&row.next::<String>()?),
+        show_hardware: bool => row.flag()?,
+        show_matrix: bool => row.flag()?,
+        custom_domain: String,
+        created_at: i64,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -388,12 +442,23 @@ pub struct PanelUserRecord { pub id: i64, pub username: String, pub password_has
 #[derive(Debug, Clone, Default)]
 pub struct PanelUserInput { pub username: String, pub password_hash: Option<String>, pub role: String, pub allowed_groups: String }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct DomainWatchRow {
-    pub id: i64, pub name: String, pub domain: String, pub port: u16, pub expect_dns: String,
-    pub interval_secs: i64, pub domain_days: Option<i64>, pub cert_days: Option<i64>,
-    pub chain_ok: Option<bool>, pub dns_ok: Option<bool>, pub resolved_ips: String,
-    pub last_error: String, pub last_check_at: i64, pub alert_days: i64, pub created_at: i64,
+read_model! {
+    DomainWatchRow from domain_watch (row) {
+        name: String,
+        domain: String,
+        port: u16 => row.next::<i64>()?.clamp(1, 65535) as u16,
+        expect_dns: String,
+        interval_secs: i64,
+        domain_days: Option<i64>,
+        cert_days: Option<i64>,
+        chain_ok: Option<bool> => row.optional_flag()?,
+        dns_ok: Option<bool> => row.optional_flag()?,
+        resolved_ips: String,
+        last_error: String,
+        last_check_at: i64,
+        alert_days: i64,
+        created_at: i64,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -485,22 +550,25 @@ pub struct WebPushSubRow { pub id: i64, pub scope: String, pub endpoint: String,
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProbeDiagSummary { pub icmp_ok: u32, pub tcp_http_total: u32, pub tcp_http_dead: u32, pub total: u32, pub dead: u32 }
 
-pub(super) fn parse_id_csv(raw: &str) -> Vec<i64> {
+fn distinct_ids(ids: impl Iterator<Item = i64>) -> impl Iterator<Item = i64> {
     let mut seen = HashSet::new();
-    raw.split(',')
-        .filter_map(|seg| seg.trim().parse::<i64>().ok())
-        .filter(|&id| id > 0 && seen.insert(id))
-        .collect()
+    ids.filter(move |&id| id > 0 && seen.insert(id))
+}
+
+pub(super) fn parse_id_csv(raw: &str) -> Vec<i64> {
+    distinct_ids(raw.split(',').filter_map(|part| part.trim().parse().ok())).collect()
 }
 
 pub(super) fn format_id_csv(ids: &[i64]) -> String {
-    let mut seen = HashSet::new();
-    ids.iter()
-        .copied()
-        .filter(|&id| id > 0 && seen.insert(id))
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+    use std::fmt::Write;
+    let mut csv = String::new();
+    for id in distinct_ids(ids.iter().copied()) {
+        if !csv.is_empty() {
+            csv.push(',');
+        }
+        write!(csv, "{id}").expect("writing into String");
+    }
+    csv
 }
 
 pub(super) fn mask_subscriber_target(target: &str) -> String {
@@ -523,29 +591,13 @@ impl<'a> StrictCursor<'a> {
         self.0.get(i)
     }
 
+    fn optional_flag(&mut self) -> rusqlite::Result<Option<bool>> {
+        Ok(self.next::<Option<i64>>()?.map(|v| v != 0))
+    }
+
     fn flag(&mut self) -> rusqlite::Result<bool> {
         Ok(self.next::<i64>()? != 0)
     }
-}
-
-pub(super) fn map_alert_log_row(row: &Row<'_>) -> rusqlite::Result<AlertLogRow> {
-    let mut r = StrictCursor(row, 0);
-    Ok(AlertLogRow {
-        id: r.next()?, created_at: r.next()?, event: r.next()?, node_name: r.next()?,
-        channel_id: r.next()?, channel_name: r.next()?, channel_kind: r.next()?,
-        title: r.next()?, message: r.next()?, status: r.next()?, http_code: r.next()?,
-        error_msg: r.next()?,
-    })
-}
-
-pub(super) fn map_status_page_row(row: &Row<'_>) -> rusqlite::Result<StatusPageRow> {
-    let mut r = StrictCursor(row, 0);
-    Ok(StatusPageRow {
-        id: r.next()?, slug: r.next()?, title: r.next()?, subtitle: r.next()?,
-        logo_url: r.next()?, groups: r.next()?, node_ids: parse_id_csv(&r.next::<String>()?),
-        show_hardware: r.flag()?, show_matrix: r.flag()?, custom_domain: r.next()?,
-        created_at: r.next()?,
-    })
 }
 
 pub(super) fn map_incident_row(row: &Row<'_>) -> rusqlite::Result<IncidentRow> {
@@ -557,19 +609,6 @@ pub(super) fn map_incident_row(row: &Row<'_>) -> rusqlite::Result<IncidentRow> {
         message: body.clone(), body, created_at, id, node_ids, page_slug,
         resolved_at: (resolved_raw > 0).then_some(resolved_raw),
         severity, status, title, updated_at,
-    })
-}
-
-pub(super) fn map_domain_watch_row(row: &Row<'_>) -> rusqlite::Result<DomainWatchRow> {
-    let mut r = StrictCursor(row, 0);
-    Ok(DomainWatchRow {
-        id: r.next()?, name: r.next()?, domain: r.next()?,
-        port: r.next::<i64>()?.clamp(1, 65535) as u16,
-        expect_dns: r.next()?, interval_secs: r.next()?, domain_days: r.next()?, cert_days: r.next()?,
-        chain_ok: r.next::<Option<i64>>()?.map(|v| v != 0),
-        dns_ok: r.next::<Option<i64>>()?.map(|v| v != 0),
-        resolved_ips: r.next()?, last_error: r.next()?, last_check_at: r.next()?,
-        alert_days: r.next()?, created_at: r.next()?,
     })
 }
 

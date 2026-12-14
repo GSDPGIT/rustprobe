@@ -9,14 +9,12 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use super::{read_optional, read_rows};
 use super::models::{
-    format_id_csv, map_incident_row, map_status_page_row, mask_subscriber_target, IncidentInput,
+    format_id_csv, map_incident_row, mask_subscriber_target, IncidentInput,
     IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, WebPushSubRow,
 };
 use super::schema::next_id;
 use super::Db;
 
-const PAGE_SELECT: &str = "SELECT id, slug, title, subtitle, logo_url, groups, node_ids,
-    show_hardware, show_matrix, custom_domain, created_at FROM status_page";
 const INCIDENT_SELECT: &str = "SELECT id, title, body, severity, status, page_slug, node_ids,
     created_at, updated_at, resolved_at FROM incident";
 
@@ -30,13 +28,13 @@ impl Db {
     pub const MAX_WEBPUSH_SUBS_PER_SOURCE: i64 = 10;
 
     pub fn status_pages(&self) -> Result<Vec<StatusPageRow>> {
-        let sql = format!("{PAGE_SELECT} ORDER BY id");
-        read_rows(&self.reader(), &sql, [], map_status_page_row)
+        let sql = format!("{} ORDER BY id", StatusPageRow::SELECT);
+        read_rows(&self.reader(), &sql, [], StatusPageRow::decode)
     }
 
     pub fn status_page_by_slug(&self, slug: &str) -> Result<Option<StatusPageRow>> {
-        let sql = format!("{PAGE_SELECT} WHERE slug = ?1");
-        read_optional(&self.reader(), &sql, [slug], map_status_page_row)
+        let sql = format!("{} WHERE slug = ?1", StatusPageRow::SELECT);
+        read_optional(&self.reader(), &sql, [slug], StatusPageRow::decode)
     }
 
     pub fn status_page_by_domain(&self, domain: &str) -> Result<Option<StatusPageRow>> {
@@ -44,8 +42,8 @@ impl Db {
         if domain.is_empty() {
             return Ok(None);
         }
-        let sql = format!("{PAGE_SELECT} WHERE custom_domain = ?1 LIMIT 1");
-        read_optional(&self.reader(), &sql, [domain], map_status_page_row)
+        let sql = format!("{} WHERE custom_domain = ?1 LIMIT 1", StatusPageRow::SELECT);
+        read_optional(&self.reader(), &sql, [domain], StatusPageRow::decode)
     }
 
     pub fn create_status_page(&self, input: &StatusPageInput) -> Result<i64> {

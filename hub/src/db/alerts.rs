@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusqlite::{params, Row};
 
 use super::{read_optional, read_rows};
-use super::models::{map_alert_log_row, AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
+use super::models::{AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
 use super::Db;
 use crate::crypto::Keyring;
 
@@ -25,8 +25,6 @@ fn decode_notify_channel(row: &Row<'_>, keyring: &Keyring) -> rusqlite::Result<N
     })
 }
 
-const LOG_SELECT: &str = "SELECT id, created_at, event, node_name, channel_id, channel_name,
-    channel_kind, title, message, status, http_code, error_msg FROM alert_log";
 const CHANNEL_SELECT: &str =
     "SELECT id, name, kind, target, secret, groups, events, enabled, created_at FROM notify_channel";
 
@@ -132,13 +130,13 @@ impl Db {
 
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {
         let cap = limit.clamp(1, Self::MAX_ALERT_LOGS as usize) as i64;
-        let sql = format!("{LOG_SELECT} ORDER BY id DESC LIMIT ?1");
-        read_rows(&self.reader(), &sql, [cap], map_alert_log_row)
+        let sql = format!("{} ORDER BY id DESC LIMIT ?1", AlertLogRow::SELECT);
+        read_rows(&self.reader(), &sql, [cap], AlertLogRow::decode)
     }
 
     pub fn alert_log(&self, id: i64) -> Result<Option<AlertLogRow>> {
-        let sql = format!("{LOG_SELECT} WHERE id = ?1");
-        read_optional(&self.conn(), &sql, [id], map_alert_log_row)
+        let sql = format!("{} WHERE id = ?1", AlertLogRow::SELECT);
+        read_optional(&self.conn(), &sql, [id], AlertLogRow::decode)
     }
 
     pub fn clear_alert_logs(&self) -> Result<()> {

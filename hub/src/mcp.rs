@@ -285,7 +285,7 @@ fn list_nodes(app: &App) -> Result<Value, String> {
             .iter()
             .map(|node| {
                 let agent = agents.get(&node.id);
-                let report = agent.and_then(|agent| agent.metrics.as_ref());
+                let report = agent.and_then(|agent| agent.metrics.as_deref());
                 json!({
                     "id": node.id,
                     "name": node.name,
@@ -315,7 +315,7 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
         .ok_or_else(|| format!("Node {id} not found"))?;
     let agents = app.agents();
     let agent = agents.get(&id);
-    let report = agent.and_then(|agent| agent.metrics.as_ref());
+    let report = agent.and_then(|agent| agent.metrics.as_deref());
     Ok(json!({
         "id": node.id,
         "name": node.name,
@@ -366,7 +366,7 @@ fn get_unlock_status(app: &App) -> Result<Value, String> {
             .map(|node| {
                 let unlocks = agents
                     .get(&node.id)
-                    .and_then(|agent| agent.metrics.as_ref())
+                    .and_then(|agent| agent.metrics.as_deref())
                     .and_then(Report::unlocks)
                     .unwrap_or(&[]);
                 json!({

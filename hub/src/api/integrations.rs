@@ -11,7 +11,7 @@ use axum::{
 use base64::Engine;
 use chrono::Utc;
 use ring::signature::{UnparsedPublicKey, ED25519};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reply;
@@ -20,7 +20,7 @@ use super::guard::{
     json_answer, no_such_node, with_public_cors, Admin,
 };
 use super::status::deser_string_or_csv;
-use super::views::{build_node_view, cached_sla, with_visible_nodes};
+use super::views::{cached_sla, export_fleet, with_visible_nodes};
 use crate::agent_ws;
 use crate::auth::authed;
 use crate::db::{self, Traffic};
@@ -219,10 +219,10 @@ pub async fn badge_node(
             Some(agent) => {
                 let cpu_pct = agent
                     .metrics
-                    .as_ref()
+                    .as_deref()
                     .and_then(|r| r.figure("cpu"))
                     .and_then(serde_json::Number::as_f64);
-                let mem_pct = agent.metrics.as_ref().and_then(|r| {
+                let mem_pct = agent.metrics.as_deref().and_then(|r| {
                     let used = r.figure("mem_used")?.as_f64()?;
                     let total = r
                         .figure("mem_total")
@@ -401,10 +401,10 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
             ));
 
             let mem_cap = agent
-                .and_then(|a| a.metrics.as_ref()?.figure("mem_total")?.as_i64())
+                .and_then(|a| a.metrics.as_deref()?.figure("mem_total")?.as_i64())
                 .unwrap_or(node.mem_total);
             let disk_cap = agent
-                .and_then(|a| a.metrics.as_ref()?.figure("disk_total")?.as_i64())
+                .and_then(|a| a.metrics.as_deref()?.figure("disk_total")?.as_i64())
                 .unwrap_or(node.disk_total);
             body.push_str(&format!("rustprobe_node_memory_total_bytes{{{lbl}}} {mem_cap}\n"));
             body.push_str(&format!("rustprobe_node_disk_total_bytes{{{lbl}}} {disk_cap}\n"));
@@ -413,7 +413,7 @@ pub async fn prometheus_metrics(State(app): State<Shared>, headers: HeaderMap) -
                 body.push_str(&format!("rustprobe_node_sla_30d_percent{{{lbl}}} {pct:.2}\n"));
             }
 
-            if let Some(report) = agent.and_then(|a| a.metrics.as_ref()) {
+            if let Some(report) = agent.and_then(|a| a.metrics.as_deref()) {
                 for (field, metric) in [
                     ("cpu", "rustprobe_node_cpu_percent"),
                     ("temp", "rustprobe_node_temperature_celsius"),
@@ -493,67 +493,34 @@ pub async fn fleet_overview(State(app): State<Shared>, headers: HeaderMap) -> Re
         Ok(list) => list,
         Err(err) => return with_public_cors(fail(err)),
     };
-    let traffic_map = app.db.all_traffic();
+    #[derive(Serialize)]
+    struct Overview {
+        generated_at: i64,
+        incidents: Vec<db::IncidentRow>,
+        nodes: Vec<Box<serde_json::value::RawValue>>,
+        summary: Value,
+        version: &'static str,
+    }
+
     let now = Utc::now();
-    let now_ts = now.timestamp();
-    let hub_zone = app.db.hub_zone();
-    let sla_map = cached_sla(&app, now, &hub_zone);
-    let incidents = app.db.public_incidents(None, now_ts).unwrap_or_default();
-
-    let (rendered, online_count, fleet_sla_30d) = {
-        let agents = app.agents();
-        let zero = Traffic::default();
-        let mut out = Vec::with_capacity(nodes.len());
-        let mut online = 0_usize;
-        let mut sla_sum = 0.0_f64;
-        let mut sla_n = 0_usize;
-        for node in &nodes {
-            let live = agents.get(&node.id);
-            if live.is_some() {
-                online += 1;
-            }
-            let node_sla = sla_map.get(&node.id).copied().unwrap_or((None, None));
-            if let Some(pct) = node_sla.0 {
-                sla_sum += pct;
-                sla_n += 1;
-            }
-            let view = build_node_view(
-                node,
-                live,
-                traffic_map.get(&node.id).unwrap_or(&zero),
-                node_sla,
-                false,
-                now,
-                &hub_zone,
-                None,
-            );
-            if let Ok(val) = serde_json::to_value(&view) {
-                out.push(val);
-            }
-        }
-        let fleet_sla = if sla_n > 0 {
-            Some(((sla_sum * 100.0) / sla_n as f64).round() / 100.0)
-        } else {
-            None
-        };
-        (out, online, fleet_sla)
-    };
-
-    let total = nodes.len();
+    let generated_at = now.timestamp();
+    let incidents = app.db.public_incidents(None, generated_at).unwrap_or_default();
+    let fleet = export_fleet(&app, now, nodes.iter(), true);
+    let summary = json!({
+        "total": nodes.len(),
+        "online": fleet.online,
+        "offline": nodes.len() - fleet.online,
+        "fleet_sla_30d": fleet.sla,
+    });
     with_public_cors((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "generated_at": now_ts,
-            "summary": {
-                "total": total,
-                "online": online_count,
-                "offline": total.saturating_sub(online_count),
-                "fleet_sla_30d": fleet_sla_30d,
-            },
-            "nodes": rendered,
-            "incidents": incidents,
-        })),
+        Json(Overview {
+            generated_at,
+            incidents,
+            nodes: fleet.nodes,
+            summary,
+            version: env!("CARGO_PKG_VERSION"),
+        }),
     ))
 }
 
@@ -572,7 +539,7 @@ pub async fn widget_overview(State(app): State<Shared>, headers: HeaderMap) -> R
         .take(4)
         .map(|n| {
             let live = agents.get(&n.id);
-            let cpu = live.and_then(|a| a.metrics.as_ref()?.figure("cpu"));
+            let cpu = live.and_then(|a| a.metrics.as_deref()?.figure("cpu"));
             json!({ "name": n.name, "online": live.is_some(), "metrics": { "cpu": cpu } })
         })
         .collect();

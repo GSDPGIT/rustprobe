@@ -6,7 +6,7 @@ use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 
-use super::models::{PingTask, ProbeDiagSummary, Span};
+use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::rolled_watermark;
 use super::{let_waiters_in, read_rows, Db, DETAIL_DAYS, PING_HOURS, PING_ROWS};
@@ -147,6 +147,12 @@ impl Db {
     pub const MAX_PROBES_PER_NODE: i64 = 64;
     pub const MIN_PROBE_INTERVAL: i64 = 5;
     const DELETED_TICKED: &str = "勾选的节点里有已被删除的，等列表刷新后再保存";
+
+    // The certificate pass needs neither the other protocols nor assignments.
+    pub(crate) fn certificate_checks(&self) -> Result<Vec<CertificateCheck>> {
+        let sql = format!("{} WHERE kind = 'http' ORDER BY sort, id", CertificateCheck::SELECT);
+        read_rows(&self.conn(), &sql, [], CertificateCheck::decode)
+    }
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
         let conn = self.conn();

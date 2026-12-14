@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{read_optional, read_rows};
 use super::models::{
-    map_ddns_rule_row, map_domain_watch_row, map_push_check_row, push_sample_stats,
+    map_ddns_rule_row, map_push_check_row, push_sample_stats,
     DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput, DomainWatchRow,
     PushCheckInput, PushCheckRow, SessionMeta,
 };
@@ -19,9 +19,6 @@ use super::{reported_text, Db};
 const PUSH_CHECK_SELECT: &str = "id, name, token_enc, group_name, interval_secs, grace_secs, \
     last_push_at, last_status, last_ping_ms, last_msg, down_since, notify, created_at, \
     public, node_id, chain, fail_streak, alert_after";
-
-const DOMAIN_WATCH_SELECT: &str = "id, name, domain, port, expect_dns, interval_secs, domain_days, \
-    cert_days, chain_ok, dns_ok, resolved_ips, last_error, last_check_at, alert_days, created_at";
 
 const DDNS_RULE_SELECT: &str = "id, node_id, provider, zone_id, record_name, token_enc, ip_mode, \
     last_ip, last_sync_at, last_error, enabled, created_at";
@@ -38,13 +35,13 @@ impl Db {
     pub const MAX_DDNS_RULES: i64 = 128;
 
     pub fn domain_watches(&self) -> Result<Vec<DomainWatchRow>> {
-        let sql = format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch ORDER BY id");
-        read_rows(&self.reader(), &sql, [], map_domain_watch_row)
+        let sql = format!("{} ORDER BY id", DomainWatchRow::SELECT);
+        read_rows(&self.reader(), &sql, [], DomainWatchRow::decode)
     }
 
     pub fn domain_watch(&self, id: i64) -> Result<Option<DomainWatchRow>> {
-        let sql = format!("SELECT {DOMAIN_WATCH_SELECT} FROM domain_watch WHERE id = ?1");
-        read_optional(&self.reader(), &sql, [id], map_domain_watch_row)
+        let sql = format!("{} WHERE id = ?1", DomainWatchRow::SELECT);
+        read_optional(&self.reader(), &sql, [id], DomainWatchRow::decode)
     }
 
     pub fn create_domain_watch(&self, input: &DomainWatchInput) -> Result<i64> {

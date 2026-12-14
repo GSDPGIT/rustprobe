@@ -2,7 +2,11 @@
 //! hysteresis metric thresholds, hardware/service/homelab checks, SSL certs,
 //! push watchdogs, expiry reminders, and fleet digests.
 
-use std::{collections::{BTreeMap, HashMap, HashSet}, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
@@ -28,7 +32,7 @@ enum Gauge { Cpu, Mem, Disk, Loss }
 
 const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Latch { streak: u8, active: bool }
 
 impl Latch {
@@ -61,23 +65,107 @@ impl SweepClock {
     }
 }
 
+#[derive(Default)]
+struct Presence {
+    absent: Option<i64>,
+    returned: Option<i64>,
+}
+
+enum Reachability {
+    Unchanged,
+    Down(i64),
+    Recovered,
+}
+
+// The steady clock measures grace and flap windows. Only persisted timestamps
+// and display durations use wall time, which can jump between sweeps.
+impl Presence {
+    fn observe(&mut self, sample: &Sample<'_>, steady: i64, grace: i64, armed: bool) -> Reachability {
+        let node = sample.node;
+        if sample.online {
+            if self.absent.take().is_some_and(|start| steady - start >= grace) {
+                self.returned = Some(steady);
+            }
+            return if node.down_since > 0 { Reachability::Recovered } else { Reachability::Unchanged };
+        }
+        if !sample.visible() {
+            self.absent = None;
+        } else if node.last_seen != 0 {
+            let start = *self.absent.get_or_insert(steady);
+            let flapping = self.returned.is_some_and(|back| start - back < FLAP_WINDOW_SECS);
+            let delay = if flapping { FLAP_GRACE_SECS } else { grace };
+            if armed && node.notify && node.down_since == 0 && steady - start >= delay {
+                return Reachability::Down(node.last_seen);
+            }
+        }
+        Reachability::Unchanged
+    }
+}
+
+#[derive(Default)]
+struct Health {
+    gauges: [Latch; GAUGES.len()],
+    containers: HashSet<String>,
+    disks: HashSet<String>,
+    services: HashSet<String>,
+    homelab: HashSet<String>,
+    oom: Option<(String, u64)>,
+}
+
+impl Health {
+    fn new_kills(&mut self, report: &Report) -> Option<(u64, u64)> {
+        let count = report.figure("oom_kills")?.as_u64()?;
+        // A changed interface digest after '/' is not a new kernel boot.
+        let epoch = report.boot_id_str().unwrap_or_default();
+        let boot = epoch.split_once('/').map_or(epoch, |(id, _)| id);
+        match &mut self.oom {
+            Some((id, last)) if id == boot => {
+                let previous = std::mem::replace(last, count);
+                (count > previous).then(|| (count - previous, count))
+            }
+            _ => {
+                self.oom = Some((boot.to_owned(), count));
+                None
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct NodeWatch {
+    presence: Presence,
+    health: Option<Box<Health>>,
+}
+
 struct WatchState {
-    absent_since: HashMap<i64, i64>, returned_at: HashMap<i64, i64>,
-    latches: HashMap<(i64, Gauge), Latch>, cert_days_sent: HashMap<i64, (NaiveDate, bool)>,
-    containers_bad: HashMap<i64, HashSet<String>>, smart_bad: HashMap<i64, HashSet<String>>,
-    services_down: HashMap<i64, HashSet<String>>, oom_baseline: HashMap<i64, (String, u64)>,
-    homelab_bad: HashMap<i64, HashSet<String>>, cooldowns: HashMap<(i64, String), i64>,
+    nodes: HashMap<i64, NodeWatch>,
+    cert_days_sent: HashMap<i64, (NaiveDate, bool)>,
+    cooldowns: HashMap<(i64, String), i64>,
     traffic_err: Recurring,
 }
 
 impl Default for WatchState {
     fn default() -> Self {
         Self {
-            absent_since: HashMap::new(), returned_at: HashMap::new(), latches: HashMap::new(),
-            cert_days_sent: HashMap::new(), containers_bad: HashMap::new(), smart_bad: HashMap::new(),
-            services_down: HashMap::new(), oom_baseline: HashMap::new(), homelab_bad: HashMap::new(),
-            cooldowns: HashMap::new(), traffic_err: Recurring::new("recording the traffic steps announced"),
+            nodes: HashMap::new(),
+            cert_days_sent: HashMap::new(),
+            cooldowns: HashMap::new(),
+            traffic_err: Recurring::new("recording the traffic steps announced"),
         }
+    }
+}
+
+struct Sample<'a> {
+    node: &'a Node,
+    in_group: bool,
+    muted: bool,
+    online: bool,
+    report: Option<Arc<Report>>,
+}
+
+impl Sample<'_> {
+    fn visible(&self) -> bool {
+        self.in_group && !self.muted
     }
 }
 
@@ -430,97 +518,59 @@ fn diagnose_smart(s: &SmartInfo) -> Option<String> {
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
     let nodes = app.db.nodes()?;
     let active_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
-    st.absent_since.retain(|id, _| active_ids.contains(id));
-    st.returned_at.retain(|id, _| active_ids.contains(id));
-    st.latches.retain(|(id, _), _| active_ids.contains(id));
-    st.containers_bad.retain(|id, _| active_ids.contains(id));
-    st.smart_bad.retain(|id, _| active_ids.contains(id));
-    st.services_down.retain(|id, _| active_ids.contains(id));
-    st.oom_baseline.retain(|id, _| active_ids.contains(id));
-    st.homelab_bad.retain(|id, _| active_ids.contains(id));
-    st.cooldowns
-        .retain(|(id, _), ts| active_ids.contains(id) && now >= *ts && now - *ts < ITEM_COOLDOWN_SECS);
+    st.nodes.retain(|id, _| active_ids.contains(id));
+    st.cooldowns.retain(|(id, _), ts| {
+        active_ids.contains(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
+    });
 
     let grace = read_int(app, "notify_grace") * 60;
     let armed = has_any_channel(app);
     let allowed = load_allowed_groups(app);
+    let samples: Vec<_> = {
+        let agents = app.agents();
+        nodes.iter().map(|node| {
+            let agent = agents.get(&node.id);
+            let muted = node.mute_until > now;
+            let in_group = matches_group_filter(&allowed, &node.group);
+            let report = agent
+                .filter(|_| armed && in_group && !muted && node.notify)
+                .and_then(|live| live.metrics.clone());
+            Sample { node, in_group, muted, online: agent.is_some(), report }
+        }).collect()
+    };
 
-    let reports: HashMap<i64, Option<Report>> = app
-        .agents()
-        .iter()
-        .map(|(&id, a)| (id, a.metrics.clone()))
-        .collect();
-
-    let (mut went_down, mut came_back) = (Vec::new(), Vec::new());
-    for node in &nodes {
-        let muted = node.mute_until > now;
-        let ok_grp = matches_group_filter(&allowed, &node.group);
-        if reports.contains_key(&node.id) {
-            if st
-                .absent_since
-                .remove(&node.id)
-                .is_some_and(|since| steady - since >= grace)
-            {
-                st.returned_at.insert(node.id, steady);
-            }
-            if node.down_since > 0 {
+    let mut changes = Changes::default();
+    for sample in &samples {
+        let node = sample.node;
+        let presence = &mut st.nodes.entry(node.id).or_default().presence;
+        match presence.observe(sample, steady, grace, armed) {
+            Reachability::Unchanged => {}
+            Reachability::Recovered => {
                 app.db.set_down_since(node.id, 0)?;
-                if !muted && ok_grp {
-                    came_back.push((
-                        node.name.as_str(),
-                        node.group.as_str(),
-                        format!("离线 {}", format_span(now - node.down_since)),
-                    ));
+                if sample.visible() {
+                    changes.record(node, false, format!("离线 {}", format_span(now - node.down_since)));
                 }
             }
-            continue;
-        }
-        if muted || !ok_grp {
-            st.absent_since.remove(&node.id);
-            continue;
-        }
-        if node.last_seen == 0 {
-            continue;
-        }
-        let since = *st.absent_since.entry(node.id).or_insert(steady);
-        let is_flapping = st
-            .returned_at
-            .get(&node.id)
-            .is_some_and(|&back| since - back < FLAP_WINDOW_SECS);
-        let wait = if is_flapping { FLAP_GRACE_SECS } else { grace };
-        if armed && node.notify && node.down_since == 0 && steady - since >= wait {
-            let clamped = node.last_seen.min(now);
-            app.db.set_down_since(node.id, clamped)?;
-            went_down.push((
-                node.name.as_str(),
-                node.group.as_str(),
-                format!("最后上报 {}", format_clock(clamped, app.db.hub_zone())),
-            ));
+            Reachability::Down(seen) => {
+                let since = seen.min(now);
+                app.db.set_down_since(node.id, since)?;
+                changes.record(node, true, format!("最后上报 {}", format_clock(since, app.db.hub_zone())));
+            }
         }
     }
-
-    let mut notes: Vec<Note> = [
-        pack_note("offline", "🔴", "离线", went_down),
-        pack_note("online", "🟢", "恢复在线", came_back),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    sweep_traffic(app, st, &nodes, &active_ids, &allowed, armed, now, &mut notes)?;
-    sweep_metrics_and_health(app, st, &nodes, &reports, &allowed, armed, now, &mut notes);
+    let mut notes = Vec::new();
+    changes.append_to(&mut notes, ("offline", "🔴", "离线"), ("online", "恢复在线"));
+    sweep_traffic(app, st, &samples, &active_ids, armed, &mut notes)?;
+    sweep_metrics_and_health(app, st, &samples, armed, now, &mut notes);
     Ok(notes)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sweep_traffic(
     app: &App,
     st: &mut WatchState,
-    nodes: &[Node],
+    samples: &[Sample<'_>],
     active_ids: &HashSet<i64>,
-    allowed: &[String],
     armed: bool,
-    now: i64,
     notes: &mut Vec<Note>,
 ) -> Result<()> {
     let pct_limit = read_int(app, "notify_traffic");
@@ -546,10 +596,11 @@ fn sweep_traffic(
     tracker.retain(|id, _| active_ids.contains(id));
 
     let mut alerts = Vec::new();
-    for node in nodes
-        .iter()
-        .filter(|n| n.traffic_limit > 0 && n.mute_until <= now && matches_group_filter(allowed, &n.group))
-    {
+    for sample in samples {
+        let node = sample.node;
+        if !sample.visible() || node.traffic_limit <= 0 {
+            continue;
+        }
         let Some(t) = traffic_map.get(&node.id) else {
             continue;
         };
@@ -641,8 +692,8 @@ impl<'a> Threshold<'a> {
         Self { gauge, limit, required, changes: Changes::default() }
     }
 
-    fn sample(&mut self, st: &mut WatchState, node: &'a Node, pct: f64, source: Option<&str>) {
-        let latch = st.latches.entry((node.id, self.gauge)).or_default();
+    fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>) {
+        let latch = &mut health.gauges[self.gauge as usize];
         let Some(high) = latch.feed(pct, self.limit, self.required) else {
             return;
         };
@@ -705,13 +756,10 @@ impl ItemSweep<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sweep_metrics_and_health(
     app: &App,
     st: &mut WatchState,
-    nodes: &[Node],
-    reports: &HashMap<i64, Option<Report>>,
-    allowed: &[String],
+    samples: &[Sample<'_>],
     armed: bool,
     now: i64,
     notes: &mut Vec<Note>,
@@ -729,30 +777,8 @@ fn sweep_metrics_and_health(
     let on_oom = read_toggle(app, "notify_oom", true);
     let on_homelab = read_toggle(app, "notify_homelab", true);
 
-    st.latches.retain(|(_, g), _| match g {
-        Gauge::Cpu => cpu_lim > 0,
-        Gauge::Mem => mem_lim > 0,
-        Gauge::Disk => disk_lim > 0,
-        Gauge::Loss => loss_lim > 0,
-    });
     if cert_lim <= 0 {
         st.cert_days_sent.clear();
-    }
-    for (enabled, active) in [
-        (on_container, &mut st.containers_bad),
-        (on_smart, &mut st.smart_bad),
-        (on_service, &mut st.services_down),
-        (on_homelab, &mut st.homelab_bad),
-    ] {
-        if !enabled {
-            active.clear();
-        }
-    }
-    if !on_oom {
-        st.oom_baseline.clear();
-    }
-    if !armed {
-        return;
     }
 
     let mut cpu = Threshold::new(Gauge::Cpu, cpu_lim, metric_req);
@@ -766,53 +792,72 @@ fn sweep_metrics_and_health(
     let mut oom = Vec::new();
     let mut homelab = Changes::default();
 
-    for node in nodes {
-        if !node.notify || !matches_group_filter(allowed, &node.group) {
-            for g in GAUGES {
-                st.latches.remove(&(node.id, g));
-            }
-            st.containers_bad.remove(&node.id);
-            st.smart_bad.remove(&node.id);
-            st.services_down.remove(&node.id);
-            st.oom_baseline.remove(&node.id);
-            st.homelab_bad.remove(&node.id);
+    for sample in samples {
+        let node = sample.node;
+        let slot = &mut st.nodes.entry(node.id).or_default().health;
+        if armed && (!node.notify || !sample.in_group) {
+            *slot = None;
             continue;
         }
-        let Some(report) = reports.get(&node.id).filter(|_| node.mute_until <= now) else {
-            for g in GAUGES {
-                if let Some(latch) = st.latches.get_mut(&(node.id, g)) {
-                    latch.streak = 0;
-                }
+        // With no previous health state there is nothing to pause or reset.
+        if slot.is_none() && (!armed || !sample.online || sample.muted) {
+            continue;
+        }
+        let health = slot.get_or_insert_with(Box::default);
+        for threshold in [&cpu, &mem, &disk, &loss] {
+            if threshold.limit <= 0 {
+                health.gauges[threshold.gauge as usize] = Latch::default();
+            }
+        }
+        for (enabled, active) in [
+            (on_container, &mut health.containers),
+            (on_smart, &mut health.disks),
+            (on_service, &mut health.services),
+            (on_homelab, &mut health.homelab),
+        ] {
+            if !enabled {
+                active.clear();
+            }
+        }
+        if !on_oom {
+            health.oom = None;
+        }
+        if !armed {
+            continue;
+        }
+        if !sample.online || sample.muted {
+            for latch in &mut health.gauges {
+                latch.streak = 0;
             }
             continue;
-        };
+        }
         // Ping results can arrive before a connected agent's first metrics report.
         if loss_lim > 0 {
             loss_nodes.push(node);
         }
-        let Some(rep) = report else { continue };
+        let Some(rep) = sample.report.as_deref() else { continue };
         let name = node.name.as_str();
         let group = node.group.as_str();
 
         if cpu_lim > 0 {
             if let Some(pct) = rep.figure("cpu").and_then(serde_json::Number::as_f64) {
-                cpu.sample(st, node, pct, None);
+                cpu.sample(health, node, pct, None);
             }
         }
         if mem_lim > 0 {
             if let Some(pct) = used_pct(rep, "mem_used", "mem_total", node.mem_total) {
-                mem.sample(st, node, pct, None);
+                mem.sample(health, node, pct, None);
             }
         }
         if disk_lim > 0 {
             if let Some((pct, mount)) = disk_usage(rep, node.disk_total, disk_lim) {
-                disk.sample(st, node, pct, mount);
+                disk.sample(health, node, pct, mount);
             }
         }
 
         let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
         if let Some(list) = rep.containers().filter(|_| on_container) {
-            let seen = st.containers_bad.entry(node.id).or_default();
+            let seen = &mut health.containers;
             let mut current = HashSet::new();
             for c in list.iter().filter(|c| !c.name.is_empty() && container_unhealthy(c)) {
                 current.insert(c.name.as_str());
@@ -829,7 +874,7 @@ fn sweep_metrics_and_health(
         }
 
         if let Some(list) = rep.smart().filter(|_| on_smart) {
-            let seen = st.smart_bad.entry(node.id).or_default();
+            let seen = &mut health.disks;
             let mut current = HashSet::new();
             for d in list.iter().filter(|d| !d.device.is_empty()) {
                 if let Some(msg) = diagnose_smart(d) {
@@ -843,7 +888,7 @@ fn sweep_metrics_and_health(
         }
 
         if let Some(list) = rep.services().filter(|_| on_service) {
-            let down = st.services_down.entry(node.id).or_default();
+            let down = &mut health.services;
             let mut current = HashSet::new();
             for svc in list {
                 let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
@@ -874,21 +919,14 @@ fn sweep_metrics_and_health(
         }
 
         if on_oom {
-            if let Some(kills) = rep.figure("oom_kills").and_then(serde_json::Number::as_u64) {
-                // The interface digest following '/' is a traffic epoch, not a kernel reboot.
-                let epoch = rep.boot_id_str().unwrap_or_default();
-                let boot = epoch.split_once('/').map_or(epoch, |(boot, _)| boot);
-                if let Some((prev_boot, prev)) = st.oom_baseline.insert(node.id, (boot.to_owned(), kills)) {
-                    if prev_boot == boot && kills > prev {
-                        let msg = format!("新增 {} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）", kills - prev);
-                        oom.push((name, group, msg));
-                    }
-                }
+            if let Some((delta, kills)) = health.new_kills(rep) {
+                let msg = format!("新增 {delta} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）");
+                oom.push((name, group, msg));
             }
         }
 
         if on_homelab {
-            let seen = st.homelab_bad.entry(node.id).or_default();
+            let seen = &mut health.homelab;
             if let Some(ups) = rep.ups() {
                 let on_batt = ups.status.split_whitespace()
                     .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
@@ -913,12 +951,16 @@ fn sweep_metrics_and_health(
         }
     }
 
-    if loss_lim > 0 {
+    if !armed {
+        return;
+    }
+    if !loss_nodes.is_empty() {
         let ids: Vec<i64> = loss_nodes.iter().map(|n| n.id).collect();
         if let Ok(losses) = app.db.recent_ping_loss(&ids, now) {
             for node in loss_nodes {
-                if let Some((probe, pct)) = losses.get(&node.id) {
-                    loss.sample(st, node, *pct, Some(probe));
+                let health = st.nodes.get_mut(&node.id).and_then(|state| state.health.as_deref_mut());
+                if let (Some(latches), Some((probe, pct))) = (health, losses.get(&node.id)) {
+                    loss.sample(latches, node, *pct, Some(probe));
                 }
             }
         }
@@ -939,16 +981,15 @@ fn sweep_metrics_and_health(
 }
 
 fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) -> Option<Note> {
-    let tasks = app.db.ping_tasks().ok()?;
+    let tasks = app.db.certificate_checks().ok()?;
     let today = Utc
         .timestamp_opt(now, 0)
         .single()
         .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
-    let http = tasks.iter().filter(|task| task.kind == "http");
-    let ids: HashSet<_> = http.clone().map(|task| task.id).collect();
+    let ids: HashSet<_> = tasks.iter().map(|task| task.id).collect();
     st.cert_days_sent.retain(|id, _| ids.contains(id));
     let mut certs = Vec::new();
-    for task in http {
+    for task in &tasks {
         let Some(days) = task.last_cert_days else { continue };
         if days > cert_lim {
             st.cert_days_sent.remove(&task.id);
@@ -974,6 +1015,34 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
 #[cfg(test)]
 mod tests {
     #[test]
+    fn muted_samples_interrupt_streaks_but_group_removal_forgets_active_alerts() {
+        let app = test_app();
+        arm(&app);
+        let now = 1_850_000_000;
+        let id = mk_node(&app, "east", true, now);
+        online(&app, id);
+        app.db.set("notify_cpu", "80").unwrap();
+        let mut watch = WatchState::default();
+        let mut tick = |step: i64, cpu: i64| {
+            let report = serde_json::from_value(json!({ "cpu": cpu })).unwrap();
+            app.agents_mut().get_mut(&id).unwrap().publish_report(report);
+            run_sweep(&app, &mut watch, now + step * 30, step * 30).unwrap()
+                .into_iter().map(|note| note.event).collect::<Vec<_>>()
+        };
+        assert!(tick(0, 90).is_empty());
+        assert!(tick(1, 90).is_empty());
+        app.db.update_node(id, &NodePatch { mute_until: Some(now + 90), ..Default::default() }).unwrap();
+        for step in 2..5 {
+            assert!(tick(step, 90).is_empty());
+        }
+        assert_eq!(tick(5, 90), ["cpu"]);
+        app.db.set("notify_groups", "other").unwrap();
+        assert!(tick(6, 90).is_empty());
+        app.db.set("notify_groups", "").unwrap();
+        assert!(tick(7, 10).is_empty());
+    }
+
+    #[test]
     fn regression_oom_baseline_tracks_boot_not_interface_membership() {
         for (second, expected_count) in [
             ("bootA/1111111111111111", 1),
@@ -991,7 +1060,7 @@ mod tests {
                 let rep: crate::agent_ws::Report = serde_json::from_value(json!({
                     "boot_id": boot, "cpu": 5.0, "oom_kills": kills
                 })).unwrap();
-                app.agents_mut().get_mut(&id).unwrap().metrics = Some(rep);
+                app.agents_mut().get_mut(&id).unwrap().publish_report(rep);
                 let notices = run_sweep(&app, &mut watch, now + dt, dt).unwrap();
                 if dt > 0 {
                     let count = notices.iter().filter(|n| n.event == "oom").count();
@@ -1177,7 +1246,7 @@ mod tests {
                 "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
             }))
             .unwrap();
-            app.agents_mut().get_mut(&id).unwrap().metrics = Some(rep);
+            app.agents_mut().get_mut(&id).unwrap().publish_report(rep);
         };
 
         let mut st = WatchState::default();
@@ -1228,7 +1297,7 @@ mod tests {
                 "disks": [{"fs": "ext4", "mount": "/data", "used": used, "total": 100}],
                 "services": [{"name": "db", "ok": ok}]
             })).unwrap();
-            app.agents_mut().get_mut(&id).unwrap().metrics = Some(report);
+            app.agents_mut().get_mut(&id).unwrap().publish_report(report);
             run_sweep(&app, &mut watch, now + dt, dt).unwrap()
         };
         assert!(sweep(0, 80, true).is_empty());

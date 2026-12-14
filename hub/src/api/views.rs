@@ -16,7 +16,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 
 use super::{
     guard::{accepts, answer, can_read_node, fail, lock_sync, with_public_cors, ViewerUser, HISTORY_GATE},
@@ -276,70 +276,139 @@ fn node_addresses<'a>(node: &'a Node) -> (Vec<Address<'a>>, &'a str, &'a str) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_node_view<'a>(
-    node: &'a Node,
-    agent: Option<&'a Agent>,
-    traffic: &'a Traffic,
-    sla: db::NodeSla,
-    full: bool,
+// One set of lookups and one clock for every row in a response. Only live
+// snapshots need probe diagnostics; published exports leave them absent.
+struct FleetReadings {
     now: DateTime<Utc>,
-    hub_zone: &Zone,
-    diag: Option<db::ProbeDiagSummary>,
-) -> NodeView<'a> {
-    let report = agent.and_then(|a| a.metrics.as_ref());
-    let live_cap = |field: &str, stored: i64| {
-        report.and_then(|r| r.figure(field)?.as_i64()).unwrap_or(stored)
-    };
-    let last_seen = agent.map(|a| a.last_seen).filter(|ts| *ts > 0).unwrap_or(node.last_seen);
-    let online = agent.is_some();
-    let net_diag = crate::netdiag::diagnose_node(
-        online,
-        last_seen,
-        node.down_since,
-        node.mute_until,
-        now.timestamp(),
-        diag,
-    );
-    let gated = |value: &'a str| full.then_some(value);
-    let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
-    let expires_in = node
-        .expires_at
-        .as_deref()
-        .and_then(|raw| raw.parse::<NaiveDate>().ok())
-        .map(|exp| (exp - Zone::billing(&node.billing_timezone, hub_zone).date(now)).num_days());
+    zone: Zone,
+    usage: HashMap<i64, Traffic>,
+    empty: Traffic,
+    uptime: Arc<HashMap<i64, db::NodeSla>>,
+    diagnostics: Option<Arc<HashMap<i64, db::ProbeDiagSummary>>>,
+}
 
-    NodeView {
-        addresses: full.then_some(addresses),
-        agent_version: &node.agent_version, arch: &node.arch, billing_cycle: &node.billing_cycle,
-        billing_timezone: gated(&node.billing_timezone),
-        country: if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
-        country_auto: gated(&node.country), country_pin: gated(&node.country_pin),
-        cpu_cores: node.cpu_cores, cpu_name: &node.cpu_name, currency: &node.currency,
-        day_rx: traffic.day_rx, day_tx: traffic.day_tx,
-        disk_total: live_cap("disk_total", node.disk_total),
-        expires_at: node.expires_at.as_deref(), expires_in, group: &node.group,
-        hostname: gated(&node.hostname), id: node.id,
-        interval: full.then(|| agent.and_then(Agent::interval)),
-        ip: gated(&node.ip), ip_rir_country: &node.ip_rir_country,
-        ipv4: gated(&node.ipv4), ipv4_auto: gated(ipv4_auto), ipv4_pin: gated(&node.ipv4_pin),
-        ipv6: gated(&node.ipv6), ipv6_auto: gated(ipv6_auto), ipv6_pin: gated(&node.ipv6_pin),
-        kernel: &node.kernel, last_seen,
-        last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
-        mem_total: live_cap("mem_total", node.mem_total),
-        metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware: false }),
-        month_rx: traffic.month_rx, month_start: &traffic.month_start, month_tx: traffic.month_tx,
-        month_used: traffic.month_used(&node.traffic_mode), mute_until: node.mute_until,
-        name: &node.name, net_diag, notify: full.then_some(node.notify), online,
-        os: &node.os, price: node.price, probe_extra: full.then_some(node.probe_extra),
-        public: node.public, public_remark: &node.public_remark,
-        rbl_hits: crate::netdiag::parse_rbl_hits(&node.rbl_hits), remark: gated(&node.remark),
-        sla_30d: sla.0, sort: node.sort, swap_total: live_cap("swap_total", node.swap_total),
-        total_rx: traffic.total_rx, total_tx: traffic.total_tx, traffic_base: node.traffic_base,
-        traffic_limit: node.traffic_limit, traffic_mode: &node.traffic_mode,
-        traffic_reset_day: node.traffic_reset_day, traffic_reset_time: full.then_some(node.traffic_reset_time),
-        uptime_bars: sla.1, virt: &node.virt, watch_targets: gated(&node.watch_targets),
+impl FleetReadings {
+    fn load(app: &App, now: DateTime<Utc>, live: bool) -> Self {
+        let zone = app.db.hub_zone();
+        Self {
+            now,
+            usage: app.db.all_traffic(),
+            empty: Traffic::default(),
+            uptime: cached_sla(app, now, &zone),
+            diagnostics: live.then(|| cached_diag(app, now.timestamp())),
+            zone,
+        }
     }
+
+    fn project<'a>(&'a self, node: &'a Node, agent: Option<&'a Agent>, full: bool) -> NodeView<'a> {
+        let traffic = self.usage.get(&node.id).unwrap_or(&self.empty);
+        let sla = self.uptime.get(&node.id).copied().unwrap_or_default();
+        let diag = self.diagnostics.as_ref().and_then(|map| map.get(&node.id)).copied();
+        let now = self.now;
+        let hub_zone = &self.zone;
+        let report = agent.and_then(|a| a.metrics.as_deref());
+        let live_cap = |field: &str, stored: i64| {
+            report.and_then(|r| r.figure(field)?.as_i64()).unwrap_or(stored)
+        };
+        let last_seen = agent.map(|a| a.last_seen).filter(|ts| *ts > 0).unwrap_or(node.last_seen);
+        let online = agent.is_some();
+        let net_diag = crate::netdiag::diagnose_node(
+            online,
+            last_seen,
+            node.down_since,
+            node.mute_until,
+            now.timestamp(),
+            diag,
+        );
+        let gated = |value: &'a str| full.then_some(value);
+        let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
+        let expires_in = node
+            .expires_at
+            .as_deref()
+            .and_then(|raw| raw.parse::<NaiveDate>().ok())
+            .map(|exp| (exp - Zone::billing(&node.billing_timezone, hub_zone).date(now)).num_days());
+
+        NodeView {
+            addresses: full.then_some(addresses),
+            agent_version: &node.agent_version, arch: &node.arch, billing_cycle: &node.billing_cycle,
+            billing_timezone: gated(&node.billing_timezone),
+            country: if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
+            country_auto: gated(&node.country), country_pin: gated(&node.country_pin),
+            cpu_cores: node.cpu_cores, cpu_name: &node.cpu_name, currency: &node.currency,
+            day_rx: traffic.day_rx, day_tx: traffic.day_tx,
+            disk_total: live_cap("disk_total", node.disk_total),
+            expires_at: node.expires_at.as_deref(), expires_in, group: &node.group,
+            hostname: gated(&node.hostname), id: node.id,
+            interval: full.then(|| agent.and_then(Agent::interval)),
+            ip: gated(&node.ip), ip_rir_country: &node.ip_rir_country,
+            ipv4: gated(&node.ipv4), ipv4_auto: gated(ipv4_auto), ipv4_pin: gated(&node.ipv4_pin),
+            ipv6: gated(&node.ipv6), ipv6_auto: gated(ipv6_auto), ipv6_pin: gated(&node.ipv6_pin),
+            kernel: &node.kernel, last_seen,
+            last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
+            mem_total: live_cap("mem_total", node.mem_total),
+            metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware: false }),
+            month_rx: traffic.month_rx, month_start: &traffic.month_start, month_tx: traffic.month_tx,
+            month_used: traffic.month_used(&node.traffic_mode), mute_until: node.mute_until,
+            name: &node.name, net_diag, notify: full.then_some(node.notify), online,
+            os: &node.os, price: node.price, probe_extra: full.then_some(node.probe_extra),
+            public: node.public, public_remark: &node.public_remark,
+            rbl_hits: crate::netdiag::parse_rbl_hits(&node.rbl_hits), remark: gated(&node.remark),
+            sla_30d: sla.0, sort: node.sort, swap_total: live_cap("swap_total", node.swap_total),
+            total_rx: traffic.total_rx, total_tx: traffic.total_tx, traffic_base: node.traffic_base,
+            traffic_limit: node.traffic_limit, traffic_mode: &node.traffic_mode,
+            traffic_reset_day: node.traffic_reset_day, traffic_reset_time: full.then_some(node.traffic_reset_time),
+            uptime_bars: sla.1, virt: &node.virt, watch_targets: gated(&node.watch_targets),
+        }
+    }
+}
+
+pub(super) struct FleetExport {
+    pub nodes: Vec<Box<RawValue>>,
+    pub online: usize,
+    pub sla: Option<f64>,
+}
+
+// Release the agent lock before any matrix query or network write. Keep
+// serialized rows instead of building and cloning a JSON tree per node.
+pub(super) fn export_fleet<'a>(
+    app: &App,
+    now: DateTime<Utc>,
+    selected: impl Iterator<Item = &'a Node>,
+    show_hardware: bool,
+) -> FleetExport {
+    let readings = FleetReadings::load(app, now, false);
+    let agents = app.agents();
+    let mut nodes = Vec::with_capacity(selected.size_hint().0);
+    let mut online = 0;
+    let mut total = 0.0;
+    let mut samples = 0_usize;
+    for node in selected {
+        let mut view = readings.project(node, agents.get(&node.id), false);
+        online += usize::from(view.online);
+        if let Some(value) = view.sla_30d {
+            total += value;
+            samples += 1;
+        }
+        if !show_hardware {
+            view.price = 0.0;
+            view.currency = "";
+            view.billing_cycle = "";
+            view.expires_at = None;
+            view.expires_in = None;
+            view.cpu_name = "";
+            view.os = "";
+            view.kernel = "";
+            view.virt = "";
+            if let Some(metrics) = &mut view.metrics {
+                metrics.strip_hardware = true;
+            }
+        }
+        if let Ok(row) = serde_json::value::to_raw_value(&view) {
+            nodes.push(row);
+        }
+    }
+    let sla = (samples > 0).then(|| (total * 100.0 / samples as f64).round() / 100.0);
+    FleetExport { nodes, online, sla }
 }
 
 // Readers keep an immutable map across serialization without holding the
@@ -402,28 +471,12 @@ fn render_filtered_views<T>(
     visit: impl FnOnce(&[NodeView<'_>]) -> T,
 ) -> anyhow::Result<T> {
     let nodes = app.db.nodes()?;
-    let traffic_map = app.db.all_traffic();
-    let hub_zone = app.db.hub_zone();
-    let now = Utc::now();
-    let sla_map = cached_sla(app, now, &hub_zone);
-    let diag_map = cached_diag(app, now.timestamp());
+    let readings = FleetReadings::load(app, Utc::now(), true);
     let agents = app.agents();
-    let zero_traffic = Traffic::default();
     let views: Vec<_> = nodes
         .iter()
-        .filter(|n| keep(n))
-        .map(|n| {
-            build_node_view(
-                n,
-                agents.get(&n.id),
-                traffic_map.get(&n.id).unwrap_or(&zero_traffic),
-                sla_map.get(&n.id).copied().unwrap_or((None, None)),
-                full,
-                now,
-                &hub_zone,
-                diag_map.get(&n.id).copied(),
-            )
-        })
+        .filter(|node| keep(node))
+        .map(|node| readings.project(node, agents.get(&node.id), full))
         .collect();
     Ok(visit(&views))
 }
