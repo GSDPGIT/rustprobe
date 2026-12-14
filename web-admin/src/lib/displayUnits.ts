@@ -1,48 +1,8 @@
-const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const
-export const FOREVER = "∞"
-
-export function bytes(amount: number, decimals?: number, radix = 1024): string {
-  if (!amount || amount < 1) return "0 B"
-  const exp = Math.min(Math.floor(Math.log(amount) / Math.log(radix)), BYTE_UNITS.length - 1)
-  const scaled = amount / radix ** exp
-  const precision = exp === 0 ? 0 : (decimals ?? (scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2))
-  return `${scaled.toFixed(precision)} ${BYTE_UNITS[exp]}`
-}
+import { bytes, cachedIntl, duration, money } from "../../../web-shared/units.ts"
+export { bytes, FOREVER, money } from "../../../web-shared/units.ts"
 
 export const rate = (bps: number): string => `${bytes(bps)}/s`
-
-export function uptime(secs: number): string {
-  if (!secs) return "—"
-  const d = Math.floor(secs / 86_400)
-  const h = Math.floor((secs % 86_400) / 3600)
-  const m = Math.floor((secs % 3600) / 60)
-  if (d > 0) return `${d} 天 ${h} 小时`
-  if (h > 0) return `${h} 小时 ${m} 分`
-  return `${m} 分`
-}
-
-function cachedIntl<T>(build: (code: string) => T) {
-  const formats = new Map<string, T | null>()
-  return (code: string) => {
-    if (!formats.has(code)) {
-      if (formats.size >= 1024) formats.clear()
-      try {
-        formats.set(code, build(code))
-      } catch {
-        formats.set(code, null)
-      }
-    }
-    return formats.get(code)
-  }
-}
-
-const amountFormat = cachedIntl((currency) =>
-  new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 }),
-)
-
-export function money(val: number, currency: string): string {
-  return amountFormat(currency)?.format(val) ?? `${currency} ${val.toFixed(2)}`.trim()
-}
+export const uptime = (secs: number) => duration(secs, "admin")
 
 export function displayNames(type: "currency" | "region") {
   let names: Intl.DisplayNames

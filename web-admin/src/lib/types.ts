@@ -1,3 +1,6 @@
+import type { MatrixCell as LatencyMatrixCell, NodeHealthSummary as AdminNodeHealth } from "../../../web-shared/latency.ts"
+export type { LatencyMatrixCell, AdminNodeHealth }
+
 export type Source = "manual" | "interface" | "exit" | "connection"
 export type UserRole = "admin" | "operator" | "viewer"
 export type PingKind = "tcp" | "http" | "icmp"
@@ -68,14 +71,14 @@ export interface PingSeriesPoint { ts: number; latency?: number | null; avg?: nu
 export interface PingSeries { id?: number; task_id?: number; name: string; target?: string; kind?: PingKind; points?: PingSeriesPoint[]; records?: PingSeriesPoint[] }
 export interface NodePingPoint { ts: number; task_id: number; latency: number | null; loss?: number }
 export interface NodeMetricsResponse { metrics: MetricPoint[]; ping?: NodePingPoint[]; probes?: Record<string, string>; loss?: Record<string, number>; step?: number; pings?: PingSeries[] }
-export interface LatencyMatrixCell { latest: number | null; avg: number | null; loss: number; jitter?: number | null }
+
 export interface LatencyMatrixResponse {
   hours: number
   tasks: { id: number; name: string; kind: PingKind; cert_days: number | null; last_status: number | null; last_jitter?: number | null }[]
   nodes: { node_id: number; cells: Record<string, LatencyMatrixCell> }[]
 }
 
-export interface AdminNodeHealth { score: number; avgMs: number | null; avgJitter: number; avgLoss: number; validCount: number; totalCount: number }
+
 export interface AdminLatencyHealthSummary {
   fleetAvgScore: number | null
   items: { node: Node; health: AdminNodeHealth }[]

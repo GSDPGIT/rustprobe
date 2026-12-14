@@ -1166,6 +1166,16 @@ describe("latency matrix row average & sorting", () => {
     expect(sortMatrixNodes(nodes, cellMap, [10, 20], "default", "asc").map((n) => n.id)).toEqual([1, 2, 3])
   })
 
+  it("keeps latest row readings distinct from rolling health and preserves missing-row order", () => {
+    const fresh = { latest: 12, avg: 101, loss: 0 }
+    const rows = new Map([[2, { "10": fresh }], [1, { "10": { ...fresh, loss: 100 } }]])
+    expect(computeRowAverage(rows.get(2), [10])?.avg).toBe(12)
+    expect(computeNodeHealth(rows.get(2), [10])?.avgMs).toBe(101)
+    const fleet = [{ id: 3 }, { id: 2 }, { id: 1 }]
+    expect(sortMatrixNodes(fleet, rows, [10], "health", "desc").map((n) => n.id)).toEqual([2, 1, 3])
+    expect(sortMatrixNodes(fleet, rows, [10], 10, "desc").map((n) => n.id)).toEqual([3, 1, 2])
+  })
+
   it("classifies matrix tasks into carrier/AI categories accurately", () => {
     expect(classifyMatrixTask({ name: "广西电信", kind: "tcp" })).toBe("ct")
     expect(classifyMatrixTask({ name: "CN2 GIA Probe", kind: "icmp" })).toBe("ct")

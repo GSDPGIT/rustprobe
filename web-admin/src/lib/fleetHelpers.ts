@@ -1,8 +1,8 @@
+import { matrixReport } from "../../../web-shared/latency.ts"
+export { computeNodeHealth as computeAdminNodeHealth } from "../../../web-shared/latency.ts"
 import type {
   AdminLatencyHealthSummary,
-  AdminNodeHealth,
   IfaceChoice,
-  LatencyMatrixCell,
   LatencyMatrixResponse,
   Node,
   NodeMetricsResponse,
@@ -292,60 +292,6 @@ export function normalizePingSeries(
   return [...series.values()]
 }
 
-const isNonNegNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
-
-export function computeAdminNodeHealth(
-  cells: Record<string, LatencyMatrixCell> | undefined,
-  taskIds: readonly number[],
-): AdminNodeHealth | null {
-  if (!cells || taskIds.length === 0) return null
-  let totalCount = 0
-  let validCount = 0
-  let jitterCount = 0
-  let lossSum = 0
-  let rttSum = 0
-  let jitterSum = 0
-
-  for (const tid of taskIds) {
-    const cell = cells[String(tid)]
-    if (!cell) continue
-    totalCount++
-    const loss = Number.isFinite(cell.loss) ? clamp(cell.loss, 0, 100) : 100
-    lossSum += loss
-    if (isNonNegNum(cell.latest) && loss < 100) {
-      rttSum += isNonNegNum(cell.avg) ? cell.avg : cell.latest
-      validCount++
-      if (isNonNegNum(cell.jitter)) {
-        jitterSum += cell.jitter
-        jitterCount++
-      }
-    }
-  }
-
-  if (totalCount === 0) return null
-  const avgLoss = lossSum / totalCount
-  if (validCount === 0) {
-    return { score: 0, avgMs: null, avgJitter: 0, avgLoss, validCount: 0, totalCount }
-  }
-
-  const avgMs = rttSum / validCount
-  const avgJitter = jitterCount > 0 ? jitterSum / jitterCount : 0
-  const penalties =
-    ((totalCount - validCount) / totalCount) * 55 +
-    Math.min(45, avgLoss * 2.2) +
-    Math.min(30, Math.max(0, avgMs - 50) * 0.12) +
-    Math.min(20, Math.max(0, avgJitter - 8) * 0.45)
-
-  return {
-    score: Math.round(clamp(100 - penalties, 0, 100)),
-    avgMs,
-    avgJitter,
-    avgLoss,
-    validCount,
-    totalCount,
-  }
-}
-
 export function summarizeLatencyHealth(
   nodes: readonly Node[],
   matrix: LatencyMatrixResponse | null,
@@ -356,30 +302,12 @@ export function summarizeLatencyHealth(
   const taskIds = matrix.tasks.map((t) => t.id)
   const cellsByNode = new Map(matrix.nodes.map((row) => [row.node_id, row.cells]))
 
-  const items: { node: Node; health: AdminNodeHealth }[] = []
-  for (const node of nodes) {
-    const health = computeAdminNodeHealth(cellsByNode.get(node.id), taskIds)
-    if (health) items.push({ node, health })
-  }
-
-  const fleetAvgScore = items.length
-    ? Math.round(items.reduce((sum, entry) => sum + entry.health.score, 0) / items.length)
-    : null
-
+  const { overview } = matrixReport(nodes, cellsByNode, taskIds)
   return {
-    fleetAvgScore,
-    items,
-    lowestScore: items
+    ...overview,
+    lowestScore: overview.items
       .filter((e) => e.health.score < 85)
       .sort((a, b) => a.health.score - b.health.score)
-      .slice(0, 3),
-    topJitter: items
-      .filter((e) => e.health.avgJitter >= 5)
-      .sort((a, b) => b.health.avgJitter - a.health.avgJitter)
-      .slice(0, 3),
-    topLoss: items
-      .filter((e) => e.health.avgLoss >= 0.5 || e.health.validCount < e.health.totalCount)
-      .sort((a, b) => b.health.avgLoss - a.health.avgLoss || a.health.score - b.health.score)
       .slice(0, 3),
   }
 }

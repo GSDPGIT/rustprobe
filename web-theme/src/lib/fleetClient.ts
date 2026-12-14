@@ -1,3 +1,5 @@
+import type { MatrixCell } from "../../../web-shared/latency.ts"
+export type { MatrixCell }
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import {
   applyWsFrame,
@@ -67,7 +69,6 @@ export interface PublicPushCheck {
   fail_rate_1h: number | null; avg_ms_1h: number | null; p99_ms_1h: number | null; samples: PushCheckSample[]
 }
 export interface MatrixTask { id: number; name: string; kind: "tcp" | "http" | "icmp"; cert_days: number | null; last_status: number | null; last_jitter?: number | null }
-export interface MatrixCell { latest: number | null; avg: number | null; loss: number; jitter?: number | null }
 export interface LatencyMatrixResponse { hours: number; tasks: MatrixTask[]; nodes: { node_id: number; cells: Record<string, MatrixCell> }[] }
 export interface MeResponse {
   authed: boolean; github: boolean; site_name: string; public_page: boolean

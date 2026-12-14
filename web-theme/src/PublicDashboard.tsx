@@ -1,6 +1,7 @@
 import { Columns, Row, Split, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
+import type { ViewsProps } from "@/components/ViewOutlet"
 import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
 import { resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type TargetCurrency, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
@@ -19,14 +20,13 @@ import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/s
 
 type DetailTab = "all" | "system" | "ping" | "e2e"
 type DetailProps = { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }
-type ViewsProps = { mode: "compact" | "table" | "matrix"; nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void }
 type MapProps = { nodes: Node[]; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void }
 type ShareProps = { node: Node | null; siteName: string; defaultCurrency: TargetCurrency; onClose: () => void }
 type StatusProps = { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }
 
 const onceLoad = <T,>(fn: () => Promise<T>) => { let p: Promise<T> | null = null; return () => (p ??= fn()) }
 const fetchDetail = onceLoad(() => import("@/components/NodeWorkspace").then((m) => m.NodeDetail as ComponentType<DetailProps>))
-const fetchViews = onceLoad(() => import("@/components/ViewOutlet").then((m) => m.SecondaryViews as ComponentType<ViewsProps>))
+const fetchViews = onceLoad(() => import("@/components/ViewOutlet").then((m) => m.SecondaryViews))
 const fetchMap = onceLoad(() => import("@/components/WorldMap").then((m) => m.WorldMap as ComponentType<MapProps>))
 const fetchShare = onceLoad(() => import("@/components/ShareModal").then((m) => m.ShareModal as ComponentType<ShareProps>))
 const fetchStatus = onceLoad(() => import("@/components/StatusPage").then((m) => m.StatusPage as ComponentType<StatusProps>))

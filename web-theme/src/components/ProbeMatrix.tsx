@@ -1,3 +1,5 @@
+import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
+export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
 import { Cluster, Row, Split, Stack, Toolbar } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
@@ -12,7 +14,6 @@ export type MatrixCarrierCategory = "all" | "ct" | "cu" | "cm" | "ai" | "other"
 export type MatrixSortKey = "default" | "health" | "avg" | number
 export type MatrixSortDir = "asc" | "desc"
 export type RowAverageSummary = { avg: number; loss: number; validCount: number; totalCount: number }
-export type NodeHealthSummary = { score: number; avgMs: number | null; avgJitter: number; avgLoss: number; validCount: number; totalCount: number }
 
 const CARRIERS: readonly { key: MatrixCarrierCategory; label: string }[] = [
   { key: "all", label: "全部" }, { key: "ct", label: "电信" }, { key: "cu", label: "联通" }, { key: "cm", label: "移动" }, { key: "ai", label: "AI / 服务" }, { key: "other", label: "其他" },
@@ -34,81 +35,39 @@ const protoStyle = (k: string) => (k === "icmp" ? "bg-[oklch(0.68_0.16_165/0.14)
 export const healthTone = (s: number) => (s >= 85 ? "bg-online/14 text-online ring-online/28" : s >= 65 ? CYAN_PILL : s >= 45 ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/16 text-danger ring-danger/30")
 const swatchTone = (s: number) => (s >= 85 ? "bg-online" : s >= 65 ? "bg-[oklch(0.68_0.14_205)]" : s >= 45 ? "bg-warn" : "bg-danger")
 
-export function computeNodeHealth(cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]): NodeHealthSummary | null {
-  if (!cells || !taskIds.length) return null
-  let sumMs = 0, sumJit = 0, nJit = 0, sumLoss = 0, valid = 0, total = 0
-  for (const tid of taskIds) {
-    const c = cells[String(tid)]
-    if (!c) continue
-    total++
-    const loss = Number.isFinite(c.loss) ? Math.max(0, Math.min(100, c.loss)) : 100
-    sumLoss += loss
-    if (c.latest !== null && Number.isFinite(c.latest) && c.latest >= 0 && loss < 100) {
-      sumMs += c.avg !== null && Number.isFinite(c.avg) && c.avg >= 0 ? c.avg : c.latest
-      valid++
-      if (c.jitter != null && Number.isFinite(c.jitter) && c.jitter >= 0) { sumJit += c.jitter; nJit++ }
-    }
-  }
-  if (!total) return null
-  const avgLoss = sumLoss / total
-  if (!valid) return { score: 0, avgMs: null, avgJitter: 0, avgLoss, validCount: 0, totalCount: total }
-  const avgMs = sumMs / valid
-  const avgJitter = nJit ? sumJit / nJit : 0
-  const penalty = ((total - valid) / total) * 55 + Math.min(45, avgLoss * 2.2) + Math.min(30, Math.max(0, avgMs - 50) * 0.12) + Math.min(20, Math.max(0, avgJitter - 8) * 0.45)
-  return { score: Math.round(Math.max(0, Math.min(100, 100 - penalty))), avgMs, avgJitter, avgLoss, validCount: valid, totalCount: total }
-}
-
-export function computeDegradationHighlights<T extends { id: number; name: string }>(nodes: readonly T[], cellMap: ReadonlyMap<number, Record<string, MatrixCell>>, taskIds: readonly number[]) {
-  const items = nodes.flatMap((node) => { const h = computeNodeHealth(cellMap.get(node.id), taskIds); return h ? [{ node, health: h }] : [] })
-  const fleetAvgScore = items.length ? Math.round(items.reduce((s, it) => s + it.health.score, 0) / items.length) : null
-  const topJitter = [...items].filter((it) => it.health.avgJitter >= 5).sort((a, b) => b.health.avgJitter - a.health.avgJitter).slice(0, 3)
-  const topLoss = [...items].filter((it) => it.health.avgLoss >= 0.5 || it.health.validCount < it.health.totalCount).sort((a, b) => b.health.avgLoss - a.health.avgLoss || a.health.score - b.health.score).slice(0, 3)
-  return { fleetAvgScore, items, topJitter, topLoss }
+export function computeDegradationHighlights<T extends { id: number; name: string }>(
+  nodes: readonly T[], cells: CellMap, taskIds: readonly number[],
+) {
+  return matrixReport(nodes, cells, taskIds).overview
 }
 
 export function computeRowAverage(cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]): RowAverageSummary | null {
-  if (!cells || !taskIds.length) return null
-  let sum = 0, valid = 0, lossSum = 0, total = 0
-  for (const tid of taskIds) {
-    const c = cells[String(tid)]
-    if (!c) continue
-    total++
-    const loss = Number.isFinite(c.loss) ? Math.max(0, Math.min(100, c.loss)) : 100
-    lossSum += loss
-    if (c.latest !== null && Number.isFinite(c.latest) && c.latest >= 0 && loss < 100) { sum += c.latest; valid++ }
-  }
-  return total ? { avg: valid ? sum / valid : -1, loss: lossSum / total, validCount: valid, totalCount: total } : null
+  return readMatrixRow(cells, taskIds)?.average ?? null
 }
 
-export function sortMatrixNodes<T extends { id: number }>(nodes: readonly T[], cellMap: ReadonlyMap<number, Record<string, MatrixCell>>, taskIds: readonly number[], sortKey: MatrixSortKey, sortDir: MatrixSortDir): T[] {
-  if (sortKey === "default") return [...nodes]
+export function sortMatrixNodes<T extends { id: number }>(
+  nodes: readonly T[], cells: CellMap, taskIds: readonly number[], key: MatrixSortKey,
+  sortDir: MatrixSortDir, readings?: MatrixRows,
+): T[] {
+  if (key === "default") return [...nodes]
   const dir = sortDir === "asc" ? 1 : -1
-  if (sortKey === "health") {
-    const get = (id: number) => computeNodeHealth(cellMap.get(id), taskIds)?.score ?? null
-    return [...nodes].sort((a, b) => {
-      const sa = get(a.id), sb = get(b.id)
-      return sa === null && sb === null ? 0 : sa === null ? 1 : sb === null ? -1 : (sa - sb) * dir
-    })
-  }
-  if (sortKey === "avg") {
-    const get = (id: number) => {
-      const r = computeRowAverage(cellMap.get(id), taskIds)
-      return !r || !r.validCount ? { deg: 2, ms: null as number | null } : { deg: r.validCount < r.totalCount ? 1 : 0, ms: r.avg }
+  // Missing health always sorts last. For latency, direction also reverses
+  // the order of healthy, partially available, and unreachable nodes.
+  const rank = ({ id }: T) => {
+    if (typeof key === "number") {
+      const cell = cells.get(id)?.[String(key)]
+      if (!cell || cell.latest === null || cell.latest < 0 || cell.loss >= 100) return { group: dir, value: 0 }
+      return { group: 0, value: cell.latest }
     }
-    return [...nodes].sort((a, b) => {
-      const sa = get(a.id), sb = get(b.id)
-      if (sa.deg !== sb.deg) return (sa.deg - sb.deg) * dir
-      return sa.ms === null && sb.ms === null ? 0 : sa.ms === null ? dir : sb.ms === null ? -dir : (sa.ms - sb.ms) * dir
-    })
+    const row = readings ? readings.get(id) : readMatrixRow(cells.get(id), taskIds)
+    if (key === "health") return { group: row ? 0 : 1, value: row?.health.score ?? 0 }
+    const avg = row?.average
+    if (!avg?.validCount) return { group: 2 * dir, value: 0 }
+    return { group: avg.validCount < avg.totalCount ? dir : 0, value: avg.avg }
   }
-  const get = (id: number) => {
-    const c = cellMap.get(id)?.[String(sortKey)]
-    return !c || c.latest === null || c.latest < 0 || c.loss >= 100 ? null : c.latest
-  }
-  return [...nodes].sort((a, b) => {
-    const va = get(a.id), vb = get(b.id)
-    return va === null && vb === null ? 0 : va === null ? dir : vb === null ? -dir : (va - vb) * dir
-  })
+  return nodes.map((node) => ({ node, ...rank(node) }))
+    .sort((a, b) => a.group - b.group || (a.value - b.value) * dir)
+    .map(({ node }) => node)
 }
 
 function rrect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
@@ -180,8 +139,9 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
     if (ri % 2 === 1) { ctx.fillStyle = p.alt; ctx.fillRect(pad + 1, ry, cW - 2, rH) }
     ctx.strokeStyle = p.bd; ctx.beginPath(); ctx.moveTo(pad, ry + rH); ctx.lineTo(pad + cW, ry + rH); ctx.stroke()
     const cells = opts.cellMap.get(node.id) ?? {}
-    const h = computeNodeHealth(cells, opts.taskIds)
-    const avg = computeRowAverage(cells, opts.taskIds)
+    const row = readMatrixRow(cells, opts.taskIds)
+    const h = row?.health
+    const avg = row?.average
     ctx.beginPath(); ctx.arc(pad + 18, ry + rH / 2, 3.5, 0, 6.2832); ctx.fillStyle = node.online ? p.g[1] : p.r[1]; ctx.fill()
     const cc = (node.country ?? "").trim().toUpperCase()
     ctx.fillStyle = p.fg; ctx.font = `600 12px ${sans}`; ctx.textAlign = "left"
@@ -260,10 +220,15 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
   const activeCarrier: MatrixCarrierCategory = carrier === "all" || counts[carrier] > 0 ? carrier : "all"
   const tasks = useMemo(() => (activeCarrier === "all" ? allTasks : allTasks.filter((t) => classifyMatrixTask(t) === activeCarrier)), [allTasks, activeCarrier])
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks])
-  const tracked = useMemo(() => (taskIds.length ? allTracked.filter((n) => { const c = cellMap.get(n.id); return Boolean(c && taskIds.some((id) => Boolean(c[String(id)]))) }) : []), [allTracked, cellMap, taskIds])
+  const { readings, overview } = useMemo(
+    () => matrixReport(allTracked, cellMap, taskIds), [allTracked, cellMap, taskIds],
+  )
+  const tracked = useMemo(() => overview.items.map(({ node }) => node), [overview])
   const activeSort: MatrixSortKey = typeof sortKey === "number" && !taskIds.includes(sortKey) ? "default" : sortKey
-  const sorted = useMemo(() => sortMatrixNodes(tracked, cellMap, taskIds, activeSort, sortDir), [tracked, cellMap, taskIds, activeSort, sortDir])
-  const overview = useMemo(() => computeDegradationHighlights(tracked, cellMap, taskIds), [tracked, cellMap, taskIds])
+  const sorted = useMemo(
+    () => sortMatrixNodes(tracked, cellMap, taskIds, activeSort, sortDir, readings),
+    [tracked, cellMap, taskIds, activeSort, sortDir, readings],
+  )
 
   const toggleSort = useCallback((k: "health" | "avg" | number) => {
     const first: MatrixSortDir = k === "health" ? "desc" : "asc"
@@ -404,8 +369,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                 {sorted.map((node) => {
                   const cells = cellMap.get(node.id) ?? {}
                   const maint = isInMaintenance(node)
-                  const rh = computeNodeHealth(cells, taskIds)
-                  const ra = computeRowAverage(cells, taskIds)
+                  const { health: rh, average: ra } = readings.get(node.id) ?? {}
                   const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
                   return (
                     <tr key={node.id} className="transition-colors hover:bg-accent/40">

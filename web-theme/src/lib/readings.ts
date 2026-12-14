@@ -2,42 +2,16 @@ import { useEffect, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 
-const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const
-const COMPACT_UNITS = ["B", "K", "M", "G", "T", "P"] as const
-const DAY_SECS = 86_400
+import { bytes as formatBytes, duration } from "../../../web-shared/units.ts"
+export { FOREVER, money, pair } from "../../../web-shared/units.ts"
+
 const DAY_MS = 86_400_000
 
-const scaleIndex = (val: number, base = 1024) => Math.min(Math.floor(Math.log(val) / Math.log(base)), BYTE_UNITS.length - 1)
-
 export const baseOf = (node: { traffic_base?: number }) => (node.traffic_base === 1000 ? 1000 : 1024)
-export const FOREVER = "∞"
-
-export function bytes(val: number, precision?: number, base = 1024): string {
-  if (!val || val < 1 || !Number.isFinite(val)) return "0 B"
-  const idx = scaleIndex(val, base)
-  const scaled = val / base ** idx
-  const decimals = idx === 0 ? 0 : (precision ?? (scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2))
-  return `${scaled.toFixed(decimals)} ${BYTE_UNITS[idx]}`
-}
-
-export function compactBytes(val: number, base = 1024): string {
-  if (!val || val < 1 || !Number.isFinite(val)) return "0B"
-  const idx = scaleIndex(val, base)
-  const scaled = val / base ** idx
-  return `${scaled.toFixed(idx === 0 ? 0 : scaled >= 100 ? 0 : 1)}${COMPACT_UNITS[idx]}`
-}
-
-export function pair(used: number, total: number, base = 1024): string {
-  if (used > 0 && total > 0) {
-    const idx = scaleIndex(total, base)
-    if (scaleIndex(used, base) === idx) {
-      const dec = idx === 0 ? 0 : 2
-      const div = base ** idx
-      return `${(used / div).toFixed(dec)} / ${(total / div).toFixed(dec)} ${BYTE_UNITS[idx]}`
-    }
-  }
-  return `${bytes(used, undefined, base)} / ${bytes(total, undefined, base)}`
-}
+export const bytes = (val: number, precision?: number, base = 1024) =>
+  formatBytes(Number.isFinite(val) ? val : 0, precision, base)
+export const compactBytes = (val: number, base = 1024) =>
+  formatBytes(Number.isFinite(val) ? val : 0, undefined, base, true)
 
 export const rate = (val: number): string => `${bytes(val, 1)}/s`
 export const compactRate = (val: number): string => `${compactBytes(val)}/s`
@@ -52,25 +26,8 @@ export function monthUsage(node: Pick<Node, "month_used" | "month_rx" | "month_t
   return node.month_rx + node.month_tx
 }
 
-export function uptime(secs: number): string {
-  if (!secs || secs < 1) return "—"
-  const days = Math.floor(secs / DAY_SECS)
-  const hrs = Math.floor((secs % DAY_SECS) / 3600)
-  const mins = Math.floor((secs % 3600) / 60)
-  if (days > 0) return `${days} 天 ${hrs} 时`
-  if (hrs > 0) return `${hrs} 时 ${mins} 分`
-  return `${Math.max(1, mins)} 分`
-}
-
-export function shortUptime(secs: number): string {
-  if (!secs || secs < 1) return "—"
-  const days = Math.floor(secs / DAY_SECS)
-  const hrs = Math.floor((secs % DAY_SECS) / 3600)
-  const mins = Math.floor((secs % 3600) / 60)
-  if (days > 0) return `${days}天`
-  if (hrs > 0) return `${hrs}时`
-  return `${Math.max(1, mins)}分`
-}
+export const uptime = (secs: number) => duration(secs, "full")
+export const shortUptime = (secs: number) => duration(secs, "short")
 
 export function daysUntil(isoDate?: string | null): number | null {
   if (!isoDate) return null
@@ -104,20 +61,9 @@ export function trafficResetCountdown(resetDay?: number | null, refDate = new Da
 export const splitRemarks = (text?: string | null): string[] =>
   text ? text.split(/[|·]/).map((part) => part.trim()).filter(Boolean) : []
 
-const currencyFmtCache = new Map<string, Intl.NumberFormat>()
-
-export function money(amount: number, code: string): string {
-  try {
-    let fmt = currencyFmtCache.get(code)
-    if (!fmt) {
-      fmt = new Intl.NumberFormat("zh-CN", { style: "currency", currency: code, maximumFractionDigits: 2 })
-      currencyFmtCache.set(code, fmt)
-    }
-    return fmt.format(amount)
-  } catch {
-    return `${code} ${amount.toFixed(2)}`.trim()
-  }
-}
+const shortAmounts = [0, 1, 2].map((maximumFractionDigits) =>
+  new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits }),
+)
 
 const SYMBOLS: Record<string, string> = {
   CNY: "¥", USD: "$", EUR: "€", GBP: "£", HKD: "HK$", JPY: "JP¥",
@@ -129,7 +75,7 @@ export function shortMoney(amount: number, currency: string): string {
   const symbol = SYMBOLS[code]
   const mag = Math.abs(amount)
   const maxFrac = code === "JPY" || code === "KRW" || mag >= 1000 ? 0 : mag >= 100 ? 1 : 2
-  const text = amount.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: maxFrac })
+  const text = shortAmounts[maxFrac].format(amount)
   return symbol ? `${symbol}${text}` : `${code} ${text}`
 }
 
@@ -173,20 +119,15 @@ export function applyRatesPayload(raw: unknown): RatesMeta {
   }
   if (!Object.keys(parsed).length) return currentRates
 
-  const next: Record<string, number> = { ...FX_TO_CNY, CNY: 1, RMB: 1 }
-  if (baseCode === "USD" && parsed.CNY > 1) {
-    next.USD = parsed.CNY
-    for (const [iso, perUsd] of Object.entries(parsed)) {
-      if (iso !== "CNY" && iso !== "RMB") next[iso] = parsed.CNY / perUsd
+  const perUsd = baseCode === "USD" && parsed.CNY > 1
+  const perCny = baseCode === "CNY" && parsed.USD < 1
+  if (perUsd) FX_TO_CNY.USD = parsed.CNY
+  for (const [iso, rate] of Object.entries(parsed)) {
+    if (iso !== "CNY" && iso !== "RMB") {
+      FX_TO_CNY[iso] = perUsd ? parsed.CNY / rate : perCny ? 1 / rate : rate
     }
-  } else if (baseCode === "CNY" && parsed.USD < 1) {
-    for (const [iso, perCny] of Object.entries(parsed)) {
-      if (iso !== "CNY" && iso !== "RMB") next[iso] = 1 / perCny
-    }
-  } else {
-    Object.assign(next, parsed, { CNY: 1, RMB: 1 })
   }
-  Object.assign(FX_TO_CNY, next)
+  FX_TO_CNY.CNY = FX_TO_CNY.RMB = 1
 
   const tsRaw = typeof body.updated_at === "number" ? body.updated_at : typeof body.updatedAt === "number" ? body.updatedAt : Date.now()
   const updatedAt = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw

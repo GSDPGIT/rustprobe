@@ -18,13 +18,18 @@ type SortField = "default" | "name" | "uptime" | "load" | "speed" | "cpu" | "mem
 
 function sortScore(node: Node, field: SortField, currency: TargetCurrency): number {
   const m = node.online ? node.metrics : null
-  const pick: Partial<Record<SortField, number>> = {
-    uptime: m?.uptime ?? -1, load: m?.load[0] ?? -1, speed: m ? m.net_rx + m.net_tx : -1, cpu: m?.cpu ?? -1,
-    mem: m ? percent(m.mem_used, m.mem_total) : -1, disk: m ? percent(m.disk_used, m.disk_total) : -1,
-    traffic: node.traffic_limit > 0 ? percent(monthUsage(node), node.traffic_limit) : monthUsage(node) / 1e12,
-    sla: node.sla_30d ?? -1, value: remainingValue(node, currency) ?? -1,
+  switch (field) {
+    case "uptime": return m?.uptime ?? -1
+    case "load": return m?.load[0] ?? -1
+    case "speed": return m ? m.net_rx + m.net_tx : -1
+    case "cpu": return m?.cpu ?? -1
+    case "mem": return m ? percent(m.mem_used, m.mem_total) : -1
+    case "disk": return m ? percent(m.disk_used, m.disk_total) : -1
+    case "traffic": return node.traffic_limit > 0 ? percent(monthUsage(node), node.traffic_limit) : monthUsage(node) / 1e12
+    case "sla": return node.sla_30d ?? -1
+    case "value": return remainingValue(node, currency) ?? -1
+    default: return 0
   }
-  return pick[field] ?? 0
 }
 
 export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
@@ -45,9 +50,10 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
   const ordered = useMemo(() => {
     if (sortCol === "default") return nodes
     const dir = descending ? -1 : 1
-    return [...nodes].sort((a, b) => sortCol === "name"
-      ? a.name.localeCompare(b.name, "zh-CN") * dir
-      : (sortScore(a, sortCol, targetCurrency) - sortScore(b, sortCol, targetCurrency)) * dir)
+    if (sortCol === "name") return [...nodes].sort((a, b) => a.name.localeCompare(b.name, "zh-CN") * dir)
+    return nodes.map((node) => ({ node, score: sortScore(node, sortCol, targetCurrency) }))
+      .sort((a, b) => (a.score - b.score) * dir)
+      .map(({ node }) => node)
   }, [nodes, sortCol, descending, targetCurrency, fx.updatedAt])
 
   const th = (col: SortField, label: string, cls?: string) => (
