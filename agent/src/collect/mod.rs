@@ -299,15 +299,46 @@ mod tests {
     fn a_gap_holds_network_counters_but_an_empty_set_starts_a_new_epoch() {
         let mut tracker = NetRateTracker::default();
         let at = Instant::now();
-        let missing = tracker.report("boot", None, at);
+        let missing = tracker.report::<&str>("boot", None, at);
         let first = tracker.report("boot", Some(&[("eth0", 1000, 200)]), at);
-        assert_eq!(tracker.report("boot", None, at + Duration::from_secs(1)), first);
+        assert_eq!(tracker.report::<&str>("boot", None, at + Duration::from_secs(1)), first);
         let next = tracker.report("boot", Some(&[("eth0", 3000, 600)]), at + Duration::from_secs(2));
         assert_eq!(next, (first.0.clone(), 3000, 600, 1000, 200));
-        let removed = tracker.report("boot", Some(&[]), at + Duration::from_secs(3));
+        let removed = tracker.report::<&str>("boot", Some(&[]), at + Duration::from_secs(3));
         assert_ne!(removed.0, first.0);
         assert_eq!(removed, missing);
         assert_eq!(tracker.tracked_len(), 0);
+    }
+
+    #[test]
+    fn owned_and_borrowed_interface_reports_match_through_churn() {
+        let mut owned = NetRateTracker::default();
+        let mut borrowed = NetRateTracker::default();
+        let origin = Instant::now();
+        let rows = [
+            [("a", 2, 4), ("b", 1, 3)],
+            [("b", 5, 6), ("a", 7, 8)],
+            [("b", 10, 11), ("a", 13, 17)],
+            [("b", 12, 14), ("c", 1, 1)],
+            [("c", 3, 5), ("c", 7, 11)],
+            [("d", u64::MAX, 8), ("e", 13, u64::MAX)],
+        ];
+        for (i, batch) in rows.iter().enumerate() {
+            let boot = if i < 2 { "initial" } else { "restart" };
+            let now = origin + Duration::from_secs(i as u64);
+            let strings = batch.map(|(name, rx, tx)| (String::from(name), rx, tx));
+            let report = owned.report(boot, Some(&strings), now);
+            assert_eq!(report, borrowed.report(boot, Some(batch), now));
+            assert_eq!(report.0, epoch(boot, batch.iter().map(|row| row.0)));
+            if i == 4 {
+                assert_eq!(owned.tracked_len(), 1);
+                let held = owned.report::<String>(boot, None, now);
+                assert_eq!(held, (epoch(boot, ["c"].into_iter()), 7, 11, 0, 0));
+            }
+            if i == 5 {
+                assert_eq!((report.1, report.2), (u64::MAX, u64::MAX));
+            }
+        }
     }
 
     #[test]

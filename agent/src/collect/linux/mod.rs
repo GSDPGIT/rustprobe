@@ -235,18 +235,15 @@ impl Collector {
 
     fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {
         if !read_into("/proc/net/dev", &mut self.scratch) {
-            return self.net_rates.report(&self.boot_uuid, None, now);
+            return self.net_rates.report::<&str>(&self.boot_uuid, None, now);
         }
-        let dev_text = std::mem::take(&mut self.scratch);
         let sys_net = Path::new(SYS_NET);
-        let active: Vec<(&str, u64, u64)> = iter_net_dev(&dev_text)
+        let active: Vec<(&str, u64, u64)> = iter_net_dev(&self.scratch)
             .filter(|(iface, ..)| {
                 self.ifaces.includes_linux_cached(sys_net, iface, &mut self.iface_skip_cache)
             })
             .collect();
-        let report = self.net_rates.report(&self.boot_uuid, Some(&active), now);
-        self.scratch = dev_text;
-        report
+        self.net_rates.report(&self.boot_uuid, Some(&active), now)
     }
 
     fn sample_cpu(&mut self) -> (f32, Option<f32>, Option<f32>) {

@@ -99,10 +99,7 @@ impl Collector {
         let disks = resources.disks.unwrap_or_default();
 
         let iface_rows = query_net_interfaces(&self.ifaces);
-        let borrowed = iface_rows.as_ref().map(|rows| {
-            rows.iter().map(|(n, rx, tx)| (n.as_str(), *rx, *tx)).collect::<Vec<_>>()
-        });
-        let network = self.net_tracker.report(&self.raw_boot_id, borrowed.as_deref(), now);
+        let network = self.net_tracker.report(&self.raw_boot_id, iface_rows.as_deref(), now);
         let sockets = socket_counts();
         // `GetTickCount64` returns milliseconds since boot; clamp at 1s once booted.
         let uptime = (unsafe { GetTickCount64() } / 1000).max(1);

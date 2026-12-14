@@ -140,9 +140,7 @@ impl Collector {
         let disks = scan_bsd_mounts();
 
         let iface_rows = self.monotonic_link_counters();
-        let borrowed: Vec<(&str, u64, u64)> =
-            iface_rows.iter().map(|(n, rx, tx)| (n.as_str(), *rx, *tx)).collect();
-        let network = self.net_tracker.report(&self.raw_boot_id, Some(&borrowed), now);
+        let network = self.net_tracker.report(&self.raw_boot_id, Some(&iface_rows), now);
         let sockets = bsd_socket_counts();
         let procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
