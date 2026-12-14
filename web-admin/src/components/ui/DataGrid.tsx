@@ -40,6 +40,13 @@ export function TableHead({ className, ...rest }: ComponentProps<"th">) {
   )
 }
 
+export function cellProps(className?: string) {
+  return {
+    "data-slot": "table-cell",
+    className: cn("p-2 align-middle whitespace-nowrap", CELL_CHECKBOX_CLS, className),
+  }
+}
+
 export function TableCell({ className, ...rest }: ComponentProps<"td">) {
-  return <td data-slot="table-cell" className={cn("p-2 align-middle whitespace-nowrap", CELL_CHECKBOX_CLS, className)} {...rest} />
+  return <td {...cellProps(className)} {...rest} />
 }

@@ -209,14 +209,19 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, ctxRef.current.drag.order).map((n) => n.id), tbody) } })
   }
 
-  const runBatch = (req: Parameters<typeof batchNodes>[0], msg: string, clear = false) => {
+  const closeBatch = () => setBatchDlg(null)
+  const finishBatch = () => {
+    closeBatch()
+    refresh()
+  }
+  const batchForm = { ids: chosenIds, onClose: closeBatch, onDone: finishBatch }
+  const runBatch = (req: Parameters<typeof batchNodes>[0], msg: string) => {
     if (!chosenIds.length || batchRunning) return
     return applyBatch(async () => {
       await batchNodes(req)
       toast.success(msg)
-      if (clear) setRawPicked(new Set())
-      setBatchDlg(null)
-      refresh()
+      if (req.action === "delete") setRawPicked(new Set())
+      finishBatch()
     })
   }
 
@@ -320,12 +325,12 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
       {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}
       {isAdmin && opsTarget && <OpsModal node={nodes.find((n) => n.id === opsTarget.id) ?? opsTarget} onClose={() => setOpsTarget(null)} />}
-      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={() => setBatchDlg(null)} onDone={refresh} />}
-      {batchDlg === "ping-bind" && <BatchPingBindModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
-      {batchDlg === "group" && <BatchGroupModal ids={chosenIds} nodes={nodes} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
-      {batchDlg === "billing" && <BatchBillingModal ids={chosenIds} onClose={() => setBatchDlg(null)} onDone={() => { setBatchDlg(null); refresh() }} />}
+      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />}
+      {batchDlg === "ping-bind" && <BatchPingBindModal {...batchForm} />}
+      {batchDlg === "group" && <BatchGroupModal nodes={nodes} {...batchForm} />}
+      {batchDlg === "billing" && <BatchBillingModal {...batchForm} />}
       {batchDlg === "delete" && (
-        <ConfirmDialog title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={() => setBatchDlg(null)} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`, true)}>
+        <ConfirmDialog title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)}>
           <UninstallSnippet heading="卸载各机器上的 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} />
         </ConfirmDialog>
       )}

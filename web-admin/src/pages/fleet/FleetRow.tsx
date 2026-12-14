@@ -2,6 +2,8 @@ import { memo, useCallback, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
+import { buttonProps } from "@/components/ui/ActionButton"
+import { cellProps } from "@/components/ui/DataGrid"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
@@ -9,9 +11,7 @@ import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
 import {
   Flow,
   Badge,
-  Button,
   Stack,
-  TableCell,
   TableRow,
   Tooltip,
   TooltipContent,
@@ -85,7 +85,7 @@ function buildRowModel(p: FleetRowProps) {
   const m = liveMetrics(n)
   const memCap = m?.mem_total || n.mem_total || 0
   const temp = m?.temp && m.temp > 0 ? Math.round(m.temp) : 0
-  const muteLeft = (n.mute_until ?? 0) > t.nowSec ? (n.mute_until ?? 0) - t.nowSec : 0
+  const muteLeft = (n.mute_until ?? 0) - t.nowSec
   const gpus = m?.gpus ?? []
   const cTotal = m?.containers_total ?? m?.containers?.length ?? 0
   const cRun = m?.containers_running ?? m?.containers?.reduce((count, c) => count + Number(c.state === "running"), 0) ?? 0
@@ -273,8 +273,10 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
 
 // Identical actions share immutable elements. The owning cell resolves the
 // current row, so a sort or live refresh never leaves a stale node callback.
+const iconAction = buttonProps({ variant: "ghost", size: "icon" })
+
 function action(key: FleetRowAction, label: string, icon: React.ReactNode, disabled = false, title = label) {
-  return <Button variant="ghost" size="icon" data-action={key} disabled={disabled} title={title} aria-label={label}>{icon}</Button>
+  return <button {...iconAction} data-action={key} disabled={disabled} title={title} aria-label={label}>{icon}</button>
 }
 const inspect = action("inspect", "实时监控与硬件/容器抽屉", <Activity />)
 const ops = action("ops", "安全轻运维", <Terminal />, false, "安全轻运维 (Zero-Trust Ops)")
@@ -284,25 +286,37 @@ const refused = action("install", "安装 Agent", <Download />, true)
 const edit = action("edit", "编辑节点", <Pencil />)
 const remove = action("delete", "删除节点", <Trash2 className="text-destructive" />)
 
+// Resolve the fixed column variants once, not on every viewport entry.
+const cells = {
+  select: cellProps("w-9 pr-0"),
+  order: cellProps("w-[86px] pr-1 whitespace-nowrap"),
+  name: cellProps("whitespace-normal"),
+  plain: cellProps(),
+  metrics: cellProps("tnum"),
+  traffic: cellProps("tnum text-sm whitespace-normal"),
+  billing: cellProps("tnum text-sm"),
+  actions: cellProps("text-right whitespace-nowrap"),
+}
+
 const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
   const isAdmin = row.role === "admin"
   const canOp = isAdmin || row.role === "operator"
   return (
     <>
       {canOp && (
-        <TableCell className="w-9 pr-0">
+        <td {...cells.select}>
           <input type="checkbox" checked={row.selected} aria-label={`选择 ${row.name}`} onChange={() => {}} onClick={(e) => row.handlers.selectRow(row.id, e.currentTarget.checked, e.shiftKey)} className="size-3.5 rounded accent-primary align-middle" />
-        </TableCell>
+        </td>
       )}
       {isAdmin && (
-        <TableCell className="w-[86px] pr-1 whitespace-nowrap">
+        <td {...cells.order}>
           <Flow gap={1}>
             <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
           </Flow>
-        </TableCell>
+        </td>
       )}
-      <TableCell className="whitespace-normal">
+      <td {...cells.name}>
         <div className="min-w-24">
           <div className="font-medium text-balance break-keep">
             {nameText(row.name)}{(row.country || isAdmin) && "\u2007"}
@@ -315,16 +329,16 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
             </Flow>
           )}
         </div>
-      </TableCell>
-      <TableCell><IpColumn items={row.addresses} /></TableCell>
-      <TableCell>
+      </td>
+      <td {...cells.plain}><IpColumn items={row.addresses} /></td>
+      <td {...cells.plain}>
         <Flow column gap={1} className="w-fit min-w-14">
           {row.mutedFor ? <Badge variant="outline" title={`计划维护中，剩余 ${row.mutedFor}`} className="border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300">维护中</Badge> : <Badge variant={row.online ? "default" : "secondary"} className="font-normal">{row.online ? "在线" : "离线"}</Badge>}
           {!row.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
           {(row.mutedFor || row.offlineFor) && <Flow align="stretch" gap={0} className="w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></Flow>}
         </Flow>
-      </TableCell>
-      <TableCell className="tnum">
+      </td>
+      <td {...cells.metrics}>
         {row.live ? (
           <Stack space={1}>
             <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
@@ -343,13 +357,13 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         ) : row.warnings.length ? (
           <Flow wrap gap={1}>{row.warnings.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
         ) : missingValue}
-      </TableCell>
-      <TableCell className="tnum text-sm whitespace-normal"><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></TableCell>
-      <TableCell className="tnum text-sm">
+      </td>
+      <td {...cells.traffic}><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></td>
+      <td {...cells.billing}>
         <div className="whitespace-nowrap">{row.priceText}{row.cycleText && <span className="ml-0.5 text-xs text-muted-foreground">/{row.cycleText}</span>}</div>
         <div className={`text-xs whitespace-nowrap ${row.expiryTone || "text-muted-foreground"}`}>{row.expiryText}</div>
-      </TableCell>
-      <TableCell className="text-right whitespace-nowrap" onClick={event => {
+      </td>
+      <td {...cells.actions} onClick={event => {
         const button = (event.target as Element).closest<HTMLButtonElement>("button[data-action]")
         if (button && !button.disabled && event.currentTarget.contains(button)) {
           row.handlers.triggerAction(button.dataset.action as FleetRowAction, row.id)
@@ -361,7 +375,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         {isAdmin && (row.refused ? refused : install)}
         {isAdmin && edit}
         {isAdmin && remove}
-      </TableCell>
+      </td>
     </>
   )
 }, (before, after) => rowEqual(before.row, after.row))

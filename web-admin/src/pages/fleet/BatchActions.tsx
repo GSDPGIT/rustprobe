@@ -2,8 +2,8 @@ import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Flow, Badge, Button, Choice, Columns, SelectItem, Stack } from "@/components/ui"
-import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
-import { useFormSave } from "@/lib/useDialogSave"
+import { batchNodes, changeSelection, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
+import { useFormSave, useTextField } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
 
 const CYCLES: readonly [string, string][] = [
@@ -11,7 +11,13 @@ const CYCLES: readonly [string, string][] = [
   ["yearly", "年付 (yearly)"], ["biennial", "两年付 (biennial)"], ["triennial", "三年付 (triennial)"], ["once", "一次性买断 (once)"],
 ]
 
-export function BatchGroupModal({ ids, nodes, onClose, onDone }: { ids: number[]; nodes: Node[]; onClose: () => void; onDone: () => void }) {
+type BatchForm = {
+  ids: number[]
+  onClose: () => void
+  onDone: () => void
+}
+
+export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { nodes: Node[] }) {
   const [group, setGroup] = useState("")
   const clean = group.trim()
   const [busy, submit] = useFormSave(onDone, (commit) => commit(
@@ -25,10 +31,11 @@ export function BatchGroupModal({ ids, nodes, onClose, onDone }: { ids: number[]
   )
 }
 
-export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onClose: () => void; onDone: () => void }) {
-  const [cycle, setCycle] = useState("monthly"), [currency, setCurrency] = useState("CNY")
+export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
+  const [cycle, setCycle] = useState("monthly")
+  const currency = useTextField("结算币种", "CNY", 3)
   const [busy, submit] = useFormSave(onDone, (commit) => {
-    const iso = currency.trim().toUpperCase()
+    const iso = currency.text.toUpperCase()
     if (!/^[A-Z]{3}$/.test(iso)) return "请填写 3 个字母的 ISO 货币代码，如 CNY、USD、HKD"
     return commit(
       () => batchNodes({ ids, action: "set_billing", billing_cycle: cycle, currency: iso }),
@@ -44,13 +51,10 @@ export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onC
           </Choice>
         </Field>
         <TextField
-          label="结算币种"
+          {...currency.input}
           hint="如 CNY、USD、EUR、HKD、JPY"
-          maxLength={3}
           spellCheck={false}
           className="uppercase"
-          value={currency}
-          onValue={setCurrency}
           placeholder="CNY"
         />
       </Columns>
@@ -58,8 +62,9 @@ export function BatchBillingModal({ ids, onClose, onDone }: { ids: number[]; onC
   )
 }
 
-export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; onClose: () => void; onDone: () => void }) {
-  const [tasks, setTasks] = useState<PingTask[] | null>(null), [picked, setPicked] = useState<Set<number>>(new Set())
+export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
+  const [tasks, setTasks] = useState<PingTask[] | null>(null)
+  const [picked, setPicked] = useState<Set<number>>(new Set())
   const [mode, setMode] = useState<"bind_ping_tasks" | "unbind_ping_tasks">("bind_ping_tasks")
 
   useEffect(() => {
@@ -69,8 +74,6 @@ export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; on
       .catch((err: Error) => { if (alive) { toast.error(err.message); setTasks([]) } })
     return () => { alive = false }
   }, [])
-
-  const toggle = (id: number) => setPicked((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next })
 
   const [busy, submit] = useFormSave(onDone, (commit) => {
     const taskIds = [...picked]
@@ -102,7 +105,7 @@ export function BatchPingBindModal({ ids, onClose, onDone }: { ids: number[]; on
             return (
               <label key={t.id} className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${on ? "border-primary/40 bg-primary/8" : "border-transparent hover:bg-muted/50"}`}>
                 <span className="flex min-w-0 items-center gap-2">
-                  <input type="checkbox" checked={on} onChange={() => toggle(t.id)} className="size-3.5 accent-primary" />
+                  <input type="checkbox" checked={on} onChange={e => { const checked = e.currentTarget.checked; setPicked(prev => changeSelection(prev, [t], checked)) }} className="size-3.5 accent-primary" />
                   <span className="truncate font-medium text-foreground">{t.name}</span>
                   <Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge>
                 </span>

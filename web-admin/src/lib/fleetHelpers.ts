@@ -22,13 +22,15 @@ const DOTTED_NUM = /^\d+(\.\d+)*$/
 
 const clamp = (value: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, value))
 
-export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
-  const seen = new Set<string>()
-  for (const node of nodes) {
-    if (node.group) seen.add(node.group)
+export function groupCounts(nodes: Pick<Node, "group">[]) {
+  const counts = new Map<string, number>()
+  for (const { group } of nodes) {
+    if (group) counts.set(group, (counts.get(group) ?? 0) + 1)
   }
-  return [...seen]
+  return counts
 }
+
+export const groupsOf = (nodes: Pick<Node, "group">[]) => [...groupCounts(nodes).keys()]
 
 const compareName = new Intl.Collator("zh-CN", { numeric: true }).compare
 

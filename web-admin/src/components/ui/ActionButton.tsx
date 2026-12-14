@@ -26,25 +26,22 @@ const sizeStyles = {
   icon: "size-9",
 }
 
-export function Button({
-  className,
-  variant = "default",
-  size = "default",
-  asChild = false,
-  ...rest
-}: ComponentProps<"button"> & {
+type ButtonProps = ComponentProps<"button"> & {
   variant?: keyof typeof variantStyles | null
   size?: keyof typeof sizeStyles | null
   asChild?: boolean
-}) {
+}
+
+export function buttonProps({ variant = "default", size = "default", className }: ButtonProps) {
+  return {
+    "data-slot": "button",
+    "data-variant": variant,
+    "data-size": size,
+    className: cn(baseStyle, variant && variantStyles[variant], size && sizeStyles[size], className),
+  }
+}
+
+export function Button({ asChild, className, variant, size, ...rest }: ButtonProps) {
   const Tag = asChild ? Slot.Root : "button"
-  return (
-    <Tag
-      data-slot="button"
-      data-variant={variant}
-      data-size={size}
-      className={cn(baseStyle, variant && variantStyles[variant], size && sizeStyles[size], className)}
-      {...rest}
-    />
-  )
+  return <Tag {...buttonProps({ className, variant, size })} {...rest} />
 }

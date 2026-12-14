@@ -17,12 +17,12 @@ import {
   Switch,
   Tiles,
 } from "@/components/ui"
-import { api, batchNodes, jsonInit, type Node } from "@/lib/controlClient"
+import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
 import { useAssignment } from "@/lib/useAssignment"
 import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
 } from "@/lib/nodeDraft"
-import { useFormSave } from "@/lib/useDialogSave"
+import { useFormSave, useTextField } from "@/lib/useDialogSave"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { MUTE_WINDOWS } from "./fleetUi"
@@ -57,13 +57,9 @@ function useHubZoneMeta() {
 const ExampleLine = ({ list }: { list: string[] }) => <p>例如：{list.map((s, i) => <span key={s}>{i > 0 && "、"}<span className="whitespace-nowrap">{s}</span></span>)}</p>
 
 export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
-  const groups = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const { group } of nodes) {
-      if (group) counts.set(group, (counts.get(group) ?? 0) + 1)
-    }
-    return [...counts].map(([value, count]) => ({ value, note: `${count} 台` }))
-  }, [nodes])
+  const groups = useMemo(() => Array.from(groupCounts(nodes), ([value, count]) => ({
+    value, note: `${count} 台`,
+  })), [nodes])
   return !groups.length
     ? <Input maxLength={13} value={value} onChange={(e) => onChange(e.target.value)} placeholder="未分组" />
     : <SuggestInput options={() => groups} empty="未分组" label="分组" value={value} onChange={onChange} maxLength={13} fresh={(s) => `新分组「${s}」，保存后生效`} />
@@ -88,20 +84,16 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
 }
 
 export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
-  const [name, setName] = useState("")
-  const [busy, submit] = useFormSave(onClose, (commit) => {
-    const clean = name.trim()
-    if (!clean) return "请填写节点名称"
-    return commit(
-      () => api<{ id: number }>("/nodes", jsonInit("POST", { name: clean })),
-      "节点已添加",
-      ({ id }) => onSaved(id),
-    )
-  })
+  const { text, input } = useTextField("名称", "", 64)
+  const [busy, submit] = useFormSave(onClose, (commit) => text ? commit(
+    () => api<{ id: number }>("/nodes", jsonInit("POST", { name: text })),
+    "节点已添加",
+    ({ id }) => onSaved(id),
+  ) : "请填写节点名称")
 
   return (
     <DialogFormShell title="添加节点" onClose={onClose} onSubmit={submit} submitLabel="添加" submitDisabled={busy}>
-      <TextField label="名称" autoFocus maxLength={64} value={name} onValue={setName} placeholder="香港 · 甲商家" />
+      <TextField {...input} autoFocus placeholder="香港 · 甲商家" />
     </DialogFormShell>
   )
 }
