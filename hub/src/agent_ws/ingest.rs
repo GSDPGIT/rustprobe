@@ -695,19 +695,20 @@ fn record_reading(app: &App, node_id: i64, next: Reading) -> Result<()> {
 
     let (prev_pending, should_book_now, mut reset_ts) = {
         let mut held = lock_readings(app);
-        let (book_prev, book_cur) = match held.get(&node_id) {
+        let prior = held.get(&node_id);
+        let (book_prev, book_cur) = match prior {
             None => (false, true),
             Some(prev) if !prev.continuous_with(&next) => (!prev.booked, true),
             Some(prev) if prev.arrival.minute_slot() != next.arrival.minute_slot() => (!prev.booked, prev.booked),
             Some(prev) if next.arrival.at.timestamp() >= prev.next_reset => (!prev.booked, false),
             Some(_) => (false, false),
         };
-        let cur_reset = held.get(&node_id).map_or(i64::MAX, |r| r.next_reset);
+        let cur_reset = prior.map_or(i64::MAX, |r| r.next_reset);
         if !book_prev && !book_cur {
             held.insert(node_id, Reading { booked: false, next_reset: cur_reset, ..next });
             return Ok(());
         }
-        (book_prev.then(|| held.get(&node_id).cloned()).flatten(), book_cur, cur_reset)
+        (prior.filter(|_| book_prev).cloned(), book_cur, cur_reset)
     };
 
     let gen_snap = app.db.rollback_gen();
@@ -735,11 +736,21 @@ fn record_reading(app: &App, node_id: i64, next: Reading) -> Result<()> {
 }
 
 pub fn book_held(app: &App, target_node: Option<i64>) {
-    let todo: Vec<(i64, Reading)> = lock_readings(app)
-        .iter()
-        .filter(|(&id, r)| !r.booked && target_node.is_none_or(|want| want == id))
-        .map(|(&id, r)| (id, r.clone()))
-        .collect();
+    // A single disconnect should not scan the entire fleet. Copy only pending
+    // readings and release the lock before any database work.
+    let todo: Vec<_> = {
+        let held = lock_readings(app);
+        match target_node {
+            Some(id) => match held.get(&id) {
+                Some(value) if !value.booked => vec![(id, value.clone())],
+                _ => return,
+            },
+            None => held.iter()
+                .filter(|(_, value)| !value.booked)
+                .map(|(&key, value)| (key, value.clone()))
+                .collect(),
+        }
+    };
     if todo.is_empty() { return; }
     let gen_snap = app.db.rollback_gen();
     let mut done = Vec::with_capacity(todo.len());
@@ -772,28 +783,20 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     }
 
     let as_counter = |opt: &Option<Number>| opt.as_ref().and_then(Number::as_i64).filter(|&v| v >= 0);
-    let reading = rep
-        .boot_id
-        .as_ref()
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .zip(as_counter(&rep.net_rx_total).zip(as_counter(&rep.net_tx_total)))
-        .map(|(epoch, counters)| {
-            let booted_at = as_counter(&rep.uptime)
-                .filter(|&up| up > 0)
-                .map(|up| arrival.at.timestamp() - up);
-            Reading {
-                epoch: epoch.to_owned(),
-                counters,
-                arrival,
-                booted_at,
-                booked: false,
-                next_reset: i64::MAX,
-            }
-        });
-    let span_info = reading.as_ref().map(|r| (r.epoch.clone(), r.counters));
-    if let Some(r) = reading {
-        record_reading(app, node_id, r)?;
+    let span_info = rep.boot_id.as_ref().and_then(Value::as_str)
+        .filter(|epoch| !epoch.is_empty())
+        .zip(as_counter(&rep.net_rx_total).zip(as_counter(&rep.net_tx_total)));
+    if let Some((boot, counters)) = span_info {
+        let uptime = as_counter(&rep.uptime).filter(|seconds| *seconds > 0);
+        let reading = Reading {
+            epoch: boot.to_owned(),
+            counters,
+            arrival,
+            booted_at: uptime.map(|seconds| arrival.at.timestamp() - seconds),
+            booked: false,
+            next_reset: i64::MAX,
+        };
+        record_reading(app, node_id, reading)?;
     }
 
     let min_slot = arrival.minute_slot();
@@ -816,8 +819,8 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
     entry.rollup.fold(&rep);
 
     let history_row = emit_row.then(|| {
-        let rates = match (&span_info, &entry.anchor) {
-            (Some((epoch, (rx, tx))), Some(anchor)) if *epoch == anchor.epoch => {
+        let rates = match (span_info, &entry.anchor) {
+            (Some((epoch, (rx, tx))), Some(anchor)) if epoch == anchor.epoch => {
                 let seconds = arrival.tick.saturating_duration_since(anchor.tick).as_secs_f64().max(1.0);
                 let rate = |delta: i64| (delta.max(0) as f64 / seconds) as i64;
                 (rate(rx - anchor.counters.0), rate(tx - anchor.counters.1))
@@ -831,7 +834,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         if history_row.is_some() || entry.anchor.as_ref().is_none_or(|a| a.epoch != epoch) {
             entry.anchor = Some(RateAnchor {
                 tick: arrival.tick,
-                epoch,
+                epoch: epoch.to_owned(),
                 counters,
             });
         }
@@ -1294,6 +1297,27 @@ mod tests {
         teardown_session(&app, id, Some(&ended), &mut st);
         assert_eq!(rx_total(&app, id), 8_000);
         assert_eq!(recorded_pings(&app, id), vec![(task, 33)]);
+    }
+
+    #[test]
+    fn flushing_one_node_leaves_other_pending_counters_untouched() -> Result<()> {
+        let app = test_app();
+        let (first, _first_rx) = connect_node(&app);
+        let (second, _second_rx) = connect_node(&app);
+        for id in [first, second] {
+            let mut connection = ConnState::default();
+            for (at, rx) in [(0, 200), (5, 800)] {
+                feed(&app, id, &mut connection, at, &mk_report("same-boot", rx, 20))?;
+            }
+        }
+        book_held(&app, Some(first));
+        book_held(&app, Some(first));
+        assert_eq!(rx_total(&app, first), 600);
+        assert_eq!(rx_total(&app, second), 0);
+        book_held(&app, None);
+        assert_eq!(rx_total(&app, second), 600);
+        assert_eq!(rx_total(&app, first), 600);
+        Ok(())
     }
 
     #[test]

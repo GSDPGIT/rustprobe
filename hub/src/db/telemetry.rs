@@ -74,14 +74,70 @@ fn map_chart_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn raw_hour(conn: &Connection, node: i64, hour: i64) -> rusqlite::Result<Vec<MetricSample>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
-                net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-         FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600 ORDER BY ts",
+const HOUR_SAMPLES: &str =
+    "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
+            net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
+     FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600 ORDER BY ts";
+
+fn history_nodes(conn: &Connection) -> Result<Vec<i64>> {
+    super::read_rows(conn, "SELECT id FROM node", [], |record| record.get(0))
+}
+
+// The caller holds the hour's transaction. Reuse the prepared statements and
+// sample buffer across the fleet; only one node's probe tallies stay live.
+fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
+    let mut metrics = conn.prepare_cached(HOUR_SAMPLES)?;
+    let mut save_chunk = conn.prepare_cached(
+        "INSERT OR REPLACE INTO metric_chunk (node_id, hour_ts, samples, data)
+         VALUES (?1, ?2, ?3, ?4)",
     )?;
-    let rows = stmt.query_map(params![node, hour], decode_metric_sample_row)?;
-    rows.collect()
+    let mut probes = conn.prepare_cached(
+        "SELECT task_id, latency FROM ping_record
+         WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600
+           AND task_id IN (SELECT id FROM ping_task)",
+    )?;
+    let mut save_probe = conn.prepare_cached(
+        "INSERT OR REPLACE INTO ping_hour (node_id, task_id, ts, answered, lost, latency, lo, hi)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let mut samples = Vec::new();
+    let mut written = 0;
+    for node in history_nodes(conn)? {
+        samples.clear();
+        for row in metrics.query_map([node, hour], decode_metric_sample_row)? {
+            samples.push(row?);
+        }
+        if !samples.is_empty() {
+            let payload = encode_chunk(&samples)?;
+            save_chunk.execute(params![node, hour, samples.len() as i64, payload])?;
+        }
+
+        let mut readings = probes.query([node, hour])?;
+        let mut groups = BTreeMap::<i64, ProbeTally>::new();
+        while let Some(record) = readings.next()? {
+            let latency = ProbeSample::from_latency(record.get(1)?);
+            groups.entry(record.get(0)?).or_default().add(latency);
+        }
+        for (task, mut group) in groups {
+            let midpoint = group.median();
+            written += save_probe.execute(params![
+                node, task, hour, group.answered(), group.lost, midpoint, group.lo, group.hi
+            ])?;
+        }
+    }
+    Ok(written)
+}
+
+fn matches_archive(conn: &Connection, id: i64, start: i64, samples: &[MetricSample]) -> Result<bool> {
+    let mut statement = conn.prepare_cached(HOUR_SAMPLES)?;
+    let mut raw = statement.query([id, start])?;
+    for expected in samples {
+        let Some(record) = raw.next()? else { return Ok(false) };
+        if decode_metric_sample_row(record)? != *expected {
+            return Ok(false);
+        }
+    }
+    Ok(raw.next()?.is_none())
 }
 
 #[derive(Default)]
@@ -137,6 +193,29 @@ impl ChunkBucket {
             "disk_read": trunc(self.sum_dread), "disk_write": trunc(self.sum_dwrite),
             "temp": temp, "cpu_steal": self.sum_steal / denom,
         })
+    }
+}
+
+/// Both cursors are sorted. Only the current time bucket needs an accumulator;
+/// finished buckets are already in the chart's response format.
+struct ChartStream {
+    step: i64,
+    active: Option<ChunkBucket>,
+    points: Vec<Value>,
+}
+
+impl ChartStream {
+    fn accept(&mut self, sample: &MetricSample) {
+        if self.active.as_ref().is_some_and(|b| b.min_ts / self.step != sample.ts / self.step) {
+            self.finish_bucket();
+        }
+        self.active.get_or_insert_with(|| ChunkBucket::from_first(sample)).ingest(sample);
+    }
+
+    fn finish_bucket(&mut self) {
+        if let Some(bucket) = self.active.take() {
+            self.points.push(bucket.into_json(self.step));
+        }
     }
 }
 
@@ -200,8 +279,8 @@ impl Db {
         let conn = reader.transaction()?;
         if !span.hourly {
             let chunked: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts + 3600 > ?2)",
-                params![node_id, span.since],
+                "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
+                params![node_id, span.since.saturating_sub(3599)],
                 |r| r.get(0),
             )?;
             if chunked {
@@ -252,51 +331,63 @@ impl Db {
     }
 
     fn metrics_combined_chunks(conn: &Connection, node_id: i64, span: Span) -> Result<Vec<Value>> {
-        let mut by_ts: BTreeMap<i64, MetricSample> = BTreeMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT hour_ts, samples, data FROM metric_chunk
-                 WHERE node_id = ?1 AND hour_ts + 3600 > ?2 ORDER BY hour_ts",
-            )?;
-            let mut rows = stmt.query(params![node_id, span.since])?;
-            while let Some(r) = rows.next()? {
-                let hour: i64 = r.get(0)?;
-                let count: i64 = r.get(1)?;
-                let blob: Vec<u8> = r.get(2)?;
-                match verify_metric_chunk(hour, count, &blob) {
-                    Ok(samples) => {
-                        for sample in samples {
-                            if sample.ts >= span.since {
-                                by_ts.insert(sample.ts, sample);
-                            }
-                        }
-                    }
-                    Err(_) => warn!("skipping corrupt metric chunk: node={node_id} hour={hour}"),
+        let mut blocks = conn.prepare_cached(
+            "SELECT hour_ts, samples, data FROM metric_chunk
+             WHERE node_id = ?1 AND hour_ts >= ?2 ORDER BY hour_ts",
+        )?;
+        let mut raw = conn.prepare_cached(
+            "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
+                    net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
+             FROM metric WHERE node_id = ?1 AND ts >= ?2 ORDER BY ts",
+        )?;
+        let mut archives = blocks.query(params![node_id, span.since.saturating_sub(3599)])?;
+        let mut corrections = raw.query_map(params![node_id, span.since], decode_metric_sample_row)?;
+        let mut live = corrections.next().transpose()?;
+        let mut chart = ChartStream { step: span.step.max(1), active: None, points: Vec::new() };
+
+        // Keep at most the unsealed hour. Imported chunks may overlap; a later
+        // block wins within that overlap, and raw samples always take priority.
+        let mut pending = Vec::<MetricSample>::new();
+        loop {
+            let block = archives.next()?;
+            let boundary = block.map(|r| r.get::<_, i64>(0)).transpose()?;
+            let sealed = pending.partition_point(|point| boundary.is_none_or(|end| point.ts < end));
+            for archived in pending.drain(..sealed) {
+                let ts = archived.ts;
+                while let Some(point) = live.as_ref().filter(|p| p.ts < ts) {
+                    chart.accept(point);
+                    live = corrections.next().transpose()?;
+                }
+                if live.as_ref().is_none_or(|p| p.ts != ts) {
+                    chart.accept(&archived);
                 }
             }
-        }
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT ts, cpu, cpu_max, mem_used, swap_used, disk_used, net_rx, net_tx,
-                        net_rx_max, net_tx_max, tcp, udp, procs, disk_read, disk_write, temp, cpu_steal
-                 FROM metric WHERE node_id = ?1 AND ts >= ?2 ORDER BY ts",
-            )?;
-            let mut rows = stmt.query(params![node_id, span.since])?;
-            while let Some(r) = rows.next()? {
-                let sample = decode_metric_sample_row(r)?;
-                by_ts.insert(sample.ts, sample);
+            let (Some(row), Some(hour)) = (block, boundary) else { break };
+            let blob: Vec<u8> = row.get(2)?;
+            match verify_metric_chunk(hour, row.get(1)?, &blob) {
+                Ok(mut samples) => {
+                    if hour < span.since {
+                        samples.retain(|s| s.ts >= span.since);
+                    }
+                    if pending.is_empty() {
+                        pending = samples;
+                    } else {
+                        let overlap: BTreeMap<_, _> = pending.drain(..).chain(samples)
+                            .map(|s| (s.ts, s)).collect();
+                        pending.extend(overlap.into_values());
+                    }
+                }
+                Err(_) => warn!("skipping corrupt metric chunk: node={node_id} hour={hour}"),
             }
         }
-
-        let step = span.step.max(1);
-        let mut buckets: BTreeMap<i64, ChunkBucket> = BTreeMap::new();
-        for sample in by_ts.into_values() {
-            buckets
-                .entry(sample.ts / step)
-                .or_insert_with(|| ChunkBucket::from_first(&sample))
-                .ingest(&sample);
+        if let Some(last) = live {
+            chart.accept(&last);
         }
-        Ok(buckets.into_values().map(|b| b.into_json(step)).collect())
+        for sample in corrections {
+            chart.accept(&sample?);
+        }
+        chart.finish_bucket();
+        Ok(chart.points)
     }
 
     pub fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
@@ -353,54 +444,7 @@ impl Db {
             )?
             .execute([hour])?;
 
-        let node_ids: Vec<i64> = tx
-            .prepare_cached("SELECT id FROM node")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-
-        for node_id in node_ids {
-            {
-                let samples = raw_hour(&tx, node_id, hour)?;
-                if !samples.is_empty() {
-                    let encoded = encode_chunk(&samples)?;
-                    tx.prepare_cached(
-                        "INSERT OR REPLACE INTO metric_chunk (node_id, hour_ts, samples, data)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?
-                    .execute(params![node_id, hour, samples.len() as i64, encoded])?;
-                }
-            }
-
-            let mut tallies: BTreeMap<i64, ProbeTally> = BTreeMap::new();
-            let mut ping_stmt = tx.prepare_cached(
-                "SELECT task_id, latency FROM ping_record
-                 WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600
-                   AND task_id IN (SELECT id FROM ping_task)",
-            )?;
-            let mut rows = ping_stmt.query(params![node_id, hour])?;
-            while let Some(r) = rows.next()? {
-                tallies.entry(r.get(0)?).or_default().add(ProbeSample::from_latency(r.get(1)?));
-            }
-
-            let mut ins = tx.prepare_cached(
-                "INSERT OR REPLACE INTO ping_hour (node_id, task_id, ts, answered, lost, latency, lo, hi)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for (task_id, mut tally) in tallies {
-                let med = tally.median();
-                written += ins.execute(params![
-                    node_id,
-                    task_id,
-                    hour,
-                    tally.answered(),
-                    tally.lost,
-                    med,
-                    tally.lo,
-                    tally.hi
-                ])?;
-            }
-        }
-
+        written += archive_hour(&tx, hour)?;
         let next_hour = if written == 0 {
             boundary_timestamp(&tx, &["metric", "ping_record"], false, hour + 3_600)?
                 .map_or(hour + 3_600, |ts| (ts.div_euclid(3_600) * 3_600).max(hour + 3_600))
@@ -422,11 +466,7 @@ impl Db {
 
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
         let now = Utc::now().timestamp();
-        let node_ids: Vec<i64> = self
-            .conn()
-            .prepare_cached("SELECT id FROM node")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
+        let node_ids = history_nodes(&self.conn())?;
         let raw_cutoff = now - keep_days.min(DETAIL_DAYS) * 86_400;
         let chunk_cutoff = raw_cutoff.div_euclid(3_600) * 3_600;
         let hourly_cutoff = now - keep_days * 86_400;
@@ -483,11 +523,7 @@ impl Db {
     }
 
     pub fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {
-        let node_ids: Vec<i64> = self
-            .conn()
-            .prepare_cached("SELECT id FROM node")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
+        let node_ids = history_nodes(&self.conn())?;
         let cutoff = (now - hot_secs.max(0)).div_euclid(3_600) * 3_600;
         let mut compacted = 0usize;
 
@@ -534,7 +570,7 @@ impl Db {
                 };
                 // A late replacement can leave the count unchanged. Never discard a
                 // correction, or overwrite a complete chunk with a partial hour.
-                if raw_hour(&tx, id, hour_ts)? != samples {
+                if !matches_archive(&tx, id, hour_ts, &samples)? {
                     continue;
                 }
                 let deleted = tx.execute(
@@ -820,6 +856,53 @@ mod tests {
         db.roll_up(later + 7200, 30).unwrap();
         db.compact_chunks(later + 7200, 7200).unwrap();
         assert_eq!(read(), corrected);
+    }
+
+    #[test]
+    fn chart_stream_merges_overlaps_and_corrections_across_hour_boundaries() -> Result<()> {
+        let db = Db::open(":memory:")?;
+        let id = db.create_node(&Node { name: "overlap".into(), ..Default::default() }, "chart")?;
+        let sample = |ts, cpu| MetricSample { ts, cpu, ..Default::default() };
+        let save = |start: i64, block: &[MetricSample]| -> Result<()> {
+            db.conn().execute(
+                "INSERT INTO metric_chunk VALUES (?1, ?2, ?3, ?4)",
+                params![id, start, block.len() as i64, encode_chunk(block)?],
+            )?;
+            Ok(())
+        };
+        save(0, &[sample(1, 1.0), sample(3539, 5.0), sample(3599, 12.0)])?;
+        save(3500, &[sample(3599, 24.0), sample(3601, 60.0)])?;
+        save(7200, &[sample(7220, 18.0)])?;
+        db.conn().execute("INSERT INTO metric_chunk VALUES (?1, 10800, 1, X'00')", [id])?;
+        for row in [sample(3538, 2.0), sample(3601, 48.0), sample(11000, 70.0)] {
+            db.insert_metric(id, &row)?;
+        }
+
+        let chart = db.metrics(id, Span::minutes(3538, 700))?;
+        assert_eq!(chart.len(), 3);
+        assert_eq!(chart[0]["minutes"], 4);
+        assert_eq!(chart[0]["cpu"], 19.75);
+        assert_eq!(chart[0]["cpu_max"], 48.0);
+        assert_eq!(chart[1]["cpu"], 18.0);
+        assert_eq!(chart[2]["cpu"], 70.0);
+        let exact = db.metrics(id, Span::minutes(3599, 1))?;
+        assert_eq!(exact[0]["cpu"], 24.0);
+        assert_eq!(exact[1]["cpu"], 48.0);
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_requires_matching_content_and_length() -> Result<()> {
+        let db = Db::open(":memory:")?;
+        let node = db.create_node(&Node { name: "length".into(), ..Default::default() }, "length")?;
+        let samples = [60, 120].map(|ts| MetricSample { ts, ..Default::default() });
+        db.insert_metric(node, &samples[0])?;
+        assert!(!matches_archive(&db.conn(), node, 0, &samples)?);
+        db.insert_metric(node, &samples[1])?;
+        let conn = db.conn();
+        assert!(!matches_archive(&conn, node, 0, &samples[..1])?);
+        assert!(matches_archive(&conn, node, 0, &samples)?);
+        Ok(())
     }
 
     #[test]
