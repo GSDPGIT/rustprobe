@@ -1,23 +1,25 @@
 // One shared observer per document. Preload one table row, not a full
 // screen of cells or charts on every jump.
 type Listener = (visible: boolean, height: number) => void
-const targets = new Map<Element, Listener>()
-let observer: IntersectionObserver | undefined
+export function slotObserver(batch: (apply: () => void) => void = apply => apply()) {
+  const targets = new Map<Element, Listener>()
+  let observer: IntersectionObserver | undefined
 
-export function observeSlot(element: Element, visit: Listener) {
-  observer ??= new IntersectionObserver(entries => {
-    for (const { target, isIntersecting, boundingClientRect } of entries) {
-      targets.get(target)?.(isIntersecting, boundingClientRect.height)
-    }
-  }, { rootMargin: "84px 0px" })
-  targets.set(element, visit)
-  observer.observe(element)
-  return () => {
-    targets.delete(element)
-    observer?.unobserve(element)
-    if (!targets.size) {
-      observer?.disconnect()
-      observer = undefined
+  return (element: Element, visit: Listener) => {
+    observer ??= new IntersectionObserver(entries => batch(() => {
+      for (const { target, isIntersecting, boundingClientRect } of entries) {
+        targets.get(target)?.(isIntersecting, boundingClientRect.height)
+      }
+    }), { rootMargin: "84px 0px" })
+    targets.set(element, visit)
+    observer.observe(element)
+    return () => {
+      targets.delete(element)
+      observer?.unobserve(element)
+      if (!targets.size) {
+        observer?.disconnect()
+        observer = undefined
+      }
     }
   }
 }

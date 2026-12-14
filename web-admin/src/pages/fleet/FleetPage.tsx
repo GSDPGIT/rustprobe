@@ -70,18 +70,21 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const scope = useNodeScope(nodes, drag.order)
   const { visible: byGroup, groups, query, group, setQuery, setGroup } = scope
   const curBucket = ATTENTION_FILTERS.find((f) => f.key === badgeKey)
-  const visible = curBucket ? byGroup.filter((n) => curBucket.match(n, thresholds)) : byGroup
-  const chipList = ATTENTION_FILTERS.flatMap((bucket) => {
-    const selected = bucket === curBucket
-    const count = selected ? visible.length : byGroup.reduce((sum, n) => sum + Number(bucket.match(n, thresholds)), 0)
-    if (!selected && !count) return []
-    return [{
-      key: bucket.key,
-      label: <>{bucket.label} <span className={`tnum ml-0.5 text-xs font-normal ${selected ? "text-muted-foreground" : ""}`}>{count}</span></>,
-    }]
-  })
-  const showChips = badgeKey !== "all" || chipList.length > 0 ||
-    (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
+  const { visible, chipList, showChips } = useMemo(() => {
+    const visible = curBucket ? byGroup.filter((n) => curBucket.match(n, thresholds)) : byGroup
+    const chipList = ATTENTION_FILTERS.flatMap((bucket) => {
+      const selected = bucket === curBucket
+      const count = selected ? visible.length : byGroup.reduce((sum, n) => sum + Number(bucket.match(n, thresholds)), 0)
+      if (!selected && !count) return []
+      return [{
+        key: bucket.key,
+        label: <>{bucket.label} <span className={`tnum ml-0.5 text-xs font-normal ${selected ? "text-muted-foreground" : ""}`}>{count}</span></>,
+      }]
+    })
+    const showChips = badgeKey !== "all" || chipList.length > 0 ||
+      (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
+    return { visible, chipList, showChips }
+  }, [badgeKey, curBucket, byGroup, nodes, thresholds])
 
   const [fullTable, setFullTable] = useState(false)
   const [fontsReady, setFontsReady] = useState(false)
@@ -89,6 +92,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
+  // Retain a representative first screen for native table auto-layout.
+  // Recycling every row lets short samples resize the columns on jumps.
+  const eagerRows = large ? Math.min(24, Math.max(15, Math.ceil(innerHeight / 61))) : 0
   const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
@@ -274,7 +280,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             const meta = drag.row(node.id)
             return (
               <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-                deferred={large && !fullTable && index >= 24 && !anchors?.has(node.id)}
+                deferred={large && !fullTable && index >= eagerRows && !anchors?.has(node.id)}
                 selected={rawPicked.has(node.id)} totalCount={drag.order.length}
                 rowClass={meta.className} dragged={meta["data-dragging"]}
                 thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}

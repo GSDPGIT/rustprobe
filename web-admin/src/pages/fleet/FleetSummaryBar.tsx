@@ -46,7 +46,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
       alerts: 0,
       expiring: 0,
     }
-    const { nowSec, warnAt, cpuWarn, memWarn, diskWarn, expiryDays } = thresholds
+    const { nowSec, warnAt, expiryDays } = thresholds
     for (const node of nodes) {
       if (node.online) {
         sum.online++
@@ -58,7 +58,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
       sum.monthTx += node.month_tx
       if (node.expires_in !== null && node.expires_in <= expiryDays) sum.expiring++
       if ((node.mute_until ?? 0) > nowSec) sum.muted++
-      else if (!node.online || quotaToneClass(node, warnAt) || isNodeHighLoad(node, cpuWarn, memWarn, diskWarn)) {
+      else if (!node.online || quotaToneClass(node, warnAt) || isNodeHighLoad(node, thresholds)) {
         sum.alerts++
       }
     }

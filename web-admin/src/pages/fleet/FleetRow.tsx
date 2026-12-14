@@ -1,5 +1,6 @@
 import { memo, useCallback, useRef, useState } from "react"
-import { observeSlot } from "../../../../web-shared/viewport"
+import { flushSync } from "react-dom"
+import { slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
@@ -60,7 +61,7 @@ export function highestDiskUsage(n: Node): number {
 export const quotaToneClass = (n: Node, warnAt: number) =>
   n.traffic_limit <= 0 ? "" : n.month_used >= n.traffic_limit ? "text-over" : n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
 
-export function isNodeHighLoad(n: Node, cpuWarn: number, memWarn: number, diskWarn: number): boolean {
+export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThresholds): boolean {
   const m = n.online ? n.metrics : null
   if (!m) return false
   const mem = m.mem_total > 0 ? (m.mem_used / m.mem_total) * 100 : 0
@@ -70,7 +71,7 @@ export function isNodeHighLoad(n: Node, cpuWarn: number, memWarn: number, diskWa
 export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (node: Node, t: FleetThresholds) => boolean }[] = [
   { key: "offline", label: "离线", match: (n) => !n.online },
   { key: "muted", label: "维护中", match: (n, t) => (n.mute_until ?? 0) > t.nowSec },
-  { key: "load", label: "高负载", match: (n, t) => isNodeHighLoad(n, t.cpuWarn, t.memWarn, t.diskWarn) },
+  { key: "load", label: "高负载", match: isNodeHighLoad },
   { key: "traffic", label: "流量预警", match: (n, t) => quotaToneClass(n, t.warnAt) !== "" },
   { key: "expiring", label: "即将到期", match: (n, t) => n.expires_in !== null && n.expires_in <= t.expiryDays },
   { key: "private", label: "不公开", match: (n) => !n.public },
@@ -189,25 +190,35 @@ export function widthAnchors(rows: Node[]) {
   const ctx = document.createElement("canvas").getContext("2d")
   if (!ctx) return anchors
   const family = getComputedStyle(document.body).fontFamily
-  const widest = (font: string, labels: (n: Node) => string[]) => {
+  const widest = (font: string, scan: (measure: (label: string, node: Node) => void) => void) => {
     ctx.font = font
+    const measured = new Set<string>()
     let best = 0
     let id = 0
-    for (const node of rows) {
-      for (const label of labels(node)) {
-        const width = ctx.measureText(label).width
-        if (width > best) {
-          best = width
-          id = node.id
-        }
+    scan((label, node) => {
+      if (measured.has(label)) return
+      measured.add(label)
+      const width = ctx.measureText(label).width
+      if (width > best) {
+        best = width
+        id = node.id
       }
-    }
+    })
     if (best) anchors.add(id)
   }
-  widest(`500 14px ${family}`, n => [n.name.split(" ").at(-1) + n.country])
-  widest(`14px ${family}`, n => n.addresses?.map(a => shortAddress(a.address)) ?? [])
+  widest(`500 14px ${family}`, measure => {
+    for (const n of rows) measure(n.name.slice(n.name.lastIndexOf(" ") + 1) + n.country, n)
+  })
+  widest(`14px ${family}`, measure => {
+    for (const n of rows) {
+      for (const entry of n.addresses ?? []) measure(shortAddress(entry.address), n)
+    }
+  })
   return anchors
 }
+
+// Commit one intersection delivery as a unit before the next paint.
+const observeSlot = slotObserver(flushSync)
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
@@ -216,7 +227,7 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const [spacer, setSpacer] = useState<number | null>(0)
   const watch = useCallback((row: HTMLTableRowElement) => observeSlot(row, (visible, height) => {
     if (visible) setSpacer(null)
-    else if (row.cells.length && !row.matches(":focus-within") && !row.querySelector('[aria-expanded="true"]')) {
+    else if (row.firstElementChild && !row.matches(":focus-within") && !row.querySelector('[aria-expanded="true"]')) {
       setSpacer(height)
     }
   }), [])
@@ -231,6 +242,19 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
     </TableRow>
   )
 })
+
+// Identical actions share immutable elements. The owning cell resolves the
+// current row, so a sort or live refresh never leaves a stale node callback.
+function action(key: FleetRowAction, label: string, icon: React.ReactNode, disabled = false, title = label) {
+  return <Button variant="ghost" size="icon" data-action={key} disabled={disabled} title={title} aria-label={label}>{icon}</Button>
+}
+const inspect = action("inspect", "实时监控与硬件/容器抽屉", <Activity />)
+const ops = action("ops", "安全轻运维", <Terminal />, false, "安全轻运维 (Zero-Trust Ops)")
+const offline = action("ops", "安全轻运维", <Terminal />, true, "节点离线，无法执行实时轻运维")
+const install = action("install", "安装 Agent", <Download />)
+const refused = action("install", "安装 Agent", <Download />, true)
+const edit = action("edit", "编辑节点", <Pencil />)
+const remove = action("delete", "删除节点", <Trash2 className="text-destructive" />)
 
 const FleetCells = memo(function FleetCells(row: FleetRowModel) {
   const isAdmin = row.role === "admin"
@@ -300,17 +324,18 @@ const FleetCells = memo(function FleetCells(row: FleetRowModel) {
         <div className="whitespace-nowrap">{row.priceText}{row.cycleText && <span className="ml-0.5 text-xs text-muted-foreground">/{row.cycleText}</span>}</div>
         <div className={`text-xs whitespace-nowrap ${row.expiryTone || "text-muted-foreground"}`}>{row.expiryText}</div>
       </TableCell>
-      <TableCell className="text-right whitespace-nowrap">
-        <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("inspect", row.id)} title="实时监控与硬件/容器抽屉" aria-label="实时监控与硬件/容器抽屉"><Activity /></Button>
-        {isAdmin && <Button variant="ghost" size="icon" disabled={!row.online} onClick={() => row.handlers.triggerAction("ops", row.id)} title={row.online ? "安全轻运维 (Zero-Trust Ops)" : "节点离线，无法执行实时轻运维"} aria-label="安全轻运维"><Terminal /></Button>}
+      <TableCell className="text-right whitespace-nowrap" onClick={event => {
+        const button = (event.target as Element).closest<HTMLButtonElement>("button[data-action]")
+        if (button && !button.disabled && event.currentTarget.contains(button)) {
+          row.handlers.triggerAction(button.dataset.action as FleetRowAction, row.id)
+        }
+      }}>
+        {inspect}
+        {isAdmin && (row.online ? ops : offline)}
         {canOp && <RowMuteButton muted={Boolean(row.mutedFor)} onPick={(hrs) => row.handlers.applyMute(row.id, hrs)} />}
-        {isAdmin && (
-          <>
-            <Button variant="ghost" size="icon" disabled={row.refused} onClick={() => row.handlers.triggerAction("install", row.id)} title="安装 Agent" aria-label="安装 Agent"><Download /></Button>
-            <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("edit", row.id)} title="编辑节点" aria-label="编辑节点"><Pencil /></Button>
-            <Button variant="ghost" size="icon" onClick={() => row.handlers.triggerAction("delete", row.id)} title="删除节点" aria-label="删除节点"><Trash2 className="text-destructive" /></Button>
-          </>
-        )}
+        {isAdmin && (row.refused ? refused : install)}
+        {isAdmin && edit}
+        {isAdmin && remove}
       </TableCell>
     </>
   )

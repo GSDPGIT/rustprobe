@@ -54,7 +54,8 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
   nodes: Node[]; group: string | null; layout?: LayoutId; showBilling: boolean; targetCurrency: TargetCurrency
 }) {
   const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
-  const liveNodes: Node[] = []
+  let online = 0
+  const fallbackIo = { rx: 0, tx: 0 }
   let coresTotal = 0, memTotal = 0, memUsed = 0, diskTotal = 0, diskUsed = 0, dayBytes = 0, monthRx = 0, monthTx = 0, allTimeBytes = 0, slaSum = 0, slaCount = 0
   let peakNode: Node | null = null
 
@@ -63,18 +64,20 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
     dayBytes += n.day_rx + n.day_tx; monthRx += n.month_rx; monthTx += n.month_tx; allTimeBytes += n.total_rx + n.total_tx
     if (typeof n.sla_30d === "number") { slaSum += n.sla_30d; slaCount++ }
     if (n.online) {
-      liveNodes.push(n)
+      online++
       if (n.metrics) {
+        fallbackIo.rx += n.metrics.net_rx ?? 0
+        fallbackIo.tx += n.metrics.net_tx ?? 0
         memUsed += n.metrics.mem_used; diskUsed += n.metrics.disk_used
         if (!peakNode || n.metrics.cpu > (peakNode.metrics?.cpu ?? -1)) peakNode = n
       }
     }
   }
 
-  const onlineRatio = nodes.length ? (liveNodes.length / nodes.length) * 100 : 0
+  const onlineRatio = nodes.length ? (online / nodes.length) * 100 : 0
   const meanSla = slaCount ? slaSum / slaCount : null
   const samples = speedHistory.get(group) ?? []
-  const currentIo = samples.at(-1) ?? { rx: liveNodes.reduce((a, n) => a + (n.metrics?.net_rx ?? 0), 0), tx: liveNodes.reduce((a, n) => a + (n.metrics?.net_tx ?? 0), 0) }
+  const currentIo = samples.at(-1) ?? fallbackIo
   const costSummary = showBilling ? fleetBilling(nodes, targetCurrency) : null
   const hasCostTile = Boolean(costSummary && costSummary.paidCount > 0)
 
@@ -82,7 +85,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
   const isBlade = layout === "quitaview" || skin?.arch === "blade-wide"
   const isCapsule = layout === "komari" || layout === "glass" || skin?.arch === "capsule-rings" || skin?.arch === "capsule-bars"
   const tileShell = (extra?: string) => cn("flex flex-col justify-between p-3.5", isEditorial ? "editorial-grid-cell bg-card" : cn("surface", isBlade && "rounded-[16px]", isCapsule && "rounded-2xl", isTerminal && "rounded-md font-mono"), extra)
-  const statusChips = lang === "zh-CN" ? fleetParts(nodes) : [liveNodes.length === nodes.length ? t("online") : `${nodes.length - liveNodes.length} ${t("offline")}`]
+  const statusChips = lang === "zh-CN" ? fleetParts(nodes) : [online === nodes.length ? t("online") : `${nodes.length - online} ${t("offline")}`]
   const isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
 
   const fxDate = fxState.updatedAt > 0 ? new Date(fxState.updatedAt).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" }) : ""
@@ -97,7 +100,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
         badge={meanSla !== null && <span className="tnum rounded-full bg-online/10 px-1.5 py-0.5 text-[10px] font-medium text-online">SLA {meanSla.toFixed(2)}%</span>}>
         <Flow split className="mt-2">
           <div>
-            <div className="tnum text-xl font-semibold tracking-tight text-foreground">{liveNodes.length} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></div>
+            <div className="tnum text-xl font-semibold tracking-tight text-foreground">{online} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></div>
             <Flow wrap gap={1} className="mt-1 text-[11px] text-muted-foreground">{statusChips.map((chip, idx) => <span key={chip}>{idx > 0 && " · "}{chip}</span>)}</Flow>
           </div>
           <HealthGauge pct={onlineRatio} />

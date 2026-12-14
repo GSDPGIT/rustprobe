@@ -2,7 +2,7 @@ import { Action, Flow, Columns, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
 import type { ViewsProps } from "@/components/ViewOutlet"
-import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, groupsOf, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
+import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
 import { resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type TargetCurrency, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
@@ -214,14 +214,13 @@ export function App() {
   const siteBrand = !me?.site_name?.trim() || /^rustprobe$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
   useEffect(() => { if (!slug) document.title = [current?.name, siteBrand].filter(Boolean).join(" · ") }, [current?.name, siteBrand, slug])
 
-  const groups = useMemo(() => groupsOf(ordered), [ordered])
-  const { groupCounts, ungroupedCount, regionEntries } = useMemo(() => {
+  const { groups, groupCounts, ungroupedCount, regionEntries } = useMemo(() => {
     const gm = new Map<string, number>(); const rm = new Map<string, number>(); let un = 0
     for (const n of ordered) {
       if (n.group) gm.set(n.group, (gm.get(n.group) ?? 0) + 1); else un++
       const rc = normalizeRegionCode(n.country); rm.set(rc, (rm.get(rc) ?? 0) + 1)
     }
-    return { groupCounts: gm, ungroupedCount: un, regionEntries: [...rm.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1] - a[1] || a[0].localeCompare(b[0]))) }
+    return { groups: [...gm.keys()], groupCounts: gm, ungroupedCount: un, regionEntries: [...rm.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1] - a[1] || a[0].localeCompare(b[0]))) }
   }, [ordered])
 
   const okGrp = grp === null || (grp === "" ? ungroupedCount > 0 : groups.includes(grp)) ? grp : null
@@ -231,6 +230,7 @@ export function App() {
 
   const visibleNodes = useMemo(() => {
     const needle = q.trim().toLowerCase()
+    if (!needle && stFilter === "all" && sortBy === "default") return scopedNodes
     const hits = scopedNodes.filter((n) => {
       if (stFilter === "online" && !n.online) return false
       if (stFilter === "offline" && n.online) return false
@@ -241,7 +241,10 @@ export function App() {
     })
     if (sortBy === "default") return hits
     const dir = sortBy === "expiry" ? (asc ? -1 : 1) : (asc ? 1 : -1)
-    return [...hits].sort((a, b) => (sortScore(a, sortBy, currency) - sortScore(b, sortBy, currency)) * dir)
+    // Compute time- and currency-dependent scores once, not per comparison.
+    return hits.map(node => ({ node, score: sortScore(node, sortBy, currency) }))
+      .sort((a, b) => (a.score - b.score) * dir)
+      .map(entry => entry.node)
   }, [scopedNodes, q, stFilter, sortBy, asc, currency, fxMeta.updatedAt, lang])
 
   const windowed = useCardWindow(view === "grid" && nodeId === null && !slug ? visibleNodes.length : 0)
@@ -264,24 +267,25 @@ export function App() {
   const wpVars = wpOn && cfg ? ({ "--wp-card-opacity": `${Math.round(cfg.card_opacity * 100)}%`, "--wp-blur": `${Math.max(8, Math.round(cfg.wallpaper_blur * 0.85))}px` } as CSSProperties) : undefined
 
   const skin = resolveStudioSkin(activeLayout, isDark) ?? resolveStudioSkin("s317", isDark)!
-  const eager = new Set(visibleNodes.slice(0, 8).map(node => node.id))
+  // Prime two full rows on three-column grids. Taller viewports keep
+  // the larger initial window until the first intersection delivery.
+  const firstRows = skin.gridMode === "grid-3" && innerHeight <= 900 ? 6 : 8
+  const eager = new Set(visibleNodes.slice(0, firstRows).map(n => n.id))
   const cardsOf = (list: Node[]) => {
     const g = gridSpec(activeLayout)
+    const view = {
+      skin, showBilling: cfg!.show_billing, targetCurrency: cfg!.target_currency,
+      showCardRoutes: cfg!.card_show_routes, showCardUnlocks: cfg!.card_show_unlocks,
+      showSla: cfg!.show_sla, slaStripBars: cfg!.sla_strip_bars,
+      probeStripBars: cfg!.probe_strip_bars, pushStripBars: cfg!.push_strip_bars,
+      probePlaceholder: cfg!, onOpen: openNode, onShare: openShare, onWarmDetail: warmDetail,
+      onHoverEnter: hoverOn ? hover.onCardEnter : undefined,
+      onHoverLeave: hoverOn ? hover.onCardLeave : undefined,
+    }
+    const options = { view, density, windowed, probes, pushByNode }
     return (
       <div data-density={density} className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
-        {list.map((n) => (
-          <TelemetryCard key={n.id} node={n} skin={skin}
-            windowed={windowed} eager={eager.has(n.id)} density={density}
-            showBilling={cfg!.show_billing} targetCurrency={cfg!.target_currency}
-            showCardRoutes={cfg!.card_show_routes} showCardUnlocks={cfg!.card_show_unlocks}
-            showSla={cfg!.show_sla} slaStripBars={cfg!.sla_strip_bars}
-            focusProbes={probes[String(n.id)]} pushChecks={pushByNode.get(n.id)}
-            probeStripBars={cfg!.probe_strip_bars} pushStripBars={cfg!.push_strip_bars}
-            probePlaceholder={cfg!} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail}
-            onHoverEnter={hoverOn ? hover.onCardEnter : undefined}
-            onHoverLeave={hoverOn ? hover.onCardLeave : undefined}
-          />
-        ))}
+        {list.map(n => <TelemetryCard key={n.id} node={n} options={options} eager={eager.has(n.id)} />)}
       </div>
     )
   }

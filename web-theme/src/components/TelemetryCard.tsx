@@ -1,6 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { observeSlot, watchFullDocument } from "../../../web-shared/viewport"
+import type { FocusProbesMap, PublicPushCheck } from "@/lib/fleetClient"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard } from "@/components/StudioNodeCard"
+
+const observeSlot = slotObserver()
 
 export type Density = "compact" | "standard" | "comfortable"
 
@@ -18,49 +21,56 @@ export function useCardWindow(count: number) {
   return large && !full
 }
 
-type CardProps = Parameters<typeof StudioNodeCard>[0] & {
+type Card = Parameters<typeof StudioNodeCard>[0]
+type GridOptions = {
+  view: Omit<Card, "node" | "focusProbes" | "pushChecks">
   windowed: boolean
-  eager: boolean
   density: Density
+  probes: FocusProbesMap
+  pushByNode: Map<number, PublicPushCheck[]>
 }
 
-export function TelemetryCard({ windowed, eager, density, ...card }: CardProps) {
-  const host = useRef<HTMLDivElement>(null)
+type Slot = { node: Card["node"]; options: GridOptions; eager: boolean }
+
+export function TelemetryCard({ node, options, eager }: Slot) {
+  const { view, density, windowed } = options
   const [near, setNear] = useState(eager)
   const [focused, setFocused] = useState(false)
-  const geometry = card.skin.id + density
+  const geometry = view.skin.id + density
   const measured = useRef<{ key: string; height: number }>()
   const mounted = !windowed || near || focused
 
-  useLayoutEffect(() => {
-    if (!windowed || !host.current) return
-    return observeSlot(host.current, (visible, height) => {
-      if (!visible && host.current?.firstElementChild && height > 0) measured.current = { key: geometry, height }
+  const watch = useCallback((slot: HTMLDivElement | null) => {
+    if (!slot || !windowed) return
+    return observeSlot(slot, (visible, height) => {
+      if (!visible && slot.firstElementChild && height > 0) measured.current = { key: geometry, height }
       setNear(visible)
     })
   }, [windowed, geometry])
 
   useLayoutEffect(() => {
-    const el = host.current
-    if (mounted && el && el === document.activeElement) {
+    if (!focused) return
+    const el = document.activeElement
+    if (el?.getAttribute("data-node-slot") === String(node.id)) {
       el.querySelector("article")?.focus({ preventScroll: true })
     }
-  }, [mounted])
+  }, [focused, node.id])
 
   const size = measured.current?.key === geometry
     ? measured.current.height
-    : card.skin.gridMode === "grid-1" ? 210 : 420
+    : view.skin.gridMode === "grid-1" ? 210 : 420
 
   // Keep a searchable, tabbable node name and its measured grid footprint.
   // Focus pins an open card, including its share button, even after scrolling.
-  return <div ref={host} className="flex min-w-0" data-node-slot={card.node.id}
+  return <div ref={watch} className="flex min-w-0" data-node-slot={node.id}
     onFocusIn={() => setFocused(true)}
     onFocusOut={event => {
       if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false)
     }}
     role={mounted ? undefined : "button"} tabIndex={mounted ? -1 : 0}
-    onClick={mounted ? undefined : () => card.onOpen(card.node.id)}
+    onClick={mounted ? undefined : () => view.onOpen(node.id)}
     style={mounted ? undefined : { minHeight: size }}>
-    {mounted ? <StudioNodeCard {...card} /> : card.node.name}
+    {mounted ? <StudioNodeCard {...view} node={node}
+      focusProbes={options.probes[node.id]} pushChecks={options.pushByNode.get(node.id)} /> : node.name}
   </div>
 }
