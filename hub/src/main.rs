@@ -301,7 +301,8 @@ async fn boot(opts: CliOpts) -> Result<()> {
         );
     }
 
-    let shutdown_handle = app.clone();
+    // Do not start recurring jobs if the listener is already in use.
+    let listener = tokio::net::TcpListener::bind(opts.listen).await?;
     if let Err(err) = notify::unpin_default_text(&app) {
         warn!("clearing a Telegram text stored as the default failed: {err:#}");
     }
@@ -315,7 +316,6 @@ async fn boot(opts: CliOpts) -> Result<()> {
     tokio::spawn(notify::watch(app.clone()));
     tokio::spawn(agent_ws::backfill_rir_countries(app.clone()));
 
-    let listener = tokio::net::TcpListener::bind(opts.listen).await?;
     info!("listening on {} ({advertised})", listener.local_addr()?);
     let hub_tz = app.db.hub_zone().describe();
     info!("dates follow {hub_tz}");
@@ -326,12 +326,12 @@ async fn boot(opts: CliOpts) -> Result<()> {
         }
     }
 
-    runtime::serve(listener, runtime::router(app)).await;
-    agent_ws::book_held(&shutdown_handle, None);
-    if let Err(err) = shutdown_handle.db.record_hub_stop(Utc::now().timestamp()) {
+    runtime::serve(listener, runtime::router(app.clone())).await;
+    agent_ws::book_held(&app, None);
+    if let Err(err) = app.db.record_hub_stop(Utc::now().timestamp()) {
         warn!("recording hub stop timestamp failed: {err:#}");
     }
-    shutdown_handle.db.commit_batch();
+    app.db.commit_batch();
     Ok(())
 }
 

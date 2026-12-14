@@ -14,6 +14,14 @@ use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Db, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
 
+impl Node {
+    // Renewal, alerts and both API projections use the same billing day.
+    pub(crate) fn expiry_dates(&self, at: DateTime<Utc>, hub: &Zone) -> Option<(NaiveDate, NaiveDate)> {
+        let end = self.expires_at.as_deref()?.parse().ok()?;
+        Some((end, Zone::billing(&self.billing_timezone, hub).date(at)))
+    }
+}
+
 fn reset_clock(seconds: u32) -> NaiveTime {
     NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0).unwrap_or(NaiveTime::MIN)
 }
@@ -112,8 +120,7 @@ impl Traffic {
 
 struct TrafficRowState {
     prev_boot: String,
-    last_rx: i64,
-    last_tx: i64,
+    baseline: (i64, i64),
     counters: Traffic,
     day_start: String,
     reset_day: u32,
@@ -133,8 +140,7 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
     let decode = |row: &rusqlite::Row<'_>| {
         Ok(TrafficRowState {
             prev_boot: row.get(0)?,
-            last_rx: row.get(1)?,
-            last_tx: row.get(2)?,
+            baseline: (row.get(1)?, row.get(2)?),
             counters: Traffic::read(row, 3, None)?,
             day_start: row.get(10)?,
             reset_day: row.get(11)?,
@@ -324,13 +330,10 @@ impl Db {
     }
 
     pub fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
-        self.batched()?
-            .prepare_cached(
-                "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
-                                 swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
-                 WHERE id = ?1",
-            )?
-            .execute(params![id, ts, memory, swap, disk])?;
+        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
+                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
+                   WHERE id = ?1";
+        self.batched()?.prepare_cached(sql)?.execute((id, ts, memory, swap, disk))?;
         Ok(())
     }
 
@@ -384,22 +387,25 @@ impl Db {
         Ok(())
     }
 
+    fn write_node(&self, sql: &'static str, values: impl rusqlite::Params) -> Result<bool> {
+        let conn = self.conn();
+        let changed = conn.prepare_cached(sql)?.execute(values)?;
+        Ok(changed > 0)
+    }
+
     pub fn set_expiry(&self, id: i64, date: &str) -> Result<()> {
-        self.conn().execute("UPDATE node SET expires_at = ?2 WHERE id = ?1", params![id, date])?;
-        Ok(())
+        self.write_node("UPDATE node SET expires_at = ?2 WHERE id = ?1", (id, date)).map(|_| ())
     }
 
     pub fn set_down_since(&self, id: i64, ts: i64) -> Result<()> {
-        self.conn().execute("UPDATE node SET down_since = ?2 WHERE id = ?1", params![id, ts])?;
-        Ok(())
+        self.write_node("UPDATE node SET down_since = ?2 WHERE id = ?1", [id, ts]).map(|_| ())
     }
 
     pub fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
-        let changed = self.conn().execute(
+        self.write_node(
             "UPDATE node SET rbl_hits = ?2, rbl_checked_at = ?3 WHERE id = ?1",
-            params![id, rbl_hits, checked_at],
-        )?;
-        Ok(changed > 0)
+            (id, rbl_hits, checked_at),
+        )
     }
 
     pub fn reorder_nodes(&self, ids: &[i64]) -> Result<()> {
@@ -506,45 +512,31 @@ impl Db {
     }
 
     pub fn set_ip_other(&self, id: i64, ip: &str) -> Result<()> {
-        self.conn()
-            .execute("UPDATE node SET ip_other = ?2 WHERE id = ?1 AND ip_other <> ?2", params![id, ip])?;
-        Ok(())
+        self.write_node("UPDATE node SET ip_other = ?2 WHERE id = ?1 AND ip_other <> ?2", (id, ip)).map(|_| ())
     }
 
     pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
-        let owed = self
-            .current()
-            .prepare_cached("SELECT country = '' FROM node WHERE id = ?1 AND country_ip = ?2")?
-            .query_row(params![id, source], |r| r.get(0))
-            .optional()?;
-        Ok(owed.unwrap_or(false))
+        let sql = "SELECT country = '' FROM node WHERE id = ?1 AND country_ip = ?2";
+        Ok(read_optional(&self.current(), sql, (id, source), |row| row.get(0))?.unwrap_or(false))
     }
 
     pub fn set_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        self.conn()
-            .execute("UPDATE node SET country = ?2 WHERE id = ?1 AND country_ip = ?3", params![id, cc, source])?;
-        Ok(())
+        let sql = "UPDATE node SET country = ?2 WHERE id = ?1 AND country_ip = ?3";
+        self.write_node(sql, (id, cc, source)).map(|_| ())
     }
 
     pub fn set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE node SET ip_rir_country = ?2 WHERE id = ?1 AND (country_ip = ?3 OR country_ip = '')",
-            params![id, cc, source],
-        )?;
-        Ok(())
+        let sql = "UPDATE node SET ip_rir_country = ?2 WHERE id = ?1 AND (country_ip = ?3 OR country_ip = '')";
+        self.write_node(sql, (id, cc, source)).map(|_| ())
     }
 
     pub fn clear_ip_rir_country(&self, id: i64) -> Result<()> {
-        self.conn().execute("UPDATE node SET ip_rir_country = '' WHERE id = ?1", [id])?;
-        Ok(())
+        self.write_node("UPDATE node SET ip_rir_country = '' WHERE id = ?1", [id]).map(|_| ())
     }
 
     pub fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
-        let updated = self.conn().execute(
-            "UPDATE node SET ip_rir_country = ?2, country_ip = ?3 WHERE id = ?1",
-            params![id, cc, source],
-        )?;
-        Ok(updated > 0)
+        let sql = "UPDATE node SET ip_rir_country = ?2, country_ip = ?3 WHERE id = ?1";
+        self.write_node(sql, (id, cc, source))
     }
 
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
@@ -594,60 +586,43 @@ impl Db {
         let hub = Zone::hub(st.hub_tz.as_deref());
         let billing_zone = Zone::billing(&st.billing_tz, &hub);
 
-        let unseen_reboot = !st.prev_boot.is_empty()
-            && st.prev_boot.split('/').next() != boot_id.split('/').next()
-            && booted.is_some_and(|b| st.last_seen > 0 && b > st.last_seen);
-        let (delta_rx, delta_tx) = if unseen_reboot {
+        let delta = if st.prev_boot.is_empty() {
+            (0, 0)
+        } else if st.prev_boot == boot_id {
+            let growth = |value: i64, prior| value.saturating_sub(prior).max(0);
+            (growth(rx, st.baseline.0), growth(tx, st.baseline.1))
+        } else if st.prev_boot.split('/').next() != boot_id.split('/').next()
+            && booted.is_some_and(|b| st.last_seen > 0 && b > st.last_seen)
+        {
             info!("node {node_id} restarted while offline; booking counters since boot");
             (rx, tx)
-        } else if st.prev_boot.is_empty() || st.prev_boot != boot_id {
-            if !st.prev_boot.is_empty() {
-                info!("node {node_id} boot_id changed; resetting baseline");
-            }
-            (0, 0)
         } else {
-            (rx.saturating_sub(st.last_rx).max(0), tx.saturating_sub(st.last_tx).max(0))
+            info!("node {node_id} boot_id changed; resetting baseline");
+            (0, 0)
         };
 
         let mut totals = st.counters;
         let now = Utc::now();
-        let clamp_period_date = |stored: &str, sample_date: NaiveDate, today: NaiveDate| {
-            stored
-                .parse::<NaiveDate>()
-                .ok()
-                .filter(|d| *d <= today)
-                .map_or(sample_date, |d| d.max(sample_date))
+        // Delayed reports may advance a bucket, never move it back unless
+        // the stored boundary itself is in the future.
+        let clamp = |stored: &str, sample: NaiveDate, today| match stored.parse::<NaiveDate>() {
+            Ok(date) if date <= today => date.max(sample),
+            _ => sample,
         };
-        let sample_day = billing_date(at_utc, st.reset_time, &billing_zone);
-        let billed_day = clamp_period_date(
-            &totals.month_start,
-            sample_day,
-            billing_date(now, st.reset_time, &billing_zone),
-        );
-        let period_str = period_start(billed_day, st.reset_day).to_string();
-        let day_str = clamp_period_date(&st.day_start, hub.date(at_utc), hub.date(now)).to_string();
-        totals.book((delta_rx, delta_tx), period_str, st.day_start == day_str);
+        let bill_on = |instant| billing_date(instant, st.reset_time, &billing_zone);
+        let sample_day = bill_on(at_utc);
+        let billed = clamp(&totals.month_start, sample_day, bill_on(now));
+        let day = clamp(&st.day_start, hub.date(at_utc), hub.date(now)).to_string();
+        totals.book(delta, period_start(billed, st.reset_day).to_string(), st.day_start == day);
 
-        conn.prepare_cached(
-            "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4, total_rx = ?5, total_tx = ?6,
-                                month_rx = ?7, month_tx = ?8, month_start = ?9,
-                                day_rx = ?10, day_tx = ?11, day_start = ?12
-             WHERE node_id = ?1",
-        )?
-        .execute(params![
-            node_id,
-            boot_id,
-            rx,
-            tx,
-            totals.total_rx,
-            totals.total_tx,
-            totals.month_rx,
-            totals.month_tx,
-            totals.month_start,
-            totals.day_rx,
-            totals.day_tx,
-            day_str,
-        ])?;
+        let sql = "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4,
+                   total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
+                   day_rx = ?10, day_tx = ?11, day_start = ?12 WHERE node_id = ?1";
+        let Traffic { total_rx, total_tx, month_rx, month_tx, month_start, day_rx, day_tx, .. } = &totals;
+        conn.prepare_cached(sql)?.execute((
+            node_id, boot_id, rx, tx, total_rx, total_tx,
+            month_rx, month_tx, month_start, day_rx, day_tx, day,
+        ))?;
         totals.next_reset = next_reset(sample_day, st.reset_day, st.reset_time, &billing_zone);
         Ok(totals)
     }

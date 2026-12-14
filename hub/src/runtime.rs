@@ -1,5 +1,6 @@
 //! HTTP router assembly, HTTP/1 server lifecycle, billing renewal, and background housekeeping.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use tracing::{info, warn};
 use crate::db::Db;
 use crate::{
     agent_ws, api, auth, backup_remote, db, ddns, frontend, gitops, mcp, netdiag, notify,
-    calendar_zone, failure_log, path_probe, relay, webpush, App, Shared,
+    failure_log, path_probe, relay, webpush, App, Shared,
 };
 
 #[cfg(unix)]
@@ -68,24 +69,11 @@ fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<Naiv
 pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let hub_zone = app.db.hub_zone();
     let now = Utc::now();
-    let connected: Vec<i64> = app.agents()
-        .keys()
-        .copied()
-        .collect();
+    let connected: HashSet<_> = app.agents().keys().copied().collect();
     let nodes = app.db.nodes()?;
     let mut updates = Vec::new();
-    for node in &nodes {
-        if !connected.contains(&node.id) {
-            continue;
-        }
-        let Some(exp) = node
-            .expires_at
-            .as_deref()
-            .and_then(|s| s.parse::<NaiveDate>().ok())
-        else {
-            continue;
-        };
-        let today = calendar_zone::Zone::billing(&node.billing_timezone, &hub_zone).date(now);
+    for node in nodes.iter().filter(|node| connected.contains(&node.id)) {
+        let Some((exp, today)) = node.expiry_dates(now, &hub_zone) else { continue };
         let Some(next) = roll_expiry(exp, &node.billing_cycle, today) else {
             continue;
         };
@@ -110,6 +98,22 @@ pub(crate) async fn commit_batches(app: Shared) {
     }
 }
 
+fn maintain_history(db: &Db) -> Result<usize> {
+    let now = Utc::now().timestamp();
+    let keep = db.retention_days();
+    match db.roll_up(now, keep) {
+        Ok(n) if n > 1 => info!("folded {n} hours of history into the hourly tier"),
+        Ok(_) => {}
+        Err(err) => warn!("folding history failed: {err:#}"),
+    }
+    if db.get("tsdb_compact").as_deref() != Some("off") {
+        if let Err(err) = db.compact_chunks(now, 7_200) {
+            warn!("compacting gorilla metric chunks failed: {err:#}");
+        }
+    }
+    db.prune(keep)
+}
+
 pub(crate) async fn housekeeping(app: Shared) {
     let mut last_folded_hour = None;
     loop {
@@ -119,44 +123,23 @@ pub(crate) async fn housekeeping(app: Shared) {
         if let Err(err) = app.db.expire_sessions() {
             warn!("expiring sessions failed: {err:#}");
         }
-        match notify::expiry_digest(&app, Utc::now()) {
+        let digest = |kind: &str, result| match result {
             Ok(Some(note)) => notify::send(&app, note),
             Ok(None) => {}
-            Err(err) => warn!("expiry digest failed: {err:#}"),
-        }
-        match notify::fleet_digest(&app, Utc::now()) {
-            Ok(Some(note)) => notify::send(&app, note),
-            Ok(None) => {}
-            Err(err) => warn!("fleet digest failed: {err:#}"),
-        }
+            Err(err) => warn!("{kind} digest failed: {err:#}"),
+        };
+        digest("expiry", notify::expiry_digest(&app, Utc::now()));
+        digest("fleet", notify::fleet_digest(&app, Utc::now()));
 
-        let current_hour = Utc::now().timestamp().div_euclid(3_600);
-        if last_folded_hour.replace(current_hour) == Some(current_hour) {
-            tokio::time::sleep(next_quarter_delay(Utc::now())).await;
-            continue;
-        }
-
-        let hub = app.clone();
-        let maint = tokio::task::spawn_blocking(move || {
-            let now_ts = Utc::now().timestamp();
-            let keep = hub.db.retention_days();
-            match hub.db.roll_up(now_ts, keep) {
-                Ok(n) if n > 1 => info!("folded {n} hours of history into the hourly tier"),
-                Ok(_) => {}
-                Err(err) => warn!("folding history failed: {err:#}"),
+        let hour = Utc::now().timestamp().div_euclid(3_600);
+        if last_folded_hour.replace(hour) != Some(hour) {
+            let owner = app.clone();
+            let work = tokio::task::spawn_blocking(move || maintain_history(&owner.db)).await;
+            if let Err(err) = work.map_err(anyhow::Error::from).and_then(|result| result) {
+                warn!("maintaining history failed: {err:#}");
             }
-            if hub.db.get("tsdb_compact").as_deref() != Some("off") {
-                if let Err(err) = hub.db.compact_chunks(now_ts, 7_200) {
-                    warn!("compacting gorilla metric chunks failed: {err:#}");
-                }
-            }
-            hub.db.prune(keep)
-        })
-        .await;
-        if let Err(err) = maint.map_err(anyhow::Error::from).and_then(|r| r) {
-            warn!("maintaining history failed: {err:#}");
+            netdiag::sweep_rbl(&app).await;
         }
-        netdiag::sweep_rbl(&app).await;
         tokio::time::sleep(next_quarter_delay(Utc::now())).await;
     }
 }
@@ -339,20 +322,17 @@ async fn handle_accept_error(tracker: &failure_log::Recurring, err: std::io::Err
 }
 
 async fn wait_shutdown() {
-    #[cfg(unix)]
-    {
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut events) = signal(SignalKind::terminate()) {
+            events.recv().await;
+            return;
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
     }
     info!("shutting down");
     db::halt();
@@ -364,47 +344,45 @@ pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
     use hyper_util::service::TowerToHyperService;
     use tower::ServiceExt;
 
-    let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.timer(TokioTimer::new());
-
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
-    let mut stop_fut = std::pin::pin!(wait_shutdown());
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new());
+    let (drain, requests) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(wait_shutdown());
     let accept_log = failure_log::Recurring::new("accepting a connection");
 
     loop {
-        let (stream, peer) = tokio::select! {
-            res = listener.accept() => match res {
-                Ok(pair) => {
-                    accept_log.succeeded();
-                    pair
-                }
-                Err(err) => {
-                    handle_accept_error(&accept_log, err).await;
-                    continue;
-                }
-            },
-            () = &mut stop_fut => break,
+        let accepted = tokio::select! {
+            result = listener.accept() => result,
+            () = &mut shutdown => break,
         };
+        let (stream, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                handle_accept_error(&accept_log, err).await;
+                continue;
+            }
+        };
+        accept_log.succeeded();
         #[cfg(unix)]
         let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, TCP_STALL_TIMEOUT.as_millis() as u32);
         let svc = routes.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
             req.extensions_mut().insert(ConnectInfo(peer));
             req
         });
-        let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
-        let mut rx = stop_rx.clone();
+        let conn = http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
+        let mut stop = requests.clone();
         tokio::spawn(async move {
             let mut pinned = std::pin::pin!(conn.with_upgrades());
             tokio::select! {
                 _ = pinned.as_mut() => return,
-                _ = rx.changed() => pinned.as_mut().graceful_shutdown(),
+                _ = stop.changed() => pinned.as_mut().graceful_shutdown(),
             }
             let _ = pinned.await;
         });
     }
-    drop((listener, stop_rx));
-    let _ = stop_tx.send(());
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, stop_tx.closed()).await;
+    drop((listener, requests));
+    let _ = drain.send(());
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, drain.closed()).await;
 }
 
 #[cfg(unix)]
@@ -657,10 +635,14 @@ mod tests {
 
         let app = mk_app("");
         let yesterday = (Local::now().date_naive() - chrono::Days::new(1)).to_string();
-        let up_id = app.db.create_node(&db::Node { name: "up".into(), billing_cycle: "monthly".into(), ..Default::default() }, "u").unwrap();
-        let dn_id = app.db.create_node(&db::Node { name: "dn".into(), billing_cycle: "monthly".into(), ..Default::default() }, "d").unwrap();
-        app.db.set_expiry(up_id, &yesterday).unwrap();
-        app.db.set_expiry(dn_id, &yesterday).unwrap();
+        let expired = |name: &str, token| {
+            let node = db::Node { name: name.into(), billing_cycle: "monthly".into(), ..Default::default() };
+            let id = app.db.create_node(&node, token).unwrap();
+            app.db.set_expiry(id, &yesterday).unwrap();
+            id
+        };
+        let up_id = expired("up", "u");
+        let dn_id = expired("dn", "d");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         app.agents.write().unwrap().insert(up_id, Agent::new(1, tx));
         renew_online_nodes(&app).unwrap();

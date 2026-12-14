@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
@@ -404,12 +404,11 @@ impl FleetReadings {
             diag,
         );
         let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
-        let expires_in = node
-            .expires_at
-            .as_deref()
-            .filter(|_| !strip_hardware)
-            .and_then(|raw| raw.parse::<NaiveDate>().ok())
-            .map(|exp| (exp - Zone::billing(&node.billing_timezone, hub_zone).date(now)).num_days());
+        let expires_in = if strip_hardware {
+            None
+        } else {
+            node.expiry_dates(now, hub_zone).map(|(end, today)| (end - today).num_days())
+        };
 
         NodeView {
             node,

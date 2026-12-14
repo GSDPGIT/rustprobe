@@ -258,8 +258,8 @@ pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
 }
 
 fn due_within(node: &Node, hub: &Zone, utc: DateTime<Utc>, days: i64) -> Option<(NaiveDate, i64)> {
-    let end = node.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-    let left = (end - Zone::billing(&node.billing_timezone, hub).date(utc)).num_days();
+    let (end, today) = node.expiry_dates(utc, hub)?;
+    let left = (end - today).num_days();
     (0..=days).contains(&left).then_some((end, left))
 }
 

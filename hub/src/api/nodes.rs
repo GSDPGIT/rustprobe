@@ -1,6 +1,6 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,38 +52,38 @@ fn check_numeric_bounds(reset_day: Option<u32>, price: Option<f64>, cap: Option<
 }
 
 fn check_traffic_base(base: Option<u32>) -> Option<&'static str> {
-    if base.is_some_and(|b| b != 1000 && b != 1024) {
-        Some("流量计量只能是 1000 或 1024")
-    } else {
-        None
-    }
+    base.filter(|v| !matches!(v, 1000 | 1024)).map(|_| "流量计量只能是 1000 或 1024")
+}
+
+fn trim(text: &mut String) {
+    let value = text.trim();
+    if value.len() != text.len() { *text = value.to_owned(); }
 }
 
 fn clean_group(group: &mut String) -> Option<&'static str> {
-    *group = group.trim().to_owned();
-    if group.chars().count() > MAX_GROUP_CHARS || group.chars().any(char::is_control) {
-        return Some("分组名最多 13 个字，不能含控制字符");
-    }
-    None
+    trim(group);
+    (group.chars().count() > MAX_GROUP_CHARS || group.chars().any(char::is_control))
+        .then_some("分组名最多 13 个字，不能含控制字符")
 }
 
 fn clean_name(name: &mut String) -> Option<&'static str> {
-    *name = name.trim().to_owned();
-    if name.is_empty() {
-        return Some("请填写节点名称");
+    trim(name);
+    match name.chars().take(MAX_NAME_CHARS + 1).count() {
+        0 => Some("请填写节点名称"),
+        n if n > MAX_NAME_CHARS => Some("节点名称最多 64 个字"),
+        _ => None,
     }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Some("节点名称最多 64 个字");
-    }
-    None
+}
+
+fn normalize_code(value: &mut String, len: usize, allow_blank: bool) -> bool {
+    trim(value);
+    value.make_ascii_uppercase();
+    (allow_blank && value.is_empty()) || (value.len() == len && value.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
 fn clean_billing(currency: Option<&mut String>, cycle: Option<&mut String>) -> Option<&'static str> {
-    if let Some(code) = currency {
-        *code = code.trim().to_ascii_uppercase();
-        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Some("货币要填三个字母的代码，如 USD、CNY、HKD");
-        }
+    if currency.is_some_and(|code| !normalize_code(code, 3, false)) {
+        return Some("货币要填三个字母的代码，如 USD、CNY、HKD");
     }
     if let Some(cyc) = cycle.filter(|c| *c != "once") {
         let Some(months) = crate::cycle_months(cyc) else {
@@ -99,7 +99,7 @@ fn clean_reset_schedule(reset_time: Option<u32>, tz: Option<&mut String>) -> Opt
         return Some("重置时刻要在 00:00:00 到 23:59:59 之间");
     }
     if let Some(name) = tz {
-        *name = name.trim().to_owned();
+        trim(name);
         if Zone::parse(name).is_none() {
             return Some(zone_missing_or("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"));
         }
@@ -152,44 +152,30 @@ fn clean_probe_settings(watch_targets: Option<&mut String>, probe_extra: Option<
 }
 
 fn clean_manual_pins(patch: &mut NodePatch) -> Option<&'static str> {
-    if let Some(cc) = &mut patch.country_pin {
-        *cc = cc.trim().to_ascii_uppercase();
-        if !cc.is_empty() && !(cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_uppercase())) {
-            return Some("国家要填两个字母的代码，留空则自动识别");
-        }
+    if patch.country_pin.as_mut().is_some_and(|cc| !normalize_code(cc, 2, true)) {
+        return Some("国家要填两个字母的代码，留空则自动识别");
     }
-    for (slot, want_v6) in [(&mut patch.ipv4_pin, false), (&mut patch.ipv6_pin, true)] {
-        let Some(raw_pin) = slot else {
-            continue;
-        };
-        let text = raw_pin.trim();
-        if text.is_empty() {
-            *raw_pin = String::new();
-            continue;
-        }
-        let parsed = if want_v6 {
-            text.parse::<Ipv6Addr>().map(IpAddr::V6)
-        } else {
-            text.parse::<Ipv4Addr>().map(IpAddr::V4)
-        };
-        match parsed {
-            Ok(addr) => *raw_pin = addr.to_string(),
-            Err(_) if want_v6 => return Some("IPv6 要填一个 IPv6 地址，或者留空"),
-            Err(_) => return Some("IPv4 要填一个 IPv4 地址，或者留空"),
+    for (slot, v6, error) in [
+        (&mut patch.ipv4_pin, false, "IPv4 要填一个 IPv4 地址，或者留空"),
+        (&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"),
+    ] {
+        let Some(pin) = slot else { continue };
+        trim(pin);
+        if pin.is_empty() { continue; }
+        match pin.parse::<IpAddr>() {
+            Ok(addr) if addr.is_ipv6() == v6 => *pin = addr.to_string(),
+            _ => return Some(error),
         }
     }
     None
 }
 
 pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
-    if let Some(msg) = patch.name.as_mut().and_then(clean_name) {
-        return Some(msg);
-    }
-    if let Some(msg) = patch.group.as_mut().and_then(clean_group) {
-        return Some(msg);
-    }
+    let invalid = patch.name.as_mut().and_then(clean_name)
+        .or_else(|| patch.group.as_mut().and_then(clean_group));
+    if invalid.is_some() { return invalid; }
     if let Some(remark) = &mut patch.public_remark {
-        *remark = remark.trim().to_owned();
+        trim(remark);
         if remark.chars().count() > MAX_PUBLIC_REMARK_CHARS || remark.chars().any(char::is_control) {
             return Some("公开备注最多 100 个字，不能含控制字符");
         }
@@ -206,18 +192,13 @@ pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
 }
 
 pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
-    let mut missing = Vec::new();
-    if let Some(hub_tz) = app.db.get("timezone") {
-        if Zone::parse(&hub_tz).is_none() {
-            missing.push((hub_tz, None));
-        }
-    }
-    for node in app.db.nodes().unwrap_or_default() {
-        if Zone::parse(&node.billing_timezone).is_none() {
-            missing.push((node.billing_timezone, Some(node.name)));
-        }
-    }
-    missing
+    let hub = app.db.get("timezone").map(|name| (name, None));
+    let nodes = app.db.nodes().unwrap_or_default().into_iter()
+        .map(|n| (n.billing_timezone, Some(n.name)));
+    let mut known = std::collections::HashMap::new();
+    hub.into_iter().chain(nodes).filter(|(name, _)| {
+        *known.entry(name.clone()).or_insert_with(|| Zone::parse(name).is_none())
+    }).collect()
 }
 
 pub async fn create_node(
@@ -242,13 +223,7 @@ pub async fn create_node(
         return bad(msg);
     }
     let token = random_token();
-    match app.db.create_node(&node, &token) {
-        Ok(id) => {
-            invalidate_snapshot(&app);
-            Json(json!({ "id": id })).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    reply::field("id", app.db.create_node(&node, &token).inspect(|_| invalidate_snapshot(&app)))
 }
 
 pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
@@ -676,35 +651,31 @@ pub struct Order {
 }
 
 pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {
-    match app.db.reorder_nodes(&order.ids) {
-        Ok(()) => {
-            invalidate_snapshot(&app);
-            reply::ok()
-        }
+    reply::acknowledge(app.db.reorder_nodes(&order.ids).inspect(|_| invalidate_snapshot(&app)))
+}
+
+pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+    node_change(app.db.delete_node(id), || {
+        forget_nodes(&app, &[id]);
+        reply::ok()
+    })
+}
+
+fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -> Response) -> Response {
+    match result {
+        Ok(true) => success(),
+        Ok(false) => no_such_node(),
         Err(err) => fail(err),
     }
 }
 
-pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    match app.db.delete_node(id) {
-        Ok(true) => {}
-        Ok(false) => return no_such_node(),
-        Err(err) => return fail(err),
-    }
-    forget_nodes(&app, &[id]);
-    reply::ok()
-}
-
 pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let token = random_token();
-    match app.db.reset_token(id, &token) {
-        Ok(true) => {}
-        Ok(false) => return no_such_node(),
-        Err(err) => return fail(err),
-    }
-    app.agents_mut().remove(&id);
-    invalidate_snapshot(&app);
-    Json(json!({ "token": token })).into_response()
+    node_change(app.db.reset_token(id, &token), || {
+        app.agents_mut().remove(&id);
+        invalidate_snapshot(&app);
+        Json(json!({ "token": token })).into_response()
+    })
 }
 
 pub async fn node_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -727,12 +698,8 @@ pub async fn patch_traffic(
     if patch.has_negative() {
         return bad("流量不能是负数");
     }
-    match app.db.set_traffic(id, &patch) {
-        Ok(true) => {
-            invalidate_snapshot(&app);
-            reply::ok()
-        }
-        Ok(false) => no_such_node(),
-        Err(err) => fail(err),
-    }
+    node_change(app.db.set_traffic(id, &patch), || {
+        invalidate_snapshot(&app);
+        reply::ok()
+    })
 }
