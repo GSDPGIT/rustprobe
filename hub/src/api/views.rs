@@ -131,100 +131,148 @@ impl Serialize for MetricsView<'_> {
     }
 }
 
-// A field has one place in the wire order. The metadata fingerprint must
-// include even empty/absent metadata, but never fast counters or last_seen_ago.
-// Admin fields are already masked at construction. Null expiry and missing
-// admin-only fields are distinct on the wire.
-macro_rules! node_fields {
-    ($($policy:ident $name:ident: $ty:ty,)+) => {
-        pub(crate) struct NodeView<'a> {
-            $(pub(crate) $name: $ty,)+
-        }
-
-        impl NodeView<'_> {
-            pub(super) fn write_fields<M: serde::ser::SerializeMap>(
-                &self,
-                out: &mut M,
-                metadata: bool,
-            ) -> Result<(), M::Error> {
-                $(
-                    if node_fields!(@include $policy, metadata, self.$name) {
-                        out.serialize_entry(stringify!($name), &self.$name)?;
-                    }
-                )+
-                Ok(())
-            }
-        }
-    };
-    (@include shared, $meta:expr, $value:expr) => { true };
-    (@include live, $meta:expr, $value:expr) => { !$meta };
-    (@include admin, $meta:expr, $value:expr) => { $meta || $value.is_some() };
-    (@include sparse, $meta:expr, $value:expr) => { $meta || !$value.is_empty() };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audience {
+    Admin,
+    Public,
+    Compact,
 }
 
-node_fields! {
-    admin addresses: Option<Vec<Address<'a>>>,
-    shared agent_version: &'a str,
-    shared arch: &'a str,
-    shared billing_cycle: &'a str,
-    admin billing_timezone: Option<&'a str>,
-    shared country: &'a str,
-    admin country_auto: Option<&'a str>,
-    admin country_pin: Option<&'a str>,
-    shared cpu_cores: i64,
-    shared cpu_name: &'a str,
-    shared currency: &'a str,
-    live day_rx: i64,
-    live day_tx: i64,
-    shared disk_total: i64,
-    shared expires_at: Option<&'a str>,
-    shared expires_in: Option<i64>,
-    shared group: &'a str,
-    admin hostname: Option<&'a str>,
-    shared id: i64,
-    admin interval: Option<Option<u64>>,
-    admin ip: Option<&'a str>,
-    sparse ip_rir_country: &'a str,
-    admin ipv4: Option<&'a str>,
-    admin ipv4_auto: Option<&'a str>,
-    admin ipv4_pin: Option<&'a str>,
-    admin ipv6: Option<&'a str>,
-    admin ipv6_auto: Option<&'a str>,
-    admin ipv6_pin: Option<&'a str>,
-    shared kernel: &'a str,
-    live last_seen: i64,
-    live last_seen_ago: Option<i64>,
-    shared mem_total: i64,
-    live metrics: Option<MetricsView<'a>>,
-    live month_rx: i64,
-    shared month_start: &'a str,
-    live month_tx: i64,
-    live month_used: i64,
-    shared mute_until: i64,
-    shared name: &'a str,
-    sparse net_diag: &'a str,
-    admin notify: Option<bool>,
-    shared online: bool,
-    shared os: &'a str,
-    shared price: f64,
-    admin probe_extra: Option<i64>,
-    shared public: bool,
-    shared public_remark: &'a str,
-    sparse rbl_hits: Vec<String>,
-    admin remark: Option<&'a str>,
-    shared sla_30d: Option<f64>,
-    shared sort: i64,
-    shared swap_total: i64,
-    live total_rx: i64,
-    live total_tx: i64,
-    shared traffic_base: u32,
-    shared traffic_limit: i64,
-    shared traffic_mode: &'a str,
-    shared traffic_reset_day: u32,
-    admin traffic_reset_time: Option<u32>,
-    shared uptime_bars: Option<[u8; 30]>,
-    shared virt: &'a str,
-    admin watch_targets: Option<&'a str>,
+// Borrow the records instead of copying every scalar and string slice into
+// a second model for the whole fleet. Keep only the computed values here.
+pub(crate) struct NodeView<'a> {
+    node: &'a Node,
+    audience: Audience,
+    addresses: Vec<Address<'a>>,
+    ipv4_auto: &'a str,
+    ipv6_auto: &'a str,
+    interval: Option<u64>,
+    expires_in: Option<i64>,
+    net_diag: &'a str,
+    rbl_hits: Vec<String>,
+    uptime_bars: Option<&'a [u8; 30]>,
+    pub(super) sla_30d: Option<f64>,
+    pub(super) online: bool,
+    pub(super) last_seen: i64,
+    pub(super) last_seen_ago: Option<i64>,
+    pub(super) metrics: Option<MetricsView<'a>>,
+    pub(super) traffic: &'a Traffic,
+    pub(super) month_used: i64,
+}
+
+impl<'a> NodeView<'a> {
+    pub(super) fn id(&self) -> i64 {
+        self.node.id
+    }
+
+    pub(super) fn mute_until(&self) -> i64 {
+        self.node.mute_until
+    }
+
+    // Metadata and complete rows must agree on key order. For a metadata
+    // fingerprint, absent admin fields are null and empty sparse fields stay
+    // present. Live values are transmitted separately in the delta stream.
+    pub(super) fn write_fields<M: serde::ser::SerializeMap>(
+        &self,
+        out: &mut M,
+        metadata: bool,
+    ) -> Result<(), M::Error> {
+        let node = self.node;
+        let usage = self.traffic;
+        let compact = self.audience == Audience::Compact;
+        let detail = |text: &'a str| if compact { "" } else { text };
+        let capacity = |key: &str, fallback| {
+            self.metrics.as_ref()
+                .and_then(|metrics| metrics.report.figure(key)?.as_i64())
+                .unwrap_or(fallback)
+        };
+        macro_rules! field {
+            (admin $key:ident, $value:expr) => {
+                if self.audience == Audience::Admin {
+                    field!($key, $value);
+                } else if metadata {
+                    field!($key, ());
+                }
+            };
+            (live $key:ident, $value:expr) => {
+                if !metadata {
+                    field!($key, $value);
+                }
+            };
+            (sparse $key:ident, $value:expr) => {
+                if metadata || !$value.is_empty() {
+                    field!($key, $value);
+                }
+            };
+            ($key:ident, $value:expr) => {
+                out.serialize_entry(stringify!($key), &$value)?
+            };
+        }
+
+        field!(admin addresses, self.addresses);
+        field!(agent_version, node.agent_version);
+        field!(arch, node.arch);
+        field!(billing_cycle, detail(&node.billing_cycle));
+        field!(admin billing_timezone, node.billing_timezone);
+        field!(country, if node.country_pin.is_empty() { &node.country } else { &node.country_pin });
+        field!(admin country_auto, node.country);
+        field!(admin country_pin, node.country_pin);
+        field!(cpu_cores, node.cpu_cores);
+        field!(cpu_name, detail(&node.cpu_name));
+        field!(currency, detail(&node.currency));
+        field!(live day_rx, usage.day_rx);
+        field!(live day_tx, usage.day_tx);
+        field!(disk_total, capacity("disk_total", node.disk_total));
+        field!(expires_at, node.expires_at.as_deref().filter(|_| !compact));
+        field!(expires_in, self.expires_in);
+        field!(group, node.group);
+        field!(admin hostname, node.hostname);
+        field!(id, node.id);
+        field!(admin interval, self.interval);
+        field!(admin ip, node.ip);
+        field!(sparse ip_rir_country, node.ip_rir_country);
+        field!(admin ipv4, node.ipv4);
+        field!(admin ipv4_auto, self.ipv4_auto);
+        field!(admin ipv4_pin, node.ipv4_pin);
+        field!(admin ipv6, node.ipv6);
+        field!(admin ipv6_auto, self.ipv6_auto);
+        field!(admin ipv6_pin, node.ipv6_pin);
+        field!(kernel, detail(&node.kernel));
+        field!(live last_seen, self.last_seen);
+        field!(live last_seen_ago, self.last_seen_ago);
+        field!(mem_total, capacity("mem_total", node.mem_total));
+        field!(live metrics, self.metrics);
+        field!(live month_rx, usage.month_rx);
+        field!(month_start, usage.month_start);
+        field!(live month_tx, usage.month_tx);
+        field!(live month_used, self.month_used);
+        field!(mute_until, node.mute_until);
+        field!(name, node.name);
+        field!(sparse net_diag, self.net_diag);
+        field!(admin notify, node.notify);
+        field!(online, self.online);
+        field!(os, detail(&node.os));
+        field!(price, if compact { 0.0 } else { node.price });
+        field!(admin probe_extra, node.probe_extra);
+        field!(public, node.public);
+        field!(public_remark, node.public_remark);
+        field!(sparse rbl_hits, self.rbl_hits);
+        field!(admin remark, node.remark);
+        field!(sla_30d, self.sla_30d);
+        field!(sort, node.sort);
+        field!(swap_total, capacity("swap_total", node.swap_total));
+        field!(live total_rx, usage.total_rx);
+        field!(live total_tx, usage.total_tx);
+        field!(traffic_base, node.traffic_base);
+        field!(traffic_limit, node.traffic_limit);
+        field!(traffic_mode, node.traffic_mode);
+        field!(traffic_reset_day, node.traffic_reset_day);
+        field!(admin traffic_reset_time, node.traffic_reset_time);
+        field!(uptime_bars, self.uptime_bars);
+        field!(virt, detail(&node.virt));
+        field!(admin watch_targets, node.watch_targets);
+        Ok(())
+    }
 }
 
 impl Serialize for NodeView<'_> {
@@ -300,16 +348,15 @@ impl FleetReadings {
         }
     }
 
-    fn project<'a>(&'a self, node: &'a Node, agent: Option<&'a Agent>, full: bool) -> NodeView<'a> {
+    fn project<'a>(&'a self, node: &'a Node, agent: Option<&'a Agent>, audience: Audience) -> NodeView<'a> {
+        let full = audience == Audience::Admin;
+        let strip_hardware = audience == Audience::Compact;
         let traffic = self.usage.get(&node.id).unwrap_or(&self.empty);
-        let sla = self.uptime.get(&node.id).copied().unwrap_or_default();
+        let sla = self.uptime.get(&node.id);
         let diag = self.diagnostics.as_ref().and_then(|map| map.get(&node.id)).copied();
         let now = self.now;
         let hub_zone = &self.zone;
         let report = agent.and_then(|a| a.metrics.as_deref());
-        let live_cap = |field: &str, stored: i64| {
-            report.and_then(|r| r.figure(field)?.as_i64()).unwrap_or(stored)
-        };
         let last_seen = agent.map(|a| a.last_seen).filter(|ts| *ts > 0).unwrap_or(node.last_seen);
         let online = agent.is_some();
         let net_diag = crate::netdiag::diagnose_node(
@@ -320,44 +367,32 @@ impl FleetReadings {
             now.timestamp(),
             diag,
         );
-        let gated = |value: &'a str| full.then_some(value);
         let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
         let expires_in = node
             .expires_at
             .as_deref()
+            .filter(|_| !strip_hardware)
             .and_then(|raw| raw.parse::<NaiveDate>().ok())
             .map(|exp| (exp - Zone::billing(&node.billing_timezone, hub_zone).date(now)).num_days());
 
         NodeView {
-            addresses: full.then_some(addresses),
-            agent_version: &node.agent_version, arch: &node.arch, billing_cycle: &node.billing_cycle,
-            billing_timezone: gated(&node.billing_timezone),
-            country: if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
-            country_auto: gated(&node.country), country_pin: gated(&node.country_pin),
-            cpu_cores: node.cpu_cores, cpu_name: &node.cpu_name, currency: &node.currency,
-            day_rx: traffic.day_rx, day_tx: traffic.day_tx,
-            disk_total: live_cap("disk_total", node.disk_total),
-            expires_at: node.expires_at.as_deref(), expires_in, group: &node.group,
-            hostname: gated(&node.hostname), id: node.id,
-            interval: full.then(|| agent.and_then(Agent::interval)),
-            ip: gated(&node.ip), ip_rir_country: &node.ip_rir_country,
-            ipv4: gated(&node.ipv4), ipv4_auto: gated(ipv4_auto), ipv4_pin: gated(&node.ipv4_pin),
-            ipv6: gated(&node.ipv6), ipv6_auto: gated(ipv6_auto), ipv6_pin: gated(&node.ipv6_pin),
-            kernel: &node.kernel, last_seen,
+            node,
+            audience,
+            addresses,
+            ipv4_auto,
+            ipv6_auto,
+            interval: if full { agent.and_then(Agent::interval) } else { None },
+            expires_in,
+            net_diag,
+            rbl_hits: crate::netdiag::parse_rbl_hits(&node.rbl_hits),
+            uptime_bars: sla.and_then(|(_, bars)| bars.as_ref()),
+            sla_30d: sla.and_then(|(percent, _)| *percent),
+            online,
+            last_seen,
             last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
-            mem_total: live_cap("mem_total", node.mem_total),
-            metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware: false }),
-            month_rx: traffic.month_rx, month_start: &traffic.month_start, month_tx: traffic.month_tx,
-            month_used: traffic.month_used(&node.traffic_mode), mute_until: node.mute_until,
-            name: &node.name, net_diag, notify: full.then_some(node.notify), online,
-            os: &node.os, price: node.price, probe_extra: full.then_some(node.probe_extra),
-            public: node.public, public_remark: &node.public_remark,
-            rbl_hits: crate::netdiag::parse_rbl_hits(&node.rbl_hits), remark: gated(&node.remark),
-            sla_30d: sla.0, sort: node.sort, swap_total: live_cap("swap_total", node.swap_total),
-            total_rx: traffic.total_rx, total_tx: traffic.total_tx, traffic_base: node.traffic_base,
-            traffic_limit: node.traffic_limit, traffic_mode: &node.traffic_mode,
-            traffic_reset_day: node.traffic_reset_day, traffic_reset_time: full.then_some(node.traffic_reset_time),
-            uptime_bars: sla.1, virt: &node.virt, watch_targets: gated(&node.watch_targets),
+            metrics: report.map(|report| MetricsView { report, traffic, full, strip_hardware }),
+            traffic,
+            month_used: traffic.month_used(&node.traffic_mode),
         }
     }
 }
@@ -376,6 +411,7 @@ pub(super) fn export_fleet<'a>(
     selected: impl Iterator<Item = &'a Node>,
     show_hardware: bool,
 ) -> FleetExport {
+    let audience = if show_hardware { Audience::Public } else { Audience::Compact };
     let readings = FleetReadings::load(app, now, false);
     let agents = app.agents();
     let mut nodes = Vec::with_capacity(selected.size_hint().0);
@@ -383,25 +419,11 @@ pub(super) fn export_fleet<'a>(
     let mut total = 0.0;
     let mut samples = 0_usize;
     for node in selected {
-        let mut view = readings.project(node, agents.get(&node.id), false);
+        let view = readings.project(node, agents.get(&node.id), audience);
         online += usize::from(view.online);
         if let Some(value) = view.sla_30d {
             total += value;
             samples += 1;
-        }
-        if !show_hardware {
-            view.price = 0.0;
-            view.currency = "";
-            view.billing_cycle = "";
-            view.expires_at = None;
-            view.expires_in = None;
-            view.cpu_name = "";
-            view.os = "";
-            view.kernel = "";
-            view.virt = "";
-            if let Some(metrics) = &mut view.metrics {
-                metrics.strip_hardware = true;
-            }
         }
         if let Ok(row) = serde_json::value::to_raw_value(&view) {
             nodes.push(row);
@@ -471,12 +493,13 @@ fn render_filtered_views<T>(
     visit: impl FnOnce(&[NodeView<'_>]) -> T,
 ) -> anyhow::Result<T> {
     let nodes = app.db.nodes()?;
+    let audience = if full { Audience::Admin } else { Audience::Public };
     let readings = FleetReadings::load(app, Utc::now(), true);
     let agents = app.agents();
     let views: Vec<_> = nodes
         .iter()
         .filter(|node| keep(node))
-        .map(|node| readings.project(node, agents.get(&node.id), full))
+        .map(|node| readings.project(node, agents.get(&node.id), audience))
         .collect();
     Ok(visit(&views))
 }

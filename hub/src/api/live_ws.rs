@@ -333,19 +333,19 @@ impl DeltaNodeEntry {
         let counters = Counters {
             online: view.online,
             last_seen: view.last_seen,
-            mute_until: view.mute_until,
-            day_rx: view.day_rx,
-            day_tx: view.day_tx,
-            month_rx: view.month_rx,
-            month_tx: view.month_tx,
+            mute_until: view.mute_until(),
+            day_rx: view.traffic.day_rx,
+            day_tx: view.traffic.day_tx,
+            month_rx: view.traffic.month_rx,
+            month_tx: view.traffic.month_tx,
             month_used: view.month_used,
-            total_rx: view.total_rx,
-            total_tx: view.total_tx,
+            total_rx: view.traffic.total_rx,
+            total_tx: view.traffic.total_tx,
             fast: view.metrics.as_ref()
                 .and_then(|mv| serde_json::value::to_raw_value(&FastMetrics(mv.report)).ok()),
         };
         Self {
-            id: view.id,
+            id: view.id(),
             slow_h: fingerprint(&Metadata(view)),
             fast_h: fingerprint(&counters),
             last_seen_ago: view.last_seen_ago,
