@@ -4,9 +4,9 @@ import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
-import { GroupFilter, NodeSearch, searchNodes, useGroupFilter } from "@/components/ScopePickers"
+import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Button, Card, Cluster, Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui"
-import { api, batchNodes, byName, fetchFxRates, groupsOf, inGroup, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { api, batchNodes, byName, fetchFxRates, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useSettings } from "@/lib/siteOptions"
@@ -53,8 +53,6 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [mutePop, setMutePop] = useState(false)
   const [batchRunning, applyBatch] = useDialogSave()
 
-  const [q, setQ] = useState("")
-  const [grp, setGrp] = useGroupFilter(nodes)
   const [badgeKey, setBadgeKey] = useState("all")
   const [fx, setFx] = useState<FxRates | null>(null)
 
@@ -69,15 +67,21 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const orderRef = useRef(drag.order)
   useEffect(() => { orderRef.current = drag.order })
 
-  const byGroup = inGroup(searchNodes(drag.order, q), grp)
-  const filters = ATTENTION_FILTERS.map((f) => ({ ...f, rows: byGroup.filter((n) => f.match(n, thresholds)) }))
-  const curBucket = filters.find((b) => b.key === badgeKey)
-  const showChips = badgeKey !== "all" || ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds)))
-  const chipList = filters.filter((b) => b.key === badgeKey || b.rows.length > 0).map((b) => ({
-    key: b.key,
-    label: <>{b.label} <span className={`tnum ml-0.5 text-xs font-normal ${b.key === badgeKey ? "text-muted-foreground" : ""}`}>{b.rows.length}</span></>,
-  }))
-  const visible = curBucket?.rows ?? byGroup
+  const scope = useNodeScope(nodes, drag.order)
+  const { visible: byGroup, groups, query, group, setQuery, setGroup } = scope
+  const curBucket = ATTENTION_FILTERS.find((f) => f.key === badgeKey)
+  const visible = curBucket ? byGroup.filter((n) => curBucket.match(n, thresholds)) : byGroup
+  const chipList = ATTENTION_FILTERS.flatMap((bucket) => {
+    const selected = bucket === curBucket
+    const count = selected ? visible.length : byGroup.reduce((sum, n) => sum + Number(bucket.match(n, thresholds)), 0)
+    if (!selected && !count) return []
+    return [{
+      key: bucket.key,
+      label: <>{bucket.label} <span className={`tnum ml-0.5 text-xs font-normal ${selected ? "text-muted-foreground" : ""}`}>{count}</span></>,
+    }]
+  })
+  const showChips = badgeKey !== "all" || chipList.length > 0 ||
+    (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
 
   const idPool = useMemo(() => new Set(nodes.map((n) => n.id)), [nodes])
   const chosenIds = useMemo(() => [...rawPicked].filter((id) => idPool.has(id)), [rawPicked, idPool])
@@ -98,16 +102,15 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     scrollPendingRef.current = null
   })
 
-  const filtering = q.trim() !== "" || grp !== "all" || badgeKey !== "all"
+  const filtering = query.trim() !== "" || group !== "all" || badgeKey !== "all"
   const headRef = useRef<HTMLTableRowElement>(null)
   const [colSnap, setColSnap] = useState<{ w: number; ratios: number[] } | null>(null)
-  const snapAndSet = <T,>(fn: (v: T) => void) => (v: T) => {
+  const snapshotColumns = () => {
     const row = headRef.current
     if (!filtering && row) {
       const w = row.getBoundingClientRect().width
       setColSnap({ w, ratios: [...row.cells].map((c) => c.getBoundingClientRect().width / w) })
     }
-    fn(v)
   }
   const frozenCols = filtering ? colSnap : null
   useEffect(() => {
@@ -120,7 +123,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const colW = (i: number) => (frozenCols?.ratios[i] ? { width: `${frozenCols.ratios[i] * 100}%` } : undefined)
   const unCmd = refusal ? "" : uninstallCommand(site, unPlat)
-  const notifyLocked = () => toast("筛选时不能拖动排序", { id: "drag-locked", action: { label: "清除筛选", onClick: () => { scrollTo(0, 0); setQ(""); setGrp("all"); setBadgeKey("all") } } })
+  const notifyLocked = () => toast("筛选时不能拖动排序", { id: "drag-locked", action: { label: "清除筛选", onClick: () => { scrollTo(0, 0); setQuery(""); setGroup("all"); setBadgeKey("all") } } })
   const blockDrag = {
     onPointerDown: (e: React.PointerEvent) => e.button === 0 && notifyLocked(),
     onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); notifyLocked() } },
@@ -219,12 +222,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
       <Cluster className="justify-end">
         <div className={`mr-auto flex w-full gap-2 sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
-          <NodeSearch className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" value={q} onChange={snapAndSet(setQ)} />
-          <GroupFilter nodes={nodes} value={grp} onChange={snapAndSet(setGrp)} className="w-32" />
+          <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
         </div>
         {showChips && (
           <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
-            {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => snapAndSet(setBadgeKey)(badgeKey === k ? "all" : k)} options={chipList} />}
+            {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => { snapshotColumns(); setBadgeKey(badgeKey === k ? "all" : k) }} options={chipList} />}
           </div>
         )}
         {isAdmin && (
@@ -251,7 +253,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
               {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
               <TableHead className="w-[19%]" style={colW(offsetCol)}>
                 {isAdmin && nodes.length > 1 ? (
-                  <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groupsOf(nodes).length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (byName(drag.order).map((n) => n.id).join() === drag.order.map((n) => n.id).join() ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
+                  <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (byName(drag.order).map((n) => n.id).join() === drag.order.map((n) => n.id).join() ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
                     名称 <ArrowDownAZ className="size-3.5" />
                   </button>
                 ) : "名称"}
@@ -314,7 +316,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       )}
       {addOpen && <CreateNode onClose={() => setAddOpen(false)} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />}
       {editNode && <NodeForm node={editNode} nodes={nodes} onClose={() => setEditNode(null)} onSaved={(g) => focusNode(editNode.id, g)} />}
-      {alphaAsk && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groupsOf(nodes).length ? "先按分组名、组内再按名称" : "按名称"}重排${groupsOf(nodes).length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={() => setAlphaAsk(false)} onConfirm={() => void doAlphaSort()} />}
+      {alphaAsk && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={() => setAlphaAsk(false)} onConfirm={() => void doAlphaSort()} />}
       {grpOpen && <GroupDialog nodes={drag.order} onClose={() => setGrpOpen(false)} onSaved={focusNode} />}
       {regOpen && <RegisterDialog site={site} reg={regWin} onClose={() => { setRegOpen(false); refresh() }} />}
       {deployTarget && <InstallDialog node={deployTarget} site={site} onClose={() => setDeployTarget(null)} onRotated={refresh} />}

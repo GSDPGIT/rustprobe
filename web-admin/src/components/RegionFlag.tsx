@@ -1,4 +1,5 @@
 import { memo } from "react"
+import { displayNames } from "@/lib/displayUnits"
 import { Badge } from "@/components/ui/StatusTag"
 
 const FLAG_MODULES = import.meta.glob<string>("../../node_modules/country-flag-icons/3x2/*.svg", {
@@ -13,25 +14,12 @@ for (const [assetPath, assetUrl] of Object.entries(FLAG_MODULES)) {
   if (iso) FLAG_MAP.set(iso, assetUrl)
 }
 
-let displayRegions: Intl.DisplayNames | null = null
-try {
-  displayRegions = new Intl.DisplayNames(["zh-CN"], { type: "region" })
-} catch {}
-
+const region = displayNames("region")
 export const ALL_COUNTRY_CODES = [...FLAG_MAP.keys()].sort()
-
-export function flagUrl(code: string): string | undefined {
-  return code ? FLAG_MAP.get(code.trim().toUpperCase()) : undefined
-}
 
 export function regionName(code: string): string {
   const iso = code.trim().toUpperCase()
-  if (!/^[A-Z]{2}$/.test(iso)) return iso
-  try {
-    return displayRegions?.of(iso) || iso
-  } catch {
-    return iso
-  }
+  return /^[A-Z]{2}$/.test(iso) ? region(iso) || iso : iso
 }
 
 export const CountryFlag = memo(function CountryFlag({
@@ -41,7 +29,7 @@ export const CountryFlag = memo(function CountryFlag({
   code: string
   className?: string
 }) {
-  const src = flagUrl(code)
+  const src = FLAG_MAP.get(code.trim().toUpperCase())
   if (!src) return null
   return (
     <img
@@ -69,18 +57,17 @@ export const CountryBadge = memo(function CountryBadge({
   const label = regionName(iso)
   const tip = pinned ? `${label}（手动指定）` : label
 
-  if (compact) {
-    return (
-      <span title={tip} className="tnum inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-        <CountryFlag code={iso} className="h-2.5 w-[15px]" />
-        <span>{iso}</span>
-      </span>
-    )
-  }
-  return (
-    <Badge variant="outline" title={tip} className="tnum gap-1.5 px-1.5 py-0.5 align-middle font-normal text-muted-foreground">
-      <CountryFlag code={iso} className="h-3 w-[18px]" />
+  const content = (
+    <>
+      <CountryFlag code={iso} className={compact ? "h-2.5 w-[15px]" : "h-3 w-[18px]"} />
       <span>{iso}</span>
+    </>
+  )
+  return compact ? (
+    <span title={tip} className="tnum inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">{content}</span>
+  ) : (
+    <Badge variant="outline" title={tip} className="tnum gap-1.5 px-1.5 py-0.5 align-middle font-normal text-muted-foreground">
+      {content}
     </Badge>
   )
 })

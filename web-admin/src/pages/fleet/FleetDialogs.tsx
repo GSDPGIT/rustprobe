@@ -25,7 +25,7 @@ import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
 } from "@/lib/nodeDraft"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { addMonths, uptime, utcOffset } from "@/lib/displayUnits"
+import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
@@ -42,8 +42,11 @@ const TAB_BY_FIELD: Partial<Record<keyof Node, TabKey>> = {
   traffic_reset_day: "traffic", traffic_reset_time: "traffic", billing_timezone: "traffic", price: "billing", currency: "billing", billing_cycle: "billing", expires_at: "billing",
 }
 
-const fxDisplay = new Intl.DisplayNames(["zh-CN"], { type: "currency" })
-const currencyNote = (iso: string) => { try { const s = fxDisplay.of(iso); return s === iso ? "未知代码，照原样显示" : s } catch { return undefined } }
+const currencyName = displayNames("currency")
+function currencyNote(iso: string) {
+  const label = currencyName(iso)
+  return label === iso ? "未知代码，照原样显示" : label ?? undefined
+}
 
 function useHubZoneMeta() {
   const { s } = useSettings(true)

@@ -1,4 +1,4 @@
-import { memo, useId, useRef, useState, type ReactNode } from "react"
+import { memo, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { ALL_COUNTRY_CODES, CountryBadge, CountryFlag, regionName } from "@/components/RegionFlag"
 import {
@@ -20,31 +20,51 @@ const TOP_ISO = ["CN", "HK", "TW", "MO", "JP", "SG", "KR", "US", "DE", "GB", "NL
 const SORTED_ISO = [...TOP_ISO.filter((c) => ALL_COUNTRY_CODES.includes(c)), ...ALL_COUNTRY_CODES.filter((c) => !TOP_ISO.includes(c))]
 const matchIso = (needle: string) => (needle ? SORTED_ISO.filter((c) => c.toLowerCase().includes(needle) || regionName(c).toLowerCase().includes(needle)) : SORTED_ISO)
 
-export function searchNodes(nodes: Node[], query: string): Node[] {
+export function useNodeScope(nodes: Node[], order = nodes) {
+  const [query, setQuery] = useState("")
+  const [group, setGroup] = useState("all")
+  const groups = useMemo(() => groupsOf(nodes), [nodes])
+  if (group !== "all" && !(group === "none" ? groups.length : groups.includes(group.slice(1)))) {
+    setGroup("all")
+  }
+
   const needle = query.trim().toLowerCase()
-  return needle ? nodes.filter((n) => [n.name, n.ip, n.ipv4, n.ipv6, n.ipv4_pin, n.ipv6_pin, n.country, n.group].some((v) => v?.toLowerCase().includes(needle))) : nodes
+  const visible = useMemo(() => {
+    const rows = inGroup(order, group)
+    if (!needle) return rows
+    return rows.filter((n) =>
+      [n.name, n.ip, n.ipv4, n.ipv6, n.ipv4_pin, n.ipv6_pin, n.country, n.group]
+        .some((v) => v?.toLowerCase().includes(needle)),
+    )
+  }, [order, group, needle])
+  return { query, setQuery, groups, group, setGroup, visible }
 }
 
-export function useGroupFilter(nodes: Node[]) {
-  const [grp, setGrp] = useState("all")
-  const stillValid = grp === "all" || (grp === "none" ? nodes.some((n) => n.group) : nodes.some((n) => n.group === grp.slice(1)))
-  if (!stillValid) setGrp("all")
-  return [stillValid ? grp : "all", setGrp] as const
-}
-
-export function GroupFilter({ nodes, value, onChange, className = "" }: { nodes: Node[]; value: string; onChange: (value: string) => void; className?: string }) {
-  const groups = groupsOf(nodes)
-  if (!groups.length) return null
+export function ScopeFields({ scope, className, beforeChange }: {
+  scope: ReturnType<typeof useNodeScope>
+  className: string
+  beforeChange?: () => void
+}) {
+  const { query, setQuery, group, groups, setGroup } = scope
+  const apply = (set: (v: string) => void) => (v: string) => {
+    beforeChange?.()
+    set(v)
+  }
   return (
-    <Choice label="按分组筛选" triggerClass={className} value={value} onValueChange={onChange}>
-      <SelectItem value="all">全部分组</SelectItem>
-      {groups.map((g) => <SelectItem key={g} value={`=${g}`}>{g}</SelectItem>)}
-      <SelectItem value="none">未分组</SelectItem>
-    </Choice>
+    <>
+      <NodeSearch className={className} value={query} onChange={apply(setQuery)} />
+      {groups.length > 0 && (
+        <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>
+          <SelectItem value="all">全部分组</SelectItem>
+          {groups.map((g) => <SelectItem key={g} value={`=${g}`}>{g}</SelectItem>)}
+          <SelectItem value="none">未分组</SelectItem>
+        </Choice>
+      )}
+    </>
   )
 }
 
-export function NodeSearch({ value, onChange, className = "", placeholder = "名称/地址/地区/分组", label = "搜索节点" }: { value: string; onChange: (value: string) => void; className?: string; placeholder?: string; label?: string }) {
+function NodeSearch({ value, onChange, className = "", placeholder = "名称/地址/地区/分组", label = "搜索节点" }: { value: string; onChange: (value: string) => void; className?: string; placeholder?: string; label?: string }) {
   return (
     <div className={`relative ${className}`}>
       <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -80,15 +100,14 @@ function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set
 }
 
 export const NodePicker = memo(function NodePicker({ nodes, chosen, onPick, disabled = false }: { nodes: Node[]; chosen: Set<number>; onPick: (list: Node[], on: boolean) => void; disabled?: boolean }) {
-  const [q, setQ] = useState("")
-  const [grp, setGrp] = useGroupFilter(nodes)
+  const scope = useNodeScope(nodes)
   return (
     <CheckBoxMatrix
-      visible={inGroup(searchNodes(nodes, q), grp)}
+      visible={scope.visible}
       chosen={chosen}
       onPick={onPick}
       disabled={disabled}
-      toolbar={<><NodeSearch className="min-w-0 flex-1 basis-40" value={q} onChange={setQ} /><GroupFilter nodes={nodes} value={grp} onChange={setGrp} className="w-32" /></>}
+      toolbar={<ScopeFields scope={scope} className="min-w-0 flex-1 basis-40" />}
       empty={nodes.length ? "没有匹配的节点" : "先添加节点"}
       listClass="grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-3"
       title={(n) => (n.group ? `${n.name} · ${n.group}` : n.name)}

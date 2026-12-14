@@ -9,7 +9,7 @@ export function bytes(amount: number, decimals?: number, radix = 1024): string {
   return `${scaled.toFixed(precision)} ${BYTE_UNITS[exp]}`
 }
 
-export const rate = (bps: number): string => (!bps || bps < 1 ? "0 B/s" : `${bytes(bps)}/s`)
+export const rate = (bps: number): string => `${bytes(bps)}/s`
 
 export function uptime(secs: number): string {
   if (!secs) return "—"
@@ -21,38 +21,52 @@ export function uptime(secs: number): string {
   return `${m} 分`
 }
 
-const CURRENCY_FMT = new Map<string, Intl.NumberFormat>()
-
-export function money(val: number, currency: string): string {
-  try {
-    let fmt = CURRENCY_FMT.get(currency)
-    if (!fmt) {
-      fmt = new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 })
-      CURRENCY_FMT.set(currency, fmt)
+function cachedIntl<T>(build: (code: string) => T) {
+  const formats = new Map<string, T | null>()
+  return (code: string) => {
+    if (!formats.has(code)) {
+      if (formats.size >= 1024) formats.clear()
+      try {
+        formats.set(code, build(code))
+      } catch {
+        formats.set(code, null)
+      }
     }
-    return fmt.format(val)
-  } catch {
-    return `${currency} ${val.toFixed(2)}`.trim()
+    return formats.get(code)
   }
 }
 
+const amountFormat = cachedIntl((currency) =>
+  new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 }),
+)
+
+export function money(val: number, currency: string): string {
+  return amountFormat(currency)?.format(val) ?? `${currency} ${val.toFixed(2)}`.trim()
+}
+
+export function displayNames(type: "currency" | "region") {
+  let names: Intl.DisplayNames
+  try {
+    names = new Intl.DisplayNames(["zh-CN"], { type })
+  } catch {
+    return () => undefined
+  }
+  return cachedIntl((code) => names.of(code))
+}
+
+const pad = (v: number) => String(Math.floor(v)).padStart(2, "0")
+
 export function utcOffset(secEast: number): string {
   const mins = Math.round(Math.abs(secEast) / 60)
-  const hh = String(Math.floor(mins / 60)).padStart(2, "0")
-  const mm = String(mins % 60).padStart(2, "0")
-  return `UTC${secEast < 0 ? "-" : "+"}${hh}:${mm}`
+  return `UTC${secEast < 0 ? "-" : "+"}${pad(mins / 60)}:${pad(mins % 60)}`
 }
 
 export const browserOffset = () => -new Date().getTimezoneOffset() * 60
 export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
 
-function canonicalZone(tz: string): string | undefined {
-  try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone
-  } catch {
-    return undefined
-  }
-}
+const canonicalZone = cachedIntl((timeZone) =>
+  new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone,
+)
 
 export function hubZoneName(zone: string, available: string[]): string {
   if (!zone || available.includes(zone)) return zone
@@ -68,25 +82,18 @@ export function zoneNames(): string[] {
   }
 }
 
-const ZONE_FMT_CACHE = new Map<string, Intl.DateTimeFormat | null>()
+const offsetFormat = cachedIntl((timeZone) =>
+  new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" }),
+)
 
 export function zoneOffset(zone: string): string | undefined {
-  let fmt = ZONE_FMT_CACHE.get(zone)
-  if (fmt === undefined) {
-    try {
-      fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
-    } catch {
-      fmt = null
-    }
-    ZONE_FMT_CACHE.set(zone, fmt)
-  }
+  const fmt = offsetFormat(zone)
   if (!fmt) return undefined
   const part = fmt.formatToParts(new Date()).find((p) => p.type === "timeZoneName")?.value
   return part?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
 }
 
 export function clockTime(sec: number): string {
-  const pad = (v: number) => String(Math.floor(v)).padStart(2, "0")
   return `${pad(sec / 3600)}:${pad((sec % 3600) / 60)}:${pad(sec % 60)}`
 }
 
@@ -161,22 +168,16 @@ export function estimateMonthlySpend(
     recurringCount += 1
   }
 
-  if (!totals.size) {
+  const counts = { recurringCount, onceCount }
+  const oneTime = onceCount ? `${onceCount}台买断不计月费` : ""
+  if (totals.size <= 1) {
+    const first = totals.entries().next().value
+    const recurring = `${recurringCount} 台周期计费`
+    const noBill = onceCount ? `含 ${onceCount} 台一次性买断（不计月费）` : "未设置周期账单"
     return {
-      totalText: "免费",
-      breakdownText: onceCount > 0 ? `含 ${onceCount} 台一次性买断（不计月费）` : "未设置周期账单",
-      recurringCount: 0,
-      onceCount,
-    }
-  }
-
-  if (totals.size === 1) {
-    const [[code, sum]] = [...totals.entries()]
-    return {
-      totalText: `${money(sum, code)}/月`,
-      breakdownText: `${recurringCount} 台周期计费${onceCount > 0 ? ` · ${onceCount}台买断不计月费` : ""}`,
-      recurringCount,
-      onceCount,
+      totalText: first ? `${money(first[1], first[0])}/月` : "免费",
+      breakdownText: first ? [recurring, oneTime].filter(Boolean).join(" · ") : noBill,
+      ...counts,
     }
   }
 
@@ -184,63 +185,46 @@ export function estimateMonthlySpend(
   const targetCny = FALLBACK_CNY[target]
   const usdRateOf = (code: string): number | undefined => {
     if (!usdRates) return undefined
-    const k = code === "RMB" ? "CNY" : code
-    const v = usdRates[k] ?? (k === "USD" ? 1 : undefined)
-    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined
+    const rate = usdRates[code] ?? (code === "USD" ? 1 : undefined)
+    return Number.isFinite(rate) && rate > 0 ? rate : undefined
   }
   const targetUsd = usdRateOf(target)
-  const liveMode = rateSource === undefined ? Boolean(usdRates) : rateSource === "live" || rateSource === "cache"
 
   let sumTarget = 0
-  let converted = 0
   let usedLive = false
   let usedRef = false
-  const skipped: string[] = []
   const labels: string[] = []
+  let skipped = 0
 
   for (const [code, amt] of totals) {
-    const text = money(amt, code)
-    labels.push(text)
+    labels.push(money(amt, code))
     if (code === target) {
       sumTarget += amt
-      converted += 1
       continue
     }
     const srcUsd = targetUsd !== undefined ? usdRateOf(code) : undefined
     if (targetUsd !== undefined && srcUsd !== undefined) {
       sumTarget += amt * (targetUsd / srcUsd)
-      converted += 1
       usedLive = true
     } else if (targetCny !== undefined && FALLBACK_CNY[code] !== undefined) {
       sumTarget += (amt * FALLBACK_CNY[code]) / targetCny
-      converted += 1
       usedRef = true
     } else {
-      skipped.push(text)
+      skipped++
     }
   }
 
-  const segments = [labels.join(" + ")]
-  if (skipped.length) segments.push("另含未换算币种")
-  if (onceCount > 0) segments.push(`${onceCount}台买断不计月费`)
-
-  let rateHint: string
-  if (usedLive && targetUsd !== undefined) {
-    const prefix = liveMode ? "实时汇率" : "参考汇率"
-    const baseHint = target === "USD" ? prefix : `${prefix} 1 USD ≈ ${money(targetUsd, target)}`
-    rateHint = liveMode && usedRef ? `${baseHint}（部分币种使用参考汇率）` : baseHint
-  } else {
-    rateHint =
-      target === "USD" || targetCny === undefined
-        ? "参考汇率"
-        : `参考汇率 1 USD ≈ ${money(FALLBACK_CNY.USD / targetCny, target)}`
-  }
+  const breakdown = labels.join(" + ")
+  const live = usedLive && (rateSource === undefined || rateSource === "live" || rateSource === "cache")
+  const unit = usedLive ? targetUsd : FALLBACK_CNY.USD / targetCny
+  let rateHint = live ? "实时汇率" : "参考汇率"
+  if (target !== "USD" && unit !== undefined && Number.isFinite(unit)) rateHint += ` 1 USD ≈ ${money(unit, target)}`
+  if (live && usedRef) rateHint += "（部分币种使用参考汇率）"
 
   return {
-    totalText: converted > 0 ? `≈ ${money(sumTarget, target)}/月` : `${labels.join(" + ")}/月`,
-    breakdownText: segments.join(" · "),
-    recurringCount,
-    onceCount,
+    totalText: skipped < totals.size ? `≈ ${money(sumTarget, target)}/月` : `${breakdown}/月`,
+    breakdownText: [breakdown, skipped && "另含未换算币种", oneTime].filter(Boolean).join(" · "),
+    ...counts,
     rateHint,
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
 import { toast } from "sonner"
@@ -28,17 +28,10 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   const ptrRef = useRef({ id: 0, x: 0, y: 0, originY: 0 })
   const saveChain = useRef<Promise<unknown>>(Promise.resolve())
 
-  const itemIds = new Set(items.map((x) => x.id))
-  const draftSet = new Set(draftOrder)
-  const order = keepOrder(draftOrder, items)
+  const order = useMemo(() => keepOrder(draftOrder, items), [draftOrder, items])
   const currentIds = () => order.map((x) => x.id)
 
-  if (
-    activeId === null &&
-    draftOrder.length &&
-    draftOrder.filter((id) => itemIds.has(id)).join() ===
-      items.filter((it) => draftSet.has(it.id)).map((it) => it.id).join()
-  ) {
+  if (activeId === null && draftOrder.length && order.every((row, i) => items[i] === row)) {
     setDraftOrder([])
   }
 
@@ -62,7 +55,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   }
 
   function shiftRow(id: number, destIndex: number) {
-    const ids = [...currentIds()]
+    const ids = currentIds()
     const srcIndex = ids.indexOf(id)
     if (srcIndex < 0 || destIndex < 0 || destIndex >= ids.length || srcIndex === destIndex) return
     ids.splice(destIndex, 0, ...ids.splice(srcIndex, 1))

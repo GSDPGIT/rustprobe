@@ -3,7 +3,7 @@ import { Pencil } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
-import { GroupFilter, nameText, NodePicker, NodeSearch, ProbePicker, searchNodes, useGroupFilter } from "@/components/ScopePickers"
+import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import {
   Badge,
   Button,
@@ -19,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui"
-import { api, inGroup, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
+import { api, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
 import { useDialogSave } from "@/lib/useDialogSave"
@@ -78,6 +78,11 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
   const samePick = (ids: number[]) => ids.length === selectedIds.length && ids.every((id) => chosen.has(id))
   const update = (fields: Partial<typeof draft>) => setDraft((current) => ({ ...current, ...fields }))
 
+  const text = (key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain") => ({
+    value: draft[key],
+    onValue: (value: string) => update({ [key]: value }),
+  })
+
   function handleSave(event: React.FormEvent) {
     event.preventDefault()
     const result = prepareProbe(draft, selection)
@@ -100,8 +105,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
             fieldClassName="col-span-full sm:col-span-1"
             autoFocus={!task.id}
             maxLength={64}
-            value={draft.name}
-            onValue={(name) => update({ name })}
+            {...text("name")}
             placeholder={kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信"}
           />
           <TextField
@@ -109,8 +113,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
             hint={kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速"}
             maxLength={260}
             spellCheck={false}
-            value={draft.target}
-            onValue={(target) => update({ target })}
+            {...text("target")}
             placeholder={kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443"}
           />
           <TextField
@@ -120,25 +123,28 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
             min="5"
             max="3600"
             className="tnum"
-            value={draft.interval}
-            onValue={(interval) => update({ interval })}
+            {...text("interval")}
           />
         </section>
 
         <Stack space={1.5}>
           <div className="text-[11px] font-medium text-muted-foreground">常见探测地址一键填入（也可在上方输入框自由自定义）：</div>
           <Cluster align="stretch" gap={1.5}>
-            {kind === "http" ? HTTP_PROBE_PRESETS.map((p) => (
-              <button key={p.url} type="button" onClick={() => update({
-                target: p.url,
-                name: draft.name.trim() ? draft.name : p.name,
-                chain: draft.chain.trim() ? draft.chain : p.chain,
-                code: String(p.expectCode),
-              })}
-                className={chipCls(draft.target.trim() === p.url)}>{p.label}</button>
-            )) : NET_PRESETS.map((p) => {
-              const dest = kind === "icmp" ? p.icmp : p.tcp
-              return <button key={p.tcp} type="button" onClick={() => update({ target: dest, name: draft.name.trim() ? draft.name : p.name })} className={chipCls(draft.target.trim() === dest)}>{p.label}</button>
+            {(kind === "http" ? HTTP_PROBE_PRESETS : NET_PRESETS).map((preset) => {
+              const target = "url" in preset ? preset.url : kind === "icmp" ? preset.icmp : preset.tcp
+              const apply = () => update({
+                target,
+                name: draft.name.trim() ? draft.name : preset.name,
+                ...("url" in preset && {
+                  chain: draft.chain.trim() ? draft.chain : preset.chain,
+                  code: String(preset.expectCode),
+                }),
+              })
+              return (
+                <button key={"url" in preset ? preset.url : preset.tcp} type="button" onClick={apply} className={chipCls(draft.target.trim() === target)}>
+                  {preset.label}
+                </button>
+              )
             })}
           </Cluster>
         </Stack>
@@ -152,8 +158,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
               min="0"
               max="599"
               className="tnum bg-background"
-              value={draft.code}
-              onValue={(code) => update({ code })}
+              {...text("code")}
               placeholder="0（2xx / 3xx 均通过）"
             />
             <TextField
@@ -162,8 +167,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
               maxLength={128}
               spellCheck={false}
               className="bg-background"
-              value={draft.expect_keyword}
-              onValue={(expect_keyword) => update({ expect_keyword })}
+              {...text("expect_keyword")}
               placeholder="可选，例如 ok 或 healthy"
             />
           </section>
@@ -173,8 +177,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
           label="链路说明（可选）"
           hint="可选，用于首页卡片悬停说明与详情页 Ping 顶部链路注解"
           maxLength={200}
-          value={draft.chain}
-          onValue={(chain) => update({ chain })}
+          {...text("chain")}
           placeholder="OVH → PROWEE → ATT5 → OpenAI API"
         />
 
@@ -230,8 +233,9 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
 }
 
 export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; tasks: PingTask[]; isAdmin: boolean; reload: () => void }) {
-  const [keyword, setKeyword] = useState(""), [group, setGroup] = useGroupFilter(nodes), [activeNode, setActiveNode] = useState<Node | null>(null)
-  const filtered = inGroup(searchNodes(nodes, keyword), group)
+  const [activeNode, setActiveNode] = useState<Node | null>(null)
+  const scope = useNodeScope(nodes)
+  const filtered = scope.visible
   const byNode = useMemo(() => {
     const index = new Map<number, string[]>()
     for (const task of tasks) {
@@ -247,8 +251,7 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
   return (
     <>
       <div className="flex gap-2">
-        <NodeSearch className="min-w-0 flex-1 sm:w-64 sm:flex-none" value={keyword} onChange={setKeyword} />
-        <GroupFilter nodes={nodes} value={group} onChange={setGroup} className="w-32" />
+        <ScopeFields scope={scope} className="min-w-0 flex-1 sm:w-64 sm:flex-none" />
       </div>
       <Card variant="table">
         <Table>

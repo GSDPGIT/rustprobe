@@ -49,28 +49,25 @@ export function byName<T extends Pick<Node, "id" | "name" | "group">>(nodes: T[]
 }
 
 export function keepOrder<T extends { id: number }>(ids: number[], items: T[]): T[] {
-  const lookup = new Map(items.map((row) => [row.id, row]))
+  if (!ids.length) return items
   const known = new Set(ids)
-  const firstIdx = items.findIndex((row) => known.has(row.id))
-  if (firstIdx < 0) return items
-  const lastIdx = items.findLastIndex((row) => known.has(row.id))
+  const first = items.findIndex(({ id }) => known.has(id))
+  if (first < 0) return items
+  const last = items.findLastIndex(({ id }) => known.has(id))
 
-  const arranged: T[] = []
+  // New rows between two known ids follow the preceding id when it moves.
+  const starts = new Map<number, number>()
+  for (let i = first; i <= last; i++) {
+    if (known.has(items[i].id)) starts.set(items[i].id, i)
+  }
+  const ordered = items.slice(0, first)
   for (const id of ids) {
-    const match = lookup.get(id)
-    if (match) arranged.push(match)
+    let i = starts.get(id)
+    if (i === undefined) continue
+    ordered.push(items[i++])
+    while (i <= last && !known.has(items[i].id)) ordered.push(items[i++])
   }
-
-  let anchor = items[firstIdx]
-  for (let i = firstIdx + 1; i < lastIdx; i++) {
-    const row = items[i]
-    if (!known.has(row.id)) {
-      arranged.splice(arranged.indexOf(anchor) + 1, 0, row)
-    }
-    anchor = row
-  }
-
-  return [...items.slice(0, firstIdx), ...arranged, ...items.slice(lastIdx + 1)]
+  return ordered.concat(items.slice(last + 1))
 }
 
 export function moveIdToRank(ids: number[], id: number, targetRank: number): number[] | null {
@@ -259,74 +256,40 @@ export function currentIface(node: Pick<Node, "metrics">): string | undefined {
   return node.metrics ? (node.metrics.iface ?? "") : undefined
 }
 
-type StaticNodeFields = Pick<
-  Node,
-  | "id"
-  | "name"
-  | "public"
-  | "online"
-  | "agent_version"
-  | "group"
-  | "country"
-  | "ip"
-  | "ipv4"
-  | "ipv6"
-  | "ipv4_pin"
-  | "ipv6_pin"
-  | "notify"
-  | "mute_until"
-  | "watch_targets"
-  | "probe_extra"
->
+// Keep the stream signature and its input type on one field list. join()
+// treats missing optional text as empty, and stringifies watch arrays as CSV.
+const staticColumns = [
+  "id", "name", "public", "online", "agent_version", "group", "country",
+  "ip", "ipv4", "ipv6", "ipv4_pin", "ipv6_pin", "notify",
+  "mute_until", "watch_targets", "probe_extra",
+] as const
 
-export function staticNodeKey(node: StaticNodeFields): string {
-  const watches = Array.isArray(node.watch_targets)
-    ? node.watch_targets.join(",")
-    : (node.watch_targets ?? "")
-  return [
-    node.id,
-    node.name,
-    Number(node.public),
-    Number(node.online),
-    node.agent_version,
-    node.group ?? "",
-    node.country,
-    node.ip ?? "",
-    node.ipv4 ?? "",
-    node.ipv6 ?? "",
-    node.ipv4_pin ?? "",
-    node.ipv6_pin ?? "",
-    Number(Boolean(node.notify)),
-    node.mute_until ?? 0,
-    watches,
-    node.probe_extra ?? 0,
-  ].join("\u001f")
+export function staticNodeKey(node: Pick<Node, (typeof staticColumns)[number]>): string {
+  return staticColumns.map((field) => {
+    if (field === "public" || field === "online") return Number(node[field])
+    if (field === "notify") return Number(Boolean(node.notify))
+    if (field === "mute_until" || field === "probe_extra") return node[field] ?? 0
+    return node[field]
+  }).join("\u001f")
 }
 
 export function normalizePingSeries(
   res: Pick<NodeMetricsResponse, "ping" | "probes" | "pings">,
 ): PingSeries[] {
-  if (Array.isArray(res.ping) && res.ping.length > 0) {
-    const byTask = new Map<number, PingSeriesPoint[]>()
-    for (const sample of res.ping) {
-      let bucket = byTask.get(sample.task_id)
-      if (!bucket) {
-        bucket = []
-        byTask.set(sample.task_id, bucket)
-      }
-      bucket.push({ ts: sample.ts, latency: sample.latency, loss: sample.loss })
+  if (!Array.isArray(res.ping) || !res.ping.length) return Array.isArray(res.pings) ? res.pings : []
+
+  const series = new Map<number, PingSeries & { points: PingSeriesPoint[] }>()
+  for (const { task_id: id, ts, latency, loss } of res.ping) {
+    let group = series.get(id)
+    if (!group) {
+      const name = res.probes?.[String(id)] ?? `探测 ${id}`
+      group = { id, task_id: id, name, points: [] }
+      series.set(id, group)
     }
-    return [...byTask.entries()].map(([taskId, points]) => {
-      points.sort((a, b) => a.ts - b.ts)
-      return {
-        id: taskId,
-        task_id: taskId,
-        name: res.probes?.[String(taskId)] ?? `探测 ${taskId}`,
-        points,
-      }
-    })
+    group.points.push({ ts, latency, loss })
   }
-  return Array.isArray(res.pings) ? res.pings : []
+  for (const { points } of series.values()) points.sort((a, b) => a.ts - b.ts)
+  return [...series.values()]
 }
 
 const isNonNegNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
