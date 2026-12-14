@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { toast } from "sonner"
 import { Field, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
@@ -19,14 +19,17 @@ import {
   Switch,
   Tiles,
 } from "@/components/ui"
-import { api, batchNodes, changes, gbOf, trafficCorrection, type Node } from "@/lib/controlClient"
+import { api, batchNodes, type Node } from "@/lib/controlClient"
+import { useAssignment } from "@/lib/useAssignment"
+import {
+  COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
+} from "@/lib/nodeDraft"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { addMonths, clockSeconds, clockTime, cycleMonths, uptime, utcOffset } from "@/lib/displayUnits"
+import { addMonths, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { DialogFormShell, MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
 
-const COUNTER_FIELDS = [["total_rx", "累计下行"], ["total_tx", "累计上行"], ["month_rx", "本月下行"], ["month_tx", "本月上行"]] as const
 const TRAFFIC_MODES: [string, string][] = [["sum", "上下行相加"], ["max", "取较大值"], ["up", "仅上行"], ["down", "仅下行"]]
 const ISO_HINTS = ["中国 CN", "中国香港 HK", "中国台湾 TW", "日本 JP", "新加坡 SG", "韩国 KR", "美国 US", "德国 DE"]
 const FX_HINTS = ["美元 USD", "人民币 CNY", "港币 HKD", "新台币 TWD", "欧元 EUR", "日元 JPY"]
@@ -53,20 +56,23 @@ function useHubZoneMeta() {
 const ExampleLine = ({ list }: { list: string[] }) => <p>例如：{list.map((s, i) => <span key={s}>{i > 0 && "、"}<span className="whitespace-nowrap">{s}</span></span>)}</p>
 
 export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
-  const counts = new Map<string, number>()
-  for (const n of nodes) if (n.group) counts.set(n.group, (counts.get(n.group) ?? 0) + 1)
-  return !counts.size
+  const groups = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const { group } of nodes) {
+      if (group) counts.set(group, (counts.get(group) ?? 0) + 1)
+    }
+    return [...counts].map(([value, count]) => ({ value, note: `${count} 台` }))
+  }, [nodes])
+  return !groups.length
     ? <Input maxLength={13} value={value} onChange={(e) => onChange(e.target.value)} placeholder="未分组" />
-    : <SuggestInput options={() => [...counts].map(([v, c]) => ({ value: v, note: `${c} 台` }))} empty="未分组" label="分组" value={value} onChange={onChange} maxLength={13} fresh={(s) => `新分组「${s}」，保存后生效`} />
+    : <SuggestInput options={() => groups} empty="未分组" label="分组" value={value} onChange={onChange} maxLength={13} fresh={(s) => `新分组「${s}」，保存后生效`} />
 }
 
 export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
   const [name, setName] = useState("")
-  const [picked, setPicked] = useState<Set<number>>(() => new Set())
+  const { chosen, ids, toggle } = useAssignment(nodes, () => [])
   const [busy, save] = useDialogSave()
   const clean = name.trim()
-  const selected = nodes.filter((n) => picked.has(n.id))
-  const ids = selected.map((n) => n.id)
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -74,14 +80,14 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
       await batchNodes({ ids, action: "set_group", group: clean })
       toast.success(clean ? `已把 ${ids.length} 台设为「${clean}」` : `已把 ${ids.length} 台移出分组`)
       onClose()
-      onSaved(selected.find((n) => n.group !== clean)?.id ?? ids[0], clean)
+      onSaved(nodes.find((n) => chosen.has(n.id) && n.group !== clean)?.id ?? ids[0], clean)
     })
   }
 
   return (
     <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" maxWidth="sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitDisabled={busy || !ids.length} submitContent={<><span className="truncate">{clean ? `设为「${clean}」` : "移出分组"}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
       <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组"><GroupInput nodes={nodes} value={name} onChange={setName} /></Field>
-      <NodePicker nodes={nodes} chosen={picked} onPick={(list, on) => setPicked((prev) => { const next = new Set(prev); list.forEach((n) => (on ? next.add(n.id) : next.delete(n.id))); return next })} />
+      <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
     </DialogFormShell>
   )
 }
@@ -109,43 +115,18 @@ export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved:
   )
 }
 
-const watchList = (raw: string) => raw.split(",").map((s) => s.trim()).filter(Boolean)
-
-type CounterValues = Record<typeof COUNTER_FIELDS[number][0], string>
-
-function counterSnapshot(node: Node, base: number): CounterValues {
-  const unit = gbOf(base)
-  return Object.fromEntries(
-    COUNTER_FIELDS.map(([k]) => [k, String(Number((node[k] / unit).toFixed(3)))])
-  ) as CounterValues
-}
-
 export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes: Node[]; onClose: () => void; onSaved: (group?: string) => void }) {
   const [tab, setTab] = useState<TabKey>("basic")
-  const baseWatch = Array.isArray(node.watch_targets) ? node.watch_targets.join(", ") : (node.watch_targets ?? "")
-  const startMo = cycleMonths(node.billing_cycle)
-  const [form, setForm] = useState(() => {
-    const baseline = counterSnapshot(node, node.traffic_base)
-    return {
-      ...node, baseline, counters: baseline, watchStr: baseWatch,
-      limitStr: String(node.traffic_limit / gbOf(node.traffic_base) || ""),
-      dayStr: String(node.traffic_reset_day),
-      timeStr: clockTime(node.traffic_reset_time ?? 0),
-      priceStr: node.price > 0 ? String(node.price) : "",
-      unitKind: startMo === 0 ? "once" : startMo % 12 ? "months" : "years",
-      unitQty: String(startMo % 12 ? startMo : startMo / 12 || 1),
-    }
-  })
-  const { baseline, counters, watchStr, limitStr, dayStr, timeStr, priceStr, unitKind, unitQty } = form
+  const [form, setForm] = useState(() => editNode(node))
+  const { counters, watchStr, unitKind } = form
   const [probeExtra, setProbeExtra] = useState(node.probe_extra ?? 0)
   const [bumpCount, setBumpCount] = useState(0)
   const [busy, save] = useDialogSave()
 
-  const unit = gbOf(form.traffic_base)
   const hubZone = useHubZoneMeta()
   const badTz = Boolean(form.billing_timezone && form.billing_timezone === node.billing_timezone && hubZone.unresolved.includes(form.billing_timezone))
 
-  const periodMo = Number(unitQty) * (unitKind === "years" ? 12 : 1)
+  const periodMo = renewalMonths(form)
   const canRenew = unitKind !== "once" && Number.isInteger(periodMo) && periodMo > 0 && Boolean(form.expires_at)
   const setField = <K extends keyof typeof form>(k: K, v: typeof form[K]) => setForm((p) => ({ ...p, [k]: v }))
   const input = (key: "name" | "public_remark" | "remark" | "ipv4_pin" | "ipv6_pin" | "watchStr" |
@@ -157,62 +138,40 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
     const list = watchList(watchStr)
     if (!list.includes(example)) setField("watchStr", [...list, example].join(", "))
   }
-  const setCounter = (key: keyof CounterValues, value: string) =>
+  const setCounter = (key: keyof typeof counters, value: string) =>
     setForm((prev) => ({ ...prev, counters: { ...prev.counters, [key]: value } }))
-  const changeBase = (next: number) => {
-    const baseline = counterSnapshot(node, next)
-    // 只换算未编辑的计数器；保留手填文本，包括清空的输入。
-    setForm((prev) => ({
-      ...prev, traffic_base: next, baseline,
-      counters: { ...baseline, ...changes(prev.baseline, prev.counters) },
-    }))
-  }
-  const failTab = (t: TabKey, msg: string) => { setTab(t); toast.error(msg) }
+  const changeBase = (next: number) => setForm((current) => switchMeter(node, current, next))
 
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const name = form.name.trim()
-    if (!name) return failTab("basic", "请填写节点名称")
-    const day = Number(dayStr)
-    if (!Number.isInteger(day) || day < 1 || day > 31) return failTab("traffic", "每月重置日要填 1–31 之间的整数")
-
-    const nextCycle = unitKind === "once" ? "once" : `${periodMo}m`
-    const patch = changes(node, {
-      name, public: form.public, remark: form.remark, public_remark: (form.public_remark ?? "").trim(),
-      group: (form.group ?? "").trim(), traffic_mode: form.traffic_mode, traffic_limit: Math.round(Number(limitStr) * unit),
-      traffic_base: form.traffic_base, traffic_reset_day: day, traffic_reset_time: clockSeconds(timeStr),
-      billing_timezone: (form.billing_timezone ?? "").trim(), price: Math.max(0, Number(priceStr) || 0), currency: form.currency,
-      billing_cycle: cycleMonths(nextCycle) === startMo ? node.billing_cycle : nextCycle, expires_at: form.expires_at || null,
-      notify: Boolean(form.notify), mute_until: form.mute_until ?? 0, ipv4_pin: (form.ipv4_pin ?? "").trim(),
-      ipv6_pin: (form.ipv6_pin ?? "").trim(), country_pin: (form.country_pin ?? "").trim().toUpperCase(),
-    })
-    const w = watchList(watchStr).join(",")
-    if (w !== watchList(baseWatch).join(",")) patch.watch_targets = w
-    if (probeExtra !== (node.probe_extra ?? 0)) patch.probe_extra = probeExtra
-
-    const fix = trafficCorrection(baseline, counters, unit)
-    if ([patch.traffic_limit, ...Object.values(fix)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
-      return failTab("traffic", "流量必须是有效的非负数，且不能超出精确计数范围")
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault()
+    const plan = prepareNode(node, form, probeExtra)
+    if ("error" in plan) {
+      setTab(plan.tab)
+      toast.error(plan.error)
+      return
     }
 
-    let tabsHit: TabKey[] = []
-    const put = (path: string, data: object) => api(`/nodes/${node.id}${path}`, { method: "PUT", body: JSON.stringify(data) })
+    const { patch, correction } = plan
+    const fields = Object.keys(patch) as (keyof Node)[]
+    let correcting = false
+    const put = (suffix: string, body: object) => api(
+      "/nodes/" + node.id + suffix,
+      { method: "PUT", body: JSON.stringify(body) },
+    )
     return save(async () => {
-      const keys = Object.keys(patch) as (keyof Node)[]
-      if (keys.length) {
-        tabsHit = TAB_ITEMS.map((t) => t.key).filter((pg) => keys.some((k) => (TAB_BY_FIELD[k] ?? "basic") === pg))
-        await put("", patch)
-      }
-      if (Object.keys(fix).length) {
-        tabsHit = ["traffic"]
-        await put("/traffic", fix)
+      if (fields.length) await put("", patch)
+      if (Object.keys(correction).length) {
+        correcting = true
+        await put("/traffic", correction)
       }
       toast.success("节点设置已保存")
       onClose()
       onSaved(patch.group)
     }, {
       onError: () => {
-        if (tabsHit.length && !tabsHit.includes(tab)) setTab(tabsHit[0])
+        if (correcting) return setTab("traffic")
+        const affected = new Set(fields.map((key) => TAB_BY_FIELD[key] ?? "basic"))
+        if (!affected.has(tab)) setTab(TAB_ITEMS.find((item) => affected.has(item.key))?.key ?? tab)
       },
     })
   }

@@ -17,6 +17,9 @@ import {
   statusPages, incidents, saveIncident, saveStatusPage,
 } from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
+import { assignment, withArrivals } from "./fleetHelpers.ts"
+import { editNode, prepareNode, switchMeter } from "./nodeDraft.ts"
+import { editProbe, prepareProbe, regionChoices } from "./probeDraft.ts"
 import { encodeQr, qrSvgPath } from "./qr.ts"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection } from "./siteOptions.ts"
 import { fromBase64Url, toBase64Url } from "./webauthn.ts"
@@ -236,6 +239,68 @@ for (const [held, hubIds, expected] of [
   for (const delta of [{ notify: false }, { online: false }, { group: "美西" }, { mute_until: 1800000000 }, { watch_targets: "systemd:nginx,port:443" }, { probe_extra: 3 }]) {
     assert.notEqual(staticNodeKey(refNode), staticNodeKey({ ...refNode, ...delta }))
   }
+}
+
+// Counter edits survive unit switches without rewriting untouched live counters.
+{
+  const source = {
+    id: 1, name: "East", public: true, online: true, metrics: null, last_seen_ago: 1,
+    os: "", kernel: "", arch: "", virt: "", cpu_name: "", cpu_cores: 1, mem_total: 0,
+    swap_total: 0, disk_total: 0, agent_version: "", country: "JP", price: 2, currency: "USD",
+    billing_cycle: "yearly", expires_at: "2027-01-31", expires_in: 48, traffic_limit: 0,
+    traffic_base: 1024, traffic_mode: "sum", traffic_reset_day: 1, month_start: "", month_used: 0,
+    total_rx: GIB, total_tx: GIB, month_rx: GIB, month_tx: GIB, watch_targets: ["a", "b"],
+  }
+  const form = editNode(source)
+  const next = switchMeter(source, {
+    ...form, expires_at: null, counters: { ...form.counters, total_rx: "", month_tx: "1.25" },
+  }, 1000)
+  eq(next.counters.total_tx, "1.074")
+  eq(next.counters.total_rx, "")
+  const result = prepareNode(source, next, 0)
+  ok("patch" in result)
+  deq(result.correction, { month_tx: 1250000000 })
+  eq(result.patch.expires_at, null)
+  eq(result.patch.watch_targets, undefined)
+  eq(result.patch.billing_cycle, undefined)
+  ok("error" in prepareNode(source, { ...next, limitStr: "1e20" }, 0))
+}
+
+// A disappearing node stays in the edit baseline. A newly arrived one follows
+// the persisted join policy, without re-selecting a manually deselected node.
+{
+  const opened = assignment([2, 1], [{ id: 1 }, { id: 2 }])
+  const edited = { ...opened, chosen: new Set([2]) }
+  const rows = [{ id: 2 }, { id: 3 }]
+  const joined = withArrivals(edited, rows, true)
+  deq(joined.base, [2, 1, 3])
+  deq([...joined.chosen], [2, 3])
+  eq(withArrivals(joined, rows.concat({ id: 1 }), true), joined)
+  const manual = withArrivals(edited, rows, false)
+  eq(withArrivals(manual, rows, true), manual)
+  deq(regionChoices([
+    { id: 1, country: "JP", country_pin: "hk" },
+    { id: 2, country: "JP" },
+    { id: 3, country: "" },
+  ]), { domesticIds: [1], overseasIds: [2], unknownCount: 1 })
+
+  const selection = { base: joined.base, ids: [3, 2] }
+  const draft = editProbe({ id: 4, kind: "icmp", name: " Edge ", expect_code: 200, expect_keyword: "ok" })
+  for (const target of ["[2001:db8::7]:80", "2001:db8::7"]) {
+    const out = prepareProbe({ ...draft, target }, selection)
+    ok(out.body)
+    eq(out.body.target, "2001:db8::7")
+    eq(out.body.expect_code, 0)
+    eq(out.body.expect_keyword, "")
+    deq(out.body.base, joined.base)
+    deq(out.body.nodes, [3, 2])
+  }
+  const web = editProbe({ name: "Site", target: "https://example.test", kind: "http" })
+  ok(prepareProbe({ ...web, code: "600" }, selection).error)
+  ok(prepareProbe({ ...web, interval: "4" }, selection).error)
+  const created = prepareProbe(web, selection)
+  ok(created.body)
+  eq("base" in created.body, false)
 }
 
 // Spend estimation, FX rates & domestic helper

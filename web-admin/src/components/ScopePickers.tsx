@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from "react"
+import { memo, useId, useRef, useState, type ReactNode } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { ALL_COUNTRY_CODES, CountryBadge, CountryFlag, regionName } from "@/components/RegionFlag"
 import {
@@ -55,7 +55,10 @@ export function NodeSearch({ value, onChange, className = "", placeholder = "名
 
 function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set<number>; onPick: (list: T[], on: boolean) => void; disabled?: boolean; toolbar: ReactNode; empty: string; listClass: string; title: (item: T) => string; children: (item: T) => ReactNode }) {
   const [minH, setMinH] = useState(0)
-  const hitCount = p.visible.filter((it) => p.chosen.has(it.id)).length
+  let hitCount = 0
+  for (const item of p.visible) {
+    if (p.chosen.has(item.id)) hitCount++
+  }
   return (
     <div className="rounded-lg border">
       <Cluster gap={1} className="border-b p-2">
@@ -76,7 +79,7 @@ function CheckBoxMatrix<T extends { id: number }>(p: { visible: T[]; chosen: Set
   )
 }
 
-export function NodePicker({ nodes, chosen, onPick, disabled = false }: { nodes: Node[]; chosen: Set<number>; onPick: (list: Node[], on: boolean) => void; disabled?: boolean }) {
+export const NodePicker = memo(function NodePicker({ nodes, chosen, onPick, disabled = false }: { nodes: Node[]; chosen: Set<number>; onPick: (list: Node[], on: boolean) => void; disabled?: boolean }) {
   const [q, setQ] = useState("")
   const [grp, setGrp] = useGroupFilter(nodes)
   return (
@@ -98,7 +101,7 @@ export function NodePicker({ nodes, chosen, onPick, disabled = false }: { nodes:
       )}
     </CheckBoxMatrix>
   )
-}
+})
 
 function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selected: string; showAuto: boolean; autoOn: boolean; autoCode?: string; autoLabel: string; emptyHint: string; compact?: boolean; onSelect: (code: string) => void }) {
   const textSz = p.compact ? "text-xs" : "text-sm"

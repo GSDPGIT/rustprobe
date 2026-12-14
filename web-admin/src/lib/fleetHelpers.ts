@@ -96,6 +96,32 @@ export function isDomesticOrHkNode(node: Pick<Node, "country" | "country_pin">):
   return GREATER_CHINA.has(picked.trim().toUpperCase())
 }
 
+// Preserve server order in the baseline, including members temporarily absent
+// from the list. Only newly discovered IDs qualify for automatic assignment.
+export function assignment(base: number[], roster?: { id: number }[]) {
+  const seen = roster && new Set(roster.map((item) => item.id))
+  return { base, seen, chosen: new Set(base) }
+}
+
+export function withArrivals(
+  state: ReturnType<typeof assignment>,
+  rows: { id: number }[],
+  autoJoin: boolean,
+) {
+  const { seen, base, chosen } = state
+  if (!seen) return state
+  const fresh: number[] = []
+  for (const { id } of rows) {
+    if (!seen.has(id)) fresh.push(id)
+  }
+  if (!fresh.length) return state
+  return {
+    seen: new Set([...seen, ...fresh]),
+    base: autoJoin ? base.concat(fresh) : base,
+    chosen: autoJoin ? new Set([...chosen, ...fresh]) : chosen,
+  }
+}
+
 export function changes<T extends object>(initial: T, values: Partial<T>): Partial<T> {
   const diff: Partial<T> = {}
   for (const [k, v] of Object.entries(values) as [keyof T, T[keyof T]][]) {
