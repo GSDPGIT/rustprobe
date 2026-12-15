@@ -30,7 +30,7 @@ const ORIGIN_ABSENT: &str = "请求没有带 Origin 头。浏览器都会发送�
 struct AuthoredBody;
 
 impl SessionMeta {
-    fn groups(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn groups(&self) -> impl Iterator<Item = &str> {
         self.allowed_groups.split(',').map(str::trim).filter(|part| !part.is_empty())
     }
 

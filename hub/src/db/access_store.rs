@@ -138,16 +138,10 @@ impl Db {
     }
 
     pub fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
-        self.auth_reader()
-            .prepare_cached(
-                "SELECT expires_at, user_id, username, role, allowed_groups
-                 FROM session WHERE token_hash = ?1 AND expires_at > ?2 AND source <> ''",
-            )
-            .ok()?
-            .query_row(params![token_hash, Utc::now().timestamp()], decode_session_meta)
-            .optional()
-            .ok()
-            .flatten()
+        let active = "SELECT expires_at, user_id, username, role, allowed_groups
+                      FROM session WHERE token_hash = ?1 AND expires_at > ?2 AND source <> ''";
+        let identity = (token_hash, Utc::now().timestamp());
+        read_optional(&self.auth_reader(), active, identity, decode_session_meta).unwrap_or_default()
     }
 
     pub fn session_valid(&self, token_hash: &str) -> bool {
@@ -155,13 +149,9 @@ impl Db {
     }
 
     pub fn sessions(&self) -> Result<Vec<(String, i64)>> {
-        let conn = self.auth_reader();
-        let mut stmt = conn.prepare_cached(
-            "SELECT token_hash, expires_at FROM session WHERE expires_at > ?1 AND source <> ''
-             ORDER BY expires_at DESC, token_hash",
-        )?;
-        let rows = stmt.query_map([Utc::now().timestamp()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT token_hash, expires_at FROM session WHERE expires_at > ?1 AND source <> ''
+                   ORDER BY expires_at DESC, token_hash";
+        read_rows(&self.auth_reader(), sql, [Utc::now().timestamp()], |row| Ok((row.get(0)?, row.get(1)?)))
     }
 
     pub fn drop_session(&self, token_hash: &str) -> Result<()> {
@@ -212,7 +202,7 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
         apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
-        let remaining: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM passkey)", [], |r| r.get(0))?;
+        let remaining = scalar(&tx, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
         tx.commit()?;
         self.has_passkeys.store(remaining, Ordering::Relaxed);
         Ok(removed > 0)
@@ -241,45 +231,29 @@ impl Db {
         Ok(CreatedApiKey { id, name: name.to_owned(), prefix, scopes: scopes.to_owned(), key: key_plain })
     }
 
-    pub fn delete_api_key(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM api_key WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_api_key, api_key);
 
     pub fn verify_api_key(&self, raw_key: &str, required_scope: &str) -> Result<bool> {
         // Already issued credentials are matched by their full digest, never by prefix alone.
-        let Some((namespace, _)) = raw_key.split_once('_') else { return Ok(false) };
-        if !matches!(namespace, "rustprobe" | "lp") || raw_key.len() < 16 {
+        let namespace = raw_key.split_once('_').map(|(prefix, _)| prefix);
+        if raw_key.len() < 16 || !matches!(namespace, Some("rustprobe" | "lp")) {
             return Ok(false);
         }
-        let want = sha256_hex(raw_key);
-        let found: Option<(i64, String, String, i64)> = {
-            let reader = self.reader();
-            let mut stmt = reader.prepare_cached(
-                "SELECT id, key_hash, scopes, last_used_at FROM api_key WHERE key_hash = ?1",
-            )?;
-            stmt.query_row([&want], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .optional()?
-        };
-        let Some((id, stored_hash, scopes, last_used)) = found else {
-            return Ok(false);
-        };
-        if !crate::auth::constant_eq(stored_hash.as_bytes(), want.as_bytes()) {
-            return Ok(false);
-        }
-        let granted = scopes
-            .split(',')
-            .map(str::trim)
-            .any(|s| s == required_scope || s == "admin" || s == "*");
-        if !granted {
-            return Ok(false);
-        }
-        let now = Utc::now().timestamp();
-        if now.saturating_sub(last_used) >= 60 {
-            let _ = self
-                .conn()
-                .execute("UPDATE api_key SET last_used_at = ?2 WHERE id = ?1", params![id, now]);
-        }
-        Ok(true)
+        let sql = "SELECT id, key_hash, scopes, last_used_at FROM api_key WHERE key_hash = ?1";
+        let candidate = verified_lookup(&self.reader(), sql, &sha256_hex(raw_key), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+        })?;
+        Ok(candidate.is_some_and(|(id, scopes, last)| {
+            let permitted = scopes.split(',').map(str::trim)
+                .any(|grant| matches!(grant, "admin" | "*") || grant == required_scope);
+            if permitted {
+                let used = Utc::now().timestamp();
+                if used.saturating_sub(last) >= 60 {
+                    let _ = self.change_one("UPDATE api_key SET last_used_at = ?2 WHERE id = ?1", (id, used));
+                }
+            }
+            permitted
+        }))
     }
 
     pub fn panel_users(&self) -> Result<Vec<PanelUserRow>> {

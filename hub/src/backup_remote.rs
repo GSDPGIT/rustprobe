@@ -1,25 +1,26 @@
 //! Bounded, authenticated off-site SQLite backups and offline recovery.
 
 use crate::api::endpoint::*;
-use std::io::{BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{
+    io::{BufReader, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[path = "backup_format.rs"]
 mod format;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Datelike;
-#[cfg(test)]
-use flate2::write::GzEncoder;
-#[cfg(test)]
-use flate2::Compression;
-#[cfg(test)]
-use ring::aead::{Aad, Nonce};
 use ring::aead::{LessSafeKey, UnboundKey, CHACHA20_POLY1305};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::hmac;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use {
+    flate2::{write::GzEncoder, Compression},
+    ring::aead::{Aad, Nonce},
+};
 
 use crate::api::{answer, Shared};
 use crate::auth::Admin;
@@ -78,7 +79,9 @@ fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16], header: &[u8; 5]) 
         std::env::var("RUSTPROBE_BACKUP_V1_CONTEXT")
             .ok()
             .filter(|s| !s.is_empty() && s.len() <= 128)
-            .ok_or_else(|| anyhow!("旧版 v1 归档需要 RUSTPROBE_BACKUP_V1_CONTEXT，或使用归档生成时的 Hub 离线恢复"))?
+            .ok_or_else(|| {
+                anyhow!("旧版 v1 归档需要 RUSTPROBE_BACKUP_V1_CONTEXT，或使用归档生成时的 Hub 离线恢复")
+            })?
     };
     let info = [context.as_bytes()];
     let mut key_bytes = [0u8; 32];
@@ -233,26 +236,12 @@ async fn upload_s3(app: &Shared, filename: &str, backup: &BackupFile) -> Result<
         &date_stamp,
     )?;
 
-    let resp = tokio::time::timeout(
-        UPLOAD_TIMEOUT,
-        crate::egress::backup_client()?
-            .put(parsed)
-            .header(header::AUTHORIZATION, sig.authorization)
-            .header("x-amz-date", sig.amz_date)
-            .header("x-amz-content-sha256", sig.content_sha256)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, backup.len)
-            .body(backup.body().await?)
-            .send(),
-    )
-    .await
-    .map_err(|_| anyhow!("S3 上传超时"))?
-    .map_err(|error| error.without_url())?;
-
-    if !resp.status().is_success() {
-        bail!("S3 服务返回 HTTP {}", resp.status().as_u16());
-    }
-    Ok(())
+    let request = crate::egress::backup_client()?
+        .put(parsed)
+        .header(header::AUTHORIZATION, sig.authorization)
+        .header("x-amz-date", sig.amz_date)
+        .header("x-amz-content-sha256", sig.content_sha256);
+    backup.put(request, "S3").await
 }
 
 async fn upload_webdav(app: &Shared, filename: &str, backup: &BackupFile) -> Result<()> {
@@ -270,41 +259,32 @@ async fn upload_webdav(app: &Shared, filename: &str, backup: &BackupFile) -> Res
     if url.query().is_some() || url.fragment().is_some() {
         bail!("WebDAV 目录不允许查询参数或片段");
     }
-    let mut req = crate::egress::backup_client()?
-        .put(url)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, backup.len)
-        .body(backup.body().await?);
-    if !user.trim().is_empty() {
-        req = req.basic_auth(user.trim(), Some(pass.as_str()));
-    }
-    let resp = tokio::time::timeout(UPLOAD_TIMEOUT, req.send())
-        .await
-        .map_err(|_| anyhow!("WebDAV 上传超时"))?
-        .map_err(|error| error.without_url())?;
-
-    if !resp.status().is_success() {
-        bail!("WebDAV 服务返回 HTTP {}", resp.status().as_u16());
-    }
-    Ok(())
+    let request = crate::egress::backup_client()?.put(url);
+    let request = match user.trim() {
+        "" => request,
+        login => request.basic_auth(login, Some(pass.as_str())),
+    };
+    backup.put(request, "WebDAV").await
 }
 
 async fn upload_telegram(app: &Shared, filename: &str, backup: &BackupFile) -> Result<()> {
     if backup.len > 50_000_000 {
         bail!("备份超过 Telegram Bot API 文件大小上限");
     }
-    let token = app
-        .db
-        .get("backup_telegram_token")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| app.db.get("notify_telegram_token"))
-        .unwrap_or_default();
-    let chat_id = app
-        .db
-        .get("backup_telegram_chat_id")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| app.db.get("notify_telegram_chat"))
-        .unwrap_or_default();
+    let (token, chat_id) = app.db.read_settings(|settings| {
+        let resolve = |key: &str, fallback: &str| {
+            settings
+                .get(key)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| settings.get(fallback))
+                .cloned()
+                .unwrap_or_default()
+        };
+        (
+            resolve("backup_telegram_token", "notify_telegram_token"),
+            resolve("backup_telegram_chat_id", "notify_telegram_chat"),
+        )
+    });
 
     if token.trim().is_empty() || chat_id.trim().is_empty() {
         bail!("请先填写 Telegram Bot Token 与 Chat ID");
@@ -364,6 +344,21 @@ struct BackupFile {
 }
 
 impl BackupFile {
+    async fn put(&self, destination: reqwest::RequestBuilder, provider: &str) -> Result<()> {
+        let upload = destination
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, self.len)
+            .body(self.body().await?)
+            .send();
+        let response = tokio::time::timeout(UPLOAD_TIMEOUT, upload)
+            .await
+            .map_err(|_| anyhow!("{provider} 上传超时"))?
+            .map_err(|error| error.without_url())?;
+        let status = response.status();
+        anyhow::ensure!(status.is_success(), "{provider} 服务返回 HTTP {}", status.as_u16());
+        Ok(())
+    }
+
     async fn body(&self) -> Result<reqwest::Body> {
         let file = tokio::fs::File::open(self.scratch.0.join("archive.rpbk")).await?;
         Ok(reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file)))
@@ -412,19 +407,19 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
     }
     let passphrase = app.db.get("backup_passphrase").unwrap_or_default();
     validate_passphrase(&passphrase)?;
-    let hub = app.clone();
-    let backup = tokio::task::spawn_blocking(move || -> Result<BackupFile> {
-        let scratch = ScratchDir::new(parent_directory(Path::new(&db_file)))?;
-        let snapshot = scratch.0.join("snapshot.db");
-        let archive = scratch.0.join("archive.rpbk");
-        hub.db.backup_into(snapshot.to_str().ok_or_else(|| anyhow!("备份路径不是 UTF-8"))?)?;
-        format::seal(&snapshot, &archive, &passphrase, hub.db.keyring().raw_bytes())?;
-        std::fs::remove_file(snapshot)?;
-        let mut digest = ArchiveDigest::new(std::fs::File::open(&archive)?);
-        std::io::copy(&mut digest, &mut std::io::sink())?;
-        Ok(BackupFile { scratch, len: digest.bytes, sha256: hex::encode(digest.hash.finalize()) })
-    })
-    .await??;
+    let backup = app
+        .db_task(move |database| {
+            let scratch = ScratchDir::new(parent_directory(Path::new(&db_file)))?;
+            let snapshot = scratch.0.join("snapshot.db");
+            let archive = scratch.0.join("archive.rpbk");
+            database.backup_into(snapshot.to_str().ok_or_else(|| anyhow!("备份路径不是 UTF-8"))?)?;
+            format::seal(&snapshot, &archive, &passphrase, database.keyring().raw_bytes())?;
+            std::fs::remove_file(snapshot)?;
+            let mut digest = ArchiveDigest::new(std::fs::File::open(&archive)?);
+            std::io::copy(&mut digest, &mut std::io::sink())?;
+            Ok(BackupFile { scratch, len: digest.bytes, sha256: hex::encode(digest.hash.finalize()) })
+        })
+        .await?;
 
     let filename = format!(
         "rustprobe-{}-{}.db.gz.rpbk",
@@ -441,7 +436,7 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
         target,
         filename,
         bytes: backup.len,
-        sha256: backup.sha256.to_owned(),
+        sha256: backup.sha256,
         uploaded_at: Utc::now().timestamp(),
     })
 }
@@ -455,8 +450,11 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
         let _permit = permit;
         let result = create_and_upload(&app).await;
         let (finished_at, status, receipt) = match &result {
-            Ok(receipt) => (receipt.uploaded_at, format!("ok:{}:{}", receipt.target, receipt.bytes),
-                Some(serde_json::to_string(receipt)?)),
+            Ok(receipt) => (
+                receipt.uploaded_at,
+                format!("ok:{}:{}", receipt.target, receipt.bytes),
+                Some(serde_json::to_string(receipt)?),
+            ),
             Err(error) => (Utc::now().timestamp(), format!("error: {error}"), None),
         };
         if let Err(error) = app.db.record_backup_attempt(finished_at, &status, receipt.as_deref()) {
@@ -468,65 +466,51 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
 }
 
 pub async fn trigger_backup_remote(Admin(app): Admin) -> Response {
-    match run_remote_backup(&app).await {
-        Ok(receipt) => Json(serde_json::json!({
-            "ok": true,
-            "bytes": receipt.bytes,
-            "target": receipt.target,
-            "filename": receipt.filename,
-            "sha256": receipt.sha256,
-            "uploaded_at": receipt.uploaded_at,
-        }))
-        .into_response(),
-        Err(e) => answer(StatusCode::BAD_GATEWAY, e.to_string()),
-    }
+    run_remote_backup(&app).await.map_or_else(
+        |error| answer(StatusCode::BAD_GATEWAY, error.to_string()),
+        |receipt| {
+            let mut body = json!(receipt);
+            body["ok"] = Value::Bool(true);
+            Json(body).into_response()
+        },
+    )
 }
 
 pub async fn schedule_backups(app: Shared) {
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clock = crate::runtime::polling_clock(Duration::from_secs(60));
     loop {
-        tick.tick().await;
-        maybe_run_scheduled_backup(&app).await;
+        clock.tick().await;
+        if let Some(slot) = due_slot(&app.db, Utc::now()) {
+            if BACKUP_GATE.available_permits() > 0 && run_remote_backup(&app).await.is_ok() {
+                if let Err(error) = app.db.set("backup_last_slot", &slot) {
+                    tracing::warn!("recording scheduled backup completion failed: {error}");
+                }
+            }
+        }
     }
 }
 
-async fn maybe_run_scheduled_backup(app: &Shared) {
-    let schedule = app.db.get("backup_schedule").unwrap_or_default();
-    if !matches!(schedule.as_str(), "daily" | "weekly") {
-        return;
+// Weekly backups catch up any time after Monday, unlike weekly digests.
+fn due_slot(db: &crate::db::Db, now: chrono::DateTime<Utc>) -> Option<String> {
+    let (weekly, hour, last_attempt, done) = db.read_settings(|settings| {
+        let weekly = match settings.get("backup_schedule")?.as_str() {
+            "daily" => false,
+            "weekly" => true,
+            _ => return None,
+        };
+        let hour = settings.get("backup_hour").and_then(|v| v.parse::<u32>().ok()).unwrap_or(3).min(23);
+        let last = settings.get("backup_last_at").and_then(|v| v.parse::<i64>().ok()).unwrap_or_default();
+        Some((weekly, hour, last, settings.get("backup_last_slot").cloned()))
+    })?;
+    (now.timestamp().saturating_sub(last_attempt) >= BACKUP_RETRY_DELAY).then_some(())?;
+    let zone = db.hub_zone();
+    let mut day = zone.date(now);
+    if weekly {
+        day -= chrono::Days::new(u64::from(day.weekday().num_days_from_monday()));
     }
-    let want_hour = app.db.get("backup_hour").and_then(|s| s.parse::<u32>().ok()).unwrap_or(3).min(23);
-
-    let now = Utc::now();
-    let zone = app.db.hub_zone();
-    let local_date = zone.date(now);
-    let day = if schedule == "weekly" {
-        local_date - chrono::Days::new(u64::from(local_date.weekday().num_days_from_monday()))
-    } else {
-        local_date
-    };
-    let Some(start) = day.and_hms_opt(want_hour, 0, 0) else { return };
-    let scheduled = zone.instant(start);
-    if now < scheduled {
-        return;
-    }
-    let slot_key = format!("{day}-{want_hour}");
-    if app.db.get("backup_last_slot").as_deref() == Some(slot_key.as_str()) {
-        return;
-    }
-    let last_attempt =
-        app.db.get("backup_last_at").and_then(|value| value.parse::<i64>().ok()).unwrap_or_default();
-    if now.timestamp().saturating_sub(last_attempt) < BACKUP_RETRY_DELAY
-        || BACKUP_GATE.available_permits() == 0
-    {
-        return;
-    }
-    if run_remote_backup(app).await.is_ok() {
-        if let Err(error) = app.db.set("backup_last_slot", &slot_key) {
-            tracing::warn!("recording scheduled backup completion failed: {error}");
-        }
-    }
+    let scheduled = zone.instant(day.and_hms_opt(hour, 0, 0)?);
+    let key = format!("{day}-{hour}");
+    (scheduled <= now && done.as_ref() != Some(&key)).then_some(key)
 }
 
 struct RecoveryCredentials {
@@ -573,8 +557,8 @@ fn open_backup(
             )?,
         ),
         Some(1) => {
-            let path =
-                legacy_key.ok_or_else(|| anyhow!("恢复旧版备份需要 RUSTPROBE_BACKUP_KEY_FILE 指向源机密钥"))?;
+            let path = legacy_key
+                .ok_or_else(|| anyhow!("恢复旧版备份需要 RUSTPROBE_BACKUP_KEY_FILE 指向源机密钥"))?;
             let key_text = std::fs::read_to_string(path)?;
             anyhow::ensure!(!key_text.trim().is_empty(), "旧版备份的源机密钥文件为空");
             let key = crate::crypto::decode_key_text(&key_text);
@@ -674,10 +658,7 @@ fn recover_to(
         )?;
     }
     // Windows requires a writable handle to flush a file to disk.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&staged)?
-        .sync_all()?;
+    std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
     let stage_key = scratch.0.join("restore.db.key");
     let mut output_key = format::private_file(&stage_key)?;
     output_key.write_all(hex::encode(key).as_bytes())?;

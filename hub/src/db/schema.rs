@@ -11,6 +11,33 @@ use crate::crypto::{Keyring, ENC_PREFIX};
 /// Current SQLite `PRAGMA user_version` stamped by this Hub build.
 pub(super) const SCHEMA_VERSION: i64 = 26;
 
+// Keep version, credential checks and DDL in one ordered entry point.
+// No schema write precedes successful verification of existing credentials.
+pub(super) fn connect(path: &str) -> Result<(Connection, Keyring)> {
+    let writer = Connection::open(path)?;
+    let version = super::schema_version(&writer)?;
+    if version > SCHEMA_VERSION {
+        anyhow::bail!("数据库版本 {version} 高于此 Hub 支持的 {SCHEMA_VERSION}");
+    }
+    let key = prepare_credentials(&writer, version, |store| {
+        let ring = Keyring::load_or_create(path, || {
+            visit_encrypted_credentials(store, |_, _| {
+                anyhow::bail!("数据库已有加密凭据，请提供原数据库 .key 或 RUSTPROBE_SECRET_KEY")
+            })
+        })?;
+        check_encrypted_credentials(store, &ring)?;
+        Ok(ring)
+    })?;
+    let empty = scalar(&writer, "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table')", [])?;
+    initialize(&writer)?;
+    super::restrict_db_files(path);
+    migrate(&writer, if empty { SCHEMA_VERSION } else { version }, &key)?;
+    for name in ID_TABLES {
+        preserve_ids(&writer, name, None)?;
+    }
+    Ok((writer, key))
+}
+
 /// Settings keys sealed with AEAD at rest and hydrated into memory on load.
 pub const ENCRYPTED_SETTINGS: [&str; 12] = [
     "github_client_secret", "totp_secret", "register_key", "oidc_client_secret",
@@ -212,20 +239,36 @@ pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) 
 // Startup and restore share the canonical DDL. Restore runs only the table
 // groups introduced after the backup version so missing required tables in
 // a current database are still detected by validation.
-// The two metric stores have a common key and I/O tail. Keep the
-// middle columns in their historical order for positional backups.
-macro_rules! metrics {
-    ($table:ident, $columns:literal) => {
+// Each archive has one owner, a cascading reference and a composite
+// primary key. References, column order and rowid policy are part of the
+// restore contract. The raw ping record is intentionally not an archive.
+macro_rules! archive {
+    ($name:ident, $owner:ident => $parent:ident, $body:expr, $key:literal) => {
         concat!(
-            "CREATE TABLE IF NOT EXISTS ", stringify!($table), " (",
-            "node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE, ",
-            "ts INTEGER NOT NULL, ", $columns,
-            "disk_read INTEGER NOT NULL DEFAULT 0, disk_write INTEGER NOT NULL DEFAULT 0, ",
-            "temp REAL NOT NULL DEFAULT 0, cpu_steal REAL NOT NULL DEFAULT 0, ",
-            "PRIMARY KEY (node_id, ts)) WITHOUT ROWID;"
+            "CREATE TABLE IF NOT EXISTS ", stringify!($name), " (",
+            stringify!($owner), " INTEGER NOT NULL REFERENCES ", stringify!($parent), "(id) ON DELETE CASCADE, ",
+            $body, ", PRIMARY KEY (", stringify!($owner), ", ", $key, ")) WITHOUT ROWID;"
         )
     };
 }
+
+macro_rules! metrics {
+    ($table:ident, $prefix:literal, $peaks:literal) => {
+        archive!($table, node_id => node, concat!(
+            "ts INTEGER NOT NULL, ", $prefix,
+            "mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL, ",
+            "net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL, ", $peaks,
+            "disk_read INTEGER NOT NULL DEFAULT 0, disk_write INTEGER NOT NULL DEFAULT 0, ",
+            "temp REAL NOT NULL DEFAULT 0, cpu_steal REAL NOT NULL DEFAULT 0"
+        ), "ts")
+    };
+}
+
+macro_rules! connection_pragmas {
+    () => { "PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -4096;" };
+}
+
+pub(super) const CONNECTION_PRAGMAS: &str = connection_pragmas!();
 
 // Rebuilds and new databases must agree on the time-first index. Do not
 // use IF NOT EXISTS on a temporary rekey table left by a failed migration.
@@ -241,8 +284,9 @@ macro_rules! ping_records {
 
 const CORE: &str = concat!(r#"
 PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864;
-PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576;
+PRAGMA busy_timeout = 5000;
+"#, connection_pragmas!(), r#"
+PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576;
 
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
@@ -283,9 +327,7 @@ CREATE TABLE IF NOT EXISTS traffic (
   day_tx INTEGER NOT NULL DEFAULT 0, day_start TEXT NOT NULL DEFAULT ''
 );
 
-"#, metrics!(metric, "
-    cpu REAL NOT NULL, mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL,
-    disk_used INTEGER NOT NULL, net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL,
+"#, metrics!(metric, "cpu REAL NOT NULL, ", "
     tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
     net_rx_max INTEGER NOT NULL DEFAULT 0, net_tx_max INTEGER NOT NULL DEFAULT 0,
     cpu_max REAL NOT NULL DEFAULT 0, "
@@ -308,19 +350,15 @@ CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);
 
 "#, ping_records!("CREATE TABLE IF NOT EXISTS ping_record"));
 
-const HOURLY: &str = concat!(metrics!(metric_hour, "
-    minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL,
-    mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL,
-    net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL, net_rx_max INTEGER NOT NULL,
-    net_tx_max INTEGER NOT NULL, tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL, "
-), r#"
-CREATE TABLE IF NOT EXISTS ping_hour (
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
-  ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
-  latency INTEGER, lo INTEGER, hi INTEGER, PRIMARY KEY (node_id, ts, task_id)
-) WITHOUT ROWID;
-"#);
+const HOURLY: &str = concat!(
+    metrics!(metric_hour, "minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL, ", "
+        net_rx_max INTEGER NOT NULL, net_tx_max INTEGER NOT NULL,
+        tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL, "),
+    archive!(ping_hour, node_id => node, "
+        task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
+        ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
+        latency INTEGER, lo INTEGER, hi INTEGER", "ts, task_id")
+);
 
 const SESSIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS session (
@@ -377,13 +415,10 @@ CREATE TABLE IF NOT EXISTS api_key (
 );
 "#;
 
-const INTEGRATIONS: &str = r#"
-CREATE TABLE IF NOT EXISTS metric_chunk (
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  hour_ts INTEGER NOT NULL, samples INTEGER NOT NULL, data BLOB NOT NULL,
-  PRIMARY KEY (node_id, hour_ts)
-) WITHOUT ROWID;
-
+const INTEGRATIONS: &str = concat!(
+    archive!(metric_chunk, node_id => node,
+        "hour_ts INTEGER NOT NULL, samples INTEGER NOT NULL, data BLOB NOT NULL", "hour_ts"),
+    r#"
 CREATE TABLE IF NOT EXISTS domain_watch (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL,
   port INTEGER NOT NULL DEFAULT 443, expect_dns TEXT NOT NULL DEFAULT '',
@@ -403,15 +438,10 @@ CREATE TABLE IF NOT EXISTS push_check (
   public INTEGER NOT NULL DEFAULT 0, node_id INTEGER, chain TEXT NOT NULL DEFAULT '',
   fail_streak INTEGER NOT NULL DEFAULT 0, alert_after INTEGER NOT NULL DEFAULT 3
 );
-"#;
+"#);
 
-const SAMPLES: &str = r#"
-CREATE TABLE IF NOT EXISTS push_sample (
-  check_id INTEGER NOT NULL REFERENCES push_check(id) ON DELETE CASCADE,
-  ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER,
-  msg TEXT NOT NULL DEFAULT '', PRIMARY KEY (check_id, ts)
-) WITHOUT ROWID;
-"#;
+const SAMPLES: &str = archive!(push_sample, check_id => push_check,
+    "ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER, msg TEXT NOT NULL DEFAULT ''", "ts");
 
 const SUBSCRIPTIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS panel_user (
@@ -448,13 +478,9 @@ CREATE TABLE IF NOT EXISTS webpush_subscription (
 );
 "#;
 
-const EVENTS: &str = r#"
-CREATE TABLE IF NOT EXISTS agent_event (
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL, event_key TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
-  received_at INTEGER NOT NULL, PRIMARY KEY (node_id, kind, event_key)
-) WITHOUT ROWID;
-"#;
+const EVENTS: &str = archive!(agent_event, node_id => node,
+    "kind TEXT NOT NULL, event_key TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', received_at INTEGER NOT NULL",
+    "kind, event_key");
 
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
     for sql in [

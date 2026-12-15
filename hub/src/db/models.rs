@@ -47,32 +47,45 @@ impl FleetTotals {
     }
 }
 
-/// Chart query window boundaries and resolution tier.
+/// The history layer is chosen from the requested range before downsampling.
+/// A minute query can still emit buckets an hour or more wide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryTier {
+    Detail,
+    Rollup,
+}
+
+impl HistoryTier {
+    pub(super) fn for_hours(hours: i64) -> Self {
+        if hours > super::DETAIL_DAYS * 24 { Self::Rollup } else { Self::Detail }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
-    pub since: i64,
-    pub step: i64,
-    pub hourly: bool,
+    pub(super) since: i64,
+    pub(super) step: i64,
+    pub(super) tier: HistoryTier,
 }
 
 impl Span {
-    /// Align the sample window to an integral number of retention buckets.
     pub(crate) fn chart(now: i64, hours: i64, points: Option<i64>) -> Self {
         let budget = points.unwrap_or(1_440).clamp(60, 1_440);
-        let seconds = hours * 3_600;
-        let resolution = match hours > super::DETAIL_DAYS * 24 {
-            true => 3_600,
-            false => 60,
+        let tier = HistoryTier::for_hours(hours);
+        let resolution = match tier {
+            HistoryTier::Detail => 60,
+            HistoryTier::Rollup => 3_600,
         };
+        let seconds = hours * 3_600;
         let buckets = seconds / resolution;
         let step = resolution * ((buckets - 1) / budget + 1);
         let since = (now - seconds).div_euclid(step) * step;
-        Self { since, step, hourly: resolution == 3_600 }
+        Self { since, step, tier }
     }
 
     #[cfg(test)]
     pub fn minutes(since: i64, step: i64) -> Self {
-        Self { since, step, hourly: false }
+        Self { since, step, tier: HistoryTier::Detail }
     }
 }
 
@@ -670,9 +683,13 @@ pub(crate) fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
         _ => return Err(serde::de::Error::custom("expected array of node ids or CSV string")),
     };
     ids.retain(|&id| id > 0);
+    Ok(Some(sorted_selection(ids)))
+}
+
+pub(crate) fn sorted_selection(mut ids: Vec<i64>) -> Vec<i64> {
     ids.sort_unstable();
     ids.dedup();
-    Ok(Some(ids))
+    ids
 }
 
 editor_input! {

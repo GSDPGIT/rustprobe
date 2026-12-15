@@ -662,8 +662,7 @@ fn watch_due(last: i64, interval: i64, now: i64) -> bool {
 // Watches can run every minute. Keep them independent of hourly DB maintenance,
 // without overlapping sweeps or replaying missed ticks after a slow lookup.
 pub(crate) async fn watch_domains(app: Shared) {
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick = crate::runtime::polling_clock(Duration::from_secs(15));
     loop {
         tick.tick().await;
         let Ok(watches) = app.db.domain_watches() else {

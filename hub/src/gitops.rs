@@ -20,7 +20,7 @@ pub use crate::netdiag::DomainWatchBody as GitOpsDomainWatch;
 pub struct GitOpsConfig {
     #[serde(default = "default_version")]
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theme_config: Option<Map<String, Value>>,
     pub nodes: Vec<GitOpsNode>,
     pub ping_tasks: Vec<GitOpsPingTask>,
@@ -69,43 +69,29 @@ const ALLOWED_THEME_KEYS: &[&str] = &[
 ];
 
 fn valid_theme_wallpaper_url(raw: &str) -> bool {
-    let u = raw.trim();
-    if u.is_empty() {
-        return true;
+    let url = raw.trim();
+    let invalid = |c: char| {
+        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '\\' | '@' | '<' | '>' | ';')
+    };
+    match url.strip_prefix("https://") {
+        _ if url.len() > 1024 || url.chars().any(invalid) => false,
+        Some(rest) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !host.is_empty() && !host.starts_with('.') && !host.ends_with('.')
+        }
+        None => url.is_empty() || (url.starts_with('/') && !url.starts_with("//")),
     }
-    if u.len() > 1024 {
-        return false;
-    }
-    if u.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '(' | ')' | '\\' | '@' | '<' | '>' | ';')
-    }) {
-        return false;
-    }
-    if let Some(rest) = u.strip_prefix("https://") {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return !host.is_empty() && !host.starts_with('.') && !host.ends_with('.');
-    }
-    u.starts_with('/') && !u.starts_with("//")
 }
 
 fn has_unsafe_custom_css(s: &str) -> bool {
-    if s.len() > 16_384 || s.contains('<') || s.contains('\0') {
-        return true;
-    }
-    let lower = s.to_ascii_lowercase();
-    [
-        "@import",
-        "@charset",
-        "javascript:",
-        "vbscript:",
-        "expression(",
-        "-moz-binding",
-        "behavior:",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    const FORBIDDEN: &[&str] = &[
+        "@import", "@charset", "javascript:", "vbscript:", "expression(", "-moz-binding", "behavior:",
+    ];
+    let violates_policy = || {
+        let lower = s.to_ascii_lowercase();
+        FORBIDDEN.iter().any(|needle| lower.contains(needle))
+    };
+    s.len() > 16_384 || s.contains(['<', '\0']) || violates_policy()
 }
 
 fn sanitize_theme_config(raw: &Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
@@ -569,15 +555,13 @@ impl YamlCursor<'_> {
 // unknown array. Reject ambiguous input rather than discarding any checks.
 fn decode_config(mut data: Value) -> Result<GitOpsConfig> {
     if let Some(fields) = data.as_object_mut() {
-        let legacy: Vec<_> = fields.keys()
-            .filter(|name| name.starts_with("push_") && name.as_str() != "push_checks")
-            .cloned()
-            .collect();
-        if let Some(name) = legacy.first() {
-            if legacy.len() != 1 || fields.contains_key("push_checks") {
+        let mut alternatives = fields.keys()
+            .filter(|key| key.starts_with("push_") && key.as_str() != "push_checks");
+        if let Some(name) = alternatives.next().cloned() {
+            if alternatives.next().is_some() || fields.contains_key("push_checks") {
                 bail!("心跳配置重复，请只保留 push_checks");
             }
-            let rows = fields.remove(name).unwrap_or_default();
+            let rows = fields.remove(&name).unwrap_or_default();
             let is_export = rows.as_array().is_some_and(|items| items.iter().all(|item| {
                 item["name"].is_string() && item["interval_secs"].is_i64() && item["grace_secs"].is_i64()
             }));
@@ -615,55 +599,38 @@ fn active_theme_name(db: &Db) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
-pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
-    let nodes = app.db.nodes()?;
-    let names: HashMap<_, _> = nodes.iter().map(|node| (node.id, &node.name)).collect();
+impl From<crate::db::DomainWatchRow> for GitOpsDomainWatch {
+    fn from(row: crate::db::DomainWatchRow) -> Self {
+        let crate::db::DomainWatchRow { name, domain, port, expect_dns, interval_secs, alert_days, .. } = row;
+        Self { name, domain, port, expect_dns, interval_secs, alert_days }
+    }
+}
+
+fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
+    let fleet = db.nodes()?;
+    let names: HashMap<_, _> = fleet.iter().map(|node| (node.id, &node.name)).collect();
     let lookup = |id: i64| names.get(&id).copied().cloned();
     let linked = |ids: Vec<i64>| ids.into_iter().filter_map(lookup).collect();
-    let ping_tasks = app.db.ping_tasks()?.into_iter()
-        .map(|task| GitOpsPingTask::export(task, linked))
-        .collect();
-
-    let domain_watches = app
-        .db
-        .domain_watches()?
-        .into_iter()
-        .map(|w| GitOpsDomainWatch {
-            name: w.name,
-            domain: w.domain,
-            port: w.port,
-            expect_dns: w.expect_dns,
-            interval_secs: w.interval_secs,
-            alert_days: w.alert_days,
-        })
-        .collect();
-
-    let push_checks = app
-        .db
-        .push_checks(false)?
-        .into_iter()
-        .map(|p| GitOpsPushCheck {
-            name: p.name,
-            group_name: p.group_name,
-            interval_secs: p.interval_secs,
-            grace_secs: p.grace_secs,
-            notify: p.notify,
-            public: p.public,
-            node_name: p.node_id.and_then(lookup).unwrap_or_default(),
-            chain: p.chain,
-            alert_after: p.alert_after,
-        })
-        .collect();
-
-    let status_pages = app.db.status_pages()?.into_iter()
-        .map(|page| GitOpsStatusPage::export(page, linked))
-        .collect();
-    let git_nodes = nodes.into_iter().map(GitOpsNode::from).collect();
-
-    let active_theme = active_theme_name(&app.db);
-    let theme_config = app
-        .db
-        .get(&format!("theme_config:{active_theme}"))
+    let tasks = db.ping_tasks()?;
+    let ping_tasks = tasks.into_iter().map(|task| GitOpsPingTask::export(task, linked)).collect();
+    let domain_watches = db.domain_watches()?.into_iter().map(GitOpsDomainWatch::from).collect();
+    let checks = db.push_checks(false)?;
+    let push_checks = checks.into_iter().map(|row| {
+        let crate::db::PushCheckRow {
+            name, group_name, interval_secs, grace_secs, notify, public, node_id, chain, alert_after, ..
+        } = row;
+        GitOpsPushCheck {
+            name, group_name, interval_secs, grace_secs, notify, public,
+            node_name: node_id.and_then(lookup).unwrap_or_default(),
+            chain, alert_after,
+        }
+    }).collect();
+    let pages = db.status_pages()?;
+    let status_pages = pages.into_iter().map(|page| GitOpsStatusPage::export(page, linked)).collect();
+    drop(names);
+    let git_nodes = fleet.into_iter().map(GitOpsNode::from).collect();
+    let theme_key = format!("theme_config:{}", active_theme_name(db));
+    let theme_config = db.get(&theme_key)
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
         .and_then(|map| sanitize_theme_config(&map, false).ok())
         .filter(|clean| !clean.is_empty());
@@ -889,24 +856,30 @@ fn config_ids(tx: &rusqlite::Transaction<'_>, table: &str, key: &str) -> Result<
 
 // ---- HTTP Handlers ----
 
-#[derive(Deserialize, Default)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct ExportQuery {
-    #[serde(default)]
-    pub format: String,
+    format: String,
 }
 
-pub async fn export_gitops(Admin(app): Admin, Query(q): Query<ExportQuery>) -> Response {
-    let cfg = match build_export_config(&app) {
-        Ok(c) => c,
-        Err(e) => return err(e),
-    };
-    let (mime, file, body) = match q.format.eq_ignore_ascii_case("json") {
-        true => ("application/json; charset=utf-8", "rustprobe-gitops.json",
-                 serde_json::to_string_pretty(&cfg).unwrap_or_default()),
-        false => match to_yaml_string(&cfg) {
-            Ok(text) => ("text/yaml; charset=utf-8", "rustprobe-gitops.yaml", text),
-            Err(error) => return err(error),
-        },
+impl ExportQuery {
+    fn render(self, db: &Db) -> Result<(&'static str, &'static str, String)> {
+        let snapshot = build_export_config(db)?;
+        if self.format.eq_ignore_ascii_case("json") {
+            let body = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+            Ok(("application/json; charset=utf-8", "rustprobe-gitops.json", body))
+        } else {
+            let body = to_yaml_string(&snapshot)?;
+            Ok(("text/yaml; charset=utf-8", "rustprobe-gitops.yaml", body))
+        }
+    }
+}
+
+pub async fn export_gitops(Admin(app): Admin, Query(query): Query<ExportQuery>) -> Response {
+    let export = app.db_task(move |db| query.render(db)).await;
+    let (mime, file, body) = match export {
+        Ok(ready) => ready,
+        Err(error) => return err(error),
     };
     let disposition = format!("attachment; filename=\"{file}\"");
     let headers = [(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, disposition.as_str())];
@@ -1082,7 +1055,7 @@ mod tests {
                 "theme_config:default",
                 r#"{"layout":"s317","card_opacity":0.88,"api_token":"leaked","password":"secret"}"#,
             )?;
-        let exported = build_export_config(&app)?;
+        let exported = build_export_config(&app.db)?;
         let tc = exported.theme_config.expect("sanitized theme_config present");
         assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
         assert!(tc.get("api_token").is_none());

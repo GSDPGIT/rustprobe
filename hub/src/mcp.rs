@@ -1,18 +1,23 @@
 //! Stateless, read-only MCP HTTP endpoint.
 
 use crate::api::endpoint::*;
+use std::{
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
 use axum::body::Bytes;
 use sha2::{Digest, Sha256};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
-use crate::agent_ws::Report;
-use crate::db::Node;
+use crate::{
+    agent_ws::{self, Agent, Report},
+    db::Node,
+};
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOLS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL_VERSION];
 const MCP_REQUESTS_PER_MINUTE: u32 = 120;
-static MCP_RATE: OnceLock<Mutex<(Instant, u32)>> = OnceLock::new();
+static MCP_RATE: OnceLock<Mutex<WindowBudget>> = OnceLock::new();
 
 #[derive(Clone, Default)]
 pub struct Config {
@@ -32,39 +37,18 @@ impl Config {
 }
 
 pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response {
-    if !app.mcp.enabled {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Err(status) = app.mcp.check(&headers) {
+        return status.into_response();
     }
-    if !authorized(&app.mcp, &headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if !valid_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if !valid_protocol_header(&headers) {
+    let Ok(mut request) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
-    }
-    let is_json = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    }
-    let request = match serde_json::from_slice::<Value>(&body) {
-        Ok(request) => request,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-
-    let id = request.get("id").cloned();
-    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return id.map_or_else(
-            || StatusCode::BAD_REQUEST.into_response(),
-            |id| rpc_error(id, -32600, "Invalid Request"),
-        );
-    }
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
+    let id = request.get_mut("id").map(Value::take);
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|_| request.get("jsonrpc").and_then(Value::as_str) == Some("2.0"));
+    let Some(method) = method else {
         return id.map_or_else(
             || StatusCode::BAD_REQUEST.into_response(),
             |id| rpc_error(id, -32600, "Invalid Request"),
@@ -79,7 +63,7 @@ pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response
     let Some(id) = id else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let params = request.get("params").unwrap_or(&Value::Null);
 
     let result = match method {
         "initialize" => {
@@ -94,30 +78,28 @@ pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response
         }
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-            if !tools().iter().any(|tool| tool["name"].as_str() == Some(name.as_str())) {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let Some(tool) = CATALOG.iter().find(|tool| tool.name == name) else {
                 return rpc_error(id, -32602, &format!("Unknown tool: {name}"));
-            }
+            };
             if !rate_limited() {
                 return StatusCode::TOO_MANY_REQUESTS.into_response();
             }
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let shared = app.clone();
-            let called = tokio::task::spawn_blocking(move || call_tool(&shared, &name, &arguments)).await;
-            match called {
-                Ok(Ok(value)) => json!({
+            let args = request
+                .get_mut("params")
+                .and_then(|p| p.get_mut("arguments"))
+                .map(Value::take)
+                .unwrap_or_else(|| json!({}));
+            let result = tokio::task::spawn_blocking(move || (tool.run)(&app, &args))
+                .await
+                .unwrap_or_else(|_| Err("Hub query failed".into()));
+            match result {
+                Ok(value) => json!({
                     "content": [{"type": "text", "text": value.to_string()}],
                     "structuredContent": value,
                     "isError": false,
                 }),
-                Ok(Err(message)) => json!({
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true,
-                }),
-                Err(_) => json!({
-                    "content": [{"type": "text", "text": "Hub query failed"}],
-                    "isError": true,
-                }),
+                Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
             }
         }
         _ => return rpc_error(id, -32601, "Method not found"),
@@ -126,18 +108,31 @@ pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
 
-fn authorized(config: &Config, headers: &HeaderMap) -> bool {
-    let (Some(expected), Some(value)) = (
-        config.token_hash.as_ref(),
-        headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
-    ) else {
-        return false;
-    };
-    let Some(token) = value.strip_prefix("Bearer ").filter(|token| !token.is_empty()) else {
-        return false;
-    };
-    let actual = Sha256::digest(token.as_bytes());
-    constant_time_eq(expected, &actual)
+impl Config {
+    fn check(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        if !self.enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let (expected, token) =
+            self.token_hash.as_ref().zip(agent_ws::bearer(headers)).ok_or(StatusCode::UNAUTHORIZED)?;
+        let actual = Sha256::digest(token.as_bytes());
+        if !constant_time_eq(expected, &actual) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !valid_origin(headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !valid_protocol_header(headers) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .filter(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+            .map(|_| ())
+            .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    }
 }
 
 fn valid_protocol_header(headers: &HeaderMap) -> bool {
@@ -148,19 +143,12 @@ fn valid_protocol_header(headers: &HeaderMap) -> bool {
 
 fn rate_limited() -> bool {
     let now = Instant::now();
-    let mut window = MCP_RATE.get_or_init(|| Mutex::new((now, 0))).lock().unwrap_or_else(|e| e.into_inner());
-    admit_request(&mut window, now)
+    let requests = MCP_RATE.get_or_init(Mutex::default);
+    admit_request(&mut crate::db::lock(requests), now)
 }
 
-fn admit_request(window: &mut (Instant, u32), now: Instant) -> bool {
-    if now.duration_since(window.0) >= Duration::from_secs(60) {
-        *window = (now, 0);
-    }
-    if window.1 >= MCP_REQUESTS_PER_MINUTE {
-        return false;
-    }
-    window.1 += 1;
-    true
+fn admit_request(window: &mut WindowBudget, now: Instant) -> bool {
+    window.admit(now, Duration::from_secs(60), MCP_REQUESTS_PER_MINUTE)
 }
 
 fn valid_origin(headers: &HeaderMap) -> bool {
@@ -201,100 +189,112 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).into_response()
 }
 
-fn tools() -> Vec<Value> {
-    vec![
-        tool(
-            "list_nodes",
-            "List node status, region, CPU, memory, disk, network rates, and uptime.",
-            json!({
-                "type": "object", "properties": {}, "additionalProperties": false
-            }),
-        ),
-        tool(
-            "get_node_detail",
-            "Read one node's metrics, hardware, and billing/expiry details.",
-            json!({
-                "type": "object", "properties": {"node_id": {"type": "integer", "minimum": 1}},
-                "required": ["node_id"], "additionalProperties": false
-            }),
-        ),
-        tool(
-            "get_ping_matrix",
-            "Read the last 24 hours of node and carrier/link latency and packet-loss summaries.",
-            json!({
-                "type": "object", "properties": {}, "additionalProperties": false
-            }),
-        ),
-        tool(
-            "get_unlock_status",
-            "Read streaming/AI unlock results and native/non-native IP-origin summaries.",
-            json!({
-                "type": "object", "properties": {}, "additionalProperties": false
-            }),
-        ),
-        tool(
-            "get_recent_alerts",
-            "Read recent alert delivery records. Limit defaults to 20 and is capped at 100.",
-            json!({
-                "type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}},
-                "additionalProperties": false
-            }),
-        ),
-    ]
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    input: Input,
+    run: fn(&App, &Value) -> Result<Value, String>,
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
-    json!({"name": name, "description": description, "inputSchema": input_schema})
+enum Input {
+    Empty,
+    Node,
+    Recent,
 }
 
-fn call_tool(app: &App, name: &str, arguments: &Value) -> Result<Value, String> {
-    match name {
-        "list_nodes" => list_nodes(app),
-        "get_node_detail" => get_node_detail(app, arguments),
-        "get_ping_matrix" => app
-            .db
-            .latency_matrix(24, true, chrono::Utc::now().timestamp())
-            .map_err(|_| "Ping matrix query failed".to_owned()),
-        "get_unlock_status" => get_unlock_status(app),
-        "get_recent_alerts" => {
-            let limit = arguments
+// Listing and dispatch share a single allowlist. Ordinary calls look up
+// the handler without materializing five JSON schemas.
+const CATALOG: &[Tool] = &[
+    Tool {
+        name: "list_nodes",
+        description: "List node status, region, CPU, memory, disk, network rates, and uptime.",
+        input: Input::Empty,
+        run: |hub, _| project_fleet(hub, summary),
+    },
+    Tool {
+        name: "get_node_detail",
+        description: "Read one node's metrics, hardware, and billing/expiry details.",
+        input: Input::Node,
+        run: get_node_detail,
+    },
+    Tool {
+        name: "get_ping_matrix",
+        description: "Read the last 24 hours of node and carrier/link latency and packet-loss summaries.",
+        input: Input::Empty,
+        run: |hub, _| {
+            hub.db
+                .latency_matrix(24, true, Utc::now().timestamp())
+                .map_err(|_| "Ping matrix query failed".into())
+        },
+    },
+    Tool {
+        name: "get_unlock_status",
+        description: "Read streaming/AI unlock results and native/non-native IP-origin summaries.",
+        input: Input::Empty,
+        run: |hub, _| project_fleet(hub, unlocks),
+    },
+    Tool {
+        name: "get_recent_alerts",
+        description: "Read recent alert delivery records. Limit defaults to 20 and is capped at 100.",
+        input: Input::Recent,
+        run: |hub, args| {
+            let count = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(20)
                 .clamp(1, 100);
-            app.db
-                .alert_logs(limit)
-                .map(|alerts| json!(alerts))
-                .map_err(|_| "Recent alert query failed".to_owned())
-        }
-        _ => Err(format!("Unknown read-only tool: {name}")),
-    }
+            hub.db.alert_logs(count).map(|logs| json!(logs)).map_err(|_| "Recent alert query failed".into())
+        },
+    },
+];
+
+fn tools() -> Vec<Value> {
+    CATALOG
+        .iter()
+        .map(|tool| {
+            let mut schema = json!({"type":"object", "properties":{}, "additionalProperties":false});
+            match tool.input {
+                Input::Empty => {}
+                Input::Node => {
+                    schema["properties"]["node_id"] = json!({"type":"integer","minimum":1});
+                    schema["required"] = json!(["node_id"]);
+                }
+                Input::Recent => {
+                    schema["properties"]["limit"] = json!({"type":"integer","minimum":1,"maximum":100})
+                }
+            }
+            json!({"name":tool.name, "description":tool.description, "inputSchema":schema})
+        })
+        .collect()
 }
 
-fn list_nodes(app: &App) -> Result<Value, String> {
+fn project_fleet(app: &App, project: fn(&Node, Option<&Agent>) -> Value) -> Result<Value, String> {
     let nodes = app.db.nodes().map_err(|_| "Node query failed".to_owned())?;
     let agents = app.agents();
-    Ok(Value::Array(
-        nodes
-            .iter()
-            .map(|node| {
-                let agent = agents.get(&node.id);
-                let report = agent.and_then(|agent| agent.metrics.as_deref());
-                json!({
-                    "id": node.id,
-                    "name": node.name,
-                    "region": node.region(),
-                    "online": agent.is_some(),
-                    "cpu": figure(report, "cpu"),
-                    "mem": {"used": figure(report, "mem_used"), "total": figure(report, "mem_total").as_i64().unwrap_or(node.mem_total)},
-                    "disk": {"used": figure(report, "disk_used"), "total": figure(report, "disk_total").as_i64().unwrap_or(node.disk_total)},
-                    "net": {"rx_bytes_per_sec": figure(report, "net_rx"), "tx_bytes_per_sec": figure(report, "net_tx")},
-                    "uptime": figure(report, "uptime"),
-                })
-            })
-            .collect(),
-    ))
+    let projected = nodes.iter().map(|node| project(node, agents.get(&node.id)));
+    Ok(Value::Array(projected.collect()))
+}
+
+fn node_status(node: &Node, online: bool) -> Value {
+    json!({"id": node.id, "name": node.name, "region": node.region(), "online": online})
+}
+
+fn usage(report: Option<&Report>, used: &str, total: &str, fallback: i64) -> Value {
+    let size = report.and_then(|r| r.figure(total)).and_then(serde_json::Number::as_i64);
+    json!({"used": figure(report, used), "total": size.unwrap_or(fallback)})
+}
+
+fn summary(node: &Node, agent: Option<&Agent>) -> Value {
+    let mut status = node_status(node, agent.is_some());
+    let report = agent.and_then(|live| live.metrics.as_deref());
+    status["cpu"] = figure(report, "cpu");
+    status["mem"] = usage(report, "mem_used", "mem_total", node.mem_total);
+    status["disk"] = usage(report, "disk_used", "disk_total", node.disk_total);
+    status["net"] =
+        json!({"rx_bytes_per_sec": figure(report, "net_rx"), "tx_bytes_per_sec": figure(report, "net_tx")});
+    status["uptime"] = figure(report, "uptime");
+    status
 }
 
 fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
@@ -311,27 +311,26 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
     let agents = app.agents();
     let agent = agents.get(&id);
     let report = agent.and_then(|agent| agent.metrics.as_deref());
-    Ok(json!({
-        "id": node.id,
-        "name": node.name,
-        "region": node.region(),
-        "online": agent.is_some(),
-        "hardware": {
-            "os": node.os,
-            "kernel": node.kernel,
-            "architecture": node.arch,
-            "virtualization": node.virt,
+    let mut output = node_status(&node, agent.is_some());
+    let mut memory = usage(report, "mem_used", "mem_total", node.mem_total);
+    memory["swap_used"] = figure(report, "swap_used");
+    memory["swap_total"] = json!(figure(report, "swap_total").as_i64().unwrap_or(node.swap_total));
+    let mut disk = usage(report, "disk_used", "disk_total", node.disk_total);
+    disk["read_bytes_per_sec"] = figure(report, "disk_read");
+    disk["write_bytes_per_sec"] = figure(report, "disk_write");
+    output["hardware"] = json!({
+            "os": &node.os, "kernel": &node.kernel,
+            "architecture": node.arch, "virtualization": node.virt,
             "cpu": {"model": node.cpu_name, "cores": node.cpu_cores, "usage_pct": figure(report, "cpu")},
-            "memory": {"used": figure(report, "mem_used"), "total": figure(report, "mem_total").as_i64().unwrap_or(node.mem_total), "swap_used": figure(report, "swap_used"), "swap_total": figure(report, "swap_total").as_i64().unwrap_or(node.swap_total)},
-            "disk": {"used": figure(report, "disk_used"), "total": figure(report, "disk_total").as_i64().unwrap_or(node.disk_total), "read_bytes_per_sec": figure(report, "disk_read"), "write_bytes_per_sec": figure(report, "disk_write")},
+            "memory": memory, "disk": disk,
             "filesystems": report.and_then(Report::disks),
             "gpus": report.and_then(Report::gpus),
             "smart": report.and_then(Report::smart),
             "pve": report.and_then(Report::pve),
             "zfs": report.and_then(Report::zfs),
             "ups": report.and_then(Report::ups),
-        },
-        "metrics": {
+    });
+    output["metrics"] = json!({
             "load": report.and_then(Report::load),
             "uptime": figure(report, "uptime"),
             "net_rx_bytes_per_sec": figure(report, "net_rx"),
@@ -340,55 +339,43 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
             "udp": figure(report, "udp"),
             "processes": figure(report, "procs"),
             "temperature_c": figure(report, "temp"),
-        },
-        "billing": {
-            "price": node.price,
-            "currency": node.currency,
-            "cycle": node.billing_cycle,
-            "expires_at": node.expires_at,
-            "traffic_limit_bytes": node.traffic_limit,
-            "traffic_reset_day": node.traffic_reset_day,
-        },
-    }))
+    });
+    output["billing"] = billing(&node);
+    Ok(output)
 }
 
-fn get_unlock_status(app: &App) -> Result<Value, String> {
-    let nodes = app.db.nodes().map_err(|_| "Node query failed".to_owned())?;
-    let agents = app.agents();
-    Ok(Value::Array(
-        nodes
-            .iter()
-            .map(|node| {
-                let unlocks = agents
-                    .get(&node.id)
-                    .and_then(|agent| agent.metrics.as_deref())
-                    .and_then(Report::unlocks)
-                    .unwrap_or(&[]);
-                json!({
-                    "node_id": node.id,
-                    "name": node.name,
-                    "region": node.region(),
-                    "ip_origin": ip_origin(node),
-                    "unlocks": unlocks,
-                })
-            })
-            .collect(),
-    ))
+fn billing(node: &Node) -> Value {
+    let Node { price, currency, billing_cycle, expires_at, traffic_limit, traffic_reset_day, .. } = node;
+    json!({
+        "price": price,
+        "currency": currency,
+        "cycle": billing_cycle,
+        "expires_at": expires_at,
+        "traffic_limit_bytes": traffic_limit,
+        "traffic_reset_day": traffic_reset_day,
+    })
+}
+
+fn unlocks(node: &Node, live: Option<&Agent>) -> Value {
+    let report = live.and_then(|agent| agent.metrics.as_deref());
+    let entries = report.and_then(Report::unlocks).unwrap_or_default();
+    json!({
+        "node_id": node.id,
+        "name": &node.name,
+        "region": node.region(),
+        "ip_origin": ip_origin(node),
+        "unlocks": entries,
+    })
 }
 
 fn ip_origin(node: &Node) -> Value {
     let country = node.region().to_ascii_uppercase();
     let rir_country = node.ip_rir_country.trim().to_ascii_uppercase();
-    let kind = if country == "CN" {
-        "domestic"
-    } else if country.len() == 2 && rir_country.len() == 2 {
-        if country == rir_country {
-            "native"
-        } else {
-            "non_native"
-        }
-    } else {
-        "unknown"
+    let kind = match (country.as_str(), rir_country.as_str()) {
+        ("CN", _) => "domestic",
+        (home, origin) if home.len() != 2 || origin.len() != 2 => "unknown",
+        (home, origin) if home == origin => "native",
+        _ => "non_native",
     };
     json!({"kind": kind, "region": country, "registration_country": rir_country})
 }
@@ -400,9 +387,11 @@ fn figure(report: Option<&Report>, name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request};
-    use axum::Router;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Request},
+        Router,
+    };
     use tower::ServiceExt;
 
     const TOKEN: &str = "mcp-test-token";
@@ -417,13 +406,18 @@ mod tests {
         Router::new().route("/mcp", axum::routing::post(handle)).with_state(app)
     }
 
-    async fn send(app: Shared, value: Value, token: Option<&str>) -> axum::response::Response {
-        let mut request =
-            Request::builder().method("POST").uri("/mcp").header(header::CONTENT_TYPE, "application/json");
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    fn post(mime: &str, token: Option<&str>) -> axum::http::request::Builder {
+        let builder = Request::builder().method("POST").uri("/mcp").header(header::CONTENT_TYPE, mime);
+        match token {
+            Some(value) => builder.header(header::AUTHORIZATION, format!("Bearer {value}")),
+            None => builder,
         }
-        router(app).oneshot(request.body(Body::from(value.to_string())).unwrap()).await.unwrap()
+    }
+
+    async fn send(app: Shared, value: Value, token: Option<&str>) -> Response {
+        let body = Body::from(value.to_string());
+        let request = post("application/json", token).body(body).unwrap();
+        router(app).oneshot(request).await.unwrap()
     }
 
     async fn json_body(response: axum::response::Response) -> Value {
@@ -435,19 +429,14 @@ mod tests {
         let response = send(app(false), json!({"jsonrpc":"2.0", "id":1, "method":"initialize"}), None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let malformed = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "text/plain")
-            .body(Body::from("not JSON"))
-            .unwrap();
+        let malformed = post("text/plain", None).body(Body::from("not JSON")).expect("valid test request");
         assert_eq!(router(app(false)).oneshot(malformed).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
     fn tool_rate_limit_bounds_a_minute_and_resets() {
         let start = Instant::now();
-        let mut window = (start, 0);
+        let mut window = WindowBudget::default();
         for _ in 0..MCP_REQUESTS_PER_MINUTE {
             assert!(admit_request(&mut window, start));
         }
@@ -480,38 +469,27 @@ mod tests {
 
         let request = json!({"jsonrpc":"2.0", "id":1, "method":"initialize"});
         let router = router(app(true));
-        let origin = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "application/json")
+        let origin = post("application/json", Some(TOKEN))
             .header(header::HOST, "rustprobe.example")
             .header(header::ORIGIN, "https://attacker.example")
-            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(Body::from(request.to_string()))
-            .unwrap();
+            .expect("valid test request");
         assert_eq!(router.clone().oneshot(origin).await.unwrap().status(), StatusCode::FORBIDDEN);
 
-        let missing_token_origin = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "application/json")
+        let missing_token_origin = post("application/json", None)
             .header(header::HOST, "rustprobe.example")
             .header(header::ORIGIN, "https://attacker.example")
             .body(Body::from(request.to_string()))
-            .unwrap();
+            .expect("valid test request");
         assert_eq!(
             router.clone().oneshot(missing_token_origin).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
 
-        let version = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "application/json")
+        let version = post("application/json", Some(TOKEN))
             .header("mcp-protocol-version", "2099-01-01")
-            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(Body::from(request.to_string()))
-            .unwrap();
+            .expect("valid test request");
         assert_eq!(router.oneshot(version).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 
@@ -548,25 +526,15 @@ mod tests {
     #[tokio::test]
     async fn enabled_endpoint_rejects_non_json_and_malformed_payloads() {
         let router = router(app(true));
-        let non_json = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "text/plain")
-            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
-            .body(Body::from("not JSON"))
-            .unwrap();
+        let non_json =
+            post("text/plain", Some(TOKEN)).body(Body::from("not JSON")).expect("valid test request");
         assert_eq!(
             router.clone().oneshot(non_json).await.unwrap().status(),
             StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
 
-        let malformed = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
-            .body(Body::from("not JSON"))
-            .unwrap();
+        let malformed =
+            post("application/json", Some(TOKEN)).body(Body::from("not JSON")).expect("valid test request");
         assert_eq!(router.oneshot(malformed).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 

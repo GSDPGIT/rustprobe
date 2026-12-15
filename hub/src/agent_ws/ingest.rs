@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use chrono::DateTime;
 use serde_json::{value::RawValue, Number};
 use tokio::sync::mpsc;
@@ -33,22 +32,25 @@ const CONFIG_DIRTY_SIGNAL: &str = "node_config_changed";
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy)]
+// Rates use monotonic elapsed time. Wall-clock slot boundaries must be
+// identical for probe results, ledger entries and minute history.
+#[derive(Clone, Copy, Debug)]
 struct Arrival {
     tick: Instant,
     at: DateTime<Utc>,
 }
 
 impl Arrival {
-    fn now() -> Self {
-        Self {
-            tick: Instant::now(),
-            at: Utc::now(),
-        }
+    fn sample(tick: Instant, at: DateTime<Utc>) -> Self {
+        Self { tick, at }
     }
 
-    fn minute_slot(&self) -> i64 {
-        self.at.timestamp().div_euclid(60)
+    fn minute(self) -> i64 {
+        Self::bucket(self.at.timestamp())
+    }
+
+    fn bucket(seconds: i64) -> i64 {
+        seconds.div_euclid(60)
     }
 }
 
@@ -162,7 +164,7 @@ impl MinuteState {
         let emit = match &mut self.cadence {
             Some(span) => {
                 span.gaps = span.gaps.saturating_add(1);
-                std::mem::replace(&mut span.latest, when).minute_slot() != when.minute_slot()
+                std::mem::replace(&mut span.latest, when).minute() != when.minute()
             }
             None => {
                 verify_contract(node, report);
@@ -173,7 +175,7 @@ impl MinuteState {
         self.rollup.fold(report);
         let rate = transfer.and_then(|point| point.rate(&mut self.anchor, emit));
         let row = emit.then(|| std::mem::take(&mut self.rollup).finish(
-            when.minute_slot() * 60, rate.unwrap_or_else(|| report.instantaneous_rates()),
+            when.minute() * 60, rate.unwrap_or_else(|| report.instantaneous_rates()),
         ));
         (first || emit).then(|| HistoryWrite { capacity: report.capacities(), row })
     }
@@ -194,7 +196,28 @@ pub struct Reading {
     next_reset: i64,
 }
 
+enum Booking {
+    Hold,
+    Write { flush_previous: bool, publish: bool },
+}
+
 impl Reading {
+    fn transition(&self, incoming: &Transfer<&str>) -> Booking {
+        let recorded = &self.transfer;
+        let restarted = incoming.epoch != recorded.epoch
+            || incoming.counters.0 < recorded.counters.0
+            || incoming.counters.1 < recorded.counters.1;
+        let crossed = incoming.arrival.minute() != recorded.arrival.minute();
+        let reset = incoming.arrival.at.timestamp() >= self.next_reset;
+        let flush_previous = !self.booked && (restarted || crossed || reset);
+        let publish = restarted || (crossed && self.booked);
+        if publish || flush_previous {
+            Booking::Write { flush_previous, publish }
+        } else {
+            Booking::Hold
+        }
+    }
+
     fn book(&self, app: &App, node: i64) -> Result<i64> {
         app.db.accumulate(node, self.transfer.ledger(), self.booted_at).map(|total| total.next_reset)
     }
@@ -231,7 +254,7 @@ struct ConnState {
     reports: Spacing,
     ssh: Spacing,
     deferred_hello: Option<Value>,
-    probe_budget: Option<(Instant, u32)>,
+    probe_budget: WindowBudget,
     warned_bad: bool,
     session_id: Option<u64>,
     acked_rev: String,
@@ -244,15 +267,6 @@ impl ConnState {
     fn take_due_hello(&mut self, tick: Instant) -> Option<Value> {
         self.deferred_hello.as_ref()?;
         self.hello.admit(tick, HELLO_MIN_GAP).then(|| self.deferred_hello.take()).flatten()
-    }
-
-    fn allow_probe(&mut self, tick: Instant) -> bool {
-        let (win_start, count) = self.probe_budget.get_or_insert((tick, 0));
-        if tick.saturating_duration_since(*win_start) >= PROBE_WINDOW {
-            (*win_start, *count) = (tick, 0);
-        }
-        *count = count.saturating_add(1);
-        *count <= PROBE_CAP
     }
 
     fn note_issue(&mut self, node_id: i64, msg: impl std::fmt::Display) {
@@ -337,10 +351,7 @@ pub async fn upgrade_agent<const ECHO_ONLY: bool>(
     }
 
     let token = token.to_owned();
-    upgrade
-        .read_buffer_size(crate::api::SOCKET_BUFFER)
-        .max_message_size(crate::api::MAX_FRAME)
-        .on_upgrade(move |ws| async move {
+    bounded_socket(upgrade).on_upgrade(move |ws| async move {
             observe(&app);
             let peer = Peer { id: node_id, address: address.to_string(), trusted_peer };
             if let Err(err) = peer.serve(app, &token, ws).await {
@@ -483,7 +494,7 @@ impl Peer {
                 },
                 msg = ws.recv() => {
                     let Some(frame) = msg.transpose()? else { break Ok(()) };
-                    let stamp = Arrival::now();
+                    let stamp = Arrival::sample(Instant::now(), Utc::now());
                     last_activity = stamp.tick;
                     if matches!(frame, Message::Close(_)) {
                         break Ok(());
@@ -532,7 +543,7 @@ impl Inbound<'_> {
         if state
             .buffered_pings
             .first()
-            .is_some_and(|&(_, ts, _)| ts.div_euclid(60) != arrival.minute_slot())
+            .is_some_and(|&(_, ts, _)| Arrival::bucket(ts) != arrival.minute())
         {
             if let Err(err) = run_blocking(|| state.flush_pings(app, node_id)) {
                 state.note_issue(node_id, format_args!("filing probe results failed: {err:#}"));
@@ -540,31 +551,18 @@ impl Inbound<'_> {
         }
 
         let parse_val = || serde_json::from_str::<Value>(params);
-
         match method {
-            "hello" if !state.hello.admit(arrival.tick, HELLO_MIN_GAP) => {
-                debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
-                state.deferred_hello = Some(parse_val()?);
+            "hello" => return self.hello(state, conn_ip, params),
+            "report" => self.report(state, params)?,
+            "ping.result" | "ping" => {
+                if state.probe_budget.admit(arrival.tick, PROBE_WINDOW, PROBE_CAP) {
+                    self.ping(parse_val()?, state)?;
+                } else {
+                    state.note_issue(node_id, format_args!(
+                        "more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"
+                    ));
+                }
             }
-            "hello" => {
-                state.deferred_hello = None;
-                let facts = parse_val()?;
-                return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
-            }
-            "report" if !state.reports.admit(arrival.tick, REPORT_MIN_GAP) => {
-                state.sticky.remember(params);
-                debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
-            }
-            "report" => {
-                ingest_report(app, node_id, state.sticky.decode(params)?, arrival)?;
-            }
-            "ping.result" | "ping" if !state.allow_probe(arrival.tick) => {
-                state.note_issue(
-                    node_id,
-                    format_args!("more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"),
-                );
-            }
-            "ping.result" | "ping" => self.ping(parse_val()?, state)?,
             "ssh_event" => {
                 if !state.ssh.admit(arrival.tick, Duration::from_millis(500)) {
                     return Ok(None);
@@ -618,6 +616,31 @@ impl Inbound<'_> {
             other => debug!("node {node_id} sent unknown method {other:?}"),
         }
         Ok(None)
+    }
+
+    fn hello(&self, state: &mut ConnState, address: &str, body: &str) -> Result<Option<String>> {
+        let node = self.node_id;
+        if state.hello.admit(self.arrival.tick, HELLO_MIN_GAP) {
+            state.deferred_hello = None;
+            let facts = serde_json::from_str(body)?;
+            run_blocking(|| persist_facts(self.app, node, address, &facts))
+        } else {
+            debug!("node {node}: a hello within {HELLO_MIN_GAP:?} of the last was held");
+            state.deferred_hello = Some(serde_json::from_str(body)?);
+            Ok(None)
+        }
+    }
+
+    fn report(&self, state: &mut ConnState, body: &str) -> Result<()> {
+        let node = self.node_id;
+        if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP) {
+            let sample = state.sticky.decode(body)?;
+            ingest_report(self.app, node, sample, self.arrival)
+        } else {
+            state.sticky.remember(body);
+            debug!("node {node}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
+            Ok(())
+        }
     }
 
     fn ping(&self, params: Value, state: &mut ConnState) -> Result<()> {
@@ -697,24 +720,18 @@ fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: O
         let mut held = lock_readings(app);
         match held.get_mut(&node_id) {
             None => (None, true, i64::MAX),
-            Some(last) => {
-                let prev = &last.transfer;
-                let restart = sample.epoch != prev.epoch
-                    || sample.counters.0 < prev.counters.0
-                    || sample.counters.1 < prev.counters.1;
-                let crossed = sample.arrival.minute_slot() != prev.arrival.minute_slot();
-                let due = sample.arrival.at.timestamp() >= last.next_reset;
-                let flush = !last.booked && (restart || crossed || due);
-                let book = restart || (crossed && last.booked);
-                if !flush && !book {
+            Some(last) => match last.transition(sample) {
+                Booking::Hold => {
                     last.transfer.counters = sample.counters;
                     last.transfer.arrival = sample.arrival;
                     last.booted_at = booted_at;
                     last.booked = false;
                     return Ok(());
                 }
-                (flush.then(|| last.clone()), book, last.next_reset)
-            }
+                Booking::Write { flush_previous, publish } => {
+                    (flush_previous.then(|| last.clone()), publish, last.next_reset)
+                }
+            },
         }
     };
 
@@ -1082,10 +1099,10 @@ mod tests {
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         let origin = *EPOCH.get_or_init(Instant::now);
         let wall = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
-        Arrival {
-            tick: origin + Duration::from_millis(ms),
-            at: (wall + chrono::Duration::milliseconds(ms as i64)).with_timezone(&Utc),
-        }
+        Arrival::sample(
+            origin + Duration::from_millis(ms),
+            (wall + chrono::Duration::milliseconds(ms as i64)).with_timezone(&Utc),
+        )
     }
 
     fn arrival_sec(secs: u64) -> Arrival {

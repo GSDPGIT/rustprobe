@@ -334,10 +334,8 @@ fn operator_mute(
     }
 }
 
-fn selection(mut ids: Vec<i64>) -> Option<Vec<i64>> {
-    ids.sort_unstable();
-    ids.dedup();
-    (!ids.is_empty()).then_some(ids)
+fn selection(ids: Vec<i64>) -> Option<Vec<i64>> {
+    (!ids.is_empty()).then(|| db::sorted_selection(ids))
 }
 
 enum PatchReply {
@@ -347,6 +345,14 @@ enum PatchReply {
 }
 
 impl PatchReply {
+    fn changed(self, result: anyhow::Result<bool>, success: impl FnOnce(Self) -> Response) -> Response {
+        match result {
+            Ok(true) => success(self),
+            Ok(false) => self.missing(),
+            Err(error) => fail(error),
+        }
+    }
+
     fn missing(self) -> Response {
         match self {
             Self::Single => no_such_node(),
@@ -372,16 +378,12 @@ fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchRepl
     if let Some(msg) = patch_error(&mut patch) {
         return bad(msg);
     }
-    match app.db.update_nodes(ids, &patch) {
-        Ok(true) => {
-            if patch.watch_targets.is_some() || patch.probe_extra.is_some() {
-                agent_ws::push_node_config(app, ids);
-            }
-            format.saved(app, ids.len())
+    format.changed(app.db.update_nodes(ids, &patch), |reply| {
+        if patch.watch_targets.is_some() || patch.probe_extra.is_some() {
+            agent_ws::push_node_config(app, ids);
         }
-        Ok(false) => format.missing(),
-        Err(err) => fail(err),
-    }
+        reply.saved(app, ids.len())
+    })
 }
 
 /// Both batch routes use the same sorted, nonempty selection. Parsing a
@@ -504,14 +506,15 @@ fn batch_actions_only_apply_requested_columns() {
 }
 
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
-    let deleted = app.db_task(move |db| db.delete_nodes(&ids).map(|count| (ids, count))).await;
-    match deleted {
-        Ok((ids, affected)) => {
-            app.fleet.discard(&ids);
-            PatchReply::Affected.saved(&app, affected)
-        }
-        Err(err) => fail(err),
-    }
+    let changes = app.db_task(move |db| {
+        let count = db.delete_nodes(&ids)?;
+        Ok((ids, count))
+    }).await;
+    let applied = changes.map(|(ids, count)| {
+        app.fleet.discard(&ids);
+        count
+    });
+    applied.map_or_else(fail, |count| PatchReply::Affected.saved(&app, count))
 }
 
 async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
@@ -582,13 +585,10 @@ pub async fn batch_nodes_as(
                 return bad("请选择 1 到 256 个探测任务");
             };
             let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await;
-            match changes {
-                Ok(affected) => {
-                    agent_ws::push_ping_tasks(&app, None);
-                    PatchReply::Affected.saved(&app, affected)
-                }
-                Err(err) => fail(err),
-            }
+            changes.map_or_else(fail, |count| {
+                agent_ws::push_ping_tasks(&app, None);
+                PatchReply::Affected.saved(&app, count)
+            })
         }
         "reprobe" => batch_reprobe_nodes(app, ids).await,
         _ => match fields.patch(&action) {
@@ -623,11 +623,7 @@ pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 }
 
 pub(super) fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -> Response) -> Response {
-    match result {
-        Ok(true) => success(),
-        Ok(false) => no_such_node(),
-        Err(err) => fail(err),
-    }
+    PatchReply::Single.changed(result, |_| success())
 }
 
 pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -640,15 +636,11 @@ pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 }
 
 pub async fn node_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    match app.db.node(id) {
-        Ok(Some(node)) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "token": node.token })),
-        )
-            .into_response(),
-        Ok(None) => no_such_node(),
-        Err(err) => fail(err),
-    }
+    let result = app.db.node(id).map(|node| node.map(|row| row.token));
+    result.map_or_else(fail, |token| token.map_or_else(no_such_node, |secret| {
+        let private = [(header::CACHE_CONTROL, "no-store")];
+        (private, Json(json!({ "token": secret }))).into_response()
+    }))
 }
 
 pub async fn patch_traffic(

@@ -199,9 +199,7 @@ impl Db {
         Ok(changed > 0)
     }
 
-    pub fn delete_domain_watch(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM domain_watch WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_domain_watch, domain_watch);
 
     pub fn push_checks(&self, reveal_token: bool) -> Result<Vec<PushCheckRow>> {
         read_rows(&self.reader(), PushCheckRow::ORDERED, [], |row| {
@@ -367,9 +365,7 @@ impl Db {
         Ok(expired)
     }
 
-    pub fn delete_push_check(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM push_check WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_push_check, push_check);
 
     pub fn ddns_rules(&self) -> Result<Vec<DdnsRuleRow>> {
         read_rows(&self.reader(), DdnsRuleRow::ORDERED, [], |row| DdnsRuleRow::decode(row, &self.keyring))
@@ -410,9 +406,7 @@ impl Db {
         )
     }
 
-    pub fn delete_ddns_rule(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM ddns_rule WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_ddns_rule, ddns_rule);
 }
 
 #[cfg(test)]

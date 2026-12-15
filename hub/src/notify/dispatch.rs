@@ -2,13 +2,14 @@
 //! and test / log retry HTTP endpoints.
 
 use crate::api::endpoint::*;
-use std::net::IpAddr;
+use std::{
+    net::IpAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use crate::db::db_blocking;
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
-
 use axum::body::Bytes;
-use chrono::TimeZone;
+use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, warn};
@@ -95,10 +96,9 @@ pub(super) fn site_title(app: &App) -> String {
 }
 
 pub(super) fn format_clock(ts: i64, zone: Zone) -> String {
-    Utc.timestamp_opt(ts, 0)
-        .single()
-        .map(|dt| zone.local(dt).format("%m-%d %H:%M %:z").to_string())
-        .unwrap_or_default()
+    DateTime::from_timestamp(ts, 0).map_or_else(String::new, |utc| {
+        zone.local(utc).format("%m-%d %H:%M %:z").to_string()
+    })
 }
 
 impl Note {
@@ -107,14 +107,17 @@ impl Note {
         if self.title.starts_with("🟢") { GREEN } else { event(self.event).palette }
     }
 
+    pub(super) fn compose(event: &'static str, title: impl Into<String>, message: String) -> Self {
+        Self { event, title: title.into(), message, ..Self::default() }
+    }
+
+    pub(super) fn at(mut self, timestamp: i64) -> Self {
+        self.time = timestamp;
+        self
+    }
+
     pub(super) fn test(message: String) -> Self {
-        Self {
-            event: "test",
-            title: "✅ 测试通知".into(),
-            message,
-            time: Utc::now().timestamp(),
-            ..Self::default()
-        }
+        Self::compose("test", "✅ 测试通知", message).at(Utc::now().timestamp())
     }
 }
 
@@ -314,9 +317,9 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
     }
 }
 
-pub fn send(app: &App, mut note: Note) {
-    note.time = Utc::now().timestamp();
-    if let Err(mpsc::error::TrySendError::Full(dropped)) = app.notes.try_send(note) {
+pub fn send(app: &App, note: Note) {
+    let queued = app.notes.try_send(note.at(Utc::now().timestamp()));
+    if let Err(mpsc::error::TrySendError::Full(dropped)) = queued {
         warn!("notification queue is full; dropped {:?}", dropped.title);
     }
 }
@@ -352,18 +355,12 @@ pub fn emit(
     title: String,
     message: String,
 ) {
-    let groups = match group.trim() {
-        "" => Vec::new(),
-        name => vec![name.to_owned()],
-    };
-    let note = Note {
-        event,
-        node: node.to_owned(),
-        groups,
-        title,
-        message,
-        ..Default::default()
-    };
+    let mut note = Note::compose(event, title, message);
+    note.node = node.to_owned();
+    let group = group.trim();
+    if !group.is_empty() {
+        note.groups.push(group.to_owned());
+    }
     send(app, note);
 }
 
@@ -558,14 +555,8 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         Ok(None) => return answer(StatusCode::NOT_FOUND, "告警记录不存在"),
         Err(err) => return fail(err),
     };
-    let note = Note {
-        event: event(&row.event).name,
-        node: row.node_name,
-        groups: Vec::new(),
-        title: row.title,
-        message: row.message,
-        time: Utc::now().timestamp(),
-    };
+    let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(Utc::now().timestamp());
+    note.node = row.node_name;
     let targets: Vec<Target> = if row.channel_id > 0 {
         match db_blocking(|| app.db.notify_channel(row.channel_id)) {
             Ok(Some(ch)) => build_target(&app, &ch).into_iter().collect(),

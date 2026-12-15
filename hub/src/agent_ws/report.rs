@@ -1,9 +1,9 @@
 //! Typed agent telemetry payload definitions, sanitization deserializers,
 //! sticky field recovery, and minute-level aggregation.
 
+use crate::api::endpoint::{Deserialize, Serialize, Value};
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use serde_json::{Number, Value};
+use serde_json::Number;
 use crate::tsdb::MetricSample;
 pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
@@ -12,19 +12,7 @@ pub(super) const IFACE_MAX_BYTES: usize = 1024;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OpsIdentity { pub node: String, pub deployment: String }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-#[serde(default)]
-pub struct OpsReply { pub req_id: String, pub ok: bool, pub error: String, pub status: String, pub data: Value }
-
-// Unlike the optional extensions below, a disk always requires all fields.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct DiskMount {
-    pub fs: String,
-    pub mount: String,
-    pub total: u64,
-    pub used: u64,
-}
-
+// A disk requires all four fields. Other extension payloads may be sparse.
 macro_rules! extensions {
     (
         $($(#[$extra:meta])* $kind:ident {
@@ -33,7 +21,6 @@ macro_rules! extensions {
     ) => {
         $(
             #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-            #[serde(default)]
             $(#[$extra])*
             pub struct $kind {
                 $(
@@ -47,6 +34,24 @@ macro_rules! extensions {
 }
 
 extensions! {
+    #[serde(default)]
+    OpsReply {
+        req_id: String,
+        ok: bool,
+        error: String,
+        status: String,
+        data: Value,
+    }
+
+    #[derive(Eq)]
+    DiskMount {
+        fs: String,
+        mount: String,
+        total: u64,
+        used: u64,
+    }
+
+    #[serde(default)]
     ContainerInfo {
         cpu: f64 = "de_nonneg_f64",
         image: String,
@@ -56,6 +61,7 @@ extensions! {
         status: String,
     }
 
+    #[serde(default)]
     GpuInfo {
         mem_total: u64,
         mem_used: u64,
@@ -65,6 +71,7 @@ extensions! {
         util: f64 = "de_nonneg_f64",
     }
 
+    #[serde(default)]
     SmartInfo {
         device: String,
         health: String,
@@ -76,6 +83,7 @@ extensions! {
         wear_pct: Option<u8>,
     }
 
+    #[serde(default)]
     PveGuest {
         cpu: f64 = "de_nonneg_f64",
         kind: String,
@@ -86,6 +94,7 @@ extensions! {
         vmid: u32,
     }
 
+    #[serde(default)]
     PveInfo {
         #[serde(deserialize_with = "de_guests", skip_serializing_if = "Vec::is_empty")]
         guests: Vec<PveGuest>,
@@ -95,6 +104,7 @@ extensions! {
         qemu_total: u32,
     }
 
+    #[serde(default)]
     UpsInfo {
         charge_pct: f64 = "de_nonneg_f64",
         load_pct: f64 = "de_nonneg_f64",
@@ -106,6 +116,7 @@ extensions! {
     }
 
     #[derive(Eq)]
+    #[serde(default)]
     ZfsPool {
         alloc: u64,
         errors: u64,
@@ -126,29 +137,23 @@ fn de_opt_wear<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::
     Ok(Option::<u64>::deserialize(d)?.map(|v| v.min(100) as u8))
 }
 
-fn de_present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
+fn de_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
-fn de_iface<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::String(s) if s.len() <= IFACE_MAX_BYTES => Some(s),
+fn bounded_label<'de, D: serde::Deserializer<'de>>(input: D, limit: usize) -> Result<Option<String>, D::Error> {
+    Value::deserialize(input).map(|raw| match raw {
+        Value::String(label) if label.len() <= limit => Some(label),
         _ => None,
     })
 }
 
+fn de_iface<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    bounded_label(d, IFACE_MAX_BYTES)
+}
+
 fn de_ssh_ip<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::String(s) if !s.is_empty() && s.len() <= 96 => {
-            let cleaned = crate::db::reported_text(&s, 64);
-            (!cleaned.is_empty()).then_some(cleaned)
-        }
-        _ => None,
-    })
+    Ok(bounded_label(d, 96)?.map(|ip| crate::db::reported_text(&ip, 64)).filter(|ip| !ip.is_empty()))
 }
 
 fn de_ssh_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -337,6 +342,16 @@ impl Report {
             .filter(|s| !s.is_empty())
     }
 
+    pub(super) fn capacities(&self) -> [Option<i64>; 3] {
+        [&self.mem_total, &self.swap_total, &self.disk_total]
+            .map(|value| value.as_ref().and_then(Number::as_i64))
+    }
+
+    pub(super) fn instantaneous_rates(&self) -> (i64, i64) {
+        let current = |n: &Option<Number>| n.as_ref().and_then(Number::as_i64).unwrap_or_default();
+        (current(&self.net_rx), current(&self.net_tx))
+    }
+
     pub(super) fn check_numbers(&self) -> Result<()> {
         let valid = |n: &Number| n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0);
         for (key, value) in self.numeric_entries() {
@@ -458,16 +473,4 @@ macro_rules! minute_fields {
 minute_fields! {
     float: cpu, cpu_steal, temp;
     rounded: mem_used, swap_used, disk_used, tcp, udp, procs, disk_read, disk_write
-}
-
-impl Report {
-    pub(super) fn capacities(&self) -> [Option<i64>; 3] {
-        [&self.mem_total, &self.swap_total, &self.disk_total]
-            .map(|value| value.as_ref().and_then(Number::as_i64))
-    }
-
-    pub(super) fn instantaneous_rates(&self) -> (i64, i64) {
-        let current = |n: &Option<Number>| n.as_ref().and_then(Number::as_i64).unwrap_or_default();
-        (current(&self.net_rx), current(&self.net_tx))
-    }
 }

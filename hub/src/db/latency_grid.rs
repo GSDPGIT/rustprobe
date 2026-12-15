@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::models::{weighted_median, weighted_percentile};
 use super::telemetry::rolled_watermark;
 use super::probes::{detail_start, LAST_SAMPLE};
-use super::{DETAIL_DAYS, MAX_RETENTION_DAYS};
+use super::{models::HistoryTier, MAX_RETENTION_DAYS};
 
 #[derive(Default)]
 struct Distribution {
@@ -169,7 +169,7 @@ impl Db {
                 let id: i64 = host.get(0)?;
                 let mut distributions = BTreeMap::<i64, Distribution>::new();
                 let mut boundary = start;
-                if hours > DETAIL_DAYS * 24 {
+                if HistoryTier::for_hours(hours) == HistoryTier::Rollup {
                     let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
                     boundary = detail_start(start, rolled_until, last);
                 }

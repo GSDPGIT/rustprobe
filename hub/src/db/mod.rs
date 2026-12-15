@@ -43,6 +43,17 @@ macro_rules! sealed_resource {
     (@bind $field:ident) => { ", ?" };
 }
 
+// Only for resources whose deletion needs a single statement and no
+// additional publication (sessions, passkeys and nodes use domain writes).
+macro_rules! delete_by_id {
+    ($method:ident, $table:ident) => {
+        pub fn $method(&self, id: i64) -> Result<bool> {
+            let sql = concat!("DELETE FROM ", stringify!($table), " WHERE id = ?1");
+            self.change_one(sql, [id])
+        }
+    };
+}
+
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 pub(crate) use integrations::Heartbeat;
@@ -56,7 +67,7 @@ mod sql {
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
     pub(super) use serde_json::{json, Value};
 
-    pub(super) use super::{apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
+    pub(super) use super::{verified_lookup, apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
 }
 
 use std::{
@@ -72,7 +83,7 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
-pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, FleetTotals, GitOpsPushCheck, StatusPageRow, Transfer};
+pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, StatusPageRow, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -83,14 +94,11 @@ pub use models::{
 /// Maximum duration agent report writes stay buffered in the open batch transaction.
 pub const BATCH: Duration = Duration::from_secs(1);
 
-/// High-resolution minute history retention ceiling in days.
-pub const DETAIL_DAYS: i64 = 7;
-
-/// Upper bound on total history retention in days.
+/// Days in each storage tier. The UI validates against the same maximum.
 pub const MAX_RETENTION_DAYS: i64 = 365;
-
-/// Default retention window when unconfigured.
 pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 30;
+pub(crate) const DETAIL_DAYS: i64 = 7;
+const DETAIL_SECONDS: i64 = DETAIL_DAYS * 86_400;
 
 /// Setting key storing the hourly rollup watermark timestamp.
 pub(crate) const ROLLED: &str = "history_rolled";
@@ -225,9 +233,7 @@ pub(crate) fn open_read_only(file: &str) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let reader = Connection::open_with_flags(file, flags)?;
     reader.busy_timeout(BUSY_LIMIT)?;
-    reader.execute_batch("PRAGMA temp_store = MEMORY;
-                          PRAGMA mmap_size = 67108864;
-                          PRAGMA cache_size = -4096;")?;
+    reader.execute_batch(schema::CONNECTION_PRAGMAS)?;
     Ok(reader)
 }
 
@@ -302,12 +308,29 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
 // A failed explicit COMMIT and a statement-triggered rollback both invalidate
 // pending readings. Only the holder of the journal reference can report it.
 struct ReportJournal {
+    writer: Mutex<Connection>,
     lost: AtomicBool,
     generation: AtomicU64,
     errors: Recurring,
 }
 
 impl ReportJournal {
+    fn attach(connection: Connection) -> Self {
+        Self {
+            writer: Mutex::new(connection),
+            lost: AtomicBool::default(),
+            generation: AtomicU64::default(),
+            errors: Recurring::new("committing the reports' writes"),
+        }
+    }
+
+    fn settled<'a>(&self, guard: MutexGuard<'a, Connection>) -> MutexGuard<'a, Connection> {
+        if !guard.is_autocommit() {
+            let _ = self.commit(&guard);
+        }
+        guard
+    }
+
     fn invalidate(&self) {
         self.lost.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -323,35 +346,37 @@ impl ReportJournal {
         Ok(())
     }
 
-    fn settle(&self, writer: &Connection) {
-        if !writer.is_autocommit() {
-            let _ = self.commit(writer);
+    fn begin(&self) -> Result<Batch<'_>> {
+        let writer = lock(&self.writer);
+        if writer.is_autocommit() {
+            writer.execute_batch("BEGIN IMMEDIATE")?;
         }
+        Ok(Batch { writer, pending: Some(self) })
     }
 }
 
 pub(crate) struct Batch<'a> {
-    conn: MutexGuard<'a, Connection>,
+    writer: MutexGuard<'a, Connection>,
     pending: Option<&'a ReportJournal>,
 }
 
 impl Batch<'_> {
     // Consume the rollback guard before trying to publish an alert.
     fn commit(mut self) -> Result<()> {
-        self.pending.take().expect("active report batch").commit(&self.conn)
+        self.pending.take().expect("active report batch").commit(&self.writer)
     }
 }
 
 impl std::ops::Deref for Batch<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.conn
+        &self.writer
     }
 }
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if let Some(journal) = self.pending.filter(|_| self.conn.is_autocommit()) {
+        if let Some(journal) = self.pending.filter(|_| self.writer.is_autocommit()) {
             journal.invalidate();
         }
     }
@@ -368,7 +393,6 @@ pub(crate) struct PasswordChange<'a> {
 /// Drop all readers before closing the writer and folding its WAL.
 pub struct Db {
     pool: Option<ReadPool>,
-    conn: Mutex<Connection>,
     keyring: Keyring,
     settings: RwLock<HashMap<String, String>>,
     has_passkeys: AtomicBool,
@@ -393,6 +417,23 @@ fn apply_sql(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Res
 // telemetry). Keep that decision explicit even for single-statement reads.
 fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<T> {
     Ok(conn.prepare_cached(sql)?.query_row(args, |row| row.get(0))?)
+}
+
+// A unique indexed digest is only a candidate: compare the entire stored
+// value before exposing its row to the caller. Columns 0 and 1 are id/hash.
+fn verified_lookup<T>(
+    db: &Connection,
+    query: &'static str,
+    digest: &str,
+    project: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    let row = read_optional(db, query, [digest], |row| {
+        let hash: String = row.get(1)?;
+        Ok((hash, project(row)?))
+    })?;
+    Ok(row.and_then(|(hash, data)| {
+        crate::auth::constant_eq(hash.as_bytes(), digest.as_bytes()).then_some(data)
+    }))
 }
 
 fn truncate_wal(conn: &Connection) {
@@ -465,46 +506,26 @@ impl Db {
 
 impl Db {
     pub fn open(path: &str) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        let version = schema_version(&conn)?;
-        anyhow::ensure!(version <= schema::SCHEMA_VERSION, "数据库版本 {version} 高于此 Hub 支持的 {}", schema::SCHEMA_VERSION);
-        let keyring = schema::prepare_credentials(&conn, version, |db| {
-            let keyring = Keyring::load_or_create(path, || {
-                schema::visit_encrypted_credentials(db, |_, _| anyhow::bail!("数据库已有加密凭据，请提供原数据库 .key 或 RUSTPROBE_SECRET_KEY"))
-            })?;
-            schema::check_encrypted_credentials(db, &keyring)?;
-            Ok(keyring)
-        })?;
-
-        let is_fresh = scalar(&conn, "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table')", [])?;
-        schema::initialize(&conn)?;
-        restrict_db_files(path);
-        schema::migrate(&conn, if is_fresh { schema::SCHEMA_VERSION } else { version }, &keyring)?;
-
-        for table in schema::ID_TABLES {
-            schema::preserve_ids(&conn, table, None)?;
-        }
-
+        let (conn, keyring) = schema::connect(path)?;
         let pool = ReadPool::open(&conn)?;
         let CachedState { settings, has_passkeys } = load_caches(&conn, &keyring)?;
         Ok(Self {
             pool,
-            conn: conn.into(),
             keyring,
             settings: settings.into(),
             has_passkeys: has_passkeys.into(),
-            reports: ReportJournal {
-                lost: AtomicBool::default(),
-                generation: AtomicU64::default(),
-                errors: Recurring::new("committing the reports' writes"),
-            },
+            reports: ReportJournal::attach(conn),
         })
     }
 
+    fn change_one(&self, sql: &'static str, args: impl rusqlite::Params) -> Result<bool> {
+        let db = self.conn();
+        let mut statement = db.prepare_cached(sql)?;
+        Ok(statement.execute(args)? != 0)
+    }
+
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
-        let guard = lock(&self.conn);
-        self.reports.settle(&guard);
-        guard
+        self.reports.settled(self.current())
     }
 
     // Writer still held: never publish rolled-back settings or allow an
@@ -578,13 +599,13 @@ impl Db {
     }
 
     fn snapshot<T>(&self, read: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut reader = self.reader();
-        let view = reader.transaction()?;
+        let mut snapshot = self.reader();
+        let view = snapshot.transaction()?;
         read(&view)
     }
 
     pub(crate) fn current(&self) -> MutexGuard<'_, Connection> {
-        lock(&self.conn)
+        lock(&self.reports.writer)
     }
 
     pub(crate) fn auth_reader(&self) -> MutexGuard<'_, Connection> {
@@ -592,11 +613,7 @@ impl Db {
     }
 
     pub(crate) fn batched(&self) -> Result<Batch<'_>> {
-        let guard = lock(&self.conn);
-        if guard.is_autocommit() {
-            guard.execute_batch("BEGIN IMMEDIATE")?;
-        }
-        Ok(Batch { conn: guard, pending: Some(&self.reports) })
+        self.reports.begin()
     }
 
     pub fn commit_batch(&self) {
@@ -623,20 +640,21 @@ impl Db {
     }
 
     fn flush_if_idle(&self) {
-        if let Ok(writer) = self.conn.try_lock() {
-            self.reports.settle(&writer);
-        }
+        drop(self.try_settled_writer());
+    }
+
+    fn try_settled_writer(&self) -> Option<MutexGuard<'_, Connection>> {
+        self.reports.writer.try_lock().ok().map(|writer| self.reports.settled(writer))
     }
 
     fn checkpoint_readers<'a>(&self, pool: &'a ReadPool) -> Option<MutexGuard<'a, Connection>> {
         // Never wait for a reader while holding the writer. Use the first
         // reader for the caller and only park the others during the checkpoint.
-        drop(self.conn.try_lock().ok()?);
+        drop(self.reports.writer.try_lock().ok()?);
         let (head, rest) = pool.slots.split_first()?;
         let first = lock(head);
         let _parked: Vec<_> = rest.iter().map(lock).collect();
-        if let Ok(writer) = self.conn.try_lock() {
-            self.reports.settle(&writer);
+        if let Some(writer) = self.try_settled_writer() {
             let _ = writer.busy_timeout(Duration::ZERO);
             truncate_wal(&writer);
             let _ = writer.busy_timeout(BUSY_LIMIT);
@@ -668,10 +686,8 @@ impl Db {
     }
 
     pub(crate) fn retention_from(settings: &HashMap<String, String>) -> i64 {
-        settings.get("retention_days")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_RETENTION_DAYS)
-            .clamp(1, MAX_RETENTION_DAYS)
+        let days = settings.get("retention_days").and_then(|raw| raw.parse().ok());
+        i64::clamp(days.unwrap_or(DEFAULT_RETENTION_DAYS), 1, MAX_RETENTION_DAYS)
     }
 
     // Only project owned configuration here; never take a DB connection

@@ -170,9 +170,7 @@ impl Db {
         Ok(changed > 0)
     }
 
-    pub fn delete_incident(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM incident WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_incident, incident);
 
     pub fn status_subscribers(&self, page_slug: Option<&str>) -> Result<Vec<StatusSubscriberRow>> {
         let conn = self.reader();
@@ -272,9 +270,7 @@ impl Db {
         self.commit_issued(tx, "status_subscriber", id)
     }
 
-    pub fn delete_status_subscriber(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM status_subscriber WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_status_subscriber, status_subscriber);
 
     pub fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
         let sql = "SELECT id, scope, endpoint, p256dh, auth, created_at
@@ -471,9 +467,7 @@ impl Db {
         })
     }
 
-    pub fn delete_webpush_sub(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_webpush_sub, webpush_subscription);
 }
 
 #[cfg(test)]

@@ -31,9 +31,7 @@ impl Db {
         }
     }
 
-    pub fn delete_notify_channel(&self, id: i64) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM notify_channel WHERE id = ?1", [id])? > 0)
-    }
+    delete_by_id!(delete_notify_channel, notify_channel);
 
     pub fn insert_alert_log(&self, entry: &AlertLogInput<'_>) -> Result<i64> {
         let conn = self.conn();

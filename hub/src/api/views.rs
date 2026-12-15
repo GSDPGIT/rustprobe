@@ -45,13 +45,12 @@ impl ViewCache {
 
 #[derive(Default)]
 struct Summary<T> {
-    latest: RwLock<TimedMap<T>>,
+    latest: RwLock<Option<SummaryRows<T>>>,
     rebuild: Mutex<()>,
 }
 
-#[derive(Default)]
-struct TimedMap<T> {
-    at: i64,
+struct SummaryRows<T> {
+    sampled: i64,
     values: Arc<HashMap<i64, T>>,
 }
 
@@ -390,20 +389,22 @@ impl Serialize for NodeView<'_> {
 // Resolve each family once. The preview for one family ignores only its own
 // pin: a valid choice for the other family still suppresses private fallbacks.
 fn node_addresses<'a>(node: &'a Node) -> (Vec<Address<'a>>, &'a str, &'a str) {
-    let exits = [node.ip.as_str(), node.ip_other.as_str()];
-    let public = |raw: &str, v6: bool| {
-        raw.parse::<IpAddr>()
-            .is_ok_and(|addr| addr.is_ipv6() == v6 && agent_ws::public(addr))
+    let exits = [&node.ip, &node.ip_other].map(String::as_str);
+    let family = |raw: &str| {
+        raw.parse::<IpAddr>().ok().filter(|&ip| agent_ws::public(ip)).map(|ip| ip.is_ipv6())
     };
+    // Only resolve the exit candidates when an interface is private.
+    let fallback = std::cell::OnceCell::new();
     let candidate = |address: &'a str, source: &'static str| {
         (!address.is_empty()).then_some(Address { address, source })
     };
     let automatic = |iface: &'a str, v6| {
-        if iface.is_empty() || public(iface, v6) {
-            candidate(iface, "interface")
-        } else {
-            exits.into_iter().find(|ip| public(ip, v6)).map(|address| Address { address, source: "exit" })
+        if iface.is_empty() || family(iface) == Some(v6) {
+            return candidate(iface, "interface");
         }
+        let available = fallback.get_or_init(|| exits.map(family));
+        let index = available.iter().position(|&kind| kind == Some(v6))?;
+        candidate(exits[index], "exit")
     };
     let auto4 = automatic(node.ipv4.as_str(), false);
     let auto6 = automatic(node.ipv6.as_str(), true);
@@ -527,8 +528,9 @@ pub(super) fn export_fleet(app: &App, now: DateTime<Utc>, selected: &[Node], sho
 impl<T> Summary<T> {
     fn get(&self, now: i64, ttl: i64, load: impl FnOnce() -> HashMap<i64, T>) -> Arc<HashMap<i64, T>> {
         let lookup = || {
-            let entry = self.latest.read().ok()?;
-            (entry.at != 0 && (0..ttl).contains(&(now - entry.at))).then(|| entry.values.clone())
+            let cached = self.latest.read().ok()?;
+            let rows = cached.as_ref()?;
+            (rows.sampled != 0 && (0..ttl).contains(&(now - rows.sampled))).then(|| rows.values.clone())
         };
         if let Some(hit) = lookup() {
             return hit;
@@ -539,14 +541,14 @@ impl<T> Summary<T> {
         }
         let values = Arc::new(load());
         if let Ok(mut slot) = self.latest.write() {
-            *slot = TimedMap { at: now, values: values.clone() };
+            *slot = Some(SummaryRows { sampled: now, values: values.clone() });
         }
         values
     }
 
     fn expire(&self) {
         if let Ok(mut entry) = self.latest.write() {
-            entry.at = 0;
+            *entry = None;
         }
     }
 }
@@ -629,12 +631,7 @@ pub(crate) fn invalidate_snapshot(app: &App) {
 }
 
 pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
-    let mut parts: Vec<String> = meta
-        .allowed_groups
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut parts: Vec<_> = meta.groups().map(str::to_ascii_lowercase).collect();
     parts.sort_unstable();
     parts.dedup();
     parts.join(",")
@@ -724,6 +721,26 @@ pub(crate) fn live_gzip_for(app: &App, full: bool) -> Bytes {
     ensure_fresh_frame(app, full, true, |f| f.gzip.clone().unwrap_or_default())
 }
 
+// Keep the site's public configuration and the viewer-specific fields in
+// one typed envelope. Borrow the identity and the site until serialization.
+#[derive(Serialize)]
+struct PanelInfo<'a> {
+    authed: bool,
+    role: &'a str,
+    username: &'a str,
+    allowed_groups: Vec<String>,
+    github: bool,
+    github_enabled: bool,
+    totp_enabled: bool,
+    passkey_enabled: bool,
+    oidc_enabled: bool,
+    oidc_name: String,
+    site_name: String,
+    public_page: bool,
+    history_days: i64,
+    site: &'a str,
+}
+
 pub async fn me((State(app), headers): SiteRequest) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
     let authed_now = viewer.is_some();
@@ -731,23 +748,25 @@ pub async fn me((State(app), headers): SiteRequest) -> Response {
         Some(ViewerUser(meta)) => (meta.role.as_str(), meta.username.as_str(), meta.allowed_groups_list()),
         None => ("", "", Vec::new()),
     };
-    let github = crate::auth::github_enabled(&app);
-    let payload = Json(json!({
-        "authed": authed_now,
-        "role": role,
-        "username": username,
-        "allowed_groups": allowed_groups,
-        "github": github,
-        "github_enabled": github,
-        "totp_enabled": crate::auth::totp_enabled(&app),
-        "passkey_enabled": app.db.has_passkeys(),
-        "oidc_enabled": crate::auth::oidc_enabled(&app),
-        "oidc_name": crate::auth::oidc_name(&app),
-        "site_name": app.db.get("site_name").unwrap_or_else(|| "RustProbe".to_owned()),
-        "public_page": app.public_page(),
-        "history_days": app.db.retention_days(),
-        "site": app.site,
-    }));
+    use crate::auth;
+    let github = auth::github_enabled(&app);
+    let site_name = app.db.get("site_name").unwrap_or_else(|| "RustProbe".to_owned());
+    let payload = Json(PanelInfo {
+        authed: authed_now,
+        role,
+        username,
+        allowed_groups,
+        github,
+        github_enabled: github,
+        totp_enabled: auth::totp_enabled(&app),
+        passkey_enabled: app.db.has_passkeys(),
+        oidc_enabled: auth::oidc_enabled(&app),
+        oidc_name: auth::oidc_name(&app),
+        site_name,
+        public_page: app.public_page(),
+        history_days: app.db.retention_days(),
+        site: &app.site,
+    });
     if authed_now { payload.into_response() } else { with_public_cors(payload) }
 }
 
@@ -966,13 +985,9 @@ async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
         return None;
     }
     const MAX_BODY: usize = 64 * 1024;
-    let resp = app
-        .http
-        .get("https://open.er-api.com/v6/latest/USD")
-        .timeout(std::time::Duration::from_secs(4))
-        .send()
-        .await
-        .ok()?;
+    let endpoint = "https://open.er-api.com/v6/latest/USD";
+    let request = app.http.get(endpoint).timeout(std::time::Duration::from_secs(4));
+    let resp = request.send().await.ok()?;
     let advertised = resp.content_length().unwrap_or_default();
     (resp.status().is_success() && advertised <= MAX_BODY as u64).then_some(())?;
     let parsed: Value = crate::egress::bounded_json(resp, MAX_BODY, "FX response too large").await.ok()?;

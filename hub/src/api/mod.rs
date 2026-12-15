@@ -23,7 +23,8 @@ pub use integrations::{
     badge_node, badge_summary, create_api_key, delete_api_key, exec_batch_ops, exec_node_ops,
     fleet_overview, list_api_keys, ops_identity, prometheus_metrics, widget_overview,
 };
-pub use live_ws::{live_ws, MAX_FRAME, SOCKET_BUFFER};
+pub use endpoint::MAX_FRAME;
+pub use live_ws::live_ws;
 pub(crate) use nodes::{left_of, patch_error, REGISTER_LIMIT};
 pub use nodes::{
     agent_register, batch_nodes_as, close_register, create_node, delete_node, node_token,

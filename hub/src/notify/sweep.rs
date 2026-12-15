@@ -230,7 +230,8 @@ fn pack_note<'a>(
     use std::fmt::Write;
     let mut rows = entries.into_iter().peekable();
     let (name, group, message) = rows.next()?;
-    let mut note = Note { event, node: name.into(), message, ..Default::default() };
+    let mut note = Note::compose(event, String::new(), message);
+    note.node = name.into();
     if !group.is_empty() {
         note.groups.push(group.to_owned());
     }
@@ -282,36 +283,40 @@ fn due_within(node: &Node, hub: &Zone, utc: DateTime<Utc>, days: i64) -> Option<
     (0..=days).contains(&left).then_some((end, left))
 }
 
-fn scheduled_note(
-    app: &App,
-    utc: DateTime<Utc>,
-    key: &str,
-    hour: u32,
-    weekly: bool,
-    build: impl FnOnce(&Zone) -> Result<Option<Note>>,
-) -> Result<Option<Note>> {
-    let zone = app.db.hub_zone();
-    let local = zone.local(utc);
-    let day = local.date_naive().to_string();
-    let due = local.hour() >= hour && (!weekly || local.weekday() == chrono::Weekday::Mon);
-    if due && app.db.get(key).as_ref() != Some(&day) && has_any_channel(app) {
-        let result = build(&zone)?;
-        // An empty expiry list counts as a completed run, a failed read does not.
-        app.db.set(key, &day)?;
-        Ok(result)
-    } else {
-        Ok(None)
+enum Digest {
+    Expiry(i64),
+    Fleet { hour: u32, weekly: bool },
+}
+
+impl Digest {
+    fn collect(self, hub: &App, utc: DateTime<Utc>) -> Result<Option<Note>> {
+        let (key, hour, weekly) = match self {
+            Self::Expiry(0) => return Ok(None),
+            Self::Expiry(_) => ("notify_expiry_sent", 9, false),
+            Self::Fleet { hour, weekly } => (DIGEST_SENT, hour, weekly),
+        };
+        let zone = hub.db.hub_zone();
+        let local = zone.local(utc);
+        if local.hour() < hour || (weekly && local.weekday() != chrono::Weekday::Mon) {
+            return Ok(None);
+        }
+        let day = local.date_naive().to_string();
+        if hub.db.get(key).as_ref() == Some(&day) || !has_any_channel(hub) {
+            return Ok(None);
+        }
+        let summary = match self {
+            Self::Expiry(days) => upcoming_note(hub, utc, &zone, days)?,
+            Self::Fleet { .. } => Some(build_fleet_digest(hub, utc)?),
+        };
+        // Empty reminder lists count as completed runs, failed reads do not.
+        hub.db.set(key, &day)?;
+        Ok(summary)
     }
 }
 
-pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
-    let utc = now.with_timezone(&Utc);
-    match app.db.read_settings(AlertPolicy::notify_expiry) {
-        0 => Ok(None),
-        days => scheduled_note(app, utc, "notify_expiry_sent", 9, false, |zone| {
-            upcoming_note(app, utc, zone, days)
-        }),
-    }
+pub fn expiry_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+    let days = hub.db.read_settings(AlertPolicy::notify_expiry);
+    Digest::Expiry(days).collect(hub, timestamp.with_timezone(&Utc))
 }
 
 fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
@@ -380,28 +385,22 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
         false => format!("{gib:.2} GiB"),
     };
 
-    Ok(Note {
-        event: "digest",
-        title: "📊 舰队运行与成本简报".into(),
-        message: format!(
-            "节点概览：共 {total} 台（在线 {online} · 离线 {offline}）\n{sla_row}\n本期累计流量：{flow}\n{cost_row}\n14 天内到期：{soon} 台"
-        ),
-        time: utc.timestamp(),
-        ..Default::default()
-    })
+    let message = format!(
+        "节点概览：共 {total} 台（在线 {online} · 离线 {offline}）\n{sla_row}\n本期累计流量：{flow}\n{cost_row}\n14 天内到期：{soon} 台"
+    );
+    Ok(Note::compose("digest", "📊 舰队运行与成本简报", message).at(utc.timestamp()))
 }
 
-pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
-    let utc = now.with_timezone(&Utc);
-    match app.db.get("digest_schedule").as_deref() {
-        Some(schedule @ ("daily" | "weekly")) => {
-            let hour = app.db.read_settings(AlertPolicy::digest_hour) as u32;
-            scheduled_note(app, utc, DIGEST_SENT, hour, schedule == "weekly", |_| {
-                build_fleet_digest(app, utc).map(Some)
-            })
-        }
-        _ => Ok(None),
-    }
+pub fn fleet_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+    let schedule = hub.db.read_settings(|settings| {
+        let weekly = match settings.get("digest_schedule")?.as_str() {
+            "weekly" => true,
+            "daily" => false,
+            _ => return None,
+        };
+        Some(Digest::Fleet { weekly, hour: AlertPolicy::digest_hour(settings) as u32 })
+    });
+    schedule.map_or(Ok(None), |digest| digest.collect(hub, timestamp.with_timezone(&Utc)))
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
@@ -454,16 +453,19 @@ pub async fn watch(app: Shared) {
 }
 
 fn format_span(secs: i64) -> String {
-    let mins = secs.max(0) / 60;
-    match (mins / 1_440, (mins / 60) % 24, mins % 60) {
-        (0, 0, m) => format!("{m} 分钟"),
-        (0, h, m) => format!("{h} 小时 {m} 分钟"),
-        (d, h, _) => format!("{d} 天 {h} 小时"),
+    let minutes = secs.max(0) / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    match (days, hours) {
+        (0, 0) => format!("{minutes} 分钟"),
+        (0, _) => format!("{hours} 小时 {} 分钟", minutes % 60),
+        _ => format!("{days} 天 {} 小时", hours % 24),
     }
 }
 
 fn format_gb(bytes: i64, base: u32) -> String {
-    format!("{:.2} GB", bytes as f64 / f64::from(base).powi(3))
+    let units = bytes as f64 / f64::from(base).powi(3);
+    format!("{units:.2} GB")
 }
 
 fn container_unhealthy(c: &ContainerInfo) -> bool {

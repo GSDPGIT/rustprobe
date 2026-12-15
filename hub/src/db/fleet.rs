@@ -223,7 +223,7 @@ macro_rules! node_writes {
     ($($op:ident ($($arg:ident: $ty:ty),*) => $set:literal $(if $guard:literal)?;)+) => {
         $(pub fn $op(&self, id: i64, $($arg: $ty),*) -> Result<()> {
             let sql = concat!("UPDATE node SET ", $set, " WHERE id = ?1", $(" AND ", $guard)?);
-            self.write_node(sql, (id, $($arg,)*)).map(drop)
+            self.change_one(sql, (id, $($arg,)*)).map(drop)
         })+
     };
 }
@@ -503,13 +503,8 @@ impl Db {
         Self::store_order(tx, "node", &kept)
     }
 
-    fn write_node(&self, sql: &'static str, values: impl rusqlite::Params) -> Result<bool> {
-        let affected = self.conn().prepare_cached(sql)?.execute(values)?;
-        Ok(affected != 0)
-    }
-
     pub fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
-        self.write_node(
+        self.change_one(
             "UPDATE node SET rbl_hits = ?2, rbl_checked_at = ?3 WHERE id = ?1",
             (id, rbl_hits, checked_at),
         )
@@ -573,17 +568,14 @@ impl Db {
     }
 
     pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
-        if token.is_empty() {
-            return Ok(None);
+        let statement = "SELECT id, token_hash FROM node WHERE token_hash = ?1";
+        match token {
+            "" => Ok(None),
+            _ => {
+                let digest = sha256_hex(token);
+                verified_lookup(&self.conn(), statement, &digest, |row| row.get(0))
+            }
         }
-        let want = sha256_hex(token);
-        let sql = "SELECT id, token_hash FROM node WHERE token_hash = ?1";
-        let found: Option<(i64, String)> = read_optional(&self.conn(), sql, [&want], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-        Ok(found
-            .filter(|(_, stored)| crate::auth::constant_eq(stored.as_bytes(), want.as_bytes()))
-            .map(|(id, _)| id))
     }
 
     pub fn save_facts(&self, id: i64, facts: &Value, ip: &str, source: &str) -> Result<bool> {
@@ -614,7 +606,7 @@ impl Db {
 
     pub fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
         let sql = "UPDATE node SET ip_rir_country = ?2, country_ip = ?3 WHERE id = ?1";
-        self.write_node(sql, (id, cc, source))
+        self.change_one(sql, (id, cc, source))
     }
 
     // Always obtain the zone before the writer lock, but anchor the period

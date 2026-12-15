@@ -59,6 +59,13 @@ pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     Ok(())
 }
 
+// Poll immediately, then skip missed slots instead of replaying work.
+pub(crate) fn polling_clock(period: Duration) -> time::Interval {
+    let mut clock = time::interval(period);
+    clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    clock
+}
+
 fn start_jobs(hub: &Shared, inbox: tokio::sync::mpsc::Receiver<notify::Note>) {
     use tokio::spawn;
 

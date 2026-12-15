@@ -67,8 +67,8 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         Err(response) => return response,
     };
 
-    let now = Utc::now();
-    let now_ts = now.timestamp();
+    let sampled = Utc::now();
+    let now_ts = sampled.timestamp();
     let incidents = match app.db.public_incidents(Some(&page.slug), now_ts) {
         Ok(rows) => rows,
         Err(err) => return with_public_cors(fail(err)),
@@ -77,49 +77,21 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         Ok(nodes) => nodes,
         Err(err) => return with_public_cors(fail(err)),
     };
-    let fleet = export_fleet(&app, now, &selected, page.show_hardware);
-    let matrix = if page.show_matrix && !selected.is_empty() {
-        let selected_ids: HashSet<_> = selected.iter().map(|node| node.id).collect();
-        if let Ok(_permit) = HISTORY_GATE.try_acquire() {
-            let hub = app.clone();
-            tokio::task::spawn_blocking(move || {
-                hub.db.latency_matrix_filtered(24, false, now_ts, Some(&selected_ids))
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        }
-    } else {
-        Value::Null
+    let fleet = export_fleet(&app, sampled, &selected, page.show_hardware);
+    // Do not retain the full DB rows across a potentially slow matrix query.
+    let selected_ids = (page.show_matrix && !selected.is_empty())
+        .then(|| selected.iter().map(|node| node.id).collect::<HashSet<_>>());
+    drop(selected);
+    let matrix = match selected_ids {
+        Some(ids) => page_matrix(&app, now_ts, ids).await,
+        None => Value::Null,
     };
-
-    let domain_watches: Vec<Value> = app
-        .db
-        .domain_watches()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| {
-            json!({
-                "id": w.id,
-                "name": w.name,
-                "domain": w.domain,
-                "port": w.port,
-                "cert_days": w.cert_days,
-                "domain_days": w.domain_days,
-                "chain_ok": w.chain_ok,
-                "dns_ok": w.dns_ok,
-                "ok": w.healthy(),
-                "last_check_at": w.last_check_at,
-            })
-        })
-        .collect();
+    let watches = app.db.domain_watches().unwrap_or_default();
+    let domain_watches = watches.into_iter().map(DomainStatus::from).collect();
 
     #[derive(Serialize)]
     struct PublicStatus {
-        domain_watches: Vec<Value>,
+        domain_watches: Vec<DomainStatus>,
         fleet_sla_30d: Option<f64>,
         incidents: Vec<IncidentRow>,
         matrix: Value,
@@ -144,6 +116,36 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
             "show_matrix": page.show_matrix,
         }),
     }))
+}
+
+async fn page_matrix(hub: &Shared, at: i64, ids: HashSet<i64>) -> Value {
+    let Ok(_permit) = HISTORY_GATE.try_acquire() else { return Value::Null };
+    let read = hub.db_task(move |db| db.latency_matrix_filtered(24, false, at, Some(&ids)));
+    read.await.unwrap_or(Value::Null)
+}
+
+#[derive(Serialize)]
+struct DomainStatus {
+    cert_days: Option<i64>,
+    chain_ok: Option<bool>,
+    dns_ok: Option<bool>,
+    domain: String,
+    domain_days: Option<i64>,
+    id: i64,
+    last_check_at: i64,
+    name: String,
+    ok: bool,
+    port: u16,
+}
+
+impl From<crate::db::DomainWatchRow> for DomainStatus {
+    fn from(row: crate::db::DomainWatchRow) -> Self {
+        let ok = row.healthy();
+        let crate::db::DomainWatchRow {
+            cert_days, chain_ok, dns_ok, domain, domain_days, id, last_check_at, name, port, ..
+        } = row;
+        Self { cert_days, chain_ok, dns_ok, domain, domain_days, id, last_check_at, name, ok, port }
+    }
 }
 
 pub async fn status_page_by_host((State(app), headers): SiteRequest) -> Response {

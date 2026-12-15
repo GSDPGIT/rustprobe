@@ -4,10 +4,10 @@ use super::sql::*;
 use std::collections::{HashMap, HashSet};
 use serde_json::Map;
 
-use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
+use super::models::{CertificateCheck, HistoryTier, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::{history_nodes, rolled_watermark};
-use super::{let_waiters_in, DETAIL_DAYS, PING_HOURS, PING_ROWS};
+use super::{let_waiters_in, DETAIL_SECONDS, PING_HOURS, PING_ROWS};
 
 #[derive(Default)]
 pub(super) struct ProbeSample {
@@ -161,9 +161,9 @@ impl History {
             output: (0..=count).map(|_| Vec::new()).collect(),
             time: None,
         };
-        let Span { since, step, hourly } = span;
+        let Span { since, step, tier } = span;
         let mut start = since;
-        if hourly {
+        if tier == HistoryTier::Rollup {
             let mark = rolled_watermark(view)?.unwrap_or(i64::MIN);
             let latest = scalar(view, LAST_SAMPLE, [node])?;
             start = detail_start(since, mark, latest);
@@ -226,7 +226,7 @@ impl History {
 pub(super) const LAST_SAMPLE: &str = "SELECT MAX(ts) FROM ping_record WHERE node_id = ?1";
 
 pub(super) fn detail_start(start: i64, rolled: i64, newest: Option<i64>) -> i64 {
-    let retained = newest.unwrap_or(0).saturating_sub(DETAIL_DAYS * 86_400);
+    let retained = newest.unwrap_or(0).saturating_sub(DETAIL_SECONDS);
     start.max(rolled).max(retained)
 }
 

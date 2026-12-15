@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, NaiveTime};
 use tracing::warn;
 
-use super::models::{NodeSla, Span};
+use super::models::{HistoryTier, NodeSla, Span};
 use super::schema::{put_setting, setting};
 use super::probes::{ProbeSample, ProbeTally};
 use super::{halted, let_waiters_in, DETAIL_DAYS, LATE, ROLLED};
@@ -321,9 +321,9 @@ fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
 impl Db {
     pub fn metrics(&self, node_id: i64, span: Span) -> Result<Vec<Value>> {
         self.snapshot(|conn| {
-            if span.hourly {
+            if span.tier == HistoryTier::Rollup {
                 let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
-                let args = [node_id, span.since, span.step, mark, DETAIL_DAYS * 86_400];
+                let args = [node_id, span.since, span.step, mark, super::DETAIL_SECONDS];
                 return read_rows(conn, HOURLY_CHART, args, map_chart_row);
             }
 

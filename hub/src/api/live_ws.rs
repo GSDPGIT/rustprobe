@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::Utf8Bytes;
 use serde::ser::SerializeMap;
 use serde_json::value::RawValue;
 
@@ -21,9 +21,6 @@ use super::{
 };
 use crate::auth::current_session;
 use crate::db::{self, SessionMeta};
-
-pub const SOCKET_BUFFER: usize = 4 * 1024;
-pub const MAX_FRAME: usize = 64 * 1024;
 
 const PUBLIC_LIMIT: usize = 1_000;
 const AUTH_LIMIT: usize = 128;
@@ -84,14 +81,31 @@ fn acquire_stream_slot(user_id: Option<i64>) -> Result<StreamPermit, ()> {
     Ok(StreamPermit { _permit: permit, user_id })
 }
 
-fn resolve_stream_session(app: &App, headers: &HeaderMap) -> Option<Option<String>> {
-    let session = current_session(headers)
-        .filter(|_| !is_foreign_origin(headers))
-        .filter(|hash| app.db.session_valid(hash));
-    if session.is_some() || app.public_page() {
-        Some(session)
-    } else {
-        None
+// Validate before taking any connection slots. Public readers never
+// count against a signed-in user's allowance, even with a stale cookie.
+struct Subscription {
+    session: Option<String>,
+    gzip: bool,
+    incremental: bool,
+    _slot: StreamPermit,
+}
+
+impl Stream {
+    fn subscribe(self, app: &App, headers: &HeaderMap) -> Result<Subscription, Response> {
+        let credential = current_session(headers).filter(|_| !is_foreign_origin(headers));
+        let active = credential.filter(|hash| app.db.session_valid(hash));
+        let denied = || answer(StatusCode::UNAUTHORIZED, "需要登录后查看");
+        let account = match &active {
+            Some(hash) => Some(app.db.session_meta(hash).ok_or_else(denied)?.user_id),
+            None if app.public_page() => None,
+            None => return Err(with_public_cors(denied())),
+        };
+        let slot = acquire_stream_slot(account).map_err(|_| {
+            with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "同时在线的访客太多，请稍后再试"))
+        })?;
+        let incremental = self.delta.as_deref()
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+        Ok(Subscription { session: active, gzip: self.gzip.is_some(), incremental, _slot: slot })
     }
 }
 
@@ -108,34 +122,13 @@ pub async fn live_ws(
     Query(query): Query<Stream>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Some(session) = resolve_stream_session(&app, &headers) else {
-        return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
+    let subscription = match query.subscribe(&app, &headers) {
+        Ok(stream) => stream,
+        Err(rejection) => return rejection,
     };
-    let user_id = match session.as_deref() {
-        Some(hash) => match app.db.session_meta(hash) {
-            Some(meta) => Some(meta.user_id),
-            None => return answer(StatusCode::UNAUTHORIZED, "需要登录后查看"),
-        },
-        None => None,
-    };
-    let Ok(slot) = acquire_stream_slot(user_id) else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "同时在线的访客太多，请稍后再试"));
-    };
-    let is_public = session.is_none();
-    let want_gzip = query.gzip.is_some();
-    let want_delta = query
-        .delta
-        .as_deref()
-        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-
-    let resp = upgrade
-        .read_buffer_size(SOCKET_BUFFER)
-        .max_message_size(MAX_FRAME)
-        .on_upgrade(move |socket| async move {
-            let _hold = slot;
-            run_stream(app, socket, session, want_gzip, want_delta).await;
-        });
-    if is_public { with_public_cors(resp) } else { resp }
+    let anonymous = subscription.session.is_none();
+    let response = bounded_socket(upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
+    if anonymous { with_public_cors(response) } else { response }
 }
 
 // The per-Hub clock is lazy: a headless instance never allocates a channel.
@@ -631,13 +624,8 @@ fn switching_audience_starts_a_fresh_filtered_snapshot() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_stream(
-    app: Shared,
-    mut socket: WebSocket,
-    session: Option<String>,
-    gzip: bool,
-    incremental: bool,
-) {
+async fn run_stream(app: Shared, mut socket: WebSocket, subscription: Subscription) {
+    let Subscription { session, gzip, incremental, _slot } = subscription;
     let mut ticks = subscribe_ticks(&app);
     let mut cursor = incremental.then(StreamCursor::default);
     while let Some(audience) = resolve_audience(&app, session.as_deref()) {

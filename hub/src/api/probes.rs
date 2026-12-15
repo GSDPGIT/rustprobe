@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use super::reply;
 use super::guard::{bad, no_such_node, Admin, ViewerUser};
-use super::live_ws::MAX_FRAME;
+use super::MAX_FRAME;
 use super::nodes::{node_change, trim, Order, MAX_NAME_CHARS};
 use super::views::invalidate_snapshot;
 use crate::agent_ws;
