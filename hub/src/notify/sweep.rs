@@ -334,17 +334,6 @@ fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Res
     Ok(pack_note("expiry", "⏳", "即将到期", rows))
 }
 
-fn monthly_equivalent(price: f64, cycle: &str) -> f64 {
-    match cycle.trim().to_ascii_lowercase().as_str() {
-        "quarterly" => price / 3.0,
-        "semiannually" | "semi-annual" | "half-yearly" => price / 6.0,
-        "annually" | "yearly" => price / 12.0,
-        "biennially" => price / 24.0,
-        "triennially" => price / 36.0,
-        _ => price,
-    }
-}
-
 pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> {
     let nodes = app.db.watch_nodes()?;
     let traffic = app.db.all_traffic();
@@ -382,7 +371,7 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
             } else {
                 n.currency.trim().to_ascii_uppercase()
             };
-            *by_currency.entry(code).or_insert(0.0) += monthly_equivalent(n.price, &n.billing_cycle);
+            *by_currency.entry(code).or_insert(0.0) += crate::runtime::monthly_equivalent(n.price, &n.billing_cycle);
         }
     }
     let cost_row = if by_currency.is_empty() {

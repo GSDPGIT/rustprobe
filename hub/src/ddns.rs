@@ -81,7 +81,7 @@ pub fn observe_peer(app: &App, id: i64, ip: IpAddr) -> bool {
     if !is_public_ip(ip) {
         return false;
     }
-    let mut peers = app.ddns_peers.lock().unwrap_or_else(|e| e.into_inner());
+    let mut peers = crate::db::lock(&app.fleet.peers);
     let peer = peers.entry(id).or_insert(ObservedPeer { v4: None, v6: None });
     let now = std::time::Instant::now();
     match ip {
@@ -101,7 +101,7 @@ fn remember_peer<T: Copy + Eq>(
 }
 
 fn dns_addresses(app: &App, node: &Node) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
-    let peers = app.ddns_peers.lock().unwrap_or_else(|e| e.into_inner());
+    let peers = crate::db::lock(&app.fleet.peers);
     let peer = peers.get(&node.id);
     let ipv4 = if node.ipv4_pin.trim().is_empty() {
         peer.and_then(|p| p.v4).filter(|(_, at)| at.elapsed() < PEER_TTL).map(|(ip, _)| ip)
@@ -606,7 +606,7 @@ pub async fn reconcile(app: Shared) {
         tick.tick().await;
         {
             let now = Instant::now();
-            app.ddns_peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, peer| {
+            crate::db::lock(&app.fleet.peers).retain(|_, peer| {
                 peer.v4.is_some_and(|(_, at)| now.duration_since(at) < PEER_TTL)
                     || peer.v6.is_some_and(|(_, at)| now.duration_since(at) < PEER_TTL)
             });

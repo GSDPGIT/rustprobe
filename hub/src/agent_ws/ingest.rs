@@ -355,7 +355,7 @@ fn unregister_session(app: &App, node_id: i64, sid: u64) -> Option<Agent> {
 
 fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mut ConnState) {
     if let Some(sid) = state.session_id {
-        crate::db::lock(&app.ops_waiters).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
+        crate::db::lock(&app.fleet.replies).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
     }
     if dropped.is_none() && !app.agents().contains_key(&node_id) {
         return;
@@ -570,7 +570,7 @@ fn handle_frame(
             if !reply.req_id.is_empty() && reply.req_id.len() <= 64 {
                 if let Some(sid) = state.session_id {
                     if let Some(waiter) =
-                        crate::db::lock(&app.ops_waiters).remove(&(node_id, sid, reply.req_id.clone()))
+                        crate::db::lock(&app.fleet.replies).remove(&(node_id, sid, reply.req_id.clone()))
                     {
                         let _ = waiter.send(reply);
                     }
@@ -649,7 +649,7 @@ fn verify_contract(node_id: i64, rep: &Report) {
 }
 
 fn lock_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
-    let mut map = crate::db::lock(&app.readings);
+    let mut map = crate::db::lock(&app.fleet.pending);
     if app.db.batch_lost() {
         for r in map.values_mut() {
             r.booked = false;
@@ -1047,7 +1047,7 @@ mod tests {
     fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
         let id = add_node(app);
         let (tx, rx) = mpsc::channel(4);
-        app.agents.write().unwrap().insert(id, Agent::new(1, tx));
+        app.agents_mut().insert(id, Agent::new(1, tx));
         (id, rx)
     }
 
@@ -1134,23 +1134,23 @@ mod tests {
 
         assert!(register_session(&app, id, &tok, mpsc::channel(1).0, mpsc::channel(1).0).is_some());
         app.db.reset_token(id, &crate::auth::random_token()).unwrap();
-        app.agents.write().unwrap().remove(&id);
+        app.agents_mut().remove(&id);
         assert!(register_session(&app, id, &tok, mpsc::channel(1).0, mpsc::channel(1).0).is_none());
 
         // Stale release must never evict newer session
         let (t1, _) = mpsc::channel(1);
         let (t2, _) = mpsc::channel(1);
-        app.agents.write().unwrap().insert(id, Agent::new(1, t1));
-        app.agents.write().unwrap().insert(id, Agent::new(2, t2));
+        app.agents_mut().insert(id, Agent::new(1, t1));
+        app.agents_mut().insert(id, Agent::new(2, t2));
         assert!(unregister_session(&app, id, 1).is_none());
-        assert!(app.agents.read().unwrap().contains_key(&id));
+        assert!(app.agents().contains_key(&id));
     }
 
     #[test]
     fn reports_validation_counters_and_contract_coverage() {
         let (app, id, _rx, mut st) = connected();
         feed(&app, id, &mut st, 0, &mk_report("b1", 1_000, 500)).unwrap();
-        let snap = app.agents.read().unwrap()[&id].metrics_json();
+        let snap = app.agents()[&id].metrics_json();
         for bad in [
             json!({"load": null}),
             json!({"load": [1, "x", 3]}),
@@ -1160,7 +1160,7 @@ mod tests {
             assert!(Report::parse(&bad.to_string())
                 .and_then(|r| ingest_report(&app, id, r, arrival_sec(15)))
                 .is_err());
-            assert_eq!(app.agents.read().unwrap()[&id].metrics_json(), snap);
+            assert_eq!(app.agents()[&id].metrics_json(), snap);
         }
 
         // Counter saturation & ignoring missing epoch/counters
@@ -1350,7 +1350,7 @@ mod tests {
         send(1_000, json!({
             "cpu": 3.0, "iface": "x".repeat(IFACE_MAX_BYTES + 5), "net_rx_total": 30, "net_tx_total": 30
         })).unwrap();
-        let live = app.agents.read().unwrap()[&id].metrics_json();
+        let live = app.agents()[&id].metrics_json();
         assert_eq!(live["disk_total"], 6000);
         assert_eq!(live["iface"], "eth0");
         assert_eq!(live["boot_id"], "b1");
@@ -1407,7 +1407,7 @@ mod tests {
         let cbor = crate::cbor_wire::encode(&extended);
         let decoded = crate::cbor_wire::decode_to_json_string(&cbor).unwrap();
         feed(&app, id, &mut st, 10, &decoded).unwrap();
-        let m = app.agents.read().unwrap()[&id].metrics_json();
+        let m = app.agents()[&id].metrics_json();
         assert_eq!(m["disks"].as_array().unwrap().len(), MAX_DISKS);
         assert_eq!(m["containers"].as_array().unwrap().len(), MAX_CONTAINERS);
         assert_eq!(m["gpus"].as_array().unwrap().len(), MAX_GPUS);
@@ -1419,12 +1419,12 @@ mod tests {
         // Ops command & node config
         let (tx, _rx2) = mpsc::channel(2);
         let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
-        app.agents.write().unwrap().insert(id, Agent::with_cmd(5, tx, cmd_tx));
+        app.agents_mut().insert(id, Agent::with_cmd(5, tx, cmd_tx));
         st.session_id = Some(5);
         push_node_config(&app, &[id]);
         assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);
         let (wtx, mut wrx) = tokio::sync::oneshot::channel();
-        app.ops_waiters.lock().unwrap().insert((id, 5, "r1".into()), wtx);
+        app.fleet.replies.lock().unwrap().insert((id, 5, "r1".into()), wtx);
         assert!(send_ops_exec(&app, id, 5, "p", "s", "k"));
         assert!(cmd_rx.try_recv().unwrap().contains("ops_exec"));
         feed(

@@ -26,6 +26,7 @@ pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
 // running Hub. An invalidation never forces a rebuild in another instance.
 #[derive(Default)]
 pub struct ViewCache {
+    pub(super) pulse: super::live_ws::Pulse,
     generation: AtomicU64,
     frames: RwLock<[Frame; 2]>,
     pub(super) scoped: RwLock<HashMap<String, Frame>>,
@@ -932,7 +933,7 @@ impl crate::FxRatesCache {
         if persist {
             let _ = app.db.set("fx_rates_json", &data.to_string());
         }
-        *db::lock(&app.fx_rates) = self;
+        *db::lock(&app.cache.rates) = self;
         with_public_cors(Json(data))
     }
 }
@@ -961,13 +962,13 @@ pub async fn fx_rates((State(app), headers): SiteRequest) -> Response {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
     let cached = || {
-        let cache = db::lock(&app.fx_rates);
+        let cache = db::lock(&app.cache.rates);
         cache.recent(Utc::now().timestamp()).then(|| with_public_cors(Json(cache.payload())))
     };
     if let Some(response) = cached() {
         return response;
     }
-    let _singleflight = app.fx_fetch_lock.lock().await;
+    let _singleflight = app.cache.refreshing.lock().await;
     if let Some(response) = cached() {
         return response;
     }

@@ -4,7 +4,7 @@ use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
     io::Write,
-    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -139,33 +139,50 @@ pub async fn live_ws(
     if is_public { with_public_cors(resp) } else { resp }
 }
 
-fn subscribe_ticks(app: &Shared) -> tokio::sync::watch::Receiver<u64> {
-    let ticks = app.live_tick.subscribe();
-    if claim_clock(app) {
-        tokio::spawn(drive_clock(app.clone()));
-    }
-    ticks
+// The per-Hub clock is lazy: a headless instance never allocates a channel.
+// A subscriber must join before competing for ownership of the clock.
+#[derive(Default)]
+pub(super) struct Pulse {
+    ticks: OnceLock<tokio::sync::watch::Sender<u64>>,
+    running: AtomicBool,
 }
 
-fn claim_clock(hub: &App) -> bool {
-    hub.live_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+impl Pulse {
+    fn ticks(&self) -> &tokio::sync::watch::Sender<u64> {
+        self.ticks.get_or_init(|| tokio::sync::watch::channel(0).0)
+    }
+
+    fn claim(&self) -> bool {
+        self.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+fn subscribe_ticks(app: &Shared) -> tokio::sync::watch::Receiver<u64> {
+    let pulse = &app.views.pulse;
+    let receiver = pulse.ticks().subscribe();
+    if pulse.claim() {
+        tokio::spawn(drive_clock(app.clone()));
+    }
+    receiver
 }
 
 async fn drive_clock(hub: Shared) {
     let mut clock = tokio::time::interval(Duration::from_secs(2));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     clock.tick().await;
-    let idle = || hub.live_tick.receiver_count() == 0;
+    let pulse = &hub.views.pulse;
+    let ticks = pulse.ticks();
+    let idle = || ticks.receiver_count() == 0;
     loop {
         clock.tick().await;
         if idle() {
             // A concurrent subscriber either claimed a new clock or saw ours.
-            hub.live_running.store(false, Ordering::Release);
-            if idle() || !claim_clock(&hub) {
+            pulse.running.store(false, Ordering::Release);
+            if idle() || !pulse.claim() {
                 return;
             }
         }
-        hub.live_tick.send_modify(|seq| *seq = seq.wrapping_add(1));
+        ticks.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 }
 

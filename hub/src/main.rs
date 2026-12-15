@@ -23,8 +23,8 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
-    path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, Mutex, RwLock},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -37,7 +37,7 @@ use agent_ws::Agent;
 use db::Db;
 
 pub use relay::{agent_repo, hub_repo, proxied};
-pub use runtime::{cycle_months, cycle_name};
+use runtime::attempt;
 #[cfg(test)]
 pub(crate) use runtime::router;
 
@@ -50,19 +50,57 @@ pub struct FxRatesCache { pub fetched_at: i64, pub next_retry_at: i64, pub sourc
 #[derive(Default, Clone)]
 pub struct Releases { pub read_at: i64, pub hub: String, pub agent: String }
 
+// Live readings and their owners have the same lifetime, but independent
+// locks. Never take the ledger lock while holding the agent registry.
+#[derive(Default)]
+struct Fleet {
+    active: RwLock<HashMap<i64, Agent>>,
+    pending: Mutex<HashMap<i64, agent_ws::Reading>>,
+    peers: Mutex<HashMap<i64, ddns::ObservedPeer>>,
+    replies: Mutex<HashMap<(i64, u64, String), tokio::sync::oneshot::Sender<agent_ws::OpsReply>>>,
+}
+
+impl Fleet {
+    fn registry(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<i64, Agent>> {
+        self.active.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn discard(&self, ids: &[i64]) {
+        {
+            let mut registry = self.registry();
+            ids.iter().for_each(|id| { registry.remove(id); });
+        }
+        let mut ledger = db::lock(&self.pending);
+        for &id in ids {
+            ledger.remove(&id);
+            agent_ws::forget_locate(id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemoteCache {
+    versions: Mutex<Releases>,
+    rates: Mutex<FxRatesCache>,
+    refreshing: tokio::sync::Mutex<()>,
+}
+
 pub struct App {
-    pub db: Db, pub ddns_peers: Mutex<HashMap<i64, ddns::ObservedPeer>>,
-    pub agents: RwLock<HashMap<i64, Agent>>, pub readings: Mutex<HashMap<i64, agent_ws::Reading>>,
+    pub db: Db,
+    fleet: Fleet,
+    cache: RemoteCache,
     pub views: api::ViewCache,
-    pub live_tick: tokio::sync::watch::Sender<u64>,
-    pub live_running: AtomicBool, pub throttle: auth::Throttle, pub challenges: auth::Challenges,
+    pub throttle: auth::Throttle,
+    pub challenges: auth::Challenges,
     pub totp_step_lock: Mutex<()>,
-    pub ops_waiters: Mutex<HashMap<(i64, u64, String), tokio::sync::oneshot::Sender<agent_ws::OpsReply>>>,
-    pub path_probes: Arc<path_probe::Probes>, pub registrations: auth::Throttle,
-    pub(crate) proxy_ip_secret: Option<String>, pub http: reqwest::Client,
-    pub site: String, pub themes: PathBuf, pub notes: tokio::sync::mpsc::Sender<notify::Note>,
-    pub releases: Mutex<Releases>, pub fx_rates: Mutex<FxRatesCache>,
-    pub fx_fetch_lock: tokio::sync::Mutex<()>, pub github_callbacks: failure_log::Recurring,
+    pub path_probes: Arc<path_probe::Probes>,
+    pub registrations: auth::Throttle,
+    pub(crate) proxy_ip_secret: Option<String>,
+    pub http: reqwest::Client,
+    pub site: String,
+    pub themes: PathBuf,
+    pub notes: tokio::sync::mpsc::Sender<notify::Note>,
+    pub github_callbacks: failure_log::Recurring,
     pub mcp: mcp::Config,
 }
 
@@ -78,24 +116,29 @@ impl App {
     }
 
     pub(crate) fn agents(&self) -> std::sync::RwLockReadGuard<'_, HashMap<i64, Agent>> {
-        self.agents.read().unwrap_or_else(|poison| poison.into_inner())
+        self.fleet.active.read().unwrap_or_else(|poison| poison.into_inner())
     }
 
     pub(crate) fn agents_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<i64, Agent>> {
-        self.agents.write().unwrap_or_else(|poison| poison.into_inner())
+        self.fleet.registry()
     }
 
     pub(crate) fn new_for_site(db: Db, site: String, themes: PathBuf, notes: tokio::sync::mpsc::Sender<notify::Note>) -> Self {
-        let (live_tick, _) = tokio::sync::watch::channel(0);
         Self {
-            db, ddns_peers: Mutex::default(), agents: RwLock::default(), readings: Mutex::default(),
+            db,
+            fleet: Fleet::default(),
+            cache: RemoteCache::default(),
             views: api::ViewCache::default(),
-            live_tick, live_running: AtomicBool::new(false), throttle: auth::Throttle::default(),
-            challenges: auth::Challenges::default(), totp_step_lock: Mutex::default(),
-            ops_waiters: Mutex::default(), path_probes: Arc::default(),
-            registrations: auth::Throttle::default(), proxy_ip_secret: auth::proxy_ip_secret_from_env(),
-            http: runtime::public_client(), site, themes, notes, releases: Mutex::default(), fx_rates: Mutex::default(),
-            fx_fetch_lock: tokio::sync::Mutex::new(()),
+            throttle: auth::Throttle::default(),
+            challenges: auth::Challenges::default(),
+            totp_step_lock: Mutex::default(),
+            path_probes: Arc::default(),
+            registrations: auth::Throttle::default(),
+            proxy_ip_secret: auth::proxy_ip_secret_from_env(),
+            http: runtime::public_client(),
+            site,
+            themes,
+            notes,
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
         }
@@ -150,58 +193,57 @@ struct CliOpts {
     database: String,
     site: String,
     themes: PathBuf,
-    mode: RunMode,
 }
 
-fn parse_cli() -> Result<CliOpts> {
-    let (mut listen_raw, mut db_raw, mut site, mut themes_dir) = (None, None, String::new(), None);
-    let mut mode: Option<RunMode> = None;
-    let set_mode = |slot: &mut Option<RunMode>, next: RunMode| -> Result<()> {
-        anyhow::ensure!(slot.is_none(), "choose one operational mode");
-        *slot = Some(next);
-        Ok(())
-    };
-
-    let mut args = std::env::args().skip(1);
+// Help and version finish before runtime initialization. Keep the operation
+// separate from the server options so the server never re-dispatches a mode.
+fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, CliOpts)>> {
+    let (mut listen_raw, mut db_raw, mut themes_dir) = (None, None, None);
+    let mut site = String::new();
+    let mut operation = None;
     while let Some(flag) = args.next() {
-        let mut take_val = || args.next().unwrap_or_default();
+        let mut value = || args.next().unwrap_or_default();
         match flag.as_str() {
-            "--listen" => listen_raw = Some(take_val()),
-            "--db" => db_raw = Some(take_val()),
-            "--site" => site = take_val(),
-            "--themes" => themes_dir = Some(PathBuf::from(take_val())),
-            "--healthcheck" => set_mode(&mut mode, RunMode::Healthcheck)?,
-            "--reset-password" => set_mode(&mut mode, RunMode::ResetPassword)?,
-            "--version" => { println!("{}", env!("CARGO_PKG_VERSION")); std::process::exit(0); }
-            "--verify-backup" | "--unseal-backup" => {
-                let archive = take_val();
-                anyhow::ensure!(!archive.is_empty(), "{flag} requires an archive path");
-                let target = PathBuf::from(archive);
-                let next = if flag == "--verify-backup" { RunMode::VerifyBackup(target) } else { RunMode::UnsealBackup(target) };
-                set_mode(&mut mode, next)?;
+            "--listen" => listen_raw = Some(value()),
+            "--db" => db_raw = Some(value()),
+            "--site" => site = value(),
+            "--themes" => themes_dir = Some(PathBuf::from(value())),
+            "-h" | "--help" | "--version" => {
+                let version = env!("CARGO_PKG_VERSION");
+                match flag.as_str() {
+                    "--version" => println!("{version}"),
+                    _ => println!("RustProbe hub {version}\n\nUsage: rustprobe-hub [--listen {DEFAULT_LISTEN}] [--db rustprobe.db] [--themes themes] [--site https://hub.example.com]\n       rustprobe-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       rustprobe-hub --db rustprobe.db --reset-password\n       rustprobe-hub --verify-backup ARCHIVE\n       rustprobe-hub --unseal-backup ARCHIVE --db NEW_DB"),
+                }
+                return Ok(None);
             }
-            "-h" | "--help" => {
-                println!(
-                    "RustProbe hub {}\n\nUsage: rustprobe-hub [--listen {DEFAULT_LISTEN}] [--db rustprobe.db] [--themes themes] [--site https://hub.example.com]\n       rustprobe-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       rustprobe-hub --db rustprobe.db --reset-password\n       rustprobe-hub --verify-backup ARCHIVE\n       rustprobe-hub --unseal-backup ARCHIVE --db NEW_DB",
-                    env!("CARGO_PKG_VERSION")
-                );
-                std::process::exit(0);
+            mode => {
+                let archive = |text: String| {
+                    anyhow::ensure!(!text.is_empty(), "{mode} requires an archive path");
+                    Ok::<_, anyhow::Error>(PathBuf::from(text))
+                };
+                let next = match mode {
+                    "--healthcheck" => RunMode::Healthcheck,
+                    "--reset-password" => RunMode::ResetPassword,
+                    "--verify-backup" => RunMode::VerifyBackup(archive(value())?),
+                    "--unseal-backup" => RunMode::UnsealBackup(archive(value())?),
+                    _ => anyhow::bail!("unknown argument: {mode}"),
+                };
+                anyhow::ensure!(operation.replace(next).is_none(), "choose one operational mode");
             }
-            other => anyhow::bail!("unknown argument: {other}"),
         }
     }
-
     let listen: SocketAddr = listen_raw.unwrap_or_else(|| DEFAULT_LISTEN.to_owned()).parse()?;
-    let mode = mode.unwrap_or(RunMode::Serve);
+    let mode = operation.unwrap_or(RunMode::Serve);
     anyhow::ensure!(
         !matches!(mode, RunMode::UnsealBackup(_)) || db_raw.as_ref().is_some_and(|p| !p.is_empty()),
         "--unseal-backup requires an explicit new --db path"
     );
     let database = db_raw.unwrap_or_else(|| "rustprobe.db".to_owned());
     let themes = themes_dir.unwrap_or_else(|| {
-        std::path::Path::new(&database).parent().unwrap_or_else(|| std::path::Path::new(".")).join("themes")
+        Path::new(&database).parent().unwrap_or_else(|| Path::new(".")).join("themes")
     });
-    Ok(CliOpts { listen, database, site: site.trim_end_matches('/').to_owned(), themes, mode })
+    site.truncate(site.trim_end_matches('/').len());
+    Ok(Some((mode, CliOpts { listen, database, site, themes })))
 }
 
 fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
@@ -221,36 +263,41 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let opts = parse_cli()?;
-    match &opts.mode {
-        RunMode::Healthcheck => return probe_local_health(opts.listen),
-        RunMode::VerifyBackup(archive) => return backup_remote::verify_offline(archive),
-        _ => {}
+    let Some((mode, options)) = parse_cli(std::env::args().skip(1))? else { return Ok(()) };
+    match mode {
+        RunMode::Healthcheck => probe_local_health(options.listen),
+        RunMode::VerifyBackup(archive) => backup_remote::verify_offline(&archive),
+        command => {
+            #[cfg(unix)]
+            let _ = rustix::thread::disable_transparent_huge_pages(true);
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(dispatch(command, options))
+        }
     }
-    #[cfg(unix)]
-    let _ = rustix::thread::disable_transparent_huge_pages(true);
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(boot(opts))
 }
 
-async fn boot(opts: CliOpts) -> Result<()> {
+async fn dispatch(command: RunMode, options: CliOpts) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTPROBE_LOG")
         .unwrap_or_else(|_| "rustprobe_hub=info,tower_http=warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
-
-    match opts.mode {
+    let file = &options.database;
+    match command {
         RunMode::UnsealBackup(archive) => {
-            backup_remote::recover_offline(&archive, std::path::Path::new(&opts.database))?;
-            println!("Recovered database and key to {} and {}.key", opts.database, opts.database);
-            return Ok(());
+            backup_remote::recover_offline(&archive, Path::new(file))?;
+            println!("Recovered database and key to {file} and {file}.key");
         }
         RunMode::ResetPassword => {
-            anyhow::ensure!(std::path::Path::new(&opts.database).is_file(), "no database at {}", opts.database);
-            println!("Emergency password: {}", runtime::rotate_emergency_password(&Db::open(&opts.database)?)?);
-            return Ok(());
+            anyhow::ensure!(Path::new(file).is_file(), "no database at {file}");
+            let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
+            println!("Emergency password: {password}");
         }
-        RunMode::Serve | RunMode::Healthcheck | RunMode::VerifyBackup(_) => {}
+        RunMode::Serve => return boot(options).await,
+        RunMode::VerifyBackup(_) | RunMode::Healthcheck => unreachable!("handled before runtime startup"),
     }
+    Ok(())
+}
 
+async fn boot(opts: CliOpts) -> Result<()> {
     runtime::raise_open_files();
     std::fs::create_dir_all(&opts.themes)?;
     if let Err(err) = db::temp_files_beside(&opts.database) {
@@ -266,9 +313,7 @@ async fn boot(opts: CliOpts) -> Result<()> {
     ));
     let advertised = runtime::advertised_url(&app.site, opts.listen);
     runtime::init_first_run_password(&app, &advertised)?;
-    if let Err(err) = app.db.record_hub_restart(Utc::now().timestamp()) {
-        warn!("recording hub restart window failed: {err:#}");
-    }
+    attempt("recording hub restart window", app.db.record_hub_restart(Utc::now().timestamp()));
 
     runtime::warn_exposure(opts.listen, &advertised);
     if !app.site.is_empty() && api::https_domain(&app.site).is_none() {
@@ -280,9 +325,7 @@ async fn boot(opts: CliOpts) -> Result<()> {
 
     // Do not start recurring jobs if the listener is already in use.
     let listener = tokio::net::TcpListener::bind(opts.listen).await?;
-    if let Err(err) = notify::unpin_default_text(&app) {
-        warn!("clearing a Telegram text stored as the default failed: {err:#}");
-    }
+    attempt("clearing a Telegram text stored as the default", notify::unpin_default_text(&app));
 
     tokio::spawn(runtime::housekeeping(app.clone()));
     tokio::spawn(netdiag::watch_domains(app.clone()));
@@ -305,9 +348,7 @@ async fn boot(opts: CliOpts) -> Result<()> {
 
     runtime::serve(listener, runtime::router(app.clone())).await;
     agent_ws::book_held(&app, None);
-    if let Err(err) = app.db.record_hub_stop(Utc::now().timestamp()) {
-        warn!("recording hub stop timestamp failed: {err:#}");
-    }
+    attempt("recording hub stop timestamp", app.db.record_hub_stop(Utc::now().timestamp()));
     app.db.commit_batch();
     Ok(())
 }

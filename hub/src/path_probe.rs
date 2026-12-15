@@ -466,7 +466,7 @@ mod tests {
         let id = app.db.seed_node(alias, false, &format!("token-{session}"));
         let (tx, _) = mpsc::channel(1);
         let (cmd_tx, rx) = mpsc::channel(2);
-        app.agents.write().unwrap().insert(id, Agent::with_cmd(session, tx, cmd_tx));
+        app.agents_mut().insert(id, Agent::with_cmd(session, tx, cmd_tx));
         let capability =
             Capability { alias: alias.to_owned(), targets: vec![Target { id: "public".into(), download }] };
         let peer = (id, session);

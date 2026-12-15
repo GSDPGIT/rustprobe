@@ -1,32 +1,32 @@
 //! HTTP router assembly, HTTP/1 server lifecycle, billing renewal, and background housekeeping.
 
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use anyhow::Result;
-use axum::extract::ConnectInfo;
-use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
-use axum::routing::{delete, get, post, put};
-use axum::Router;
+use axum::{
+    extract::ConnectInfo,
+    http::{header, Extensions, HeaderMap, StatusCode, Version},
+    routing::{delete, get, post, put},
+    Router,
+};
 use chrono::{DateTime, Months, NaiveDate, Utc};
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
-use tower_http::compression::predicate::{DefaultPredicate, NotForContentType};
-use tower_http::compression::Predicate;
-use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::{
+    compression::{predicate::{DefaultPredicate, NotForContentType}, Predicate},
+    limit::RequestBodyLimitLayer,
+};
 use tracing::{info, warn};
 
-use crate::db::Db;
 use crate::{
-    agent_ws, api, auth, backup_remote, db, ddns, frontend, gitops, mcp, netdiag, notify,
+    agent_ws, api, auth, backup_remote, db::{self, Db}, ddns, frontend, gitops, mcp, netdiag, notify,
     failure_log, path_probe, relay, webpush, App, Shared,
 };
 
-#[cfg(unix)]
-const TARGET_NOFILE: u64 = 65_536;
-#[cfg(unix)]
-const TCP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 pub(crate) fn public_client() -> reqwest::Client {
@@ -43,23 +43,32 @@ pub(crate) fn public_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-const CYCLES: [(&str, u32); 6] = [
-    ("monthly", 1),
-    ("quarterly", 3),
-    ("semiannual", 6),
-    ("yearly", 12),
-    ("biennial", 24),
-    ("triennial", 36),
+// Canonical renewal names and historical digest labels are deliberately
+// different. Keep their duration in one place without broadening either set.
+const TERMS: &[(u32, &str, &[&str])] = &[
+    (1, "monthly", &[]),
+    (3, "quarterly", &["quarterly"]),
+    (6, "semiannual", &["semiannually", "semi-annual", "half-yearly"]),
+    (12, "yearly", &["annually", "yearly"]),
+    (24, "biennial", &["biennially"]),
+    (36, "triennial", &["triennially"]),
 ];
 
-pub fn cycle_months(label: &str) -> Option<u32> {
-    CYCLES.into_iter().find_map(|(name, n)| (label == name).then_some(n))
+pub(crate) fn monthly_equivalent(price: f64, cycle: &str) -> f64 {
+    let label = cycle.trim();
+    let matched = TERMS.iter().find(|(_, _, names)| names.iter().any(|s| label.eq_ignore_ascii_case(s)));
+    matched.map_or(price, |t| price / f64::from(t.0))
+}
+
+fn cycle_months(label: &str) -> Option<u32> {
+    TERMS.iter().find(|t| t.1 == label).map(|t| t.0)
         .or_else(|| label.strip_suffix('m')?.parse().ok().filter(|n| (1..=1_200).contains(n)))
 }
 
-pub fn cycle_name(months: u32) -> String {
-    CYCLES.into_iter().find_map(|(name, n)| (months == n).then(|| name.to_owned()))
-        .unwrap_or_else(|| format!("{months}m"))
+pub(crate) fn canonical_cycle(label: &str) -> Option<String> {
+    let months = cycle_months(label)?;
+    let term = TERMS.iter().find(|t| t.0 == months);
+    Some(term.map_or_else(|| format!("{months}m"), |t| t.1.to_owned()))
 }
 
 fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDate> {
@@ -68,7 +77,7 @@ fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<Naiv
     while candidate < today {
         candidate = candidate.checked_add_months(step)?;
     }
-    if candidate != current { Some(candidate) } else { None }
+    (candidate != current).then_some(candidate)
 }
 
 pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
@@ -76,18 +85,17 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let now = Utc::now();
     let connected: HashSet<_> = app.agents().keys().copied().collect();
     let nodes = app.db.watch_nodes()?;
-    let mut updates = Vec::new();
-    for node in nodes.iter().filter(|node| connected.contains(&node.id)) {
-        let Some((exp, today)) = node.expiry_dates(now, &hub_zone) else { continue };
-        let Some(next) = roll_expiry(exp, &node.billing_cycle, today) else {
-            continue;
-        };
+    let renewals = nodes.iter().filter(|n| connected.contains(&n.id)).filter_map(|node| {
+        let (expiry, local_date) = node.expiry_dates(now, &hub_zone)?;
+        let next = roll_expiry(expiry, &node.billing_cycle, local_date)?;
+        Some((node, expiry, next))
+    });
+    let updates: Result<Vec<_>> = renewals.map(|(node, expiry, next)| {
         app.db.set_expiry(node.id, &next.to_string())?;
-        info!("node {} is still up past {exp}, expiry rolled to {next}", node.name);
-        updates.push((node.name.as_str(), format!("{exp} → {next}")));
-    }
-    notify::renewed(app, updates);
-    Ok(())
+        info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
+        Ok((node.name.as_str(), format!("{expiry} → {next}")))
+    }).collect();
+    updates.map(|rows| notify::renewed(app, rows))
 }
 
 pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
@@ -105,18 +113,20 @@ pub(crate) async fn commit_batches(app: Shared) {
     }
 }
 
+// Background maintenance is best-effort. Keep errors independent so one
+// failed step never suppresses a later digest or an hourly prune.
+pub(crate) fn attempt<T>(job: &str, outcome: Result<T>) -> Option<T> {
+    outcome.map_err(|err| warn!("{job} failed: {err:#}")).ok()
+}
+
 fn maintain_history(db: &Db) -> Result<usize> {
     let now = Utc::now().timestamp();
     let keep = db.retention_days();
-    match db.roll_up(now, keep) {
-        Ok(n) if n > 1 => info!("folded {n} hours of history into the hourly tier"),
-        Ok(_) => {}
-        Err(err) => warn!("folding history failed: {err:#}"),
+    if let Some(hours) = attempt("folding history", db.roll_up(now, keep)).filter(|&n| n > 1) {
+        info!("folded {hours} hours of history into the hourly tier");
     }
     if db.enabled_by_default("tsdb_compact") {
-        if let Err(err) = db.compact_chunks(now, 7_200) {
-            warn!("compacting gorilla metric chunks failed: {err:#}");
-        }
+        attempt("compacting gorilla metric chunks", db.compact_chunks(now, 7_200));
     }
     db.prune(keep)
 }
@@ -124,25 +134,18 @@ fn maintain_history(db: &Db) -> Result<usize> {
 pub(crate) async fn housekeeping(app: Shared) {
     let mut last_folded_hour = None;
     loop {
-        if let Err(err) = renew_online_nodes(&app) {
-            warn!("rolling expiry dates failed: {err:#}");
-        }
-        if let Err(err) = app.db.expire_sessions() {
-            warn!("expiring sessions failed: {err:#}");
-        }
-        let digest = |kind: &str, result| match result {
-            Ok(Some(note)) => notify::send(&app, note),
-            Ok(None) => {}
-            Err(err) => warn!("{kind} digest failed: {err:#}"),
+        attempt("rolling expiry dates", renew_online_nodes(&app));
+        attempt("expiring sessions", app.db.expire_sessions());
+        let dispatch = |job, result| {
+            if let Some(Some(note)) = attempt(job, result) {
+                notify::send(&app, note);
+            }
         };
-        digest("expiry", notify::expiry_digest(&app, Utc::now()));
-        digest("fleet", notify::fleet_digest(&app, Utc::now()));
-
+        dispatch("expiry digest", notify::expiry_digest(&app, Utc::now()));
+        dispatch("fleet digest", notify::fleet_digest(&app, Utc::now()));
         let hour = Utc::now().timestamp().div_euclid(3_600);
         if last_folded_hour.replace(hour) != Some(hour) {
-            if let Err(err) = app.db_task(maintain_history).await {
-                warn!("maintaining history failed: {err:#}");
-            }
+            attempt("maintaining history", app.db_task(maintain_history).await);
             netdiag::sweep_rbl(&app).await;
         }
         tokio::time::sleep(next_quarter_delay(Utc::now())).await;
@@ -349,6 +352,8 @@ pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
     use hyper_util::service::TowerToHyperService;
     use tower::ServiceExt;
 
+    #[cfg(unix)]
+    const TCP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new());
     let (drain, requests) = tokio::sync::watch::channel(());
@@ -393,6 +398,7 @@ pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
 #[cfg(unix)]
 pub(crate) fn raise_open_files() {
     use rustix::process::{getrlimit, setrlimit, Resource};
+    const TARGET_NOFILE: u64 = 65_536;
     let mut lim = getrlimit(Resource::Nofile);
     let Some(cur) = lim.current else {
         return;
@@ -665,7 +671,7 @@ mod tests {
         let up_id = expired("up", "u");
         let dn_id = expired("dn", "d");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        app.agents.write().unwrap().insert(up_id, Agent::new(1, tx));
+        app.agents_mut().insert(up_id, Agent::new(1, tx));
         renew_online_nodes(&app).unwrap();
         assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
         assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);

@@ -40,7 +40,7 @@ fn check_limits(day: Option<u32>, price: Option<f64>, cap: Option<i64>, base: Op
         .or(base.filter(|b| !matches!(b, 1000 | 1024)).map(|_| "流量计量只能是 1000 或 1024"))
 }
 
-fn trim(text: &mut String) {
+pub(super) fn trim(text: &mut String) {
     let value = text.trim();
     if value.len() != text.len() { *text = value.to_owned(); }
 }
@@ -71,10 +71,10 @@ fn clean_billing(currency: Option<&mut String>, cycle: Option<&mut String>) -> O
         return Some("货币要填三个字母的代码，如 USD、CNY、HKD");
     }
     if let Some(cyc) = cycle.filter(|c| *c != "once") {
-        let Some(months) = crate::cycle_months(cyc) else {
+        let Some(label) = crate::runtime::canonical_cycle(cyc) else {
             return Some("付款周期要是整月，在 1 个月到 100 年之间");
         };
-        *cyc = crate::cycle_name(months);
+        *cyc = label;
     }
     None
 }
@@ -216,55 +216,59 @@ fn script_error(err: impl Into<anyhow::Error>) -> Response {
     )
 }
 
-pub async fn agent_register(
-    (State(app), ConnectInfo(peer), headers): PeerRequest,
-    raw_name: String,
-) -> Response {
-    let ip = client_ip(&app, &headers, peer.ip());
-    if app.registrations.locked(ip) {
+pub async fn agent_register(peer: PeerRequest, raw_name: String) -> Response {
+    let (State(app), ConnectInfo(addr), headers) = peer;
+    let remote = client_ip(&app, &headers, addr.ip());
+    let gate = &app.registrations;
+    if gate.locked(remote) {
         return answer(StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again later");
     }
-    if let Some(existing_tok) = headers
-        .get(HELD_TOKEN_HDR)
-        .and_then(|v| v.to_str().ok())
-        .filter(|t| !t.is_empty())
-    {
-        match app.db.node_by_token(existing_tok) {
-            Ok(Some(_)) => return existing_tok.to_owned().into_response(),
-            Ok(None) => {}
-            Err(err) => return script_error(err),
+    register(&app, remote, &headers, &raw_name).unwrap_or_else(script_error)
+}
+
+fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyhow::Result<Response> {
+    use db::Registration;
+    let held = headers.get(HELD_TOKEN_HDR).and_then(|h| h.to_str().ok());
+    if let Some(known) = held.filter(|value| !value.is_empty()) {
+        if app.db.node_by_token(known)?.is_some() {
+            return Ok(known.to_owned().into_response());
         }
     }
-    let closed_resp = || {
-        answer(
-            StatusCode::FORBIDDEN,
-            "registration is closed; open a new window from the panel's node list",
-        )
-    };
-    let safe_name = db::reported_text(&raw_name, MAX_NAME_CHARS).trim().to_owned();
-    let node = match serde_json::from_value::<Node>(json!({ "name": safe_name })) {
-        Ok(parsed) => parsed,
-        Err(err) => return script_error(err),
-    };
+
+    let mut label = db::reported_text(name, MAX_NAME_CHARS);
+    trim(&mut label);
+    let key = agent_ws::bearer(headers).unwrap_or_default();
     let token = random_token();
-    let supplied_key = agent_ws::bearer(&headers).unwrap_or_default();
-    match app.db.register_node(supplied_key, &node, &token) {
-        Ok(db::Registration::Created) => {
-            app.registrations.clear(ip);
-            invalidate_snapshot(&app);
+    let registration = app.db.register_node(key, &Node::enrol(label), &token)?;
+    Ok(match registration {
+        Registration::Created => {
+            app.registrations.clear(remote);
+            invalidate_snapshot(app);
             token.into_response()
         }
-        Ok(db::Registration::Closed) => closed_resp(),
-        Ok(db::Registration::WrongKey) => {
-            app.registrations.record_failure(ip);
-            closed_resp()
-        }
-        Ok(db::Registration::Full) => answer(
+        Registration::Full => answer(
             StatusCode::FORBIDDEN,
             "this window has registered enough nodes; open a new window from the panel's node list",
         ),
-        Err(err) => script_error(err),
-    }
+        other @ (Registration::Closed | Registration::WrongKey) => {
+            if matches!(other, Registration::WrongKey) {
+                app.registrations.record_failure(remote);
+            }
+            answer(
+                StatusCode::FORBIDDEN,
+                "registration is closed; open a new window from the panel's node list",
+            )
+        }
+    })
+}
+
+#[test]
+fn enrolled_nodes_follow_name_only_request_defaults() -> anyhow::Result<()> {
+    let input = "测试节点";
+    let decoded: Node = serde_json::from_value(json!({ "name": input }))?;
+    let direct = Node::enrol(input.to_owned());
+    assert_eq!(serde_json::to_value(&direct)?, serde_json::to_value(decoded)?);
+    Ok(())
 }
 
 pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> Response {
@@ -273,14 +277,9 @@ pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> Response {
     }
     let key = random_token();
     let deadline = Utc::now().timestamp() + REGISTER_TTL_SECS;
-    match app.db.set_registration_window(&key, deadline) {
-        Ok(()) => Json(json!({
-            "register_key": key,
-            "register_left": REGISTER_TTL_SECS,
-        }))
-        .into_response(),
-        Err(err) => fail(err),
-    }
+    reply::json(app.db.set_registration_window(&key, deadline).map(|()| {
+        json!({ "register_key": key, "register_left": REGISTER_TTL_SECS })
+    }))
 }
 
 pub async fn close_register(Admin(app): Admin) -> Response {
@@ -504,29 +503,12 @@ fn batch_actions_only_apply_requested_columns() {
     assert!(fields().patch("set_billing").unwrap() == NodePatch { price: Some(0.0), ..Default::default() });
 }
 
-fn forget_nodes(app: &Shared, ids: &[i64]) {
-    {
-        let mut agents = app.agents_mut();
-        for id in ids {
-            agents.remove(id);
-        }
-    }
-    {
-        let mut readings = db::lock(&app.readings);
-        for id in ids {
-            readings.remove(id);
-            agent_ws::forget_locate(*id);
-        }
-    }
-    invalidate_snapshot(app);
-}
-
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
     let deleted = app.db_task(move |db| db.delete_nodes(&ids).map(|count| (ids, count))).await;
     match deleted {
         Ok((ids, affected)) => {
-            forget_nodes(&app, &ids);
-            PatchReply::Affected.success(affected)
+            app.fleet.discard(&ids);
+            PatchReply::Affected.saved(&app, affected)
         }
         Err(err) => fail(err),
     }
@@ -635,12 +617,12 @@ pub(super) fn node_lookup_error(app: &App, id: i64, missing: impl FnOnce() -> Re
 
 pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     node_change(app.db.delete_node(id), || {
-        forget_nodes(&app, &[id]);
-        reply::ok()
+        app.fleet.discard(&[id]);
+        PatchReply::Single.saved(&app, 1)
     })
 }
 
-fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -> Response) -> Response {
+pub(super) fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -> Response) -> Response {
     match result {
         Ok(true) => success(),
         Ok(false) => no_such_node(),
@@ -677,8 +659,6 @@ pub async fn patch_traffic(
     if patch.has_negative() {
         return bad("流量不能是负数");
     }
-    node_change(app.db.set_traffic(id, &patch), || {
-        invalidate_snapshot(&app);
-        reply::ok()
-    })
+    let outcome = app.db.set_traffic(id, &patch);
+    node_change(outcome, || PatchReply::Single.saved(&app, 1))
 }

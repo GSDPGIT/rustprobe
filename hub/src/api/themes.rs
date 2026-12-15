@@ -61,7 +61,7 @@ impl GhRelease {
 }
 
 pub async fn versions(Admin(app): Admin) -> Json<Value> {
-    let cached = app.releases.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cached = crate::db::lock(&app.cache.versions).clone();
     let now_ts = Utc::now().timestamp();
     let current = if is_release_fresh(&cached, now_ts) {
         cached
@@ -81,7 +81,7 @@ pub async fn versions(Admin(app): Admin) -> Json<Value> {
             hub: hub_ver.unwrap_or_default(),
             agent: agent_ver.unwrap_or_default(),
         };
-        *app.releases.lock().unwrap_or_else(|e| e.into_inner()) = refreshed.clone();
+        *crate::db::lock(&app.cache.versions) = refreshed.clone();
         refreshed
     };
 

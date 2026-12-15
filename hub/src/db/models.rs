@@ -251,6 +251,23 @@ node_layout! {
     }
 }
 
+impl Node {
+    // Agent enrolment supplies just a name. Use the wire defaults without
+    // serializing to an intermediary JSON object and parsing it back.
+    pub(crate) fn enrol(name: String) -> Self {
+        Self {
+            name,
+            public: defaults::enabled(),
+            currency: defaults::currency(),
+            billing_cycle: defaults::cycle(),
+            traffic_base: defaults::base(),
+            traffic_mode: defaults::mode(),
+            traffic_reset_day: defaults::reset_day(),
+            ..Self::default()
+        }
+    }
+}
+
 /// A counter pair always belongs to one epoch and one observation time.
 /// Readers borrow the epoch; only pending and rate samples own it.
 #[derive(Clone, Debug)]

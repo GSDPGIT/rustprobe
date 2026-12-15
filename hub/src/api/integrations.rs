@@ -669,7 +669,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
     let key = (node_id, session_id, verified.req_id.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
-        let mut waiters = db::lock(&app.ops_waiters);
+        let mut waiters = db::lock(&app.fleet.replies);
         if waiters.contains_key(&key) {
             return err_reply("unknown", "相同指令正在等待响应。请稍后重查原请求");
         }
@@ -687,7 +687,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
         &verified.sig_b64,
         &verified.pubkey_b64,
     ) {
-        db::lock(&app.ops_waiters).remove(&key);
+        db::lock(&app.fleet.replies).remove(&key);
         return err_reply("not_dispatched", "节点通道繁忙或已断开");
     }
 
@@ -696,7 +696,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) => err_reply("unknown", "节点已断开。请保留原签名并重查执行结果"),
         Err(_) => {
-            db::lock(&app.ops_waiters).remove(&key);
+            db::lock(&app.fleet.replies).remove(&key);
             err_reply("unknown", "等待结果超时。请保留原签名并重查执行结果")
         }
     }
