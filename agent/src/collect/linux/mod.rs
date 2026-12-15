@@ -434,10 +434,10 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         fs::create_dir_all(sys.0.join("tun_p")).unwrap();
         fs::write(sys.0.join("tun_p/tun_flags"), "0x1001\n").unwrap();
-        assert!(!is_reportable_addr(&sys.0, "tun_p", ip("203.0.113.8"), true));
+        assert!(!is_reportable_addr(&sys.0, "tun_p", ip("203.0.113.8")));
         fs::create_dir_all(sys.0.join("vmbr0/brif/eno1")).unwrap();
         fs::create_dir_all(sys.0.join("eno1/device")).unwrap();
-        assert!(is_reportable_addr(&sys.0, "vmbr0", ip("203.0.113.10"), true));
+        assert!(is_reportable_addr(&sys.0, "vmbr0", ip("203.0.113.10")));
 
         let inet6 = "24098a1e3b4179f0a1b2c3d4e5f60718 02 40 00 01 eth0\n\
                      24098a1e3b4179f00211223344556677 02 40 00 00 eth0\n";

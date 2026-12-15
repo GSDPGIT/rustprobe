@@ -124,6 +124,22 @@ pub(super) struct Addresses {
 }
 
 impl Addresses {
+    // Keep the native enumeration order: equal ranks are first-wins. Windows
+    // can also record a fallback while deciding whether an address is preferred.
+    pub(super) fn discover(
+        transient: &[Ipv6Addr],
+        mut accept: impl FnMut(&str, IpAddr, bool) -> bool,
+    ) -> Self {
+        let mut chosen = Self::default();
+        for item in if_addrs::get_if_addrs().unwrap_or_default() {
+            let ip = item.ip();
+            if item.is_oper_up() && !link_local(ip) && accept(&item.name, ip, item.is_loopback()) {
+                chosen.consider(ip, transient);
+            }
+        }
+        chosen
+    }
+
     pub(super) fn consider(&mut self, ip: IpAddr, transient: &[Ipv6Addr]) {
         let temporary = matches!(ip, IpAddr::V6(v6) if transient.contains(&v6));
         let rank = (!is_public(ip), temporary);

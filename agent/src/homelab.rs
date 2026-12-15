@@ -2,32 +2,26 @@
 //! Evaluated on a low-frequency 60s background loop controlled by `node_config`.
 
 use crate::transport::*;
-use std::collections::VecDeque;
-use std::fs;
-#[cfg(unix)]
-use std::io::{Read, Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::{collections::VecDeque, fs, path::PathBuf, sync::Mutex};
 #[cfg(any(unix, test))]
 use std::path::Path;
 #[cfg(unix)]
-use std::process::Stdio;
-use std::sync::Mutex;
-use std::path::PathBuf;
-
+use std::{
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    process::Stdio,
+};
 #[cfg(unix)]
 use tokio::process::Command;
 
+#[cfg(any(unix, test))]
+use crate::collect::volumes::ZfsUsage;
 use crate::collect::{PveInfo, UpsInfo, ZfsPool};
 
 const SLOW_TICK: Duration = Duration::from_secs(60);
 const NUT_TIMEOUT: Duration = Duration::from_millis(400);
 const NUT_ADDR: &str = "127.0.0.1:3493";
 
-#[cfg(unix)]
-const ZPOOL_CACHE_TTL: Duration = Duration::from_secs(300);
-#[cfg(unix)]
-const ZPOOL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const SSH_TAIL_BYTES: u64 = 64 * 1024;
 #[cfg(unix)]
@@ -191,9 +185,7 @@ pub fn respawn_homelab(
 #[derive(Default)]
 struct HomelabSampler {
     #[cfg(unix)]
-    last_zpool_at: Option<tokio::time::Instant>,
-    #[cfg(unix)]
-    cached_zpool: Vec<ZfsPool>,
+    snapshot: Option<(tokio::time::Instant, Vec<ZfsPool>)>,
 }
 
 impl HomelabSampler {
@@ -212,39 +204,36 @@ impl HomelabSampler {
 
         (pve, ups, zfs)
     }
+}
 
-    #[cfg(unix)]
+// Keep the timestamp paired with the last nonempty command result. Live
+// health overlays are written to the outgoing copy, never to the cache.
+#[cfg(unix)]
+impl HomelabSampler {
     async fn collect_zfs(&mut self) -> Vec<ZfsPool> {
-        let kstat_dir = Path::new("/proc/spl/kstat/zfs");
-        let dev_zfs_exists = Path::new("/dev/zfs").exists();
-        let kstat_exists = kstat_dir.is_dir();
-        if !dev_zfs_exists && !kstat_exists {
+        const CACHE_TTL: Duration = Duration::from_secs(300);
+        let kstat = Path::new("/proc/spl/kstat/zfs");
+        let device = Path::new("/dev/zfs").exists();
+        let live = kstat.is_dir();
+        if !device && !live {
             return Vec::new();
         }
-
-        if dev_zfs_exists && self.last_zpool_at.is_none_or(|t| t.elapsed() >= ZPOOL_CACHE_TTL) {
+        if device && self.snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= CACHE_TTL) {
             if let Some(pools) = query_zpool_list().await {
-                self.cached_zpool = pools;
-                self.last_zpool_at = Some(tokio::time::Instant::now());
+                self.snapshot = Some((tokio::time::Instant::now(), pools));
             }
         }
-        if self.cached_zpool.is_empty() && kstat_exists {
-            return parse_kstat_zfs_pools(kstat_dir, &read_mounted_zfs_pool_caps());
+        match &self.snapshot {
+            Some((_, cached)) => cached.iter().map(|pool| {
+                let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
+                ZfsPool { health: health.unwrap_or_else(|| pool.health.clone()), name: pool.name.clone(), ..*pool }
+            }).collect(),
+            None if live => {
+                let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+                parse_kstat_zfs_pools(kstat, &ZfsUsage::from_mounts(&table))
+            }
+            None => Vec::new(),
         }
-
-        // Overlay live state without mutating the last successful command snapshot.
-        self.cached_zpool
-            .iter()
-            .map(|pool| {
-                let health = kstat_exists.then(|| pool_state(&kstat_dir.join(&pool.name))).flatten();
-                ZfsPool {
-                    name: pool.name.clone(),
-                    health: health.unwrap_or_else(|| pool.health.clone()),
-                    size: pool.size,
-                    alloc: pool.alloc,
-                }
-            })
-            .collect()
     }
 }
 
@@ -500,19 +489,19 @@ pub fn parse_pve_vmlist_in(fs_root: &Path, vmlist_json: &str, local_node: Option
     });
 
     let mut counts = PveInfo { lxc_running: 0, lxc_total: 0, qemu_running: 0, qemu_total: 0 };
+    let guests = GuestActivity::at(fs_root);
     let local = ids.iter().filter(|(id, guest)| {
         let host = guest.get("node").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
-        !id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_digit())
+        numeric_id(id)
             && filter_node.zip(host).is_none_or(|(node, owner)| owner.eq_ignore_ascii_case(node))
     });
     for (id, guest) in local {
         let (total, running, active) = match guest.get("type").and_then(serde_json::Value::as_str) {
             Some("qemu") => {
-                (&mut counts.qemu_total, &mut counts.qemu_running, is_pve_qemu_running(fs_root, id))
+                (&mut counts.qemu_total, &mut counts.qemu_running, guests.qemu(id))
             }
             Some("lxc" | "openvz") => {
-                (&mut counts.lxc_total, &mut counts.lxc_running, is_pve_lxc_running(fs_root, id))
+                (&mut counts.lxc_total, &mut counts.lxc_running, guests.lxc(id))
             }
             _ => continue,
         };
@@ -523,84 +512,67 @@ pub fn parse_pve_vmlist_in(fs_root: &Path, vmlist_json: &str, local_node: Option
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_pve_qemu_running(fs_root: &Path, vmid: &str) -> bool {
-    let pid_rel_paths = [
-        format!("run/qemu-server/{vmid}.pid"),
-        format!("var/run/qemu-server/{vmid}.pid"),
-    ];
-    let proc_dir = fs_root.join("proc");
-    let has_proc = proc_dir.is_dir();
+fn numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
 
-    for rel in pid_rel_paths {
-        let p = fs_root.join(rel);
-        if !p.exists() {
-            continue;
-        }
-        if !has_proc {
-            return true;
-        }
-        match fs::read_to_string(&p) {
-            Ok(txt) => {
-                let pid = txt.trim();
-                if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
-                    if proc_dir.join(pid).exists() {
-                        return true;
-                    }
-                } else {
-                    return true;
-                }
-            }
-            // Unprivileged agent user may be able to `stat` `/run/qemu-server/<id>.pid` without read permission.
-            Err(_) => return true,
-        }
-    }
-    false
+// A PVE snapshot shares the same proc and cgroup roots across all guests.
+// A present but unreadable marker remains positive evidence for unprivileged agents.
+#[cfg(any(target_os = "linux", test))]
+struct GuestActivity {
+    pid_dirs: [PathBuf; 2],
+    proc: Option<PathBuf>,
+    cgroups: PathBuf,
+    veinfo: PathBuf,
+    openvz: std::cell::OnceCell<String>,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_pve_lxc_running(fs_root: &Path, vmid: &str) -> bool {
-    let cg_candidates = [
-        fs_root.join("sys/fs/cgroup/lxc").join(vmid),
-        fs_root.join("sys/fs/cgroup").join(format!("lxc.payload.{vmid}")),
-        fs_root.join("sys/fs/cgroup/memory/lxc").join(vmid),
-    ];
-    for dir in cg_candidates {
-        if !dir.is_dir() {
-            continue;
+impl GuestActivity {
+    fn at(root: &Path) -> Self {
+        let proc = root.join("proc");
+        Self {
+            pid_dirs: ["run/qemu-server", "var/run/qemu-server"].map(|dir| root.join(dir)),
+            veinfo: proc.join("vz/veinfo"),
+            openvz: std::cell::OnceCell::new(),
+            proc: proc.is_dir().then_some(proc),
+            cgroups: root.join("sys/fs/cgroup"),
         }
-        let procs = dir.join("cgroup.procs");
-        if procs.exists() {
-            match fs::read_to_string(&procs) {
-                Ok(txt) if !txt.trim().is_empty() => return true,
-                Ok(_) => continue,
-                Err(_) => return true,
-            }
-        }
-        return true;
     }
 
-    if let Ok(veinfo) = fs::read_to_string(fs_root.join("proc/vz/veinfo")) {
-        if veinfo.lines().any(|l| l.split_ascii_whitespace().next() == Some(vmid)) {
-            return true;
-        }
+    fn qemu(&self, id: &str) -> bool {
+        let filename = format!("{id}.pid");
+        self.pid_dirs.iter().any(|dir| {
+            let marker = dir.join(&filename);
+            marker.exists() && self.proc.as_ref().is_none_or(|proc| {
+                fs::read_to_string(marker).map_or(true, |text| {
+                    let pid = text.trim();
+                    !numeric_id(pid) || proc.join(pid).exists()
+                })
+            })
+        })
     }
-    false
+
+    fn lxc(&self, id: &str) -> bool {
+        let populated = ["lxc/", "lxc.payload.", "memory/lxc/"].into_iter().any(|prefix| {
+            let dir = self.cgroups.join(format!("{prefix}{id}"));
+            if !dir.is_dir() {
+                return false;
+            }
+            let list = dir.join("cgroup.procs");
+            !list.exists() || fs::read_to_string(list).map_or(true, |text| !text.trim().is_empty())
+        });
+        populated || self.openvz.get_or_init(|| fs::read_to_string(&self.veinfo).unwrap_or_default())
+            .lines().any(|line| line.split_ascii_whitespace().next() == Some(id))
+    }
 }
 
 // ---- 3. UPS Telemetry: NUT (`127.0.0.1:3493`) & `apcupsd.status` ----
 
 async fn collect_ups() -> Option<UpsInfo> {
-    if let Some(nut) = query_nut_ups(NUT_ADDR).await {
-        return Some(nut);
-    }
-    for path in APCUPSD_PATHS {
-        if let Ok(text) = fs::read_to_string(path) {
-            if let Some(info) = parse_apcupsd_status(&text) {
-                return Some(info);
-            }
-        }
-    }
-    None
+    query_nut_ups(NUT_ADDR).await.or_else(|| {
+        APCUPSD_PATHS.iter().find_map(|path| parse_apcupsd_status(&fs::read_to_string(path).ok()?))
+    })
 }
 
 async fn query_nut_ups(addr: &str) -> Option<UpsInfo> {
@@ -769,20 +741,19 @@ fn pool_state(dir: &Path) -> Option<String> {
 
 /// Scans `/proc/spl/kstat/zfs/<pool>/state` directories and pairs them with `(pool, size, alloc)` capacities.
 #[cfg(any(unix, test))]
-pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &[(String, u64, u64)]) -> Vec<ZfsPool> {
+pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &ZfsUsage<'_>) -> Vec<ZfsPool> {
     let dirs = fs::read_dir(kstat_zfs_dir).into_iter().flatten().flatten();
     sorted_pools(dirs.filter_map(|entry| {
-        let path = entry.path();
         let name = entry.file_name().into_string().ok()?;
-        let health = pool_state(&path)?;
-        let (size, alloc) =
-            mount_caps.iter().find(|(p, _, _)| p == &name).map_or((0, 0), |(_, size, alloc)| (*size, *alloc));
+        let health = pool_state(&entry.path())?;
+        let (size, alloc) = mount_caps.capacity(&name);
         Some(ZfsPool { name, size, alloc, health })
     }))
 }
 
 #[cfg(unix)]
 async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
+    const ZPOOL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
     let mut cmd = Command::new("zpool");
     cmd.args(["list", "-Hp", "-o", "name,size,alloc,health"])
         .stdin(Stdio::null())
@@ -796,42 +767,6 @@ async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
     let text = String::from_utf8_lossy(&out.stdout);
     let pools = parse_zpool_list(&text);
     (!pools.is_empty()).then_some(pools)
-}
-
-#[cfg(unix)]
-fn read_mounted_zfs_pool_caps() -> Vec<(String, u64, u64)> {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
-        return Vec::new();
-    };
-    use crate::collect::volumes::{iter_mount_entries, ZfsUsage};
-    let mut usage = ZfsUsage::default();
-    for (device, path, kind) in iter_mount_entries(&mounts) {
-        if kind == "zfs" {
-            usage.record(device, path, unix_statvfs_used_avail);
-        }
-    }
-    usage.pools().map(|(name, pool)| (name.to_owned(), pool.size(), pool.used)).collect()
-}
-
-#[cfg(unix)]
-fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
-    let c_mount = std::ffi::CString::new(mount).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &raw mut st) };
-    if rc != 0 {
-        return None;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
-    #[allow(clippy::unnecessary_cast)]
-    let blocks = st.f_blocks as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let bfree = st.f_bfree as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let bavail = st.f_bavail as u64;
-    let used = blocks.saturating_sub(bfree).saturating_mul(bs);
-    let avail = bavail.saturating_mul(bs);
-    Some((used, avail))
 }
 
 #[cfg(test)]
@@ -950,6 +885,17 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
             }
         );
 
+        fs::create_dir_all(root.join("proc")).unwrap();
+        let guests = GuestActivity::at(root);
+        assert!(!guests.qemu("100"), "stale PID file");
+        fs::create_dir_all(root.join("var/run/qemu-server")).unwrap();
+        fs::write(root.join("var/run/qemu-server/100.pid"), "222").unwrap();
+        fs::create_dir_all(root.join("proc/222")).unwrap();
+        assert!(guests.qemu("100"), "live secondary PID file");
+        fs::create_dir_all(root.join("proc/vz")).unwrap();
+        fs::write(root.join("proc/vz/veinfo"), " 201 7 0").unwrap();
+        assert!(guests.lxc("201"), "empty cgroup with active OpenVZ fallback");
+
         let serialized = serde_json::to_string(&info).unwrap();
         assert_eq!(
             serialized,
@@ -1058,7 +1004,10 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
         fs::write(kstat.join("arcstats"), "header\n").unwrap();
         fs::create_dir_all(kstat.join("rpool")).unwrap();
         fs::write(kstat.join("rpool/state"), "ONLINE\n").unwrap();
-        let kstat_pools = parse_kstat_zfs_pools(kstat, &[("rpool".into(), 1000, 250)]);
+        let mut usage = ZfsUsage::default();
+        usage.record("rpool/data", "/data", |_| Some((250, 750)));
+        assert_eq!(usage.capacity("absent"), (0, 0));
+        let kstat_pools = parse_kstat_zfs_pools(kstat, &usage);
         assert_eq!(
             kstat_pools,
             vec![ZfsPool {

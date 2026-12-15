@@ -41,7 +41,7 @@ pub use schema::{
     ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
-use network::{lends_address, link_local, Addresses, NetRateTracker};
+use network::{lends_address, Addresses, NetRateTracker};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;

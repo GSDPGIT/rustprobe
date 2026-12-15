@@ -8,13 +8,7 @@ use std::path::Path;
 use super::super::volumes::{iter_mount_entries, mount_path, pool_of, ZfsUsage};
 use super::super::{DiskInventory, DiskMount};
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct VolumeStat {
-    pub total: u64,
-    pub used: u64,
-    pub avail: u64,
-    pub fsid: u64,
-}
+pub(super) use super::super::volumes::VolumeStat;
 
 pub(super) fn is_ignored_fs(fs: &str) -> bool {
     // Subtypes such as fuse.sshfs follow their base filesystem, not a
@@ -140,17 +134,6 @@ pub fn unreadable_mounts(table: &str) -> Vec<(String, rustix::io::Errno)> {
         .collect()
 }
 
-fn query_statvfs(mountpoint: &str) -> Option<VolumeStat> {
-    let raw = rustix::fs::statvfs(mountpoint).ok()?;
-    let unit = if raw.f_frsize > 0 { raw.f_frsize } else { raw.f_bsize };
-    Some(VolumeStat {
-        total: raw.f_blocks.saturating_mul(unit),
-        used: raw.f_blocks.saturating_sub(raw.f_bfree).saturating_mul(unit),
-        avail: raw.f_bavail.saturating_mul(unit),
-        fsid: raw.f_fsid,
-    })
-}
-
 fn build_btrfs_dev_index(sys_btrfs: &Path) -> HashMap<String, String> {
     let mut index = HashMap::new();
     let Ok(uuids) = fs::read_dir(sys_btrfs) else { return index };
@@ -169,7 +152,7 @@ fn build_btrfs_dev_index(sys_btrfs: &Path) -> HashMap<String, String> {
 }
 
 pub(super) fn scan_disks(table: &str, sys_btrfs: &Path) -> (u64, u64, Vec<DiskMount>) {
-    scan_disks_with(table, sys_btrfs, query_statvfs)
+    scan_disks_with(table, sys_btrfs, VolumeStat::read)
 }
 
 pub(super) fn scan_disks_with(
@@ -191,7 +174,7 @@ pub(super) fn scan_disks_with(
 
     for (dev, raw_mp, fs) in entries {
         if fs == "zfs" {
-            zfs.record(dev, raw_mp, |mp| stat_volume(mp).map(|v| (v.used, v.avail)));
+            zfs.record(dev, raw_mp, |mp| stat_volume(mp).map(VolumeStat::dataset));
             continue;
         }
         let dev_key = if fs == "btrfs" { btrfs_index.get(dev).map_or(dev, String::as_str) } else { dev };
@@ -226,7 +209,7 @@ pub(super) fn scan_disks_with(
 #[cfg(test)]
 pub(super) fn sum_mount_usage(mounts: &[String]) -> (u64, u64) {
     mounts.iter().fold((0u64, 0u64), |(tot, used), mp| {
-        match query_statvfs(mp.as_str()) {
+        match VolumeStat::read(mp) {
             Some(vol) => (tot.saturating_add(vol.total), used.saturating_add(vol.used)),
             None => (tot, used),
         }

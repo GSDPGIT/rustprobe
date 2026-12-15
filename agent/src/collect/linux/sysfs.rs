@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use super::super::{hw_parsers, is_public, lends_address, link_local, Addresses, CpuSample};
+use super::super::{hw_parsers, is_public, lends_address, Addresses, CpuSample};
 use super::arm_cpus::decode_arm_cpu;
 use super::super::volumes::iter_mount_entries;
 
@@ -233,18 +233,12 @@ pub(super) fn collect_host_addresses() -> (String, String) {
     let inet6 = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
     let transient = parse_transient_v6(&inet6);
     let sys_net = Path::new(SYS_NET);
-    let mut result = Addresses::default();
-    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
-        let ip = iface.ip();
-        if is_reportable_addr(sys_net, &iface.name, ip, iface.is_oper_up()) {
-            result.consider(ip, &transient);
-        }
-    }
-    result.finish()
+    Addresses::discover(&transient, |name, ip, _| is_reportable_addr(sys_net, name, ip)).finish()
 }
 
-pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr, is_up: bool) -> bool {
-    is_up && !link_local(addr) && lends_address(iface, addr) && !is_virtual_addr_link(sys_net, iface, addr)
+// The shared discovery pass already discarded down and link-local addresses.
+pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {
+    lends_address(iface, addr) && !is_virtual_addr_link(sys_net, iface, addr)
 }
 
 fn is_virtual_addr_link(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {

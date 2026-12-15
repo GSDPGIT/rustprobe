@@ -2,6 +2,59 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VolumeStat {
+    pub total: u64,
+    pub used: u64,
+    pub avail: u64,
+    pub fsid: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl VolumeStat {
+    pub(super) fn read(mountpoint: &str) -> Option<VolumeStat> {
+        let raw = rustix::fs::statvfs(mountpoint).ok()?;
+        let unit = if raw.f_frsize > 0 { raw.f_frsize } else { raw.f_bsize };
+        Some(VolumeStat {
+            total: raw.f_blocks.saturating_mul(unit),
+            used: raw.f_blocks.saturating_sub(raw.f_bfree).saturating_mul(unit),
+            avail: raw.f_bavail.saturating_mul(unit),
+            fsid: raw.f_fsid,
+        })
+    }
+
+    pub(super) fn dataset(self) -> (u64, u64) {
+        (self.used, self.avail)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
+    VolumeStat::read(mount).map(VolumeStat::dataset)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
+    let c_mount = std::ffi::CString::new(mount).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &raw mut st) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    #[allow(clippy::unnecessary_cast)]
+    let blocks = st.f_blocks as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let bfree = st.f_bfree as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let bavail = st.f_bavail as u64;
+    let used = blocks.saturating_sub(bfree).saturating_mul(bs);
+    let avail = bavail.saturating_mul(bs);
+    Some((used, avail))
+}
+
 pub(crate) fn iter_mount_entries(table: &str) -> impl DoubleEndedIterator<Item = (&str, &str, &str)> {
     table.lines().filter_map(|row| {
         let mut cols = row.split_whitespace();
@@ -36,6 +89,21 @@ impl Pool<'_> {
 }
 
 impl<'a> ZfsUsage<'a> {
+    #[cfg(unix)]
+    pub(crate) fn from_mounts(table: &'a str) -> Self {
+        let mut usage = Self::default();
+        for (device, path, kind) in iter_mount_entries(table) {
+            if kind == "zfs" {
+                usage.record(device, path, unix_statvfs_used_avail);
+            }
+        }
+        usage
+    }
+
+    pub(crate) fn capacity(&self, name: &str) -> (u64, u64) {
+        self.pools.get(name).map_or((0, 0), |pool| (pool.size(), pool.used))
+    }
+
     // Datasets share free space. Count the first mount of each dataset,
     // sum the used bytes, and keep one free-space reading per pool.
     pub fn record(&mut self, device: &'a str, path: &'a str, stat: impl FnOnce(&str) -> Option<(u64, u64)>) {
@@ -60,6 +128,7 @@ impl<'a> ZfsUsage<'a> {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn pools(self) -> impl Iterator<Item = (&'a str, Pool<'a>)> {
         self.pools.into_iter()
     }

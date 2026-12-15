@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
-    cpu_percent, link_local, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    cpu_percent, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -148,37 +148,29 @@ fn memory_and_procs() -> (Storage, u32) {
 
 fn scan_fixed_drives() -> Drives {
     let mask = unsafe { GetLogicalDrives() };
-    if mask == 0 {
-        return (0, 0, Vec::new());
-    }
     let mut volumes = DiskInventory::default();
-
-    for bit in 0..26u32 {
-        if (mask & (1u32 << bit)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + bit as u8) as char;
-        let root_w: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
-        let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
-        if dtype != DRIVE_FIXED {
-            continue;
-        }
-
-        let mut avail_caller = 0u64;
-        let mut total = 0u64;
-        let mut total_free = 0u64;
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail_caller, &mut total, &mut total_free)
-        };
-        if ok == 0 || total == 0 {
-            continue;
-        }
+    let roots = (b'A'..=b'Z').filter(|&letter| mask & (1 << (letter - b'A')) != 0);
+    for drive in roots {
+        let root_w = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        let Some((total, total_free)) = fixed_capacity(&root_w) else { continue };
+        let letter = char::from(drive);
         let used = total.saturating_sub(total_free);
         volumes.record(format!("{letter}:\\"), total, used, || {
             volume_filesystem(&root_w).unwrap_or_else(|| "NTFS".into())
         });
     }
     volumes.finish()
+}
+
+fn fixed_capacity(root: &[u16; 4]) -> Option<(u64, u64)> {
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return None;
+    }
+    let (mut available, mut total, mut free) = (0, 0, 0);
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, &mut free)
+    };
+    (ok != 0 && total != 0).then_some((total, free))
 }
 
 fn volume_filesystem(root_w: &[u16; 4]) -> Option<String> {
@@ -322,32 +314,19 @@ fn socket_counts() -> (u32, u32) {
 }
 
 fn windows_addresses() -> (String, String) {
-    let all = if_addrs::get_if_addrs().unwrap_or_default();
-    let mut primary = Addresses::default();
     let mut fallback = Addresses::default();
-    for iface in all {
-        if !iface.is_oper_up() || iface.is_loopback() {
-            continue;
-        }
-        let ip = iface.ip();
-        if ip.is_loopback() || link_local(ip) {
-            continue;
-        }
-        let is_docker_bridge = matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [172, 17]);
-        if is_docker_bridge {
-            continue;
+    let primary = Addresses::discover(&[], |name, ip, loopback| {
+        let docker = matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [172, 17]);
+        if loopback || ip.is_loopback() || docker {
+            return false;
         }
         fallback.consider(ip, &[]);
-        let lower = iface.name.to_ascii_lowercase();
-        if !software_alias(&lower)
+        let lower = name.to_ascii_lowercase();
+        !software_alias(&lower)
             && !lower.contains("vmware")
             && !lower.contains("virtualbox")
             && super::lends_address(&lower, ip)
-        {
-            primary.consider(ip, &[]);
-        }
-    }
-
+    });
     primary.or_else(fallback).finish()
 }
 
@@ -421,7 +400,6 @@ fn compute_boot_id() -> String {
 
 fn registry_cpu_name() -> Option<String> {
     read_reg_sz(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
-        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
 
@@ -497,53 +475,39 @@ fn detect_windows_virt() -> String {
     "none".into()
 }
 
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
-    let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let vn: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut bytes = 0u32;
-    let st = unsafe {
+    // Read once into the existing 4 KiB limit. A value that grows beyond the
+    // buffer is rejected by RegGetValueW, never returned as a truncated name.
+    let (key, field) = (wide(subkey), wide(value_name));
+    let mut value = [0u16; 2048];
+    let mut bytes = std::mem::size_of_val(&value) as u32;
+    let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            sk.as_ptr(),
-            vn.as_ptr(),
+            key.as_ptr(),
+            field.as_ptr(),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            value.as_mut_ptr().cast(),
             &mut bytes,
         )
     };
-    if st != ERROR_SUCCESS || bytes == 0 || bytes > 4096 {
-        return None;
-    }
-    let mut buf = vec![0u16; (bytes as usize).div_ceil(2) + 1];
-    let mut cap = (buf.len() * 2) as u32;
-    let st = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            sk.as_ptr(),
-            vn.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast::<c_void>(),
-            &mut cap,
-        )
-    };
-    if st != ERROR_SUCCESS {
-        return None;
-    }
-    Some(utf16_z(&buf))
+    (status == ERROR_SUCCESS && bytes > 0).then(|| utf16_z(&value))
 }
 
 fn read_reg_dword(subkey: &str, value_name: &str) -> Option<u32> {
-    let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let vn: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let (key, field) = (wide(subkey), wide(value_name));
     let mut val = 0u32;
     let mut sz = std::mem::size_of::<u32>() as u32;
     let st = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            sk.as_ptr(),
-            vn.as_ptr(),
+            key.as_ptr(),
+            field.as_ptr(),
             RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
             (&raw mut val).cast::<c_void>(),

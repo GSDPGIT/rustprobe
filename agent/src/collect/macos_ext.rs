@@ -5,12 +5,10 @@ use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::path::Path;
 use std::time::Duration;
 
-use super::refresh::{device_temperature, run_cmd_bounded, DeviceFeed, Refresh};
+use super::refresh::{device_poll, run_cmd_bounded, DeviceFeed, GPU_CADENCE};
 use super::hw_parsers::{parse_smartctl_json, MAX_GPUS};
 use super::{round2_f64, GpuInfo, SmartInfo};
 
-const GPU_CADENCE: Duration = Duration::from_secs(3);
-const SMART_CADENCE: Duration = Duration::from_secs(600);
 const SMARTCTL_TIMEOUT: Duration = Duration::from_secs(2);
 
 type CFTypeRef = *const c_void;
@@ -63,16 +61,8 @@ extern "C" {
 }
 
 pub(super) fn collect_in_background() -> DeviceFeed {
-    let mut smart = Vec::new();
-    let mut refresh = Refresh::default();
-    DeviceFeed::start("macos-hw", GPU_CADENCE, move |now| {
-        let gpus = query_iokit_gpus();
-        if refresh.due(now, SMART_CADENCE) {
-            smart = query_macos_smart();
-        }
-        let temp = device_temperature(&gpus, &smart);
-        (gpus, smart.clone(), temp)
-    })
+    let poll = device_poll(|_, due| (query_iokit_gpus(), due.then(query_macos_smart)));
+    DeviceFeed::start("macos-hw", GPU_CADENCE, poll)
 }
 
 fn cf_str(key: &CStr) -> Option<CFStringRef> {

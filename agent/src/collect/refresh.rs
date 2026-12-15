@@ -21,16 +21,35 @@ impl Refresh {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn device_temperature(gpus: &[super::GpuInfo], disks: &[super::SmartInfo]) -> Option<f32> {
-    gpus.iter()
-        .filter_map(|g| g.temp)
-        .chain(disks.iter().filter_map(|s| s.temp))
-        .reduce(f64::max)
-        .map(|t| t as f32)
-}
+use super::{GpuInfo, SmartInfo};
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) type DeviceFeed = Background<(Vec<super::GpuInfo>, Vec<super::SmartInfo>, Option<f32>)>;
+pub(super) const GPU_CADENCE: Duration = Duration::from_secs(3);
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type DeviceFeed = Background<(Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>)>;
+
+// Native handles and runtimes stay on the worker. Both drivers publish GPU
+// data every poll and re-use the last disk sample for ten minutes.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn device_poll(
+    mut read: impl FnMut(Instant, bool) -> (Vec<GpuInfo>, Option<Vec<SmartInfo>>),
+) -> impl FnMut(Instant) -> (Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>) {
+    let mut refresh = Refresh::default();
+    let mut disks = Vec::new();
+    move |now| {
+        let (gpus, next) = read(now, refresh.due(now, Duration::from_secs(600)));
+        if let Some(list) = next {
+            disks = list;
+        }
+        let temp = gpus.iter()
+            .filter_map(|g| g.temp)
+            .chain(disks.iter().filter_map(|s| s.temp))
+            .reduce(f64::max)
+            .map(|t| t as f32);
+        (gpus, disks.clone(), temp)
+    }
+}
 
 pub(super) struct Background<T>(Arc<Mutex<T>>);
 
@@ -125,4 +144,23 @@ fn polling_deadlines_follow_actual_samples_and_changed_intervals() {
     assert!(refresh.due(start + gap * 3, gap));
     assert!(!refresh.due(start + gap * 3, gap));
     assert!(refresh.due(start + gap * 3 + gap / 2, gap / 2));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn device_cache_expires_at_ten_minutes_and_accepts_an_empty_refresh() {
+    let start = Instant::now();
+    let mut poll = device_poll(|at, due| {
+        let disks = due.then(|| {
+            let sample = super::hw_parsers::parse_smartctl_json(
+                "fixture",
+                br#"{"model_name":"disk","temperature":{"current":41}}"#,
+            );
+            sample.filter(|_| at == start).into_iter().collect()
+        });
+        (Vec::new(), disks)
+    });
+    assert_eq!(poll(start).2, Some(41.0));
+    assert_eq!(poll(start + Duration::from_secs(599)).2, Some(41.0));
+    assert_eq!(poll(start + Duration::from_secs(600)).2, None);
 }

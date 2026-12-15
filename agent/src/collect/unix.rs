@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::collect_in_background;
 use super::{
-    cpu_percent, lends_address, link_local, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    cpu_percent, lends_address, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -456,22 +456,16 @@ fn c_char_slice_str(buf: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[cfg(target_os = "macos")]
-fn statfs_bytes(s: &libc::statfs) -> (u64, u64, bool) {
-    let bsize = u64::from(s.f_bsize);
-    let total = s.f_blocks.saturating_mul(bsize);
-    let used = s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(bsize);
-    let is_local = (s.f_flags & (libc::MNT_LOCAL as u32)) != 0;
-    (total, used, is_local)
-}
-
-#[cfg(target_os = "freebsd")]
-fn statfs_bytes(s: &libc::statfs) -> (u64, u64, bool) {
-    let bsize = s.f_bsize;
-    let total = s.f_blocks.saturating_mul(bsize);
-    let used = s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(bsize);
-    let is_local = (s.f_flags & (libc::MNT_LOCAL as u64)) != 0;
-    (total, used, is_local)
+fn local_capacity(st: &libc::statfs) -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    let (unit, flags) = (u64::from(st.f_bsize), u64::from(st.f_flags));
+    #[cfg(target_os = "freebsd")]
+    let (unit, flags) = (st.f_bsize, st.f_flags);
+    let bytes = st.f_blocks.saturating_mul(unit);
+    (flags & libc::MNT_LOCAL as u64 != 0 && bytes != 0).then(|| {
+        let occupied = st.f_blocks.saturating_sub(st.f_bfree);
+        (bytes, occupied.saturating_mul(unit))
+    })
 }
 
 /// Extracts the APFS container key (`disk3` from `/dev/disk3s1s1` or `/dev/disk3s5`)
@@ -495,42 +489,28 @@ fn scan_bsd_mounts() -> (u64, u64, Vec<DiskMount>) {
     }
     let slice = unsafe { std::slice::from_raw_parts(mntbuf, count as usize) };
 
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut volumes = DiskInventory::default();
-
-    for st in slice {
-        let (total, used, is_local) = statfs_bytes(st);
-        if !is_local || total == 0 {
-            continue;
-        }
-        let fstype = c_char_slice_str(&st.f_fstypename);
-        if BSD_SKIP_FSTYPES.iter().any(|&skip| fstype.eq_ignore_ascii_case(skip)) {
-            continue;
-        }
+    let mounts = slice.iter().filter_map(|st| {
+        let (total, used) = local_capacity(st)?;
+        let fs = c_char_slice_str(&st.f_fstypename);
         let mount = c_char_slice_str(&st.f_mntonname);
-        let dev = c_char_slice_str(&st.f_mntfromname);
-
-        // Skip transient macOS simulator / helper APFS mounts; root `/` already reflects
-        // the shared APFS container's total and free blocks.
-        if mount.starts_with("/System/Volumes/")
-            || mount.starts_with("/Library/Developer/")
-            || mount.starts_with("/private/var/vm")
+        let transient = ["/System/Volumes/", "/Library/Developer/", "/private/var/vm"];
+        if BSD_SKIP_FSTYPES.iter().any(|skip| fs.eq_ignore_ascii_case(skip))
+            || transient.iter().any(|prefix| mount.starts_with(prefix))
         {
-            continue;
+            return None;
         }
-
-        let dedup_key = if fstype == "apfs" {
-            format!("apfs:{}", apfs_container_key(&dev))
-        } else if fstype == "zfs" {
-            format!("zfs:{}", dev.split('/').next().unwrap_or(&dev))
-        } else {
-            dev
+        let device = c_char_slice_str(&st.f_mntfromname);
+        let key = match fs.as_str() {
+            "apfs" => format!("apfs:{}", apfs_container_key(&device)),
+            "zfs" => format!("zfs:{}", super::volumes::pool_of(&device)),
+            _ => device,
         };
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-
-        volumes.record(mount, total, used, || fstype);
+        seen.insert(key).then_some((mount, fs, total, used))
+    });
+    for (mount, fs, total, used) in mounts {
+        volumes.record(mount, total, used, || fs);
     }
     volumes.finish()
 }
@@ -581,17 +561,9 @@ fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
 }
 
 fn bsd_addresses() -> (String, String) {
-    let mut chosen = Addresses::default();
-    for device in if_addrs::get_if_addrs().unwrap_or_default() {
-        if device.is_oper_up() && !device.is_loopback() {
-            let ip = device.ip();
-            let excluded = BSD_SKIP_IFACES.iter().any(|p| device.name.starts_with(p));
-            if !link_local(ip) && !excluded && lends_address(&device.name, ip) {
-                chosen.consider(ip, &[]);
-            }
-        }
-    }
-    chosen.finish()
+    Addresses::discover(&[], |name, ip, loopback| {
+        !loopback && !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)) && lends_address(name, ip)
+    }).finish()
 }
 
 fn bsd_socket_counts() -> (u32, u32) {

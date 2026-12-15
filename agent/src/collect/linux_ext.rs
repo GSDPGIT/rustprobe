@@ -56,7 +56,7 @@ struct LinuxExtSampler {
     containers: Refresh,
     smart: Refresh,
     prev_cgroup_cpu: HashMap<String, (u64, Instant)>,
-    cgroup_dir_cache: HashMap<String, Option<PathBuf>>,
+    cgroup_dir_cache: HashMap<String, PathBuf>,
     buf: String,
 }
 
@@ -89,12 +89,15 @@ impl LinuxExtSampler {
         };
 
         let mut active_ids = Vec::with_capacity(raw_list.len());
-        let mut out = Vec::with_capacity(raw_list.len());
+        let mut out = std::mem::take(&mut self.snapshot.containers);
+        out.clear();
+        out.reserve(raw_list.len());
 
         for raw in raw_list {
             let (cpu, mem) = if raw.state == "running" && !raw.id.is_empty() {
-                active_ids.push(raw.id.clone());
-                self.read_container_cgroup_metrics(&raw.id, now)
+                let metrics = self.read_container_cgroup_metrics(&raw.id, now);
+                active_ids.push(raw.id);
+                metrics
             } else {
                 (0.0, 0)
             };
@@ -121,16 +124,17 @@ impl LinuxExtSampler {
     }
 
     fn read_container_cgroup_metrics(&mut self, id: &str, now: Instant) -> (f64, u64) {
-        let cg_dir = match self.cgroup_dir_cache.get(id) {
-            Some(Some(p)) if p.exists() => Some(p.clone()),
-            _ => {
-                let found = find_container_cgroup_dir(id);
-                self.cgroup_dir_cache.insert(id.to_owned(), found.clone());
-                found
+        // Only cache positive lookups. Failed probes must retry next time.
+        let cache = &mut self.cgroup_dir_cache;
+        let dir = match cache.get(id).filter(|dir| dir.exists()) {
+            Some(path) => path,
+            None => {
+                let Some(path) = find_container_cgroup_dir(id) else {
+                    cache.remove(id);
+                    return (0.0, 0);
+                };
+                cache.entry(id.to_owned()).insert_entry(path).into_mut()
             }
-        };
-        let Some(dir) = cg_dir else {
-            return (0.0, 0);
         };
 
         let mut small = [0u8; 64];
@@ -150,24 +154,19 @@ impl LinuxExtSampler {
             .or_else(|| read_small_str(dir.join("cpuacct.usage"), &mut small))
             .and_then(parse_cgroup_cpu_usec);
 
-        let cpu = match usec_now {
-            Some(cur_u) => {
-                let pct = if let Some(&(prev_u, prev_at)) = self.prev_cgroup_cpu.get(id) {
-                    let wall_u = now.saturating_duration_since(prev_at).as_micros() as f64;
-                    if wall_u > 0.0 && cur_u >= prev_u {
-                        (((cur_u - prev_u) as f64 / wall_u) * 100.0).clamp(0.0, self.max_cpu_pct)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-                self.prev_cgroup_cpu.insert(id.to_owned(), (cur_u, now));
-                pct
-            }
-            None => 0.0,
-        };
-
+        let cpu = usec_now.and_then(|current| {
+            let sample = (current, now);
+            let Some(slot) = self.prev_cgroup_cpu.get_mut(id) else {
+                self.prev_cgroup_cpu.insert(id.to_owned(), sample);
+                return None;
+            };
+            let (before, at) = std::mem::replace(slot, sample);
+            let wall = now.saturating_duration_since(at).as_micros();
+            (wall != 0).then(|| {
+                let percent = current.saturating_sub(before) as f64 / wall as f64 * 100.0;
+                percent.min(self.max_cpu_pct)
+            })
+        }).unwrap_or_default();
         (cpu, mem)
     }
 }

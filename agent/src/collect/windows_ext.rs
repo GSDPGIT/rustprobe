@@ -19,13 +19,11 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::hw_parsers::{parse_nvidia_smi_csv, parse_smartctl_json, MAX_SMART_DISKS};
 use super::native_gpu::{Nvml, SMI_FIELDS};
-use super::refresh::{device_temperature, DeviceFeed, Refresh};
+use super::refresh::{device_poll, DeviceFeed, Refresh, GPU_CADENCE};
 use super::{GpuInfo, SmartInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const GPU_CADENCE: Duration = Duration::from_secs(3);
 const SMI_CADENCE: Duration = Duration::from_secs(10);
-const SMART_CADENCE: Duration = Duration::from_secs(600);
 
 #[repr(C)]
 struct StoragePredictFailure {
@@ -36,8 +34,8 @@ struct StoragePredictFailure {
 pub(super) fn collect_in_background() -> DeviceFeed {
     DeviceFeed::start_with("windows-metrics", GPU_CADENCE, || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-        let mut sampler = WinExtCollector::new();
-        Some(move |now| runtime.block_on(sampler.sample(now)))
+        let mut sampler = WinExtCollector { nvml: Nvml::try_load(), ..Default::default() };
+        Some(device_poll(move |now, due| runtime.block_on(sampler.sample(now, due))))
     })
 }
 
@@ -47,29 +45,16 @@ struct WinExtCollector {
     smi_available: Option<bool>,
     gpu_refresh: Refresh,
     cached_gpus: Vec<GpuInfo>,
-    smart_refresh: Refresh,
-    cached_smart: Vec<SmartInfo>,
 }
 
 impl WinExtCollector {
-    pub(super) fn new() -> Self {
-        Self {
-            nvml: Nvml::try_load(),
-            ..Default::default()
-        }
-    }
-
-    async fn sample(&mut self, now: Instant) -> (Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>) {
+    async fn sample(&mut self, now: Instant, due: bool) -> (Vec<GpuInfo>, Option<Vec<SmartInfo>>) {
         let gpu_interval = if self.nvml.is_some() { GPU_CADENCE } else { SMI_CADENCE };
         if self.gpu_refresh.due(now, gpu_interval) {
             self.cached_gpus = self.collect_gpus().await;
         }
-        if self.smart_refresh.due(now, SMART_CADENCE) {
-            self.cached_smart = collect_windows_smart().await;
-        }
-
-        let max_temp = device_temperature(&self.cached_gpus, &self.cached_smart);
-        (self.cached_gpus.clone(), self.cached_smart.clone(), max_temp)
+        let disks = if due { Some(collect_windows_smart().await) } else { None };
+        (self.cached_gpus.clone(), disks)
     }
 
     async fn collect_gpus(&mut self) -> Vec<GpuInfo> {
@@ -89,16 +74,20 @@ impl WinExtCollector {
     }
 }
 
-async fn query_nvidia_smi() -> Option<String> {
-    let mut command = Command::new("nvidia-smi");
+async fn sensor_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = Command::new(program);
     command
         .creation_flags(CREATE_NO_WINDOW)
-        .args(SMI_FIELDS)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()?;
+    tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()
+}
+
+async fn query_nvidia_smi() -> Option<String> {
+    let out = sensor_output("nvidia-smi", &SMI_FIELDS).await?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -106,31 +95,13 @@ async fn collect_windows_smart() -> Vec<SmartInfo> {
     let mut out = Vec::new();
     for idx in 0..MAX_SMART_DISKS.min(8) {
         let dev_tag = format!("pd{idx}");
-        if let Some(smart) = query_smartctl_drive(&dev_tag, &format!("/dev/pd{idx}")).await {
-            out.push(smart);
-            continue;
-        }
-        if let Some(ioctl_info) = query_ioctl_drive(idx) {
-            out.push(ioctl_info);
-        }
+        // A nonzero smartctl status can still carry a valid health report.
+        let target = format!("/dev/{dev_tag}");
+        let sample = sensor_output("smartctl", &["-j", "-a", "-n", "standby", &target]).await
+            .and_then(|out| parse_smartctl_json(&dev_tag, &out.stdout));
+        out.extend(sample.or_else(|| query_ioctl_drive(idx)));
     }
     out
-}
-
-async fn query_smartctl_drive(label: &str, target: &str) -> Option<SmartInfo> {
-    let mut command = Command::new("smartctl");
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-j", "-a", "-n", "standby", target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()?;
-    if out.stdout.is_empty() {
-        return None;
-    }
-    parse_smartctl_json(label, &out.stdout)
 }
 
 fn query_ioctl_drive(idx: usize) -> Option<SmartInfo> {
