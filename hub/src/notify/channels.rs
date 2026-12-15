@@ -160,49 +160,57 @@ fn webhook_url(raw: &str) -> bool {
     reqwest::Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-pub fn setting_error(key: &str, value: &str) -> Option<String> {
-    let is_alnum_ext = |s: &str, extra: &[u8]| {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
-    };
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
 
-    match key {
-        "notify_groups" => (value.len() > 512 || value.chars().any(char::is_control))
-            .then(|| "告警生效分组列表过长或包含非法控制字符".to_owned()),
-        "digest_schedule" => (!matches!(value, "off" | "daily" | "weekly"))
-            .then(|| "定期简报周期只能是 off、daily 或 weekly".to_owned()),
-        "notify_webhook_headers" => parse_custom_headers(value).err(),
-        "notify_telegram_token" | "notify_telegram_chat" | "notify_webhook_url" | "notify_webhook_body"
-            if value.is_empty() => None,
-        "notify_telegram_text" => None,
-        "notify_telegram_token" => (!value
-            .split_once(':')
-            .is_some_and(|(id, tok)| is_digits(id) && is_alnum_ext(tok, b"_-")))
-        .then(|| "Telegram Bot Token 的格式应为 123456:ABC-DEF".to_owned()),
-        "notify_telegram_chat" => {
-            let ok = match value.strip_prefix('@') {
-                Some(handle) => is_alnum_ext(handle, b"_"),
-                None => is_digits(value.strip_prefix('-').unwrap_or(value)),
-            };
-            (!ok).then(|| "Telegram Chat ID 要填数字 ID 或 @用户名".to_owned())
-        }
-        "notify_webhook_url" => (!webhook_url(value))
-        .then(|| "Webhook URL 必须以 http:// 或 https:// 开头".to_owned()),
-        "notify_webhook_body" => {
-            let probe = Note {
-                event: "test",
-                node: r#"a"b\c"#.into(),
-                title: "{{message}}".into(),
-                message: "line\nline".into(),
-                ..Default::default()
-            };
-            let rendered = render_template(value, &probe, r#"s"i\te"#, Zone::System, true);
-            serde_json::from_str::<Value>(&rendered)
-                .is_err()
-                .then(|| "Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里".to_owned())
-        }
-        _ => policy_error(key, value),
-    }
+fn telegram_name(value: &str, allow_dash: bool) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || (allow_dash && b == b'-'))
+}
+
+fn telegram_chat(value: &str) -> Result<(), &'static str> {
+    let valid = match value.strip_prefix('@') {
+        Some(name) => telegram_name(name, false),
+        None => digits(value.strip_prefix('-').unwrap_or(value)),
+    };
+    valid.then_some(()).ok_or("Telegram Chat ID 要填数字 ID 或 @用户名")
+}
+
+fn telegram_token(value: &str) -> Result<(), &'static str> {
+    value.split_once(':')
+        .filter(|(id, token)| digits(id) && telegram_name(token, true))
+        .map(drop)
+        .ok_or("Telegram Bot Token 的格式应为 123456:ABC-DEF")
+}
+
+fn valid_body(template: &str) -> bool {
+    let probe = Note {
+        node: r#"a"b\c"#.into(),
+        title: "{{message}}".into(),
+        time: 0,
+        ..Note::test("line\nline".into())
+    };
+    let rendered = render_template(template, &probe, r#"s"i\te"#, Zone::System, true);
+    serde_json::from_str::<Value>(&rendered).is_ok()
+}
+
+pub fn setting_error(key: &str, value: &str) -> Option<String> {
+    let problem = match (key, value) {
+        ("notify_groups", groups) => (groups.len() > 512 || groups.chars().any(char::is_control))
+            .then_some("告警生效分组列表过长或包含非法控制字符"),
+        ("digest_schedule", schedule) => (!matches!(schedule, "off" | "daily" | "weekly"))
+            .then_some("定期简报周期只能是 off、daily 或 weekly"),
+        ("notify_webhook_headers", headers) => return parse_custom_headers(headers).err(),
+        ("notify_telegram_token" | "notify_telegram_chat" | "notify_webhook_url" | "notify_webhook_body", "")
+        | ("notify_telegram_text", _) => None,
+        ("notify_telegram_token", token) => telegram_token(token).err(),
+        ("notify_telegram_chat", chat) => telegram_chat(chat).err(),
+        ("notify_webhook_url", url) => (!webhook_url(url)).then_some("Webhook URL 必须以 http:// 或 https:// 开头"),
+        ("notify_webhook_body", body) => (!valid_body(body))
+            .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里"),
+        _ => return policy_error(key, value),
+    };
+    problem.map(str::to_owned)
 }
 
 pub(super) fn parse_custom_headers(raw: &str) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
@@ -227,35 +235,40 @@ pub(super) fn render_template(
     zone: Zone,
     escape_json: bool,
 ) -> String {
-    let ts_text = format_clock(note.time, zone);
-    let vars = [
-        ("{{event}}", note.event),
-        ("{{node}}", note.node.as_str()),
-        ("{{title}}", note.title.as_str()),
-        ("{{message}}", note.message.as_str()),
-        ("{{site}}", site),
-        ("{{time}}", ts_text.as_str()),
-    ];
-    let mut out = String::with_capacity(tpl.len());
-    let mut cur = tpl;
-    while let Some(pos) = cur.find("{{") {
-        out.push_str(&cur[..pos]);
-        cur = &cur[pos..];
-        if let Some((token, replacement)) = vars.iter().find(|(k, _)| cur.starts_with(k)) {
-            if escape_json {
-                let encoded = Value::from(*replacement).to_string();
-                out.push_str(&encoded[1..encoded.len() - 1]);
-            } else {
-                out.push_str(replacement);
+    // Each token is read from the original template exactly once. Unknown
+    // tokens and incomplete delimiters remain literal, including nested "{{".
+    let clock = format_clock(note.time, zone);
+    let field = |name: &str| match name {
+        "event" => Some(note.event),
+        "node" => Some(note.node.as_str()),
+        "title" => Some(note.title.as_str()),
+        "message" => Some(note.message.as_str()),
+        "site" => Some(site),
+        "time" => Some(clock.as_str()),
+        _ => None,
+    };
+    let mut pieces = tpl.split("{{");
+    let mut output = String::with_capacity(tpl.len());
+    output.push_str(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        let replacement = piece.split_once("}}").and_then(|(key, rest)| Some((field(key)?, rest)));
+        match replacement {
+            Some((text, rest)) => {
+                if escape_json {
+                    let quoted = Value::from(text).to_string();
+                    output.push_str(&quoted[1..quoted.len() - 1]);
+                } else {
+                    output.push_str(text);
+                }
+                output.push_str(rest);
             }
-            cur = &cur[token.len()..];
-        } else {
-            out.push_str("{{");
-            cur = &cur[2..];
+            None => {
+                output.push_str("{{");
+                output.push_str(piece);
+            }
         }
     }
-    out.push_str(cur);
-    out
+    output
 }
 
 pub(super) struct Target {
@@ -292,22 +305,6 @@ impl Delivery {
     }
 }
 
-fn event_bucket(ev: &str) -> &'static str {
-    match ev {
-        "offline" | "online" | "push" | "push_ok" => "offline",
-        "traffic" => "traffic",
-        "expiry" | "renew" => "expiry",
-        "cpu" | "cpu_ok" | "mem" | "mem_ok" | "disk" | "disk_ok" | "loss" | "loss_ok" => "load",
-        "cert" | "domain" | "domain_ok" => "cert",
-        "container" | "smart" | "oom" | "homelab" | "homelab_ok" => "hardware",
-        "service" | "service_ok" => "service",
-        "ssh" | "rbl" => "security",
-        "digest" => "digest",
-        "login" => "login",
-        _ => "other",
-    }
-}
-
 pub(super) fn selectors(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',').map(str::trim).filter(|item| !item.is_empty())
 }
@@ -317,7 +314,7 @@ pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
         return row.enabled;
     }
     if !row.events.trim().is_empty() {
-        let bucket = event_bucket(note.event);
+        let bucket = super::dispatch::event(note.event).bucket;
         let stem = note.event.strip_suffix("_ok");
         let accepts = |key: &str| {
             key.eq_ignore_ascii_case(note.event)
@@ -436,16 +433,11 @@ fn validate_channel(
     }
     let trimmed_secret = body.secret.trim();
     if kind == "telegram" {
-        if setting_error("notify_telegram_chat", &target).is_some() {
-            return Err("Telegram Chat ID 要填数字 ID 或 @用户名");
-        }
-        let keeps_secret = !trimmed_secret.is_empty() || (already_has_secret && !body.clear_secret);
-        if !keeps_secret {
-            return Err("Telegram 通道必须填写 Bot Token");
-        }
-        if !trimmed_secret.is_empty() && setting_error("notify_telegram_token", trimmed_secret).is_some()
-        {
-            return Err("Telegram Bot Token 的格式应为 123456:ABC-DEF");
+        telegram_chat(&target)?;
+        match trimmed_secret {
+            "" if body.clear_secret || !already_has_secret => return Err("Telegram 通道必须填写 Bot Token"),
+            "" => {}
+            token => telegram_token(token)?,
         }
     } else {
         if !webhook_url(&target) {

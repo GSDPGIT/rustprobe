@@ -446,24 +446,26 @@ fn check_push_watchdogs(app: &App, now: i64) {
 
 pub async fn watch(app: Shared) {
     let mut state = WatchState::default();
-    let err_log = Recurring::new("the notification sweep");
+    let errors = Recurring::new("the notification sweep");
+    // A slow database must not cause catch-up polls or advance debounce
+    // timers by more than one observation. The first poll is immediate.
     let mut clock = SweepClock::new();
     loop {
         let steady = clock.tick().await;
-        let now = Utc::now().timestamp();
-        let outcome = tokio::task::block_in_place(|| {
-            check_push_watchdogs(&app, now);
-            run_sweep(&app, &mut state, now, steady)
+        let batch = tokio::task::block_in_place(|| {
+            let timestamp = Utc::now().timestamp();
+            check_push_watchdogs(&app, timestamp);
+            run_sweep(&app, &mut state, timestamp, steady)
         });
-        match outcome {
-            Ok(notes) => {
-                err_log.succeeded();
-                for n in notes {
-                    send(&app, n);
+        match batch {
+            Ok(events) => {
+                errors.succeeded();
+                for event in events {
+                    send(&app, event);
                 }
             }
             Err(err) => {
-                err_log.failed(crate::db::error_code(&err), &err);
+                errors.failed(crate::db::error_code(&err), &err);
             }
         }
     }
@@ -723,6 +725,45 @@ impl ItemSweep<'_> {
     }
 }
 
+impl NodeWatch {
+    // Pausing delivery preserves state. Removing a node from the policy
+    // forgets it, and a muted/offline sample breaks only consecutive runs.
+    fn active_health(&mut self, cycle: &Cycle<'_>, sample: &Sample<'_>, gauges: &[Threshold<'_>]) -> Option<&mut Health> {
+        let policy = &cycle.policy;
+        if cycle.armed && !(sample.node.notify && sample.in_group) {
+            self.health = None;
+            return None;
+        }
+        let active = cycle.armed && sample.online && !sample.muted;
+        let state = match active {
+            true => self.health.get_or_insert_with(Box::default),
+            false => self.health.as_mut()?,
+        };
+        for gauge in gauges {
+            let latch = &mut state.gauges[gauge.gauge as usize];
+            if gauge.limit <= 0 {
+                *latch = Latch::default();
+            } else if cycle.armed && !active {
+                latch.streak = 0;
+            }
+        }
+        for (enabled, tracked) in [
+            (policy.notify_container, &mut state.containers),
+            (policy.notify_smart, &mut state.disks),
+            (policy.notify_service, &mut state.services),
+            (policy.notify_homelab, &mut state.homelab),
+        ] {
+            if !enabled {
+                tracked.0.clear();
+            }
+        }
+        if !policy.notify_oom {
+            state.oom = None;
+        }
+        active.then_some(state.as_mut())
+    }
+}
+
 impl Cycle<'_> {
     // A ping can precede the first metrics report.
     fn losses(&self, samples: &[Sample<'_>]) -> Option<HashMap<i64, (String, f64)>> {
@@ -762,43 +803,8 @@ impl Cycle<'_> {
 
         for sample in samples {
             let node = sample.node;
-            let slot = &mut st.nodes.entry(node.id).or_default().health;
-            if armed && (!node.notify || !sample.in_group) {
-                *slot = None;
-                continue;
-            }
-            // With no previous health state there is nothing to pause or reset.
-            if slot.is_none() && (!armed || !sample.online || sample.muted) {
-                continue;
-            }
-            let health = slot.get_or_insert_with(Box::default);
-            for threshold in &thresholds {
-                if threshold.limit <= 0 {
-                    health.gauges[threshold.gauge as usize] = Latch::default();
-                }
-            }
-            for (enabled, active) in [
-                (policy.notify_container, &mut health.containers),
-                (policy.notify_smart, &mut health.disks),
-                (policy.notify_service, &mut health.services),
-                (policy.notify_homelab, &mut health.homelab),
-            ] {
-                if !enabled {
-                    active.0.clear();
-                }
-            }
-            if !policy.notify_oom {
-                health.oom = None;
-            }
-            if !armed {
-                continue;
-            }
-            if !sample.online || sample.muted {
-                for latch in &mut health.gauges {
-                    latch.streak = 0;
-                }
-                continue;
-            }
+            let watch = st.nodes.entry(node.id).or_default();
+            let Some(health) = watch.active_health(self, sample, &thresholds) else { continue };
             if let Some((probe, pct)) = losses.as_ref().and_then(|map| map.get(&node.id)) {
                 thresholds[Gauge::Loss as usize].sample(health, node, *pct, Some(probe));
             }
@@ -833,16 +839,12 @@ impl Cycle<'_> {
             if let Some(list) = rep.services().filter(|_| policy.notify_service) {
                 health.services.inventory(list, |down, svc| {
                     let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
-                    let change = (!key.is_empty()).then(|| items.transition(down, "s", key, !svc.ok));
-                    let Some(Some(failed)) = change else { return };
-                    let full_name;
+                    if key.is_empty() { return }
+                    let Some(failed) = items.transition(down, "s", key, !svc.ok) else { return };
                     let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
-                        (true, _) => key,
-                        (_, true) => &svc.name,
-                        _ => {
-                            full_name = format!("{} ({})", svc.name, svc.kind);
-                            &full_name
-                        }
+                        (true, _) => std::borrow::Cow::Borrowed(key.as_str()),
+                        (_, true) => std::borrow::Cow::Borrowed(svc.name.as_str()),
+                        _ => std::borrow::Cow::Owned(format!("{} ({})", svc.name, svc.kind)),
                     };
                     let msg = match (failed, svc.detail.is_empty()) {
                         (false, _) => format!("服务 {label} 已恢复正常"),
@@ -886,9 +888,6 @@ impl Cycle<'_> {
             }
         }
 
-        if !armed {
-            return;
-        }
         let [cpu, mem, disk, loss] = thresholds;
         cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
         mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
@@ -899,7 +898,7 @@ impl Cycle<'_> {
         services.append_to(notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
         notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
         homelab.append_to(notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
-        if cert_lim > 0 {
+        if armed && cert_lim > 0 {
             notes.extend(certificate_alert(app, st, now, cert_lim));
         }
     }
@@ -917,22 +916,18 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
         .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
     let sent = &mut st.cert_days_sent;
     let due = tasks.iter().filter_map(|task| {
-        let Some(days) = task.last_cert_days else {
-            // Missing telemetry pauses the task, it does not reset its daily notice.
-            if let Some(old) = sent.get_mut(&task.id) {
-                old.present = true;
-            }
-            return None;
-        };
+        // Missing telemetry pauses the task without resetting the daily notice.
+        let prior = sent.get_mut(&task.id).map(|old| {
+            old.present = true;
+            (old.day, old.expired)
+        });
+        let days = task.last_cert_days?;
         if days > cert_lim {
             sent.remove(&task.id);
             return None;
         }
-        if let Some(old) = sent.get_mut(&task.id) {
-            old.present = true;
-            if old.day == day && (old.expired || days > 0) {
-                return None;
-            }
+        if prior.is_some_and(|(date, expired)| date == day && (expired || days > 0)) {
+            return None;
         }
         sent.insert(task.id, CertNotice { day, expired: days <= 0, present: true });
         let detail = match days {
@@ -1073,6 +1068,8 @@ mod tests {
         assert_eq!(parsed["m"], "l1\nl2");
         assert_eq!(parsed["n"], r#"a"b\c"#);
         assert_eq!(parsed["x"], "{{other}}");
+        let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::System, false);
+        assert_eq!(mixed, "{{other{{message}}test {{");
 
         assert_eq!(setting_error("notify_webhook_body", DEFAULT_BODY), None);
         assert!(setting_error("notify_webhook_body", r#"{"x": {{title}}}"#).is_some());

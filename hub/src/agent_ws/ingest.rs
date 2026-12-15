@@ -309,8 +309,8 @@ pub async fn upgrade_agent<const ECHO_ONLY: bool>(
         .max_message_size(crate::api::MAX_FRAME)
         .on_upgrade(move |ws| async move {
             observe(&app);
-            let conn_ip = address.to_string();
-            if let Err(err) = run_session(app, node_id, &token, conn_ip, trusted_peer, ws).await {
+            let peer = Peer { id: node_id, address: address.to_string(), trusted_peer };
+            if let Err(err) = peer.serve(app, &token, ws).await {
                 debug!("node {node_id} disconnected: {err:#}");
             }
         })
@@ -324,33 +324,39 @@ fn capabilities_frame() -> String {
     json!({"method": "capabilities", "params": {"sticky": STICKY_KEYS}}).to_string()
 }
 
-fn register_session(
-    app: &App,
-    node_id: i64,
-    token: &str,
-    tx: mpsc::Sender<()>,
-    cmd_tx: mpsc::Sender<String>,
-) -> Option<u64> {
-    let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    app.agents_mut()
-        .insert(node_id, Agent::with_cmd(sid, tx, cmd_tx));
-    match app.db.node_by_token(token) {
-        Ok(Some(id)) if id == node_id => return Some(sid),
-        Ok(_) => info!(
-            "node {node_id}: refused a session whose token was reissued or node deleted during the handshake"
-        ),
-        Err(err) => warn!("node {node_id}: refused a session, its token could not be checked again: {err:#}"),
+// A session owns both delivery queues. Construct them together so the
+// registered sender and the receiving socket always share a generation.
+struct Inbox {
+    session: u64,
+    tasks: mpsc::Receiver<()>,
+    commands: mpsc::Receiver<String>,
+}
+
+fn register_session(app: &App, id: i64, credential: &str) -> Option<Inbox> {
+    let session = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let (refresh, tasks) = mpsc::channel(1);
+    let (outbound, commands) = mpsc::channel(32);
+    let agent = Agent::with_cmd(session, refresh, outbound);
+    app.agents_mut().insert(id, agent);
+    match app.db.node_by_token(credential) {
+        Ok(Some(known)) if known == id => Some(Inbox { session, tasks, commands }),
+        failure => {
+            unregister_session(app, id, session);
+            match failure {
+                Err(err) => warn!("node {id}: refused a session, its token could not be checked again: {err:#}"),
+                Ok(_) => info!("node {id}: refused a session whose token was reissued or node deleted during the handshake"),
+            }
+            None
+        }
     }
-    unregister_session(app, node_id, sid);
-    None
 }
 
 fn unregister_session(app: &App, node_id: i64, sid: u64) -> Option<Agent> {
     let mut map = app.agents_mut();
-    if !map.get(&node_id).is_some_and(|a| a.session == sid) {
-        return None;
+    match map.entry(node_id) {
+        std::collections::hash_map::Entry::Occupied(live) if live.get().session == sid => Some(live.remove()),
+        _ => None,
     }
-    map.remove(&node_id)
 }
 
 fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mut ConnState) {
@@ -375,31 +381,38 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     }
 }
 
-async fn run_session(
-    app: Shared,
-    node_id: i64,
-    token: &str,
-    conn_ip: String,
+struct Peer {
+    id: i64,
+    address: String,
     trusted_peer: Option<IpAddr>,
-    mut ws: WebSocket,
-) -> Result<()> {
-    let (tx, mut rx) = mpsc::channel::<()>(1);
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(32);
-    let Some(sid) = run_blocking(|| register_session(&app, node_id, token, tx, cmd_tx)) else {
-        return Ok(());
-    };
-    info!("node {node_id} connected from {conn_ip}");
+}
 
-    let mut state = ConnState {
-        session_id: Some(sid),
-        ..ConnState::default()
-    };
+impl Peer {
+    async fn serve(self, app: Shared, credential: &str, ws: WebSocket) -> Result<()> {
+        let id = self.id;
+        let opened = run_blocking(|| register_session(&app, id, credential));
+        let Some(inbox) = opened else { return Ok(()) };
+        info!("node {id} connected from {}", self.address);
+        let session = inbox.session;
+        let mut state = ConnState { session_id: Some(session), ..ConnState::default() };
+        let outcome = self.pump(&app, ws, inbox, &mut state).await;
 
-    let result: Result<()> = async {
+        // Always release this generation even if a send or read failed.
+        let closed = unregister_session(&app, id, session);
+        app.path_probes.disconnect((id, session));
+        if closed.is_some() {
+            info!("node {id} went offline");
+        }
+        run_blocking(|| teardown_session(&app, id, closed.as_ref(), &mut state));
+        outcome
+    }
+
+    async fn pump(&self, app: &Shared, mut ws: WebSocket, inbox: Inbox, state: &mut ConnState) -> Result<()> {
+        let Inbox { session, mut tasks, mut commands } = inbox;
         let mut hb = tokio::time::interval(HEARTBEAT_EVERY);
         hb.tick().await;
         let mut last_activity = Instant::now();
-        let mut updates = SessionUpdates { app: &app, node_id, retry_tasks: false, location: None };
+        let mut updates = SessionUpdates { app, node_id: self.id, retry_tasks: false, location: None };
 
         ws.send(Message::Text(capabilities_frame().into())).await?;
         updates.tasks(&mut ws).await?;
@@ -407,15 +420,15 @@ async fn run_session(
 
         loop {
             tokio::select! {
-                poke = rx.recv() => match poke {
+                poke = tasks.recv() => match poke {
                     Some(()) => updates.tasks(&mut ws).await?,
                     None => break Ok(()),
                 },
-                cmd = cmd_rx.recv() => {
+                cmd = commands.recv() => {
                     if let Some(frame) = cmd {
                         if frame == CONFIG_DIRTY_SIGNAL {
                             updates.config(&mut ws, &state.acked_rev).await?;
-                        } else if let Some(out) = app.path_probes.outbound((node_id, sid), frame) {
+                        } else if let Some(out) = app.path_probes.outbound((self.id, session), frame) {
                             ws.send(Message::Text(out.into())).await?;
                         }
                     }
@@ -425,13 +438,13 @@ async fn run_session(
                     if idle > SILENCE_LIMIT {
                         break Err(anyhow::anyhow!("silent for {}s", idle.as_secs()));
                     }
-                    updates.refresh_location(&mut state, &conn_ip);
+                    updates.refresh_location(state, &self.address);
                     if updates.retry_tasks {
                         updates.tasks(&mut ws).await?;
                     }
                     updates.config(&mut ws, &state.acked_rev).await?;
-                    if let Some(addr) = trusted_peer {
-                        crate::ddns::observe_peer(&app, node_id, addr);
+                    if let Some(addr) = self.trusted_peer {
+                        crate::ddns::observe_peer(app, self.id, addr);
                     }
                     ws.send(Message::Ping(Vec::new().into())).await?;
                 },
@@ -442,7 +455,7 @@ async fn run_session(
                     if matches!(frame, Message::Close(_)) {
                         break Ok(());
                     }
-                    updates.receive(&mut state, &conn_ip, frame, stamp);
+                    updates.receive(state, &self.address, frame, stamp);
                 },
             }
             if let Some(ev_id) = state.pending_ssh_ack.take() {
@@ -451,178 +464,169 @@ async fn run_session(
             }
         }
     }
-    .await;
-
-    let ended = unregister_session(&app, node_id, sid);
-    app.path_probes.disconnect((node_id, sid));
-    if ended.is_some() {
-        info!("node {node_id} went offline");
-    }
-    run_blocking(|| teardown_session(&app, node_id, ended.as_ref(), &mut state));
-    result
 }
 
 fn url_id(text: &str, size: usize) -> bool {
     text.len() == size && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn handle_frame(
-    app: &App,
+// Both text and decoded CBOR frames share one receipt timestamp, from
+// admission through minute accounting and optional metadata persistence.
+struct Inbound<'a> {
+    app: &'a App,
     node_id: i64,
-    conn_ip: &str,
-    raw: &str,
-    state: &mut ConnState,
     arrival: Arrival,
-) -> Result<Option<String>> {
-    let env: RpcEnvelope = serde_json::from_str(raw)?;
-    let params = env.params.map_or("null", RawValue::get);
+}
 
-    let method = env.method.as_ref();
-    if matches!(method, "path_capability" | "path_result") {
-        if let Some(session) = state.session_id {
-            let peer = (node_id, session);
-            match method {
-                "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
-                _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
-            }
-        }
-        return Ok(None);
-    }
+impl Inbound<'_> {
+    fn dispatch(&self, conn_ip: &str, raw: &str, state: &mut ConnState) -> Result<Option<String>> {
+        let Self { app, node_id, arrival } = *self;
+        let env: RpcEnvelope = serde_json::from_str(raw)?;
+        let params = env.params.map_or("null", RawValue::get);
 
-    if state
-        .buffered_pings
-        .first()
-        .is_some_and(|&(_, ts, _)| ts.div_euclid(60) != arrival.minute_slot())
-    {
-        if let Err(err) = run_blocking(|| state.flush_pings(app, node_id)) {
-            state.note_issue(node_id, format_args!("filing probe results failed: {err:#}"));
-        }
-    }
-
-    let parse_val = || serde_json::from_str::<Value>(params);
-
-    match method {
-        "hello" if !state.hello.admit(arrival.tick, HELLO_MIN_GAP) => {
-            debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
-            state.deferred_hello = Some(parse_val()?);
-        }
-        "hello" => {
-            state.deferred_hello = None;
-            let facts = parse_val()?;
-            return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
-        }
-        "report" if !state.reports.admit(arrival.tick, REPORT_MIN_GAP) => {
-            state.sticky.remember(params);
-            debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
-        }
-        "report" => {
-            ingest_report(app, node_id, state.sticky.decode(params)?, arrival)?;
-        }
-        "ping.result" | "ping" if !state.allow_probe(arrival.tick) => {
-            state.note_issue(
-                node_id,
-                format_args!("more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"),
-            );
-        }
-        "ping.result" | "ping" => {
-            handle_ping_result(app, node_id, parse_val()?, state, arrival)?;
-        }
-        "ssh_event" => {
-            if !state.ssh.admit(arrival.tick, Duration::from_millis(500)) {
-                return Ok(None);
-            }
-            let ev = parse_val()?;
-            let id_ok = ev["id"].as_str().filter(|s| url_id(s, 22));
-            let ip_ok = ev["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
-            if let (Some(id), Some(ip)) = (id_ok, ip_ok) {
-                let ip_s = ip.to_string();
-                let is_new = run_blocking(|| app.db.record_ssh_event(node_id, id, &ip_s, arrival.at.timestamp()))?;
-                if is_new {
-                    run_blocking(|| notify_root_login(app, node_id, &ip_s, arrival.at.timestamp()));
+        let method = env.method.as_ref();
+        if matches!(method, "path_capability" | "path_result") {
+            if let Some(session) = state.session_id {
+                let peer = (node_id, session);
+                match method {
+                    "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
+                    _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
                 }
-                state.pending_ssh_ack = Some(id.to_owned());
+            }
+            return Ok(None);
+        }
+
+        if state
+            .buffered_pings
+            .first()
+            .is_some_and(|&(_, ts, _)| ts.div_euclid(60) != arrival.minute_slot())
+        {
+            if let Err(err) = run_blocking(|| state.flush_pings(app, node_id)) {
+                state.note_issue(node_id, format_args!("filing probe results failed: {err:#}"));
             }
         }
-        "node_config_ack" => {
-            let ack = parse_val()?;
-            if let Some(rev) = ack
-                .get("revision")
-                .and_then(Value::as_str)
-                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                state.acked_rev = rev.to_owned();
+
+        let parse_val = || serde_json::from_str::<Value>(params);
+
+        match method {
+            "hello" if !state.hello.admit(arrival.tick, HELLO_MIN_GAP) => {
+                debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
+                state.deferred_hello = Some(parse_val()?);
             }
-        }
-        "ops_identity" => {
-            let ident: OpsIdentity = serde_json::from_str(params)?;
-            if url_id(&ident.node, 43) && url_id(&ident.deployment, 43) {
-                let mut agents = app.agents_mut();
-                if let Some(a) = agents
-                    .get_mut(&node_id)
-                    .filter(|a| Some(a.session) == state.session_id)
+            "hello" => {
+                state.deferred_hello = None;
+                let facts = parse_val()?;
+                return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
+            }
+            "report" if !state.reports.admit(arrival.tick, REPORT_MIN_GAP) => {
+                state.sticky.remember(params);
+                debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
+            }
+            "report" => {
+                let metrics = state.sticky.decode(params)?;
+                ingest_report(app, node_id, metrics, arrival)?;
+            }
+            "ping.result" | "ping" if !state.allow_probe(arrival.tick) => {
+                state.note_issue(
+                    node_id,
+                    format_args!("more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"),
+                );
+            }
+            "ping.result" | "ping" => {
+                self.ping(parse_val()?, state)?;
+            }
+            "ssh_event" => {
+                if !state.ssh.admit(arrival.tick, Duration::from_millis(500)) {
+                    return Ok(None);
+                }
+                let ev = parse_val()?;
+                let id_ok = ev["id"].as_str().filter(|s| url_id(s, 22));
+                let ip_ok = ev["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
+                if let (Some(id), Some(ip)) = (id_ok, ip_ok) {
+                    let ip_s = ip.to_string();
+                    let is_new = run_blocking(|| app.db.record_ssh_event(node_id, id, &ip_s, arrival.at.timestamp()))?;
+                    if is_new {
+                        run_blocking(|| notify_root_login(app, node_id, &ip_s, arrival.at.timestamp()));
+                    }
+                    state.pending_ssh_ack = Some(id.to_owned());
+                }
+            }
+            "node_config_ack" => {
+                let ack = parse_val()?;
+                if let Some(rev) = ack
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 {
-                    a.ops_identity = Some(ident);
+                    state.acked_rev = rev.to_owned();
                 }
             }
-        }
-        "ops_result" => {
-            let reply: OpsReply = serde_json::from_str(params)?;
-            if !reply.req_id.is_empty() && reply.req_id.len() <= 64 {
-                if let Some(sid) = state.session_id {
-                    if let Some(waiter) =
-                        crate::db::lock(&app.fleet.replies).remove(&(node_id, sid, reply.req_id.clone()))
+            "ops_identity" => {
+                let ident: OpsIdentity = serde_json::from_str(params)?;
+                if url_id(&ident.node, 43) && url_id(&ident.deployment, 43) {
+                    let mut agents = app.agents_mut();
+                    if let Some(a) = agents
+                        .get_mut(&node_id)
+                        .filter(|a| Some(a.session) == state.session_id)
                     {
-                        let _ = waiter.send(reply);
+                        a.ops_identity = Some(ident);
                     }
                 }
             }
-        }
-        other => debug!("node {node_id} sent unknown method {other:?}"),
-    }
-    Ok(None)
-}
-
-fn handle_ping_result(
-    app: &App,
-    node_id: i64,
-    params: Value,
-    state: &mut ConnState,
-    arrival: Arrival,
-) -> Result<()> {
-    let number = |key: &str| params.get(key)?.as_i64();
-    let Some(task_id) = number("task_id").filter(|id| *id > 0) else { return Ok(()) };
-    let Some(latency) = number("latency_ms") else { return Ok(()) };
-    let now = arrival.at.timestamp();
-    state.buffered_pings.push((task_id, now, latency));
-
-    let meta = [
-        number("status_code").filter(|v| (0..=999).contains(v)),
-        number("cert_days").filter(|v| (-36_500..=36_500).contains(v)),
-        number("jitter_ms").filter(|v| (0..=60_000).contains(v)),
-    ];
-    let chain = params.get("chain_ok").and_then(Value::as_bool);
-    let has_meta = meta.iter().any(Option::is_some);
-    if !has_meta && chain.is_none() {
-        return Ok(());
-    }
-    run_blocking(|| {
-        if has_meta {
-            if let Err(err) = app.db.update_ping_task_meta(node_id, task_id, meta) {
-                state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
+            "ops_result" => {
+                let reply: OpsReply = serde_json::from_str(params)?;
+                if !reply.req_id.is_empty() && reply.req_id.len() <= 64 {
+                    if let Some(sid) = state.session_id {
+                        if let Some(waiter) =
+                            crate::db::lock(&app.fleet.replies).remove(&(node_id, sid, reply.req_id.clone()))
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                }
             }
+            other => debug!("node {node_id} sent unknown method {other:?}"),
         }
-        let Some(ok) = chain else { return Ok(()) };
-        if app.db.apply_chain_alert(node_id, task_id, ok, now)? {
-            if let Some(node) = app.db.alert_node(node_id)? {
-                crate::notify::emit(
-                    app, "cert", &node.name, &node.group,
-                    format!("TLS 证书链不完整：{}", node.name),
-                    format!("节点「{}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验", node.name),
-                );
+        Ok(None)
+    }
+
+    fn ping(&self, params: Value, state: &mut ConnState) -> Result<()> {
+        let Self { app, node_id, arrival } = *self;
+        let number = |key: &str| params.get(key)?.as_i64();
+        let Some(task_id) = number("task_id").filter(|id| *id > 0) else { return Ok(()) };
+        let Some(latency) = number("latency_ms") else { return Ok(()) };
+        let now = arrival.at.timestamp();
+        state.buffered_pings.push((task_id, now, latency));
+
+        let meta = [
+            number("status_code").filter(|v| (0..=999).contains(v)),
+            number("cert_days").filter(|v| (-36_500..=36_500).contains(v)),
+            number("jitter_ms").filter(|v| (0..=60_000).contains(v)),
+        ];
+        let chain = params.get("chain_ok").and_then(Value::as_bool);
+        let has_meta = meta.iter().any(Option::is_some);
+        if !has_meta && chain.is_none() {
+            return Ok(());
+        }
+        run_blocking(|| {
+            if has_meta {
+                if let Err(err) = app.db.update_ping_task_meta(node_id, task_id, meta) {
+                    state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
+                }
             }
-        }
-        Ok(())
-    })
+            let Some(ok) = chain else { return Ok(()) };
+            if app.db.apply_chain_alert(node_id, task_id, ok, now)? {
+                if let Some(node) = app.db.alert_node(node_id)? {
+                    crate::notify::emit(
+                        app, "cert", &node.name, &node.group,
+                        format!("TLS 证书链不完整：{}", node.name),
+                        format!("节点「{}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验", node.name),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 fn persist_facts(app: &App, node_id: i64, conn_ip: &str, facts: &Value) -> Result<Option<String>> {
@@ -826,7 +830,8 @@ struct SessionUpdates<'a> {
 impl SessionUpdates<'_> {
     fn receive(&mut self, state: &mut ConnState, ip: &str, frame: Message, at: Arrival) {
         let id = self.node_id;
-        let mut dispatch = |raw: &str| handle_frame(self.app, id, ip, raw, state, at);
+        let packet = Inbound { app: self.app, node_id: id, arrival: at };
+        let mut dispatch = |raw: &str| packet.dispatch(ip, raw, state);
         let (kind, outcome) = match frame {
             Message::Text(text) => ("", dispatch(&text)),
             Message::Binary(bytes) if bytes.len() > crate::api::MAX_FRAME => {
@@ -1072,7 +1077,7 @@ mod tests {
     }
 
     fn feed(app: &App, id: i64, st: &mut ConnState, secs: u64, frame: &str) -> Result<Option<String>> {
-        handle_frame(app, id, "ip", frame, st, arrival_sec(secs))
+        Inbound { app, node_id: id, arrival: arrival_sec(secs) }.dispatch("ip", frame, st)
     }
 
     fn mk_report(boot: &str, rx: i64, tx: i64) -> String {
@@ -1132,10 +1137,10 @@ mod tests {
         assert!(verify_bearer(&app, &mk_hdr("Bearer wrong")).is_err());
         assert_eq!(bearer(&mk_hdr("Bearer ")), None);
 
-        assert!(register_session(&app, id, &tok, mpsc::channel(1).0, mpsc::channel(1).0).is_some());
+        assert!(register_session(&app, id, &tok).is_some());
         app.db.reset_token(id, &crate::auth::random_token()).unwrap();
         app.agents_mut().remove(&id);
-        assert!(register_session(&app, id, &tok, mpsc::channel(1).0, mpsc::channel(1).0).is_none());
+        assert!(register_session(&app, id, &tok).is_none());
 
         // Stale release must never evict newer session
         let (t1, _) = mpsc::channel(1);
@@ -1338,7 +1343,7 @@ mod tests {
         // Sticky fields survive dropped & refused reports
         let mut send = |ms, params: Value| {
             let frame = json!({"method":"report", "params": params}).to_string();
-            handle_frame(&app, id, "ip", &frame, &mut st, arrival_ms(ms))
+            Inbound { app: &app, node_id: id, arrival: arrival_ms(ms) }.dispatch("ip", &frame, &mut st)
         };
         send(0, json!({
             "boot_id": "b1", "iface": "eth0", "mem_total": 1000, "swap_total": 0,

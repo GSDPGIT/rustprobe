@@ -4,7 +4,7 @@
 use crate::api::endpoint::*;
 use std::net::IpAddr;
 use crate::db::db_blocking;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -26,12 +26,47 @@ pub const QUEUE: usize = 64;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 
-const EVENT_NAMES: &[&str] = &[
-    "offline", "online", "traffic", "expiry", "renew", "cpu", "cpu_ok", "mem", "mem_ok", "disk",
-    "disk_ok", "loss", "loss_ok", "cert", "container", "smart", "service", "service_ok", "oom",
-    "ssh", "rbl", "homelab", "homelab_ok", "domain", "domain_ok", "push", "push_ok", "digest",
-    "login", "test",
-];
+// Delivery, event selectors and log replay must agree on each event.
+// The fallback retains the original "retry" label for unknown log entries.
+type Palette = (&'static str, u32);
+const GREEN: Palette = ("green", 0x10B981);
+const BLUE: Palette = ("blue", 0x3B82F6);
+const RED: Palette = ("red", 0xEF4444);
+const ORANGE: Palette = ("orange", 0xF59E0B);
+
+pub(super) struct Event {
+    name: &'static str,
+    pub bucket: &'static str,
+    palette: Palette,
+}
+
+macro_rules! catalog {
+    ($($bucket:literal { $($name:literal: $color:ident),+ })+) => {
+        pub(super) fn event(key: &str) -> Event {
+            match key {
+                $($($name => Event { name: $name, bucket: $bucket, palette: $color },)+)+
+                _ => Event { name: "retry", bucket: "other", palette: BLUE },
+            }
+        }
+    };
+}
+
+catalog! {
+    "offline" { "offline": RED, "online": GREEN, "push": RED, "push_ok": GREEN }
+    "traffic" { "traffic": ORANGE }
+    "expiry" { "expiry": ORANGE, "renew": BLUE }
+    "load" {
+        "cpu": ORANGE, "cpu_ok": GREEN, "mem": ORANGE, "mem_ok": GREEN,
+        "disk": ORANGE, "disk_ok": GREEN, "loss": ORANGE, "loss_ok": GREEN
+    }
+    "cert" { "cert": ORANGE, "domain": RED, "domain_ok": GREEN }
+    "hardware" { "container": RED, "smart": RED, "oom": RED, "homelab": RED, "homelab_ok": GREEN }
+    "service" { "service": RED, "service_ok": GREEN }
+    "security" { "ssh": RED, "rbl": RED }
+    "digest" { "digest": BLUE }
+    "login" { "login": BLUE }
+    "other" { "test": GREEN }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Note {
@@ -50,16 +85,10 @@ struct SendErr {
     shown: String,
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    let options = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    options.timeout(Duration::from_secs(15)).build().unwrap_or_default()
+});
 
 pub(super) fn site_title(app: &App) -> String {
     read_nonempty(app, "site_name").unwrap_or_else(|| "RustProbe".into())
@@ -72,17 +101,20 @@ pub(super) fn format_clock(ts: i64, zone: Zone) -> String {
         .unwrap_or_default()
 }
 
-fn severity_palette(event: &str, title: &str) -> (&'static str, u32) {
-    if title.starts_with("🟢") {
-        return ("green", 0x10B981);
+impl Note {
+    fn palette(&self) -> Palette {
+        // Some recovery notices intentionally reuse the failure event.
+        if self.title.starts_with("🟢") { GREEN } else { event(self.event).palette }
     }
-    match event {
-        "offline" | "container" | "smart" | "service" | "oom" | "homelab" | "ssh" | "rbl"
-        | "domain" | "push" => ("red", 0xEF4444),
-        "online" | "cpu_ok" | "mem_ok" | "disk_ok" | "loss_ok" | "service_ok" | "homelab_ok"
-        | "domain_ok" | "push_ok" | "test" => ("green", 0x10B981),
-        "traffic" | "expiry" | "cpu" | "mem" | "disk" | "loss" | "cert" => ("orange", 0xF59E0B),
-        _ => ("blue", 0x3B82F6),
+
+    pub(super) fn test(message: String) -> Self {
+        Self {
+            event: "test",
+            title: "✅ 测试通知".into(),
+            message,
+            time: Utc::now().timestamp(),
+            ..Self::default()
+        }
     }
 }
 
@@ -91,10 +123,10 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
     let zone = app.db.hub_zone();
     let clock = || format_clock(note.time, zone.clone());
     let heading = format!("[{site}] {}", note.title);
-    let (card_tpl, embed_color) = severity_palette(note.event, &note.title);
+    let (card_tpl, embed_color) = note.palette();
 
     let req = match &target.delivery {
-        Delivery::Telegram { token, chat, text } => http_client()
+        Delivery::Telegram { token, chat, text } => HTTP
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
             .json(&json!({
                 "chat_id": chat,
@@ -110,7 +142,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
             if !secret.is_empty() {
                 body["device_key"] = json!(secret);
             }
-            http_client().post(url).json(&body)
+            HTTP.post(url).json(&body)
         }
         Delivery::Feishu { url, secret } => {
             let mut body = json!({
@@ -134,7 +166,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 body["timestamp"] = json!(ts.to_string());
                 body["sign"] = json!(sign_feishu(ts, secret));
             }
-            http_client().post(url).json(&body)
+            HTTP.post(url).json(&body)
         }
         Delivery::Dingtalk { url, secret } => {
             let endpoint = if secret.is_empty() {
@@ -148,7 +180,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 note.message.replace('\n', "\n\n"),
                 clock()
             );
-            http_client().post(endpoint).json(&json!({
+            HTTP.post(endpoint).json(&json!({
                 "msgtype": "markdown",
                 "markdown": { "title": heading, "text": md }
             }))
@@ -158,11 +190,11 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 "**{}**\n{}\n> <font color=\"comment\">{}</font>",
                 heading, note.message, clock()
             );
-            http_client()
+            HTTP
                 .post(url)
                 .json(&json!({ "msgtype": "markdown", "markdown": { "content": md } }))
         }
-        Delivery::Discord { url } => http_client().post(url).json(&json!({
+        Delivery::Discord { url } => HTTP.post(url).json(&json!({
             "embeds": [{
                 "title": heading,
                 "description": note.message,
@@ -182,7 +214,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
             for (k, v) in custom {
                 hdr_map.insert(k, v);
             }
-            http_client()
+            HTTP
                 .post(url)
                 .headers(hdr_map)
                 .body(render_template(body, note, &site, zone, true))
@@ -196,34 +228,55 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
         detail: format!("{:#}", anyhow::Error::from(err.without_url())),
     })?;
     let status = resp.status();
-    let code = status.as_u16();
     let snippet = resp.chunk().await.ok().flatten().unwrap_or_default();
+    target.delivery.receipt(status, &snippet)
+}
 
-    if status.is_success() {
-        if matches!(target.delivery, Delivery::Feishu { .. } | Delivery::Dingtalk { .. } | Delivery::Wecom { .. }) {
-            check_receipt(&snippet, code)?;
+impl Delivery {
+    fn receipt(&self, status: StatusCode, body: &[u8]) -> Result<u16, SendErr> {
+        let code = status.as_u16();
+        if !status.is_success() {
+            let hint = self.error_hint(code);
+            let preview: String = String::from_utf8_lossy(body).chars().take(300).collect();
+            return Err(SendErr {
+                retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+                http_code: i64::from(code),
+                shown: format!("{hint}（HTTP {code}）"),
+                detail: format!("{status}: {}", preview.trim()),
+            });
         }
-        return Ok(code);
+        if matches!(self, Self::Feishu { .. } | Self::Dingtalk { .. } | Self::Wecom { .. }) {
+            check_receipt(body, code)?;
+        }
+        Ok(code)
     }
 
-    let hint = match (matches!(target.delivery, Delivery::Telegram { .. }), code) {
-        (_, 300..=399) => "地址发生了跳转，请填写跳转后的地址",
-        (true, 401 | 404) => "Bot Token 不对",
-        (true, 400) => "Chat ID 不对，或者 bot 还没有加入这个会话",
-        (true, 403) => "bot 被这个会话移除或屏蔽了",
-        (_, 401 | 403) => "对方拒绝了鉴权，检查 URL 或请求头里的凭据",
-        (_, 404) => "地址不存在，检查 URL",
-        (_, 429) => "发送太频繁，被对方限流",
-        (_, 500..) => "对方服务器出错",
-        _ => "对方拒收了这条消息，检查请求体格式",
-    };
-    let preview: String = String::from_utf8_lossy(&snippet).chars().take(300).collect();
-    Err(SendErr {
-        retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
-        http_code: i64::from(code),
-        shown: format!("{hint}（HTTP {code}）"),
-        detail: format!("{status}: {}", preview.trim()),
-    })
+    fn error_hint(&self, code: u16) -> &'static str {
+        match code {
+            300..=399 => "地址发生了跳转，请填写跳转后的地址",
+            401 | 404 if matches!(self, Self::Telegram { .. }) => "Bot Token 不对",
+            400 if matches!(self, Self::Telegram { .. }) => "Chat ID 不对，或者 bot 还没有加入这个会话",
+            403 if matches!(self, Self::Telegram { .. }) => "bot 被这个会话移除或屏蔽了",
+            401 | 403 => "对方拒绝了鉴权，检查 URL 或请求头里的凭据",
+            404 => "地址不存在，检查 URL",
+            429 => "发送太频繁，被对方限流",
+            500.. => "对方服务器出错",
+            _ => "对方拒收了这条消息，检查请求体格式",
+        }
+    }
+}
+
+#[test]
+fn notification_receipts_keep_retry_and_provider_semantics() {
+    let route = Delivery::Wecom { url: String::new() };
+    let receipt = |status| route.receipt(status, br#"{"errcode":42}"#).err().unwrap();
+    assert!(!receipt(StatusCode::OK).retryable);
+    assert!(!receipt(StatusCode::FORBIDDEN).retryable);
+    assert!(receipt(StatusCode::TOO_MANY_REQUESTS).retryable);
+    assert!(receipt(StatusCode::BAD_GATEWAY).retryable);
+    assert_eq!(event("service_ok").bucket, "service");
+    assert_eq!(event("service_ok").palette, GREEN);
+    assert_eq!(event("unlisted").name, "retry");
 }
 
 fn check_receipt(body: &[u8], code: u16) -> Result<(), SendErr> {
@@ -320,7 +373,7 @@ pub fn signed_in(app: &App, method: &str, ip: IpAddr) {
     }
 }
 
-async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>) {
+async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>, _work: tokio::sync::SemaphorePermit<'static>) {
     static HTTP_SLOTS: Semaphore = Semaphore::const_new(16);
     for attempt in 1..=MAX_ATTEMPTS {
         let Ok(slot) = HTTP_SLOTS.acquire().await else { return };
@@ -342,18 +395,19 @@ async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>) {
 pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     static WORK_SLOTS: Semaphore = Semaphore::const_new(64);
 
-    let (push_tx, mut push_rx) = mpsc::channel::<(String, String)>(64);
+    // Keep the site name at enqueue time and share the message with every
+    // destination. Even a full Web Push queue needs no second message copy.
+    let (push_tx, mut queue) = mpsc::channel::<(String, Arc<Note>)>(QUEUE);
     let push_hub = app.clone();
     tokio::spawn(async move {
-        while let Some((title, body)) = push_rx.recv().await {
-            let _ = crate::webpush::broadcast_scope(&push_hub, "admin", &title, &body, "/admin").await;
+        while let Some((title, event)) = queue.recv().await {
+            let _ = crate::webpush::broadcast_scope(&push_hub, "admin", &title, &event.message, "/admin").await;
         }
     });
 
-    while let Some(note) = inbox.recv().await {
-        let note = Arc::new(note);
+    while let Some(note) = inbox.recv().await.map(Arc::new) {
         let push_heading = format!("[{}] {}", site_title(&app), note.title);
-        if push_tx.try_send((push_heading, note.message.clone())).is_err() {
+        if push_tx.try_send((push_heading, Arc::clone(&note))).is_err() {
             warn!("Web Push queue is full; dropped an administrator notification");
         }
         for target in resolve_targets(&app, &note) {
@@ -368,12 +422,7 @@ pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
                 log_attempt(&app, &target, &note, &err);
                 continue;
             };
-            let hub = app.clone();
-            let note = Arc::clone(&note);
-            tokio::spawn(async move {
-                let _guard = permit;
-                deliver_one(hub, target, note).await;
-            });
+            tokio::spawn(deliver_one(app.clone(), target, Arc::clone(&note), permit));
         }
     }
 }
@@ -456,20 +505,10 @@ async fn send_direct_batch(
     }
 }
 
-fn test_note(message: String) -> Note {
-    Note {
-        event: "test",
-        title: "✅ 测试通知".into(),
-        message,
-        time: Utc::now().timestamp(),
-        ..Default::default()
-    }
-}
-
 const NO_TARGETS: &str = "还没有配置通知渠道";
 
 pub async fn test(Admin(app): Admin) -> Response {
-    let note = test_note("收到这条说明通知渠道可用".into());
+    let note = Note::test("收到这条说明通知渠道可用".into());
     let targets = resolve_targets(&app, &note);
     send_direct_batch(&app, &targets, &note, NO_TARGETS, || {
         Json(json!({ "sent": targets.iter().map(|target| &target.label).collect::<Vec<_>>() })).into_response()
@@ -485,7 +524,7 @@ pub async fn test_channel(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     let Some(target) = build_target(&app, &row) else {
         return answer(StatusCode::BAD_REQUEST, "该通知通道配置不完整");
     };
-    let note = test_note(format!("通道「{}」连接正常", row.name));
+    let note = Note::test(format!("通道「{}」连接正常", row.name));
     send_direct_batch(&app, &[target], &note, NO_TARGETS, || {
         Json(json!({ "ok": true, "sent": [row.name] })).into_response()
     }).await
@@ -519,13 +558,8 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         Ok(None) => return answer(StatusCode::NOT_FOUND, "告警记录不存在"),
         Err(err) => return fail(err),
     };
-    let ev = EVENT_NAMES
-        .iter()
-        .copied()
-        .find(|&k| k == row.event)
-        .unwrap_or("retry");
     let note = Note {
-        event: ev,
+        event: event(&row.event).name,
         node: row.node_name,
         groups: Vec::new(),
         title: row.title,
