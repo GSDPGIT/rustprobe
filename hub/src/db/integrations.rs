@@ -170,7 +170,7 @@ impl Db {
         apply_sql(
             tx,
             "INSERT INTO domain_watch (id, name, domain, port, expect_dns, interval_secs, alert_days, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, input.name, input.domain, i64::from(input.port), input.expect_dns, input.interval_secs, input.alert_days, Utc::now().timestamp()],
+            params![id, input.name, input.domain, i64::from(input.port), input.expect_dns, input.interval_secs, input.alert_days, crate::unix_now()],
         )?;
         Ok(id)
     }
@@ -241,7 +241,7 @@ impl Db {
             tx,
             "INSERT INTO push_check (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![id, input.name, digest, sealed, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), Utc::now().timestamp(), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
+            params![id, input.name, digest, sealed, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), crate::unix_now(), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
         )?;
         Ok((id, token))
     }
@@ -403,73 +403,73 @@ impl PushCheckInput {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn untimed_heartbeats_survive_the_chart_boundary() {
-        let rows: Vec<_> = (0..721).map(|ts| Heartbeat {
-            ts, ok: ts != 2, ping_ms: (ts == 0).then_some(-1), msg: ts.to_string(),
-        }).collect();
-        let chart = Heartbeat::chart(&rows);
-        assert_eq!(chart[0], json!({ "ts": 1, "ok": true, "ping_ms": null, "msg": "1" }));
-        assert_eq!(chart[1], json!(rows[2]));
-        assert_eq!(chart[360], json!(rows[720]));
+scenarios! {
+    @check {
+        untimed_heartbeats_survive_the_chart_boundary {
+            let rows: Vec<_> = (0..721).map(|ts| Heartbeat {
+                ts, ok: ts != 2, ping_ms: (ts == 0).then_some(-1), msg: ts.to_string(),
+            }).collect();
+            let chart = Heartbeat::chart(&rows);
+            assert_eq!(chart[0], json!({ "ts": 1, "ok": true, "ping_ms": null, "msg": "1" }));
+            assert_eq!(chart[1], json!(rows[2]));
+            assert_eq!(chart[360], json!(rows[720]));
+        }
     }
 
-    storage_case!(push_check_rebinds_nodes_tracks_streak_and_computes_history_stats, |db| {
-        let a = db.seed_node("PO0-HK", true, "t-a");
-        let b = db.seed_node("PO0-JP", true, "t-b");
-        let input = PushCheckInput::linked("Home->Exit", "Home", a, "Home -> Exit", 2);
-        assert!(input.notify && input.grace_secs == 60);
-        let (pm_id, tok) = db.create_push_check(&input).expect("create linked check");
-        let t0 = 1_770_000_000i64;
+    @check(db = crate::db::Db::open(":memory:")?) {
+        push_check_rebinds_nodes_tracks_streak_and_computes_history_stats {
+            let a = db.seed_node("PO0-HK", true, "t-a");
+            let b = db.seed_node("PO0-JP", true, "t-b");
+            let input = PushCheckInput::linked("Home->Exit", "Home", a, "Home -> Exit", 2);
+            assert!(input.notify && input.grace_secs == 60);
+            let (pm_id, tok) = db.create_push_check(&input).expect("create linked check");
+            let t0 = 1_770_000_000i64;
 
-        let failure = |at| db.record_push_ping(&tok, Heartbeat::new(at, false, None, "timeout"), None, None)
-            .unwrap().unwrap();
-        let first = failure(t0);
-        assert_eq!((first.row.fail_streak, first.row.down_since), (1, 0));
-        assert!(first.transition().is_none());
-        let second = failure(t0 + 60).transition().expect("new outage");
-        assert_eq!((second.fail_streak, second.down_since), (2, t0 + 60));
+            let failure = |at| db.record_push_ping(&tok, Heartbeat::new(at, false, None, "timeout"), None, None)
+                .unwrap().unwrap();
+            let first = failure(t0);
+            assert_eq!((first.row.fail_streak, first.row.down_since), (1, 0));
+            assert!(first.transition().is_none());
+            let second = failure(t0 + 60).transition().expect("new outage");
+            assert_eq!((second.fail_streak, second.down_since), (2, t0 + 60));
 
-        let sample = Heartbeat::new(t0 + 120, true, Some(50), "ok");
-        let restored = db.record_push_ping(&tok, sample, Some("po0-jp"), Some("Home→JP")).unwrap().unwrap();
-        assert_eq!(restored.previous_down, t0 + 60);
-        let r3 = restored.transition().expect("recovery");
-        assert_eq!(r3.node_id, Some(b));
-        assert_eq!(r3.name, "Home→JP");
+            let sample = Heartbeat::new(t0 + 120, true, Some(50), "ok");
+            let restored = db.record_push_ping(&tok, sample, Some("po0-jp"), Some("Home→JP")).unwrap().unwrap();
+            assert_eq!(restored.previous_down, t0 + 60);
+            let r3 = restored.transition().expect("recovery");
+            assert_eq!(r3.node_id, Some(b));
+            assert_eq!(r3.name, "Home→JP");
 
-        let hist = db.push_check_history(pm_id, 24, t0 + 180, None).unwrap().unwrap();
-        assert_eq!(hist["stats"]["count"], 3);
-        assert_eq!(hist["stats"]["latest_ms"], 50);
-        assert!(!hist.to_string().contains(&tok));
-        let mut viewer = SessionMeta {
-            role: "viewer".into(), allowed_groups: "unrelated".into(),
-            username: "reader".into(), expires_at: 0, user_id: 1,
-        };
-        let scoped = |user: &SessionMeta| db.push_check_history(pm_id, 24, t0 + 180, Some(user)).unwrap();
-        assert!(scoped(&viewer).is_none());
-        viewer.allowed_groups = "*".into();
-        assert_eq!(scoped(&viewer).unwrap()["stats"], hist["stats"]);
+            let hist = db.push_check_history(pm_id, 24, t0 + 180, None).unwrap().unwrap();
+            assert_eq!(hist["stats"]["count"], 3);
+            assert_eq!(hist["stats"]["latest_ms"], 50);
+            assert!(!hist.to_string().contains(&tok));
+            let mut viewer = SessionMeta {
+                role: "viewer".into(), allowed_groups: "unrelated".into(),
+                username: "reader".into(), expires_at: 0, user_id: 1,
+            };
+            let scoped = |user: &SessionMeta| db.push_check_history(pm_id, 24, t0 + 180, Some(user)).unwrap();
+            assert!(scoped(&viewer).is_none());
+            viewer.allowed_groups = "*".into();
+            assert_eq!(scoped(&viewer).unwrap()["stats"], hist["stats"]);
 
-        let cards = db.public_push_checks(t0 + 3660, false, None).unwrap();
-        assert_eq!(cards[0]["samples"].as_array().unwrap().len(), 3);
-        assert_eq!(cards[0]["fail_rate_1h"], 50.0);
-        assert_eq!(cards[0]["avg_ms_1h"], 50.0);
-        db.execute_for_test("UPDATE node SET public = 0");
-        let quiet = db.public_push_checks(t0 + 4000, false, None).unwrap();
-        assert_eq!(quiet[0]["samples"], cards[0]["samples"]);
-        assert!(quiet[0]["avg_ms_1h"].is_null());
-        assert!(quiet[0]["node_id"].is_null());
-        assert_eq!(db.public_push_checks(t0 + 4000, true, None).unwrap()[0]["node_id"], b);
+            let cards = db.public_push_checks(t0 + 3660, false, None).unwrap();
+            assert_eq!(cards[0]["samples"].as_array().unwrap().len(), 3);
+            assert_eq!(cards[0]["fail_rate_1h"], 50.0);
+            assert_eq!(cards[0]["avg_ms_1h"], 50.0);
+            db.execute_for_test("UPDATE node SET public = 0");
+            let quiet = db.public_push_checks(t0 + 4000, false, None).unwrap();
+            assert_eq!(quiet[0]["samples"], cards[0]["samples"]);
+            assert!(quiet[0]["avg_ms_1h"].is_null());
+            assert!(quiet[0]["node_id"].is_null());
+            assert_eq!(db.public_push_checks(t0 + 4000, true, None).unwrap()[0]["node_id"], b);
 
-        assert!(db.expire_checks(t0 + 240).unwrap().is_empty());
-        let late = db.expire_checks(t0 + 241).unwrap();
-        assert_eq!(late.len(), 1);
-        assert_eq!((late[0].id, late[0].down_since), (pm_id, t0 + 241));
-        assert_eq!(late[0].last_status, "down");
-        assert!(db.expire_checks(t0 + 242).unwrap().is_empty());
-    });
+            assert!(db.expire_checks(t0 + 240).unwrap().is_empty());
+            let late = db.expire_checks(t0 + 241).unwrap();
+            assert_eq!(late.len(), 1);
+            assert_eq!((late[0].id, late[0].down_since), (pm_id, t0 + 241));
+            assert_eq!(late[0].last_status, "down");
+            assert!(db.expire_checks(t0 + 242).unwrap().is_empty());
+        }
+    }
 }

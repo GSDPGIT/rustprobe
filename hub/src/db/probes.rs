@@ -406,17 +406,18 @@ impl Db {
     }
 
     pub(crate) fn delete_ping_task(&self, id: i64) -> Result<()> {
-        let mut remaining = {
+        let nodes = {
             let writer = self.conn();
             apply_sql(&writer, "DELETE FROM ping_task WHERE id = ?1", [id])?;
-            history_nodes(&writer)?.into_iter()
+            history_nodes(&writer)?
         };
         let prune = "DELETE FROM ping_record WHERE node_id = ?1 AND task_id = ?2";
-        while let Some(node) = remaining.next() {
-            apply_sql(&self.conn(), prune, (node, id))?;
-            if remaining.len() > 0 {
+        // Yield between writers, never while the previous guard is live.
+        for (index, node) in nodes.into_iter().enumerate() {
+            if index != 0 {
                 let_waiters_in();
             }
+            apply_sql(&self.conn(), prune, (node, id))?;
         }
         apply_sql(&self.conn(), "DELETE FROM ping_record WHERE task_id = ?1", [id])
     }
@@ -676,163 +677,166 @@ impl PingTask {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::{Node, PushCheckInput};
+scenarios! {
+    shared {
+        use crate::db::{Node, PushCheckInput};
+    }
 
-    storage_case!(edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets, |db| {
-        let a = db.create_node(&Node::default(), "a")?;
-        let b = db.create_node(&Node::default(), "b")?;
-        let mut task = PingTask { name: "first".into(), nodes: vec![a], ..Default::default() };
-        task.id = db.save_ping_task(&task)?;
-        let other = db.save_ping_task(&PingTask::default())?;
-        assert_eq!(db.batch_bind_ping_tasks(&[b], &[other, task.id], true)?, 2);
-        task.base = Some(vec![a]);
-        task.nodes.clear();
-        db.save_ping_task(&task)?;
-        assert_eq!(db.ping_tasks()?[0].nodes, [b]);
-        let edit = |tasks, base| db.set_node_ping_tasks(b, &TaskSelection { tasks, base });
-        assert!(edit(vec![999], vec![other]).is_err());
-        assert!(edit(Vec::new(), vec![task.id])?);
-        let tasks = db.ping_tasks()?;
-        assert!(tasks[0].nodes.is_empty());
-        assert_eq!(tasks[1].nodes, [b]);
-
-        task.nodes = vec![a, b, b];
-        task.base = Some(Vec::new());
-        db.save_ping_task(&task)?;
-        assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
-        task.base = Some(task.nodes.clone());
-        task.nodes = vec![a, 999];
-        assert!(db.save_ping_task(&task).is_err());
-        assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
-    });
-
-    #[test]
-    fn loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows() {
-        for tasks in [4, 25, 64] {
-            let db = Db::memory();
-            let src = db.create_node(&Node::default(), "test-node").unwrap();
-            let add_task = |index: usize, kind: &str, interval| {
-                let task = PingTask::fixture(src, &format!("task-{index}"), "example.test", kind, interval);
-                db.save_ping_task(&task).unwrap()
-            };
-            let quick = add_task(0, "icmp", 5);
-            let slow = add_task(1, "tcp", 300);
-            let single = add_task(2, "http", 60);
-            for index in 3..tasks {
-                add_task(index, "tcp", 60);
-            }
-            if tasks == 64 {
-                let other = db.seed_node("other", false, "other-token");
-                let spare = PingTask::fixture(other, "spare", "example.test", "tcp", 60);
-                let extra = db.save_ping_task(&spare).unwrap();
-                assert_eq!(db.batch_bind_ping_tasks(&[src], &[quick], true).unwrap(), 0);
-                assert!(db.batch_bind_ping_tasks(&[other, src], &[extra, slow], true).is_err());
-                let dispatch = |node| {
-                    let frame: Value = serde_json::from_str(&db.ping_task_frame(node).unwrap()).unwrap();
-                    assert_eq!(frame["method"], "ping.tasks");
-                    frame
+    @check {
+        loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows {
+            for tasks in [4, 25, 64] {
+                let db = Db::memory();
+                let src = db.create_node(&Node::default(), "test-node").unwrap();
+                let add_task = |index: usize, kind: &str, interval| {
+                    let task = PingTask::fixture(src, &format!("task-{index}"), "example.test", kind, interval);
+                    db.save_ping_task(&task).unwrap()
                 };
-                let one = dispatch(other);
-                assert_eq!(one["params"].as_array().unwrap().len(), 1);
-                assert_eq!(one["params"][0]["id"], extra);
-                assert_eq!(dispatch(src)["params"].as_array().unwrap().len(), 64);
-                assert_eq!(dispatch(-1)["params"], json!([]));
+                let quick = add_task(0, "icmp", 5);
+                let slow = add_task(1, "tcp", 300);
+                let single = add_task(2, "http", 60);
+                for index in 3..tasks {
+                    add_task(index, "tcp", 60);
+                }
+                if tasks == 64 {
+                    let other = db.seed_node("other", false, "other-token");
+                    let spare = PingTask::fixture(other, "spare", "example.test", "tcp", 60);
+                    let extra = db.save_ping_task(&spare).unwrap();
+                    assert_eq!(db.batch_bind_ping_tasks(&[src], &[quick], true).unwrap(), 0);
+                    assert!(db.batch_bind_ping_tasks(&[other, src], &[extra, slow], true).is_err());
+                    let dispatch = |node| {
+                        let frame: Value = serde_json::from_str(&db.ping_task_frame(node).unwrap()).unwrap();
+                        assert_eq!(frame["method"], "ping.tasks");
+                        frame
+                    };
+                    let one = dispatch(other);
+                    assert_eq!(one["params"].as_array().unwrap().len(), 1);
+                    assert_eq!(one["params"][0]["id"], extra);
+                    assert_eq!(dispatch(src)["params"].as_array().unwrap().len(), 64);
+                    assert_eq!(dispatch(-1)["params"], json!([]));
+                }
+                let now = 1_770_000_000;
+                assert!(db.probe_diag_summary(now).unwrap().is_empty());
+                assert!(db.recent_ping_loss(&[src], now).unwrap().is_empty());
+                db.insert_pings(src, &[
+                    (quick, now - 181, -1),
+                    (quick, now - 180, 1),
+                    (quick, now, -1),
+                    (slow, now - 901, 12),
+                    (slow, now - 900, -1),
+                    (slow, now - 100, -1),
+                    (single, now - 1, -1),
+                ]).unwrap();
+                db.commit_batch();
+                let diag = db.probe_diag_summary(now).unwrap()[&src];
+                assert_eq!((diag.total, diag.dead, diag.icmp_ok), (2, 1, 1));
+                assert_eq!((diag.tcp_http_total, diag.tcp_http_dead), (1, 1));
+                let losses = db.recent_ping_loss(&[src, src, 999], now).unwrap();
+                assert_eq!(losses.len(), 1);
+                assert_eq!(losses[&src], ("task-1".into(), 100.0));
+                db.insert_pings(src, &[(slow, now, 1)]).unwrap();
+                db.commit_batch();
+                assert_eq!(db.recent_ping_loss(&[src], now).unwrap()[&src], ("task-2".into(), 100.0));
+                let short = db.recent_ping_loss_window(&[src], now, 60).unwrap();
+                assert_eq!(short[&src], ("task-0".into(), 100.0));
             }
-            let now = 1_770_000_000;
-            assert!(db.probe_diag_summary(now).unwrap().is_empty());
-            assert!(db.recent_ping_loss(&[src], now).unwrap().is_empty());
-            db.insert_pings(src, &[
-                (quick, now - 181, -1),
-                (quick, now - 180, 1),
-                (quick, now, -1),
-                (slow, now - 901, 12),
-                (slow, now - 900, -1),
-                (slow, now - 100, -1),
-                (single, now - 1, -1),
-            ]).unwrap();
-            db.commit_batch();
-            let diag = db.probe_diag_summary(now).unwrap()[&src];
-            assert_eq!((diag.total, diag.dead, diag.icmp_ok), (2, 1, 1));
-            assert_eq!((diag.tcp_http_total, diag.tcp_http_dead), (1, 1));
-            let losses = db.recent_ping_loss(&[src, src, 999], now).unwrap();
-            assert_eq!(losses.len(), 1);
-            assert_eq!(losses[&src], ("task-1".into(), 100.0));
-            db.insert_pings(src, &[(slow, now, 1)]).unwrap();
-            db.commit_batch();
-            assert_eq!(db.recent_ping_loss(&[src], now).unwrap()[&src], ("task-2".into(), 100.0));
-            let short = db.recent_ping_loss_window(&[src], now, 60).unwrap();
-            assert_eq!(short[&src], ("task-0".into(), 100.0));
         }
     }
 
-    storage_case!(ping_relay_feeds_push_check_and_stays_hidden_from_matrix, |db| {
-        let src = db.seed_node("SRC", true, "t1");
-        let dst = db.seed_node("DST", true, "t2");
-        let link = PushCheckInput::linked("Relay", "card", dst, "SRC -> DST", 3);
-        assert!(link.notify && link.grace_secs == 60);
-        let (pm_id, _) = db.create_push_check(&link).expect("create relay");
-        let mut relay = PingTask::fixture(src, "RelayTask", "1.1.1.1", "icmp", 60);
-        relay.chain = format!("push:{pm_id}");
-        let tid = db.save_ping_task(&relay).unwrap();
-        let now = 1_770_000_600i64;
-        db.insert_pings(src, &[(tid, now, 32)]).unwrap();
-        let pms = db.public_push_checks(now + 5, true, None).unwrap();
-        let hit = pms.iter().find(|v| v["id"].as_i64() == Some(pm_id)).unwrap();
-        assert_eq!(hit["last_ping_ms"].as_i64(), Some(32));
-        let matrix = db.latency_matrix(1, ProbeScope::All, now + 5).unwrap();
-        assert!(matrix["tasks"].as_array().unwrap().iter().all(|t| t["id"].as_i64() != Some(tid)));
+    @check(db = crate::db::Db::open(":memory:")?) {
+        edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets {
+            let a = db.create_node(&Node::default(), "a")?;
+            let b = db.create_node(&Node::default(), "b")?;
+            let mut task = PingTask { name: "first".into(), nodes: vec![a], ..Default::default() };
+            task.id = db.save_ping_task(&task)?;
+            let other = db.save_ping_task(&PingTask::default())?;
+            assert_eq!(db.batch_bind_ping_tasks(&[b], &[other, task.id], true)?, 2);
+            task.base = Some(vec![a]);
+            task.nodes.clear();
+            db.save_ping_task(&task)?;
+            assert_eq!(db.ping_tasks()?[0].nodes, [b]);
+            let edit = |tasks, base| db.set_node_ping_tasks(b, &TaskSelection { tasks, base });
+            assert!(edit(vec![999], vec![other]).is_err());
+            assert!(edit(Vec::new(), vec![task.id])?);
+            let tasks = db.ping_tasks()?;
+            assert!(tasks[0].nodes.is_empty());
+            assert_eq!(tasks[1].nodes, [b]);
 
-        let samples = [
-            (tid, now + 60, -1),
-            (tid, now + 120, -1),
-            (tid, now + 180, -1),
-            (tid, now + 240, -1),
-            (tid, now + 300, 42),
-            (tid, now + 360, 41),
-        ];
-        assert!(db.insert_pings(dst, &samples).unwrap().is_empty());
+            task.nodes = vec![a, b, b];
+            task.base = Some(Vec::new());
+            db.save_ping_task(&task)?;
+            assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
+            task.base = Some(task.nodes.clone());
+            task.nodes = vec![a, 999];
+            assert!(db.save_ping_task(&task).is_err());
+            assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
+        }
 
-        db.execute_for_test(
-            "CREATE TEMP TRIGGER reject_fourth BEFORE INSERT ON push_sample
+        ping_relay_feeds_push_check_and_stays_hidden_from_matrix {
+            let src = db.seed_node("SRC", true, "t1");
+            let dst = db.seed_node("DST", true, "t2");
+            let link = PushCheckInput::linked("Relay", "card", dst, "SRC -> DST", 3);
+            assert!(link.notify && link.grace_secs == 60);
+            let (pm_id, _) = db.create_push_check(&link).expect("create relay");
+            let mut relay = PingTask::fixture(src, "RelayTask", "1.1.1.1", "icmp", 60);
+            relay.chain = format!("push:{pm_id}");
+            let tid = db.save_ping_task(&relay).unwrap();
+            let now = 1_770_000_600i64;
+            db.insert_pings(src, &[(tid, now, 32)]).unwrap();
+            let pms = db.public_push_checks(now + 5, true, None).unwrap();
+            let hit = pms.iter().find(|v| v["id"].as_i64() == Some(pm_id)).unwrap();
+            assert_eq!(hit["last_ping_ms"].as_i64(), Some(32));
+            let matrix = db.latency_matrix(1, ProbeScope::All, now + 5).unwrap();
+            assert!(matrix["tasks"].as_array().unwrap().iter().all(|t| t["id"].as_i64() != Some(tid)));
+
+            let samples = [
+                (tid, now + 60, -1),
+                (tid, now + 120, -1),
+                (tid, now + 180, -1),
+                (tid, now + 240, -1),
+                (tid, now + 300, 42),
+                (tid, now + 360, 41),
+            ];
+            assert!(db.insert_pings(dst, &samples).unwrap().is_empty());
+
+            db.execute_for_test(
+                "CREATE TEMP TRIGGER reject_fourth BEFORE INSERT ON push_sample
              WHEN NEW.ts = 1770000840 BEGIN SELECT RAISE(ABORT,'test failure'); END;",
-        );
-        assert!(db.insert_pings(src, &samples).is_err());
-        db.execute_for_test("DROP TRIGGER reject_fourth");
-        let prior = db.push_check(pm_id, false).unwrap().unwrap();
-        assert_eq!((prior.last_push_at, prior.fail_streak), (now, 0));
+            );
+            assert!(db.insert_pings(src, &samples).is_err());
+            db.execute_for_test("DROP TRIGGER reject_fourth");
+            let prior = db.push_check(pm_id, false).unwrap().unwrap();
+            assert_eq!((prior.last_push_at, prior.fail_streak), (now, 0));
 
-        let generation = db.rollback_gen();
-        let edges = db.insert_pings(src, &samples).unwrap();
-        assert_eq!(edges.len(), 2);
-        assert_eq!((edges[0].down_since, edges[0].fail_streak), (now + 180, 3));
-        assert_eq!(edges[0].last_msg, "AGENT_PROBE_TIMEOUT");
-        assert_eq!((edges[1].down_since, edges[1].last_ping_ms), (0, Some(42)));
-        assert_eq!(edges[1].last_push_at, now + 300);
-        assert!(db.current().is_autocommit());
-        assert_eq!(db.rollback_gen(), generation);
-        assert!(!db.batch_lost());
+            let generation = db.rollback_gen();
+            let edges = db.insert_pings(src, &samples).unwrap();
+            assert_eq!(edges.len(), 2);
+            assert_eq!((edges[0].down_since, edges[0].fail_streak), (now + 180, 3));
+            assert_eq!(edges[0].last_msg, "AGENT_PROBE_TIMEOUT");
+            assert_eq!((edges[1].down_since, edges[1].last_ping_ms), (0, Some(42)));
+            assert_eq!(edges[1].last_push_at, now + 300);
+            assert!(db.current().is_autocommit());
+            assert_eq!(db.rollback_gen(), generation);
+            assert!(!db.batch_lost());
 
-        // No edge: preserve the normal one-second batching path.
-        assert!(db.insert_pings(src, &[(tid, now + 420, 40)]).unwrap().is_empty());
-        assert!(!db.current().is_autocommit());
-    });
+            // No edge: preserve the normal one-second batching path.
+            assert!(db.insert_pings(src, &[(tid, now + 420, 40)]).unwrap().is_empty());
+            assert!(!db.current().is_autocommit());
+        }
 
-    storage_case!(explicit_batch_commit_reports_deferred_failure_once, |db| {
-        db.execute_for_test(
-            "PRAGMA foreign_keys = ON;
+        explicit_batch_commit_reports_deferred_failure_once {
+            db.execute_for_test(
+                "PRAGMA foreign_keys = ON;
              CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
-        );
-        let generation = db.rollback_gen();
-        let batch = db.batched().unwrap();
-        batch.execute("INSERT INTO child VALUES (1)", []).unwrap();
-        assert!(batch.commit().is_err());
-        assert!(db.batch_lost());
-        assert!(!db.batch_lost());
-        assert_eq!(db.rollback_gen(), generation + 1);
-        assert!(db.current().is_autocommit());
-    });
+            );
+            let generation = db.rollback_gen();
+            let batch = db.batched().unwrap();
+            batch.execute("INSERT INTO child VALUES (1)", []).unwrap();
+            assert!(batch.commit().is_err());
+            assert!(db.batch_lost());
+            assert!(!db.batch_lost());
+            assert_eq!(db.rollback_gen(), generation + 1);
+            assert!(db.current().is_autocommit());
+        }
+    }
 }

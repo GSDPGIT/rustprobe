@@ -40,7 +40,7 @@ impl Db {
                 title, message, status, http_code, error_msg)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                Utc::now().timestamp(),
+                crate::unix_now(),
                 entry.event,
                 entry.node_name,
                 entry.channel_id,

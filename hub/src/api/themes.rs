@@ -15,21 +15,20 @@ const THEME_ARCHIVE: &str = "theme.tar.gz";
 const RELEASE_CACHE_SECS: i64 = 6 * 3_600;
 const RELEASE_RETRY_SECS: i64 = 600;
 
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    #[serde(default)]
-    assets: Vec<GhAsset>,
+input_models! {
+    GhRelease {
+        tag_name: String,
+        assets: Vec<GhAsset> => (default),
+    }
+    GhAsset {
+        name: String,
+    }
 }
 
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-}
-
-#[derive(Deserialize)]
-pub struct Repository {
-    url: String,
+input_models! {
+    pub(crate) Repository {
+        url: String,
+    }
 }
 
 pub(crate) fn is_release_fresh(cached: &crate::Releases, now_ts: i64) -> bool {
@@ -66,7 +65,7 @@ async fn fetch_versions(app: &App) -> crate::Releases {
         }
         false => tokio::join!(fetch(&hub), fetch(&agent)),
     };
-    crate::Releases { read_at: Utc::now().timestamp(), hub, agent }
+    crate::Releases { read_at: crate::unix_now(), hub, agent }
 }
 
 pub async fn versions(Admin(app): Admin) -> Json<Value> {

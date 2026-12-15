@@ -447,7 +447,7 @@ impl Db {
     }
 
     pub(crate) fn prune(&self, keep_days: i64) -> Result<usize> {
-        let now = Utc::now().timestamp();
+        let now = crate::unix_now();
         let raw = now - keep_days.min(DETAIL_DAYS) * 86_400;
         let hourly = now - keep_days * 86_400;
         let plans = [("metric", true), ("ping_record", true), ("metric_hour", false), ("ping_hour", false)]
@@ -650,141 +650,144 @@ impl Db {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::Node;
+scenarios! {
+    shared {
+        use crate::db::Node;
 
-    fn archived_fixture(
-        db: &Db, id: i64, start: i64, point: impl Fn(i64) -> MetricSample, later_memory: i64,
-    ) -> i64 {
-        for minute in 0..5 {
-            let sample = MetricSample { ts: start + minute * 60, mem_used: 1000, ..point(minute) };
-            db.insert_metric(id, &sample).unwrap();
-        }
-        let later = start + 3 * 3600;
-        let trigger = MetricSample { ts: later, cpu: 20.0, mem_used: later_memory, ..MetricSample::default() };
-        db.insert_metric(id, &trigger).unwrap();
-        assert!(db.roll_up(later + 3600, 30).unwrap() >= 1);
-        later
-    }
-
-    storage_case!(rollup_compaction_and_chunked_metric_queries_stay_consistent, |db| {
-        let node = db.seed_node("tsdb", false, "tok-tsdb");
-        let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
-        let later = archived_fixture(&db, node, hour, |m| MetricSample {
-            cpu: 10.0 + m as f64, net_rx: 500, net_tx: 250, ..MetricSample::default()
-        }, 1200);
-
-        let before = db.metrics(node, Span::minutes(hour, 60)).unwrap();
-        let compacted = db.compact_chunks(later + 3_600, 3_600).unwrap();
-        assert_eq!(compacted, 5);
-        let after = db.metrics(node, Span::minutes(hour, 60)).unwrap();
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before[0]["cpu"], after[0]["cpu"]);
-        assert_eq!(before, after);
-        assert_eq!(db.compact_chunks(later + 3_600, 3_600).unwrap(), 0);
-    });
-
-    storage_case!(a_late_correction_survives_compaction_even_when_the_row_count_is_unchanged, |db| {
-        let id = db.seed_node("corrected", false, "late");
-        let hour = 490_000 * 3600;
-        let later = archived_fixture(&db, id, hour, |_| MetricSample {
-            cpu: 12.0, ..MetricSample::default()
-        }, 0);
-        db.insert_metric(id, &MetricSample {
-            ts: hour + 120,
-            cpu: 88.0,
-            mem_used: 2000,
-            ..Default::default()
-        }).unwrap();
-
-        let read = || db.metrics(id, Span::minutes(hour, 60)).unwrap();
-        let corrected = read();
-        assert_eq!(corrected[2]["cpu"], 88.0);
-        db.roll_up(later + 7200, 30).unwrap();
-        db.compact_chunks(later + 7200, 7200).unwrap();
-        assert_eq!(read(), corrected);
-    });
-
-    storage_case!(chart_stream_merges_overlaps_and_corrections_across_hour_boundaries, |db| {
-        let id = db.create_node(&Node { name: "overlap".into(), ..Default::default() }, "chart")?;
-        let sample = |ts, cpu| MetricSample { ts, cpu, ..Default::default() };
-        let save = |start: i64, block: &[MetricSample]| -> Result<()> {
-            db.conn().execute(
-                "INSERT INTO metric_chunk VALUES (?1, ?2, ?3, ?4)",
-                params![id, start, block.len() as i64, encode_chunk(block)?],
-            )?;
-            Ok(())
-        };
-        save(0, &[sample(1, 1.0), sample(3539, 5.0), sample(3599, 12.0)])?;
-        save(3500, &[sample(3599, 24.0), sample(3601, 60.0)])?;
-        save(7200, &[sample(7220, 18.0)])?;
-        db.conn().execute("INSERT INTO metric_chunk VALUES (?1, 10800, 1, X'00')", [id])?;
-        for row in [sample(3538, 2.0), sample(3601, 48.0), sample(11000, 70.0)] {
-            db.insert_metric(id, &row)?;
+        fn archived_fixture(
+            db: &Db, id: i64, start: i64, point: impl Fn(i64) -> MetricSample, later_memory: i64,
+        ) -> i64 {
+            for minute in 0..5 {
+                let sample = MetricSample { ts: start + minute * 60, mem_used: 1000, ..point(minute) };
+                db.insert_metric(id, &sample).unwrap();
+            }
+            let later = start + 3 * 3600;
+            let trigger = MetricSample { ts: later, cpu: 20.0, mem_used: later_memory, ..MetricSample::default() };
+            db.insert_metric(id, &trigger).unwrap();
+            assert!(db.roll_up(later + 3600, 30).unwrap() >= 1);
+            later
         }
 
-        let chart = db.metrics(id, Span::minutes(3538, 700))?;
-        assert_eq!(chart.len(), 3);
-        assert_eq!(chart[0]["minutes"], 4);
-        assert_eq!(chart[0]["cpu"], 19.75);
-        assert_eq!(chart[0]["cpu_max"], 48.0);
-        assert_eq!(chart[1]["cpu"], 18.0);
-        assert_eq!(chart[2]["cpu"], 70.0);
-        let exact = db.metrics(id, Span::minutes(3599, 1))?;
-        assert_eq!(exact[0]["cpu"], 24.0);
-        assert_eq!(exact[1]["cpu"], 48.0);
-    });
-
-    storage_case!(compaction_requires_matching_content_and_length, |db| {
-        let node = db.create_node(&Node { name: "length".into(), ..Default::default() }, "length")?;
-        let samples = [60, 120].map(|ts| MetricSample { ts, ..Default::default() });
-        db.insert_metric(node, &samples[0])?;
-        assert!(!matches_archive(&db.conn(), node, 0, &samples)?);
-        db.insert_metric(node, &samples[1])?;
-        let conn = db.conn();
-        assert!(!matches_archive(&conn, node, 0, &samples[..1])?);
-        assert!(matches_archive(&conn, node, 0, &samples)?);
-    });
-
-    #[test]
-    fn hub_restart_window_exempts_brief_upgrade_downtime_from_sla() {
-        let windows = vec![(5, 9), (0, 2), (2, 5), (2, 3), (9, 9), (12, 11), (11, 12)];
-        assert_eq!(merge_intervals(windows), [(0, 9), (11, 12)]);
-        for (hour, minute, expected_today) in [(6, 0, 100), (0, 2, 255)] {
-            let now = "2026-12-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
-                + chrono::Duration::minutes(hour * 60 + minute);
-            check_restart_window(now, expected_today);
-        }
-    }
-
-    fn check_restart_window(now: DateTime<Utc>, expected_today: u8) {
-        let db = Db::memory();
-        let node = db.seed_node("sla", false, "tok-sla");
-        let outage = db.seed_node("down", false, "down");
-        let base = now.timestamp() - 600;
-        db.execute_for_test(&format!("UPDATE node SET created_at = {base}"));
-        for i in 0..5 {
-            db.insert_metric(node, &MetricSample {
-                ts: base + i * 60,
-                cpu: 5.0,
-                ..Default::default()
-            }).unwrap();
-            if i < 2 {
-                db.insert_metric(outage, &MetricSample {
+        fn check_restart_window(now: DateTime<Utc>, expected_today: u8) {
+            let db = Db::memory();
+            let node = db.seed_node("sla", false, "tok-sla");
+            let outage = db.seed_node("down", false, "down");
+            let base = now.timestamp() - 600;
+            db.execute_for_test(&format!("UPDATE node SET created_at = {base}"));
+            for i in 0..5 {
+                db.insert_metric(node, &MetricSample {
                     ts: base + i * 60,
                     cpu: 5.0,
                     ..Default::default()
                 }).unwrap();
+                if i < 2 {
+                    db.insert_metric(outage, &MetricSample {
+                        ts: base + i * 60,
+                        cpu: 5.0,
+                        ..Default::default()
+                    }).unwrap();
+                }
+            }
+            db.record_hub_stop(base + 300).unwrap();
+            db.record_hub_restart(base + 420).unwrap();
+            let sla = db.sla_summary(now, &Zone::hub(Some("UTC"))).unwrap();
+            let (pct, bars) = sla.get(&node).copied().unwrap();
+            assert_eq!(pct, Some(100.0));
+            assert_eq!(bars.unwrap()[29], expected_today);
+            assert!(sla[&outage].0.unwrap() < 100.0, "real downtime outside the grace period counts");
+        }
+    }
+
+    @check {
+        hub_restart_window_exempts_brief_upgrade_downtime_from_sla {
+            let windows = vec![(5, 9), (0, 2), (2, 5), (2, 3), (9, 9), (12, 11), (11, 12)];
+            assert_eq!(merge_intervals(windows), [(0, 9), (11, 12)]);
+            for (hour, minute, expected_today) in [(6, 0, 100), (0, 2, 255)] {
+                let now = "2026-12-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                    + chrono::Duration::minutes(hour * 60 + minute);
+                check_restart_window(now, expected_today);
             }
         }
-        db.record_hub_stop(base + 300).unwrap();
-        db.record_hub_restart(base + 420).unwrap();
-        let sla = db.sla_summary(now, &Zone::hub(Some("UTC"))).unwrap();
-        let (pct, bars) = sla.get(&node).copied().unwrap();
-        assert_eq!(pct, Some(100.0));
-        assert_eq!(bars.unwrap()[29], expected_today);
-        assert!(sla[&outage].0.unwrap() < 100.0, "real downtime outside the grace period counts");
+    }
+
+    @check(db = crate::db::Db::open(":memory:")?) {
+        rollup_compaction_and_chunked_metric_queries_stay_consistent {
+            let node = db.seed_node("tsdb", false, "tok-tsdb");
+            let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
+            let later = archived_fixture(&db, node, hour, |m| MetricSample {
+                cpu: 10.0 + m as f64, net_rx: 500, net_tx: 250, ..MetricSample::default()
+            }, 1200);
+
+            let before = db.metrics(node, Span::minutes(hour, 60)).unwrap();
+            let compacted = db.compact_chunks(later + 3_600, 3_600).unwrap();
+            assert_eq!(compacted, 5);
+            let after = db.metrics(node, Span::minutes(hour, 60)).unwrap();
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before[0]["cpu"], after[0]["cpu"]);
+            assert_eq!(before, after);
+            assert_eq!(db.compact_chunks(later + 3_600, 3_600).unwrap(), 0);
+        }
+
+        a_late_correction_survives_compaction_even_when_the_row_count_is_unchanged {
+            let id = db.seed_node("corrected", false, "late");
+            let hour = 490_000 * 3600;
+            let later = archived_fixture(&db, id, hour, |_| MetricSample {
+                cpu: 12.0, ..MetricSample::default()
+            }, 0);
+            db.insert_metric(id, &MetricSample {
+                ts: hour + 120,
+                cpu: 88.0,
+                mem_used: 2000,
+                ..Default::default()
+            }).unwrap();
+
+            let read = || db.metrics(id, Span::minutes(hour, 60)).unwrap();
+            let corrected = read();
+            assert_eq!(corrected[2]["cpu"], 88.0);
+            db.roll_up(later + 7200, 30).unwrap();
+            db.compact_chunks(later + 7200, 7200).unwrap();
+            assert_eq!(read(), corrected);
+        }
+
+        chart_stream_merges_overlaps_and_corrections_across_hour_boundaries {
+            let id = db.create_node(&Node { name: "overlap".into(), ..Default::default() }, "chart")?;
+            let sample = |ts, cpu| MetricSample { ts, cpu, ..Default::default() };
+            let save = |start: i64, block: &[MetricSample]| -> Result<()> {
+                db.conn().execute(
+                    "INSERT INTO metric_chunk VALUES (?1, ?2, ?3, ?4)",
+                    params![id, start, block.len() as i64, encode_chunk(block)?],
+                )?;
+                Ok(())
+            };
+            save(0, &[sample(1, 1.0), sample(3539, 5.0), sample(3599, 12.0)])?;
+            save(3500, &[sample(3599, 24.0), sample(3601, 60.0)])?;
+            save(7200, &[sample(7220, 18.0)])?;
+            db.conn().execute("INSERT INTO metric_chunk VALUES (?1, 10800, 1, X'00')", [id])?;
+            for row in [sample(3538, 2.0), sample(3601, 48.0), sample(11000, 70.0)] {
+                db.insert_metric(id, &row)?;
+            }
+
+            let chart = db.metrics(id, Span::minutes(3538, 700))?;
+            assert_eq!(chart.len(), 3);
+            assert_eq!(chart[0]["minutes"], 4);
+            assert_eq!(chart[0]["cpu"], 19.75);
+            assert_eq!(chart[0]["cpu_max"], 48.0);
+            assert_eq!(chart[1]["cpu"], 18.0);
+            assert_eq!(chart[2]["cpu"], 70.0);
+            let exact = db.metrics(id, Span::minutes(3599, 1))?;
+            assert_eq!(exact[0]["cpu"], 24.0);
+            assert_eq!(exact[1]["cpu"], 48.0);
+        }
+
+        compaction_requires_matching_content_and_length {
+            let node = db.create_node(&Node { name: "length".into(), ..Default::default() }, "length")?;
+            let samples = [60, 120].map(|ts| MetricSample { ts, ..Default::default() });
+            db.insert_metric(node, &samples[0])?;
+            assert!(!matches_archive(&db.conn(), node, 0, &samples)?);
+            db.insert_metric(node, &samples[1])?;
+            let conn = db.conn();
+            assert!(!matches_archive(&conn, node, 0, &samples[..1])?);
+            assert!(matches_archive(&conn, node, 0, &samples)?);
+        }
     }
 }

@@ -356,146 +356,152 @@ pub fn remove(themes_dir: &Path, short: &str) -> Result<()> {
     fs::remove_dir_all(target.0).map_err(Into::into)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frontend::fixture::{Package, manifest};
+scenarios! {
+    shared {
+        use crate::frontend::fixture::{Package, manifest};
 
-    fn shown(result: Result<Theme>) -> String {
-        result.unwrap_err().downcast::<crate::Shown>().unwrap().0
+        fn shown(result: Result<Theme>) -> String {
+            result.unwrap_err().downcast::<crate::Shown>().unwrap().0
+        }
     }
 
-    storage_case!(path_containment_blocks_traversal_and_symlinks, "theme-containment", |tmp| {
-        let base = &tmp.0;
-        let dist = base.join("pkg/dist");
-        fs::create_dir_all(dist.join("assets")).unwrap();
-        fs::write(dist.join("assets/ok.js"), "ok").unwrap();
-        fs::write(base.join("secret"), "nope").unwrap();
+    @check(tmp = crate::scratch::TempDir::new("theme-containment")) {
+        path_containment_blocks_traversal_and_symlinks {
+            let base = &tmp.0;
+            let dist = base.join("pkg/dist");
+            fs::create_dir_all(dist.join("assets")).unwrap();
+            fs::write(dist.join("assets/ok.js"), "ok").unwrap();
+            fs::write(base.join("secret"), "nope").unwrap();
 
-        assert_eq!(read_inside(&dist, "assets/ok.js").unwrap(), b"ok");
-        for outside in ["../../secret", "/etc/passwd"] {
-            assert!(read_inside(&dist, outside).is_none(), "{outside}");
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(base.join("secret"), dist.join("assets/sym")).unwrap();
-            assert!(read_inside(&dist, "assets/sym").is_none());
-        }
-    });
-
-    storage_case!(size_and_entry_ceilings_are_enforced_at_boundary, "theme-limits", |tmp| {
-        let base = &tmp.0;
-        let spec = manifest("x", "x", "1");
-        let package = |fill: &dyn Fn(&mut Package)| {
-            let mut archive = Package::theme(&spec, b"x", 0o644);
-            archive.directory("dist/");
-            fill(&mut archive);
-            install(base, archive.finish().as_slice(), None)
-        };
-        let install_sizes = |sizes: &[u64]| package(&|archive| {
-            for (index, bytes) in sizes.iter().copied().enumerate() {
-                archive.zeros(&format!("dist/{index}.bin"), bytes);
+            assert_eq!(read_inside(&dist, "assets/ok.js").unwrap(), b"ok");
+            for outside in ["../../secret", "/etc/passwd"] {
+                assert!(read_inside(&dist, outside).is_none(), "{outside}");
             }
-        });
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(base.join("secret"), dist.join("assets/sym")).unwrap();
+                assert!(read_inside(&dist, "assets/sym").is_none());
+            }
+        }
+    }
 
-        let headroom = MAX_TOTAL_EXPANDED - (spec.len() as u64 + 1);
-        assert!(install_sizes(&[MAX_SINGLE_FILE]).is_ok());
-        assert!(install_sizes(&[MAX_SINGLE_FILE + 1]).is_err());
-        let mut sizes = vec![MAX_SINGLE_FILE; 7];
-        sizes.push(headroom - 7 * MAX_SINGLE_FILE);
-        assert!(install_sizes(&sizes).is_ok());
-        sizes.push(1);
-        assert!(install_sizes(&sizes).is_err());
-
-        let pack_entries = |total: usize| package(&|archive| {
-            // Three fixed entries, then pairs (directory + file). Alternate
-            // explicit and implicit directories; both count against the limit.
-            let remaining = total - 3;
-            for index in 0..remaining / 2 {
-                if index & 1 == 0 {
-                    archive.directory(&format!("d{index}/"));
+    @check(tmp = crate::scratch::TempDir::new("theme-limits")) {
+        size_and_entry_ceilings_are_enforced_at_boundary {
+            let base = &tmp.0;
+            let spec = manifest("x", "x", "1");
+            let package = |fill: &dyn Fn(&mut Package)| {
+                let mut archive = Package::theme(&spec, b"x", 0o644);
+                archive.directory("dist/");
+                fill(&mut archive);
+                install(base, archive.finish().as_slice(), None)
+            };
+            let install_sizes = |sizes: &[u64]| package(&|archive| {
+                for (index, bytes) in sizes.iter().copied().enumerate() {
+                    archive.zeros(&format!("dist/{index}.bin"), bytes);
                 }
-                archive.file(&format!("d{index}/f"), b"x", 0o644);
-            }
-            if remaining & 1 != 0 {
-                archive.file("dist/extra", b"x", 0o644);
-            }
-        });
-        assert!(pack_entries(MAX_ENTRIES).is_ok());
-        assert_eq!(
-            shown(pack_entries(MAX_ENTRIES + 1)),
-            format!("主题包里的文件和目录超过 {MAX_ENTRIES} 个")
-        );
-    });
+            });
 
-    storage_case!(install_replace_reject_corrupt_and_remove_lifecycle, "theme-lifecycle", |tmp| {
-        let base = &tmp.0;
-        let sample_meta = manifest("RustProbe", "sample", "1");
+            let headroom = MAX_TOTAL_EXPANDED - (spec.len() as u64 + 1);
+            assert!(install_sizes(&[MAX_SINGLE_FILE]).is_ok());
+            assert!(install_sizes(&[MAX_SINGLE_FILE + 1]).is_err());
+            let mut sizes = vec![MAX_SINGLE_FILE; 7];
+            sizes.push(headroom - 7 * MAX_SINGLE_FILE);
+            assert!(install_sizes(&sizes).is_ok());
+            sizes.push(1);
+            assert!(install_sizes(&sizes).is_err());
 
-        let load = |bytes: &[u8]| install(base, bytes, None);
-        let sample = |index: &[u8]| Package::theme(&sample_meta, index, 0o666);
-        let publish = |archive: Package| load(&archive.finish()).unwrap();
-        assert_eq!(publish(sample(b"v1")).short, "sample");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(base.join("sample/dist/index.html")).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o644);
+            let pack_entries = |total: usize| package(&|archive| {
+                // Three fixed entries, then pairs (directory + file). Alternate
+                // explicit and implicit directories; both count against the limit.
+                let remaining = total - 3;
+                for index in 0..remaining / 2 {
+                    if index & 1 == 0 {
+                        archive.directory(&format!("d{index}/"));
+                    }
+                    archive.file(&format!("d{index}/f"), b"x", 0o644);
+                }
+                if remaining & 1 != 0 {
+                    archive.file("dist/extra", b"x", 0o644);
+                }
+            });
+            assert!(pack_entries(MAX_ENTRIES).is_ok());
+            assert_eq!(
+                shown(pack_entries(MAX_ENTRIES + 1)),
+                format!("主题包里的文件和目录超过 {MAX_ENTRIES} 个")
+            );
         }
+    }
 
-        let mut second = sample(b"v2");
-        second.file("dist/old.js", b"x", 0o666);
-        publish(second);
-        publish(sample(b"v3"));
-        assert!(!base.join("sample/dist/old.js").exists());
+    @check(tmp = crate::scratch::TempDir::new("theme-lifecycle")) {
+        install_replace_reject_corrupt_and_remove_lifecycle {
+            let base = &tmp.0;
+            let sample_meta = manifest("RustProbe", "sample", "1");
 
-        let mut incomplete = Package::new();
-        incomplete.file("theme.json", &sample_meta, 0o666);
-        assert!(load(&incomplete.finish()).is_err());
-        let mut linked = sample(b"x");
-        linked.symlink("dist/l", "/etc/passwd");
-        assert!(load(&linked.finish()).is_err());
-        assert!(install(base, sample(b"v4").finish().as_slice(), Some("other")).is_err());
-        assert_eq!(shown(load(b"PK\x03\x04")), ERR_NOT_GZIP);
-
-        let mut damaged = sample(b"v9").finish();
-        assert_eq!(shown(load(&damaged[..damaged.len() / 2])), ERR_CORRUPT);
-        let crc = damaged.len() - 8;
-        damaged[crc] ^= 1;
-        assert_eq!(shown(load(&damaged)), ERR_CORRUPT);
-        assert_eq!(fs::read(base.join("sample/dist/index.html")).unwrap(), b"v3");
-
-        let mut previewed = sample(b"v3");
-        previewed.file("preview.png", b"PNG", 0o666);
-        publish(previewed);
-        assert_eq!(preview(base, "sample").unwrap(), b"PNG");
-
-        let mut replacement = Package::theme(&manifest("默认主题", "default", "9"), b"d1", 0o666);
-        replacement.file("preview.png", b"DISK", 0o666);
-        publish(replacement);
-        let app = crate::frontend::fixture::app_at(base);
-        let check_default = |builtin: bool| {
-            let catalog = themes(&app).unwrap();
-            let defaults: Vec<_> = catalog.iter().filter(|item| item.short == "default").collect();
-            assert_eq!(defaults.len(), 1);
-            assert_eq!(catalog[0].short, "default");
-            assert_eq!(catalog[0].builtin, builtin);
-            let current = installed_theme(&app, "default").unwrap().unwrap();
-            assert_eq!(catalog[0].version, current.version);
-            assert_eq!(current.builtin, builtin);
-            if !builtin {
-                assert_eq!(current.version, "9");
-                assert_eq!(preview(base, "default").as_deref(), Some(b"DISK".as_slice()));
+            let load = |bytes: &[u8]| install(base, bytes, None);
+            let sample = |index: &[u8]| Package::theme(&sample_meta, index, 0o666);
+            let publish = |archive: Package| load(&archive.finish()).unwrap();
+            assert_eq!(publish(sample(b"v1")).short, "sample");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(base.join("sample/dist/index.html")).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o644);
             }
-        };
-        check_default(false);
-        remove(base, "default").unwrap();
-        check_default(true);
 
-        assert!(valid_short("my-theme_2") && !valid_short("../x") && !valid_short("a/b"));
-        assert!(selectable(&app, "") && selectable(&app, "default") && selectable(&app, "sample"));
-        remove(base, "sample").unwrap();
-        assert!(!selectable(&app, "sample"));
-        assert!(remove(base, "sample").is_err());
-    });
+            let mut second = sample(b"v2");
+            second.file("dist/old.js", b"x", 0o666);
+            publish(second);
+            publish(sample(b"v3"));
+            assert!(!base.join("sample/dist/old.js").exists());
+
+            let mut incomplete = Package::new();
+            incomplete.file("theme.json", &sample_meta, 0o666);
+            assert!(load(&incomplete.finish()).is_err());
+            let mut linked = sample(b"x");
+            linked.symlink("dist/l", "/etc/passwd");
+            assert!(load(&linked.finish()).is_err());
+            assert!(install(base, sample(b"v4").finish().as_slice(), Some("other")).is_err());
+            assert_eq!(shown(load(b"PK\x03\x04")), ERR_NOT_GZIP);
+
+            let mut damaged = sample(b"v9").finish();
+            assert_eq!(shown(load(&damaged[..damaged.len() / 2])), ERR_CORRUPT);
+            let crc = damaged.len() - 8;
+            damaged[crc] ^= 1;
+            assert_eq!(shown(load(&damaged)), ERR_CORRUPT);
+            assert_eq!(fs::read(base.join("sample/dist/index.html")).unwrap(), b"v3");
+
+            let mut previewed = sample(b"v3");
+            previewed.file("preview.png", b"PNG", 0o666);
+            publish(previewed);
+            assert_eq!(preview(base, "sample").unwrap(), b"PNG");
+
+            let mut replacement = Package::theme(&manifest("默认主题", "default", "9"), b"d1", 0o666);
+            replacement.file("preview.png", b"DISK", 0o666);
+            publish(replacement);
+            let app = crate::frontend::fixture::app_at(base);
+            let check_default = |builtin: bool| {
+                let catalog = themes(&app).unwrap();
+                let defaults: Vec<_> = catalog.iter().filter(|item| item.short == "default").collect();
+                assert_eq!(defaults.len(), 1);
+                assert_eq!(catalog[0].short, "default");
+                assert_eq!(catalog[0].builtin, builtin);
+                let current = installed_theme(&app, "default").unwrap().unwrap();
+                assert_eq!(catalog[0].version, current.version);
+                assert_eq!(current.builtin, builtin);
+                if !builtin {
+                    assert_eq!(current.version, "9");
+                    assert_eq!(preview(base, "default").as_deref(), Some(b"DISK".as_slice()));
+                }
+            };
+            check_default(false);
+            remove(base, "default").unwrap();
+            check_default(true);
+
+            assert!(valid_short("my-theme_2") && !valid_short("../x") && !valid_short("a/b"));
+            assert!(selectable(&app, "") && selectable(&app, "default") && selectable(&app, "sample"));
+            remove(base, "sample").unwrap();
+            assert!(!selectable(&app, "sample"));
+            assert!(remove(base, "sample").is_err());
+        }
+    }
 }

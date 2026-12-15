@@ -219,7 +219,7 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
 
 fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option<Registration>> {
     let until = setting(conn, "register_until")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-    if crate::api::left_of(until, Utc::now().timestamp()) == 0 {
+    if crate::api::left_of(until, crate::unix_now()) == 0 {
         return Ok(Some(Registration::Closed));
     }
     let stored = setting(conn, "register_key_hash")?.unwrap_or_default();
@@ -424,7 +424,7 @@ impl Db {
             params![
                 id, name, sealed, node.public, node.price, node.currency, node.billing_cycle,
                 node.expires_at, node.remark, node.traffic_limit, node.traffic_mode, node.traffic_reset_day,
-                Utc::now().timestamp(), node.traffic_reset_time, node.billing_timezone, node.traffic_base,
+                crate::unix_now(), node.traffic_reset_time, node.billing_timezone, node.traffic_base,
                 node.mute_until, digest, node.watch_targets, node.probe_extra,
             ],
         )?;
@@ -708,160 +708,163 @@ impl Db {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::{Local, TimeZone};
-
-    storage_case!(page_scope_unions_names_and_ids_without_exposing_private_rows, |db| {
-        let add = |group: &str, public| db.create_node(&Node {
-            group: group.into(), public, name: group.into(), ..Node::default()
-        }, &format!("key-{group}"));
-        let east = add("East", true)?;
-        let west = add("West", true)?;
-        let hidden = add("east", false)?;
-        let north = add("Ä", true)?;
-        db.reorder(Sequence::Nodes, &[north, west, hidden, east])?;
-        let select = |ids: &[i64], groups| -> Result<Vec<i64>> {
-            let rows = db.page_nodes(ids, groups)?;
-            assert!(rows.iter().all(|node| node.public && node.token.is_empty()));
-            Ok(rows.into_iter().map(|row| row.id).collect())
-        };
-        assert_eq!(select(&[hidden, west, east, west], " EAST , east, ä ")?, [west, east]);
-        assert_eq!(select(&[west], "eAst")?, [west, east]);
-        assert_eq!(select(&[], " , ")?, [north, west, east]);
-        assert!(select(&[hidden], "none")?.is_empty());
-    });
-
-    storage_case!(missing_batch_member_rolls_back_earlier_edits, |db| {
-        let id = db.seed_node("original", false, "batch-rollback");
-        let patch = NodePatch { name: Some("renamed".into()), ..NodePatch::default() };
-        assert!(!db.update_nodes(&[id, id + 1], &patch)?);
-        assert_eq!(db.node(id)?.unwrap().name, "original");
-        assert!(db.update_nodes(&[id], &patch)?);
-        assert_eq!(db.node(id)?.unwrap().name, "renamed");
-    });
-
-    storage_case!(editable_node_columns_round_trip_without_overwriting_host_facts, |db| {
-        let id = db.create_node(&Node::default(), "persisted")?;
-        let data = serde_json::json!({
-            "name": "east", "public": true, "price": 22.5, "currency": "EUR",
-            "billing_cycle": "yearly", "expires_at": "2029-03-04", "remark": "internal",
-            "public_remark": "external", "traffic_limit": 420, "traffic_base": 1000,
-            "traffic_mode": "max", "traffic_reset_day": 23, "traffic_reset_time": 3600,
-            "billing_timezone": "Asia/Hong_Kong", "notify": true, "group": "pool",
-            "country_pin": "DE", "ipv4_pin": "192.0.2.4", "ipv6_pin": "2001:db8::1",
-            "mute_until": 1750000000, "watch_targets": "web", "probe_extra": 7
-        });
-        assert!(db.update_node(id, &serde_json::from_value(data.clone())?)?);
-        let stored = serde_json::to_value(db.nodes()?.remove(0))?;
-        for (field, expected) in data.as_object().unwrap() {
-            assert_eq!(&stored[field], expected, "{field}");
-        }
-        let clear = serde_json::json!({"expires_at": null, "token": "ignored", "mem_total": 9});
-        assert!(db.update_node(id, &serde_json::from_value(clear)?)?);
-        let actual = db.node(id)?.unwrap();
-        assert_eq!(actual.expires_at, None);
-        assert_eq!(actual.token, "persisted");
-        assert_eq!(actual.mem_total, 0);
-        assert_eq!(actual.name, "east");
-    });
-
-    storage_case!(unsuccessful_insert_does_not_publish_an_allocation, |db| {
-        let first = db.create_node(&Node::default(), "first").unwrap();
-        db.execute_for_test(
-            "CREATE TEMP TRIGGER cancel_traffic BEFORE INSERT ON traffic
-             BEGIN SELECT RAISE(ABORT, 'allocation interrupted'); END;",
-        );
-        assert!(db.create_node(&Node::default(), "second").is_err());
-        assert_eq!(db.get("node_id_issued"), Some(first.to_string()));
-        assert_eq!(db.auth_setting("node_id_issued").unwrap(), Some(first.to_string()));
-        assert_eq!(db.nodes().unwrap().len(), 1);
-        db.execute_for_test("DROP TRIGGER cancel_traffic");
-        let next = db.create_node(&Node::default(), "second").unwrap();
-        assert_eq!(next, first + 1);
-        assert_eq!(db.get("node_id_issued"), Some(next.to_string()));
-    });
-
-    storage_case!(failed_batch_deletion_keeps_nodes_and_ping_history, |db| {
-        let a = db.seed_node("first", false, "one");
-        let b = db.seed_node("last", false, "two");
-        db.execute_for_test(&format!(
-            "INSERT INTO ping_record VALUES ({a}, 7, 180, 5);
-             CREATE TEMP TRIGGER interrupt BEFORE DELETE ON node
-             WHEN OLD.id = {b} BEGIN SELECT RAISE(ABORT, 'cancel delete'); END;"
-        ));
-        assert!(db.delete_nodes(&[a, b]).is_err());
-        assert_eq!(db.present_nodes(&[b, 999, a]).unwrap(), [b, a]);
-        let history = || db.conn()
-            .query_row("SELECT COUNT(*) FROM ping_record", [], |row| row.get::<_, i64>(0))
-            .unwrap();
-        assert_eq!(history(), 1);
-        db.execute_for_test("DROP TRIGGER interrupt");
-        assert_eq!(db.delete_nodes(&[a, b, 999]).unwrap(), 2);
-        assert!(db.present_nodes(&[a, b]).unwrap().is_empty());
-        assert_eq!(history(), 0);
-    });
-
-    #[test]
-    fn billing_period_clamps_short_months_and_respects_reset_time() {
-        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
-        assert_eq!(period_start(d("2026-02-28"), 31), d("2026-02-28"));
-        assert_eq!(period_start(d("2026-02-27"), 31), d("2026-01-31"));
-        assert_eq!(period_start(d("2026-01-14"), 15), d("2025-12-15"));
-
-        let utc = Zone::hub(Some("UTC"));
-        let ts_before = Utc.with_ymd_and_hms(2026, 3, 10, 7, 59, 0).unwrap();
-        let ts_at = Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0).unwrap();
-        assert_eq!(billing_date(ts_before, 8 * 3_600, &utc), d("2026-03-09"));
-        assert_eq!(billing_date(ts_at, 8 * 3_600, &utc), d("2026-03-10"));
-        let march = Utc.with_ymd_and_hms(2028, 3, 31, 8, 0, 0).unwrap();
-        assert_eq!(next_reset(d("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
+scenarios! {
+    shared {
+        use chrono::{Local, TimeZone};
     }
 
-    storage_case!(traffic_accumulates_handles_reboots_and_billing_rollover, |db| {
-        let id = db.seed_node("vps", false, "tok-1");
-        let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 10, 0, 0).unwrap();
-        let point = |epoch, counters, seconds| Transfer {
-            epoch, counters, arrival: t0 + chrono::Duration::seconds(seconds),
-        };
-        let first = db.accumulate(id, point("bootA", (1_000, 500), 0), None).unwrap();
-        assert_eq!((first.total_rx, first.total_tx), (0, 0));
+    @check {
+        billing_period_clamps_short_months_and_respects_reset_time {
+            let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+            assert_eq!(period_start(d("2026-02-28"), 31), d("2026-02-28"));
+            assert_eq!(period_start(d("2026-02-27"), 31), d("2026-01-31"));
+            assert_eq!(period_start(d("2026-01-14"), 15), d("2025-12-15"));
 
-        let second = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
-        assert_eq!((second.total_rx, second.total_tx, second.month_rx), (400, 400, 400));
+            let utc = Zone::hub(Some("UTC"));
+            let ts_before = Utc.with_ymd_and_hms(2026, 3, 10, 7, 59, 0).unwrap();
+            let ts_at = Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0).unwrap();
+            assert_eq!(billing_date(ts_before, 8 * 3_600, &utc), d("2026-03-09"));
+            assert_eq!(billing_date(ts_at, 8 * 3_600, &utc), d("2026-03-10"));
+            let march = Utc.with_ymd_and_hms(2028, 3, 31, 8, 0, 0).unwrap();
+            assert_eq!(next_reset(d("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
+        }
+    }
 
-        // Counter rollback under same boot_id adds 0 rather than decreasing.
-        let rolled = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
-        assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
+    @check(db = crate::db::Db::open(":memory:")?) {
+        page_scope_unions_names_and_ids_without_exposing_private_rows {
+            let add = |group: &str, public| db.create_node(&Node {
+                group: group.into(), public, name: group.into(), ..Node::default()
+            }, &format!("key-{group}"));
+            let east = add("East", true)?;
+            let west = add("West", true)?;
+            let hidden = add("east", false)?;
+            let north = add("Ä", true)?;
+            db.reorder(Sequence::Nodes, &[north, west, hidden, east])?;
+            let select = |ids: &[i64], groups| -> Result<Vec<i64>> {
+                let rows = db.page_nodes(ids, groups)?;
+                assert!(rows.iter().all(|node| node.public && node.token.is_empty()));
+                Ok(rows.into_iter().map(|row| row.id).collect())
+            };
+            assert_eq!(select(&[hidden, west, east, west], " EAST , east, ä ")?, [west, east]);
+            assert_eq!(select(&[west], "eAst")?, [west, east]);
+            assert_eq!(select(&[], " , ")?, [north, west, east]);
+            assert!(select(&[hidden], "none")?.is_empty());
+        }
 
-        // Unseen reboot after last_seen books counters since boot.
-        db.touch_seen(id, t0.timestamp() + 120, [None; 3]).unwrap();
-        let rebooted = db
-            .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
-            .unwrap();
-        assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
-    });
+        missing_batch_member_rolls_back_earlier_edits {
+            let id = db.seed_node("original", false, "batch-rollback");
+            let patch = NodePatch { name: Some("renamed".into()), ..NodePatch::default() };
+            assert!(!db.update_nodes(&[id, id + 1], &patch)?);
+            assert_eq!(db.node(id)?.unwrap().name, "original");
+            assert!(db.update_nodes(&[id], &patch)?);
+            assert_eq!(db.node(id)?.unwrap().name, "renamed");
+        }
 
-    storage_case!(node_facts_cache_previous_country_and_token_lookup_is_constant_time, |db| {
-        let id = db.seed_node("hk", false, "secret-token");
-        assert_eq!(db.node_by_token("secret-token").unwrap(), Some(id));
-        assert_eq!(db.node_by_token("wrong").unwrap(), None);
+        editable_node_columns_round_trip_without_overwriting_host_facts {
+            let id = db.create_node(&Node::default(), "persisted")?;
+            let data = serde_json::json!({
+                "name": "east", "public": true, "price": 22.5, "currency": "EUR",
+                "billing_cycle": "yearly", "expires_at": "2029-03-04", "remark": "internal",
+                "public_remark": "external", "traffic_limit": 420, "traffic_base": 1000,
+                "traffic_mode": "max", "traffic_reset_day": 23, "traffic_reset_time": 3600,
+                "billing_timezone": "Asia/Hong_Kong", "notify": true, "group": "pool",
+                "country_pin": "DE", "ipv4_pin": "192.0.2.4", "ipv6_pin": "2001:db8::1",
+                "mute_until": 1750000000, "watch_targets": "web", "probe_extra": 7
+            });
+            assert!(db.update_node(id, &serde_json::from_value(data.clone())?)?);
+            let stored = serde_json::to_value(db.nodes()?.remove(0))?;
+            for (field, expected) in data.as_object().unwrap() {
+                assert_eq!(&stored[field], expected, "{field}");
+            }
+            let clear = serde_json::json!({"expires_at": null, "token": "ignored", "mem_total": 9});
+            assert!(db.update_node(id, &serde_json::from_value(clear)?)?);
+            let actual = db.node(id)?.unwrap();
+            assert_eq!(actual.expires_at, None);
+            assert_eq!(actual.token, "persisted");
+            assert_eq!(actual.mem_total, 0);
+            assert_eq!(actual.name, "east");
+        }
 
-        assert!(db.save_facts(id, &serde_json::json!({"os": "Debian <12>"}), "1.2.3.4", "1.2.3.4").unwrap());
-        assert_eq!(db.node(id).unwrap().unwrap().os, "Debian 12");
-        db.set_country(id, "HK", "1.2.3.4").unwrap();
-        assert!(!db.country_owed(id, "1.2.3.4").unwrap());
+        unsuccessful_insert_does_not_publish_an_allocation {
+            let first = db.create_node(&Node::default(), "first").unwrap();
+            db.execute_for_test(
+                "CREATE TEMP TRIGGER cancel_traffic BEFORE INSERT ON traffic
+             BEGIN SELECT RAISE(ABORT, 'allocation interrupted'); END;",
+            );
+            assert!(db.create_node(&Node::default(), "second").is_err());
+            assert_eq!(db.get("node_id_issued"), Some(first.to_string()));
+            assert_eq!(db.auth_setting("node_id_issued").unwrap(), Some(first.to_string()));
+            assert_eq!(db.nodes().unwrap().len(), 1);
+            db.execute_for_test("DROP TRIGGER cancel_traffic");
+            let next = db.create_node(&Node::default(), "second").unwrap();
+            assert_eq!(next, first + 1);
+            assert_eq!(db.get("node_id_issued"), Some(next.to_string()));
+        }
 
-        // Switching to a second IP clears country, switching back restores HK from country_prev without lookup.
-        assert!(db.save_facts(id, &serde_json::json!({}), "5.6.7.8", "5.6.7.8").unwrap());
-        assert!(!db.save_facts(id, &serde_json::json!({}), "1.2.3.4", "1.2.3.4").unwrap());
-        assert_eq!(db.node(id).unwrap().unwrap().country, "HK");
+        failed_batch_deletion_keeps_nodes_and_ping_history {
+            let a = db.seed_node("first", false, "one");
+            let b = db.seed_node("last", false, "two");
+            db.execute_for_test(&format!(
+                "INSERT INTO ping_record VALUES ({a}, 7, 180, 5);
+             CREATE TEMP TRIGGER interrupt BEFORE DELETE ON node
+             WHEN OLD.id = {b} BEGIN SELECT RAISE(ABORT, 'cancel delete'); END;"
+            ));
+            assert!(db.delete_nodes(&[a, b]).is_err());
+            assert_eq!(db.present_nodes(&[b, 999, a]).unwrap(), [b, a]);
+            let history = || db.conn()
+                .query_row("SELECT COUNT(*) FROM ping_record", [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(history(), 1);
+            db.execute_for_test("DROP TRIGGER interrupt");
+            assert_eq!(db.delete_nodes(&[a, b, 999]).unwrap(), 2);
+            assert!(db.present_nodes(&[a, b]).unwrap().is_empty());
+            assert_eq!(history(), 0);
+        }
 
-        assert!(db.reset_token(id, "rotated-token").unwrap());
-        assert_eq!(db.node_by_token("secret-token").unwrap(), None);
-        assert_eq!(db.node_by_token("rotated-token").unwrap(), Some(id));
+        traffic_accumulates_handles_reboots_and_billing_rollover {
+            let id = db.seed_node("vps", false, "tok-1");
+            let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 10, 0, 0).unwrap();
+            let point = |epoch, counters, seconds| Transfer {
+                epoch, counters, arrival: t0 + chrono::Duration::seconds(seconds),
+            };
+            let first = db.accumulate(id, point("bootA", (1_000, 500), 0), None).unwrap();
+            assert_eq!((first.total_rx, first.total_tx), (0, 0));
 
-        let _ = Local::now();
-    });
+            let second = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
+            assert_eq!((second.total_rx, second.total_tx, second.month_rx), (400, 400, 400));
+
+            // Counter rollback under same boot_id adds 0 rather than decreasing.
+            let rolled = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
+            assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
+
+            // Unseen reboot after last_seen books counters since boot.
+            db.touch_seen(id, t0.timestamp() + 120, [None; 3]).unwrap();
+            let rebooted = db
+                .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
+                .unwrap();
+            assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
+        }
+
+        node_facts_cache_previous_country_and_token_lookup_is_constant_time {
+            let id = db.seed_node("hk", false, "secret-token");
+            assert_eq!(db.node_by_token("secret-token").unwrap(), Some(id));
+            assert_eq!(db.node_by_token("wrong").unwrap(), None);
+
+            assert!(db.save_facts(id, &serde_json::json!({"os": "Debian <12>"}), "1.2.3.4", "1.2.3.4").unwrap());
+            assert_eq!(db.node(id).unwrap().unwrap().os, "Debian 12");
+            db.set_country(id, "HK", "1.2.3.4").unwrap();
+            assert!(!db.country_owed(id, "1.2.3.4").unwrap());
+
+            // Switching to a second IP clears country, switching back restores HK from country_prev without lookup.
+            assert!(db.save_facts(id, &serde_json::json!({}), "5.6.7.8", "5.6.7.8").unwrap());
+            assert!(!db.save_facts(id, &serde_json::json!({}), "1.2.3.4", "1.2.3.4").unwrap());
+            assert_eq!(db.node(id).unwrap().unwrap().country, "HK");
+
+            assert!(db.reset_token(id, "rotated-token").unwrap());
+            assert_eq!(db.node_by_token("secret-token").unwrap(), None);
+            assert_eq!(db.node_by_token("rotated-token").unwrap(), Some(id));
+
+            let _ = Local::now();
+        }
+    }
 }

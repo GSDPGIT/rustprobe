@@ -18,17 +18,15 @@ pub const MAX_CHUNK: usize = 8 * 1024 * 1024;
 pub const MAX_RESTORE: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_THEME: u64 = 32 * 1024 * 1024;
 
-#[derive(Deserialize)]
-pub(super) struct Chunk {
-    pub(crate) offset: u64,
-    pub(crate) total: u64,
-}
-
-#[derive(Deserialize)]
-pub struct ChunkRequest {
-    upload_id: String,
-    #[serde(flatten)]
-    chunk: Chunk,
+input_models! {
+    pub(crate) Chunk {
+        offset: u64,
+        total: u64,
+    }
+    pub(crate) ChunkRequest {
+        upload_id: String,
+        chunk: Chunk => (flatten),
+    }
 }
 
 struct UploadSlot {

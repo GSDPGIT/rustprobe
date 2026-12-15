@@ -792,11 +792,18 @@ pub async fn nodes((State(app), headers): SiteRequest) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-pub struct Window {
-    hours: Option<i64>,
-    points: Option<i64>,
-    series: Option<String>,
+input_models! {
+    pub(crate) Window {
+        hours: Option<i64>,
+        points: Option<i64>,
+        series: Option<String>,
+    }
+    pub(crate) HistoryHours {
+        hours: Option<i64>,
+    }
+    pub(crate) FocusProbesQuery {
+        limit: Option<usize>,
+    }
 }
 
 impl Window {
@@ -812,11 +819,6 @@ pub async fn metrics(request: SiteRequest, (Path(id), Query(window)): NodeChart)
     HistoryRead::Chart(id, window).run(request).await
 }
 
-#[derive(Deserialize)]
-pub struct HistoryHours {
-    hours: Option<i64>,
-}
-
 impl HistoryHours {
     pub(super) fn requested(&self) -> i64 {
         self.hours.unwrap_or(24)
@@ -825,11 +827,6 @@ impl HistoryHours {
 
 pub async fn latency_matrix(request: SiteRequest, Query(window): Query<HistoryHours>) -> Response {
     HistoryRead::Matrix(window.requested()).run(request).await
-}
-
-#[derive(Deserialize)]
-pub struct FocusProbesQuery {
-    limit: Option<usize>,
 }
 
 pub async fn focus_probes(request: SiteRequest, Query(query): Query<FocusProbesQuery>) -> Response {
@@ -867,7 +864,7 @@ impl HistoryRead {
                 return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, msg));
             }
         };
-        let at = Utc::now().timestamp();
+        let at = crate::unix_now();
         let result = app.db_task(move |db| self.read(db, at, viewer.as_ref().map(|v| &v.0))).await;
         let response = result.unwrap_or_else(fail);
         match cors {
@@ -954,7 +951,7 @@ impl RateBook {
     }
 
     async fn load(app: &App) -> Self {
-        let now = Utc::now().timestamp();
+        let now = crate::unix_now();
         if let Some(saved) = Self::restore(&app.db, now) {
             return saved;
         }
@@ -1000,109 +997,103 @@ pub async fn fx_rates((State(app), headers): SiteRequest) -> Response {
     with_public_cors(([(header::CONTENT_TYPE, "application/json")], body))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn fx_snapshot_expires_on_schedule_and_never_persists_fallback() -> anyhow::Result<()> {
-        let app = App::isolated();
-        let first = RateBook::snapshot(&app).await;
-        let fallback: Value = serde_json::from_slice(&first)?;
-        assert_eq!(fallback["source"], "fallback");
-        assert_eq!(first.as_ptr(), RateBook::snapshot(&app).await.as_ptr());
-        assert!(app.db.get("fx_rates_json").is_none());
-        let at = Utc::now().timestamp();
-        let saved = json!({"updated_at": at, "source": "live", "rates": fallback["rates"]});
-        app.db.set("fx_rates_json", &saved.to_string())?;
-        assert!(RateBook::restore(&app.db, at + FX_LIVE_TTL_SECS).is_none());
-        app.cache.rates.0.lock().await.deadline = 0;
-        let restored: Value = serde_json::from_slice(&RateBook::snapshot(&app).await)?;
-        assert_eq!(restored["base"], "USD");
-        assert_eq!(restored["source"], "live");
-        assert_eq!(restored["rates"], saved["rates"]);
-        Ok(())
-    }
-
-    #[test]
-    fn metrics_preserve_admin_order_and_public_hardware_filter() {
-        // Pin exact wire order independently of the projection declaration.
-        let required = report_contract().filter_map(|(name, required)| required.then_some(name));
-        let expected = "cpu disk_total disk_used load mem_total mem_used net_rx net_tx \
-                        procs swap_total swap_used tcp udp uptime";
-        assert_eq!(required.collect::<Vec<_>>(), expected.split_ascii_whitespace().collect::<Vec<_>>());
-        let report = serde_json::from_value(json!({
-            "iface": "eth1", "containers_running": 2, "ssh_status": "file"
-        })).unwrap();
-        let traffic = Traffic { total_rx: 1, total_tx: 2, month_rx: 3, month_tx: 4, ..Traffic::default() };
-        let render = |full, strip_hardware| {
-            serde_json::to_string(&MetricsView { report: &report, traffic: &traffic, full, strip_hardware }).unwrap()
-        };
-        for (admin, hidden, expected) in [
-            (true, false, r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#),
-            (false, false, r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
-            (false, true, r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
-        ] {
-            assert_eq!(render(admin, hidden), expected, "admin={admin}, hidden={hidden}");
+scenarios! {
+    @task(app = App::isolated()) {
+        fx_snapshot_expires_on_schedule_and_never_persists_fallback {
+            let first = RateBook::snapshot(&app).await;
+            let fallback: Value = serde_json::from_slice(&first)?;
+            assert_eq!(fallback["source"], "fallback");
+            assert_eq!(first.as_ptr(), RateBook::snapshot(&app).await.as_ptr());
+            assert!(app.db.get("fx_rates_json").is_none());
+            let at = Utc::now().timestamp();
+            let saved = json!({"updated_at": at, "source": "live", "rates": fallback["rates"]});
+            app.db.set("fx_rates_json", &saved.to_string())?;
+            assert!(RateBook::restore(&app.db, at + FX_LIVE_TTL_SECS).is_none());
+            app.cache.rates.0.lock().await.deadline = 0;
+            let restored: Value = serde_json::from_slice(&RateBook::snapshot(&app).await)?;
+            assert_eq!(restored["base"], "USD");
+            assert_eq!(restored["source"], "live");
+            assert_eq!(restored["rates"], saved["rates"]);
         }
     }
 
-    #[test]
-    fn deltas_separate_live_counters_from_private_metadata() -> anyhow::Result<()> {
-        let report = serde_json::from_value(json!({
-            "load": [0, 1, 2], "cpu": 42, "disk_total": 200, "swap_used": 3,
-            "temp": 61, "iface": "eth0", "ssh_status": "file", "containers_running": 9
-        }))?;
-        let traffic = Traffic::default();
-        for (full, strip_hardware) in [(true, false), (false, false), (false, true)] {
-            let view = MetricsView { report: &report, traffic: &traffic, full, strip_hardware };
-            let delta = serde_json::to_value(view.changes())?;
-            assert_eq!(delta, json!({"cpu":42, "swap_used":3, "temp":61}));
-            let meta = serde_json::to_value(view.metadata())?;
-            assert_eq!(meta["load"], json!([0, 1, 2]));
-            assert_eq!(meta["ssh_status"].as_str(), full.then_some("file"));
-            assert_eq!(meta["iface"].as_str(), full.then_some("eth0"));
-            assert_eq!(meta["containers_running"].as_i64(), (!strip_hardware).then_some(9));
-            for key in ["cpu", "swap_used", "temp", "disk_total", "total_tx"] {
-                assert!(meta.get(key).is_none(), "{key}");
+    @check {
+        metrics_preserve_admin_order_and_public_hardware_filter {
+            // Pin exact wire order independently of the projection declaration.
+            let required = report_contract().filter_map(|(name, required)| required.then_some(name));
+            let expected = "cpu disk_total disk_used load mem_total mem_used net_rx net_tx \
+                        procs swap_total swap_used tcp udp uptime";
+            assert_eq!(required.collect::<Vec<_>>(), expected.split_ascii_whitespace().collect::<Vec<_>>());
+            let report = serde_json::from_value(json!({
+                "iface": "eth1", "containers_running": 2, "ssh_status": "file"
+            })).unwrap();
+            let traffic = Traffic { total_rx: 1, total_tx: 2, month_rx: 3, month_tx: 4, ..Traffic::default() };
+            let render = |full, strip_hardware| {
+                serde_json::to_string(&MetricsView { report: &report, traffic: &traffic, full, strip_hardware }).unwrap()
+            };
+            for (admin, hidden, expected) in [
+                (true, false, r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#),
+                (false, false, r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
+                (false, true, r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
+            ] {
+                assert_eq!(render(admin, hidden), expected, "admin={admin}, hidden={hidden}");
             }
         }
-        Ok(())
+
+        deltas_separate_live_counters_from_private_metadata {
+            let report = serde_json::from_value(json!({
+                "load": [0, 1, 2], "cpu": 42, "disk_total": 200, "swap_used": 3,
+                "temp": 61, "iface": "eth0", "ssh_status": "file", "containers_running": 9
+            }))?;
+            let traffic = Traffic::default();
+            for (full, strip_hardware) in [(true, false), (false, false), (false, true)] {
+                let view = MetricsView { report: &report, traffic: &traffic, full, strip_hardware };
+                let delta = serde_json::to_value(view.changes())?;
+                assert_eq!(delta, json!({"cpu":42, "swap_used":3, "temp":61}));
+                let meta = serde_json::to_value(view.metadata())?;
+                assert_eq!(meta["load"], json!([0, 1, 2]));
+                assert_eq!(meta["ssh_status"].as_str(), full.then_some("file"));
+                assert_eq!(meta["iface"].as_str(), full.then_some("eth0"));
+                assert_eq!(meta["containers_running"].as_i64(), (!strip_hardware).then_some(9));
+                for key in ["cpu", "swap_used", "temp", "disk_total", "total_tx"] {
+                    assert!(meta.get(key).is_none(), "{key}");
+                }
+            }
+        }
+
+        address_preview_ignores_only_the_current_family_pin {
+            let mut node = Node {
+                ipv4: "10.0.0.1".into(), ipv6: "fd00::1".into(),
+                ipv4_pin: "192.0.2.1".into(), ipv6_pin: "2001:db8::1".into(),
+                ..Node::default()
+            };
+            let (selected, v4, v6) = node_addresses(&node);
+            assert_eq!((selected[0].address, selected[1].address), ("192.0.2.1", "2001:db8::1"));
+            assert_eq!((v4, v6), ("", ""));
+            node.ipv6_pin.clear();
+            assert_eq!(node_addresses(&node).1, "10.0.0.1");
+            node.ip_other = "192.0.2.2".into();
+            assert_eq!(node_addresses(&node).1, "192.0.2.2");
+            node.ipv4.clear();
+            assert_eq!(node_addresses(&node).1, "");
+        }
     }
 
-    #[test]
-    fn address_preview_ignores_only_the_current_family_pin() {
-        let mut node = Node {
-            ipv4: "10.0.0.1".into(), ipv6: "fd00::1".into(),
-            ipv4_pin: "192.0.2.1".into(), ipv6_pin: "2001:db8::1".into(),
-            ..Node::default()
-        };
-        let (selected, v4, v6) = node_addresses(&node);
-        assert_eq!((selected[0].address, selected[1].address), ("192.0.2.1", "2001:db8::1"));
-        assert_eq!((v4, v6), ("", ""));
-        node.ipv6_pin.clear();
-        assert_eq!(node_addresses(&node).1, "10.0.0.1");
-        node.ip_other = "192.0.2.2".into();
-        assert_eq!(node_addresses(&node).1, "192.0.2.2");
-        node.ipv4.clear();
-        assert_eq!(node_addresses(&node).1, "");
-    }
-
-    #[test]
-    fn summary_hits_share_maps_until_their_independent_deadlines() {
-        let app = App::isolated();
-        let now = Utc::now();
-        let zone = app.db.hub_zone();
-        let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);
-        let diag = |seconds| cached_diag(&app, now.timestamp() + seconds);
-        let (first_sla, first_diag) = (sla(0), diag(0));
-        assert!(Arc::ptr_eq(&first_diag, &diag(14)));
-        assert!(!Arc::ptr_eq(&first_diag, &diag(15)));
-        assert!(Arc::ptr_eq(&first_sla, &sla(59)));
-        assert!(!Arc::ptr_eq(&first_sla, &sla(60)));
-        let (uptime, probes) = (sla(61), diag(61));
-        invalidate_snapshot(&app);
-        assert!(!Arc::ptr_eq(&uptime, &sla(61)));
-        assert!(!Arc::ptr_eq(&probes, &diag(61)));
+    @check(app = App::isolated()) {
+        summary_hits_share_maps_until_their_independent_deadlines {
+            let now = Utc::now();
+            let zone = app.db.hub_zone();
+            let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);
+            let diag = |seconds| cached_diag(&app, now.timestamp() + seconds);
+            let (first_sla, first_diag) = (sla(0), diag(0));
+            assert!(Arc::ptr_eq(&first_diag, &diag(14)));
+            assert!(!Arc::ptr_eq(&first_diag, &diag(15)));
+            assert!(Arc::ptr_eq(&first_sla, &sla(59)));
+            assert!(!Arc::ptr_eq(&first_sla, &sla(60)));
+            let (uptime, probes) = (sla(61), diag(61));
+            invalidate_snapshot(&app);
+            assert!(!Arc::ptr_eq(&uptime, &sla(61)));
+            assert!(!Arc::ptr_eq(&probes, &diag(61)));
+        }
     }
 }

@@ -88,7 +88,7 @@ pub async fn push_heartbeat(
     let message = clean(&query.msg, 200);
     let node = clean(&query.node, 64);
     let title = clean(&query.title, 80);
-    let sample = Heartbeat::new(Utc::now().timestamp(), status == "ok", ping_ms, &message);
+    let sample = Heartbeat::new(crate::unix_now(), status == "ok", ping_ms, &message);
     let outcome = app.db_task(move |db| {
         db.record_push_ping(token.trim(), sample, Some(&node), Some(&title))
     }).await;

@@ -20,7 +20,7 @@ macro_rules! sealed_resource {
                         $(", ", stringify!($field),)+ ") VALUES (?, ?, ?", $(sealed_resource!(@bind $field),)+ ")"
                     );
                     tx.prepare_cached(sql)?
-                        .execute(params![id, Utc::now().timestamp(), sealed, $($value,)+])
+                        .execute(params![id, crate::unix_now(), sealed, $($value,)+])
                         .map_err($error)?;
                     Ok(())
                 },

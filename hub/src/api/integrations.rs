@@ -19,10 +19,11 @@ use crate::db::{self, Traffic};
 
 // ---- SVG Status Badges ----
 
-#[derive(Deserialize, Default)]
-pub struct BadgeQuery {
-    pub(crate) theme: Option<String>,
-    pub(crate) label: Option<String>,
+input_models! {
+    pub(crate) BadgeQuery + Default {
+        theme: Option<String>,
+        label: Option<String>,
+    }
 }
 
 fn escape_svg(input: &str) -> String {
@@ -204,11 +205,11 @@ fn has_scope_access(app: &App, headers: &HeaderMap, scope: &str) -> bool {
     app.db.verify_api_key(token, scope).unwrap_or(false)
 }
 
-#[derive(Deserialize)]
-pub struct CreateApiKeyBody {
-    name: String,
-    #[serde(default, deserialize_with = "deser_string_or_csv")]
-    scopes: String,
+input_models! {
+    pub(crate) CreateApiKeyBody {
+        name: String,
+        scopes: String => (default, deserialize_with = "deser_string_or_csv"),
+    }
 }
 
 pub async fn list_api_keys(Admin(app): Admin) -> Response {
@@ -560,7 +561,7 @@ fn verify_signed_ops(app: &App, req: &OpsRequest) -> Result<VerifiedOps, (Status
     if parsed.target.len() > 128 || parsed.target.chars().any(char::is_control) {
         return Err((StatusCode::BAD_REQUEST, "运维目标参数不合法".to_owned()));
     }
-    let now_ts = Utc::now().timestamp();
+    let now_ts = crate::unix_now();
     if parsed.exp < now_ts.saturating_sub(86_400) || parsed.exp > now_ts + 300 {
         return Err((
             StatusCode::BAD_REQUEST,

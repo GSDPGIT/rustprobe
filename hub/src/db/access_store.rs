@@ -93,7 +93,7 @@ impl Db {
             let matched = tx.execute(
                 "UPDATE passkey SET sign_count = ?2, last_used = ?3
                  WHERE id = ?1 AND public_key = ?4 AND ((sign_count = 0 AND ?2 = 0) OR sign_count < ?2)",
-                params![id, sign_count, Utc::now().timestamp(), public_key],
+                params![id, sign_count, crate::unix_now(), public_key],
             )?;
             if matched == 0 {
                 return Ok(false);
@@ -109,7 +109,7 @@ impl Db {
     }
 
     pub(crate) fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
-        let identity = (token_hash, Utc::now().timestamp());
+        let identity = (token_hash, crate::unix_now());
         read_optional(&self.auth_reader(), SessionMeta::ACTIVE, identity, SessionMeta::decode).unwrap_or_default()
     }
 
@@ -120,7 +120,7 @@ impl Db {
     pub(crate) fn sessions(&self) -> Result<Vec<(String, i64)>> {
         let sql = "SELECT token_hash, expires_at FROM session WHERE expires_at > ?1 AND source <> ''
                    ORDER BY expires_at DESC, token_hash";
-        read_rows(&self.auth_reader(), sql, [Utc::now().timestamp()], |row| Ok((row.get(0)?, row.get(1)?)))
+        read_rows(&self.auth_reader(), sql, [crate::unix_now()], |row| Ok((row.get(0)?, row.get(1)?)))
     }
 
     pub(crate) fn drop_session(&self, token_hash: &str) -> Result<()> {
@@ -132,7 +132,7 @@ impl Db {
     }
 
     pub(crate) fn expire_sessions(&self) -> Result<()> {
-        apply_sql(&self.conn(), "DELETE FROM session WHERE expires_at <= ?1", [Utc::now().timestamp()])
+        apply_sql(&self.conn(), "DELETE FROM session WHERE expires_at <= ?1", [crate::unix_now()])
     }
 
     pub(crate) fn has_passkeys(&self) -> bool {
@@ -150,7 +150,7 @@ impl Db {
         let id = next_id(&tx, "passkey")?;
         tx.execute(
             "INSERT INTO passkey (id, name, cred_id, alg, public_key, sign_count, created_at, last_used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![id, name, cred_id, alg, public_key, sign_count, Utc::now().timestamp()],
+            params![id, name, cred_id, alg, public_key, sign_count, crate::unix_now()],
         )
         .map_err(super::constraint("这把安全密钥已经绑定过了"))?;
         self.commit_issued(tx, "passkey", id)?;
@@ -181,7 +181,7 @@ impl Db {
                 apply_sql(
                     tx,
                     "INSERT INTO api_key (id, name, prefix, key_hash, scopes, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                    params![id, name, &prefix, &digest, scopes, Utc::now().timestamp()],
+                    params![id, name, &prefix, &digest, scopes, crate::unix_now()],
                 )
             },
         )?;
@@ -204,7 +204,7 @@ impl Db {
             let permitted = scopes.split(',').map(str::trim)
                 .any(|grant| matches!(grant, "admin" | "*") || grant == required_scope);
             if permitted {
-                let used = Utc::now().timestamp();
+                let used = crate::unix_now();
                 if used.saturating_sub(last) >= 60 {
                     let _ = self.change_one("UPDATE api_key SET last_used_at = ?2 WHERE id = ?1", (id, used));
                 }
@@ -235,7 +235,7 @@ impl Db {
                 tx.execute(
                     "INSERT INTO panel_user (id, username, password_hash, role, allowed_groups, created_at, last_login_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                    params![id, norm, password_hash, role, allowed_groups, Utc::now().timestamp()],
+                    params![id, norm, password_hash, role, allowed_groups, crate::unix_now()],
                 )
                 .map_err(super::constraint("该用户名已存在"))?;
                 Ok(())
@@ -311,57 +311,58 @@ impl Db {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    storage_case!(failed_user_inserts_never_publish_or_consume_a_sequence_number, |db| {
-        let create = |name: &str| db.create_panel_user(name, "hash", "viewer", "group");
-        let first = create("Reader")?;
-        assert_eq!(create(" reader ").unwrap_err().to_string(), "该用户名已存在");
-        for offset in 1..Db::MAX_PANEL_USERS {
-            assert_eq!(create(&format!("reader-{offset}"))?, first + offset);
+scenarios! {
+    @check(db = crate::db::Db::open(":memory:")?) {
+        failed_user_inserts_never_publish_or_consume_a_sequence_number {
+            let create = |name: &str| db.create_panel_user(name, "hash", "viewer", "group");
+            let first = create("Reader")?;
+            assert_eq!(create(" reader ").unwrap_err().to_string(), "该用户名已存在");
+            for offset in 1..Db::MAX_PANEL_USERS {
+                assert_eq!(create(&format!("reader-{offset}"))?, first + offset);
+            }
+            let issued = db.get("panel_user_id_issued");
+            let error = create("next").unwrap_err();
+            assert_eq!(error.to_string(), format!("子账号最多创建 {} 个", Db::MAX_PANEL_USERS));
+            assert_eq!(db.get("panel_user_id_issued"), issued);
+            assert!(db.panel_user_by_username("next")?.is_none());
+            assert!(db.delete_panel_user(first)?);
+            assert_eq!(create("next")?, first + Db::MAX_PANEL_USERS);
+            assert_eq!(db.panel_users()?.len() as i64, Db::MAX_PANEL_USERS);
         }
-        let issued = db.get("panel_user_id_issued");
-        let error = create("next").unwrap_err();
-        assert_eq!(error.to_string(), format!("子账号最多创建 {} 个", Db::MAX_PANEL_USERS));
-        assert_eq!(db.get("panel_user_id_issued"), issued);
-        assert!(db.panel_user_by_username("next")?.is_none());
-        assert!(db.delete_panel_user(first)?);
-        assert_eq!(create("next")?, first + Db::MAX_PANEL_USERS);
-        assert_eq!(db.panel_users()?.len() as i64, Db::MAX_PANEL_USERS);
-    });
 
-    storage_case!(external_password_reset_invalidates_sessions_across_instances, "auth-reset", |dir| {
-        let file = dir.0.join("hub.db");
-        let path = file.to_str().unwrap();
-        let running = Db::open(path).unwrap();
-        running.replace_password("old-hash").unwrap();
-        let exp = Utc::now().timestamp() + 3_600;
-        assert!(running.create_password_session("sess-1", exp, "old-hash").unwrap());
-        assert!(running.session_valid("sess-1"));
+        scoped_api_key_and_passkey_lifecycle {
+            let created = db.create_api_key("grafana", "metrics,read").unwrap();
+            assert!(db.verify_api_key(&created.key, "metrics").unwrap());
+            assert!(!db.verify_api_key(&created.key, "admin").unwrap());
+            assert!(db.delete_api_key(created.id).unwrap());
+            assert!(!db.verify_api_key(&created.key, "metrics").unwrap());
 
-        let cli = Db::open(path).unwrap();
-        cli.replace_password("new-hash").unwrap();
-        assert!(!running.session_valid("sess-1"));
-        assert!(!running.create_password_session("sess-2", exp, "old-hash").unwrap());
-        assert!(running.create_password_session("sess-3", exp, "new-hash").unwrap());
-    });
+            assert!(!db.has_passkeys());
+            let pid = db.insert_passkey("YubiKey", "cred-1", -7, b"pk-bytes", 1).unwrap();
+            assert!(db.has_passkeys());
+            assert!(db.create_passkey_session("pk-sess", Utc::now().timestamp() + 3_600, pid, b"pk-bytes", 2).unwrap());
+            assert!(db.session_valid("pk-sess"));
+            assert!(db.delete_passkey(pid).unwrap());
+            assert!(!db.has_passkeys());
+            assert!(!db.session_valid("pk-sess"));
+        }
+    }
 
-    storage_case!(scoped_api_key_and_passkey_lifecycle, |db| {
-        let created = db.create_api_key("grafana", "metrics,read").unwrap();
-        assert!(db.verify_api_key(&created.key, "metrics").unwrap());
-        assert!(!db.verify_api_key(&created.key, "admin").unwrap());
-        assert!(db.delete_api_key(created.id).unwrap());
-        assert!(!db.verify_api_key(&created.key, "metrics").unwrap());
+    @check(dir = crate::scratch::TempDir::new("auth-reset")) {
+        external_password_reset_invalidates_sessions_across_instances {
+            let file = dir.0.join("hub.db");
+            let path = file.to_str().unwrap();
+            let running = Db::open(path).unwrap();
+            running.replace_password("old-hash").unwrap();
+            let exp = Utc::now().timestamp() + 3_600;
+            assert!(running.create_password_session("sess-1", exp, "old-hash").unwrap());
+            assert!(running.session_valid("sess-1"));
 
-        assert!(!db.has_passkeys());
-        let pid = db.insert_passkey("YubiKey", "cred-1", -7, b"pk-bytes", 1).unwrap();
-        assert!(db.has_passkeys());
-        assert!(db.create_passkey_session("pk-sess", Utc::now().timestamp() + 3_600, pid, b"pk-bytes", 2).unwrap());
-        assert!(db.session_valid("pk-sess"));
-        assert!(db.delete_passkey(pid).unwrap());
-        assert!(!db.has_passkeys());
-        assert!(!db.session_valid("pk-sess"));
-    });
+            let cli = Db::open(path).unwrap();
+            cli.replace_password("new-hash").unwrap();
+            assert!(!running.session_valid("sess-1"));
+            assert!(!running.create_password_session("sess-2", exp, "old-hash").unwrap());
+            assert!(running.create_password_session("sess-3", exp, "new-hash").unwrap());
+        }
+    }
 }

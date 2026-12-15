@@ -32,7 +32,7 @@ fn storage_usage(db: &Connection, retention_days: i64, compact: bool) -> Result<
         "wal": file_bytes(&format!("{path}-wal")),
         "free": pages * page_bytes(db)?,
         "oldest": first,
-        "oldest_ago": first.map(|ts| (Utc::now().timestamp() - ts).max(0)),
+        "oldest_ago": first.map(|ts| (crate::unix_now() - ts).max(0)),
         "retention": retention_days,
         "metric_chunks": counts.get("metric_chunk").copied().unwrap_or_default(),
         "tsdb_compact": compact,
@@ -152,59 +152,62 @@ impl Db {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    storage_case!(offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup, "legacy-schema", |dir| {
-        let file = dir.0.join("snapshot.db");
-        let legacy = Connection::open(&file)?;
-        legacy.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
-        legacy.execute_batch("PRAGMA user_version = 3")?;
-        drop(legacy);
-        Db::check_offline_backup(&file, [0; 32])?;
-        Db::check_offline_backup(&file, [0; 32])?;
-        Connection::open(&file)?.execute_batch("DROP TABLE push_sample")?;
-        assert!(Db::check_offline_backup(&file, [0; 32]).is_err());
-    });
-
-    storage_case!(backup_validate_and_restore_round_trip_preserves_id_marks, "db-backup-rt", |dir| {
-        let live_path = dir.0.join("live.db");
-        let snap_path = dir.0.join("snap.db");
-        let db = Db::open(live_path.to_str().unwrap()).unwrap();
-        let n1 = db.seed_node("alpha", false, "tok-a");
-        let usage = db.stats().unwrap();
-        assert_eq!(usage["rows"]["node"], 1);
-        assert_eq!(usage["metric_chunks"], usage["rows"]["metric_chunk"]);
-        assert_eq!(usage["retention"], db.retention_days());
-        db.backup_into(snap_path.to_str().unwrap()).unwrap();
-
-        // Advance ID mark after snapshot.
-        let n2 = db.seed_node("beta", false, "tok-b");
-        assert!(n2 > n1);
-
-        db.check_backup(snap_path.to_str().unwrap()).unwrap();
-        db.restore_from(snap_path.to_str().unwrap()).unwrap();
-        let nodes = db.nodes().unwrap();
-        assert_eq!(nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), ["alpha"]);
-
-        // Next allocated ID must still exceed n2.
-        let n3 = db.seed_node("gamma", false, "tok-c");
-        assert!(n3 > n2);
-    });
-
-    storage_case!(check_backup_rejects_views_triggers_and_missing_tables, "db-backup-reject", |dir| {
-        let live = Db::open(dir.0.join("live.db").to_str().unwrap()).unwrap();
-        for (name, snapshot, ddl) in [
-            ("bad.db", false, "CREATE TABLE only_one (id INTEGER PRIMARY KEY);"),
-            ("view.db", true, "CREATE VIEW evil AS SELECT 1;"),
-            ("trigger.db", true, "CREATE TRIGGER rejected AFTER DELETE ON node BEGIN SELECT 1; END;"),
-        ] {
-            let path = dir.0.join(name);
-            let file = path.to_str().expect("fixture path");
-            if snapshot { live.backup_into(file).unwrap(); }
-            Connection::open(file).unwrap().execute_batch(ddl).unwrap();
-            assert!(live.check_backup(file).is_err(), "{name}");
+scenarios! {
+    @check(dir = crate::scratch::TempDir::new("legacy-schema")) {
+        offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup {
+            let file = dir.0.join("snapshot.db");
+            let legacy = Connection::open(&file)?;
+            legacy.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
+            legacy.execute_batch("PRAGMA user_version = 3")?;
+            drop(legacy);
+            Db::check_offline_backup(&file, [0; 32])?;
+            Db::check_offline_backup(&file, [0; 32])?;
+            Connection::open(&file)?.execute_batch("DROP TABLE push_sample")?;
+            assert!(Db::check_offline_backup(&file, [0; 32]).is_err());
         }
-    });
+    }
+
+    @check(dir = crate::scratch::TempDir::new("db-backup-rt")) {
+        backup_validate_and_restore_round_trip_preserves_id_marks {
+            let live_path = dir.0.join("live.db");
+            let snap_path = dir.0.join("snap.db");
+            let db = Db::open(live_path.to_str().unwrap()).unwrap();
+            let n1 = db.seed_node("alpha", false, "tok-a");
+            let usage = db.stats().unwrap();
+            assert_eq!(usage["rows"]["node"], 1);
+            assert_eq!(usage["metric_chunks"], usage["rows"]["metric_chunk"]);
+            assert_eq!(usage["retention"], db.retention_days());
+            db.backup_into(snap_path.to_str().unwrap()).unwrap();
+
+            // Advance ID mark after snapshot.
+            let n2 = db.seed_node("beta", false, "tok-b");
+            assert!(n2 > n1);
+
+            db.check_backup(snap_path.to_str().unwrap()).unwrap();
+            db.restore_from(snap_path.to_str().unwrap()).unwrap();
+            let nodes = db.nodes().unwrap();
+            assert_eq!(nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), ["alpha"]);
+
+            // Next allocated ID must still exceed n2.
+            let n3 = db.seed_node("gamma", false, "tok-c");
+            assert!(n3 > n2);
+        }
+    }
+
+    @check(dir = crate::scratch::TempDir::new("db-backup-reject")) {
+        check_backup_rejects_views_triggers_and_missing_tables {
+            let live = Db::open(dir.0.join("live.db").to_str().unwrap()).unwrap();
+            for (name, snapshot, ddl) in [
+                ("bad.db", false, "CREATE TABLE only_one (id INTEGER PRIMARY KEY);"),
+                ("view.db", true, "CREATE VIEW evil AS SELECT 1;"),
+                ("trigger.db", true, "CREATE TRIGGER rejected AFTER DELETE ON node BEGIN SELECT 1; END;"),
+            ] {
+                let path = dir.0.join(name);
+                let file = path.to_str().expect("fixture path");
+                if snapshot { live.backup_into(file).unwrap(); }
+                Connection::open(file).unwrap().execute_batch(ddl).unwrap();
+                assert!(live.check_backup(file).is_err(), "{name}");
+            }
+        }
+    }
 }

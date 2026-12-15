@@ -30,10 +30,11 @@ const SEND_LIMIT: Duration = Duration::from_secs(10);
 static PUBLIC_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PUBLIC_LIMIT);
 static AUTH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AUTH_LIMIT);
 
-#[derive(Deserialize, Default)]
-pub struct Stream {
-    gzip: Option<String>,
-    delta: Option<String>,
+input_models! {
+    pub(crate) Stream + Default {
+        gzip: Option<String>,
+        delta: Option<String>,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -350,26 +351,48 @@ pub(crate) struct DeltaSnapshot {
     nodes: Vec<DeltaNodeEntry>,
 }
 
+// Serialize the already encoded nodes in fleet order without allocating a
+// second array of references for every new snapshot.
+struct RawNodes<'a>(&'a [DeltaNodeEntry]);
+
+impl Serialize for RawNodes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|row| &row.node_raw))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum StreamFrame<'a> {
+    Snapshot {
+        admin: bool,
+        nodes: RawNodes<'a>,
+        incidents: &'a RawValue,
+    },
+    Delta {
+        admin: bool,
+        ts: i64,
+        upserts: Vec<Upsert<'a>>,
+        removed: Vec<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        incidents: Option<&'a RawValue>,
+    },
+}
+
+impl StreamFrame<'_> {
+    fn encode(self) -> Utf8Bytes {
+        serde_json::to_string(&self).unwrap_or_default().into()
+    }
+}
+
 impl DeltaSnapshot {
     // Active subscribers only need changes. Share a full frame if a reader joins.
     fn initial(&self, incidents: &RawValue) -> Utf8Bytes {
-        #[derive(Serialize)]
-        struct Initial<'a> {
-            r#type: &'static str,
-            admin: bool,
-            nodes: Vec<&'a RawValue>,
-            incidents: &'a RawValue,
-        }
-
-        self.snapshot_json.get_or_init(|| {
-            let body = Initial {
-                r#type: "snapshot",
-                admin: self.admin,
-                nodes: self.nodes.iter().map(|entry| entry.node_raw.as_ref()).collect(),
-                incidents,
-            };
-            serde_json::to_string(&body).unwrap_or_default().into()
-        }).clone()
+        self.snapshot_json.get_or_init(|| StreamFrame::Snapshot {
+            admin: self.admin,
+            nodes: RawNodes(&self.nodes),
+            incidents,
+        }.encode()).clone()
     }
 
     fn fresh(&self, now: i64) -> bool {
@@ -410,7 +433,7 @@ impl DeltaSlot<'_> {
 
     fn rebuild(&self, app: &App, now: i64) -> Arc<DeltaSnapshot> {
         let admin = matches!(self, Self::Global(true));
-        let ts = Utc::now().timestamp();
+        let ts = crate::unix_now();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
         let Ok(raw) = serde_json::value::to_raw_value(&incidents) else {
             return Arc::default();
@@ -501,18 +524,6 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Byte
         return snap.initial(incidents);
     };
 
-    #[derive(Serialize)]
-    struct DeltaEnvelope<'a> {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        admin: bool,
-        ts: i64,
-        upserts: Vec<Upsert<'a>>,
-        removed: Vec<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        incidents: Option<&'a RawValue>,
-    }
-
     let mut upserts = Vec::new();
     let mut removed = Vec::new();
     if !Arc::ptr_eq(&previous, &snap.hashes) {
@@ -521,16 +532,13 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Byte
         removed.sort_unstable();
     }
 
-    serde_json::to_string(&DeltaEnvelope {
-        kind: "delta",
+    StreamFrame::Delta {
         admin: snap.admin,
         ts: snap.ts,
         upserts,
         removed,
         incidents: changed.then_some(incidents),
-    })
-    .unwrap_or_default()
-    .into()
+    }.encode()
 }
 
 pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) -> Utf8Bytes {

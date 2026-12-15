@@ -704,133 +704,141 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
     tx.commit().map_err(Into::into)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::Db;
+scenarios! {
+    shared {
+        use crate::db::Db;
 
-    fn legacy(file: &std::path::Path) -> Result<Connection> {
-        let connection = Connection::open(file)?;
-        connection.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
-        Ok(connection)
+        fn legacy(file: &std::path::Path) -> Result<Connection> {
+            let connection = Connection::open(file)?;
+            connection.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
+            Ok(connection)
+        }
     }
 
-    #[test]
-    fn exhausted_ids_never_wrap_or_reset_the_watermark() -> Result<()> {
-        let mut conn = Connection::open_in_memory()?;
-        initialize(&conn)?;
-        preserve_ids(&conn, "node", Some(i64::MAX))?;
-        let tx = conn.transaction()?;
-        assert!(next_id(&tx, "node").is_err());
-        assert_eq!(issued(&tx, "node")?, i64::MAX);
-        tx.rollback()?;
-        preserve_ids(&conn, "node", Some(1))?;
-        assert_eq!(issued(&conn, "node")?, i64::MAX);
-        Ok(())
+    @check {
+        exhausted_ids_never_wrap_or_reset_the_watermark {
+            let mut conn = Connection::open_in_memory()?;
+            initialize(&conn)?;
+            preserve_ids(&conn, "node", Some(i64::MAX))?;
+            let tx = conn.transaction()?;
+            assert!(next_id(&tx, "node").is_err());
+            assert_eq!(issued(&tx, "node")?, i64::MAX);
+            tx.rollback()?;
+            preserve_ids(&conn, "node", Some(1))?;
+            assert_eq!(issued(&conn, "node")?, i64::MAX);
+        }
     }
 
-    storage_case!(heartbeat_rename_preserves_tokens_samples_and_deleted_ids, "push-upgrade", |dir| {
-        let file = dir.0.join("pre-v26.db");
-        let path = file.to_str().unwrap();
-        let db = Db::open(path)?;
-        let input = super::super::PushCheckInput { name: "daily".into(), ..Default::default() };
-        let (id, token) = db.create_push_check(&input)?;
-        let later = db.create_push_check(&input)?.0;
-        assert!(db.delete_push_check(later)?);
-        drop(db);
+    @check(dir = crate::scratch::TempDir::new("push-upgrade")) {
+        heartbeat_rename_preserves_tokens_samples_and_deleted_ids {
+            let file = dir.0.join("pre-v26.db");
+            let path = file.to_str().unwrap();
+            let db = Db::open(path)?;
+            let input = super::super::PushCheckInput { name: "daily".into(), ..Default::default() };
+            let (id, token) = db.create_push_check(&input)?;
+            let later = db.create_push_check(&input)?.0;
+            assert!(db.delete_push_check(later)?);
+            drop(db);
 
-        let conn = Connection::open(path)?;
-        conn.execute("INSERT INTO push_sample (check_id, ts, ok) VALUES (?1, 123, 1)", [id])?;
-        conn.execute_batch(
-            "DROP INDEX idx_push_check_token;
+            let conn = Connection::open(path)?;
+            conn.execute("INSERT INTO push_sample (check_id, ts, ok) VALUES (?1, 123, 1)", [id])?;
+            conn.execute_batch(
+                "DROP INDEX idx_push_check_token;
              ALTER TABLE push_check RENAME TO push_watch;
              ALTER TABLE push_sample RENAME COLUMN check_id TO watch_id;
              UPDATE setting SET key='push_watch_id_issued' WHERE key='push_check_id_issued';
              PRAGMA user_version = 25;"
-        )?;
-        let rejected = prepare_credentials(&conn, 25, |_| -> Result<()> { anyhow::bail!("wrong key") });
-        assert!(rejected.is_err());
-        assert!(columns_of(&conn, "push_sample")?.contains("watch_id"));
-        drop(conn);
+            )?;
+            let rejected = prepare_credentials(&conn, 25, |_| -> Result<()> { anyhow::bail!("wrong key") });
+            assert!(rejected.is_err());
+            assert!(columns_of(&conn, "push_sample")?.contains("watch_id"));
+            drop(conn);
 
-        let db = Db::open(path)?;
-        assert_eq!(db.push_check(id, true)?.unwrap().token, token);
-        assert_eq!(db.create_push_check(&input)?.0, later + 1);
-        let read = || db.conn().query_row("SELECT count(*) FROM push_sample WHERE check_id = ?1", [id], |r| r.get::<_, i64>(0));
-        assert_eq!(read()?, 1);
-        assert!(db.delete_push_check(id)?);
-        assert_eq!(read()?, 0);
-    });
+            let db = Db::open(path)?;
+            assert_eq!(db.push_check(id, true)?.unwrap().token, token);
+            assert_eq!(db.create_push_check(&input)?.0, later + 1);
+            let read = || db.conn().query_row("SELECT count(*) FROM push_sample WHERE check_id = ?1", [id], |r| r.get::<_, i64>(0));
+            assert_eq!(read()?, 1);
+            assert!(db.delete_push_check(id)?);
+            assert_eq!(read()?, 0);
+        }
+    }
 
-    storage_case!(interrupted_v1_upgrade_preserves_schema_and_node_data, "schema-rollback", |dir| {
-        let path = dir.0.join("legacy.db");
-        let db = legacy(&path)?;
-        db.execute_batch(
-            "INSERT INTO node (name, token, country, created_at) VALUES ('legacy', 'test-token', 'US', 1);
+    @check(dir = crate::scratch::TempDir::new("schema-rollback")) {
+        interrupted_v1_upgrade_preserves_schema_and_node_data {
+            let path = dir.0.join("legacy.db");
+            let db = legacy(&path)?;
+            db.execute_batch(
+                "INSERT INTO node (name, token, country, created_at) VALUES ('legacy', 'test-token', 'US', 1);
              PRAGMA user_version = 3;
              CREATE TRIGGER stop_upgrade BEFORE UPDATE ON node
              BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
-        )?;
-        let snapshot = |conn: &Connection| -> Result<_> {
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let token: String = conn.query_row("SELECT token FROM node WHERE name='legacy'", [], |r| r.get(0))?;
-            Ok((version, columns_of(conn, "node")?, token))
-        };
-        let original = snapshot(&db)?;
-        drop(db);
-        assert!(Db::open(path.to_str().expect("fixture path")).is_err());
-        let restored = Connection::open(&path)?;
-        assert_eq!(snapshot(&restored)?, original);
-        restored.execute_batch("DROP TRIGGER stop_upgrade")?;
-        drop(restored);
-        Db::open(path.to_str().expect("fixture path"))?;
-    });
-
-    storage_case!(upgraded_v1_database_matches_fresh_schema_and_is_idempotent, "schema-upgrade", |dir| {
-        let path = dir.0.join("v1.db");
-        let path_str = path.to_str().expect("fixture path");
-        legacy(&path)?;
-
-        let upgraded = Db::open(path_str)?;
-        let fresh = Db::memory();
-
-        let upgraded_conn = upgraded.conn();
-        let fresh_conn = fresh.conn();
-        let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(ver, SCHEMA_VERSION);
-
-        for table in managed_tables() {
-            assert_eq!(
-                columns_of(&upgraded_conn, table)?,
-                columns_of(&fresh_conn, table)?,
-                "column mismatch on {table}"
-            );
+            )?;
+            let snapshot = |conn: &Connection| -> Result<_> {
+                let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                let token: String = conn.query_row("SELECT token FROM node WHERE name='legacy'", [], |r| r.get(0))?;
+                Ok((version, columns_of(conn, "node")?, token))
+            };
+            let original = snapshot(&db)?;
+            drop(db);
+            assert!(Db::open(path.to_str().expect("fixture path")).is_err());
+            let restored = Connection::open(&path)?;
+            assert_eq!(snapshot(&restored)?, original);
+            restored.execute_batch("DROP TRIGGER stop_upgrade")?;
+            drop(restored);
+            Db::open(path.to_str().expect("fixture path"))?;
         }
-        drop(upgraded_conn);
-        drop(upgraded);
+    }
 
-        // Downgrading user_version and reopening must remain idempotent.
-        Connection::open(&path)?.execute_batch("PRAGMA user_version = 0")?;
-        let reopened = Db::open(path_str)?;
-        assert_eq!(reopened.nodes().unwrap().len(), 0);
-    });
+    @check(dir = crate::scratch::TempDir::new("schema-upgrade")) {
+        upgraded_v1_database_matches_fresh_schema_and_is_idempotent {
+            let path = dir.0.join("v1.db");
+            let path_str = path.to_str().expect("fixture path");
+            legacy(&path)?;
 
-    storage_case!(ping_record_rekey_allows_index_seek_without_temp_sorter, "ping-rekey", |dir| {
-        let path = dir.0.join("legacy.db");
-        let conn = legacy(&path)?;
-        conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
-        drop(conn);
+            let upgraded = Db::open(path_str)?;
+            let fresh = Db::memory();
 
-        let db = Db::open(path.to_str().expect("fixture path"))?;
-        let connection = db.conn();
-        let plan: Vec<String> = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS))?
-            .query_map(params![1i64, 0i64, 60i64], |r| r.get::<_, String>(3))?
-            .collect::<Result<_, _>>()?;
-        let joined = plan.join(" | ");
-        assert!(!joined.contains("USE TEMP B-TREE"), "query plan should avoid temp sort: {joined}");
-        let latency: i64 = connection
-            .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))?;
-        assert_eq!(latency, 15);
-    });
+            let upgraded_conn = upgraded.conn();
+            let fresh_conn = fresh.conn();
+            let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA_VERSION);
+
+            for table in managed_tables() {
+                assert_eq!(
+                    columns_of(&upgraded_conn, table)?,
+                    columns_of(&fresh_conn, table)?,
+                    "column mismatch on {table}"
+                );
+            }
+            drop(upgraded_conn);
+            drop(upgraded);
+
+            // Downgrading user_version and reopening must remain idempotent.
+            Connection::open(&path)?.execute_batch("PRAGMA user_version = 0")?;
+            let reopened = Db::open(path_str)?;
+            assert_eq!(reopened.nodes().unwrap().len(), 0);
+        }
+    }
+
+    @check(dir = crate::scratch::TempDir::new("ping-rekey")) {
+        ping_record_rekey_allows_index_seek_without_temp_sorter {
+            let path = dir.0.join("legacy.db");
+            let conn = legacy(&path)?;
+            conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
+            drop(conn);
+
+            let db = Db::open(path.to_str().expect("fixture path"))?;
+            let connection = db.conn();
+            let plan: Vec<String> = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS))?
+                .query_map(params![1i64, 0i64, 60i64], |r| r.get::<_, String>(3))?
+                .collect::<Result<_, _>>()?;
+            let joined = plan.join(" | ");
+            assert!(!joined.contains("USE TEMP B-TREE"), "query plan should avoid temp sort: {joined}");
+            let latency: i64 = connection
+                .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))?;
+            assert_eq!(latency, 15);
+        }
+    }
 }

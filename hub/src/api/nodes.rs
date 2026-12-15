@@ -1,19 +1,21 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
 use crate::api::endpoint::*;
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use tracing::warn;
 
-use super::reply;
-use super::guard::{answer, bad, check_provisioning, fail, no_such_node, Admin, OperatorUser};
-use super::views::invalidate_snapshot;
-use crate::agent_ws;
-use crate::auth::{client_ip, random_token};
-use crate::db::{self, Node, NodePatch, TrafficPatch};
-use crate::calendar_zone::Zone;
+use super::{
+    guard::{answer, bad, check_provisioning, fail, no_such_node, Admin, OperatorUser},
+    reply,
+    views::invalidate_snapshot,
+};
+use crate::{
+    agent_ws,
+    auth::{client_ip, random_token},
+    calendar_zone::Zone,
+    db::{self, Node, NodePatch, TrafficPatch},
+};
 
 pub(crate) const MAX_NAME_CHARS: usize = 64;
 const MAX_GROUP_CHARS: usize = 13;
@@ -174,8 +176,7 @@ fn provision(app: &App, headers: &HeaderMap) -> ApiResult<()> {
 }
 
 pub async fn create_node(
-    Admin(app): Admin,
-    headers: HeaderMap,
+    (Admin(app), headers): (Admin, HeaderMap),
     body: super::BodyResult<Node>,
 ) -> ApiResult<Json<Value>> {
     provision(&app, &headers)?;
@@ -194,8 +195,8 @@ pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
     }
 }
 
-fn script_error(err: impl Into<anyhow::Error>) -> Response {
-    warn!("registration failed: {:#}", err.into());
+fn script_error(err: anyhow::Error) -> Response {
+    warn!("registration failed: {err:#}");
     answer(
         StatusCode::INTERNAL_SERVER_ERROR,
         "the hub hit an internal error; its log has the details",
@@ -225,24 +226,22 @@ fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyho
     let key = agent_ws::bearer(headers).unwrap_or_default();
     let token = random_token();
     let registration = app.db.register_node(key, &Node::enrol(label), &token)?;
+    let denied = |reason: &str| answer(
+        StatusCode::FORBIDDEN,
+        format!("{reason}; open a new window from the panel's node list"),
+    );
     Ok(match registration {
         Registration::Created => {
             app.registrations.clear(remote);
             invalidate_snapshot(app);
             token.into_response()
         }
-        Registration::Full => answer(
-            StatusCode::FORBIDDEN,
-            "this window has registered enough nodes; open a new window from the panel's node list",
-        ),
+        Registration::Full => denied("this window has registered enough nodes"),
         other @ (Registration::Closed | Registration::WrongKey) => {
             if matches!(other, Registration::WrongKey) {
                 app.registrations.record_failure(remote);
             }
-            answer(
-                StatusCode::FORBIDDEN,
-                "registration is closed; open a new window from the panel's node list",
-            )
+            denied("registration is closed")
         }
     })
 }
@@ -259,7 +258,7 @@ fn enrolled_nodes_follow_name_only_request_defaults() -> anyhow::Result<()> {
 pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> ApiResult<Json<Value>> {
     provision(&app, &headers)?;
     let key = random_token();
-    let deadline = Utc::now().timestamp() + REGISTER_TTL_SECS;
+    let deadline = crate::unix_now() + REGISTER_TTL_SECS;
     app.db.set_registration_window(&key, deadline).map_err(fail)?;
     let window = json!({ "register_key": key, "register_left": REGISTER_TTL_SECS });
     Ok(Json(window))
@@ -276,22 +275,20 @@ fn is_mute_only(patch: &NodePatch) -> bool {
         && *patch == NodePatch { mute_until: patch.mute_until, ..NodePatch::default() }
 }
 
+type OperatorRequest = (OperatorUser, State<Shared>);
+
 pub async fn update_node_as(
-    actor: OperatorUser,
-    State(app): State<Shared>,
-    Path(id): Path<i64>,
+    ((actor, State(app)), Path(id)): (OperatorRequest, Path<i64>),
     body: super::BodyResult<NodePatch>,
-) -> Response {
-    let Ok(Json(patch)) = body else {
-        return bad("节点数据格式不对");
-    };
+) -> ApiResult {
+    let patch = reply::input(body, "节点数据格式不对")?;
     if actor.0.role != "admin" {
         if !is_mute_only(&patch) {
-            return answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态");
+            return Err(answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态"));
         }
-        return operator_mute(&app, &actor, &[id], patch.mute_until, PatchReply::Single);
+        return Ok(operator_mute(&app, &actor, &[id], patch.mute_until, PatchReply::Single));
     }
-    save_patch(&app, &[id], patch, PatchReply::Single)
+    Ok(save_patch(&app, &[id], patch, PatchReply::Single))
 }
 
 const MISSING_BATCH_NODE: &str = "有节点已被删除，没有做任何修改；刷新后重新选择";
@@ -537,43 +534,36 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
 }
 
 pub async fn batch_nodes_as(
-    actor: OperatorUser,
-    State(app): State<Shared>,
+    (actor, State(app)): OperatorRequest,
     body: super::BodyResult<Selection<BatchFields>>,
-) -> Response {
-    let (ids, mut fields) = match Selection::read(body, "批量操作请求格式不对") {
-        Ok(parsed) => parsed,
-        Err(reason) => return bad(reason),
-    };
+) -> ApiResult {
+    let (ids, mut fields) = Selection::read(body, "批量操作请求格式不对").map_err(bad)?;
     let action = std::mem::take(&mut fields.action);
     if actor.0.role != "admin" {
         if action != "set_mute" {
-            return answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态");
+            return Err(answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态"));
         }
-        return operator_mute(&app, &actor, &ids, fields.mute_until, PatchReply::Affected);
+        return Ok(operator_mute(&app, &actor, &ids, fields.mute_until, PatchReply::Affected));
     }
 
-    match action.as_str() {
+    Ok(match action.as_str() {
         "delete" => batch_delete_nodes(app, ids).await,
         "bind_ping_tasks" | "unbind_ping_tasks" => {
             let bind = action == "bind_ping_tasks";
             if ids.len() > 256 {
-                return bad("单次批量绑定最多选择 256 台节点");
+                return Err(bad("单次批量绑定最多选择 256 台节点"));
             }
-            let Some(task_ids) = selection(fields.task_ids).filter(|tasks| tasks.len() <= 256) else {
-                return bad("请选择 1 到 256 个探测任务");
-            };
+            let task_ids = selection(fields.task_ids)
+                .filter(|tasks| tasks.len() <= 256)
+                .ok_or_else(|| bad("请选择 1 到 256 个探测任务"))?;
             let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await;
             changes.map_or_else(fail, |count| {
                 super::probes::distribute(&app, None, || PatchReply::Affected.saved(&app, count))
             })
         }
         "reprobe" => batch_reprobe_nodes(app, ids).await,
-        _ => match fields.patch(&action) {
-            Ok(patch) => save_patch(&app, &ids, patch, PatchReply::Affected),
-            Err(message) => bad(message),
-        },
-    }
+        _ => save_patch(&app, &ids, fields.patch(&action).map_err(bad)?, PatchReply::Affected),
+    })
 }
 
 #[derive(Deserialize)]

@@ -59,7 +59,7 @@ impl Db {
         tx.execute(
             "INSERT INTO status_page (id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix, custom_domain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, Utc::now().timestamp()],
+            params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, crate::unix_now()],
         )
         .map_err(super::constraint("该状态页路径 slug 已被占用"))?;
         Ok(id)
@@ -124,7 +124,7 @@ impl Db {
     }
 
     pub(crate) fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
-        let now = Utc::now().timestamp();
+        let now = crate::unix_now();
         let resolved_at = if input.status == "resolved" { now } else { 0 };
         let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         self.create_record("incident", |tx| {
@@ -148,7 +148,7 @@ impl Db {
     }
 
     pub(crate) fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
-        let now = Utc::now().timestamp();
+        let now = crate::unix_now();
         let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let resolved = input.status == "resolved";
         let changed = self.conn().execute(
@@ -245,7 +245,7 @@ impl Db {
             &tx,
             "INSERT INTO status_subscriber (id, page_slug, kind, target_enc, target_mask, source_hash, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, page_slug, kind, sealed, mask, source_hash, Utc::now().timestamp()],
+            params![id, page_slug, kind, sealed, mask, source_hash, crate::unix_now()],
         )?;
         self.commit_issued(tx, "status_subscriber", id)
     }
@@ -253,7 +253,7 @@ impl Db {
     delete_by_id!(delete_status_subscriber, status_subscriber);
 
     pub(crate) fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
-        let at = Utc::now().timestamp();
+        let at = crate::unix_now();
         read_rows(&self.reader(), WebPushSubRow::ACTIVE, params![scope, at], |row| {
             WebPushSubRow::decode(row, &self.keyring)
         })
@@ -294,7 +294,7 @@ impl Db {
         let p256dh_enc = self.keyring.seal(p256dh)?;
         let auth_enc = self.keyring.seal(auth)?;
         self.write(TransactionBehavior::Immediate, |tx| {
-            let now = Utc::now().timestamp();
+            let now = crate::unix_now();
             let is_admin = scope == "admin";
 
             if !is_admin {
@@ -382,7 +382,7 @@ impl Db {
                    ))
                )
              )",
-            params![id, Utc::now().timestamp()],
+            params![id, crate::unix_now()],
             |r| r.get(0),
         )?)
     }

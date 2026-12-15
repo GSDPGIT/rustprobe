@@ -93,7 +93,7 @@ pub async fn settings(
         }
         crate::notify::settings(values, &mut map);
         let timestamp = |key| raw(key).and_then(|s| s.parse::<i64>().ok()).unwrap_or_default();
-        let left = left_of(timestamp("register_until"), Utc::now().timestamp());
+        let left = left_of(timestamp("register_until"), crate::unix_now());
         map.insert("register_left".into(), json!(left));
         map.insert("retention_days".into(), json!(db::Db::retention_from(values).to_string()));
         map.insert("backup_last_at".into(), json!(timestamp("backup_last_at")));

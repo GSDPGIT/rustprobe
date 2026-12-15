@@ -46,7 +46,7 @@ pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     if !authed_same_origin && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    let incidents = app.db.public_incidents(None, Utc::now().timestamp());
+    let incidents = app.db.public_incidents(None, crate::unix_now());
     with_public_cors(reply::field("incidents", incidents))
 }
 
@@ -166,7 +166,7 @@ pub async fn status_page_rss(
     Path(raw_slug): Path<String>,
 ) -> ApiResult {
     let page = published_page(&app, &raw_slug)?;
-    let incidents = app.db.public_incidents(Some(&page.slug), Utc::now().timestamp()).map_err(public_failure)?;
+    let incidents = app.db.public_incidents(Some(&page.slug), crate::unix_now()).map_err(public_failure)?;
 
     let base_url = if !app.web.site.is_empty() {
         app.web.site.trim_end_matches('/').to_owned()
@@ -372,11 +372,11 @@ publication! {
     )
 }
 
-#[derive(Deserialize)]
-pub struct StatusSubscribeBody {
-    #[serde(default)]
-    pub(crate) kind: String,
-    pub(crate) target: String,
+input_models! {
+    pub(crate) StatusSubscribeBody {
+        kind: String => (default),
+        target: String,
+    }
 }
 
 fn check_subscribe_rate(app: &App, headers: &HeaderMap, peer_ip: std::net::IpAddr) -> bool {
