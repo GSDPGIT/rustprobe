@@ -1,10 +1,11 @@
 //! Signed installer delivery, GitHub proxy routing, SSRF redirect guard, and metered agent binary relay.
 
 use crate::api::endpoint::*;
-use std::net::IpAddr;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::body::{Body, Bytes};
 use axum::http::HeaderName;
@@ -14,7 +15,7 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::{agent_ws, api, egress};
+use crate::{api, egress};
 
 pub const AGENT_REPO: &str = "GSDPGIT/rustprobe";
 pub const HUB_REPO: &str = "GSDPGIT/rustprobe";
@@ -25,12 +26,11 @@ const RELAY_FETCH_BUDGET: Duration = Duration::from_secs(55);
 const RELAY_TRANSFER_CAP: Duration = Duration::from_secs(180);
 const MAX_AGENT_BYTES: usize = 16 << 20;
 
-static RELAY_SEMAPHORE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(RELAY_CONCURRENCY);
+static RELAY_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RELAY_CONCURRENCY);
 
 const AGENT_PUBKEY: [u8; 32] = [
-    0x5c, 0x09, 0x70, 0x7d, 0x14, 0x8f, 0x3c, 0xe0, 0x9a, 0x90, 0xf7, 0xbb, 0x05, 0xfd, 0x2d, 0xcb,
-    0xf5, 0x2c, 0x77, 0x84, 0x70, 0x55, 0xfe, 0x2f, 0x79, 0x2c, 0xfe, 0x14, 0x57, 0xeb, 0x1b, 0xa5,
+    0x5c, 0x09, 0x70, 0x7d, 0x14, 0x8f, 0x3c, 0xe0, 0x9a, 0x90, 0xf7, 0xbb, 0x05, 0xfd, 0x2d, 0xcb, 0xf5,
+    0x2c, 0x77, 0x84, 0x70, 0x55, 0xfe, 0x2f, 0x79, 0x2c, 0xfe, 0x14, 0x57, 0xeb, 0x1b, 0xa5,
 ];
 
 fn env_override(keys: &[&str], default: &str) -> String {
@@ -50,53 +50,13 @@ pub fn hub_repo() -> String {
 }
 
 pub fn proxied(app: &App, url: String) -> String {
-    let valid_proxy = app
-        .db
-        .get("github_proxy")
-        .map(|raw| raw.trim().to_owned())
-        .filter(|raw| !raw.is_empty() && egress::public_https_url(raw).is_some());
-    match valid_proxy {
-        Some(prefix) => format!("{}/{url}", prefix.trim_end_matches('/')),
-        None => url,
+    let Some(raw) = app.db.get("github_proxy") else { return url };
+    let prefix = raw.trim();
+    if egress::public_https_url(prefix).is_some() {
+        format!("{}/{url}", prefix.trim_end_matches('/'))
+    } else {
+        url
     }
-}
-
-pub(crate) fn allow_redirect(
-    previous: &reqwest::Url,
-    target: &reqwest::Url,
-    hop_count: usize,
-) -> Result<(), &'static str> {
-    if hop_count >= 10 {
-        return Err("too many redirects");
-    }
-    if !matches!(target.scheme(), "http" | "https") {
-        return Err("unsupported redirect scheme");
-    }
-    if previous.scheme() == "https" && target.scheme() != "https" {
-        return Err("refusing https to http redirect downgrade");
-    }
-    let Some(host) = target.host_str() else {
-        return Err("redirect target has no host");
-    };
-    let clean = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    let lower = clean.to_ascii_lowercase();
-    if lower.is_empty()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-    {
-        return Err("refusing redirect to local host");
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        if !agent_ws::public(ip.to_canonical()) {
-            return Err("refusing redirect to non-public IP");
-        }
-    }
-    Ok(())
 }
 
 struct Installer {
@@ -134,23 +94,13 @@ pub(crate) async fn signature<const WINDOWS: bool>(State(app): State<Shared>) ->
     let Some(_permit) = reserve_download().await else {
         return queue_full();
     };
-    let asset_name = asset.file;
-    let repo = agent_repo();
-    let url = proxied(
-        &app,
-        format!(
-            "https://github.com/{repo}/releases/download/v{}/{asset_name}.sig",
-            env!("CARGO_PKG_VERSION")
-        ),
-    );
+    let path = format!("download/v{}/{}.sig", env!("CARGO_PKG_VERSION"), asset.file);
+    let url = release_url(&app, &path);
     match download_bounded(&app, &url, "installer signature", 64).await {
         Ok(sig) if verify_ed25519(&AGENT_PUBKEY, asset.script.as_bytes(), &sig) => {
             ([(header::CONTENT_TYPE, "application/octet-stream")], sig).into_response()
         }
-        Ok(_) => api::answer(
-            StatusCode::BAD_GATEWAY,
-            "the installer does not match its release signature",
-        ),
+        Ok(_) => api::answer(StatusCode::BAD_GATEWAY, "the installer does not match its release signature"),
         Err(reason) => api::answer(StatusCode::BAD_GATEWAY, reason),
     }
 }
@@ -169,8 +119,11 @@ fn asset_for_arch(arch: &str) -> Option<&'static str> {
 }
 
 fn latest_asset_url(app: &App, asset: &str) -> String {
-    let repo = agent_repo();
-    proxied(app, format!("https://github.com/{repo}/releases/latest/download/{asset}"))
+    release_url(app, &format!("latest/download/{asset}"))
+}
+
+fn release_url(app: &App, path: &str) -> String {
+    proxied(app, format!("https://github.com/{}/releases/{path}", agent_repo()))
 }
 
 fn verify_ed25519(key: &[u8], payload: &[u8], sig: &[u8]) -> bool {
@@ -212,45 +165,36 @@ fn matches_arch_header(binary: &[u8], arch: &str) -> bool {
     }
 }
 
+// Exactly two lines. A third line (even blank), extra version component,
+// signed number or overflow invalidates the release.
+fn manifest_entry(bytes: &[u8]) -> Option<&str> {
+    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+    let mut version = lines.next()?.strip_prefix('v')?.split('.');
+    for _ in 0..3 {
+        let part = version.next()?;
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()?;
+    }
+    let entry = lines.next()?;
+    (version.next().is_none() && lines.next().is_none()).then_some(entry)
+}
+
 fn verify_manifest(key: &[u8], binary: &[u8], manifest: &[u8], sig: &[u8], asset: &str) -> bool {
-    if !verify_ed25519(key, manifest, sig) {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(manifest) else {
-        return false;
-    };
-    let mut lines = text.lines();
-    let Some(ver) = lines.next().and_then(|l| l.strip_prefix('v')) else {
-        return false;
-    };
-    let mut segs = ver.splitn(3, '.');
-    let semver_ok = (0..3).all(|_| {
-        segs.next()
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok())
-    });
-    if !semver_ok {
-        return false;
-    }
-    let expected = format!("{}  {asset}", hex::encode(Sha256::digest(binary)));
-    lines.next() == Some(expected.as_str()) && lines.next().is_none()
+    verify_ed25519(key, manifest, sig)
+        && manifest_entry(manifest).is_some_and(|entry| {
+            let digest = hex::encode(Sha256::digest(binary));
+            entry == format!("{digest}  {asset}")
+        })
 }
 
 async fn download_bounded(app: &App, url: &str, label: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let origin = if url.starts_with("https://github.com/") {
-        "GitHub"
-    } else {
-        "the GitHub proxy"
-    };
-    let mut resp = app
-        .http
-        .get(url)
-        .timeout(RELAY_FETCH_BUDGET)
-        .send()
-        .await
-        .map_err(|err| {
-            warn!("fetching {url} failed: {err:#}");
-            "the hub could not reach GitHub or its GitHub proxy; its log has the details".to_owned()
-        })?;
+    let origin = if url.starts_with("https://github.com/") { "GitHub" } else { "the GitHub proxy" };
+    let mut resp = app.http.get(url).timeout(RELAY_FETCH_BUDGET).send().await.map_err(|err| {
+        warn!("fetching {url} failed: {err:#}");
+        "the hub could not reach GitHub or its GitHub proxy; its log has the details".to_owned()
+    })?;
     if !resp.status().is_success() {
         return Err(format!("{origin} answered {} for the {label}", resp.status()));
     }
@@ -331,24 +275,22 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
         if !valid {
             warn!("{bin_url} failed signature or arch verification; refusing relay");
             return Err(
-                "the agent binary failed its signature check, so the hub refused to relay it".to_owned(),
+                "the agent binary failed its signature check, so the hub refused to relay it".to_owned()
             );
         }
         Ok((binary, sig, manifest, manifest_sig))
     };
 
     let remaining = RELAY_FETCH_BUDGET.saturating_sub(started.elapsed());
-    let Ok(outcome) = tokio::time::timeout(remaining, fetch_all).await else {
-        warn!("fetching {bin_url} exceeded {}s; refusing relay", RELAY_FETCH_BUDGET.as_secs());
-        return api::answer(
-            StatusCode::BAD_GATEWAY,
-            "GitHub or the GitHub proxy was too slow to deliver the agent before the response deadline",
-        );
-    };
-
-    let (binary, sig, manifest, manifest_sig) = match outcome {
-        Ok(verified) => verified,
-        Err(reason) => return api::answer(StatusCode::BAD_GATEWAY, reason),
+    let (binary, sig, manifest, manifest_sig) = match tokio::time::timeout(remaining, fetch_all).await {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(reason)) => return api::answer(StatusCode::BAD_GATEWAY, reason),
+        Err(_) => {
+            warn!("fetching {bin_url} exceeded {}s; refusing relay", RELAY_FETCH_BUDGET.as_secs());
+            let message =
+                "GitHub or the GitHub proxy was too slow to deliver the agent before the response deadline";
+            return api::answer(StatusCode::BAD_GATEWAY, message);
+        }
     };
     let metadata = |name, bytes| {
         let value = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -416,7 +358,7 @@ mod tests {
         assert_eq!(latest_asset_url(&app, asset), direct);
 
         let check = |a: &str, b: &str, hops: usize| {
-            allow_redirect(&reqwest::Url::parse(a).unwrap(), &reqwest::Url::parse(b).unwrap(), hops)
+            egress::allow_redirect(&reqwest::Url::parse(a).unwrap(), &reqwest::Url::parse(b).unwrap(), hops)
         };
         assert!(check("https://github.com/a/b", "https://1.1.1.1/x", 1).is_ok());
         assert!(check("https://github.com/a/b", "http://1.1.1.1/x", 1).is_err());
@@ -427,9 +369,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn metered_permit_releases_on_drop_and_deadline() {
-        let held: Vec<_> = (1..RELAY_CONCURRENCY)
-            .map(|_| RELAY_SEMAPHORE.try_acquire().unwrap())
-            .collect();
+        let held: Vec<_> = (1..RELAY_CONCURRENCY).map(|_| RELAY_SEMAPHORE.try_acquire().unwrap()).collect();
         let stream = attach_permit(EmptyStream, RELAY_SEMAPHORE.try_acquire().unwrap());
         tokio::task::yield_now().await;
         assert!(RELAY_SEMAPHORE.try_acquire().is_err());

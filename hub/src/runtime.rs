@@ -14,8 +14,7 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Months, NaiveDate, Utc};
-#[cfg(unix)]
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::{net::TcpListener, sync::watch, time};
 use tower_http::{
     compression::{predicate::{DefaultPredicate, NotForContentType}, Predicate},
     limit::RequestBodyLimitLayer,
@@ -24,24 +23,69 @@ use tracing::{info, warn};
 
 use crate::{
     agent_ws, api, auth, backup_remote, db::{self, Db}, ddns, frontend, gitops, mcp, netdiag, notify,
-    failure_log, path_probe, relay, webpush, App, Shared,
+    failure_log, path_probe, relay, webpush, App, CliOpts, Shared,
 };
 
-const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+pub(crate) async fn launch(options: CliOpts) -> Result<()> {
+    let CliOpts { listen, database, mut web } = options;
+    raise_open_files();
+    std::fs::create_dir_all(&web.themes)?;
+    if let Err(err) = db::temp_files_beside(&database) {
+        warn!("SQLite keeps its temporary files in its default directory: {err:#}");
+    }
+    let db = Db::open(&database)?;
+    web.proxy_secret = auth::proxy_ip_secret_from_env();
+    let (hub, inbox) = App::assemble(db, web, notify::QUEUE);
+    let app = Shared::new(hub);
+    let address = advertised_url(&app.site, listen);
+    init_first_run_password(&app, &address)?;
+    attempt("recording hub restart window", app.db.record_hub_restart(Utc::now().timestamp()));
+    warn_exposure(listen, &address);
+    let site = &app.site;
+    if !site.is_empty() && api::https_domain(site).is_none() {
+        warn!("--site {site} is not an https domain entry, so adding and installing nodes will be refused");
+    }
 
-pub(crate) fn public_client() -> reqwest::Client {
-    crate::egress::https_builder(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let history = attempt.previous();
-            let destination = attempt.url();
-            match relay::allow_redirect(history.last().unwrap_or(destination), destination, history.len()) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(reason),
-            }
-        }))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    // A failed bind must never start the recurring jobs.
+    let listener = TcpListener::bind(listen).await?;
+    start_jobs(&app, inbox);
+    info!("listening on {} ({address})", listener.local_addr()?);
+    log_time_zones(&app);
+    serve(listener, router(app.clone())).await;
+
+    agent_ws::book_held(&app, None);
+    attempt("recording hub stop timestamp", app.db.record_hub_stop(Utc::now().timestamp()));
+    app.db.commit_batch();
+    Ok(())
 }
+
+fn start_jobs(hub: &Shared, inbox: tokio::sync::mpsc::Receiver<notify::Note>) {
+    use tokio::spawn;
+
+    attempt("clearing a Telegram text stored as the default", notify::unpin_default_text(hub));
+    spawn(housekeeping(hub.clone()));
+    spawn(netdiag::watch_domains(hub.clone()));
+    spawn(ddns::reconcile(hub.clone()));
+    spawn(backup_remote::schedule_backups(hub.clone()));
+    spawn(commit_batches(hub.clone()));
+    spawn(notify::deliver(hub.clone(), inbox));
+    spawn(notify::watch(hub.clone()));
+    spawn(agent_ws::backfill_rir_countries(hub.clone()));
+}
+
+fn log_time_zones(app: &App) {
+    let hub_tz = app.db.hub_zone().describe();
+    info!("dates follow {hub_tz}");
+    for (zone, owner) in api::unresolved_zones(app) {
+        if let Some(node) = owner {
+            warn!("node {node}: billing zone {zone} missing from host zoneinfo; falling back to {hub_tz}");
+        } else {
+            warn!("time zone {zone} is missing from host zoneinfo; falling back to {hub_tz}");
+        }
+    }
+}
+
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 // Canonical renewal names and historical digest labels are deliberately
 // different. Keep their duration in one place without broadening either set.
@@ -82,34 +126,38 @@ fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<Naiv
 
 pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let hub_zone = app.db.hub_zone();
-    let now = Utc::now();
+    let snapshot = Utc::now();
     let connected: HashSet<_> = app.agents().keys().copied().collect();
     let nodes = app.db.watch_nodes()?;
     let renewals = nodes.iter().filter(|n| connected.contains(&n.id)).filter_map(|node| {
-        let (expiry, local_date) = node.expiry_dates(now, &hub_zone)?;
+        let (expiry, local_date) = node.expiry_dates(snapshot, &hub_zone)?;
         let next = roll_expiry(expiry, &node.billing_cycle, local_date)?;
         Some((node, expiry, next))
     });
-    let updates: Result<Vec<_>> = renewals.map(|(node, expiry, next)| {
-        app.db.set_expiry(node.id, &next.to_string())?;
+    let mut renewed = Vec::new();
+    for (node, expiry, next) in renewals {
+        let date = next.to_string();
+        app.db.set_expiry(node.id, &date)?;
         info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
-        Ok((node.name.as_str(), format!("{expiry} → {next}")))
-    }).collect();
-    updates.map(|rows| notify::renewed(app, rows))
+        renewed.push((node.name.as_str(), format!("{expiry} → {date}")));
+    }
+    notify::renewed(app, renewed);
+    Ok(())
 }
 
 pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
     Duration::from_secs((900 - now.timestamp().rem_euclid(900)) as u64)
 }
 
-pub(crate) async fn commit_batches(app: Shared) {
-    let mut ticker = tokio::time::interval(db::BATCH);
+async fn commit_batches(app: Shared) {
+    let mut interval = time::interval(db::BATCH);
     loop {
-        ticker.tick().await;
-        let _ = app.db_task(|db| {
-            db.commit_batch();
+        interval.tick().await;
+        let flush = app.db_task(|database| {
+            database.commit_batch();
             Ok(())
-        }).await;
+        });
+        let _ = flush.await;
     }
 }
 
@@ -131,7 +179,7 @@ fn maintain_history(db: &Db) -> Result<usize> {
     db.prune(keep)
 }
 
-pub(crate) async fn housekeeping(app: Shared) {
+async fn housekeeping(app: Shared) {
     let mut last_folded_hour = None;
     loop {
         attempt("rolling expiry dates", renew_online_nodes(&app));
@@ -310,14 +358,19 @@ pub(crate) fn router(app: Shared) -> Router {
     .layer(RequestBodyLimitLayer::new(64 * 1024))
     .with_state(app.clone());
 
+    // Keep subscription preflight outside the browser write guard and
+    // machine endpoints outside the browser response mapper.
+    let writes = axum::middleware::from_fn(api::same_origin_writes);
+    let errors = axum::middleware::map_response(api::plain_errors);
+    let encoding = tower_http::compression::CompressionLayer::new().compress_when(compressible());
     public_and_panel
         .merge(gitops_upload)
         .merge(chunked_uploads)
-        .layer(axum::middleware::from_fn(api::same_origin_writes))
+        .layer(writes)
         .merge(public_subscribe)
-        .layer(axum::middleware::map_response(api::plain_errors))
+        .layer(errors)
         .merge(agent_and_machine)
-        .layer(tower_http::compression::CompressionLayer::new().compress_when(compressible()))
+        .layer(encoding)
         .with_state(app)
 }
 
@@ -332,7 +385,7 @@ async fn handle_accept_error(tracker: &failure_log::Recurring, err: std::io::Err
 async fn wait_shutdown() {
     let term = async {
         #[cfg(unix)]
-        if let Ok(mut events) = signal(SignalKind::terminate()) {
+        if let Ok(mut events) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             events.recv().await;
             return;
         }
@@ -346,53 +399,61 @@ async fn wait_shutdown() {
     db::halt();
 }
 
-pub(crate) async fn serve(listener: tokio::net::TcpListener, routes: Router) {
-    use hyper::body::Incoming;
-    use hyper_util::rt::{TokioIo, TokioTimer};
-    use hyper_util::service::TowerToHyperService;
-    use tower::ServiceExt;
+// Collect every in-flight HTTP connection under the same drain signal.
+// Each task holds its receiver until the upgraded connection is handed off.
+struct Connections {
+    http: hyper::server::conn::http1::Builder,
+    routes: Router,
+    stop: watch::Receiver<()>,
+}
 
-    #[cfg(unix)]
-    const TCP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
-    let mut http = hyper::server::conn::http1::Builder::new();
-    http.timer(TokioTimer::new());
-    let (drain, requests) = tokio::sync::watch::channel(());
-    let mut shutdown = std::pin::pin!(wait_shutdown());
-    let accept_log = failure_log::Recurring::new("accepting a connection");
+impl Connections {
+    fn accept(&self, stream: tokio::net::TcpStream, peer: SocketAddr) {
+        use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+        use tower::ServiceExt;
 
-    loop {
-        let accepted = tokio::select! {
-            result = listener.accept() => result,
-            () = &mut shutdown => break,
-        };
-        let (stream, peer) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                handle_accept_error(&accept_log, err).await;
-                continue;
-            }
-        };
-        accept_log.succeeded();
         #[cfg(unix)]
-        let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, TCP_STALL_TIMEOUT.as_millis() as u32);
-        let svc = routes.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
-            req.extensions_mut().insert(ConnectInfo(peer));
-            req
+        let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, 60_000);
+        let service = self.routes.clone().map_request(move |mut request: axum::http::Request<hyper::body::Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            request
         });
-        let conn = http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(svc));
-        let mut stop = requests.clone();
+        let io = TokioIo::new(stream);
+        let connection = self.http.serve_connection(io, TowerToHyperService::new(service));
+        let mut draining = self.stop.clone();
         tokio::spawn(async move {
-            let mut pinned = std::pin::pin!(conn.with_upgrades());
+            let mut active = std::pin::pin!(connection.with_upgrades());
             tokio::select! {
-                _ = pinned.as_mut() => return,
-                _ = stop.changed() => pinned.as_mut().graceful_shutdown(),
+                _ = active.as_mut() => return,
+                _ = draining.changed() => active.as_mut().graceful_shutdown(),
             }
-            let _ = pinned.await;
+            let _ = active.await;
         });
     }
-    drop((listener, requests));
+}
+
+async fn serve(listener: TcpListener, routes: Router) {
+    let (drain, stop) = watch::channel(());
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new());
+    let connections = Connections { http, routes, stop };
+    let failures = failure_log::Recurring::new("accepting a connection");
+    let mut shutdown = std::pin::pin!(wait_shutdown());
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            result = listener.accept() => match result {
+                Err(err) => handle_accept_error(&failures, err).await,
+                Ok((stream, peer)) => {
+                    failures.succeeded();
+                    connections.accept(stream, peer);
+                }
+            }
+        }
+    }
+    drop((listener, connections));
     let _ = drain.send(());
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, drain.closed()).await;
+    let _ = time::timeout(SHUTDOWN_DRAIN, drain.closed()).await;
 }
 
 #[cfg(unix)]
@@ -436,14 +497,14 @@ pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
 }
 
 pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
-    match (site, listen.ip().is_unspecified()) {
-        ("", true) => {
-            let ip = detect_outbound_ip().unwrap_or_else(|| listen.ip());
-            format!("http://{}", SocketAddr::new(ip, listen.port()))
-        }
-        ("", false) => format!("http://{listen}"),
-        _ => site.to_owned(),
+    if !site.is_empty() {
+        return site.to_owned();
     }
+    let mut endpoint = listen;
+    if listen.ip().is_unspecified() {
+        endpoint.set_ip(detect_outbound_ip().unwrap_or(listen.ip()));
+    }
+    format!("http://{endpoint}")
 }
 
 pub(crate) fn warn_exposure(listen: SocketAddr, advertised: &str) {
@@ -485,10 +546,7 @@ fn authority_is_loopback(authority: &str) -> bool {
 }
 
 pub(crate) fn is_plain_http_exposed(url: &str) -> bool {
-    match url.strip_prefix("http://") {
-        Some(rest) => !authority_is_loopback(rest),
-        None => false,
-    }
+    url.strip_prefix("http://").is_some_and(|authority| !authority_is_loopback(authority))
 }
 
 pub(crate) fn running_in_container() -> bool {

@@ -1,25 +1,15 @@
 //! GitHub OAuth2 and generic OpenID Connect (PKCE + RS256 JWKS) single sign-on.
 
-use crate::api::endpoint::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-use anyhow::{anyhow, Context, Result};
+use super::flow::*;
 use axum::response::Redirect;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::session::{
-    client_ip, configured_site, constant_eq, failure_cookie, format_cookie, is_loopback,
-    issue_sso_session, percent_encode, random_token, read_cookie, sso_epoch, strip_port,
-    with_cookies, Throttle,
+    failure_cookie, format_cookie, issue_sso_session, percent_encode, random_token, read_cookie, sso_epoch,
+    strip_port, with_cookies,
 };
 use crate::api::answer;
-use crate::Shown;
 
 pub const GITHUB_IDS: &str = "github_user_ids";
 
@@ -37,230 +27,244 @@ pub struct Callback {
     error_description: Option<String>,
 }
 
+struct Provider {
+    cookie: &'static str,
+    lifetime: i64,
+    fallback: &'static str,
+}
+
+const GITHUB: Provider = Provider { cookie: GH_STATE_COOKIE, lifetime: 600, fallback: crate::api::INTERNAL };
+const OIDC: Provider = Provider {
+    cookie: OIDC_STATE_COOKIE,
+    lifetime: OIDC_STATE_TTL.as_secs() as i64,
+    fallback: "OIDC 登录失败，请检查身份提供方配置后重试",
+};
+
+impl Provider {
+    fn start(&self, dest: &str, nonce: &str, secure: bool) -> Response {
+        let state = format_cookie(self.cookie, nonce, self.lifetime, secure);
+        with_cookies(Redirect::to(dest), [state])
+    }
+
+    fn finish(&self, secure: bool, cookie: String) -> Response {
+        let clear = format_cookie(self.cookie, "", 0, secure);
+        with_cookies(Redirect::to("/admin/nodes"), [clear, cookie])
+    }
+
+    fn reject(&self, secure: bool, error: anyhow::Error) -> Response {
+        let message = error.downcast_ref::<Shown>().map_or(self.fallback, |shown| shown.0.as_str());
+        self.finish(secure, failure_cookie(message, secure))
+    }
+}
+
+impl Callback {
+    fn matching_state(&self, provider: &Provider, headers: &HeaderMap) -> Option<&str> {
+        self.state.as_deref().filter(|&state| {
+            !state.is_empty() && read_cookie(headers, provider.cookie).as_deref() == Some(state)
+        })
+    }
+
+    fn code(&self) -> Option<&str> {
+        self.code.as_deref().filter(|code| !code.is_empty())
+    }
+
+    fn github_code(&self, headers: &HeaderMap) -> Result<&str> {
+        if let Some(reason) = &self.error {
+            let desc = self.error_description.as_deref().unwrap_or(reason);
+            let message = match reason.as_str() {
+                "access_denied" => "在 GitHub 上取消了授权",
+                _ => "GitHub 拒绝了这次登录，原因见 hub 日志",
+            };
+            return Err(anyhow!("GitHub returned {reason:?}: {desc:?}").context(Shown(message.into())));
+        }
+        self.matching_state(&GITHUB, headers)
+            .context("mismatched oauth state")
+            .context(Shown("登录已过期，请从登录页重新开始".into()))?;
+        self.code()
+            .context("missing authorization code")
+            .context(Shown("GitHub 没有返回授权码，请重新登录".into()))
+    }
+}
+
 // ---- GitHub OAuth ----
 
 pub fn allowed_logins(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+    raw.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
 }
 
 pub(crate) fn github_id(entry: &str) -> Option<u64> {
     entry.strip_prefix("id:")?.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
+fn binding_entries(pairs: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    pairs.split(',').filter_map(|raw| {
+        let (name, id) = raw.split_once(':')?;
+        Some((name, id, raw))
+    })
+}
+
 pub fn bound_id<'a>(pairs: &'a str, login: &str) -> Option<&'a str> {
-    pairs
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .find(|(name, _)| *name == login)
-        .map(|(_, id)| id)
+    binding_entries(pairs).find_map(|(name, id, _)| (name == login).then_some(id))
 }
 
 pub fn keep_listed(pairs: &str, allow_csv: &str) -> String {
     let allowed = allowed_logins(allow_csv);
-    pairs
-        .split(',')
-        .filter(|pair| pair.split_once(':').is_some_and(|(l, _)| allowed.iter().any(|a| a == l)))
-        .collect::<Vec<_>>()
-        .join(",")
+    let entries = binding_entries(pairs)
+        .filter_map(|(name, _, raw)| allowed.iter().any(|login| login == name).then_some(raw));
+    entries.collect::<Vec<_>>().join(",")
 }
 
+const GH_ID: &str = "github_client_id";
+const GH_SECRET: &str = "github_client_secret";
+const GH_SETUP: &str = "没有配置 GitHub 登录";
+const GH_ALLOW: &str = "github_allowed_users";
+
 pub fn github_enabled(app: &App) -> bool {
-    let list = allowed_logins(&app.db.get("github_allowed_users").unwrap_or_default());
+    let list = allowed_logins(&app.db.get(GH_ALLOW).unwrap_or_default());
     let bindings = app.db.get(GITHUB_IDS).unwrap_or_default();
-    app.db.get("github_client_id").is_some_and(|s| !s.trim().is_empty())
-        && app.db.get("github_client_secret").is_some_and(|s| !s.is_empty())
-        && list
-            .iter()
-            .any(|item| github_id(item).is_some() || bound_id(&bindings, item).is_some())
+    app.db.get(GH_ID).is_some_and(|s| !s.trim().is_empty())
+        && app.db.get(GH_SECRET).is_some_and(|s| !s.is_empty())
+        && list.iter().any(|item| github_id(item).is_some() || bound_id(&bindings, item).is_some())
 }
 
 pub async fn github_start((State(app), headers): SiteRequest) -> Response {
     if !github_enabled(&app) {
-        return answer(
-            StatusCode::PRECONDITION_FAILED,
-            "GitHub 登录需要客户端凭据和已授权的 GitHub 账号 ID",
-        );
+        return answer(StatusCode::PRECONDITION_FAILED, "GitHub 登录需要客户端凭据和已授权的 GitHub 账号 ID");
     }
-    let Some(client_id) = app.db.get("github_client_id").filter(|s| !s.is_empty()) else {
-        return answer(StatusCode::PRECONDITION_FAILED, "没有配置 GitHub 登录");
+    let Some(client_id) = app.db.get(GH_ID).filter(|s| !s.is_empty()) else {
+        return answer(StatusCode::PRECONDITION_FAILED, GH_SETUP);
     };
     let nonce = random_token();
     let dest = format!(
         "https://github.com/login/oauth/authorize?client_id={}&scope=read:user&state={nonce}",
         percent_encode(&client_id)
     );
-    with_cookies(
-        Redirect::to(&dest),
-        [format_cookie(GH_STATE_COOKIE, &nonce, 600, app.secure_cookies(&headers))],
-    )
-}
-
-fn redirect_gh_failure(app: &App, headers: &HeaderMap, err: &anyhow::Error) -> Response {
-    let reason = err
-        .downcast_ref::<Shown>()
-        .map_or(crate::api::INTERNAL, |s| s.0.as_str());
-    let clear = format_cookie(GH_STATE_COOKIE, "", 0, app.secure_cookies(headers));
-    let flash = failure_cookie(reason, app.secure_cookies(headers));
-    with_cookies(Redirect::to("/admin/nodes"), [clear, flash])
-}
-
-fn gh_unverified_err(app: &App, headers: &HeaderMap, err: anyhow::Error) -> Response {
-    app.github_callbacks.failed((), &err);
-    redirect_gh_failure(app, headers, &err)
+    GITHUB.start(&dest, &nonce, app.secure_cookies(&headers))
 }
 
 fn gh_http_err(err: reqwest::Error) -> anyhow::Error {
-    let msg = if err.is_decode() {
-        "GitHub 的回复无法识别，稍后重新登录"
-    } else {
-        "hub 连不上 GitHub，检查它的网络后重新登录"
+    let reason = match err.is_decode() {
+        true => "GitHub 的回复无法识别，稍后重新登录",
+        false => "hub 连不上 GitHub，检查它的网络后重新登录",
     };
-    anyhow::Error::from(err).context(Shown(msg.into()))
+    anyhow::Error::from(err).context(Shown(reason.into()))
+}
+
+async fn github_request(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    request.send().await.map_err(gh_http_err)
+}
+
+#[derive(Deserialize)]
+struct GithubToken {
+    access_token: Option<String>,
+    error_description: Option<String>,
 }
 
 async fn gh_exchange_code(app: &App, code: &str) -> Result<String> {
-    let (Some(id), Some(secret)) = (app.db.get("github_client_id"), app.db.get("github_client_secret"))
-    else {
-        refuse!("没有配置 GitHub 登录");
-    };
+    let (id, secret) = app.db.get(GH_ID).zip(app.db.get(GH_SECRET)).context(Shown(GH_SETUP.into()))?;
     if !github_enabled(app) {
         refuse!("没有配置允许登录的 GitHub 账号 ID");
     }
-    #[derive(Deserialize)]
-    struct TokenReply {
-        access_token: Option<String>,
-        error_description: Option<String>,
-    }
-    let reply: TokenReply = app
+    let request = app
         .http
         .post("https://github.com/login/oauth/access_token")
         .header(header::ACCEPT, "application/json")
-        .json(&serde_json::json!({ "client_id": id, "client_secret": secret, "code": code }))
-        .send()
-        .await
-        .map_err(gh_http_err)?
-        .json()
-        .await
-        .map_err(gh_http_err)?;
-    match reply.access_token {
-        Some(tok) => Ok(tok),
-        None => {
-            let desc = reply.error_description.unwrap_or_else(|| "no access token".into());
-            Err(anyhow!(desc)
-                .context(Shown("GitHub 没有发放令牌，检查 Client Secret 是否正确后重新登录".into())))
-        }
-    }
+        .json(&json!({ "client_id": id, "client_secret": secret, "code": code }));
+    let reply = github_request(request).await?.json::<GithubToken>().await.map_err(gh_http_err)?;
+    reply.access_token.ok_or_else(|| {
+        let detail = reply.error_description.unwrap_or_else(|| "no access token".into());
+        anyhow!(detail).context(Shown("GitHub 没有发放令牌，检查 Client Secret 是否正确后重新登录".into()))
+    })
 }
 
 fn admit_gh_account(app: &App, login: &str, account_id: &str) -> Result<()> {
-    match app.db.allowed_github_account(&login.to_ascii_lowercase(), account_id)? {
-        None => {
-            let list = app.db.get("github_allowed_users").unwrap_or_default();
-            warn!("GitHub user {login} is not on the allowed list {list:?}");
-            refuse!("GitHub 用户 {login} 不在允许登录的名单里");
-        }
-        Some(bound) if bound != account_id => {
-            warn!("GitHub user {login} is account {account_id}, previously bound to {bound}");
-            refuse!("GitHub 用户 {login} 已经不是第一次登录时的那个账号，请在允许名单中填写核验后的账号 ID");
-        }
-        Some(_) => Ok(()),
+    let normalized = login.to_ascii_lowercase();
+    let bound = app.db.allowed_github_account(&normalized, account_id)?.ok_or_else(|| {
+        let allowed = app.db.get(GH_ALLOW).unwrap_or_default();
+        warn!("GitHub user {login} is not on the allowed list {allowed:?}");
+        anyhow::Error::msg(Shown(format!("GitHub 用户 {login} 不在允许登录的名单里")))
+    })?;
+    if bound != account_id {
+        warn!("GitHub user {login} is account {account_id}, previously bound to {bound}");
+        refuse!("GitHub 用户 {login} 已经不是第一次登录时的那个账号，请在允许名单中填写核验后的账号 ID");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct GhProfile {
+    login: String,
+    id: i64,
+}
+
+impl GhProfile {
+    fn authorize(self, app: &App, headers: &HeaderMap, epoch: &str) -> Result<(String, String)> {
+        let account = self.id.to_string();
+        admit_gh_account(app, &self.login, &account)?;
+        info!("GitHub sign-in accepted for {}", self.login);
+        let session = issue_sso_session(app, headers, "github", &account, epoch)?;
+        Ok((self.login, session))
     }
 }
 
-async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<(String, String)> {
-    #[derive(Deserialize)]
-    struct GhProfile {
-        login: String,
-        id: i64,
-    }
-    let resp = app
+async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<GhProfile> {
+    let request = app
         .http
         .get("https://api.github.com/user")
         .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-        .header(header::USER_AGENT, "rustprobe-hub")
-        .send()
-        .await
-        .map_err(gh_http_err)?;
-    let status = resp.status();
-    let body = resp.text().await.map_err(gh_http_err)?;
-    let profile: GhProfile = serde_json::from_str(&body)
-        .with_context(|| format!("user response ({status}): {}", body.chars().take(200).collect::<String>()))
-        .context(Shown(format!("GitHub 没有返回用户信息（HTTP {}），重新登录再试", status.as_u16())))?;
+        .header(header::USER_AGENT, "rustprobe-hub");
+    let response = github_request(request).await?;
+    let status = response.status();
+    let body = response.text().await.map_err(gh_http_err)?;
+    let profile = serde_json::from_str::<GhProfile>(&body).map_err(|error| {
+        let excerpt: String = body.chars().take(200).collect();
+        let reason = format!("GitHub 没有返回用户信息（HTTP {}），重新登录再试", status.as_u16());
+        anyhow::Error::from(error)
+            .context(format!("user response ({status}): {excerpt}"))
+            .context(Shown(reason))
+    })?;
     if !status.is_success() || profile.id <= 0 {
         refuse!("GitHub 未返回有效的账号身份");
     }
-    let id_str = profile.id.to_string();
-    admit_gh_account(app, &profile.login, &id_str)?;
-    info!("GitHub sign-in accepted for {}", profile.login);
-    Ok((profile.login, id_str))
+    Ok(profile)
 }
 
 pub async fn github_callback(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Query(q): Query<Callback>,
 ) -> Response {
-    if let Some(err_code) = &q.error {
-        let desc = q.error_description.as_deref().unwrap_or(err_code);
-        let msg = if err_code == "access_denied" {
-            "在 GitHub 上取消了授权"
-        } else {
-            "GitHub 拒绝了这次登录，原因见 hub 日志"
-        };
-        return gh_unverified_err(
-            &app,
-            &headers,
-            anyhow!("GitHub returned {err_code:?}: {desc:?}").context(Shown(msg.into())),
-        );
-    }
-
-    let state = q.state.as_deref().unwrap_or_default();
-    if state.is_empty() || read_cookie(&headers, GH_STATE_COOKIE).as_deref() != Some(state) {
-        return gh_unverified_err(
-            &app,
-            &headers,
-            anyhow!("mismatched oauth state").context(Shown("登录已过期，请从登录页重新开始".into())),
-        );
-    }
-    let Some(code) = q.code.as_deref().filter(|s| !s.is_empty()) else {
-        return gh_unverified_err(
-            &app,
-            &headers,
-            anyhow!("missing authorization code").context(Shown("GitHub 没有返回授权码，请重新登录".into())),
-        );
+    let secure = app.secure_cookies(&headers);
+    let unverified = |error| {
+        app.github_callbacks.failed((), &error);
+        GITHUB.reject(secure, error)
     };
-
+    let rejected = |error| {
+        warn!("GitHub sign-in rejected: {error:#}");
+        GITHUB.reject(secure, error)
+    };
+    let code = match q.github_code(&headers) {
+        Ok(code) => code,
+        Err(error) => return unverified(error),
+    };
     let epoch = match sso_epoch(&app, "github") {
-        Ok(e) => e,
-        Err(err) => {
-            warn!("GitHub sign-in rejected: {err:#}");
-            return redirect_gh_failure(&app, &headers, &err);
-        }
+        Ok(snapshot) => snapshot,
+        Err(error) => return rejected(error),
     };
     let access = match gh_exchange_code(&app, code).await {
-        Ok(tok) => tok,
-        Err(err) => return gh_unverified_err(&app, &headers, err),
+        Ok(token) => token,
+        Err(error) => return unverified(error),
     };
-    let (login_name, account_id) = match gh_fetch_identity(&app, &access).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            warn!("GitHub sign-in rejected: {err:#}");
-            return redirect_gh_failure(&app, &headers, &err);
+    let identity =
+        gh_fetch_identity(&app, &access).await.and_then(|profile| profile.authorize(&app, &headers, &epoch));
+    match identity {
+        Err(error) => rejected(error),
+        Ok((login, session)) => {
+            app.github_callbacks.succeeded();
+            let ip = client_ip(&app, &headers, peer.ip());
+            crate::notify::signed_in(&app, &format!("GitHub {login}"), ip);
+            GITHUB.finish(secure, session)
         }
-    };
-    let session = match issue_sso_session(&app, &headers, "github", &account_id, &epoch) {
-        Ok(c) => c,
-        Err(err) => {
-            warn!("GitHub sign-in rejected: {err:#}");
-            return redirect_gh_failure(&app, &headers, &err);
-        }
-    };
-    app.github_callbacks.succeeded();
-    crate::notify::signed_in(&app, &format!("GitHub {login_name}"), client_ip(&app, &headers, peer.ip()));
-    let clear = format_cookie(GH_STATE_COOKIE, "", 0, app.secure_cookies(&headers));
-    with_cookies(Redirect::to("/admin/nodes"), [clear, session])
+    }
 }
 
 // ---- Generic OIDC ----
@@ -276,10 +280,7 @@ pub fn oidc_enabled(app: &App) -> bool {
 }
 
 pub fn oidc_name(app: &App) -> String {
-    app.db
-        .get("oidc_name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "SSO 单点登录".to_owned())
+    app.db.get("oidc_name").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "SSO 单点登录".to_owned())
 }
 
 pub(crate) fn oidc_issuer_url(raw: &str) -> Option<reqwest::Url> {
@@ -377,23 +378,11 @@ async fn discover_oidc(app: &App) -> Result<OidcDiscovery> {
     Ok(doc)
 }
 
-fn redirect_oidc_failure(app: &App, headers: &HeaderMap, err: &anyhow::Error) -> Response {
-    let reason = err
-        .downcast_ref::<Shown>()
-        .map_or("OIDC 登录失败，请检查身份提供方配置后重试", |s| s.0.as_str());
-    let clear = format_cookie(OIDC_STATE_COOKIE, "", 0, app.secure_cookies(headers));
-    let flash = failure_cookie(reason, app.secure_cookies(headers));
-    with_cookies(Redirect::to("/admin/nodes"), [clear, flash])
-}
-
-pub async fn oidc_start(
-    (State(app), ConnectInfo(peer), headers): PeerRequest,
-) -> Response {
+pub async fn oidc_start((State(app), ConnectInfo(peer), headers): PeerRequest) -> Response {
     static START_LIMIT: OnceLock<Throttle> = OnceLock::new();
     static START_GATE: Semaphore = Semaphore::const_new(4);
 
-    let ip = client_ip(&app, &headers, peer.ip());
-    if !START_LIMIT.get_or_init(Default::default).allow_burst(ip, 20, Duration::from_secs(60)) {
+    if !admit_start(&START_LIMIT, &app, &headers, peer.ip()) {
         return answer(StatusCode::TOO_MANY_REQUESTS, "正在进行的 OIDC 登录过多，请稍后再试");
     }
     if !oidc_enabled(&app) {
@@ -431,14 +420,7 @@ pub async fn oidc_start(
             .append_pair("code_challenge_method", "S256");
         Ok((
             state,
-            PendingOidc {
-                created: Instant::now(),
-                epoch,
-                nonce,
-                verifier,
-                redirect_uri,
-                meta,
-            },
+            PendingOidc { created: Instant::now(), epoch, nonce, verifier, redirect_uri, meta },
             auth_url,
         ))
     }
@@ -446,7 +428,7 @@ pub async fn oidc_start(
 
     let (state, pending, auth_url) = match prep {
         Ok(v) => v,
-        Err(err) => return redirect_oidc_failure(&app, &headers, &err),
+        Err(err) => return OIDC.reject(app.secure_cookies(&headers), err),
     };
     let mut map = crate::db::lock(oidc_store());
     map.retain(|_, v| v.created.elapsed() < OIDC_STATE_TTL);
@@ -454,10 +436,8 @@ pub async fn oidc_start(
         return answer(StatusCode::TOO_MANY_REQUESTS, "正在进行的 OIDC 登录过多，请稍后再试");
     }
     map.insert(state.clone(), pending);
-    with_cookies(
-        Redirect::to(auth_url.as_str()),
-        [format_cookie(OIDC_STATE_COOKIE, &state, 300, app.secure_cookies(&headers))],
-    )
+    drop(map);
+    OIDC.start(auth_url.as_str(), &state, app.secure_cookies(&headers))
 }
 
 #[derive(Deserialize)]
@@ -484,13 +464,7 @@ enum Audience {
     List(Vec<String>),
 }
 
-fn verify_id_token(
-    jwt: &str,
-    jwks: JwkSet,
-    issuer: &str,
-    client_id: &str,
-    nonce: &str,
-) -> Result<String> {
+fn verify_id_token(jwt: &str, jwks: JwkSet, issuer: &str, client_id: &str, nonce: &str) -> Result<String> {
     #[derive(Deserialize)]
     struct Header {
         alg: String,
@@ -524,15 +498,11 @@ fn verify_id_token(
         {
             return false;
         }
-        let Some(n) = k.n.as_deref().and_then(|s| URL_SAFE_NO_PAD.decode(s).ok()) else {
-            return false;
-        };
-        let Some(e) = k.e.as_deref().and_then(|s| URL_SAFE_NO_PAD.decode(s).ok()) else {
-            return false;
-        };
-        ring::signature::RsaPublicKeyComponents { n, e }
-            .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
-            .is_ok()
+        let decode = |field: String| URL_SAFE_NO_PAD.decode(field).ok();
+        k.n.and_then(decode).zip(k.e.and_then(decode)).is_some_and(|(n, e)| {
+            let key = ring::signature::RsaPublicKeyComponents { n, e };
+            key.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig).is_ok()
+        })
     });
     if !sig_valid {
         refuse!("OIDC ID Token 签名校验失败");
@@ -564,10 +534,8 @@ pub async fn oidc_callback(
     Query(q): Query<Callback>,
 ) -> Response {
     let outcome: Result<(String, String)> = async {
-        let state = q.state.as_deref().unwrap_or_default();
-        if state.is_empty() || read_cookie(&headers, OIDC_STATE_COOKIE).as_deref() != Some(state) {
-            refuse!("登录已过期，请从登录页重新开始");
-        }
+        let state =
+            q.matching_state(&OIDC, &headers).context(Shown("登录已过期，请从登录页重新开始".into()))?;
         let pending = crate::db::lock(oidc_store())
             .remove(state)
             .filter(|p| p.created.elapsed() < OIDC_STATE_TTL)
@@ -581,7 +549,7 @@ pub async fn oidc_callback(
         {
             refuse!("OIDC 配置已变化，请重新登录");
         }
-        let Some(code) = q.code.as_deref().filter(|s| !s.is_empty()) else {
+        let Some(code) = q.code() else {
             refuse!("身份提供方未返回授权码");
         };
         let client_id = app.db.auth_setting("oidc_client_id")?.unwrap_or_default();
@@ -616,13 +584,12 @@ pub async fn oidc_callback(
             refuse!("OIDC 提供方不支持此面板的 Client Secret 认证方式");
         }
 
-        let token: OidcToken = fetch_oidc_json(
-            req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(form),
-        )
-        .await?;
+        let token: OidcToken =
+            fetch_oidc_json(req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(form))
+                .await?;
         let jwks: JwkSet = fetch_oidc_json(client.get(validate_oidc_url(&pending.meta.jwks_uri)?)).await?;
-        let sub = verify_id_token(&token.id_token, jwks, &pending.meta.issuer, client_id.trim(), &pending.nonce)?;
+        let sub =
+            verify_id_token(&token.id_token, jwks, &pending.meta.issuer, client_id.trim(), &pending.nonce)?;
 
         let allowed = app.db.auth_setting("oidc_admin_subjects")?.unwrap_or_default();
         if !allowed.split(',').map(str::trim).any(|s| s == sub) {
@@ -641,12 +608,11 @@ pub async fn oidc_callback(
                 &format!("{} ({clean})", oidc_name(&app)),
                 client_ip(&app, &headers, peer.ip()),
             );
-            let clear = format_cookie(OIDC_STATE_COOKIE, "", 0, app.secure_cookies(&headers));
-            with_cookies(Redirect::to("/admin/nodes"), [clear, cookie])
+            OIDC.finish(app.secure_cookies(&headers), cookie)
         }
         Err(err) => {
             warn!("OIDC sign-in refused: {err:#}");
-            redirect_oidc_failure(&app, &headers, &err)
+            OIDC.reject(app.secure_cookies(&headers), err)
         }
     }
 }
@@ -673,19 +639,16 @@ mod tests {
         let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
         let res = github_callback((State(app.clone()), peer, HeaderMap::new()), Query(q)).await;
         assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
-        let cookies: Vec<_> = res
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .map(|c| c.to_str().unwrap())
-            .collect();
+        let cookies: Vec<_> =
+            res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
         assert!(!cookies.iter().any(|c| c.starts_with(&format!("{COOKIE}="))));
         assert!(cookies.iter().any(|c| c.starts_with(&format!("{FAILURE_COOKIE}="))));
 
         // Access denied carries its own message
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, format!("{GH_STATE_COOKIE}=abc").parse().unwrap());
-        let denied = Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
+        let denied =
+            Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
         let res = github_callback((State(app), peer, h), Query(denied)).await;
         let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
         assert!(res

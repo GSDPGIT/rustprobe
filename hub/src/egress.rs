@@ -1,8 +1,8 @@
 //! Outbound HTTPS to destinations selected outside the Hub's trust boundary.
 
-use std::{io, net::IpAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::{io, net::IpAddr};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url};
@@ -45,14 +45,56 @@ pub(crate) fn public_address(ip: IpAddr) -> bool {
     net_policy::is_public(ip.to_canonical())
 }
 
+fn normalized_host(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.')
+}
+
+fn local_name(lower: &str) -> bool {
+    lower.is_empty()
+        || lower == "localhost"
+        || [".localhost", ".local", ".internal"].iter().any(|suffix| lower.ends_with(suffix))
+}
+
 pub(crate) fn public_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let host = normalized_host(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
         return public_address(ip);
     }
     let lower = host.to_ascii_lowercase();
-    lower.contains('.')
-        && ![".localhost", ".local", ".internal", ".arpa"].iter().any(|suffix| lower.ends_with(suffix))
+    lower.contains('.') && !local_name(&lower) && !lower.ends_with(".arpa")
+}
+
+// The relay has its own literal IP policy. Only DNS suffix handling is
+// shared with user-configured destinations.
+pub(crate) fn allow_redirect(from: &Url, to: &Url, hops: usize) -> Result<(), &'static str> {
+    match (hops, from.scheme(), to.scheme()) {
+        (10.., _, _) => Err("too many redirects"),
+        (_, "https", "http") => Err("refusing https to http redirect downgrade"),
+        (_, _, "http" | "https") => {
+            let host = normalized_host(to.host_str().ok_or("redirect target has no host")?);
+            match host.parse::<IpAddr>() {
+                Ok(ip) if !crate::agent_ws::public(ip.to_canonical()) => {
+                    Err("refusing redirect to non-public IP")
+                }
+                Err(_) if local_name(&host.to_ascii_lowercase()) => Err("refusing redirect to local host"),
+                _ => Ok(()),
+            }
+        }
+        _ => Err("unsupported redirect scheme"),
+    }
+}
+
+pub(crate) fn relay_client() -> Client {
+    let policy = reqwest::redirect::Policy::custom(|request| {
+        let chain = request.previous();
+        let next = request.url();
+        if let Err(reason) = allow_redirect(chain.last().unwrap_or(next), next, chain.len()) {
+            request.error(reason)
+        } else {
+            request.follow()
+        }
+    });
+    https_builder(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
 }
 
 pub(crate) fn public_https_url(raw: &str) -> Option<Url> {
@@ -68,17 +110,19 @@ pub(crate) fn https_builder(timeout: Duration) -> reqwest::ClientBuilder {
     Client::builder().timeout(timeout).https_only(true).dns_resolver(Arc::new(PublicDns))
 }
 
-fn client(cell: &'static OnceLock<Result<Client, reqwest::Error>>, timeout: Duration) -> anyhow::Result<&'static Client> {
-    cell
-        .get_or_init(|| {
-            https_builder(timeout)
-                .connect_timeout(Duration::from_secs(10))
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-        })
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("outbound HTTPS client: {error}"))
+fn client(
+    cell: &'static OnceLock<Result<Client, reqwest::Error>>,
+    timeout: Duration,
+) -> anyhow::Result<&'static Client> {
+    cell.get_or_init(|| {
+        https_builder(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    })
+    .as_ref()
+    .map_err(|error| anyhow::anyhow!("outbound HTTPS client: {error}"))
 }
 
 // Callers also validate the URL with public_https_url before building a request,

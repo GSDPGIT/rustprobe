@@ -2,10 +2,18 @@
 //! and local/sub-account login & logout handlers.
 
 use crate::api::endpoint::*;
-use std::{collections::HashMap, net::IpAddr, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
-use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use ring::hmac;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -36,8 +44,8 @@ pub fn random_token() -> String {
 }
 
 pub fn hash_password(plain: &str) -> Result<String> {
-    let salt = SaltString::encode_b64(&rand::random::<[u8; 16]>())
-        .map_err(|err| anyhow::anyhow!("salt: {err}"))?;
+    let salt =
+        SaltString::encode_b64(&rand::random::<[u8; 16]>()).map_err(|err| anyhow::anyhow!("salt: {err}"))?;
     Ok(Argon2::default()
         .hash_password(plain.as_bytes(), &salt)
         .map_err(|err| anyhow::anyhow!("hash password: {err}"))?
@@ -54,10 +62,7 @@ pub(crate) fn constant_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     let dl = Sha256::digest(lhs);
     let dr = Sha256::digest(rhs);
     let diff = u8::from(lhs.len() != rhs.len());
-    dl.iter()
-        .zip(dr.iter())
-        .fold(diff, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    dl.iter().zip(dr.iter()).fold(diff, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 pub struct Throttle {
@@ -67,10 +72,7 @@ pub struct Throttle {
 
 impl Default for Throttle {
     fn default() -> Self {
-        Self {
-            buckets: Mutex::default(),
-            window: LOCKOUT_SECS,
-        }
+        Self { buckets: Mutex::default(), window: LOCKOUT_SECS }
     }
 }
 
@@ -84,7 +86,7 @@ impl Throttle {
 
     pub(crate) fn locked(&self, ip: IpAddr) -> bool {
         let key = Self::bucket_ip(ip);
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = crate::db::lock(&self.buckets);
         match map.get(&key) {
             Some((hits, ts)) if ts.elapsed() < self.window => *hits >= FAIL_LIMIT,
             Some(_) => {
@@ -100,60 +102,75 @@ impl Throttle {
     }
 
     pub(crate) fn allow_burst(&self, ip: IpAddr, max_hits: u32, window: Duration) -> bool {
-        let key = Self::bucket_ip(ip);
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, ts)| ts.elapsed() < window);
-        if map.get(&key).is_some_and(|(hits, _)| *hits >= max_hits) {
-            return false;
-        }
-        evict_if_full(&mut map, &key);
-        map.entry(key)
-            .and_modify(|(hits, _)| *hits += 1)
-            .or_insert((1, Instant::now()));
-        true
+        self.increment(ip, window, Some(max_hits))
     }
 
     pub(crate) fn record_failure(&self, ip: IpAddr) {
-        let key = Self::bucket_ip(ip);
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, ts)| ts.elapsed() < self.window);
-        evict_if_full(&mut map, &key);
-        map.entry(key).or_insert((0, Instant::now())).0 += 1;
+        self.increment(ip, self.window, None);
+    }
+
+    fn increment(&self, address: IpAddr, window: Duration, limit: Option<u32>) -> bool {
+        let key = Self::bucket_ip(address);
+        let mut active = crate::db::lock(&self.buckets);
+        active.retain(|_, (_, at)| at.elapsed() < window);
+        if let Some((hits, _)) = active.get_mut(&key) {
+            if limit.is_some_and(|cap| *hits >= cap) {
+                return false;
+            }
+            *hits += 1;
+        } else {
+            evict_oldest(&mut active, MAX_IP_SLOTS);
+            active.insert(key, (1, Instant::now()));
+        }
+        true
     }
 
     pub(crate) fn clear(&self, ip: IpAddr) {
-        self.buckets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&Self::bucket_ip(ip));
+        crate::db::lock(&self.buckets).remove(&Self::bucket_ip(ip));
     }
 }
 
-fn evict_if_full(map: &mut HashMap<IpAddr, (u32, Instant)>, incoming: &IpAddr) {
-    if !map.contains_key(incoming) && map.len() >= MAX_IP_SLOTS {
-        if let Some(oldest) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(&k, _)| k) {
-            map.remove(&oldest);
+pub(super) fn evict_oldest<K: Eq + std::hash::Hash + Clone, V>(
+    table: &mut HashMap<K, (V, Instant)>,
+    capacity: usize,
+) {
+    if table.len() >= capacity {
+        let first = table.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone());
+        if let Some(id) = first {
+            table.remove(&id);
         }
     }
 }
 
+fn header_values<'a>(headers: &'a HeaderMap, key: &'static str) -> impl Iterator<Item = &'a str> {
+    headers.get_all(key).iter().filter_map(|v| v.to_str().ok())
+}
+
 pub(super) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(';'))
-        .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_owned())
+    header_values(headers, "cookie").flat_map(|line| line.split(';')).find_map(|pair| {
+        let (key, value) = pair.trim().split_once('=')?;
+        (key == name).then(|| value.to_owned())
+    })
+}
+
+fn cookie_flags(max_age: i64, secure: bool) -> String {
+    let tls = if secure { "; Secure" } else { "" };
+    format!("Max-Age={max_age}{tls}")
+}
+
+// Only used when --site did not specify the canonical scheme.
+pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
+    let first = |key| headers.get(key).and_then(|value| value.to_str().ok());
+    first("origin").is_some_and(|url| url.starts_with("https://"))
+        || first("x-forwarded-proto").and_then(|raw| raw.split(',').next()).map(str::trim) == Some("https")
+        || first("cf-visitor")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|visitor| visitor["scheme"] == "https")
 }
 
 pub(super) fn format_cookie(name: &str, value: &str, max_age: i64, secure: bool) -> String {
-    let mut s = format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}");
-    if secure {
-        s.push_str("; Secure");
-    }
-    s
+    let flags = cookie_flags(max_age, secure);
+    format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; {flags}")
 }
 
 pub(super) fn percent_encode(raw: &str) -> String {
@@ -170,22 +187,13 @@ pub(super) fn percent_encode(raw: &str) -> String {
 }
 
 pub(super) fn failure_cookie(reason: &str, secure: bool) -> String {
-    let mut s = format!(
-        "{FAILURE_COOKIE}={}; SameSite=Lax; Path=/admin; Max-Age=60",
-        percent_encode(reason)
-    );
-    if secure {
-        s.push_str("; Secure");
-    }
-    s
+    let flags = cookie_flags(60, secure);
+    format!("{FAILURE_COOKIE}={}; SameSite=Lax; Path=/admin; {flags}", percent_encode(reason))
 }
 
 pub fn with_cookies<const N: usize>(resp: impl IntoResponse, cookies: [String; N]) -> Response {
     let mut res = resp.into_response();
-    for raw in cookies {
-        if raw.is_empty() {
-            continue;
-        }
+    for raw in cookies.into_iter().filter(|s| !s.is_empty()) {
         match raw.parse() {
             Ok(val) => {
                 res.headers_mut().append(header::SET_COOKIE, val);
@@ -197,8 +205,7 @@ pub fn with_cookies<const N: usize>(resp: impl IntoResponse, cookies: [String; N
 }
 
 pub fn session_user(app: &App, headers: &HeaderMap) -> Option<SessionMeta> {
-    let tok = read_cookie(headers, COOKIE)?;
-    app.db.session_meta(&sha256(&tok))
+    app.db.session_meta(&current_session(headers)?)
 }
 
 pub fn authed(app: &App, headers: &HeaderMap) -> bool {
@@ -238,11 +245,7 @@ pub(crate) fn save_panel_settings(
     Ok(make_session_cookie(app, headers, &token))
 }
 
-fn issue_password_session(
-    app: &App,
-    headers: &HeaderMap,
-    expected_hash: &str,
-) -> Result<String> {
+fn issue_password_session(app: &App, headers: &HeaderMap, expected_hash: &str) -> Result<String> {
     let (tok, exp) = fresh_session_pair();
     if !app.db.create_password_session(&sha256(&tok), exp, expected_hash)? {
         refuse!("登录凭据已变化，请重新登录");
@@ -275,26 +278,47 @@ pub struct LoginBody {
     pub(super) totp_code: Option<String>,
 }
 
+pub(super) struct SignIn<'a> {
+    app: &'a App,
+    headers: &'a HeaderMap,
+    ip: IpAddr,
+}
+
+impl<'a> SignIn<'a> {
+    pub(super) fn begin(app: &'a App, headers: &'a HeaderMap, remote: IpAddr) -> Option<Self> {
+        let ip = client_ip(app, headers, remote);
+        (!app.login.throttle.locked(ip)).then_some(Self { app, headers, ip })
+    }
+
+    pub(super) fn limited() -> Response {
+        answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试")
+    }
+
+    pub(super) fn rejected(&self, reason: &str) -> Response {
+        self.app.login.throttle.record_failure(self.ip);
+        answer(StatusCode::UNAUTHORIZED, reason)
+    }
+
+    pub(super) fn verified(&self) {
+        self.app.login.throttle.clear(self.ip);
+    }
+
+    pub(super) fn complete(&self, method: &str, cookie: String, profile: Value) -> Response {
+        crate::notify::signed_in(self.app, method, self.ip);
+        with_cookies(Json(profile), [cookie])
+    }
+}
+
 pub async fn login(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    let ip = client_ip(&app, &headers, peer.ip());
-    if app.throttle.locked(ip) {
-        return answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试");
-    }
-    let Ok(_permit) = ARGON2_GATE.try_acquire() else {
-        return answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试");
-    };
+    let Some(attempt) = SignIn::begin(&app, &headers, peer.ip()) else { return SignIn::limited() };
+    let Ok(_permit) = ARGON2_GATE.try_acquire() else { return SignIn::limited() };
 
-    let uname = body
-        .username
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let uname = body.username.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
     if !uname.is_empty() && uname != "admin" {
-        return login_sub_account(&app, &headers, ip, &uname, body.password).await;
+        return login_sub_account(attempt, &uname, body.password).await;
     }
 
     let stored_hash = match app.db.auth_setting("admin_password_hash") {
@@ -309,8 +333,7 @@ pub async fn login(
         Err(err) => return fail(err),
     };
     if !ok {
-        app.throttle.record_failure(ip);
-        return answer(StatusCode::UNAUTHORIZED, "密码错误");
+        return attempt.rejected("密码错误");
     }
 
     if let Some(secret_b32) = app.db.get(TOTP_SECRET).filter(|s| !s.is_empty()) {
@@ -326,7 +349,7 @@ pub async fn login(
         }
         let totp_ok = match decode_base32(&secret_b32) {
             Some(raw_secret) => {
-                let _lock = crate::db::lock(&app.totp_step_lock);
+                let _lock = crate::db::lock(&app.login.totp_step_lock);
                 let prev_step = app.db.get(TOTP_LAST_STEP).and_then(|s| s.parse::<u64>().ok());
                 match verify_totp_step(&raw_secret, code, Utc::now().timestamp(), prev_step) {
                     Some(step) => {
@@ -349,31 +372,21 @@ pub async fn login(
             }
         };
         if !second_factor {
-            app.throttle.record_failure(ip);
-            return answer(StatusCode::UNAUTHORIZED, "动态口令或恢复码错误");
+            return attempt.rejected("动态口令或恢复码错误");
         }
     }
 
-    app.throttle.clear(ip);
+    attempt.verified();
     match issue_password_session(&app, &headers, &expected) {
         Ok(cookie) => {
-            crate::notify::signed_in(&app, "应急密码", ip);
-            with_cookies(
-                Json(serde_json::json!({"ok": true, "role": "admin", "username": "admin"})),
-                [cookie],
-            )
+            attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"}))
         }
         Err(err) => fail(err),
     }
 }
 
-async fn login_sub_account(
-    app: &App,
-    headers: &HeaderMap,
-    ip: IpAddr,
-    uname: &str,
-    pw: String,
-) -> Response {
+async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Response {
+    let app = attempt.app;
     let record = match app.db.panel_user_by_username(uname) {
         Ok(u) => u,
         Err(err) => return fail(err),
@@ -398,38 +411,28 @@ async fn login_sub_account(
     };
 
     let Some(user) = record.filter(|_| ok) else {
-        app.throttle.record_failure(ip);
-        return answer(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+        return attempt.rejected("用户名或密码错误");
     };
     let (tok, exp) = fresh_session_pair();
-    let meta = match app.db.create_verified_user_session(
-        &sha256(&tok),
-        exp,
-        user.id,
-        uname,
-        &user.password_hash,
-    ) {
-        Ok(Some(m)) => m,
-        Ok(None) => return answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"),
-        Err(err) => return fail(err),
-    };
-    app.throttle.clear(ip);
+    let meta =
+        match app.db.create_verified_user_session(&sha256(&tok), exp, user.id, uname, &user.password_hash) {
+            Ok(Some(m)) => m,
+            Ok(None) => return answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"),
+            Err(err) => return fail(err),
+        };
+    attempt.verified();
     let _ = app.db.touch_panel_user_login(user.id, Utc::now().timestamp());
-    crate::notify::signed_in(app, &format!("子账号 ({})", meta.username), ip);
-    with_cookies(
-        Json(serde_json::json!({"ok": true, "role": meta.role, "username": meta.username})),
-        [make_session_cookie(app, headers, &tok)],
-    )
+    let cookie = make_session_cookie(app, attempt.headers, &tok);
+    let profile = json!({"ok": true, "role": meta.role, "username": meta.username});
+    attempt.complete(&format!("子账号 ({})", meta.username), cookie, profile)
 }
 
 pub async fn logout((State(app), headers): SiteRequest) -> Response {
-    if let Some(tok) = read_cookie(&headers, COOKIE) {
-        let _ = app.db.drop_session(&sha256(&tok));
+    if let Some(key) = current_session(&headers) {
+        let _ = app.db.drop_session(&key);
     }
-    with_cookies(
-        Json(serde_json::json!({"ok": true})),
-        [format_cookie(COOKIE, "", 0, app.secure_cookies(&headers))],
-    )
+    let expired = format_cookie(COOKIE, "", 0, app.secure_cookies(&headers));
+    with_cookies(Json(json!({"ok": true})), [expired])
 }
 
 pub fn proxy_ip_secret_from_env() -> Option<String> {
@@ -463,27 +466,18 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
         .or_else(|| s.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
 }
 
+fn header_ips<'a>(headers: &'a HeaderMap, name: &'static str) -> impl Iterator<Item = IpAddr> + 'a {
+    header_values(headers, name)
+        .flat_map(|line| line.split(','))
+        .filter_map(|token| parse_ip_token(token).map(|addr| addr.to_canonical()))
+}
+
 fn forwarded_ip(headers: &HeaderMap, proxies: &[IpAddr]) -> Option<IpAddr> {
-    if let Some(cf) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_ip_token)
-        .map(|ip| ip.to_canonical())
-        .filter(|ip| !proxies.contains(ip))
-    {
-        return Some(cf);
-    }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|ln| ln.split(','))
-        .filter_map(parse_ip_token)
-        .map(|ip| ip.to_canonical())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .find(|ip| !proxies.contains(ip))
+    // The CDN field is a single address; only XFF accepts a chain.
+    let raw = headers.get("cf-connecting-ip").and_then(|h| h.to_str().ok());
+    let cdn = raw.and_then(parse_ip_token).map(|addr| addr.to_canonical());
+    cdn.filter(|addr| !proxies.contains(addr))
+        .or_else(|| header_ips(headers, "x-forwarded-for").filter(|addr| !proxies.contains(addr)).last())
 }
 
 pub(crate) const CLIENT_IP: &str = "x-rustprobe-client-ip";
@@ -500,22 +494,16 @@ pub(crate) fn has_conflicting_ip_headers(headers: &HeaderMap) -> bool {
 }
 
 fn attested_client_ip(headers: &HeaderMap, secret: &str) -> Option<IpAddr> {
-    if has_conflicting_ip_headers(headers) {
-        return None;
-    }
-    let mut ips = headers.get_all(CLIENT_IP).iter();
-    let ip = ips.next()?.to_str().ok()?.trim().parse::<IpAddr>().ok()?.to_canonical();
-    if ips.next().is_some() {
-        return None;
-    }
-    let mut sigs = headers.get_all(CLIENT_SIGNATURE).iter();
-    let hex_sig = sigs.next()?.to_str().ok()?.trim();
-    if sigs.next().is_some()
-        || hex_sig.len() != 64
-        || !hex_sig.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
+    (!has_conflicting_ip_headers(headers)).then_some(())?;
+    let unique = |field: &'static str| {
+        let mut fields = headers.get_all(field).iter();
+        let single = fields.next()?.to_str().ok()?.trim();
+        fields.next().is_none().then_some(single)
+    };
+    let ip = unique(CLIENT_IP)?.parse::<IpAddr>().ok()?.to_canonical();
+    let hex_sig = unique(CLIENT_SIGNATURE)?;
+    let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (hex_sig.len() == 64 && hex_sig.bytes().all(lower_hex)).then_some(())?;
     let sig_bytes = hex::decode(hex_sig).ok()?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let msg = format!("rustprobe-client-ip-v1:{ip}");
@@ -524,39 +512,25 @@ fn attested_client_ip(headers: &HeaderMap, secret: &str) -> Option<IpAddr> {
 }
 
 pub fn client_ip(app: &App, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-    let canon = peer.to_canonical();
-    if app.db.get("origin_cdn_only").as_deref() == Some("on") {
-        if let Some(secret) = app.proxy_ip_secret.as_deref() {
-            if let Some(ip) = attested_client_ip(headers, secret) {
-                return ip;
-            }
-        }
-    }
-    let proxies = trusted_proxies();
-    if !proxies.is_empty() && proxies.contains(&canon) {
-        if let Some(ip) = forwarded_ip(headers, proxies) {
-            return ip;
-        }
-    }
-    canon
-}
-
-fn public_header_ips<'a>(headers: &'a HeaderMap, name: &str) -> impl Iterator<Item = IpAddr> + 'a {
-    headers
-        .get_all(name)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .filter_map(parse_ip_token)
-        .map(|ip| ip.to_canonical())
-        .filter(|ip| crate::agent_ws::public(*ip))
+    let direct = peer.to_canonical();
+    let cdn = app.db.get("origin_cdn_only").as_deref() == Some("on");
+    let attested =
+        app.proxy_ip_secret.as_deref().filter(|_| cdn).and_then(|secret| attested_client_ip(headers, secret));
+    attested
+        .or_else(|| {
+            let proxies = trusted_proxies();
+            proxies.contains(&direct).then_some(())?;
+            forwarded_ip(headers, proxies)
+        })
+        .unwrap_or(direct)
 }
 
 pub fn node_ip(app: &App, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-    public_header_ips(headers, "cf-connecting-ip")
-        .next()
-        .or_else(|| public_header_ips(headers, "x-forwarded-for").next())
-        .unwrap_or_else(|| client_ip(app, headers, peer))
+    let reported = ["cf-connecting-ip", "x-forwarded-for"]
+        .into_iter()
+        .flat_map(|name| header_ips(headers, name))
+        .find(|addr| crate::agent_ws::public(*addr));
+    reported.unwrap_or_else(|| client_ip(app, headers, peer))
 }
 
 pub(super) fn strip_port(raw: &str) -> Option<&str> {
@@ -580,10 +554,7 @@ pub(super) fn configured_site(app: &App) -> Option<String> {
     if !cli.is_empty() {
         return Some(cli.to_owned());
     }
-    app.db
-        .get("site_url")
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
+    app.db.get("site_url").map(|s| s.trim().trim_end_matches('/').to_owned()).filter(|s| !s.is_empty())
 }
 
 pub(super) fn is_loopback(host: &str) -> bool {
@@ -635,7 +606,10 @@ mod tests {
 
         let mut v2 = HeaderMap::new();
         v2.insert("x-rustprobe-client-ip", target.to_string().parse().unwrap());
-        v2.insert("x-rustprobe-client-ip-signature", sign_proxy("rustprobe-client-ip-v1", sec, target).parse().unwrap());
+        v2.insert(
+            "x-rustprobe-client-ip-signature",
+            sign_proxy("rustprobe-client-ip-v1", sec, target).parse().unwrap(),
+        );
         assert_eq!(client_ip(&app, &v2, peer), target);
 
         let ipv6: IpAddr = "2001:db8::1".parse().unwrap();

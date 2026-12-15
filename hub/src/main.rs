@@ -30,14 +30,11 @@ use std::{
 
 use anyhow::Result;
 use axum::http::HeaderMap;
-use chrono::Utc;
-use tracing::{info, warn};
+use tokio::sync::mpsc;
 
-use agent_ws::Agent;
-use db::Db;
+use crate::{agent_ws::Agent, db::Db};
 
 pub use relay::{agent_repo, hub_repo, proxied};
-use runtime::attempt;
 #[cfg(test)]
 pub(crate) use runtime::router;
 
@@ -101,16 +98,14 @@ pub struct App {
     fleet: Fleet,
     cache: RemoteCache,
     pub views: api::ViewCache,
-    pub throttle: auth::Throttle,
-    pub challenges: auth::Challenges,
-    pub totp_step_lock: Mutex<()>,
+    login: auth::LoginState,
     pub path_probes: Arc<path_probe::Probes>,
     pub registrations: auth::Throttle,
     pub(crate) proxy_ip_secret: Option<String>,
     pub http: reqwest::Client,
     pub site: String,
     pub themes: PathBuf,
-    pub notes: tokio::sync::mpsc::Sender<notify::Note>,
+    pub notes: mpsc::Sender<notify::Note>,
     pub github_callbacks: failure_log::Recurring,
     pub mcp: mcp::Config,
 }
@@ -134,37 +129,35 @@ impl App {
         self.fleet.registry()
     }
 
-    pub(crate) fn new_for_site(db: Db, site: String, themes: PathBuf, notes: tokio::sync::mpsc::Sender<notify::Note>) -> Self {
-        Self {
+    fn assemble(
+        db: Db,
+        web: WebRoot,
+        capacity: usize,
+    ) -> (Self, mpsc::Receiver<notify::Note>) {
+        let (notes, inbox) = mpsc::channel(capacity);
+        let hub = Self {
             db,
             fleet: Fleet::default(),
             cache: RemoteCache::default(),
             views: api::ViewCache::default(),
-            throttle: auth::Throttle::default(),
-            challenges: auth::Challenges::default(),
-            totp_step_lock: Mutex::default(),
+            login: auth::LoginState::default(),
             path_probes: Arc::default(),
             registrations: auth::Throttle::default(),
-            proxy_ip_secret: auth::proxy_ip_secret_from_env(),
-            http: runtime::public_client(),
-            site,
-            themes,
+            proxy_ip_secret: web.proxy_secret,
+            http: egress::relay_client(),
+            site: web.site,
+            themes: web.themes,
             notes,
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
-        }
+        };
+        (hub, inbox)
     }
 
     #[cfg(test)]
     pub fn for_test(db: Db) -> Self {
-        let mut app = Self::new_for_site(
-            db,
-            String::new(),
-            PathBuf::from("themes"),
-            tokio::sync::mpsc::channel(1).0,
-        );
-        app.proxy_ip_secret = None;
-        app
+        let web = WebRoot { site: String::new(), themes: "themes".into(), proxy_secret: None };
+        Self::assemble(db, web, 1).0
     }
 
     pub fn public_page(&self) -> bool {
@@ -176,18 +169,11 @@ impl App {
     }
 
     pub fn secure_cookies(&self, headers: &HeaderMap) -> bool {
-        if !self.site.is_empty() {
-            return !self.site.starts_with("http://");
+        if self.site.is_empty() {
+            auth::secure_request(headers)
+        } else {
+            !self.site.starts_with("http://")
         }
-        let header_str = |key| headers.get(key).and_then(|v| v.to_str().ok());
-        let first_proto = header_str("x-forwarded-proto")
-            .and_then(|chain| chain.split(',').next())
-            .map(str::trim);
-        header_str("origin").is_some_and(|o| o.starts_with("https://"))
-            || first_proto == Some("https")
-            || header_str("cf-visitor")
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .is_some_and(|v| v["scheme"] == "https")
     }
 }
 
@@ -199,11 +185,16 @@ enum RunMode {
     UnsealBackup(PathBuf),
 }
 
+struct WebRoot {
+    site: String,
+    themes: PathBuf,
+    proxy_secret: Option<String>,
+}
+
 struct CliOpts {
     listen: SocketAddr,
     database: String,
-    site: String,
-    themes: PathBuf,
+    web: WebRoot,
 }
 
 // Help and version finish before runtime initialization. Keep the operation
@@ -254,7 +245,8 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, 
         Path::new(&database).parent().unwrap_or_else(|| Path::new(".")).join("themes")
     });
     site.truncate(site.trim_end_matches('/').len());
-    Ok(Some((mode, CliOpts { listen, database, site, themes })))
+    let web = WebRoot { site, themes, proxy_secret: None };
+    Ok(Some((mode, CliOpts { listen, database, web })))
 }
 
 fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
@@ -302,65 +294,9 @@ async fn dispatch(command: RunMode, options: CliOpts) -> Result<()> {
             let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
             println!("Emergency password: {password}");
         }
-        RunMode::Serve => return boot(options).await,
+        RunMode::Serve => return runtime::launch(options).await,
         RunMode::VerifyBackup(_) | RunMode::Healthcheck => unreachable!("handled before runtime startup"),
     }
-    Ok(())
-}
-
-async fn boot(opts: CliOpts) -> Result<()> {
-    runtime::raise_open_files();
-    std::fs::create_dir_all(&opts.themes)?;
-    if let Err(err) = db::temp_files_beside(&opts.database) {
-        warn!("SQLite keeps its temporary files in its default directory: {err:#}");
-    }
-
-    let (notes_tx, notes_rx) = tokio::sync::mpsc::channel(notify::QUEUE);
-    let app = Arc::new(App::new_for_site(
-        Db::open(&opts.database)?,
-        opts.site,
-        opts.themes,
-        notes_tx,
-    ));
-    let advertised = runtime::advertised_url(&app.site, opts.listen);
-    runtime::init_first_run_password(&app, &advertised)?;
-    attempt("recording hub restart window", app.db.record_hub_restart(Utc::now().timestamp()));
-
-    runtime::warn_exposure(opts.listen, &advertised);
-    if !app.site.is_empty() && api::https_domain(&app.site).is_none() {
-        warn!(
-            "--site {} is not an https domain entry, so adding and installing nodes will be refused",
-            app.site
-        );
-    }
-
-    // Do not start recurring jobs if the listener is already in use.
-    let listener = tokio::net::TcpListener::bind(opts.listen).await?;
-    attempt("clearing a Telegram text stored as the default", notify::unpin_default_text(&app));
-
-    tokio::spawn(runtime::housekeeping(app.clone()));
-    tokio::spawn(netdiag::watch_domains(app.clone()));
-    tokio::spawn(ddns::reconcile(app.clone()));
-    tokio::spawn(backup_remote::schedule_backups(app.clone()));
-    tokio::spawn(runtime::commit_batches(app.clone()));
-    tokio::spawn(notify::deliver(app.clone(), notes_rx));
-    tokio::spawn(notify::watch(app.clone()));
-    tokio::spawn(agent_ws::backfill_rir_countries(app.clone()));
-
-    info!("listening on {} ({advertised})", listener.local_addr()?);
-    let hub_tz = app.db.hub_zone().describe();
-    info!("dates follow {hub_tz}");
-    for (zone_name, owner) in api::unresolved_zones(&app) {
-        match owner {
-            None => warn!("time zone {zone_name} is missing from host zoneinfo; falling back to {hub_tz}"),
-            Some(node) => warn!("node {node}: billing zone {zone_name} missing from host zoneinfo; falling back to {hub_tz}"),
-        }
-    }
-
-    runtime::serve(listener, runtime::router(app.clone())).await;
-    agent_ws::book_held(&app, None);
-    attempt("recording hub stop timestamp", app.db.record_hub_stop(Utc::now().timestamp()));
-    app.db.commit_batch();
     Ok(())
 }
 

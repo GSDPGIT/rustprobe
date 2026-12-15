@@ -1,24 +1,12 @@
 //! Native WebAuthn Passkeys (ES256 & Ed25519) with inline CBOR decoding,
 //! strict origin/UV verification, and sign-count clone detection.
 
-use crate::api::endpoint::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-use anyhow::{anyhow, Context, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use sha2::{Digest, Sha256};
+use super::flow::*;
 use tracing::warn;
 
-use super::session::{
-    client_ip, configured_site, constant_eq, fresh_session_pair, is_loopback, make_session_cookie,
-    sha256, with_cookies, Throttle,
-};
+use super::session::{evict_oldest, fresh_session_pair, make_session_cookie, sha256, SignIn};
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::PasskeyRecord;
-use crate::Shown;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const LOGIN_CAP: usize = 1024;
@@ -59,11 +47,7 @@ impl Challenges {
         let mut map = crate::db::lock(pool);
         if map.len() >= cap {
             map.retain(|_, (_, ts)| ts.elapsed() < CHALLENGE_TTL);
-            if map.len() >= cap {
-                if let Some(oldest) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
-                    map.remove(&oldest);
-                }
-            }
+            evict_oldest(&mut map, cap);
         }
         map.insert(token.clone(), (origin, Instant::now()));
         token
@@ -402,7 +386,7 @@ pub async fn passkey_register_start(
         Err(err) => return fail(err),
     };
     let rp_id = origin.rp_id.clone();
-    let challenge = app.challenges.issue(Purpose::Register, origin);
+    let challenge = app.login.challenges.issue(Purpose::Register, origin);
     Json(serde_json::json!({
         "challenge": challenge,
         "rp_id": rp_id,
@@ -439,7 +423,7 @@ fn complete_registration(app: &App, body: PasskeyRegisterFinishBody) -> Result<i
     let cred_b64 = URL_SAFE_NO_PAD.encode(&cred_raw);
 
     let cd_raw = decode_b64url(&body.client_data_json).context(Shown("clientDataJSON 编码无效".into()))?;
-    let (rp_id, _) = check_client_data(&cd_raw, &app.challenges, Purpose::Register)?;
+    let (rp_id, _) = check_client_data(&cd_raw, &app.login.challenges, Purpose::Register)?;
 
     let auth_data = if let Some(att) = body.attestation_object.as_deref().filter(|s| !s.is_empty()) {
         let bytes = decode_b64url(att).context(Shown("attestationObject 编码无效".into()))?;
@@ -505,8 +489,7 @@ pub async fn passkey_login_start(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
 ) -> Response {
     static START_LIMIT: OnceLock<Throttle> = OnceLock::new();
-    let ip = client_ip(&app, &headers, peer.ip());
-    if !START_LIMIT.get_or_init(Default::default).allow_burst(ip, 20, Duration::from_secs(60)) {
+    if !admit_start(&START_LIMIT, &app, &headers, peer.ip()) {
         return answer(StatusCode::TOO_MANY_REQUESTS, "请求通行密钥登录过于频繁，请稍后再试");
     }
     if !app.db.has_passkeys() {
@@ -521,7 +504,7 @@ pub async fn passkey_login_start(
         Err(err) => return fail(err),
     };
     let rp_id = origin.rp_id.clone();
-    let challenge = app.challenges.issue(Purpose::Login, origin);
+    let challenge = app.login.challenges.issue(Purpose::Login, origin);
     Json(serde_json::json!({
         "challenge": challenge,
         "rp_id": rp_id,
@@ -545,7 +528,7 @@ fn verify_assertion(app: &App, body: &PasskeyLoginFinishBody) -> Result<(Passkey
     let auth_data = decode_b64url(&body.authenticator_data).context(Shown("authenticatorData 编码无效".into()))?;
     let sig = decode_b64url(&body.signature).context(Shown("签名编码无效".into()))?;
 
-    let (rp_id, cd_hash) = check_client_data(&cd_raw, &app.challenges, Purpose::Login)?;
+    let (rp_id, cd_hash) = check_client_data(&cd_raw, &app.login.challenges, Purpose::Login)?;
     let (_, next_count) = check_auth_data(&auth_data, &rp_id)?;
 
     let Some(rec) = app.db.passkey_by_cred_id(&cred_b64)? else {
@@ -572,16 +555,12 @@ pub async fn passkey_login_finish(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Json(body): Json<PasskeyLoginFinishBody>,
 ) -> Response {
-    let ip = client_ip(&app, &headers, peer.ip());
-    if app.throttle.locked(ip) {
-        return answer(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，稍后再试");
-    }
+    let Some(attempt) = SignIn::begin(&app, &headers, peer.ip()) else { return SignIn::limited() };
     let (rec, next_count) = match verify_assertion(&app, &body) {
         Ok(v) => v,
         Err(err) => {
-            app.throttle.record_failure(ip);
             let msg = err.downcast_ref::<Shown>().map_or("Passkey 验证失败", |s| s.0.as_str());
-            return answer(StatusCode::UNAUTHORIZED, msg);
+            return attempt.rejected(msg);
         }
     };
     let (tok, exp) = fresh_session_pair();
@@ -590,12 +569,9 @@ pub async fn passkey_login_finish(
         .create_passkey_session(&sha256(&tok), exp, rec.id, &rec.public_key, next_count)
     {
         Ok(true) => {
-            app.throttle.clear(ip);
-            crate::notify::signed_in(&app, &format!("Passkey ({})", rec.name), ip);
-            with_cookies(
-                Json(serde_json::json!({ "ok": true })),
-                [make_session_cookie(&app, &headers, &tok)],
-            )
+            attempt.verified();
+            let cookie = make_session_cookie(&app, &headers, &tok);
+            attempt.complete(&format!("Passkey ({})", rec.name), cookie, json!({ "ok": true }))
         }
         Ok(false) => answer(StatusCode::UNAUTHORIZED, "Passkey 已变化，请重新登录"),
         Err(err) => fail(err),

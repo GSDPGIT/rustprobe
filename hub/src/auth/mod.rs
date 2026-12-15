@@ -9,20 +9,53 @@ mod users;
 
 pub(crate) use crate::api::Admin;
 pub(crate) use oauth::{
-    allowed_logins, bound_id, github_callback, github_enabled, github_id, github_start,
-    keep_listed, oidc_callback, oidc_enabled, oidc_issuer_url, oidc_name, oidc_start, GITHUB_IDS,
+    allowed_logins, bound_id, github_callback, github_enabled, github_id, github_start, keep_listed,
+    oidc_callback, oidc_enabled, oidc_issuer_url, oidc_name, oidc_start, GITHUB_IDS,
 };
 pub(crate) use passkey::{
-    delete_passkey, list_passkeys, passkey_login_finish, passkey_login_start,
-    passkey_register_finish, passkey_register_start, Challenges,
+    delete_passkey, list_passkeys, passkey_login_finish, passkey_login_start, passkey_register_finish,
+    passkey_register_start,
 };
 pub(crate) use session::{
-    authed, client_ip, has_conflicting_ip_headers, CLIENT_IP, constant_eq, current_session, hash_password, save_panel_settings,
-    issued_at, login, logout, node_ip, proxy_ip_secret_from_env, random_token, session_user,
-    sha256, with_cookies, Throttle,
+    authed, client_ip, constant_eq, current_session, has_conflicting_ip_headers, hash_password, issued_at,
+    login, logout, node_ip, proxy_ip_secret_from_env, random_token, save_panel_settings, secure_request,
+    session_user, sha256, with_cookies, Throttle, CLIENT_IP,
 };
 pub(crate) use totp::{totp_disable, totp_enable, totp_enabled, totp_setup};
 pub(crate) use users::{delete_user, list_users, save_user};
 
 #[cfg(test)]
 pub(crate) use session::COOKIE;
+
+// Password and passkey attempts share the same failure budget; the replay
+// lock and outstanding challenges belong to that particular Hub, too.
+#[derive(Default)]
+pub(crate) struct LoginState {
+    throttle: Throttle,
+    challenges: passkey::Challenges,
+    totp_step_lock: std::sync::Mutex<()>,
+}
+
+mod flow {
+    pub(super) use super::session::{client_ip, configured_site, constant_eq, is_loopback, Throttle};
+    pub(super) use crate::{api::endpoint::*, Shown};
+    pub(super) use anyhow::{anyhow, Context, Result};
+    pub(super) use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    pub(super) use sha2::{Digest, Sha256};
+    pub(super) use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+
+    // Independent start budgets per flow, separate from failed logins.
+    pub(super) fn admit_start(
+        limiter: &'static OnceLock<Throttle>,
+        app: &App,
+        headers: &HeaderMap,
+        remote: std::net::IpAddr,
+    ) -> bool {
+        let ip = client_ip(app, headers, remote);
+        limiter.get_or_init(Throttle::default).allow_burst(ip, 20, Duration::from_secs(60))
+    }
+}

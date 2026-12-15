@@ -1,28 +1,23 @@
 //! Request guards, RBAC extractors, origin enforcement, and response builders.
 
+use super::endpoint::*;
 use std::net::IpAddr;
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequestParts, Request};
-use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use base64::Engine;
-use serde_json::Value;
+use axum::{
+    extract::{rejection::JsonRejection, FromRequestParts, Request},
+    http::{request::Parts, HeaderValue, Method},
+    middleware::Next,
+};
+use base64::{engine::general_purpose, Engine};
 use tracing::{debug, info, warn};
 
-use crate::auth::session_user;
-use crate::db::SessionMeta;
-use crate::{App, Shared};
+use crate::{auth::session_user, db::SessionMeta};
 
 pub type BodyResult<T> = Result<Json<T>, JsonRejection>;
 
 pub(crate) const INTERNAL: &str = "hub 内部出错，详细原因见 hub 日志";
 pub(crate) const HISTORY_SLOTS: usize = 4;
-pub(crate) static HISTORY_GATE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(HISTORY_SLOTS);
+pub(crate) static HISTORY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(HISTORY_SLOTS);
 
 const PROVISIONING_REFUSED: &str = "请通过 HTTPS 域名访问面板后添加或安装节点；\
      从隧道或回环地址进面板时，给 hub 加 --site 指定节点可达的域名；\
@@ -35,81 +30,58 @@ const ORIGIN_ABSENT: &str = "请求没有带 Origin 头。浏览器都会发送�
 struct AuthoredBody;
 
 impl SessionMeta {
+    fn groups(&self) -> impl Iterator<Item = &str> {
+        self.allowed_groups.split(',').map(str::trim).filter(|part| !part.is_empty())
+    }
+
     pub fn allows_group(&self, group_name: &str) -> bool {
-        if self.role == "admin" {
-            return true;
-        }
-        let spec = self.allowed_groups.trim();
-        if spec.is_empty() || spec == "*" {
-            return true;
-        }
-        let target = group_name.trim();
-        spec.split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .any(|entry| entry == "*" || (!target.is_empty() && entry.eq_ignore_ascii_case(target)))
+        let name = group_name.trim();
+        self.role == "admin"
+            || self.allowed_groups.trim().is_empty()
+            || self.groups().any(|group| group == "*" || group.eq_ignore_ascii_case(name))
     }
 
     pub fn allowed_groups_list(&self) -> Vec<String> {
-        self.allowed_groups
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty() && *entry != "*")
-            .map(str::to_owned)
-            .collect()
+        self.groups().filter(|g| *g != "*").map(str::to_owned).collect()
     }
 }
 
-/// Only expose the shared application after checking the current session.
-pub struct Admin(pub Shared);
+// Every extractor loads exactly one current session. Only the projection
+// differs: an administrator gets the shared app, other callers keep metadata.
+macro_rules! session_guard {
+    ($name:ident, |$state:ident, $meta:ident| $project:expr) => {
+        impl FromRequestParts<Shared> for $name {
+            type Rejection = Response;
 
-impl FromRequestParts<Shared> for Admin {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
-        let ViewerUser(session) = ViewerUser::from_request_parts(parts, state).await?;
-        if session.role != "admin" {
-            return Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）"));
+            async fn from_request_parts(parts: &mut Parts, $state: &Shared) -> Result<Self, Response> {
+                let $meta = session_user($state, &parts.headers)
+                    .ok_or_else(|| answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"))?;
+                $project
+            }
         }
-        Ok(Self(state.clone()))
-    }
+    };
 }
 
+pub struct Admin(pub Shared);
 #[derive(Debug, Clone)]
 pub struct OperatorUser(pub SessionMeta);
-
-impl FromRequestParts<Shared> for OperatorUser {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
-        let ViewerUser(session) = ViewerUser::from_request_parts(parts, state).await?;
-        if !matches!(session.role.as_str(), "admin" | "operator") {
-            return Err(answer(StatusCode::FORBIDDEN, "只读账号无权执行此操作"));
-        }
-        Ok(Self(session))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ViewerUser(pub SessionMeta);
 
+session_guard!(Admin, |app, meta| match meta.role.as_str() {
+    "admin" => Ok(Admin(app.clone())),
+    _ => Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）")),
+});
+session_guard!(OperatorUser, |app, meta| match meta.role.as_str() {
+    "admin" | "operator" => Ok(OperatorUser(meta)),
+    _ => Err(answer(StatusCode::FORBIDDEN, "只读账号无权执行此操作")),
+});
+session_guard!(ViewerUser, |app, meta| Ok(ViewerUser(meta)));
+
 impl ViewerUser {
     pub fn from_headers(app: &App, headers: &HeaderMap) -> Option<Self> {
-        if is_foreign_origin(headers) {
-            return None;
-        }
+        (!is_foreign_origin(headers)).then_some(())?;
         session_user(app, headers).map(Self)
-    }
-}
-
-impl FromRequestParts<Shared> for ViewerUser {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Self::Rejection> {
-        match session_user(state, &parts.headers) {
-            Some(meta) => Ok(Self(meta)),
-            None => Err(answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")),
-        }
     }
 }
 
@@ -128,42 +100,32 @@ pub(crate) fn parse_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
+fn web_origin(raw: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
 pub(crate) fn origin_matches_host(origin: &str, host_hdr: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(origin) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(origin_host) = parsed.host_str() else {
-        return false;
-    };
-    let (hdr_host, hdr_port) = parse_host_port(host_hdr);
-    if hdr_host.is_empty() || !origin_host.eq_ignore_ascii_case(hdr_host) {
-        return false;
-    }
-    match (parsed.port(), hdr_port) {
-        (Some(a), Some(b)) => a == b,
-        (None, Some(b)) => parsed.port_or_known_default() == Some(b),
-        (None, None) => true,
-        (Some(_), None) => false,
-    }
+    let (name, port) = parse_host_port(host_hdr);
+    web_origin(origin).is_some_and(|url| {
+        let same_port = match port {
+            Some(value) => url.port_or_known_default() == Some(value),
+            None => url.port().is_none(),
+        };
+        same_port && !name.is_empty() && url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(name))
+    })
 }
 
 pub(crate) fn is_foreign_origin(headers: &HeaderMap) -> bool {
-    if let Some(fetch_site) = headers.get("sec-fetch-site") {
-        return fetch_site != "same-origin";
+    match (headers.get("sec-fetch-site"), headers.get(header::ORIGIN)) {
+        (Some(site), _) => site != "same-origin",
+        (_, Some(origin)) => {
+            let host = headers.get(header::HOST).and_then(|raw| raw.to_str().ok());
+            !origin.to_str().ok().zip(host).is_some_and(|(o, h)| origin_matches_host(o, h))
+        }
+        _ => false,
     }
-    if let Some(origin_val) = headers.get(header::ORIGIN) {
-        let Ok(origin_str) = origin_val.to_str() else {
-            return true;
-        };
-        let Some(host_str) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-            return true;
-        };
-        return !origin_matches_host(origin_str, host_str);
-    }
-    false
 }
 
 pub(crate) fn is_cross_site_mutation(method: &Method, headers: &HeaderMap) -> bool {
@@ -179,22 +141,23 @@ pub async fn same_origin_writes(request: Request, next: Next) -> Response {
 
 pub(crate) fn with_public_cors(resp: impl IntoResponse) -> Response {
     let mut built = resp.into_response();
+    built.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     built
-        .headers_mut()
-        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    built
+}
+
+fn authored(status: StatusCode, body: impl IntoResponse) -> Response {
+    let mut reply = (status, body).into_response();
+    reply.extensions_mut().insert(AuthoredBody);
+    reply
 }
 
 pub(crate) fn answer(status: StatusCode, message: impl Into<String>) -> Response {
-    let mut built = (status, message.into()).into_response();
-    built.extensions_mut().insert(AuthoredBody);
-    built
+    let body: String = message.into();
+    authored(status, body)
 }
 
 pub(crate) fn json_answer(status: StatusCode, payload: Value) -> Response {
-    let mut built = (status, Json(payload)).into_response();
-    built.extensions_mut().insert(AuthoredBody);
-    built
+    authored(status, Json(payload))
 }
 
 pub(crate) fn fail(error: impl Into<anyhow::Error>) -> Response {
@@ -254,32 +217,26 @@ pub async fn plain_errors(response: Response) -> Response {
     };
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
+    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     Response::from_parts(parts, localized.into())
 }
 
 pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
-    crate::runtime::directives(headers, header::ACCEPT_ENCODING)
-        .any(|token| {
-            let mut segs = token.split(';').map(str::trim);
-            let name = segs.next().unwrap_or_default();
-            let q = segs
-                .find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")))
-                .map_or(1.0_f32, |raw| raw.parse::<f32>().unwrap_or(0.0));
-            let matched = name.eq_ignore_ascii_case(encoding)
-                || (encoding == "gzip" && name.eq_ignore_ascii_case("x-gzip"));
-            matched && q > 0.0
-        })
+    crate::runtime::directives(headers, header::ACCEPT_ENCODING).any(|token| {
+        let mut segs = token.split(';').map(str::trim);
+        let name = segs.next().unwrap_or_default();
+        let q = segs
+            .find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")))
+            .map_or(1.0_f32, |raw| raw.parse::<f32>().unwrap_or(0.0));
+        let matched = name.eq_ignore_ascii_case(encoding)
+            || (encoding == "gzip" && name.eq_ignore_ascii_case("x-gzip"));
+        matched && q > 0.0
+    })
 }
 
 pub(crate) fn https_domain(raw: &str) -> Option<reqwest::Url> {
     let parsed = reqwest::Url::parse(raw).ok()?;
-    let domain_ok = parsed
-        .domain()
-        .is_some_and(|d| d != "localhost" && !d.ends_with(".localhost"));
+    let domain_ok = parsed.domain().is_some_and(|d| d != "localhost" && !d.ends_with(".localhost"));
     if parsed.scheme() == "https"
         && domain_ok
         && parsed.username().is_empty()
@@ -295,17 +252,14 @@ pub(crate) fn https_domain(raw: &str) -> Option<reqwest::Url> {
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(origin) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    matches!(parsed.scheme(), "http" | "https")
-        && (host == "localhost"
-            || host.ends_with(".localhost")
-            || bare.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback()))
+    web_origin(origin).is_some_and(|url| {
+        url.host_str().is_some_and(|host| {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || bare.parse::<IpAddr>().is_ok_and(|addr| addr.is_loopback())
+        })
+    })
 }
 
 pub(crate) fn check_provisioning(app: &App, headers: &HeaderMap) -> Result<(), &'static str> {
@@ -325,32 +279,28 @@ pub(crate) fn check_provisioning(app: &App, headers: &HeaderMap) -> Result<(), &
 }
 
 pub(crate) fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    use general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let data = raw.trim();
+    (!data.is_empty()).then_some(())?;
+    [&URL_SAFE_NO_PAD, &URL_SAFE, &STANDARD_NO_PAD, &STANDARD]
+        .iter()
+        .find_map(|engine| engine.decode(data).ok())
+}
+
+fn fixed_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let data = raw.trim();
+    if data.len() == N * 2 && data.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex::decode(data).ok()?.try_into().ok();
     }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
-        .ok()
+    decode_b64_flexible(data)?.try_into().ok()
 }
 
 pub(crate) fn decode_ed25519_pubkey(raw: &str) -> Option<[u8; 32]> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return hex::decode(trimmed).ok()?.try_into().ok();
-    }
-    decode_b64_flexible(trimmed)?.try_into().ok()
+    fixed_bytes(raw)
 }
 
 pub(crate) fn decode_ed25519_sig(raw: &str) -> Option<[u8; 64]> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return hex::decode(trimmed).ok()?.try_into().ok();
-    }
-    decode_b64_flexible(trimmed)?.try_into().ok()
+    fixed_bytes(raw)
 }
 
 pub(crate) fn can_read_node(app: &App, viewer: Option<&ViewerUser>, node_id: i64) -> bool {
@@ -359,9 +309,6 @@ pub(crate) fn can_read_node(app: &App, viewer: Option<&ViewerUser>, node_id: i64
             app.db.node(node_id).ok().flatten().is_some_and(|n| meta.allows_group(&n.group))
         }
         Some(_) => true,
-        None => {
-            app.public_page()
-                && app.db.node(node_id).ok().flatten().is_some_and(|n| n.public)
-        }
+        None => app.public_page() && app.db.node(node_id).ok().flatten().is_some_and(|n| n.public),
     }
 }

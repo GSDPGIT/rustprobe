@@ -129,7 +129,7 @@ pub(super) fn consume_recovery_code(app: &App, raw: &str) -> Result<bool> {
     if !matches!(norm.len(), 8 | 16) || !norm.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Ok(false);
     }
-    let _lock = crate::db::lock(&app.totp_step_lock);
+    let _lock = crate::db::lock(&app.login.totp_step_lock);
     let Some(csv) = app.db.get(TOTP_RECOVERY).filter(|s| !s.is_empty()) else {
         return Ok(false);
     };
@@ -181,7 +181,7 @@ pub async fn totp_enable(
     }
     let canon = encode_base32(&secret_bytes);
     let (codes, hashes) = mint_recovery_codes();
-    let _lock = crate::db::lock(&app.totp_step_lock);
+    let _lock = crate::db::lock(&app.login.totp_step_lock);
     let saved = app
         .db
         .set(TOTP_SECRET, &canon)
@@ -194,7 +194,7 @@ pub async fn totp_enable(
 }
 
 pub async fn totp_disable(Admin(app): Admin) -> Response {
-    let _lock = crate::db::lock(&app.totp_step_lock);
+    let _lock = crate::db::lock(&app.login.totp_step_lock);
     let cleared = app
         .db
         .set(TOTP_SECRET, "")
