@@ -26,12 +26,10 @@ const HOST_CA_PATHS: &[&str] = &[
     "/usr/local/share/certs/ca-root-nss.crt",
 ];
 
-pub struct AgentConfig {
+pub(crate) struct AgentConfig {
     pub hub: Hub,
     pub report_period: Duration,
     pub ifaces: collect::Ifaces,
-    pub allow_private_ping: bool,
-    pub use_cbor: bool,
     pub admin_pubkey: Option<[u8; 32]>,
     pub ops_state_dir: Option<PathBuf>,
     pub ops_restart_allowlist: Vec<String>,
@@ -41,9 +39,11 @@ pub struct AgentConfig {
 }
 
 #[derive(Clone)]
-pub struct Hub {
-    pub url: String,
-    pub token: String,
+pub(crate) struct Hub {
+    pub(crate) url: String,
+    pub(crate) token: String,
+    pub(crate) allow_private_ping: bool,
+    pub(crate) use_cbor: bool,
 }
 
 // A non-empty placeholder means the next argument is required.
@@ -78,18 +78,15 @@ fn usage() -> ! {
 }
 
 pub fn parse_env_file(raw: &str) -> HashMap<String, String> {
-    raw.lines()
-        .filter_map(|line| {
-            let (name, value) = line.split_once('=')?;
-            let key = name.trim();
-            if key.is_empty() || key.starts_with('#') {
-                return None;
-            }
-            let text = value.trim();
-            let inner = ['"', '\''].into_iter().find_map(|q| text.strip_prefix(q)?.strip_suffix(q));
-            Some((key.to_owned(), inner.unwrap_or(text).to_owned()))
-        })
-        .collect()
+    fn pair(row: &str) -> Option<(String, String)> {
+        let (name, raw) = row.split_once('=')?;
+        let key = name.trim();
+        (!key.is_empty() && !key.starts_with('#')).then_some(())?;
+        let value = raw.trim();
+        let unquoted = ['"', '\''].into_iter().find_map(|q| value.strip_prefix(q)?.strip_suffix(q));
+        Some((key.to_owned(), unquoted.unwrap_or(value).to_owned()))
+    }
+    raw.lines().filter_map(pair).collect()
 }
 
 pub fn parse_truthy(raw: &str) -> bool {
@@ -153,11 +150,9 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
         list.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect();
 
     Ok(AgentConfig {
-        hub: Hub { url: build_ws_url(&server, insecure)?, token },
+        hub: Hub { url: build_ws_url(&server, insecure)?, token, allow_private_ping, use_cbor },
         report_period: Duration::from_secs(seconds),
         ifaces,
-        allow_private_ping,
-        use_cbor,
         admin_pubkey,
         ops_state_dir: env("RUSTPROBE_OPS_STATE_DIR").map(PathBuf::from),
         ops_restart_allowlist,

@@ -26,37 +26,44 @@ use sysfs::{
     SYS_BTRFS, SYS_HWMON, SYS_NET, SYS_THERMAL,
 };
 
-impl Ifaces {
-    fn includes_linux(
-        &self, root: &Path, name: &str, cache: Option<&mut HashMap<String, (u32, bool)>>,
-    ) -> bool {
-        match self.matches_explicit(name) {
-            Some(decision) => decision,
+type LinkCache = HashMap<String, (u32, bool)>;
+
+// Both interface enumeration and throughput accounting must use exactly
+// the same selection rule. Only periodic samples retain classification.
+fn selected_links<'a, 's>(
+    table: &'a str, spec: &'s Ifaces, sys: &'s Path, mut cache: Option<&'s mut LinkCache>,
+) -> impl Iterator<Item = (&'a str, u64, u64)> + 's where 'a: 's {
+    iter_net_dev(table).filter(move |(name, ..)| {
+        match spec.matches_explicit(name) {
+            Some(include) => include,
             None if skip_iface(name) || is_stacked_iface(name) => false,
-            None => match cache {
-                Some(saved) => !is_counted_elsewhere_cached(root, name, saved),
-                None => !is_counted_elsewhere(root, name),
+            None => match cache.as_deref_mut() {
+                Some(saved) => !is_counted_elsewhere_cached(sys, name, saved),
+                None => !is_counted_elsewhere(sys, name),
             },
         }
-    }
-
-    fn linux_counters<'a, 'b>(
-        &'b self, content: &'a str, mut cache: Option<&'b mut HashMap<String, (u32, bool)>>,
-    ) -> impl Iterator<Item = (&'a str, u64, u64)> + 'b where 'a: 'b {
-        iter_net_dev(content).filter(move |(name, ..)| {
-            self.includes_linux(Path::new(SYS_NET), name, cache.as_deref_mut())
-        })
-    }
+    })
 }
 
 pub(super) struct Driver {
-    in_container: bool,
+    memory: MemorySource,
     sensors: TemperatureSources,
     scratch: String,
-    iface_skip_cache: HashMap<String, (u32, bool)>,
+    iface_skip_cache: LinkCache,
     disk_io: CounterWindow,
     phys_disk_cache: HashMap<String, ((), bool)>,
     ext: Background<ExtSnapshot>,
+}
+
+enum MemorySource { Host, Cgroup }
+
+impl MemorySource {
+    fn group(&self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Host => None,
+            Self::Cgroup => locate_cgroup_dir(),
+        }
+    }
 }
 
 impl Driver {
@@ -68,12 +75,12 @@ impl Driver {
             read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_string());
         let mounts_slice = read_into("/proc/self/mounts", &mut scratch).unwrap_or_default();
         let container_kind = detect_container(Path::new("/"), mounts_slice);
-        let in_container = container_kind.is_some();
+        let memory = if container_kind.is_some() { MemorySource::Cgroup } else { MemorySource::Host };
         let virt_label = resolve_virtualization(container_kind, &kernel_release);
 
         let (cpu_model, raw_cores) = read_cpu_model_and_cores(&mut scratch);
         let mut cpu_cores = raw_cores;
-        if let Some(cg_dir) = in_container.then(locate_cgroup_dir).flatten() {
+        if let Some(cg_dir) = memory.group() {
             if let Some(limit) = read_into(cg_dir.join("cpu.max"), &mut scratch) {
                 cpu_cores = parse_cgroup_cpu_quota(limit, cpu_cores);
             }
@@ -83,7 +90,7 @@ impl Driver {
 
         let identity = Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores);
         let driver = Self {
-            in_container,
+            memory,
             sensors,
             scratch,
             iface_skip_cache: HashMap::new(),
@@ -96,18 +103,18 @@ impl Driver {
 
     pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
         let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        ifaces.linux_counters(&content, None).map(|(name, ..)| name.to_owned()).collect()
+        selected_links(&content, ifaces, Path::new(SYS_NET), None).map(|(name, ..)| name.to_owned()).collect()
     }
 
     pub(super) fn capacity_sample(&mut self, inventory: DiskInventory) -> Storage {
         let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
-        let arc = if self.in_container {
-            0
-        } else {
-            read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch).map_or(0, parse_zfs_arc_shrinkable)
+        let arc = match self.memory {
+            MemorySource::Cgroup => 0,
+            MemorySource::Host => read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch)
+                .map_or(0, parse_zfs_arc_shrinkable),
         };
         let host = mem.usage(arc);
-        let (total, used, cache) = match self.in_container.then(locate_cgroup_dir).flatten() {
+        let (total, used, cache) = match self.memory.group() {
             Some(dir) => {
                 let mut max = [0; 64];
                 let mut cur = [0; 64];
@@ -140,12 +147,7 @@ impl Driver {
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
         let sockets = read_socket_totals();
         let cpu = read_cpu_counters();
-        let devices = self.ext.read();
-        frame.containers_running = devices.containers_running;
-        frame.containers_total = devices.containers_total;
-        frame.containers = devices.containers;
-        frame.gpus = devices.gpus;
-        frame.smart = devices.smart;
+        self.ext.read().project(frame);
         frame.oom_kills = read_into("/proc/vmstat", &mut self.scratch).and_then(parse_oom_kills);
         frame.uptime = read_uptime_secs();
         frame.load = read_loadavg();
@@ -154,7 +156,7 @@ impl Driver {
 
         // Borrow names from the final read of this poll, without copying /proc.
         let links = read_into("/proc/net/dev", &mut self.scratch)
-            .map(|text| ifaces.linux_counters(text, Some(&mut self.iface_skip_cache)).collect());
+            .map(|text| selected_links(text, ifaces, Path::new(SYS_NET), Some(&mut self.iface_skip_cache)).collect());
         Readings { cpu, links, sockets, storage }
     }
 
@@ -178,8 +180,7 @@ impl Driver {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::io::Read;
-    use std::net::{IpAddr, Ipv6Addr};
+    use std::{io::Read, net::Ipv6Addr};
 
     use super::super::{round2, Addresses, Collector, DiskMount};
     use super::arm_cpus::decode_arm_cpu;
@@ -260,7 +261,7 @@ mod tests {
         let (busy, iow, stl) = b.delta(a);
         assert_eq!((round2(busy), iow.map(round2), stl.map(round2)), (45.0, Some(10.0), Some(10.0)));
         assert_eq!(a.delta(b).0, 0.0);
-        let mut collector = Collector::default();
+        let mut collector = Collector::new(Ifaces::default());
         assert_eq!(collector.collect().cpu, 0.0);
         let mut baseline = None;
         assert_eq!(super::super::CpuSample::advance(&mut baseline, Some(a)), (0.0, Some(0.0), Some(0.0)));
@@ -398,10 +399,14 @@ mod tests {
         assert_eq!(count_socket_table(stream, true).unwrap(), 1);
 
         let core = |imp: u32, part: u32| format!("processor\t: 0\nCPU implementer\t: {imp:#x}\nCPU part\t: {part:#x}\n");
-        assert_eq!(decode_arm_cpu(&core(0x41, 0xd0c)).as_deref(), Some("Neoverse-N1"));
-        assert_eq!(decode_arm_cpu(&[core(0x41, 0xd05), core(0x41, 0xd0b)].concat()).as_deref(), Some("Cortex-A55/Cortex-A76"));
-        assert_eq!(decode_arm_cpu(&core(0xc0, 0xac5)).as_deref(), Some("Ampere"));
-        assert_eq!(decode_arm_cpu(&core(0x99, 0xd0c)), None);
+        for (cpuinfo, model) in [
+            (core(0x41, 0xd0c), Some("Neoverse-N1")),
+            ([core(0x41, 0xd05), core(0x41, 0xd0b)].concat(), Some("Cortex-A55/Cortex-A76")),
+            (core(0xc0, 0xac5), Some("Ampere")),
+            (core(0x99, 0xd0c), None),
+        ] {
+            assert_eq!(decode_arm_cpu(&cpuinfo).as_deref(), model);
+        }
 
         let root = TempDir::new("virt");
         fs::create_dir_all(root.0.join("run/systemd")).unwrap();
@@ -410,38 +415,40 @@ mod tests {
         assert_eq!(resolve_virtualization(None, "6.6.87.2-microsoft-standard-WSL2"), "wsl");
 
         let sys = TempDir::new("net");
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         fs::create_dir_all(sys.0.join("tun_p")).unwrap();
         fs::write(sys.0.join("tun_p/tun_flags"), "0x1001\n").unwrap();
-        assert!(!is_reportable_addr(&sys.0, "tun_p", ip("203.0.113.8")));
+        assert!(!is_reportable_addr(&sys.0, "tun_p", "203.0.113.8".parse().unwrap()));
         fs::create_dir_all(sys.0.join("vmbr0/brif/eno1")).unwrap();
         fs::create_dir_all(sys.0.join("eno1/device")).unwrap();
-        assert!(is_reportable_addr(&sys.0, "vmbr0", ip("203.0.113.10")));
+        assert!(is_reportable_addr(&sys.0, "vmbr0", "203.0.113.10".parse().unwrap()));
 
-        let inet6 = "24098a1e3b4179f0a1b2c3d4e5f60718 02 40 00 01 eth0\n\
-                     24098a1e3b4179f00211223344556677 02 40 00 00 eth0\n";
-        let temp = parse_transient_v6(inet6);
-        assert_eq!(temp, vec!["2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718".parse::<Ipv6Addr>().unwrap()]);
-        let addrs = [ip("2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718"), ip("2409:8a1e:3b41:79f0:211:2233:4455:6677")];
+        let temporary = "2409:8a1e:3b41:79f0:a1b2:c3d4:e5f6:718".parse::<Ipv6Addr>().unwrap();
+        let permanent = "2409:8a1e:3b41:79f0:211:2233:4455:6677".parse::<Ipv6Addr>().unwrap();
+        let table = [(temporary, "01"), (permanent, "00")].map(|(address, flags)| {
+            format!("{:032x} 02 40 00 {flags} eth0\n", u128::from(address))
+        });
+        let temp = parse_transient_v6(&table.concat());
+        assert_eq!(temp, vec![temporary]);
         let mut chosen = Addresses::default();
-        for address in addrs {
-            chosen.consider(address, &temp);
+        for address in [temporary, permanent] {
+            chosen.consider(address.into(), &temp);
         }
-        assert_eq!(chosen.finish().1, "2409:8a1e:3b41:79f0:211:2233:4455:6677");
+        assert_eq!(chosen.finish().1, permanent.to_string());
 
         let dev_table = "h1\nh2\neth0: 50 1 0 0 0 0 0 0 1000 2 0 0 0 0 0 0\neth1: 1008 1 0 0 0 0 0 0 60 2 0 0 0 0 0 0\npppoe-wan: 99 1 0 0 0 0 0 0 88 2 0 0 0 0 0 0\n";
-        let sum_with = |spec: &str| {
+        for (spec, expected) in [
+            ("", (1058, 1060)),
+            ("pppoe-wan", (99, 88)),
+            ("-eth0", (1008, 60)),
+        ] {
             let f = Ifaces::parse(spec).unwrap();
-            let rows: Vec<_> = iter_net_dev(dev_table).filter(|(n, ..)| f.includes_linux(Path::new("/nonexistent"), n, None)).collect();
+            let rows = selected_links(dev_table, &f, Path::new("/nonexistent"), None).collect::<Vec<_>>();
             let mut tracker = super::super::NetRateTracker::default();
             let (_, rx, tx, _, _) = tracker.report("boot", Some(&rows), Instant::now());
-            (rx, tx)
-        };
-        assert_eq!(sum_with(""), (1058, 1060));
-        assert_eq!(sum_with("pppoe-wan"), (99, 88));
-        assert_eq!(sum_with("-eth0"), (1008, 60));
+            assert_eq!((rx, tx), expected, "{spec}");
+        }
 
-        let mut cache = HashMap::new();
+        let mut cache = LinkCache::default();
         fs::create_dir_all(sys.0.join("vx100")).unwrap();
         fs::write(sys.0.join("vx100/ifindex"), "13\n").unwrap();
         fs::write(sys.0.join("vx100/type"), "1\n").unwrap();
@@ -452,29 +459,26 @@ mod tests {
 
     #[test]
     fn host_crosscheck_with_free_df_and_virt() {
-        let mut collector = Collector::default();
+        let mut collector = Collector::new(Ifaces::default());
         let sample = collector.collect();
-        let run_tool = |bin: &str, args: &[&str]| -> String {
+        let verify = |bin: &str, args: &[&str], rows: &[(u64, u64, u64)], skip| {
             let out = std::process::Command::new(bin).args(args).env("LC_ALL", "C").output().unwrap();
             assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout).into_owned()
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines = text.lines().skip(1);
+            for &(total, used, tolerance) in rows {
+                let mut fields = lines.next().unwrap().split_whitespace().skip(skip);
+                let mut bytes = || fields.next().unwrap().parse::<u64>().unwrap();
+                assert_eq!(total, bytes(), "{bin}");
+                assert!(used.abs_diff(bytes()) < tolerance, "{bin}");
+            }
         };
-        let free = run_tool("free", &["-b"]);
-        let mut mem_cols = free.lines().nth(1).unwrap().split_whitespace().skip(1);
-        assert_eq!(sample.mem_total, mem_cols.next().unwrap().parse::<u64>().unwrap());
-        let free_used = mem_cols.next().unwrap().parse::<u64>().unwrap();
-        assert!(sample.mem_used.abs_diff(free_used) < (64 << 20));
-
-        let mut swap_cols = free.lines().nth(2).unwrap().split_whitespace().skip(1);
-        assert_eq!(sample.swap_total, swap_cols.next().unwrap().parse::<u64>().unwrap());
-        let swap_used_ref = swap_cols.next().unwrap().parse::<u64>().unwrap();
-        assert!(sample.swap_used.abs_diff(swap_used_ref) < (1 << 20));
-
-        let (root_tot, root_used) = sum_mount_usage(&["/".to_string()]);
-        let df = run_tool("df", &["-B1", "--output=size,used", "/"]);
-        let mut df_cols = df.lines().nth(1).unwrap().split_whitespace();
-        assert_eq!(root_tot, df_cols.next().unwrap().parse::<u64>().unwrap());
-        assert!(root_used.abs_diff(df_cols.next().unwrap().parse::<u64>().unwrap()) < (64 << 20));
+        verify("free", &["-b"], &[
+            (sample.mem_total, sample.mem_used, 64 << 20),
+            (sample.swap_total, sample.swap_used, 1 << 20),
+        ], 1);
+        let (size, used) = sum_mount_usage(&["/".to_string()]);
+        verify("df", &["-B1", "--output=size,used", "/"], &[(size, used, 64 << 20)], 0);
 
         let virt_out = std::process::Command::new("systemd-detect-virt").output().unwrap();
         let virt_raw = String::from_utf8_lossy(&virt_out.stdout);

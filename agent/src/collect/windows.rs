@@ -1,9 +1,7 @@
 //! Native Win32/IPHelper/Registry collector (`#[cfg(windows)]`).
 //! Zero WMI, zero PowerShell subprocesses, zero external runtime dependencies.
 
-use std::ffi::c_void;
-use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{ffi::c_void, net::IpAddr, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -153,7 +151,7 @@ fn scan_fixed_drives() -> DiskInventory {
         let Some((total, total_free)) = fixed_capacity(&root_w) else { continue };
         let letter = char::from(drive);
         let used = total.saturating_sub(total_free);
-        volumes.record(format!("{letter}:\\"), total, used, || {
+        volumes.record(format!("{letter}:\\"), (total, used), || {
             volume_filesystem(&root_w).unwrap_or_else(|| "NTFS".into())
         });
     }
@@ -161,9 +159,7 @@ fn scan_fixed_drives() -> DiskInventory {
 }
 
 fn fixed_capacity(root: &[u16; 4]) -> Option<(u64, u64)> {
-    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
-        return None;
-    }
+    (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED).then_some(())?;
     let (mut available, mut total, mut free) = (0, 0, 0);
     let ok = unsafe {
         GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, &mut free)
@@ -185,11 +181,7 @@ fn volume_filesystem(root_w: &[u16; 4]) -> Option<String> {
             fs_buf.len() as u32,
         )
     };
-    if ok == 0 {
-        return None;
-    }
-    let s = utf16_z(&fs_buf);
-    (!s.is_empty()).then_some(s)
+    (ok != 0).then(|| utf16_z(&fs_buf)).filter(|label| !label.is_empty())
 }
 
 struct MibTableGuard(*mut MIB_IF_TABLE2);
@@ -207,9 +199,7 @@ impl Drop for MibTableGuard {
 fn query_net_interfaces(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     let status = unsafe { GetIfTable2(&mut table) };
-    if status != ERROR_SUCCESS || table.is_null() {
-        return None;
-    }
+    (status == ERROR_SUCCESS && !table.is_null()).then_some(())?;
     let _guard = MibTableGuard(table);
 
     let count = unsafe { (*table).NumEntries } as usize;
@@ -220,33 +210,29 @@ fn query_net_interfaces(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
     let rows = unsafe { std::slice::from_raw_parts(first_ptr, count) };
 
     let mut out: Vec<(String, u64, u64)> = Vec::new();
-    for row in rows {
-        let alias = utf16_z(&row.Alias);
-        if alias.is_empty() {
-            continue;
-        }
-        let flags_byte = if std::mem::size_of_val(&row.InterfaceAndOperStatusFlags) >= 1 {
-            unsafe { *(&raw const row.InterfaceAndOperStatusFlags).cast::<u8>() }
-        } else {
-            0
-        };
-        // Never double-count NDIS lightweight filter attachment rows.
-        if (flags_byte & FILTER_INTERFACE_BIT) != 0 {
-            continue;
-        }
-
-        if !ifaces.matches_explicit(&alias).unwrap_or_else(|| is_physical_windows_nic(row, &alias)) {
-            continue;
-        }
-        // Deduplicate by alias in case multiple bindings share one friendly name.
-        if let Some(existing) = out.iter_mut().find(|(n, _, _)| n == &alias) {
-            existing.1 = existing.1.max(row.InOctets);
-            existing.2 = existing.2.max(row.OutOctets);
-        } else {
-            out.push((alias, row.InOctets, row.OutOctets));
+    for (alias, rx, tx) in rows.iter().filter_map(|row| interface(row, ifaces)) {
+        // Bindings of a single adapter may expose different counters.
+        match out.iter_mut().find(|(n, ..)| n == &alias) {
+            Some((_, inbound, outbound)) => {
+                *inbound = rx.max(*inbound);
+                *outbound = tx.max(*outbound);
+            }
+            None => out.push((alias, rx, tx)),
         }
     }
     Some(out)
+}
+
+fn interface(row: &MIB_IF_ROW2, ifaces: &Ifaces) -> Option<(String, u64, u64)> {
+    // NDIS filter attachments never count, even for an explicit selection.
+    if std::mem::size_of_val(&row.InterfaceAndOperStatusFlags) >= 1 {
+        let flags = unsafe { *(&raw const row.InterfaceAndOperStatusFlags).cast::<u8>() };
+        (flags & FILTER_INTERFACE_BIT == 0).then_some(())?;
+    }
+    let alias = utf16_z(&row.Alias);
+    (!alias.is_empty()).then_some(())?;
+    let include = ifaces.matches_explicit(&alias).unwrap_or_else(|| is_physical_windows_nic(row, &alias));
+    include.then_some((alias, row.InOctets, row.OutOctets))
 }
 
 // Counter selection and primary address preference have a common set of
@@ -520,16 +506,11 @@ fn utf16_z(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end]).trim().to_owned()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_boot_id_comes_from_the_kernel() {
-        let first = compute_boot_id();
-        let guid = first.strip_prefix("win-").unwrap();
-        assert_eq!(guid.len(), 32);
-        assert!(guid.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(compute_boot_id(), first);
-    }
+#[test]
+fn windows_boot_id_comes_from_the_kernel() {
+    let first = compute_boot_id();
+    let guid = first.strip_prefix("win-").unwrap();
+    assert_eq!(guid.len(), 32);
+    assert!(guid.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(compute_boot_id(), first);
 }

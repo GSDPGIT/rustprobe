@@ -1,9 +1,8 @@
 //! Linux `/proc/self/mounts` parsing, shadowed/hidden mount detection, and
 //! ZFS/Btrfs-aware disk capacity accounting.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::{collections::{HashMap, HashSet}, path::Path};
+use super::super::hw_parsers::children;
 
 use super::super::volumes::{iter_mount_entries, mount_path, pool_of, ZfsUsage};
 use super::super::DiskInventory;
@@ -69,10 +68,8 @@ fn live_mounts(table: &str) -> (Vec<Mount<'_>>, Option<&str>) {
     let mut seen = HashSet::new();
     let mut overlay = None;
     let mut visible = Vec::new();
-    for (dev, path, fs) in iter_mount_entries(table).rev() {
-        if !seen.insert(path) {
-            continue;
-        }
+    let top = iter_mount_entries(table).rev().filter(|&(_, path, _)| seen.insert(path));
+    for (dev, path, fs) in top {
         if path == "/" && matches!(fs, "overlay" | "fuse.fuse-overlayfs") {
             overlay = Some(fs);
         }
@@ -103,12 +100,12 @@ pub(super) fn list_real_mountpoints(table: &str) -> Vec<String> {
 }
 
 pub fn shadowed_mounts(table: &str) -> Vec<String> {
-    let mut next = HashMap::new();
+    let mut covered = HashSet::new();
     let mut shadowed = Vec::new();
     for (device, path, kind) in iter_mount_entries(table).rev() {
-        let ignored = is_ignored_fs(kind);
-        let covering = next.insert(path, ignored);
-        if covering == Some(true) && !ignored && device.starts_with('/') {
+        if is_ignored_fs(kind) {
+            covered.insert(path);
+        } else if covered.remove(path) && device.starts_with('/') {
             shadowed.push(mount_path(path).into_owned());
         }
     }
@@ -136,15 +133,12 @@ pub fn unreadable_mounts(table: &str) -> Vec<(String, rustix::io::Errno)> {
 
 fn build_btrfs_dev_index(sys_btrfs: &Path) -> HashMap<String, String> {
     let mut index = HashMap::new();
-    let Ok(uuids) = fs::read_dir(sys_btrfs) else { return index };
-    for entry in uuids.flatten() {
-        let uuid_name = entry.file_name();
-        let Some(uuid) = uuid_name.to_str() else { continue };
-        let Ok(members) = fs::read_dir(entry.path().join("devices")) else { continue };
-        let group_id = format!("btrfs:{uuid}");
-        for member in members.flatten() {
-            if let Some(dev_name) = member.file_name().to_str() {
-                index.insert(format!("/dev/{dev_name}"), group_id.clone());
+    for uuid in children(sys_btrfs) {
+        let Ok(name) = uuid.file_name().into_string() else { continue };
+        let group = format!("btrfs:{name}");
+        for device in children(&uuid.path().join("devices")) {
+            if let Ok(dev) = device.file_name().into_string() {
+                index.insert(format!("/dev/{dev}"), group.clone());
             }
         }
     }
@@ -162,43 +156,42 @@ pub(super) fn scan_disks_with(
     mut stat_volume: impl FnMut(&str) -> Option<VolumeStat>,
 ) -> DiskInventory {
     let (entries, overlay) = live_mounts(table);
-    let btrfs_index = if entries.iter().any(|&(_, _, fs)| fs == "btrfs") {
-        build_btrfs_dev_index(sys_btrfs)
-    } else {
-        HashMap::new()
-    };
+    let btrfs_index = std::cell::LazyCell::new(|| build_btrfs_dev_index(sys_btrfs));
 
     let mut seen_devs = HashSet::new();
     let mut seen_btrfs_ids: HashSet<u64> = HashSet::new();
     let mut zfs = ZfsUsage::default();
 
     for (dev, raw_mp, fs) in entries {
-        if fs == "zfs" {
-            zfs.record(dev, raw_mp, |mp| stat_volume(mp).map(VolumeStat::dataset));
-            continue;
-        }
-        let dev_key = if fs == "btrfs" { btrfs_index.get(dev).map_or(dev, String::as_str) } else { dev };
-        if seen_devs.contains(dev_key) {
-            continue;
-        }
+        let key = match fs {
+            "zfs" => {
+                zfs.record(dev, raw_mp, |mp| stat_volume(mp).map(VolumeStat::dataset));
+                continue;
+            }
+            "btrfs" => {
+                btrfs_index.get(dev).map_or(dev, String::as_str)
+            }
+            _ => dev,
+        };
         let mount = mount_path(raw_mp);
-        let Some(vol) = stat_volume(&mount) else { continue };
-        if fs == "btrfs" && vol.fsid != 0 && !seen_btrfs_ids.insert(vol.fsid) {
-            continue;
+        let measured = (!seen_devs.contains(key)).then(|| stat_volume(&mount)).flatten();
+        if let Some(vol) = measured {
+            if fs != "btrfs" || vol.fsid == 0 || seen_btrfs_ids.insert(vol.fsid) {
+                seen_devs.insert(key);
+                volumes.record(mount, vol.usage(), || fs.to_owned());
+            }
         }
-        seen_devs.insert(dev_key);
-        volumes.record(mount, vol.total, vol.used, || fs.to_owned());
     }
 
     for (_, pool) in zfs.pools() {
         let total = pool.size();
-        volumes.record(pool.mount, total, pool.used, || "zfs".into());
+        volumes.record(pool.mount, (total, pool.used), || "zfs".into());
     }
 
     if seen_devs.is_empty() && volumes.total == 0 {
         if let Some(fs) = overlay {
             if let Some(root) = stat_volume("/") {
-                volumes.record("/", root.total, root.used, || fs.to_owned());
+                volumes.record("/", root.usage(), || fs.to_owned());
             }
         }
     }

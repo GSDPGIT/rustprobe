@@ -2,7 +2,7 @@
 //! built directly on `libc` (`sysctl`, Mach `host_statistics64`, `getmntinfo`, `getifaddrs`).
 
 #[cfg(target_os = "macos")]
-use std::collections::HashMap;
+use super::HashMap;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -103,9 +103,10 @@ impl Driver {
 
     pub(super) fn capacity_sample(&self, inventory: DiskInventory) -> Storage {
         #[cfg(target_os = "macos")]
-        let memory = read_memory(self.mach_host, self.page_size);
+        let (key, sample) = (c"hw.memsize", |total| read_memory(self.mach_host, self.page_size, total));
         #[cfg(target_os = "freebsd")]
-        let memory = read_memory(self.page_size);
+        let (key, sample) = (c"hw.physmem", |total| read_memory(self.page_size, total));
+        let memory = sysctl_u64(key).filter(|&bytes| bytes != 0).map(sample).unwrap_or_default();
         Storage { memory, swap: read_swap(), disks: scan_bsd_mounts(inventory) }
     }
 
@@ -165,7 +166,7 @@ fn sysctl_into<'a>(name: &CStr, buf: &'a mut [u8]) -> Option<&'a [u8]> {
             0,
         )
     };
-    if status != 0 { return None; }
+    (status == 0).then_some(())?;
     buf.get(..len)
 }
 
@@ -219,10 +220,9 @@ fn read_boottime_sec() -> u64 {
 fn read_loadavg() -> [f32; 3] {
     let mut avg = [0.0f64; 3];
     let got = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
-    if got >= 3 {
-        [avg[0] as f32, avg[1] as f32, avg[2] as f32]
-    } else {
-        [0.0; 3]
+    match got {
+        3.. => avg.map(|n| n as f32),
+        _ => [0.0; 3],
     }
 }
 
@@ -284,14 +284,12 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
     if kr == libc::KERN_SUCCESS && !info_ptr.is_null() && info_cnt > 0 {
         let len = info_cnt as usize;
         let expected = (cpu_count as usize).saturating_mul(CPU_STATE_MAX);
-        let sample = if expected > 0 && len >= expected {
+        let sample = (expected > 0 && len >= expected).then(|| {
             let slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
             let cores = slice.as_chunks::<CPU_STATE_MAX>().0.iter()
                 .map(|ticks| ticks.map(|v| u64::from(v.cast_unsigned())));
-            Some(CpuSample::states(cores, libc::CPU_STATE_IDLE as usize))
-        } else {
-            None
-        };
+            CpuSample::states(cores, libc::CPU_STATE_IDLE as usize)
+        });
         let bytes = len.saturating_mul(std::mem::size_of::<libc::integer_t>());
         unsafe {
             let _ = vm_deallocate(libc::mach_task_self(), info_ptr as usize, bytes);
@@ -329,11 +327,7 @@ fn read_cpu_ticks() -> Option<CpuSample> {
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn read_memory(host_port: libc::mach_port_t, page_size: u64) -> (u64, u64, Option<u64>) {
-    let total = sysctl_u64(c"hw.memsize").unwrap_or(0);
-    if total == 0 {
-        return (0, 0, None);
-    }
+fn read_memory(host_port: libc::mach_port_t, page_size: u64, total: u64) -> (u64, u64, Option<u64>) {
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count: libc::mach_msg_type_number_t = libc::HOST_VM_INFO64_COUNT;
     let kr = unsafe {
@@ -348,10 +342,9 @@ fn read_memory(host_port: libc::mach_port_t, page_size: u64) -> (u64, u64, Optio
         return (total, 0, None);
     }
     // macOS app memory formula: App Memory (internal - purgeable) + Wired + Compressed.
-    let app_pages = if vm.internal_page_count > 0 {
-        vm.internal_page_count.saturating_sub(vm.purgeable_count)
-    } else {
-        vm.active_count
+    let app_pages = match vm.internal_page_count {
+        0 => vm.active_count,
+        internal => internal.saturating_sub(vm.purgeable_count),
     };
     let used_pages = u64::from(app_pages)
         .saturating_add(u64::from(vm.wire_count))
@@ -365,11 +358,7 @@ fn read_memory(host_port: libc::mach_port_t, page_size: u64) -> (u64, u64, Optio
 }
 
 #[cfg(target_os = "freebsd")]
-fn read_memory(page_size: u64) -> (u64, u64, Option<u64>) {
-    let total = sysctl_u64(c"hw.physmem").unwrap_or(0);
-    if total == 0 {
-        return (0, 0, None);
-    }
+fn read_memory(page_size: u64, total: u64) -> (u64, u64, Option<u64>) {
     let free = sysctl_u64(c"vm.stats.vm.v_free_count").unwrap_or(0);
     let inactive = sysctl_u64(c"vm.stats.vm.v_inactive_count").unwrap_or(0);
     let cache = sysctl_u64(c"vm.stats.vm.v_cache_count").unwrap_or(0);
@@ -398,10 +387,9 @@ fn read_swap() -> (u64, u64) {
             0,
         )
     };
-    if rc == 0 {
-        (xsw.xsu_total, xsw.xsu_used.min(xsw.xsu_total))
-    } else {
-        (0, 0)
+    match rc {
+        0 => (xsw.xsu_total, xsw.xsu_used.min(xsw.xsu_total)),
+        _ => Default::default(),
     }
 }
 
@@ -457,11 +445,9 @@ fn scan_bsd_mounts(mut volumes: DiskInventory) -> DiskInventory {
         let fs = c_char_slice_str(&st.f_fstypename);
         let mount = c_char_slice_str(&st.f_mntonname);
         let transient = ["/System/Volumes/", "/Library/Developer/", "/private/var/vm"];
-        if BSD_SKIP_FSTYPES.iter().any(|skip| fs.eq_ignore_ascii_case(skip))
-            || transient.iter().any(|prefix| mount.starts_with(prefix))
-        {
-            return None;
-        }
+        let hidden = BSD_SKIP_FSTYPES.iter().any(|skip| fs.eq_ignore_ascii_case(skip))
+            || transient.iter().any(|prefix| mount.starts_with(prefix));
+        (!hidden).then_some(())?;
         let device = c_char_slice_str(&st.f_mntfromname);
         let key = match fs.as_str() {
             "apfs" => format!("apfs:{}", apfs_container_key(&device)),
@@ -471,51 +457,42 @@ fn scan_bsd_mounts(mut volumes: DiskInventory) -> DiskInventory {
         seen.insert(key).then_some((mount, fs, total, used))
     });
     for (mount, fs, total, used) in mounts {
-        volumes.record(mount, total, used, || fs);
+        volumes.record(mount, (total, used), || fs);
     }
     volumes
 }
 
 fn raw_link_counters(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
-        return None;
-    }
+    (unsafe { libc::getifaddrs(&mut ifap) } == 0).then_some(())?;
     if ifap.is_null() {
         return Some(Vec::new());
     }
 
     let mut out: Vec<(String, u64, u64)> = Vec::new();
+    // No pointers or borrowed names escape the lifetime of the interface list.
     let mut cur = ifap;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
+    while let Some(ifa) = unsafe { cur.as_ref() } {
         cur = ifa.ifa_next;
-
-        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() || ifa.ifa_data.is_null() {
-            continue;
-        }
-        let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
-        if family != libc::AF_LINK {
-            continue;
-        }
         let flags = ifa.ifa_flags as c_int;
-        if (flags & libc::IFF_LOOPBACK) != 0 || (flags & libc::IFF_UP) == 0 {
+        let live = (flags & (libc::IFF_LOOPBACK | libc::IFF_UP)) == libc::IFF_UP;
+        if !live || ifa.ifa_name.is_null() || ifa.ifa_data.is_null()
+            || unsafe { ifa.ifa_addr.as_ref() }.is_none_or(|a| i32::from(a.sa_family) != libc::AF_LINK)
+        {
             continue;
         }
         let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
         let include = ifaces.matches_explicit(&name)
             .unwrap_or_else(|| !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)));
-        if !include || out.iter().any(|(n, _, _)| n == name.as_ref()) {
-            continue;
+        if include && !out.iter().any(|(n, ..)| n == name.as_ref()) {
+            let data = unsafe { &*(ifa.ifa_data.cast::<libc::if_data>()) };
+            #[cfg(target_os = "macos")]
+            let (rx, tx) = (u64::from(data.ifi_ibytes), u64::from(data.ifi_obytes));
+            #[cfg(target_os = "freebsd")]
+            let (rx, tx) = (data.ifi_ibytes, data.ifi_obytes);
+
+            out.push((name.into_owned(), rx, tx));
         }
-
-        let data = unsafe { &*(ifa.ifa_data.cast::<libc::if_data>()) };
-        #[cfg(target_os = "macos")]
-        let (rx, tx) = (u64::from(data.ifi_ibytes), u64::from(data.ifi_obytes));
-        #[cfg(target_os = "freebsd")]
-        let (rx, tx) = (data.ifi_ibytes, data.ifi_obytes);
-
-        out.push((name.into_owned(), rx, tx));
     }
 
     unsafe {
@@ -570,13 +547,10 @@ fn bsd_proc_count() -> u32 {
 fn bsd_hostname() -> String {
     let mut buf = [0 as c_char; 256];
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
-    if rc == 0 {
-        let s = c_char_slice_str(&buf);
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    sysctl_str(c"kern.hostname").unwrap_or_else(|| "bsd-host".into())
+    (rc == 0).then(|| c_char_slice_str(&buf))
+        .filter(|host| !host.is_empty())
+        .or_else(|| sysctl_str(c"kern.hostname"))
+        .unwrap_or_else(|| "bsd-host".into())
 }
 
 fn unix_os_and_kernel() -> (String, String) {
@@ -584,14 +558,9 @@ fn unix_os_and_kernel() -> (String, String) {
     let osrelease = sysctl_str(c"kern.osrelease").unwrap_or_else(|| "unknown".into());
 
     #[cfg(target_os = "macos")]
-    let os = {
-        let prod_ver = sysctl_str(c"kern.osproductversion").unwrap_or_default();
-        if prod_ver.is_empty() {
-            "macOS".into()
-        } else {
-            format!("macOS {prod_ver}")
-        }
-    };
+    let os = sysctl_str(c"kern.osproductversion")
+        .filter(|release| !release.is_empty())
+        .map_or_else(|| "macOS".into(), |release| format!("macOS {release}"));
 
     #[cfg(target_os = "freebsd")]
     let os = format!("{ostype} {osrelease}");

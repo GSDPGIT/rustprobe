@@ -5,10 +5,12 @@ use crate::transport::*;
 use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::{Sink, SinkExt, StreamExt};
-use tokio::sync::{mpsc, watch, Semaphore};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    sync::{mpsc, watch, Semaphore},
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
 
 use crate::cli::{build_auth_request, shared_tls_config, upgrade, AgentConfig, Hub};
 use crate::collect::{self, Collector, Facts};
@@ -26,9 +28,17 @@ const ECHO_RETRY_GAP: Duration = Duration::from_secs(30);
 
 type InboundRpc = crate::sticky::RpcEnvelope<String, serde_json::Value>;
 
-#[derive(Deserialize)]
+fn inbound(message: Message) -> Option<InboundRpc> {
+    match message {
+        Message::Text(body) => serde_json::from_str(&body).ok(),
+        Message::Binary(bytes) => serde_json::from_value(cbor_wire::decode(&bytes).ok()?).ok(),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct HubCapabilities {
-    #[serde(default)]
     sticky: Vec<String>,
 }
 
@@ -40,19 +50,33 @@ struct InitialHello<'a> {
     capacities: collect::Capacities,
 }
 
+/// Workers only own the reply channel. They never hold a session or its socket.
 #[derive(Clone)]
-pub struct ProbeRunnerCtx {
-    pub tx: mpsc::Sender<Message>,
-    pub reply_method: &'static str,
-    pub allow_private: bool,
-    pub use_cbor: bool,
-    pub tls_cfg: ClientTls,
+struct Replies {
+    tx: mpsc::Sender<Message>,
+    cbor: bool,
+}
+
+impl Replies {
+    async fn post(&self, method: &str, value: impl Serialize) -> bool {
+        // Malformed individual samples are skipped; a closed session ends the worker.
+        match encode_rpc(method, value, self.cbor) {
+            Ok(frame) => self.tx.send(frame).await.is_ok(),
+            Err(_) => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProbeRunnerCtx {
+    replies: Replies,
+    pub(crate) reply_method: &'static str,
+    allow_private: bool,
+    tls_cfg: ClientTls,
 }
 
 struct SessionServices<'a> {
     report_period: Duration,
-    allow_private_ping: bool,
-    use_cbor: bool,
     collector: &'a Arc<Mutex<Collector>>,
     ops_verifier: &'a Arc<ops::OpsVerifier>,
     ops_identity: &'a ops::OpsIdentity,
@@ -66,11 +90,12 @@ impl SessionServices<'_> {
         &self,
         read: impl FnOnce(&mut Collector) -> T + Send + 'static,
     ) -> Result<T, tokio::task::JoinError> {
-        let source = self.collector.clone();
-        tokio::task::spawn_blocking(move || {
+        let source = Arc::clone(self.collector);
+        let sample = move || {
             let mut guard = source.lock().unwrap_or_else(|err| err.into_inner());
             read(&mut guard)
-        }).await
+        };
+        tokio::task::spawn_blocking(sample).await
     }
 }
 
@@ -105,37 +130,44 @@ pub fn decode_task_list(mut params: serde_json::Value) -> Option<Vec<PingTask>> 
 pub struct HubClock(pub Instant);
 
 impl HubClock {
+    fn inbound() -> Self {
+        Self(Instant::now() + HUB_SILENCE)
+    }
+
     fn remaining(&self) -> Duration {
         self.0.saturating_duration_since(Instant::now())
     }
 
-    pub async fn send(&self, sink: &mut (impl Sink<Message, Error = WsError> + Unpin), frame: Message) -> Result<()> {
+    fn expired() -> anyhow::Error {
+        anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs())
+    }
+
+    pub(crate) async fn send(&self, sink: &mut (impl futures_util::Sink<Message, Error = WsError> + Unpin), frame: Message) -> Result<()> {
         let budget = self.remaining();
-        tokio::time::timeout(budget, sink.send(frame)).await
-            .map_err(|_| anyhow!("write stalled for {}s", budget.as_secs()))?
-            .context("write")
+        match tokio::time::timeout(budget, sink.send(frame)).await {
+            Ok(written) => written.context("write"),
+            Err(_) => bail!("write stalled for {}s", budget.as_secs()),
+        }
     }
 }
 
 pub fn format_error_chain(err: &anyhow::Error) -> String {
     let mut joined = String::new();
     for part in err.chain().map(ToString::to_string) {
-        if joined.ends_with(&part) {
-            continue;
+        if !joined.ends_with(&part) {
+            if !joined.is_empty() {
+                joined.push_str(": ");
+            }
+            joined.push_str(&part);
         }
-        if !joined.is_empty() {
-            joined.push_str(": ");
-        }
-        joined.push_str(&part);
     }
     joined
 }
 
 pub fn next_backoff_secs(prev_secs: u64, session_duration: Duration) -> u64 {
-    if session_duration >= Duration::from_secs(30) {
-        1
-    } else {
-        (prev_secs * 2).clamp(1, 60)
+    match session_duration.as_secs() {
+        0..30 => (prev_secs * 2).clamp(1, 60),
+        _ => 1,
     }
 }
 
@@ -177,7 +209,7 @@ pub async fn run_agent_loop(
                 }
             })
         })
-        .unwrap_or_else(|| ops::OpsIdentity { node: String::new(), deployment: String::new() });
+        .unwrap_or_default();
 
     let homelab_state = homelab::new_shared_homelab(cfg.ops_state_dir.as_deref());
     let ops_verifier = Arc::new(ops::OpsVerifier::new(
@@ -189,8 +221,6 @@ pub async fn run_agent_loop(
     let ops_gate = Arc::new(Semaphore::new(1));
     let services = SessionServices {
         report_period: cfg.report_period,
-        allow_private_ping: cfg.allow_private_ping,
-        use_cbor: cfg.use_cbor,
         collector: &collector,
         ops_verifier: &ops_verifier,
         ops_identity: &ops_identity,
@@ -251,9 +281,7 @@ async fn init_path_service(cfg: &AgentConfig) -> Option<path_probe::Service> {
         .and_then(Path::parent)
         .map(|parent| parent.join("path-probe.json"));
     let path = cfg.path_config.as_deref().or(inferred.as_deref())?;
-    if cfg.path_config.is_none() && !path.exists() {
-        return None;
-    }
+    (cfg.path_config.is_some() || path.exists()).then_some(())?;
     let secure_or_local = cfg.hub.url.parse::<tokio_tungstenite::tungstenite::http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("wss")
             || uri.host().is_some_and(|h| {
@@ -279,7 +307,7 @@ async fn run_single_session(
     connected_at: &mut Option<Instant>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let use_cbor = svc.use_cbor;
+    let use_cbor = hub.use_cbor;
     let req = build_auth_request(&hub.url, &hub.token)?;
     let uri = req.uri();
     let secure = uri.scheme_str() == Some("wss");
@@ -319,7 +347,7 @@ async fn run_single_session(
     };
     trigger_echo(&facts);
 
-    let mut clock = HubClock(Instant::now() + HUB_SILENCE);
+    let mut clock = HubClock::inbound();
     let caps = svc.sample(Collector::capacities).await.context("capacity collection failed")?;
     let hello = InitialHello { facts: &facts, capacities: caps };
     clock.send(&mut ws, encode_rpc("hello", &hello, use_cbor)?).await?;
@@ -345,14 +373,8 @@ async fn run_single_session(
     let mut active_node_cfg: Option<inspect::NodeConfig> = None;
     let mut sticky = StickyEncoder::default();
     let mut report_scratch = Vec::with_capacity(512);
-    let mut runner = ProbeRunnerCtx {
-        tx: out_tx,
-        reply_method: "ping",
-        allow_private: svc.allow_private_ping,
-        use_cbor,
-        tls_cfg: route.tls_cfg.clone(),
-    };
-    let tls_cfg = &runner.tls_cfg;
+    let mut runner = ProbeRunnerCtx::new(out_tx, use_cbor, hub.allow_private_ping, route.tls_cfg.clone());
+    let tls_cfg = &route.tls_cfg;
 
     if let Err(err) = svc.sample(Collector::collect).await {
         eprintln!("initial metrics baseline collection failed: {err}");
@@ -427,7 +449,7 @@ async fn run_single_session(
                 }
             }
             _ = tokio::time::sleep(clock.remaining()) => {
-                break Err(anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs()));
+                break Err(HubClock::expired());
             }
             Some(_) = path_jobs.join_next() => {}
             Some(msg) = out_rx.recv() => {
@@ -442,17 +464,9 @@ async fn run_single_session(
                 std::process::exit(0);
             }
             frame = ws.next() => {
-                clock = HubClock(Instant::now() + HUB_SILENCE);
-                let rpc = match frame {
-                    Some(Ok(Message::Text(txt))) => serde_json::from_str::<InboundRpc>(&txt).ok(),
-                    Some(Ok(Message::Binary(bin))) => {
-                        cbor_wire::decode(&bin).ok().and_then(|v| serde_json::from_value::<InboundRpc>(v).ok())
-                    }
-                    Some(Ok(_)) => None,
-                    Some(Err(err)) => break Err(err.into()),
-                    None => break Ok(()),
-                };
-                let Some(rpc) = rpc else { continue };
+                clock = HubClock::inbound();
+                let Some(message) = frame.transpose()? else { return Ok(()) };
+                let Some(rpc) = inbound(message) else { continue };
                 match rpc.method.as_str() {
                     "tasks" | "ping.tasks" => {
                         if let Some(tasks) = decode_task_list(rpc.params) {
@@ -502,13 +516,11 @@ async fn run_single_session(
                             while path_jobs.try_join_next().is_some() {}
                             if path_jobs.is_empty() {
                                 let node = Arc::clone(node);
-                                let tx = runner.tx.clone();
+                                let replies = runner.replies.clone();
                                 path_jobs.spawn(async move {
                                     let result = node.measure(&cmd).await;
                                     let report = path_probe::Report { id: cmd.id, result };
-                                    if let Ok(msg) = encode_rpc("path_result", report, use_cbor) {
-                                        let _ = tx.send(msg).await;
-                                    }
+                                    replies.post("path_result", report).await;
                                 });
                             } else {
                                 let busy = path_probe::Report { id: cmd.id, result: path_probe::Measurement::busy() };
@@ -528,16 +540,14 @@ async fn run_single_session(
                         if let Ok(params) = serde_json::from_value::<ops::OpsExecParams>(rpc.params) {
                             if let Ok(permit) = Arc::clone(svc.ops_gate).try_acquire_owned() {
                                 let verifier = Arc::clone(svc.ops_verifier);
-                                let tx = runner.tx.clone();
+                                let replies = runner.replies.clone();
                                 let upg = route.clone();
                                 let restart = restart_tx.clone();
                                 tokio::spawn(async move {
                                     let (reply, needs_restart) =
                                         ops::handle_ops_exec_with_upgrade(&verifier, params, Some(&upg)).await;
                                     drop(permit);
-                                    if let Ok(msg) = encode_rpc("ops_result", &reply, use_cbor) {
-                                        let _ = tx.send(msg).await;
-                                    }
+                                    replies.post("ops_result", &reply).await;
                                     if needs_restart {
                                         let _ = restart.send(()).await;
                                     }
@@ -602,7 +612,7 @@ async fn probe_echo_once(hub: &Hub, host: &str, port: u16, v6: bool) -> Result<E
 
 pub async fn dial_hub(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
     let mut addrs = hub_endpoints(host, port, None).await?;
-    if prefer_v4 {
+    if prefer_v4 && addrs.len() > 1 {
         addrs.sort_by_key(|sa| !sa.is_ipv4());
     }
     connect_any(&addrs).await.context("connect")
@@ -666,6 +676,11 @@ pub fn sync_ping_workers(
 }
 
 impl ProbeRunnerCtx {
+    pub(crate) fn new(tx: mpsc::Sender<Message>, cbor: bool, allow_private: bool, tls_cfg: ClientTls) -> Self {
+        let replies = Replies { tx, cbor };
+        Self { replies, reply_method: "ping", allow_private, tls_cfg }
+    }
+
     fn launch(&self, task: PingTask) -> Worker {
         let job = Arc::new(task);
         let handle = tokio::spawn(self.clone().run(job.clone()));
@@ -673,26 +688,20 @@ impl ProbeRunnerCtx {
     }
 
     async fn run(self, job: Arc<PingTask>) {
-        let period = Duration::from_secs(job.interval.clamp(5, 3600));
-        let mut ticker = cadence(Duration::ZERO, period);
-        let mut warn_once = Some(&job.target);
+        let mut ticker = cadence(Duration::ZERO, job.period());
+        let mut warned = false;
         let mut schedule = job.schedule(self.allow_private, &self.tls_cfg);
-        while !self.tx.is_closed() {
+        while !self.replies.tx.is_closed() {
             ticker.tick().await;
-            match schedule.sample().await {
-                Some(result) => {
-                    if let Ok(frame) = encode_rpc(self.reply_method, &result, self.use_cbor) {
-                        if self.tx.send(frame).await.is_err() {
-                            break;
-                        }
-                    }
+            if let Some(result) = schedule.sample().await {
+                if !self.replies.post(self.reply_method, result).await {
+                    return;
                 }
-                None => {
-                    if let Some(target) = warn_once.take() {
-                        let ms = HANDSHAKE_DEADLINE.as_millis();
-                        eprintln!("{target}: DNS resolution exceeded {ms}ms; omitting sample");
-                    }
-                }
+            } else if !warned {
+                warned = true;
+                let target = schedule.target();
+                let ms = HANDSHAKE_DEADLINE.as_millis();
+                eprintln!("{target}: DNS resolution exceeded {ms}ms; omitting sample");
             }
         }
     }

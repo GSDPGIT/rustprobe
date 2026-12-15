@@ -2,8 +2,7 @@
 //! low-frequency NVMe S.M.A.R.T. collector (`#[cfg(target_os = "macos")]`).
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use super::refresh::{device_poll, run_cmd_bounded, DeviceFeed, GPU_CADENCE};
 use super::hw_parsers::{gpu_sample, parse_smartctl_json, MAX_GPUS};
@@ -70,42 +69,32 @@ fn cf_str(key: &CStr) -> Option<CFStringRef> {
     (!s.is_null()).then_some(s)
 }
 
+// The dictionary retains the value. Release only our temporary search key.
+fn property(dict: CFDictionaryRef, key: &CStr, expected: CFTypeID) -> Option<CFTypeRef> {
+    let name = cf_str(key)?;
+    let val = unsafe { CFDictionaryGetValue(dict, name) };
+    unsafe { CFRelease(name) };
+    (!val.is_null() && unsafe { CFGetTypeID(val) == expected }).then_some(val)
+}
+
 fn dict_get_string(dict: CFDictionaryRef, key: &CStr) -> Option<String> {
-    let k = cf_str(key)?;
-    let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
-    if val.is_null() || unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
-        return None;
-    }
+    let val = property(dict, key, unsafe { CFStringGetTypeID() })?;
     let mut buf = [0 as c_char; 128];
     let ok = unsafe { CFStringGetCString(val, buf.as_mut_ptr(), buf.len() as c_long, K_CF_STRING_ENCODING_UTF8) };
-    if ok == 0 {
-        return None;
-    }
+    (ok != 0).then_some(())?;
     let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
 
 fn dict_get_i64(dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
-    let k = cf_str(key)?;
-    let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
-    if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
-        return None;
-    }
+    let val = property(dict, key, unsafe { CFNumberGetTypeID() })?;
     let mut n: i64 = 0;
     let ok = unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&raw mut n).cast::<c_void>()) };
     (ok != 0).then_some(n)
 }
 
 fn dict_get_subdict(dict: CFDictionaryRef, key: &CStr) -> Option<CFDictionaryRef> {
-    let k = cf_str(key)?;
-    let val = unsafe { CFDictionaryGetValue(dict, k) };
-    unsafe { CFRelease(k) };
-    if val.is_null() || unsafe { CFGetTypeID(val) != CFDictionaryGetTypeID() } {
-        return None;
-    }
-    Some(val)
+    property(dict, key, unsafe { CFDictionaryGetTypeID() })
 }
 
 fn query_iokit_gpus() -> Vec<GpuInfo> {
@@ -119,12 +108,12 @@ fn query_iokit_gpus() -> Vec<GpuInfo> {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
-    loop {
+    let mut out: Vec<GpuInfo> = Vec::new();
+    let services = std::iter::from_fn(|| {
         let entry = unsafe { IOIteratorNext(iter) };
-        if entry == 0 {
-            break;
-        }
+        (entry != 0).then_some(entry)
+    });
+    for entry in services {
         if out.len() < MAX_GPUS {
             let mut props: CFDictionaryRef = std::ptr::null();
             let kr = unsafe { IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) };
@@ -173,25 +162,14 @@ fn extract_iokit_gpu(props: CFDictionaryRef) -> Option<GpuInfo> {
         .filter(|&c| (1..=150).contains(&c))
         .map(|c| round2_f64(c as f64));
 
-    Some(gpu_sample(name, util_raw as f64, mem_used, mem_total, (temp, None)))
+    Some(gpu_sample(name, util_raw as f64, (mem_used, mem_total), (temp, None)))
 }
 
 fn query_macos_smart() -> Vec<SmartInfo> {
     let candidates = ["/opt/homebrew/sbin/smartctl", "/usr/local/sbin/smartctl", "smartctl"];
-    for bin in candidates {
-        if bin.starts_with('/') && !Path::new(bin).exists() {
-            continue;
-        }
-        let Some(stdout) = run_cmd_bounded(bin, &["-j", "-a", "disk0"], SMARTCTL_TIMEOUT) else {
-            if bin.starts_with('/') {
-                break;
-            }
-            continue;
-        };
-        if let Some(info) = parse_smartctl_json("disk0", &stdout) {
-            return vec![info];
-        }
-        break;
-    }
-    Vec::new()
+    candidates.into_iter()
+        .find(|bin| !bin.starts_with('/') || Path::new(bin).exists())
+        .and_then(|bin| run_cmd_bounded(bin, &["-j", "-a", "disk0"], SMARTCTL_TIMEOUT))
+        .and_then(|out| parse_smartctl_json("disk0", &out))
+        .map_or_else(Vec::new, |disk| vec![disk])
 }

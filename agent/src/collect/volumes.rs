@@ -1,14 +1,13 @@
 //! Shared mount parsing and dataset accounting for disk and pool reports.
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VolumeStat {
-    pub total: u64,
-    pub used: u64,
-    pub avail: u64,
-    pub fsid: u64,
+    pub(super) total: u64,
+    pub(super) used: u64,
+    pub(super) avail: u64,
+    pub(super) fsid: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -22,6 +21,10 @@ impl VolumeStat {
             avail: raw.f_bavail.saturating_mul(unit),
             fsid: raw.f_fsid,
         })
+    }
+
+    pub(super) fn usage(self) -> (u64, u64) {
+        (self.total, self.used)
     }
 
     pub(super) fn dataset(self) -> (u64, u64) {
@@ -39,9 +42,7 @@ fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
     let c_mount = std::ffi::CString::new(mount).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &raw mut st) };
-    if rc != 0 {
-        return None;
-    }
+    (rc == 0).then_some(())?;
     #[allow(clippy::unnecessary_cast)]
     let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
     #[allow(clippy::unnecessary_cast)]
@@ -77,13 +78,13 @@ pub(crate) struct ZfsUsage<'a> {
 }
 
 pub(crate) struct Pool<'a> {
-    pub mount: Cow<'a, str>,
-    pub used: u64,
+    pub(super) mount: Cow<'a, str>,
+    pub(super) used: u64,
     available: u64,
 }
 
 impl Pool<'_> {
-    pub fn size(&self) -> u64 {
+    pub(super) fn size(&self) -> u64 {
         self.used.saturating_add(self.available)
     }
 }

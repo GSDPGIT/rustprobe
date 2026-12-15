@@ -1,10 +1,9 @@
 //! Compact bitmask-driven sticky report codec and JSON/CBOR RPC envelope writer.
 
 use anyhow::{Context, Result};
-use serde::Serialize;
-use crate::transport::Message;
+use crate::{cbor_wire, transport::{Message, Serialize}};
+use serde::ser::SerializeMap;
 
-use crate::cbor_wire;
 use crate::collect::{
     self, ContainerInfo, DiskMount, GpuInfo, PveInfo, RouteInfo, ServiceStatus,
     SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
@@ -17,16 +16,19 @@ pub(crate) struct RpcEnvelope<M, P> {
     pub params: P,
 }
 
-pub fn encode_rpc<T: Serialize>(method: &str, params: T, use_cbor: bool) -> Result<Message> {
+pub(crate) fn encode_rpc<T: Serialize>(method: &str, params: T, use_cbor: bool) -> Result<Message> {
     let frame = RpcEnvelope { method, params };
-    if use_cbor {
-        if let Ok(val) = serde_json::to_value(&frame) {
-            if let Ok(raw) = cbor_wire::encode(&val) {
-                return Ok(Message::Binary(raw.into()));
-            }
-        }
+    if let Some(bytes) = try_binary(&frame, use_cbor, |v| cbor_wire::encode(v).ok()) {
+        return Ok(Message::Binary(bytes.into()));
     }
     Ok(Message::Text(serde_json::to_string(&frame)?.into()))
+}
+
+// JSON is the fallback even when a peer advertises CBOR. Only create the
+// intermediate tree for a binary send; reports reuse their scratch buffer.
+fn try_binary<T>(frame: &impl Serialize, cbor: bool, encode: impl FnOnce(&serde_json::Value) -> Option<T>) -> Option<T> {
+    cbor.then_some(())?;
+    encode(&serde_json::to_value(frame).ok()?)
 }
 
 struct StickyBit<'a> {
@@ -46,12 +48,12 @@ impl StickyBit<'_> {
         if self.mask & bit == 0 {
             return Some(value);
         }
-        if *self.sent & bit != 0 && value == std::borrow::Borrow::<T>::borrow(slot) {
-            return None;
-        }
-        value.clone_into(slot);
-        *self.sent |= bit;
-        Some(value)
+        let changed = *self.sent & bit == 0 || value != std::borrow::Borrow::<T>::borrow(slot);
+        changed.then(|| {
+            value.clone_into(slot);
+            *self.sent |= bit;
+            value
+        })
     }
 
     fn copy<T: Copy + PartialEq>(&mut self, bit: u64, slot: &mut T, value: T) -> Option<T> {
@@ -142,7 +144,6 @@ macro_rules! define_sticky_codec {
 
         impl Serialize for Metrics {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use serde::ser::SerializeMap;
                 let mut map = serializer.serialize_map(None)?;
                 $(
                     if let Some(value) = snapshot_field!($kind, self.$field) {
@@ -158,10 +159,10 @@ macro_rules! define_sticky_codec {
             }
         }
 
-        fn bit_for_key(key: &str) -> u64 {
+        fn bit_for_key(key: &str) -> Option<u64> {
             match key {
-                $( stringify!($field) => 1u64 << $bit, )+
-                _ => 0,
+                $( stringify!($field) => Some(1u64 << $bit), )+
+                _ => None,
             }
         }
 
@@ -245,19 +246,18 @@ pub struct StickyEncoder {
 
 impl StickyEncoder {
     pub fn from_keys(keys: Vec<String>) -> Self {
-        let mask = keys.iter().fold(0u64, |acc, k| acc | bit_for_key(k));
+        let mask = keys.iter().filter_map(|key| bit_for_key(key)).fold(0, std::ops::BitOr::bitor);
         Self { mask, sent: 0, cache: StickyCache::default() }
     }
 
     pub fn encode_report(&mut self, m: &Metrics, scratch: &mut Vec<u8>, use_cbor: bool) -> Result<Message> {
         let frame = RpcEnvelope { method: "report", params: self.delta(m) };
-        if use_cbor {
-            if let Ok(val) = serde_json::to_value(&frame) {
-                scratch.clear();
-                if cbor_wire::encode_into(&val, scratch).is_ok() {
-                    return Ok(Message::Binary(scratch.clone().into()));
-                }
-            }
+        let encoded = try_binary(&frame, use_cbor, |value| {
+            scratch.clear();
+            cbor_wire::encode_into(value, scratch).ok()
+        });
+        if encoded.is_some() {
+            return Ok(Message::Binary(scratch.clone().into()));
         }
         scratch.clear();
         serde_json::to_writer(&mut *scratch, &frame)?;

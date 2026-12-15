@@ -19,29 +19,18 @@ struct DerTlv<'a> {
 }
 
 fn next_tlv(buf: &[u8]) -> Option<DerTlv<'_>> {
-    let (&tag, after_tag) = buf.split_first()?;
-    if tag & 0x1f == 0x1f {
-        return None;
-    }
-    let (&len_head, after_len_head) = after_tag.split_first()?;
-    let (body_len, payload) = if (len_head & 0x80) == 0 {
-        (usize::from(len_head), after_len_head)
-    } else {
-        let octets = usize::from(len_head & 0x7f);
-        if octets == 0 || octets > 4 || after_len_head.len() < octets {
-            return None;
+    let (&tag, input) = buf.split_first()?;
+    (tag & 0x1f != 0x1f).then_some(())?;
+    let (&head, bytes) = input.split_first()?;
+    let (length, payload) = match head {
+        0..=127 => (usize::from(head), bytes),
+        0x81..=0x84 => {
+            let (size, rest) = bytes.split_at_checked(usize::from(head & 0x7f))?;
+            (size.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b)), rest)
         }
-        let (len_bytes, rest) = after_len_head.split_at(octets);
-        let mut total = 0usize;
-        for &b in len_bytes {
-            total = (total << 8) | usize::from(b);
-        }
-        (total, rest)
+        _ => return None,
     };
-    if payload.len() < body_len {
-        return None;
-    }
-    let (body, tail) = payload.split_at(body_len);
+    let (body, tail) = payload.split_at_checked(length)?;
     Some(DerTlv { tag, body, tail })
 }
 
@@ -64,7 +53,7 @@ fn walk_tbs_fields(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((issuer.body, validity.body, subject.body))
 }
 
-pub fn peer_chain_complete(certs: &[CertificateDer<'_>]) -> bool {
+pub(super) fn peer_chain_complete(certs: &[CertificateDer<'_>]) -> bool {
     match certs {
         [] => false,
         [leaf] => cert_is_self_issued(leaf.as_ref()),
@@ -72,100 +61,65 @@ pub fn peer_chain_complete(certs: &[CertificateDer<'_>]) -> bool {
     }
 }
 
-pub fn cert_is_self_issued(der: &[u8]) -> bool {
+pub(super) fn cert_is_self_issued(der: &[u8]) -> bool {
     walk_tbs_fields(der).is_some_and(|(issuer, _, subject)| !issuer.is_empty() && issuer == subject)
 }
 
-pub fn cert_remaining_days(der: &[u8]) -> Option<i64> {
+pub(super) fn cert_remaining_days(der: &[u8]) -> Option<i64> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     cert_days_at(der, i64::try_from(secs).ok()?)
 }
 
-pub fn cert_days_at(der: &[u8], now_unix: i64) -> Option<i64> {
+pub(super) fn cert_days_at(der: &[u8], now_unix: i64) -> Option<i64> {
     let expiry = cert_not_after_unix(der)?;
     Some(expiry.saturating_sub(now_unix).div_euclid(SECS_PER_DAY))
 }
 
-pub fn cert_not_after_unix(der: &[u8]) -> Option<i64> {
+pub(super) fn cert_not_after_unix(der: &[u8]) -> Option<i64> {
     let (_, validity, _) = walk_tbs_fields(der)?;
     let not_before = next_tlv(validity)?;
-    if not_before.tag != TAG_UTC_TIME && not_before.tag != TAG_GEN_TIME {
-        return None;
-    }
+    matches!(not_before.tag, TAG_UTC_TIME | TAG_GEN_TIME).then_some(())?;
     let not_after = next_tlv(not_before.tail)?;
     parse_asn1_utc(not_after.tag, not_after.body)
 }
 
 pub(super) fn parse_asn1_utc(tag: u8, raw: &[u8]) -> Option<i64> {
-    let no_z = raw.strip_suffix(b"Z")?;
-    let whole = match no_z.iter().position(|&b| b == b'.') {
-        Some(dot) if tag == TAG_GEN_TIME => no_z.get(..dot)?,
-        Some(_) => return None,
-        None => no_z,
-    };
-
-    let two_digits = |slice: &[u8]| -> Option<u32> {
-        let [hi, lo] = <[u8; 2]>::try_from(slice).ok()?;
-        if !hi.is_ascii_digit() || !lo.is_ascii_digit() {
-            return None;
-        }
-        Some(u32::from(hi - b'0') * 10 + u32::from(lo - b'0'))
-    };
-
-    let (year, rem) = match tag {
-        TAG_UTC_TIME => {
-            let yy = i64::from(two_digits(whole.get(0..2)?)?);
-            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, whole.get(2..)?)
-        }
-        TAG_GEN_TIME => {
-            let century = i64::from(two_digits(whole.get(0..2)?)?);
-            let yy = i64::from(two_digits(whole.get(2..4)?)?);
-            (century * 100 + yy, whole.get(4..)?)
-        }
+    let value = raw.strip_suffix(b"Z")?;
+    let (year_bytes, fields) = match tag {
+        TAG_UTC_TIME => value.split_at_checked(2)?,
+        TAG_GEN_TIME => value.split(|&c| c == b'.').next()?.split_at_checked(4)?,
         _ => return None,
     };
+    let decimal = |digits: &[u8]| digits.iter().try_fold(0i64, |n, &d| {
+        d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
+    });
+    let year = match (tag, decimal(year_bytes)?) {
+        (TAG_UTC_TIME, n @ 0..=49) => 2000 + n,
+        (TAG_UTC_TIME, n) => 1900 + n,
+        (_, n) => n,
+    };
+    matches!(fields.len(), 8 | 10).then_some(())?;
+    let mut pairs = fields.chunks_exact(2);
+    let month = usize::try_from(decimal(pairs.next()?)?).ok()?;
+    let day = decimal(pairs.next()?)?;
+    let hours = decimal(pairs.next()?)?;
+    let minutes = decimal(pairs.next()?)?;
+    let seconds = decimal(pairs.next().unwrap_or(b"00"))?;
+    (hours < 24 && minutes < 60 && seconds <= 60).then_some(())?;
 
-    if rem.len() != 8 && rem.len() != 10 {
-        return None;
+    // Cumulative month ends also validate day-of-month. ASN.1 years
+    // are bounded to four digits; Euclidean division handles year 0000.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let mut ends = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+    if leap {
+        for offset in &mut ends[2..] {
+            *offset += 1;
+        }
     }
-    let month = two_digits(rem.get(0..2)?)?;
-    let day = two_digits(rem.get(2..4)?)?;
-    let hour = two_digits(rem.get(4..6)?)?;
-    let minute = two_digits(rem.get(6..8)?)?;
-    let second = if rem.len() == 10 { two_digits(rem.get(8..10)?)? } else { 0 };
-
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > month_days(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-
-    let epoch_days = civil_to_epoch_days(year, month, day);
-    let day_secs = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
-    epoch_days.checked_mul(SECS_PER_DAY)?.checked_add(day_secs)
-}
-
-fn month_days(year: i64, month: u32) -> u32 {
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if leap { 29 } else { 28 },
-        _ => 0,
-    }
-}
-
-fn civil_to_epoch_days(year: i64, month: u32, day: u32) -> i64 {
-    let adj_year = year - i64::from(month <= 2);
-    let era = adj_year.div_euclid(400);
-    let yoe = (adj_year - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    let start = *ends.get(month.checked_sub(1)?)?;
+    (1..=ends.get(month)? - start).contains(&day).then_some(())?;
+    let prior = year - 1;
+    let days = prior * 365 + prior.div_euclid(4) - prior.div_euclid(100) + prior.div_euclid(400);
+    // 719162 days elapsed between 0001-01-01 and 1970-01-01.
+    Some((days - 719_162 + start + day - 1) * SECS_PER_DAY + hours * 3600 + minutes * 60 + seconds)
 }

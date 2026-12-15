@@ -53,72 +53,79 @@ pub struct UpgradeContext {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OpsExecParams {
-    pub payload_b64: String,
-    pub sig_b64: String,
+    payload_b64: String,
+    sig_b64: String,
     #[serde(default)]
-    pub pubkey_b64: String,
+    pubkey_b64: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct OpsPayload {
-    pub v: u8,
-    pub req_id: String,
-    pub node: String,
-    pub deployment: String,
-    pub action: String,
+struct OpsPayload {
+    v: u8,
+    req_id: String,
+    node: String,
+    deployment: String,
+    action: String,
     #[serde(default)]
-    pub target: String,
-    pub exp: i64,
+    target: String,
+    exp: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct OpsProcess {
-    pub pid: u32,
-    pub name: String,
-    pub cpu: f64,
-    pub mem: u64,
+struct OpsProcess {
+    pid: u32,
+    name: String,
+    cpu: f64,
+    mem: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct OpsPort {
-    pub proto: String,
-    pub local: String,
-    pub pid: u32,
-    pub name: String,
+struct OpsPort {
+    proto: String,
+    local: String,
+    pid: u32,
+    name: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct OpsData {
+struct OpsData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub processes: Vec<OpsProcess>,
+    processes: Vec<OpsProcess>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ports: Vec<OpsPort>,
+    ports: Vec<OpsPort>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub message: String,
+    message: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OpsResult {
-    pub req_id: String,
-    pub ok: bool,
-    pub error: String,
-    pub status: String,
+    req_id: String,
+    ok: bool,
+    error: String,
+    status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Box<OpsData>>,
+    data: Option<Box<OpsData>>,
 }
 
 impl OpsResult {
-    pub fn err(req_id: impl Into<String>, msg: impl Into<String>) -> Self {
-        Self { req_id: req_id.into(), ok: false, error: msg.into(), status: "rejected".into(), data: None }
+    fn outcome(req_id: impl Into<String>, status: &str, error: String, data: Option<OpsData>) -> Self {
+        Self { req_id: req_id.into(), ok: data.is_some(), error, status: status.into(), data: data.map(Box::new) }
     }
 
-    pub fn ok(req_id: impl Into<String>, data: OpsData) -> Self {
-        Self {
-            req_id: req_id.into(),
-            ok: true,
-            error: String::new(),
-            status: "finished".into(),
-            data: Some(Box::new(data)),
+    fn err(req_id: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self::outcome(req_id, "rejected", msg.into(), None)
+    }
+
+    fn unknown(req_id: &str, reason: &str) -> Self {
+        Self::outcome(req_id, "unknown", reason.into(), None)
+    }
+
+    // A failed command is a finished operation, not a rejected request.
+    fn completed(id: &str, run: Result<(OpsData, bool), RestartFailure>) -> (Self, bool) {
+        match run {
+            Ok((data, restart)) => (Self::outcome(id, "finished", String::new(), Some(data)), restart),
+            Err(RestartFailure::Failed(msg)) => (Self::outcome(id, "finished", msg, None), false),
+            Err(RestartFailure::Unknown(msg)) => (Self::unknown(id, &msg), false),
         }
     }
 }
@@ -155,10 +162,10 @@ fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(url).or_else(|_| B64_STD.decode(encoded)).ok()
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct OpsIdentity {
-    pub node: String,
-    pub deployment: String,
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct OpsIdentity {
+    node: String,
+    deployment: String,
 }
 
 fn audience(label: &[u8], value: &str) -> String {
@@ -179,16 +186,40 @@ impl OpsIdentity {
     }
 }
 
-fn private_writer() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+// All local state files use the same creation and directory durability policy.
+#[cfg(unix)]
+mod state_io {
+    use super::{fs, OpenOptions, Path};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    pub(super) fn private_writer() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options.write(true).mode(0o600);
+        options
     }
-    options
+
+    pub(super) fn sync_parent(path: &Path) -> std::io::Result<()> {
+        let parent = path.parent().ok_or(std::io::Error::other("invalid state directory"))?;
+        fs::File::open(parent)?.sync_all()
+    }
 }
+
+#[cfg(not(unix))]
+mod state_io {
+    use super::{OpenOptions, Path};
+
+    pub(super) fn private_writer() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        options
+    }
+
+    pub(super) fn sync_parent(_: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+use state_io::{private_writer, sync_parent};
 
 pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
     anyhow::ensure!(
@@ -206,8 +237,7 @@ pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
                 Ok(mut file) => {
                     file.write_all(id.as_bytes())?;
                     file.sync_all()?;
-                    #[cfg(unix)]
-                    fs::File::open(dir)?.sync_all()?;
+                    sync_parent(&id_path)?;
                     id
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::read_to_string(&id_path)?,
@@ -260,7 +290,7 @@ impl OpsVerifier {
             && self.state_dir.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir())
     }
 
-    pub fn verify(&self, params: &OpsExecParams, now_unix: i64) -> Result<OpsPayload, OpsResult> {
+    fn verify(&self, params: &OpsExecParams, now_unix: i64) -> Result<OpsPayload, OpsResult> {
         if params.payload_b64.len() > 4096 {
             return Err(OpsResult::err("", "Signed operation is too large"));
         }
@@ -326,13 +356,15 @@ impl OpsVerifier {
     }
 }
 
+pub(crate) fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<T> {
+    serde_json::from_reader(fs::File::open(path)?).map_err(std::io::Error::other)
+}
+
 fn read_journal(path: &Path) -> std::io::Result<BTreeMap<String, JournalEntry>> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => return Err(err),
-    };
-    serde_json::from_reader(file).map_err(std::io::Error::other)
+    match read_state(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        loaded => loaded,
+    }
 }
 
 pub(crate) fn write_state(path: &Path, state: &impl Serialize) -> std::io::Result<()> {
@@ -350,20 +382,12 @@ pub(crate) fn write_state(path: &Path, state: &impl Serialize) -> std::io::Resul
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        fs::File::open(path.parent().ok_or(std::io::Error::other("invalid state directory"))?)?.sync_all()?;
-        Ok(())
+        sync_parent(path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
-}
-
-fn unknown(req_id: &str, reason: &str) -> OpsResult {
-    let mut response = OpsResult::err(req_id, reason);
-    response.status = "unknown".into();
-    response
 }
 
 fn unix_now() -> i64 {
@@ -428,13 +452,13 @@ pub fn sign_operation(key: &Path, identity_path: &Path, action: &str, target: &s
 
 pub fn busy_result(params: &OpsExecParams) -> OpsResult {
     if params.payload_b64.len() > 4096 {
-        return unknown("", "Another operation is running");
+        return OpsResult::unknown("", "Another operation is running");
     }
     let req_id = decode_b64_flexible(&params.payload_b64)
         .and_then(|data| serde_json::from_slice::<OpsPayload>(&data).ok())
         .map(|payload| payload.req_id)
         .unwrap_or_default();
-    unknown(&req_id, "Another operation is running. Retry the same signed request")
+    OpsResult::unknown(&req_id, "Another operation is running. Retry the same signed request")
 }
 
 struct JournalLockGuard(fs::File);
@@ -445,11 +469,6 @@ impl Drop for JournalLockGuard {
         // immediately even if another thread concurrently forked a child before exec.
         let _ = self.0.unlock();
     }
-}
-
-#[cfg(test)]
-pub async fn handle_ops_exec(verifier: &OpsVerifier, params: OpsExecParams) -> OpsResult {
-    handle_ops_exec_with_upgrade(verifier, params, None).await.0
 }
 
 pub async fn handle_ops_exec_with_upgrade(
@@ -485,7 +504,7 @@ async fn record_operation(
         .open(dir.join("ops-journal.lock"))
         .map_err(|e| OpsResult::err(id, format!("cannot open operation lock: {e}")))?;
     lock.try_lock()
-        .map_err(|_| unknown(id, "Another operation is updating the journal. Retry the same request"))?;
+        .map_err(|_| OpsResult::unknown(id, "Another operation is updating the journal. Retry the same request"))?;
     let _lock_guard = JournalLockGuard(lock);
     let journal_path = dir.join("ops-journal.json");
     let mut journal = read_journal(&journal_path)
@@ -498,7 +517,7 @@ async fn record_operation(
         return Err(entry
             .result
             .clone()
-            .unwrap_or_else(|| unknown(id, "Operation was recorded, outcome is unknown")));
+            .unwrap_or_else(|| OpsResult::unknown(id, "Operation was recorded, outcome is unknown")));
     }
     if payload.exp < now_unix.saturating_sub(MAX_CLOCK_SKEW_SECS) {
         return Err(reject("Signed operation expired"));
@@ -514,19 +533,12 @@ async fn record_operation(
 
     let saved = &journal[&req_id].payload;
     let outcome = execute_ops(&saved.action, &saved.target, &verifier.restart_allowlist, upgrade_ctx).await;
-    let (mut result, should_restart) = match outcome {
-        Ok((data, restart)) => (OpsResult::ok(&req_id, data), restart),
-        Err(RestartFailure::Failed(msg)) => (OpsResult::err(&req_id, msg), false),
-        Err(RestartFailure::Unknown(msg)) => (unknown(&req_id, &msg), false),
-    };
-    if result.status == "rejected" {
-        result.status = "finished".into();
-    }
+    let (result, should_restart) = OpsResult::completed(&req_id, outcome);
     if let Some(entry) = journal.get_mut(&req_id) {
         entry.result = Some(result.clone());
     }
     write_state(&journal_path, &journal).map_err(|_| {
-        unknown(&req_id, "Operation result could not be saved. Check the node state before retrying")
+        OpsResult::unknown(&req_id, "Operation result could not be saved. Check the node state before retrying")
     })?;
     Ok((result, should_restart))
 }
@@ -1178,6 +1190,10 @@ async fn restart_container_socket(name: &str) -> Result<String, RestartFailure> 
 mod tests {
     use super::*;
 
+    async fn handle_ops_exec(verifier: &OpsVerifier, params: OpsExecParams) -> OpsResult {
+        handle_ops_exec_with_upgrade(verifier, params, None).await.0
+    }
+
     #[tokio::test]
     async fn a_recorded_request_can_be_retried_after_agent_restart() {
         let rng = SystemRandom::new();
@@ -1312,37 +1328,18 @@ mod tests {
         let bin_sig = kp.sign(binary);
         let man_sig = kp.sign(manifest.as_bytes());
 
-        let (ver, semver) = verify_signed_release(
-            &pub_bytes,
-            binary,
-            bin_sig.as_ref(),
-            manifest.as_bytes(),
-            man_sig.as_ref(),
-            asset,
-        )
-        .unwrap();
+        let verify = |bytes: &[u8], name: &str| {
+            verify_signed_release(&pub_bytes, bytes, bin_sig.as_ref(), manifest.as_bytes(), man_sig.as_ref(), name)
+        };
+        let (ver, semver) = verify(binary, asset).unwrap();
         assert_eq!(ver, "9.9.9");
         assert_eq!(semver, (9, 9, 9));
-
-        // Wrong asset name or tampered binary fails verification.
-        assert!(verify_signed_release(
-            &pub_bytes,
-            binary,
-            bin_sig.as_ref(),
-            manifest.as_bytes(),
-            man_sig.as_ref(),
-            "rustprobe-agent-aarch64-unknown-linux-musl",
-        )
-        .is_err());
-        assert!(verify_signed_release(
-            &pub_bytes,
-            b"tampered",
-            bin_sig.as_ref(),
-            manifest.as_bytes(),
-            man_sig.as_ref(),
-            asset,
-        )
-        .is_err());
+        for (bytes, name) in [
+            (&binary[..], "rustprobe-agent-aarch64-unknown-linux-musl"),
+            (b"tampered", asset),
+        ] {
+            assert!(verify(bytes, name).is_err(), "unexpected match: {name}");
+        }
         assert_eq!(parse_semver("v5.7.0"), Some((5, 7, 0)));
         assert_eq!(parse_semver("invalid"), None);
     }

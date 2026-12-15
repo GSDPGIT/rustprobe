@@ -1,12 +1,12 @@
 //! Unprivileged ICMP Echo probing (Linux `SOCK_DGRAM` ICMP + cross-OS `ping` CLI fallback).
 
-use std::net::IpAddr;
+use crate::transport::{Duration, IpAddr};
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
 use std::process::Stdio;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use super::Instant;
 
 use tokio::process::Command;
 
@@ -27,36 +27,27 @@ const RTT_LABEL_PREFIXES: &[&str] = &["time", "temps", "zeit", "时间", "時間
 
 pub fn extract_icmp_host(target: &str) -> Option<&str> {
     let s = target.trim();
-    if s.is_empty()
-        || s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@')
-    {
-        return None;
-    }
+    let invalid = |b: u8| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@';
+    (!s.is_empty() && !s.bytes().any(invalid)).then_some(())?;
     let without_scheme = s.split_once("://").map_or(s, |(_, tail)| tail);
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if authority.is_empty() {
-        return None;
-    }
+    (!authority.is_empty()).then_some(())?;
     if authority.parse::<IpAddr>().is_ok() {
         return Some(authority);
     }
     if let Some(inner) = authority.strip_prefix('[') {
         let (addr, tail) = inner.split_once(']')?;
-        if addr.is_empty() {
-            return None;
-        }
+        (!addr.is_empty()).then_some(())?;
         if !tail.is_empty() {
             let port_txt = tail.strip_prefix(':')?;
             port_txt.parse::<u16>().ok().filter(|&p| p > 0)?;
         }
         return Some(addr);
     }
-    if let Some((host, port_txt)) = authority.rsplit_once(':') {
-        if !host.is_empty() && !host.contains(':') && port_txt.parse::<u16>().is_ok() {
-            return Some(host);
-        }
+    match authority.split_once(':') {
+        Some((host, port)) => (!host.is_empty() && port.parse::<u16>().is_ok()).then_some(host),
+        None => Some(authority),
     }
-    (!authority.contains(':')).then_some(authority)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -140,13 +131,7 @@ pub fn parse_ping_output(stdout: &str) -> Option<i32> {
 fn parse_leading_ms(raw: &str) -> Option<(i32, bool)> {
     let trimmed = raw.trim_start();
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-    if digits == 0 {
-        return None;
-    }
-    let val = trimmed[..digits].parse::<f64>().ok()?;
-    if !val.is_finite() || val < 0.0 {
-        return None;
-    }
+    let val = trimmed[..digits].parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
     let has_unit = trimmed[digits..].trim_start().starts_with("ms");
     Some(((val.round() as i64).min(i64::from(i32::MAX)) as i32, has_unit))
 }

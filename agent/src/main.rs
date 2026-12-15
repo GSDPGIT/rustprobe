@@ -82,17 +82,17 @@ fn serve(cfg: cli::AgentConfig, stop_rx: watch::Receiver<bool>) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-async fn loopback() -> (tokio::net::TcpListener, std::net::SocketAddr) {
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let address = socket.local_addr().unwrap();
-    (socket, address)
-}
+use tests::loopback;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::loopback;
+    pub(crate) async fn loopback() -> (tokio::net::TcpListener, SocketAddr) {
+        let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
+    }
+
     use std::{
         net::SocketAddr, pin::Pin, task::{Context as TaskCtx, Poll}, time::Duration,
     };
@@ -137,38 +137,52 @@ mod tests {
     #[test]
     fn backoff_glimpse_url_and_env_parsing() {
         let mut secs = 0;
-        let seq: Vec<u64> = (0..8).map(|_| { secs = next_backoff_secs(secs, Duration::ZERO); secs }).collect();
-        assert_eq!(seq, [1, 2, 4, 8, 16, 32, 60, 60]);
-        assert_eq!(next_backoff_secs(60, Duration::from_secs(3600)), 1);
-        assert_eq!(next_backoff_secs(4, Duration::from_secs(29)), 8);
-
-        assert_eq!(secondary_echo_is_v6(false, "10.0.0.5", "fd00::5"), Some(true));
-        assert_eq!(secondary_echo_is_v6(false, "10.0.0.5", ""), None);
-        assert_eq!(secondary_echo_is_v6(true, "10.0.0.5", "2606:4700:4700::1111"), Some(false));
-        assert_eq!(secondary_echo_is_v6(true, "1.1.1.1", "2001:db8::5"), None);
+        for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+            secs = next_backoff_secs(secs, Duration::ZERO);
+            assert_eq!(secs, expected);
+        }
+        for (wait, up, next) in [(60, 3600, 1), (4, 29, 8), (4, 30, 1)] {
+            assert_eq!(next_backoff_secs(wait, Duration::from_secs(up)), next);
+        }
+        for (primary, v4, v6, expected) in [
+            (false, "10.0.0.5", "fd00::5", Some(true)),
+            (false, "10.0.0.5", "", None),
+            (true, "10.0.0.5", "2606:4700:4700::1111", Some(false)),
+            (true, "1.1.1.1", "2001:db8::5", None),
+        ] {
+            assert_eq!(secondary_echo_is_v6(primary, v4, v6), expected);
+        }
 
         let url = build_ws_url("https://hub.example.com/", false).unwrap();
         assert_eq!(url, "wss://hub.example.com/api/agent/ws");
         assert_eq!(derive_echo_url(&url).unwrap(), "wss://hub.example.com/api/agent/echo");
         assert!(derive_echo_url("wss://hub.example.com/other").is_err());
 
-        assert_eq!(build_ws_url("http://127.0.0.1:28080", false).unwrap(), "ws://127.0.0.1:28080/api/agent/ws");
-        assert_eq!(build_ws_url("http://[::1]:28080", false).unwrap(), "ws://[::1]:28080/api/agent/ws");
-        assert_eq!(build_ws_url("http://localhost:28080", false).unwrap(), "ws://localhost:28080/api/agent/ws");
-        assert!(build_ws_url("http://hub.example.com", false).is_err());
-        assert!(build_ws_url("http://127.attacker.example/", false).is_err());
-        assert!(build_ws_url("http://[::ffff:127.0.0.1]:28080", false).is_err());
-        assert!(build_ws_url("https://hub.example.com@evil.example.com/", false).is_err());
-        assert_eq!(build_ws_url("203.0.113.10:28080", true).unwrap(), "ws://203.0.113.10:28080/api/agent/ws");
+        for host in ["127.0.0.1", "[::1]", "localhost"] {
+            let base = format!("{host}:28080");
+            let parsed = build_ws_url(&format!("http://{base}"), false).unwrap();
+            assert_eq!(parsed, format!("ws://{base}/api/agent/ws"));
+        }
+        for remote in [
+            "http://hub.example.com",
+            "http://127.attacker.example/",
+            "http://[::ffff:127.0.0.1]:28080",
+            "https://hub.example.com@evil.example.com/",
+        ] {
+            assert!(build_ws_url(remote, false).is_err(), "{remote}");
+        }
+        let allowed = build_ws_url("203.0.113.10:28080", true).unwrap();
+        assert_eq!(allowed, "ws://203.0.113.10:28080/api/agent/ws");
 
         let auth = build_auth_request(&url, "s3cret").unwrap();
         assert_eq!(auth.headers()["authorization"], "Bearer s3cret");
         assert!(!auth.uri().to_string().contains("s3cret"));
 
         let env = parse_env_file("# c\nRUSTPROBE_SERVER = https://a.test\nRUSTPROBE_TOKEN=\"tk\"\nRUSTPROBE_IFACE='eth0'\nRUSTPROBE_ALLOW_PRIVATE_PING=1\n");
-        assert_eq!(env.get("RUSTPROBE_SERVER").map(String::as_str), Some("https://a.test"));
-        assert_eq!(env.get("RUSTPROBE_TOKEN").map(String::as_str), Some("tk"));
-        assert_eq!(env.get("RUSTPROBE_IFACE").map(String::as_str), Some("eth0"));
+        for (key, expected) in [("SERVER", "https://a.test"), ("TOKEN", "tk"), ("IFACE", "eth0")] {
+            let name = format!("RUSTPROBE_{key}");
+            assert_eq!(env.get(&name).map(String::as_str), Some(expected));
+        }
         assert!(parse_truthy(env.get("RUSTPROBE_ALLOW_PRIVATE_PING").unwrap()));
         assert!(cbor_flag_enabled(None) && cbor_flag_enabled(Some("true")) && !cbor_flag_enabled(Some("OFF")));
     }
@@ -177,10 +191,12 @@ mod tests {
     async fn tcp_ping_dial_and_fallback_behavior() {
         let (srv, addr) = loopback().await;
         tokio::spawn(async move { while srv.accept().await.is_ok() {} });
-        assert!(tcp_ping(&addr.to_string(), true).await.unwrap() >= 0);
-        assert_eq!(tcp_ping("127.0.0.1:1", true).await, Some(-1));
+        let closed = SocketAddr::from(([127, 0, 0, 1], 1));
+        for (endpoint, reachable) in [(addr, true), (closed, false)] {
+            let elapsed = tcp_ping(&endpoint.to_string(), true).await.unwrap();
+            assert!(if reachable { elapsed >= 0 } else { elapsed == -1 });
+        }
 
-        let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
         assert!(handshake([closed, addr].into_iter()).await >= 0);
         assert_eq!(handshake([closed, closed, closed, addr].into_iter()).await, -1);
 
@@ -209,13 +225,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn zero_interval_worker_ticks_at_floor_and_stops_on_removal() {
         let (tx, mut rx) = mpsc::channel(4);
-        let ctx = ProbeRunnerCtx {
-            tx, reply_method: "ping", allow_private: false, use_cbor: false, tls_cfg: shared_tls_config(),
-        };
+        let ctx = ProbeRunnerCtx::new(tx, false, false, shared_tls_config());
         // A filtered literal produces a result without DNS or a network connection.
         let task = PingTask::fixture(1, "127.0.0.1:1", 0);
         let mut workers = std::collections::HashMap::new();
-        let conflict = PingTask { interval: 60, ..task.clone() };
+        let conflict = task.clone().with_interval(60);
         sync_ping_workers(&mut workers, vec![task.clone(), conflict], &ctx);
         let original = workers[&1].handle.abort_handle();
         let timeout = Duration::from_secs(6);
@@ -226,13 +240,13 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(5));
         assert!(!original.is_finished());
 
-        let changed = PingTask { interval: 60, ..task };
+        let changed = task.with_interval(60);
         sync_ping_workers(&mut workers, vec![changed.clone()], &ctx);
         next().await.unwrap();
         assert!(original.is_finished());
         let updated = workers[&1].handle.abort_handle();
         assert!(!updated.is_finished());
-        let conflict = PingTask { interval: 9, ..changed.clone() };
+        let conflict = changed.clone().with_interval(9);
         sync_ping_workers(&mut workers, vec![conflict, changed.clone()], &ctx);
         assert_eq!(workers[&1].handle.id(), updated.id());
         updated.abort();
@@ -259,43 +273,47 @@ mod tests {
             (l, q, a)
         };
         #[cfg(not(target_os = "linux"))]
-        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let dead = SocketAddr::from(([127, 0, 0, 1], 1));
 
         let (_live_srv, live) = loopback().await;
-        let t0 = Instant::now();
-        let stream = connect_any(&[dead, live]).await.unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), live);
         #[cfg(target_os = "linux")]
-        assert_eq!(t0.elapsed(), super::session::DIAL_FALLBACK);
-        #[cfg(not(target_os = "linux"))]
-        let _ = t0;
+        let start = Instant::now();
+        let peer = connect_any(&[dead, live]).await.unwrap().peer_addr().unwrap();
+        assert_eq!(peer, live);
+        #[cfg(target_os = "linux")]
+        assert_eq!(start.elapsed(), super::session::DIAL_FALLBACK);
 
         let mark = Instant::now();
         let frame = encode_rpc("hello", serde_json::json!({}), true).unwrap();
         assert!(HubClock(mark + HUB_SILENCE).send(&mut StalledSink, frame).await.is_err());
         assert_eq!(mark.elapsed(), HUB_SILENCE);
-        assert!(HANDSHAKE_DEADLINE < Duration::from_secs(1));
-        assert!(HUB_SILENCE > Duration::from_secs(60) && HUB_SILENCE < Duration::from_secs(120));
+        for (budget, upper) in [(HANDSHAKE_DEADLINE, 1), (HUB_SILENCE, 120)] {
+            assert!(budget < Duration::from_secs(upper));
+        }
+        assert!(HUB_SILENCE > Duration::from_secs(60));
         assert_eq!(format_error_chain(&anyhow!("reset").context("write")), "write: reset");
     }
 
     #[test]
     fn sticky_codec_task_envelopes_and_tls_store() {
-        let target = format!("https://{}:65535/health", "a".repeat(253));
-        let tasks: Vec<_> = (0..MAX_PING_TASKS as i64)
-            .map(|i| serde_json::json!({"id": i64::MAX - i, "target": target, "interval": 3600, "kind": "icmp"}))
-            .collect();
+        let longest = format!("https://{}:65535/health", "a".repeat(253));
+        let tasks = (0..MAX_PING_TASKS).map(|i| {
+            serde_json::json!({"id": i64::MAX - i as i64, "target": longest, "interval": 3600, "kind": "icmp"})
+        }).collect::<Vec<_>>();
         let wrapped = serde_json::json!({"tasks": tasks});
         let txt = encode_rpc("tasks", &wrapped, false).unwrap();
         let bin = encode_rpc("tasks", &wrapped, true).unwrap();
         assert!(txt.len() <= MAX_MESSAGE && bin.len() < txt.len());
-        assert_eq!(decode_task_list(wrapped).unwrap().len(), MAX_PING_TASKS);
-        assert_eq!(decode_task_list(serde_json::json!(tasks)).unwrap().len(), MAX_PING_TASKS);
+        for request in [wrapped, serde_json::json!(tasks)] {
+            let jobs = decode_task_list(request).unwrap();
+            assert_eq!(jobs.len(), MAX_PING_TASKS);
+            assert_eq!(jobs[0].id, i64::MAX);
+        }
 
         let rt = super::agent_runtime().unwrap();
         let _guard = rt.enter();
-        let (tx, _rx) = mpsc::channel(8);
-        let ctx = ProbeRunnerCtx { tx, reply_method: "ping", allow_private: false, use_cbor: true, tls_cfg: shared_tls_config() };
+        let (sender, _rx) = mpsc::channel(8);
+        let mut ctx = ProbeRunnerCtx::new(sender, true, false, shared_tls_config());
         let mk = |id, target: &str| PingTask::fixture(id, target, 60);
         let mut workers = std::collections::HashMap::new();
         sync_ping_workers(&mut workers, vec![mk(1, "a:1"), mk(2, "b:2")], &ctx);
@@ -307,8 +325,8 @@ mod tests {
         sync_ping_workers(&mut workers, (0..200).map(|i| mk(i, "f:6")).collect(), &ctx);
         assert_eq!(workers.len(), MAX_PING_TASKS);
         let previous = workers[&1].handle.id();
-        let renamed = ProbeRunnerCtx { reply_method: "ping.result", ..ctx };
-        sync_ping_workers(&mut workers, vec![mk(1, "f:6")], &renamed);
+        ctx.reply_method = "ping.result";
+        sync_ping_workers(&mut workers, vec![mk(1, "f:6")], &ctx);
         assert_eq!(workers.len(), 1);
         assert_ne!(workers[&1].handle.id(), previous);
 
@@ -336,9 +354,10 @@ mod tests {
             assert_eq!(v["method"], "report");
             v["params"].take()
         };
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::new();
         let mut plain = StickyEncoder::default();
-        assert_eq!(decode(plain.encode_report(&sample, &mut buf, false).unwrap()), decode(plain.encode_report(&sample, &mut buf, true).unwrap()));
+        let [text, binary] = [false, true].map(|cbor| decode(plain.encode_report(&sample, &mut buf, cbor).unwrap()));
+        assert_eq!(text, binary);
 
         let full = serde_json::to_value(&sample).unwrap();
         for key in ["boot_id", "iface", "mem_total", "swap_total", "disk_total", "smart"] {

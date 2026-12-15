@@ -12,23 +12,23 @@ use std::time::Instant;
 pub use http::parse_http_status;
 pub use icmp::icmp_ping;
 
-pub const MAX_PING_TASKS: usize = 64;
-pub const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(900);
-pub const MAX_PING_ADDRS: usize = 3;
+pub(crate) const MAX_PING_TASKS: usize = 64;
+pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(900);
+const MAX_PING_ADDRS: usize = 3;
 
 fn default_probe_kind() -> String {
     "tcp".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PingTask {
-    pub id: i64,
-    pub target: String,
-    pub interval: u64,
+pub(crate) struct PingTask {
+    pub(crate) id: i64,
+    target: String,
+    interval: u64,
     #[serde(default = "default_probe_kind")]
-    pub kind: String,
+    kind: String,
     #[serde(flatten)]
-    pub http: http::Expectations,
+    http: http::Expectations,
 }
 
 #[cfg(test)]
@@ -47,6 +47,11 @@ Fk9sS1L7C1aB+7gCp6LaXlvduDcPi+u+tdA=
 
 #[cfg(test)]
 impl PingTask {
+    pub(crate) fn with_interval(mut self, seconds: u64) -> Self {
+        self.interval = seconds;
+        self
+    }
+
     pub(crate) fn fixture(id: i64, target: impl Into<String>, interval: u64) -> Self {
         Self {
             id,
@@ -75,14 +80,16 @@ enum Check<'a> {
 }
 
 impl PingTask {
+    pub(crate) fn period(&self) -> Duration {
+        Duration::from_secs(self.interval.clamp(5, 3600))
+    }
+
     pub fn schedule<'a>(&'a self, private: bool, tls: &'a ClientTls) -> Schedule<'a> {
-        let kind = &self.kind;
-        let check = if kind.eq_ignore_ascii_case("icmp") {
-            Check::Icmp
-        } else if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https") {
-            Check::Web(http::Request::compile(&self.target))
-        } else {
-            Check::Tcp
+        let check = match self.kind.as_str() {
+            k if k.eq_ignore_ascii_case("icmp") => Check::Icmp,
+            k if k.eq_ignore_ascii_case("http") || k.eq_ignore_ascii_case("https") =>
+                Check::Web(http::Request::compile(&self.target)),
+            _ => Check::Tcp,
         };
         Schedule { task: self, check, private, tls, jitter: JitterEstimator::default() }
     }
@@ -93,6 +100,10 @@ impl PingTask {
 }
 
 impl Schedule<'_> {
+    pub(crate) fn target(&self) -> &str {
+        &self.task.target
+    }
+
     pub async fn sample(&mut self) -> Option<PingResult> {
         let task = self.task;
         let mut result = match &self.check {
@@ -107,17 +118,15 @@ impl Schedule<'_> {
 }
 
 /// Smoothed interarrival jitter estimator (`J += (|D| - J) / 16`).
-#[derive(Default, Clone, Debug)]
-pub struct JitterEstimator {
+#[derive(Default)]
+struct JitterEstimator {
     last_good_ms: Option<i32>,
     smoothed: f64,
 }
 
 impl JitterEstimator {
-    pub fn update(&mut self, latency_ms: i32) -> Option<i32> {
-        if latency_ms < 0 {
-            return None;
-        }
+    fn update(&mut self, latency_ms: i32) -> Option<i32> {
+        (latency_ms >= 0).then_some(())?;
         let prev = self.last_good_ms.replace(latency_ms)?;
         let delta = f64::from(latency_ms.abs_diff(prev));
         self.smoothed += (delta - self.smoothed) / 16.0;
@@ -243,9 +252,19 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
         assert_eq!(cert_days_at(utc.as_ref(), 2_111_490_504 - 68 * 86_400 - 3600), Some(68));
         assert_eq!(cert_days_at(utc.as_ref(), 2_111_490_504 + 1), Some(-1));
         assert_eq!(cert_days_at(utc.as_ref(), 2_111_490_504 + 2 * 86_400 + 10), Some(-3));
-        assert_eq!(parse_asn1_utc(0x17, b"700101000000Z"), Some(0));
-        assert_eq!(parse_asn1_utc(0x18, b"20240229120000Z"), Some(1_709_208_000));
-        assert_eq!(parse_asn1_utc(0x18, b"20230229120000Z"), None);
+        for (tag, bytes, value) in [
+            (0x17, &b"700101000000Z"[..], Some(0)),
+            (0x18, b"20240229120000Z", Some(1_709_208_000)),
+            (0x18, b"20230229120000Z", None),
+            (0x18, b"19000229000000Z", None),
+            (0x18, b"20000229000000.0Z", Some(951_782_400)),
+            (0x17, b"691231235960Z", Some(0)),
+            (0x17, b"7001010000Z", Some(0)),
+            (0x17, b"7000010000Z", None),
+            (0x17, b"7001010000.1Z", None),
+        ] {
+            assert_eq!(parse_asn1_utc(tag, bytes), value, "{bytes:?}");
+        }
         for cut in 0..utc.as_ref().len().min(64) {
             let _ = cert_not_after_unix(&utc.as_ref()[..cut]);
         }
@@ -266,6 +285,39 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
         assert!(body_contains_keyword(b"3\r\nhel\r\n6\r\nlo-rp!\r\n0\r\n\r\n", b"hello-rp!", true));
     }
 
+    async fn serve(tls: Option<TlsAcceptor>) -> SocketAddr {
+        let (listener, addr) = loopback().await;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                match &tls {
+                    None => reply(stream, false).await,
+                    Some(server) => {
+                        let accept = server.accept(stream);
+                        tokio::spawn(async move {
+                            if let Ok(socket) = accept.await {
+                                reply(socket, true).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    async fn reply(mut socket: impl AsyncReadExt + AsyncWriteExt + Unpin, secure: bool) {
+        let mut request = [0; 512];
+        let size = socket.read(&mut request).await.unwrap_or_default();
+        let (code, body) = match (secure, request[..size].starts_with(b"GET /500 ")) {
+            (true, _) => ("201 Created", "tls-ready"),
+            (false, true) => ("500 Err", "fault"),
+            _ => ("200 OK", "status=healthy"),
+        };
+        let response = format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
     #[tokio::test]
     async fn ssrf_policy_and_http_https_probes_end_to_end() {
         crate::cli::init_crypto();
@@ -278,19 +330,7 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
         assert_eq!(icmp_ping("127.0.0.1", false).await, Some(-1));
         assert!(icmp_ping("127.0.0.1:443", true).await.unwrap() >= 0);
 
-        let (http_srv, http_addr) = loopback().await;
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = http_srv.accept().await {
-                let mut req = [0u8; 512];
-                let n = s.read(&mut req).await.unwrap_or(0);
-                let reply = if String::from_utf8_lossy(&req[..n]).starts_with("GET /500 ") {
-                    &b"HTTP/1.1 500 Err\r\nContent-Length: 5\r\n\r\nfault"[..]
-                } else {
-                    &b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nstatus=healthy"[..]
-                };
-                let _ = s.write_all(reply).await;
-            }
-        });
+        let http_addr = serve(None).await;
 
         let mut roots = rustls::RootCertStore::empty();
         let ca = CertificateDer::from_pem_slice(
@@ -361,21 +401,7 @@ daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
         let srv_cfg = Arc::new(
             rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf.clone()], key).unwrap(),
         );
-        let acceptor = TlsAcceptor::from(srv_cfg);
-        let (tls_srv, tls_addr) = loopback().await;
-        tokio::spawn(async move {
-            while let Ok((tcp, _)) = tls_srv.accept().await {
-                let acc = acceptor.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut tls) = acc.accept(tcp).await {
-                        let mut buf = [0u8; 512];
-                        let _ = tls.read(&mut buf).await;
-                        let _ = tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 9\r\n\r\ntls-ready").await;
-                        let _ = tls.shutdown().await;
-                    }
-                });
-            }
-        });
+        let tls_addr = serve(Some(TlsAcceptor::from(srv_cfg))).await;
 
         let https_t = http_task(42, format!("https://{tls_addr}/probe"), 201, "tls-ready");
         let tls_out = https_t.schedule(true, &cfg).sample().await.unwrap();

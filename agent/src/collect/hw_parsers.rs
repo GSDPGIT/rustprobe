@@ -2,12 +2,8 @@
 //! telemetry. Compiled across Linux, macOS, Windows, and unit tests.
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
-use std::borrow::Cow;
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
-
+use std::{borrow::Cow, fs, path::{Path, PathBuf}};
+use crate::transport::Deserialize;
 use super::{round2_f64, GpuInfo, SmartInfo};
 
 pub(super) const MAX_CONTAINERS: usize = 32;
@@ -16,39 +12,33 @@ pub(super) const MAX_SMART_DISKS: usize = 16;
 
 // Keep the value optional: a malformed "file" resets the cgroup fallback,
 // whereas other counters retain the most recent valid value.
-fn stat_fields(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
-    text.lines().filter_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        Some((fields.next()?, fields.next()))
+fn stat_fields(text: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
+    text.lines().filter_map(|row| {
+        let mut fields = row.split_ascii_whitespace();
+        Some((fields.next()?, fields.next().and_then(|word| word.parse().ok())))
     })
 }
 
 pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
-    let mut file = None;
+    let mut pages = None;
     let (mut inactive, mut active, mut slab, mut shared) = (0u64, 0u64, 0u64, 0u64);
-    for (name, raw) in stat_fields(text) {
-        let value = || raw.and_then(|s| s.parse().ok());
-        match name {
-            "file" => file = value(),
-            "inactive_file" => inactive = value().unwrap_or(inactive),
-            "active_file" => active = value().unwrap_or(active),
-            "slab_reclaimable" => slab = value().unwrap_or(slab),
-            "shmem" => shared = value().unwrap_or(shared),
+    for pair in stat_fields(text) {
+        match pair {
+            ("file", bytes) => pages = bytes,
+            ("inactive_file", Some(n)) => inactive = n,
+            ("active_file", Some(n)) => active = n,
+            ("slab_reclaimable", Some(n)) => slab = n,
+            ("shmem", Some(n)) => shared = n,
             _ => {}
         }
     }
-    let pages = file.unwrap_or_else(|| inactive.saturating_add(active));
-    pages.saturating_add(slab).saturating_sub(shared)
+    pages.unwrap_or_else(|| inactive.saturating_add(active)).saturating_add(slab).saturating_sub(shared)
 }
 
 pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
-    let raw = text.trim();
-    if let Ok(nanoseconds) = raw.parse::<u64>() {
-        return Some(nanoseconds / 1000);
-    }
-    stat_fields(raw).find_map(|(name, value)| match name {
-        "usage_usec" | "usage" => value?.parse().ok(),
-        _ => None,
+    text.trim().parse::<u64>().ok().map(|ns| ns / 1000).or_else(|| {
+        stat_fields(text.trim()).filter(|(name, _)| matches!(*name, "usage_usec" | "usage"))
+            .find_map(|(_, value)| value)
     })
 }
 
@@ -149,6 +139,10 @@ pub(super) fn children(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(root).into_iter().flatten().filter_map(Result::ok)
 }
 
+fn child_names(dir: &Path) -> impl Iterator<Item = String> {
+    children(dir).filter_map(|entry| entry.file_name().into_string().ok())
+}
+
 fn numbered(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -161,8 +155,7 @@ pub(super) fn devices<T>(
     limit: usize,
     mut read: impl FnMut(String, PathBuf) -> Option<T>,
 ) -> Vec<T> {
-    let mut names: Vec<_> = children(root)
-        .filter_map(|entry| entry.file_name().into_string().ok())
+    let mut names: Vec<_> = child_names(root)
         .filter(|name| accept(name))
         .collect();
     names.sort_unstable();
@@ -204,8 +197,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
             Some(gpu_sample(
                 name,
                 busy.unwrap_or_default() as f64,
-                counter("mem_info_vram_used").unwrap_or_default(),
-                total,
+                (counter("mem_info_vram_used").unwrap_or_default(), total),
                 sensors,
             ))
         },
@@ -213,14 +205,13 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
 }
 
 pub(super) fn gpu_sample(
-    name: String,
+    name: impl Into<String>,
     usage: f64,
-    used: u64,
-    total: u64,
+    (used, total): (u64, u64),
     (temp, power_w): (Option<f64>, Option<f64>),
 ) -> GpuInfo {
     GpuInfo {
-        name,
+        name: name.into(),
         util: round2_f64(usage.clamp(0.0, 100.0)),
         mem_used: used.min(total),
         mem_total: total,
@@ -260,11 +251,10 @@ fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
 
 /// Parses `Model:` line from `/proc/driver/nvidia/gpus/*/information`.
 pub(super) fn parse_nvidia_proc_info(text: &str) -> Option<String> {
-    text.lines()
-        .filter_map(|row| row.strip_prefix("Model:"))
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .map(str::to_owned)
+    text.lines().find_map(|row| {
+        let model = row.strip_prefix("Model:")?.trim();
+        (!model.is_empty()).then(|| model.to_owned())
+    })
 }
 
 /// Parses `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`.
@@ -284,7 +274,7 @@ pub(super) fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuInfo> {
             let total = mib(fields.next()?);
             let mut reading = || fields.next()?.parse::<f64>().ok();
             let sensors = (reading().and_then(celsius), reading().and_then(watts));
-            Some(gpu_sample(name.to_owned(), usage, used, total, sensors))
+            Some(gpu_sample(name, usage, (used, total), sensors))
         })
         .take(MAX_GPUS)
         .collect()
@@ -304,8 +294,7 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
                 _ => "warn",
             };
             let prefix = format!("{name}n");
-            let device = children(&dir)
-                .filter_map(|entry| entry.file_name().into_string().ok())
+            let device = child_names(&dir)
                 .filter(|candidate| numbered(candidate, &prefix))
                 .min()
                 .unwrap_or(name);
@@ -329,17 +318,6 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
     )
 }
 
-#[derive(Deserialize)]
-struct SmartctlDoc {
-    model_name: Option<String>,
-    scsi_model_name: Option<String>,
-    smart_status: Option<SmartStatusNode>,
-    temperature: Option<SmartTempNode>,
-    power_on_time: Option<SmartPowerTimeNode>,
-    nvme_smart_health_information_log: Option<NvmeHealthLog>,
-    ata_smart_attributes: Option<AtaAttributes>,
-}
-
 macro_rules! smart_readings {
     ($($node:ident { $($key:ident: $kind:ty,)+ })+) => {
         $(
@@ -352,6 +330,15 @@ macro_rules! smart_readings {
 }
 
 smart_readings! {
+    SmartctlDoc {
+        model_name: String,
+        scsi_model_name: String,
+        smart_status: SmartStatusNode,
+        temperature: SmartTempNode,
+        power_on_time: SmartPowerTimeNode,
+        nvme_smart_health_information_log: NvmeHealthLog,
+        ata_smart_attributes: AtaAttributes,
+    }
     SmartStatusNode { passed: bool, }
     SmartTempNode { current: f64, }
     SmartPowerTimeNode { hours: u64, }
@@ -364,9 +351,9 @@ smart_readings! {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct AtaAttributes {
-    #[serde(default)]
     table: Vec<AtaAttrRow>,
 }
 
@@ -430,7 +417,7 @@ pub(super) fn parse_smartctl_json(device: &str, json_bytes: &[u8]) -> Option<Sma
 }
 
 pub(super) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+    Some(fs::read_to_string(path).ok()?.trim().to_owned())
 }
 
 fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {

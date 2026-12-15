@@ -50,10 +50,12 @@ impl Ifaces {
     }
 
     pub(in crate::collect) fn matches_explicit(&self, iface: &str) -> Option<bool> {
-        if self.skip.iter().any(|name| name == iface) {
-            return Some(false);
+        let includes = |items: &[String]| items.iter().any(|name| name == iface);
+        match (includes(&self.skip), self.only.is_empty()) {
+            (true, _) => Some(false),
+            (false, true) => None,
+            (false, false) => Some(includes(&self.only)),
         }
-        (!self.only.is_empty()).then(|| self.only.iter().any(|name| name == iface))
     }
 }
 
@@ -145,10 +147,9 @@ impl Addresses {
 
     #[cfg(windows)]
     pub(super) fn or_else(self, fallback: Self) -> Self {
-        if self.best == [None, None] {
-            fallback
-        } else {
-            self
+        match self.best {
+            [None, None] => fallback,
+            _ => self,
         }
     }
 }
@@ -218,10 +219,9 @@ impl NetRateTracker {
         if count != previous_count {
             self.membership = None;
         }
-        let id = if rows.len() == count {
-            self.epoch(boot)
-        } else {
-            epoch(boot, rows.iter().map(|entry| entry.0.as_ref()))
+        let id = match rows.len() == count {
+            true => self.epoch(boot),
+            false => epoch(boot, rows.iter().map(|entry| entry.0.as_ref())),
         };
         (id, total[0], total[1], rx, tx)
     }

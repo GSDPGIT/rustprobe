@@ -1,6 +1,5 @@
 //! Shared timing and publication for low-frequency hardware samples.
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     io::Read,
@@ -12,11 +11,11 @@ pub(super) struct Refresh(Option<Instant>);
 
 impl Refresh {
     pub fn due(&mut self, now: Instant, interval: Duration) -> bool {
-        if self.0.is_some_and(|last| now.saturating_duration_since(last) < interval) {
-            return false;
+        let ready = self.0.is_none_or(|last| now.saturating_duration_since(last) >= interval);
+        if ready {
+            self.0 = Some(now);
         }
-        self.0 = Some(now);
-        true
+        ready
     }
 }
 
@@ -125,18 +124,19 @@ pub(super) fn run_cmd_bounded(program: &str, args: &[&str], deadline: Duration) 
         data
     });
 
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok().filter(|b| !b.is_empty()),
-            Ok(None) if started.elapsed() < deadline => std::thread::sleep(Duration::from_millis(15)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let since = Instant::now();
+    while let Ok(status) = child.try_wait() {
+        if status.is_some() {
+            return reader.join().ok().filter(|b| !b.is_empty());
         }
+        if since.elapsed() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 #[test]

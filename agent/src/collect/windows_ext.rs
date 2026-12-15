@@ -2,10 +2,7 @@
 //! - Dynamic `nvml.dll` loading (`LoadLibraryExW`) + `nvidia-smi` fallback for GPUs
 //! - `DeviceIoControl` (`IOCTL_STORAGE_QUERY_PROPERTY` + `IOCTL_STORAGE_PREDICT_FAILURE`) + `smartctl` for S.M.A.R.T.
 
-use std::ffi::c_void;
-use std::process::Stdio;
-use tokio::process::Command;
-use std::time::{Duration, Instant};
+use std::{ffi::c_void, time::{Duration, Instant}};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -22,7 +19,6 @@ use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::refresh::{device_poll, DeviceFeed, Refresh, GPU_CADENCE};
 use super::{GpuInfo, SmartInfo};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SMI_CADENCE: Duration = Duration::from_secs(10);
 
 #[repr(C)]
@@ -73,15 +69,7 @@ impl WinExtCollector {
 }
 
 async fn sensor_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
-    let mut command = Command::new(program);
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()
+    crate::inspect::output(program, args, Duration::from_secs(5)).await
 }
 
 async fn query_nvidia_smi() -> Option<String> {
@@ -90,8 +78,9 @@ async fn query_nvidia_smi() -> Option<String> {
 }
 
 async fn collect_windows_smart() -> Vec<SmartInfo> {
-    let mut out = Vec::new();
-    for idx in 0..MAX_SMART_DISKS.min(8) {
+    let count = MAX_SMART_DISKS.min(8);
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
         let dev_tag = format!("pd{idx}");
         // A nonzero smartctl status can still carry a valid health report.
         let target = format!("/dev/{dev_tag}");
@@ -117,9 +106,7 @@ fn query_ioctl_drive(idx: usize) -> Option<SmartInfo> {
             std::ptr::null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return None;
-    }
+    (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(())?;
 
     let model = query_storage_model(handle);
     let failing = query_storage_predict_failure(handle);
@@ -167,9 +154,7 @@ fn query_storage_model(handle: HANDLE) -> Option<String> {
         )
     };
     let limit = (returned as usize).min(out_buf.0.len());
-    if ok == 0 || limit < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return None;
-    }
+    (ok != 0 && limit >= std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>()).then_some(())?;
     let desc = unsafe { std::ptr::read_unaligned(out_buf.0.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
     let read_cstr = |off: u32| -> &str {
         let idx = off as usize;
@@ -182,15 +167,12 @@ fn query_storage_model(handle: HANDLE) -> Option<String> {
     };
     let vendor = read_cstr(desc.VendorIdOffset);
     let product = read_cstr(desc.ProductIdOffset);
-    let combined = if vendor.is_empty() || product.starts_with(vendor) {
-        product.to_owned()
-    } else if product.is_empty() {
-        vendor.to_owned()
-    } else {
-        format!("{vendor} {product}")
-    };
-    let trimmed = combined.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    match (vendor, product) {
+        ("", "") => None,
+        (_, "") => Some(vendor.to_owned()),
+        _ if product.starts_with(vendor) => Some(product.to_owned()),
+        _ => Some(format!("{vendor} {product}")),
+    }
 }
 
 fn query_storage_predict_failure(handle: HANDLE) -> Option<bool> {

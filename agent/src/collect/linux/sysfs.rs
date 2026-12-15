@@ -35,7 +35,7 @@ pub(in crate::collect) fn read_small_str(path: impl AsRef<Path>, scratch: &mut [
 
 pub(in crate::collect) use hw_parsers::read_trimmed as read_trim;
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MemSnapshot {
     total: u64,
     available: u64,
@@ -171,13 +171,10 @@ pub(super) fn parse_cgroup_cpu_quota(raw: &str, host_cores: u32) -> u32 {
     // A missing or malformed period defaults to 100 ms. Explicit zero
     // and non-numeric quotas (including "max") leave the host limit intact.
     let mut number = || cols.next()?.parse::<u64>().ok();
-    let Some(quota) = number().filter(|&n| n > 0) else { return host_cores };
-    let period = number().unwrap_or(100_000);
-    if period == 0 {
-        return host_cores;
+    match (number(), number().unwrap_or(100_000)) {
+        (Some(quota @ 1..), period @ 1..) => quota.div_ceil(period).min(u64::from(host_cores.max(1))) as u32,
+        _ => host_cores,
     }
-    let capped = quota.div_ceil(period).clamp(1, u64::from(u32::MAX)) as u32;
-    capped.min(host_cores.max(1))
 }
 
 pub(super) fn read_cpu_counters() -> Option<CpuSample> {
@@ -205,20 +202,17 @@ pub(super) fn collect_host_addresses() -> (String, String) {
 
 // The shared discovery pass already discarded down and link-local addresses.
 pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {
-    if !lends_address(iface, addr) {
-        return false;
-    }
     let dir = sys_net.join(iface);
     let bridge = dir.join("brif");
     let has_port = || children(&bridge).any(|e| sys_net.join(e.file_name()).join("device").exists());
-    if dir.join("tun_flags").exists() || (bridge.exists() && !has_port()) {
-        return false;
-    }
-    // An absent sysfs entry has no type information: keep the OS address.
-    let mut bytes = [0; 32];
-    dir.join("device").exists()
-        || (iface.starts_with("wg") && addr.is_ipv6() && is_public(addr))
-        || read_small_str(dir.join("type"), &mut bytes).map(str::trim) != Some("65534")
+    let usable = || {
+        // An absent sysfs entry has no type information: keep the OS address.
+        let mut bytes = [0; 32];
+        dir.join("device").exists()
+            || (iface.starts_with("wg") && addr.is_ipv6() && is_public(addr))
+            || read_small_str(dir.join("type"), &mut bytes).map(str::trim) != Some("65534")
+    };
+    lends_address(iface, addr) && !dir.join("tun_flags").exists() && (!bridge.exists() || has_port()) && usable()
 }
 
 pub(super) fn parse_transient_v6(table: &str) -> Vec<Ipv6Addr> {
@@ -462,7 +456,8 @@ pub(super) fn count_running_procs() -> u32 {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let entries = procfs::openat(procfs::CWD, c"/proc", flags, procfs::Mode::empty())
         .and_then(|fd| procfs::Dir::read_from(&fd));
-    let count = entries.into_iter().flatten().flatten().filter(|item| {
+    let Ok(dir) = entries else { return 0 };
+    let count = dir.filter_map(Result::ok).filter(|item| {
         let name = item.file_name().to_bytes();
         !name.is_empty() && name.iter().all(u8::is_ascii_digit)
     }).count();

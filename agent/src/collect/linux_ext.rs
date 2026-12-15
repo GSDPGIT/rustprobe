@@ -3,13 +3,10 @@
 //! - NVIDIA (NVML `dlopen` / `nvidia-smi` / `/proc/driver/nvidia`) + AMD/Intel DRM GPUs (5s TTL)
 //! - NVMe sysfs + non-waking `smartctl -j -A -H -n standby` S.M.A.R.T. health (30min TTL)
 
-use std::collections::HashMap;
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap, fs, io::{Read, Write}, os::unix::net::UnixStream,
+    path::{Path, PathBuf}, sync::OnceLock, time::{Duration, Instant},
+};
 
 use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::hw_parsers::{
@@ -31,13 +28,31 @@ const SOCKET_CANDIDATES: &[&str] = &[
     "/run/podman/podman.sock",
 ];
 
-#[derive(Default, Clone)]
+// The count pair is present even for a successful empty inventory.
+// A missed container response instead clears the entire observation.
+#[derive(Clone, Default)]
 pub(super) struct ExtSnapshot {
-    pub containers_running: Option<u64>,
-    pub containers_total: Option<u64>,
-    pub containers: Samples<ContainerInfo>,
-    pub gpus: Samples<GpuInfo>,
-    pub smart: Samples<SmartInfo>,
+    containers: Option<ContainerSample>,
+    gpus: Samples<GpuInfo>,
+    smart: Samples<SmartInfo>,
+}
+
+#[derive(Clone)]
+struct ContainerSample {
+    counts: (u64, u64),
+    rows: Samples<ContainerInfo>,
+}
+
+impl ExtSnapshot {
+    pub(super) fn project(self, frame: &mut super::Metrics) {
+        if let Some(sample) = self.containers {
+            frame.containers_running = Some(sample.counts.0);
+            frame.containers_total = Some(sample.counts.1);
+            frame.containers = sample.rows;
+        }
+        frame.gpus = self.gpus;
+        frame.smart = self.smart;
+    }
 }
 
 pub(super) fn collect_in_background(host_cores: u32) -> Background<ExtSnapshot> {
@@ -68,7 +83,7 @@ struct Cgroup {
 impl LinuxExtSampler {
     fn poll(&mut self, now: Instant) -> ExtSnapshot {
         if self.containers.due(now, CONTAINER_TTL) {
-            self.refresh_containers(now);
+            self.snapshot.containers = self.refresh_containers(now);
         }
         let gpus = shared(collect_linux_gpus());
         if self.smart.due(now, SMART_TTL) {
@@ -77,25 +92,18 @@ impl LinuxExtSampler {
         ExtSnapshot { gpus, ..self.snapshot.clone() }
     }
 
-    fn refresh_containers(&mut self, now: Instant) {
+    fn refresh_containers(&mut self, now: Instant) -> Option<ContainerSample> {
         let response = query_container_socket();
         if response.is_none() {
             self.groups.clear();
         }
         let listing = response.and_then(|buf| parse_containers_json(&decode_http_json_body(&buf)?));
-        let Some((running, total, raw_list)) = listing else {
-            self.snapshot.containers_running = None;
-            self.snapshot.containers_total = None;
-            self.snapshot.containers = None;
-            return;
-        };
-
+        let (running, total, raw_list) = listing?;
         let mut out = Vec::with_capacity(raw_list.len());
         for raw in raw_list {
-            let (cpu, mem) = if raw.state == "running" && !raw.id.is_empty() {
-                self.read_container_cgroup_metrics(&raw.id, now)
-            } else {
-                (0.0, 0)
+            let (cpu, mem) = match raw.state.as_str() {
+                "running" if !raw.id.is_empty() => self.read_container_cgroup_metrics(&raw.id, now),
+                _ => (0.0, 0),
             };
             out.push(ContainerInfo {
                 name: raw.name,
@@ -109,9 +117,7 @@ impl LinuxExtSampler {
 
         // One entry per active ID, bounded by the parsed container limit.
         self.groups.retain(|_, group| group.seen == now);
-        self.snapshot.containers_running = Some(running);
-        self.snapshot.containers_total = Some(total);
-        self.snapshot.containers = shared(out);
+        Some(ContainerSample { counts: (running, total), rows: shared(out) })
     }
 
     fn read_container_cgroup_metrics(&mut self, id: &str, now: Instant) -> (f64, u64) {
@@ -129,11 +135,12 @@ impl LinuxExtSampler {
         // Memory: cgroup v2 `memory.current` minus reclaimable file cache, or v1 `memory.usage_in_bytes`.
         let mut bytes = |key| read_small_str(dir.join(key), &mut small)
             .map(|text| text.trim().parse::<u64>().unwrap_or(0));
-        let mem = if let Some(cur) = bytes("memory.current") {
-            let reclaim = read_into(dir.join("memory.stat"), &mut self.buf).map_or(0, parse_cgroup_mem_stat);
-            cur.saturating_sub(reclaim)
-        } else {
-            bytes("memory.usage_in_bytes").unwrap_or(0)
+        let mem = match bytes("memory.current") {
+            Some(cur) => {
+                let reclaim = read_into(dir.join("memory.stat"), &mut self.buf).map_or(0, parse_cgroup_mem_stat);
+                cur.saturating_sub(reclaim)
+            }
+            None => bytes("memory.usage_in_bytes").unwrap_or(0),
         };
 
         // CPU%: delta `usage_usec` over wall-clock elapsed microseconds.
@@ -158,30 +165,21 @@ fn query_container_socket() -> Option<Vec<u8>> {
         b"GET /containers/json?all=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     const MAX_RESP_BYTES: u64 = 256 * 1024;
 
-    for &sock in SOCKET_CANDIDATES {
-        if fs::metadata(sock).is_err() {
-            continue;
-        }
-        let Ok(mut stream) = UnixStream::connect(sock) else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-        if stream.write_all(REQ).is_err() {
-            continue;
-        }
+    SOCKET_CANDIDATES.iter().find_map(|&sock| {
+        fs::metadata(sock).ok()?;
+        let mut stream = UnixStream::connect(sock).ok()?;
+        let timeout = Some(Duration::from_millis(250));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        stream.write_all(REQ).ok()?;
         let mut resp = Vec::with_capacity(4096);
-        if stream.take(MAX_RESP_BYTES).read_to_end(&mut resp).is_ok() && !resp.is_empty() {
-            return Some(resp);
-        }
-    }
-    None
+        stream.take(MAX_RESP_BYTES).read_to_end(&mut resp).ok()?;
+        (!resp.is_empty()).then_some(resp)
+    })
 }
 
 fn find_container_cgroup_dir(id: &str) -> Option<PathBuf> {
-    if id.len() < 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    (id.len() >= 12 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
     let cg_root = Path::new("/sys/fs/cgroup");
     // Most Docker hosts resolve the first candidate. Defer path construction
     // for the other layouts until the preceding lookup actually missed.
@@ -229,7 +227,7 @@ fn collect_nvidia_gpus() -> Vec<GpuInfo> {
             .filter_map(|device| {
                 let info = fs::read_to_string(device.path().join("information")).ok()?;
                 let name = parse_nvidia_proc_info(&info)?;
-                Some(gpu_sample(name, 0.0, 0, 0, (None, None)))
+                Some(gpu_sample(name, 0.0, (0, 0), (None, None)))
             })
             .collect()
     })

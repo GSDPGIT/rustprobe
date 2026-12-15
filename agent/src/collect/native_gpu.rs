@@ -118,12 +118,9 @@ impl Nvml {
             let temperature = lib.resolve(c"nvmlDeviceGetTemperature");
             let power = lib.resolve(c"nvmlDeviceGetPowerUsage");
             // Linux falls back to CLI if either extension is absent.
-            if cfg!(target_os = "linux") && (temperature.is_none() || power.is_none()) {
-                return None;
-            }
-            if start() != 0 {
-                return None;
-            }
+            let extensions = temperature.is_some() && power.is_some();
+            (!cfg!(target_os = "linux") || extensions).then_some(())?;
+            (start() == 0).then_some(())?;
             Some(Self {
                 shutdown: lib.resolve(c"nvmlShutdown"),
                 _library: lib,
@@ -140,18 +137,15 @@ impl Nvml {
 
     pub(super) fn query_gpus(&self) -> Option<Vec<GpuInfo>> {
         let mut count = 0;
-        if unsafe { (self.count)(&mut count) } != 0 {
-            return None;
-        }
+        (unsafe { (self.count)(&mut count) } == 0).then_some(())?;
         let list: Vec<_> = (0..count.min(MAX_GPUS as c_uint)).filter_map(|idx| self.sample(idx)).collect();
         (!list.is_empty()).then_some(list)
     }
 
     fn sample(&self, index: c_uint) -> Option<GpuInfo> {
         let mut handle = ptr::null_mut();
-        if unsafe { (self.device)(index, &mut handle) } != 0 || handle.is_null() {
-            return None;
-        }
+        let status = unsafe { (self.device)(index, &mut handle) };
+        (status == 0 && !handle.is_null()).then_some(())?;
         // Reserve a trailing NUL even for drivers that fill the entire buffer.
         let mut label = [0 as c_char; 97];
         let capacity = if cfg!(windows) { 96 } else { 95 };
@@ -177,6 +171,6 @@ impl Nvml {
             let mut mw = 0;
             (unsafe { read(handle, &mut mw) } == 0 && mw > 0).then(|| round2_f64(f64::from(mw) / 1000.0))
         });
-        Some(gpu_sample(name, f64::from(load.gpu), ram.used, ram.total, (temp, power_w)))
+        Some(gpu_sample(name, f64::from(load.gpu), (ram.used, ram.total), (temp, power_w)))
     }
 }

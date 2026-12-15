@@ -10,12 +10,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-#[cfg(unix)]
-use std::{
-    io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
-};
-
 #[cfg(any(unix, test))]
 use crate::collect::volumes::ZfsUsage;
 use crate::collect::{PveInfo, UpsInfo, ZfsPool};
@@ -23,11 +17,6 @@ use crate::collect::{PveInfo, UpsInfo, ZfsPool};
 const SLOW_TICK: Duration = Duration::from_secs(60);
 const NUT_TIMEOUT: Duration = Duration::from_millis(400);
 const NUT_ADDR: &str = "127.0.0.1:3493";
-
-#[cfg(unix)]
-const SSH_TAIL_BYTES: u64 = 64 * 1024;
-#[cfg(unix)]
-const MAX_SSH_ALERT_QUEUE: usize = 128;
 
 #[cfg(any(unix, test))]
 const BTMP_RECORD_SIZE_64: u64 = 384;
@@ -58,17 +47,13 @@ pub type SharedHomelab = Arc<Mutex<HomelabState>>;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SshEvent {
     pub id: String,
-    pub ip: String,
+    pub(crate) ip: String,
 }
 
 pub fn new_shared_homelab(state_dir: Option<&Path>) -> SharedHomelab {
     let ssh_queue_path =
         state_dir.filter(|p| p.is_absolute() && p.is_dir()).map(|p| p.join("ssh-events.json"));
-    let ssh_alert_queue = ssh_queue_path
-        .as_deref()
-        .and_then(|p| fs::File::open(p).ok())
-        .and_then(|file| serde_json::from_reader(file).ok())
-        .unwrap_or_default();
+    let ssh_alert_queue = ssh_queue_path.as_deref().and_then(|p| crate::ops::read_state(p).ok()).unwrap_or_default();
     Arc::new(Mutex::new(HomelabState { ssh_queue_path, ssh_alert_queue, ..Default::default() }))
 }
 
@@ -95,27 +80,6 @@ impl HomelabState {
                 .inspect_err(|err| eprintln!("cannot persist SSH events: {err}"))
                 .is_ok()
         })
-    }
-
-    #[cfg(unix)]
-    fn enqueue(&mut self, alerts: Vec<String>) {
-        use base64::Engine as _;
-        use ring::rand::{SecureRandom, SystemRandom};
-        let before = self.ssh_alert_queue.len();
-        for ip in alerts {
-            if self.ssh_alert_queue.len() >= MAX_SSH_ALERT_QUEUE {
-                eprintln!("SSH audit event queue is full");
-                break;
-            }
-            let mut bytes = [0; 16];
-            if SystemRandom::new().fill(&mut bytes).is_ok() {
-                let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-                self.ssh_alert_queue.push_back(SshEvent { id, ip });
-            }
-        }
-        if self.ssh_alert_queue.len() != before {
-            self.persist();
-        }
     }
 }
 
@@ -199,54 +163,12 @@ impl HomelabSampler {
     }
 }
 
-// Keep the timestamp paired with the last nonempty command result. Live
-// health overlays are written to the outgoing copy, never to the cache.
-#[cfg(unix)]
-impl HomelabSampler {
-    async fn collect_zfs(&mut self) -> Vec<ZfsPool> {
-        const CACHE_TTL: Duration = Duration::from_secs(300);
-        let kstat = Path::new("/proc/spl/kstat/zfs");
-        let device = Path::new("/dev/zfs").exists();
-        let live = kstat.is_dir();
-        if !device && !live {
-            return Vec::new();
-        }
-        if device && self.snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= CACHE_TTL) {
-            if let Some(pools) = query_zpool_list().await {
-                self.snapshot = Some((tokio::time::Instant::now(), pools));
-            }
-        }
-        match &self.snapshot {
-            Some((_, cached)) => cached
-                .iter()
-                .map(|pool| {
-                    let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
-                    ZfsPool {
-                        health: health.unwrap_or_else(|| pool.health.clone()),
-                        name: pool.name.clone(),
-                        ..*pool
-                    }
-                })
-                .collect(),
-            None if live => {
-                let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-                parse_kstat_zfs_pools(kstat, &ZfsUsage::from_mounts(&table))
-            }
-            None => Vec::new(),
-        }
-    }
-}
-
 // ---- 1. SSH Brute-Force Counter & Root Login Alert (`#[cfg(unix)]`) ----
 
 /// Converts `/var/log/btmp` byte length into failed login record count on 64-bit Unix (`384` B/utmp).
 #[cfg(any(unix, test))]
 pub fn btmp_failed_count(byte_len: u64) -> u64 {
-    if byte_len >= BTMP_RECORD_SIZE_64 {
-        byte_len / BTMP_RECORD_SIZE_64
-    } else {
-        0
-    }
+    byte_len / BTMP_RECORD_SIZE_64
 }
 
 /// Counts failed SSH login lines in a tail slice of `/var/log/auth.log` or `/var/log/secure`.
@@ -317,42 +239,6 @@ impl SshLogTracker {
         (ssh_failed, alerts_from(previous.and(delta_text)))
     }
 
-    #[cfg(unix)]
-    async fn sample_host(&mut self) -> (Option<u64>, Vec<String>, &'static str) {
-        let btmp_bytes = fs::metadata("/var/log/btmp").ok().map(|m| m.len());
-
-        for candidate in ["/var/log/auth.log", "/var/log/secure"] {
-            let Ok(meta) = fs::metadata(candidate) else { continue };
-            let len = meta.len();
-            let ino = meta.ino();
-            let tail_start = len.saturating_sub(SSH_TAIL_BYTES);
-            let Some(tail_text) = read_file_range(candidate, tail_start, SSH_TAIL_BYTES, tail_start > 0)
-            else {
-                continue;
-            };
-
-            let delta_text = self.file.as_ref().and_then(|(path, id, size)| {
-                if path != candidate || *id != ino || len < *size {
-                    return read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false);
-                }
-                let from = (*size).max(tail_start);
-                (len > *size).then_some(())?;
-                read_file_range(candidate, from, len - from, from > *size)
-            });
-
-            let (failed, alerts) =
-                self.process_log_state(candidate, ino, len, &tail_text, delta_text.as_deref(), btmp_bytes);
-            return (failed, alerts, "file");
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some((failed, alerts)) = self.sample_journal().await {
-            return (Some(failed), alerts, "journal");
-        }
-        let (failed, _) = self.process_log_state("", 0, 0, "", None, btmp_bytes);
-        (failed, Vec::new(), "unavailable")
-    }
-
     #[cfg(any(target_os = "linux", test))]
     pub fn process_journal_output(&mut self, text: &str, now: u64) -> (u64, Vec<String>) {
         if let Some(cursor) = text.lines().last().and_then(|line| line.strip_prefix("-- cursor: ")) {
@@ -380,42 +266,18 @@ impl SshLogTracker {
             "-t",
             "sshd-session",
         ]);
-        if let Some(cursor) = &self.journal_cursor {
-            cmd.arg(format!("--after-cursor={cursor}"));
-        } else {
-            cmd.arg(format!("--since=@{previous}"));
-        }
+        cmd.arg(match &self.journal_cursor {
+            Some(cursor) => format!("--after-cursor={cursor}"),
+            None => format!("--since=@{previous}"),
+        });
         cmd.stdin(Stdio::null()).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await.ok()?.ok()?;
-        if !out.status.success() || String::from_utf8_lossy(&out.stderr).contains("not seeing messages") {
-            return None;
-        }
+        let readable = out.status.success()
+            && !String::from_utf8_lossy(&out.stderr).contains("not seeing messages");
+        readable.then_some(())?;
         let text = String::from_utf8_lossy(&out.stdout);
         Some(self.process_journal_output(&text, now))
     }
-}
-
-#[cfg(unix)]
-fn read_file_range(path: &str, offset: u64, max_bytes: u64, skip_first_partial_line: bool) -> Option<String> {
-    if max_bytes == 0 {
-        return Some(String::new());
-    }
-    let mut file = fs::File::open(path).ok()?;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).ok()?;
-    }
-    let cap = usize::try_from(max_bytes.min(65_536)).unwrap_or(65_536);
-    let mut buf = Vec::with_capacity(cap.min(8192));
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let slice = if skip_first_partial_line {
-        match buf.iter().position(|&b| b == b'\n') {
-            Some(nl) => &buf[nl + 1..],
-            None => &[][..],
-        }
-    } else {
-        &buf[..]
-    };
-    Some(String::from_utf8_lossy(slice).into_owned())
 }
 
 // ---- 2. Proxmox VE (`PveInfo`) ----
@@ -705,14 +567,140 @@ pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &ZfsUsage<'_>) ->
 }
 
 #[cfg(unix)]
-async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
-    const ZPOOL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
-    let args = ["list", "-Hp", "-o", "name,size,alloc,health"];
-    let out = crate::inspect::output("zpool", &args, ZPOOL_CMD_TIMEOUT).await?;
-    out.status.success().then_some(())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let pools = parse_zpool_list(&text);
-    (!pools.is_empty()).then_some(pools)
+mod unix {
+    use super::*;
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        os::unix::fs::MetadataExt,
+    };
+
+    const SSH_TAIL_BYTES: u64 = 64 * 1024;
+    const MAX_SSH_ALERT_QUEUE: usize = 128;
+
+    impl HomelabState {
+        pub(super) fn enqueue(&mut self, alerts: Vec<String>) {
+            use base64::Engine as _;
+            use ring::rand::{SecureRandom, SystemRandom};
+            let before = self.ssh_alert_queue.len();
+            for ip in alerts {
+                if self.ssh_alert_queue.len() >= MAX_SSH_ALERT_QUEUE {
+                    eprintln!("SSH audit event queue is full");
+                    break;
+                }
+                let mut bytes = [0; 16];
+                if SystemRandom::new().fill(&mut bytes).is_ok() {
+                    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+                    self.ssh_alert_queue.push_back(SshEvent { id, ip });
+                }
+            }
+            if self.ssh_alert_queue.len() != before {
+                self.persist();
+            }
+        }
+    }
+
+    // Keep the timestamp paired with the last nonempty command result. Live
+    // health overlays are written to the outgoing copy, never to the cache.
+    impl HomelabSampler {
+        pub(super) async fn collect_zfs(&mut self) -> Vec<ZfsPool> {
+            const CACHE_TTL: Duration = Duration::from_secs(300);
+            let kstat = Path::new("/proc/spl/kstat/zfs");
+            let device = Path::new("/dev/zfs").exists();
+            let live = kstat.is_dir();
+            if !device && !live {
+                return Vec::new();
+            }
+            if device && self.snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= CACHE_TTL) {
+                if let Some(pools) = query_zpool_list().await {
+                    self.snapshot = Some((tokio::time::Instant::now(), pools));
+                }
+            }
+            match &self.snapshot {
+                Some((_, cached)) => cached
+                    .iter()
+                    .map(|pool| {
+                        let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
+                        ZfsPool {
+                            health: health.unwrap_or_else(|| pool.health.clone()),
+                            name: pool.name.clone(),
+                            ..*pool
+                        }
+                    })
+                    .collect(),
+                None if live => {
+                    let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+                    parse_kstat_zfs_pools(kstat, &ZfsUsage::from_mounts(&table))
+                }
+                None => Vec::new(),
+            }
+        }
+    }
+
+    impl SshLogTracker {
+        pub(super) async fn sample_host(&mut self) -> (Option<u64>, Vec<String>, &'static str) {
+            let btmp_bytes = fs::metadata("/var/log/btmp").ok().map(|m| m.len());
+
+            for candidate in ["/var/log/auth.log", "/var/log/secure"] {
+                let Ok(meta) = fs::metadata(candidate) else { continue };
+                let len = meta.len();
+                let ino = meta.ino();
+                let tail_start = len.saturating_sub(SSH_TAIL_BYTES);
+                let Some(tail_text) = read_file_range(candidate, tail_start, SSH_TAIL_BYTES, tail_start > 0)
+                else {
+                    continue;
+                };
+
+                let delta_text = self.file.as_ref().and_then(|(path, id, size)| {
+                    if path != candidate || *id != ino || len < *size {
+                        return read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false);
+                    }
+                    let from = (*size).max(tail_start);
+                    (len > *size).then_some(())?;
+                    read_file_range(candidate, from, len - from, from > *size)
+                });
+
+                let (failed, alerts) =
+                    self.process_log_state(candidate, ino, len, &tail_text, delta_text.as_deref(), btmp_bytes);
+                return (failed, alerts, "file");
+            }
+
+            #[cfg(target_os = "linux")]
+            if let Some((failed, alerts)) = self.sample_journal().await {
+                return (Some(failed), alerts, "journal");
+            }
+            let (failed, _) = self.process_log_state("", 0, 0, "", None, btmp_bytes);
+            (failed, Vec::new(), "unavailable")
+        }
+
+    }
+
+    fn read_file_range(path: &str, offset: u64, max_bytes: u64, skip_first_partial_line: bool) -> Option<String> {
+        if max_bytes == 0 {
+            return Some(String::new());
+        }
+        let mut file = fs::File::open(path).ok()?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+        }
+        let cap = usize::try_from(max_bytes.min(65_536)).unwrap_or(65_536);
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        let slice = match skip_first_partial_line {
+            true => buf.splitn(2, |&c| c == b'\n').nth(1).unwrap_or_default(),
+            false => &buf[..],
+        };
+        Some(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
+        const ZPOOL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+        let args = ["list", "-Hp", "-o", "name,size,alloc,health"];
+        let out = crate::inspect::output("zpool", &args, ZPOOL_CMD_TIMEOUT).await?;
+        out.status.success().then_some(())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pools = parse_zpool_list(&text);
+        (!pools.is_empty()).then_some(pools)
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +708,10 @@ async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
 mod tests {
     use super::*;
     use crate::scratch::TempDir;
+
+    fn wire(value: &impl Serialize, expected: &str) {
+        assert_eq!(serde_json::to_string(value).unwrap(), expected, "wire keys must stay in strict ASCII order");
+    }
 
     #[test]
     fn ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins() {
@@ -833,11 +825,7 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
         fs::write(root.join("proc/vz/veinfo"), " 201 7 0").unwrap();
         assert!(guests.lxc("201"), "empty cgroup with active OpenVZ fallback");
 
-        let serialized = serde_json::to_string(&info).unwrap();
-        assert_eq!(
-            serialized, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#,
-            "PveInfo keys must serialize in strict ASCII alphabetical order"
-        );
+        wire(&info, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#);
     }
 
     #[test]
@@ -879,21 +867,18 @@ END LIST VAR rack_ups\n";
         });
 
         let nut_info = query_nut_ups(&addr).await.unwrap();
-        assert_eq!(
-            nut_info,
-            UpsInfo {
-                charge_pct: Some(100),
-                load_pct: Some(18),
-                power_w: Some(90),
-                runtime_secs: Some(2400),
-                status: "OL".into(),
-            }
-        );
-        let nut_json = serde_json::to_string(&nut_info).unwrap();
-        assert_eq!(
-            nut_json,
-            r#"{"charge_pct":100,"load_pct":18,"power_w":90,"runtime_secs":2400,"status":"OL"}"#
-        );
+        let verify = |info: &UpsInfo, charge, load, power, runtime, status: &str| {
+            let expected = UpsInfo {
+                charge_pct: Some(charge),
+                load_pct: Some(load),
+                power_w: Some(power),
+                runtime_secs: Some(runtime),
+                status: status.into(),
+            };
+            assert_eq!(*info, expected);
+        };
+        verify(&nut_info, 100, 18, 90, 2400, "OL");
+        wire(&nut_info, r#"{"charge_pct":100,"load_pct":18,"power_w":90,"runtime_secs":2400,"status":"OL"}"#);
 
         let apc_sample = "\
 APC      : 001,036,0888
@@ -905,16 +890,7 @@ NOMPOWER : 600 Watts
 END APC  : 2026-12-02 02:00:00 +0000
 ";
         let apc_info = parse_apcupsd_status(apc_sample).unwrap();
-        assert_eq!(
-            apc_info,
-            UpsInfo {
-                charge_pct: Some(99),
-                load_pct: Some(20),
-                power_w: Some(120),
-                runtime_secs: Some(2130),
-                status: "ONLINE".into(),
-            }
-        );
+        verify(&apc_info, 99, 20, 120, 2130, "ONLINE");
     }
 
     #[test]
@@ -930,11 +906,7 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
         assert_eq!(pools[1].size, 4_398_046_511_104);
         assert_eq!(pools[1].alloc, 1_099_511_627_776);
 
-        let tank_json = serde_json::to_string(&pools[1]).unwrap();
-        assert_eq!(
-            tank_json,
-            r#"{"alloc":1099511627776,"health":"ONLINE","name":"tank","size":4398046511104}"#
-        );
+        wire(&pools[1], r#"{"alloc":1099511627776,"health":"ONLINE","name":"tank","size":4398046511104}"#);
 
         let tmp = TempDir::new("zfs-kstat");
         let kstat = &tmp.0;

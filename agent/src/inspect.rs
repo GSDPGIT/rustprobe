@@ -156,9 +156,7 @@ struct Watch {
 impl Watch {
     fn parse(input: &str) -> Option<Self> {
         let target = input.trim();
-        if target.is_empty() || target.len() > 96 {
-            return None;
-        }
+        (1..=96).contains(&target.len()).then_some(())?;
         let (kind, name) = match target.split_once(':') {
             Some((kind, name)) => (kind.trim(), name.trim()),
             None if target.bytes().all(|b| b.is_ascii_digit()) => ("port", target),
@@ -827,27 +825,36 @@ fn extract_json_region(body: &str, key: &str) -> String {
     String::new()
 }
 
+fn availability(service: &str, region: String, blocked: bool) -> UnlockInfo {
+    let status = if blocked { "no" } else { "ok" };
+    UnlockInfo { service: service.to_owned(), region, status: status.to_owned() }
+}
+
+fn header_or_json(header: &str, body: &str, field: &str) -> String {
+    let region = extract_header_region(header);
+    match region.is_empty() {
+        true => extract_json_region(body, field),
+        false => region,
+    }
+}
+
 async fn check_netflix(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     // `81280792` = non-original licensed title, `80018499` = Netflix Original test title.
     let (code, hdr, body) = https_fetch_limited(tls_cfg, "www.netflix.com", "/title/81280792", 16384).await?;
-    let mut region = extract_header_region(&hdr);
-    if region.is_empty() {
-        region = extract_json_region(&body, "currentCountry");
-    }
+    let region = header_or_json(&hdr, &body, "currentCountry");
     if matches!(code, 200 | 301 | 302) && !hdr.to_ascii_lowercase().contains("notavailable") {
         return Some(UnlockInfo { region, service: "Netflix".into(), status: "ok".into() });
     }
     let (orig_code, orig_hdr, _) =
         https_fetch_limited(tls_cfg, "www.netflix.com", "/title/80018499", 8192).await?;
-    if matches!(orig_code, 200 | 301 | 302) {
-        Some(UnlockInfo {
+    Some(match orig_code {
+        200 | 301 | 302 => UnlockInfo {
             region: extract_header_region(&orig_hdr),
             service: "Netflix".into(),
             status: "org".into(),
-        })
-    } else {
-        Some(UnlockInfo { region: String::new(), service: "Netflix".into(), status: "no".into() })
-    }
+        },
+        _ => availability("Netflix", String::new(), true),
+    })
 }
 
 // Transient server failures must not be reported as a service decision.
@@ -869,63 +876,33 @@ async fn check_disney(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
         || code == 451
         || lower_hdr.contains("unavailable")
         || lower_body.contains("sorry, disney+ is not available in your region");
-    let mut region = extract_header_region(&hdr);
-    if region.is_empty() {
-        region = extract_json_region(&body, "countryCode");
-    }
-    Some(UnlockInfo {
-        region,
-        service: "Disney+".into(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    let region = header_or_json(&hdr, &body, "countryCode");
+    Some(availability("Disney+", region, blocked))
 }
 
 async fn check_cf_trace_unlock(tls_cfg: &ClientTls, service: &str, host: &str) -> Option<UnlockInfo> {
     let (code, _, body) = service_response(tls_cfg, host, "/cdn-cgi/trace", 4096).await?;
-    let mut loc = String::new();
-    for line in body.lines() {
-        if let Some(v) = line.strip_prefix("loc=") {
-            loc = v.trim().to_ascii_uppercase();
-            break;
-        }
-    }
-    if loc.is_empty() {
-        return None;
-    }
+    let loc = body.lines().find_map(|row| row.strip_prefix("loc="))?.trim().to_ascii_uppercase();
+    (!loc.is_empty()).then_some(())?;
     let blocked = AI_BLOCKED_REGIONS.contains(&loc.as_str()) || code == 403;
-    Some(UnlockInfo {
-        region: loc,
-        service: service.to_owned(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    Some(availability(service, loc, blocked))
 }
 
 async fn check_youtube(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     let (_, _, body) = service_response(tls_cfg, "www.youtube.com", "/premium", 163_840).await?;
     let restricted = body.contains("YouTube Premium is not available in your country");
-    let mut region = extract_json_region(&body, "INNERTUBE_CONTEXT_GL");
-    if region.is_empty() {
-        region = extract_json_region(&body, "GL");
-    }
-    if region.is_empty() {
-        region = extract_json_region(&body, "countryCode");
-    }
-    Some(UnlockInfo {
-        region,
-        service: "YouTube".into(),
-        status: if restricted { "no".into() } else { "ok".into() },
-    })
+    let region = ["INNERTUBE_CONTEXT_GL", "GL", "countryCode"].into_iter()
+        .map(|key| extract_json_region(&body, key))
+        .find(|region| !region.is_empty())
+        .unwrap_or_default();
+    Some(availability("YouTube", region, restricted))
 }
 
 async fn check_tiktok(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     let (code, _, body) = service_response(tls_cfg, "www.tiktok.com", "/", 163_840).await?;
     let region = extract_json_region(&body, "region");
     let blocked = code == 403 || code == 451 || TIKTOK_BLOCKED_REGIONS.contains(&region.as_str());
-    Some(UnlockInfo {
-        region,
-        service: "TikTok".into(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    Some(availability("TikTok", region, blocked))
 }
 
 async fn check_spotify(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -934,11 +911,7 @@ async fn check_spotify(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
         || code == 451
         || body.to_ascii_lowercase().contains("spotify is currently not available in your country");
     let region = extract_header_region(&hdr);
-    Some(UnlockInfo {
-        region,
-        service: "Spotify".into(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    Some(availability("Spotify", region, blocked))
 }
 
 async fn check_prime_video(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -952,11 +925,7 @@ async fn check_prime_video(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     if region.is_empty() {
         region = extract_header_region(&hdr);
     }
-    Some(UnlockInfo {
-        region,
-        service: "Prime Video".into(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    Some(availability("Prime Video", region, blocked))
 }
 
 async fn check_gemini(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -968,11 +937,7 @@ async fn check_gemini(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
         || lower_hdr.contains("unavailable")
         || lower_body.contains("isn't currently supported in your country")
         || lower_body.contains("gemini isn’t currently supported");
-    Some(UnlockInfo {
-        region: String::new(),
-        service: "Gemini".into(),
-        status: if blocked { "no".into() } else { "ok".into() },
-    })
+    Some(availability("Gemini", String::new(), blocked))
 }
 
 async fn check_bilibili_hktw(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -984,22 +949,14 @@ async fn check_bilibili_hktw(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     )
     .await?;
     let ok = body.contains("\"code\":0");
-    Some(UnlockInfo {
-        region: if ok { "HKTW".into() } else { String::new() },
-        service: "Bilibili 港澳台".into(),
-        status: if ok { "ok".into() } else { "no".into() },
-    })
+    Some(availability("Bilibili 港澳台", if ok { "HKTW".into() } else { String::new() }, !ok))
 }
 
 async fn check_bahamut(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     let (code, _, body) =
         service_response(tls_cfg, "ani.gamer.com.tw", "/ajax/token.php?adID=89422&sn=14667", 4096).await?;
     let ok = code == 200 && body.contains("\"animeSn\"");
-    Some(UnlockInfo {
-        region: if ok { "TW".into() } else { String::new() },
-        service: "Bahamut".into(),
-        status: if ok { "ok".into() } else { "no".into() },
-    })
+    Some(availability("Bahamut", if ok { "TW".into() } else { String::new() }, !ok))
 }
 
 #[cfg(test)]
@@ -1051,19 +1008,20 @@ traceroute to 113.108.81.189 (113.108.81.189), 18 hops max, 60 byte packets
 
     #[test]
     fn unlock_helpers_extract_region_from_headers_and_json() {
-        assert_eq!(
-            extract_header_region("HTTP/1.1 302\r\nLocation: https://www.netflix.com/sg-en/title/1\r\n"),
-            "SG"
-        );
-        assert_eq!(
-            extract_header_region("HTTP/1.1 302\r\nLocation: https://www.disneyplus.com/en-jp\r\n"),
-            "JP"
-        );
-        assert_eq!(
-            extract_json_region(r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL"),
-            "US"
-        );
-        assert_eq!(extract_json_region(r#"{"region":"TW"}"#, "region"), "TW");
+        for (location, country) in [
+            ("https://www.netflix.com/sg-en/title/1", "SG"),
+            ("https://www.disneyplus.com/en-jp", "JP"),
+        ] {
+            let header = format!("HTTP/1.1 302\r\nLocation: {location}\r\n");
+            assert_eq!(extract_header_region(&header), country);
+        }
+        for (body, key, country) in [
+            (r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL", "US"),
+            (r#"{"region":"TW"}"#, "region", "TW"),
+        ] {
+            assert_eq!(extract_json_region(body, key), country);
+            assert_eq!(header_or_json("", body, key), country);
+        }
     }
 
     #[test]

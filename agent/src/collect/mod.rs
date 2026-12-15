@@ -54,17 +54,8 @@ pub use schema::{
 
 use network::{lends_address, Addresses, NetRateTracker};
 use std::{collections::HashMap, sync::Arc, time::Instant};
-#[cfg(test)]
-use network::epoch;
 #[cfg(target_os = "linux")]
 use network::skip_iface;
-
-#[cfg(test)]
-impl Default for Collector {
-    fn default() -> Self {
-        Self::new(Ifaces::default())
-    }
-}
 
 pub use schema::{Capacities, PingResult};
 
@@ -79,31 +70,27 @@ struct DiskInventory {
 }
 
 impl DiskInventory {
+    // Small filesystems are included only in the totals.
     const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_DISK_MOUNTS: usize = 16;
 
     fn record(
         &mut self,
         mount: impl AsRef<str> + Into<String>,
-        total: u64,
-        used: u64,
+        (total, used): (u64, u64),
         filesystem: impl FnOnce() -> String,
     ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
-        if self.totals_only || total <= Self::MIN_DISK_MOUNT_BYTES {
-            return;
-        }
-        let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
-        if index < DiskInventory::MAX_DISK_MOUNTS {
-            if self.visible.len() == DiskInventory::MAX_DISK_MOUNTS {
-                self.visible.pop();
+        if !self.totals_only && total > Self::MIN_DISK_MOUNT_BYTES {
+            let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
+            if index < Self::MAX_DISK_MOUNTS {
+                self.visible.truncate(Self::MAX_DISK_MOUNTS - 1);
+                let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
+                self.visible.insert(index, disk);
             }
-            let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
-            self.visible.insert(index, disk);
         }
     }
-
 }
 
 // Shared by interface byte counters and Linux disk sectors. A failed read
@@ -119,14 +106,17 @@ struct CounterWindow {
 impl CounterWindow {
     fn record(&mut self, name: &str, pair: [u64; 2]) -> Option<[u64; 2]> {
         let entry = (self.generation, pair);
-        if let Some(slot) = self.devices.get_mut(name) {
-            let (stamp, previous) = std::mem::replace(slot, entry);
-            self.seen += usize::from(stamp != self.generation);
-            Some(previous)
-        } else {
-            self.devices.insert(name.to_owned(), entry);
-            self.seen += 1;
-            None
+        match self.devices.get_mut(name) {
+            Some(slot) => {
+                let (stamp, previous) = std::mem::replace(slot, entry);
+                self.seen += usize::from(stamp != self.generation);
+                Some(previous)
+            }
+            None => {
+                self.devices.insert(name.to_owned(), entry);
+                self.seen += 1;
+                None
+            }
         }
     }
 
@@ -138,10 +128,9 @@ impl CounterWindow {
         self.generation = self.generation.wrapping_add(1);
         let elapsed = self.last.replace(now)
             .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
-        if elapsed > 0.0 {
-            delta.map(|n| (n.saturating_mul(unit) as f64 / elapsed) as u64)
-        } else {
-            [0, 0]
+        match elapsed {
+            t if t > 0.0 => delta.map(|n| (n.saturating_mul(unit) as f64 / t) as u64),
+            _ => [0, 0],
         }
     }
 }
@@ -167,7 +156,7 @@ struct Storage {
 
 // The OS driver owns native resources. A sample failure must never
 // replace either the network baseline or the most recent good CPU read.
-pub struct Collector {
+pub(crate) struct Collector {
     host: Host,
     driver: Driver,
 }
@@ -233,26 +222,26 @@ struct Readings<N> {
 }
 
 impl Collector {
-    pub fn new(ifaces: Ifaces) -> Self {
+    pub(crate) fn new(ifaces: Ifaces) -> Self {
         let (driver, boot, identity) = Driver::init();
         Self { driver, host: Host::new(ifaces, boot, identity) }
     }
 
-    pub fn facts(&mut self) -> Arc<Facts> {
+    pub(crate) fn facts(&mut self) -> Arc<Facts> {
         let (addresses, hostname) = Driver::local_identity();
         self.host.facts(addresses, hostname)
     }
 
-    pub fn counted_ifaces(&self) -> Vec<String> {
+    pub(crate) fn counted_ifaces(&self) -> Vec<String> {
         Driver::interface_names(&self.host.ifaces)
     }
 
     #[cfg(windows)]
-    pub fn disk_metrics_ready(&self) -> bool {
+    pub(crate) fn disk_metrics_ready(&self) -> bool {
         self.driver.disk_metrics_ready()
     }
 
-    pub fn capacities(&mut self) -> Capacities {
+    pub(crate) fn capacities(&mut self) -> Capacities {
         let sample = self.driver.capacity_sample(DiskInventory { totals_only: true, ..DiskInventory::default() });
         Capacities {
             mem_total: sample.memory.0,
@@ -263,11 +252,11 @@ impl Collector {
 
     /// Take the clock and interface snapshot once before calling a native
     /// driver. All rates in a frame use that same monotonic timestamp.
-    pub fn collect(&mut self) -> Metrics {
-        let now = Instant::now();
+    pub(crate) fn collect(&mut self) -> Metrics {
+        let at = Instant::now();
         let mut frame = Metrics { iface: self.host.ifaces.spec.clone(), ..Metrics::default() };
-        let sample = self.driver.sample(&self.host.ifaces, now, &mut frame);
-        self.host.project(&mut frame, now, sample);
+        let sample = self.driver.sample(&self.host.ifaces, at, &mut frame);
+        self.host.project(&mut frame, at, sample);
         frame
     }
 }
@@ -322,7 +311,7 @@ impl CpuSample {
 mod tests {
     use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
 
-    use super::network::valid_iface_name;
+    use super::network::{epoch, valid_iface_name};
     use super::*;
     #[test]
     fn hello_reuses_unchanged_facts_and_preserves_the_previous_snapshot() {
@@ -622,13 +611,13 @@ mod tests {
         let mut inventory = DiskInventory::default();
         let size = DiskInventory::MIN_DISK_MOUNT_BYTES + 1;
         for id in (0..32).rev() {
-            inventory.record(format!("/{id:02}"), size, 3, || "test".into());
+            inventory.record(format!("/{id:02}"), (size, 3), || "test".into());
             assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
         }
-        inventory.record("/", size - 1, 1, || unreachable!());
+        inventory.record("/", (size - 1, 1), || unreachable!());
         let DiskInventory { total, used, visible: volumes, .. } = inventory;
         let mut brief = DiskInventory { totals_only: true, ..DiskInventory::default() };
-        brief.record("/home", size, 2, || unreachable!());
+        brief.record("/home", (size, 2), || unreachable!());
         assert!(brief.visible.is_empty() && brief.total == size && brief.used == 2);
         assert_eq!((total, used), (33 * size - 1, 97));
         let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
@@ -637,7 +626,7 @@ mod tests {
 
     #[test]
     fn host_collector_smoke_check() {
-        let mut collector = Collector::default();
+        let mut collector = Collector::new(Ifaces::default());
         #[cfg(windows)]
         {
             let limit = Instant::now() + Duration::from_secs(5);
