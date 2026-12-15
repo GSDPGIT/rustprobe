@@ -137,6 +137,12 @@ impl CounterWindow {
     }
 }
 
+// Until saturation, the low word of the extended count is the previous reading.
+#[cfg(any(target_os = "macos", test))]
+fn extend_byte_count(previous: u64, current: u64) -> u64 {
+    previous.saturating_add(u64::from((current as u32).wrapping_sub(previous as u32)))
+}
+
 fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
     for i in 0..2 {
         sum[i] = sum[i].saturating_add(next[i].saturating_sub(before[i]));
@@ -181,15 +187,27 @@ impl Host {
         Arc::clone(&self.identity)
     }
 
-    fn report_links<N: AsRef<str>>(
-        &mut self,
-        frame: &mut Metrics,
-        rows: Option<&[(N, u64, u64)]>,
-        at: Instant,
-    ) {
+    fn project<N: AsRef<str>>(&mut self, frame: &mut Metrics, at: Instant, sample: Readings<N>) {
+        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = CpuSample::advance(&mut self.cpu, sample.cpu);
         (frame.boot_id, frame.net_rx_total, frame.net_tx_total, frame.net_rx, frame.net_tx) =
-            self.network.report(&self.boot, rows, at);
+            self.network.report(&self.boot, sample.links.as_deref(), at);
+        (frame.tcp, frame.udp) = sample.sockets;
+        let Storage { memory, swap, disks } = sample.storage;
+        (frame.mem_total, frame.mem_used, frame.mem_cached) = memory;
+        (frame.swap_total, frame.swap_used) = swap;
+        frame.disk_total = disks.total;
+        frame.disk_used = disks.used;
+        frame.disks = disks.visible;
     }
+}
+
+// Native readers have no access to previous baselines. Even a partial
+// poll advances each successful counter exactly once, on the same clock.
+struct Readings<N> {
+    cpu: Option<CpuSample>,
+    links: Option<Vec<(N, u64, u64)>>,
+    sockets: (u32, u32),
+    storage: Storage,
 }
 
 impl Collector {
@@ -226,7 +244,8 @@ impl Collector {
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
         let mut frame = Metrics { iface: self.host.ifaces.spec.clone(), ..Metrics::default() };
-        self.driver.sample_into(&mut self.host, now, &mut frame);
+        let sample = self.driver.sample(&self.host.ifaces, now, &mut frame);
+        self.host.project(&mut frame, now, sample);
         frame
     }
 }
@@ -234,16 +253,6 @@ impl Collector {
 #[cfg(not(target_os = "linux"))]
 fn link_names(rows: Vec<(String, u64, u64)>) -> Vec<String> {
     rows.into_iter().map(|row| row.0).collect()
-}
-
-impl Metrics {
-    fn set_storage(&mut self, sample: Storage) {
-        (self.mem_total, self.mem_used, self.mem_cached) = sample.memory;
-        (self.swap_total, self.swap_used) = sample.swap;
-        self.disk_total = sample.disks.total;
-        self.disk_used = sample.disks.used;
-        self.disks = sample.disks.visible;
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -257,6 +266,16 @@ struct CpuSample {
 type CpuLoad = (f32, Option<f32>, Option<f32>);
 
 impl CpuSample {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", test))]
+    fn states<const N: usize>(cores: impl IntoIterator<Item = [u64; N]>, idle: usize) -> Self {
+        let mut sample = Self::default();
+        for ticks in cores {
+            sample.idle = sample.idle.saturating_add(ticks[idle]);
+            sample.total = ticks.into_iter().fold(sample.total, u64::saturating_add);
+        }
+        sample
+    }
+
     fn delta(self, before: Self) -> CpuLoad {
         let ticks = self.total.saturating_sub(before.total) as f32;
         let percent = |amount: f32| {
@@ -273,12 +292,6 @@ impl CpuSample {
         reading.map_or((0.0, None, None), |now| {
             now.delta(baseline.replace(now).unwrap_or(now))
         })
-    }
-}
-
-impl Host {
-    fn report_cpu(&mut self, frame: &mut Metrics, reading: Option<CpuSample>) {
-        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = CpuSample::advance(&mut self.cpu, reading);
     }
 }
 
@@ -307,6 +320,8 @@ mod tests {
 
     #[test]
     fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
+        let cores = CpuSample::states([[1, 2, 30, 4], [10, 20, 3, 40]], 2);
+        assert_eq!((cores.total, cores.idle), (110, 33));
         let mut previous = None;
         let sample = |total, idle| Some(CpuSample { total, idle, ..CpuSample::default() });
         for (reading, busy) in [
@@ -512,6 +527,9 @@ mod tests {
 
     #[test]
     fn owned_and_borrowed_interface_reports_match_through_churn() {
+        let wrapped = extend_byte_count(u64::from(u32::MAX) - 1, 3);
+        assert_eq!(extend_byte_count(wrapped, 7), (1 << 32) + 7);
+        assert_eq!(extend_byte_count(u64::MAX, 4), u64::MAX);
         let mut owned = NetRateTracker::default();
         let mut borrowed = NetRateTracker::default();
         let origin = Instant::now();

@@ -9,7 +9,7 @@ use std::{collections::HashMap, fs, path::Path, time::Instant};
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
-use super::{accumulate, skip_iface, CounterWindow, DiskInventory, Facts, Host, Ifaces, Metrics, Storage};
+use super::{accumulate, skip_iface, CounterWindow, DiskInventory, Facts, Ifaces, Metrics, Readings, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -135,13 +135,11 @@ impl Driver {
         )
     }
 
-    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
-        frame.set_storage(self.capacity_sample(DiskInventory::default()));
+    pub(super) fn sample(&mut self, ifaces: &Ifaces, now: Instant, frame: &mut Metrics) -> Readings<&str> {
+        let storage = self.capacity_sample(DiskInventory::default());
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
-        self.sample_network(host, frame, now);
-        (frame.tcp, frame.udp) = read_socket_totals();
-        host.report_cpu(frame, read_cpu_counters());
-
+        let sockets = read_socket_totals();
+        let cpu = read_cpu_counters();
         let devices = self.ext.read();
         frame.containers_running = devices.containers_running;
         frame.containers_total = devices.containers_total;
@@ -153,16 +151,15 @@ impl Driver {
         frame.load = read_loadavg();
         frame.procs = count_running_procs();
         frame.temp = self.sensors.peak();
-    }
 
-    fn sample_network(&mut self, host: &mut Host, frame: &mut Metrics, now: Instant) {
-        let sys_net = Path::new(SYS_NET);
-        let rows = read_into("/proc/net/dev", &mut self.scratch).map(|table| {
+        // Borrow names from the final read of this poll, without copying /proc.
+        let cache = &mut self.iface_skip_cache;
+        let links = read_into("/proc/net/dev", &mut self.scratch).map(|table| {
             iter_net_dev(table)
-                .filter(|(name, ..)| host.ifaces.includes_linux(sys_net, name, Some(&mut self.iface_skip_cache)))
-                .collect::<Vec<_>>()
+                .filter(|(name, ..)| ifaces.includes_linux(Path::new(SYS_NET), name, Some(cache)))
+                .collect()
         });
-        host.report_links(frame, rows.as_deref(), now);
+        Readings { cpu, links, sockets, storage }
     }
 
     fn sample_disk_io(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
@@ -268,9 +265,7 @@ mod tests {
         assert_eq!((round2(busy), iow.map(round2), stl.map(round2)), (45.0, Some(10.0), Some(10.0)));
         assert_eq!(a.delta(b).0, 0.0);
         let mut collector = Collector::default();
-        let mut frame = Metrics::default();
-        collector.host.report_cpu(&mut frame, read_cpu_counters());
-        assert_eq!(frame.cpu, 0.0);
+        assert_eq!(collector.collect().cpu, 0.0);
         let mut baseline = None;
         assert_eq!(super::super::CpuSample::advance(&mut baseline, Some(a)), (0.0, Some(0.0), Some(0.0)));
         assert_eq!(super::super::CpuSample::advance(&mut baseline, None), (0.0, None, None));

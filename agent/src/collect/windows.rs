@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
-    Addresses, CpuSample, DiskInventory, Facts, Host,
+    Addresses, CpuSample, DiskInventory, Facts, Readings,
     Ifaces, Metrics, Storage,
 };
 
@@ -74,7 +74,7 @@ impl Driver {
 
     // A hello only needs an aggregate; avoid cloning cached mount rows.
     pub(super) fn capacity_sample(&self, mut disks: DiskInventory) -> Storage {
-        let mut sample = memory_and_procs().0;
+        let mut sample = memory_status();
         disks.total = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.total));
         sample.disks = disks;
         sample
@@ -88,18 +88,15 @@ impl Driver {
         (windows_addresses(), windows_hostname())
     }
 
-    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
-        host.report_cpu(frame, read_system_times());
-        let (mut storage, processes) = memory_and_procs();
-        frame.procs = processes;
+    pub(super) fn sample(&self, ifaces: &Ifaces, _now: Instant, frame: &mut Metrics) -> Readings<String> {
+        let cpu = read_system_times();
+        let mut storage = memory_status();
+        frame.procs = process_counts(&mut storage);
         (frame.gpus, frame.smart, frame.temp) = self.devices.read();
         storage.disks = self.drives.read().unwrap_or_default();
-        frame.set_storage(storage);
-
-        let rows = query_net_interfaces(&host.ifaces);
-        host.report_links(frame, rows.as_deref(), now);
-        (frame.tcp, frame.udp) = socket_counts();
+        let links = query_net_interfaces(ifaces);
         frame.uptime = (unsafe { GetTickCount64() } / 1000).max(1);
+        Readings { cpu, links, sockets: socket_counts(), storage }
     }
 }
 
@@ -111,17 +108,15 @@ fn read_system_times() -> Option<CpuSample> {
     let mut idle: FILETIME = unsafe { std::mem::zeroed() };
     let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
     let mut user: FILETIME = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
-    if ok == 0 {
-        return None;
-    }
-    // On Windows, `lpKernelTime` includes `lpIdleTime`.
-    let idle_ticks = filetime_u64(idle);
-    let total_ticks = filetime_u64(kernel).saturating_add(filetime_u64(user));
-    Some(CpuSample { total: total_ticks, idle: idle_ticks, ..CpuSample::default() })
+    // Kernel time already includes idle time.
+    (unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0).then(|| CpuSample {
+        total: filetime_u64(kernel).saturating_add(filetime_u64(user)),
+        idle: filetime_u64(idle),
+        ..CpuSample::default()
+    })
 }
 
-fn memory_and_procs() -> (Storage, u32) {
+fn memory_status() -> Storage {
     let mut sample = Storage::default();
     let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -134,15 +129,19 @@ fn memory_and_procs() -> (Storage, u32) {
         sample.swap = (swap, commit.saturating_sub(used).min(swap));
     }
 
+    sample
+}
+
+fn process_counts(sample: &mut Storage) -> u32 {
     let mut perf: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     perf.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
     if unsafe { GetPerformanceInfo(&mut perf, perf.cb) } == 0 {
-        return (sample, 0);
+        return 0;
     }
     let (total, used, cached) = &mut sample.memory;
     let bytes = (perf.SystemCache as u64).saturating_mul(perf.PageSize as u64);
     *cached = (*total > 0).then(|| bytes.min(total.saturating_sub(*used)));
-    (sample, perf.ProcessCount)
+    perf.ProcessCount
 }
 
 fn scan_fixed_drives() -> DiskInventory {

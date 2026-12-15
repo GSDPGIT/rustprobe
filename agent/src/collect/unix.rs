@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::collect_in_background;
 use super::{
-    lends_address, Addresses, CpuSample, DiskInventory, Facts, Host,
+    lends_address, Addresses, CpuSample, DiskInventory, Facts, Readings,
     Ifaces, Metrics, Storage,
 };
 
@@ -64,9 +64,9 @@ pub(super) struct Driver {
     #[cfg(target_os = "macos")]
     #[allow(deprecated)]
     mach_host: libc::mach_port_t,
-    /// Tracks 32-bit `if_data` byte counter wraparounds on macOS (`prev_rx32, prev_tx32, acc_rx64, acc_tx64`).
+    /// Carry the high bits across 32-bit `if_data` reads, even after an interface gap.
     #[cfg(target_os = "macos")]
-    wrap_counters: HashMap<String, (u32, u32, u64, u64)>,
+    wrap_counters: HashMap<String, [u64; 2]>,
     #[cfg(target_os = "macos")]
     ext: super::refresh::DeviceFeed,
 }
@@ -98,7 +98,7 @@ impl Driver {
     }
 
     pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
-        super::link_names(raw_link_counters(ifaces))
+        super::link_names(raw_link_counters(ifaces).unwrap_or_default())
     }
 
     pub(super) fn capacity_sample(&self, inventory: DiskInventory) -> Storage {
@@ -113,48 +113,41 @@ impl Driver {
         (bsd_addresses(), bsd_hostname())
     }
 
-    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
+    pub(super) fn sample(&mut self, ifaces: &Ifaces, _now: Instant, frame: &mut Metrics) -> Readings<String> {
         #[cfg(target_os = "macos")]
-        let ticks = read_cpu_ticks(self.mach_host);
+        let cpu = read_cpu_ticks(self.mach_host);
         #[cfg(target_os = "freebsd")]
-        let ticks = read_cpu_ticks();
-        host.report_cpu(frame, ticks);
+        let cpu = read_cpu_ticks();
         frame.load = read_loadavg();
-        frame.set_storage(self.capacity_sample(DiskInventory::default()));
-        let rows = self.monotonic_link_counters(&host.ifaces);
-        host.report_links(frame, Some(&rows), now);
-        (frame.tcp, frame.udp) = bsd_socket_counts();
+        let storage = self.capacity_sample(DiskInventory::default());
+        let links = raw_link_counters(ifaces);
+        let sockets = bsd_socket_counts();
         frame.procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         frame.uptime = now_unix.saturating_sub(self.boot_sec).max(1);
 
         #[cfg(target_os = "macos")]
-        {
+        let links = {
             (frame.gpus, frame.smart, frame.temp) = self.ext.read();
-        }
+            links.map(|mut rows| {
+                self.extend_counters(&mut rows);
+                rows
+            })
+        };
+        Readings { cpu, links, sockets, storage }
     }
 
     #[cfg(target_os = "macos")]
-    fn monotonic_link_counters(&mut self, ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
-        let mut rows = raw_link_counters(ifaces);
-        for (name, rx, tx) in &mut rows {
-            let (rx32, tx32) = (*rx as u32, *tx as u32);
-            if let Some(prev) = self.wrap_counters.get_mut(name) {
-                prev.2 = prev.2.saturating_add(u64::from(rx32.wrapping_sub(prev.0)));
-                prev.3 = prev.3.saturating_add(u64::from(tx32.wrapping_sub(prev.1)));
-                (prev.0, prev.1) = (rx32, tx32);
-                (*rx, *tx) = (prev.2, prev.3);
+    fn extend_counters(&mut self, rows: &mut [(String, u64, u64)]) {
+        for (name, rx, tx) in rows {
+            if let Some(prior) = self.wrap_counters.get_mut(name) {
+                *rx = super::extend_byte_count(prior[0], *rx);
+                *tx = super::extend_byte_count(prior[1], *tx);
+                *prior = [*rx, *tx];
             } else {
-                (*rx, *tx) = (u64::from(rx32), u64::from(tx32));
-                self.wrap_counters.insert(name.clone(), (rx32, tx32, *rx, *tx));
+                self.wrap_counters.insert(name.clone(), [*rx, *tx]);
             }
         }
-        rows
-    }
-
-    #[cfg(target_os = "freebsd")]
-    fn monotonic_link_counters(&mut self, ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
-        raw_link_counters(ifaces)
     }
 }
 
@@ -293,21 +286,9 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
         let expected = (cpu_count as usize).saturating_mul(CPU_STATE_MAX);
         let sample = if expected > 0 && len >= expected {
             let slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
-            let mut total = 0u64;
-            let mut idle = 0u64;
-            for cpu in slice.as_chunks::<CPU_STATE_MAX>().0 {
-                let user = u64::from(cpu[libc::CPU_STATE_USER as usize].cast_unsigned());
-                let sys = u64::from(cpu[libc::CPU_STATE_SYSTEM as usize].cast_unsigned());
-                let cpu_idle = u64::from(cpu[libc::CPU_STATE_IDLE as usize].cast_unsigned());
-                let nice = u64::from(cpu[libc::CPU_STATE_NICE as usize].cast_unsigned());
-                total = total
-                    .saturating_add(user)
-                    .saturating_add(sys)
-                    .saturating_add(cpu_idle)
-                    .saturating_add(nice);
-                idle = idle.saturating_add(cpu_idle);
-            }
-            Some(CpuSample { total, idle, ..CpuSample::default() })
+            let cores = slice.as_chunks::<CPU_STATE_MAX>().0.iter()
+                .map(|ticks| ticks.map(|v| u64::from(v.cast_unsigned())));
+            Some(CpuSample::states(cores, libc::CPU_STATE_IDLE as usize))
         } else {
             None
         };
@@ -331,37 +312,19 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
             &mut count,
         )
     };
-    if kr != libc::KERN_SUCCESS {
-        return None;
-    }
-    let user = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_USER as usize]);
-    let sys = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_SYSTEM as usize]);
-    let idle = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_IDLE as usize]);
-    let nice = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_NICE as usize]);
-    let total = user.saturating_add(sys).saturating_add(idle).saturating_add(nice);
-    Some(CpuSample { total, idle, ..CpuSample::default() })
+    (kr == libc::KERN_SUCCESS).then(|| {
+        CpuSample::states([cpu_load.cpu_ticks.map(u64::from)], libc::CPU_STATE_IDLE as usize)
+    })
 }
 
 #[cfg(target_os = "freebsd")]
 fn read_cpu_ticks() -> Option<CpuSample> {
-    let mut times = [0 as libc::c_long; 5];
-    let mut len: libc::size_t = std::mem::size_of_val(&times);
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.cp_time".as_ptr(),
-            times.as_mut_ptr().cast::<c_void>(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let vals: [u64; 5] = times.map(|v| u64::try_from(v).unwrap_or(0));
-    let total = vals.iter().copied().fold(0u64, u64::saturating_add);
-    let idle = vals[4];
-    Some(CpuSample { total, idle, ..CpuSample::default() })
+    const WIDTH: usize = std::mem::size_of::<libc::c_long>();
+    let mut buf = [0; 5 * WIDTH];
+    let bytes = sysctl_into(c"kern.cp_time", &mut buf)?;
+    let times: [[u8; WIDTH]; 5] = bytes.as_chunks::<WIDTH>().0.try_into().ok()?;
+    let values = times.map(|v| u64::try_from(libc::c_long::from_ne_bytes(v)).unwrap_or(0));
+    Some(CpuSample::states([values], 4))
 }
 
 #[cfg(target_os = "macos")]
@@ -513,10 +476,13 @@ fn scan_bsd_mounts(mut volumes: DiskInventory) -> DiskInventory {
     volumes
 }
 
-fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
+fn raw_link_counters(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
-        return Vec::new();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return None;
+    }
+    if ifap.is_null() {
+        return Some(Vec::new());
     }
 
     let mut out: Vec<(String, u64, u64)> = Vec::new();
@@ -555,7 +521,7 @@ fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
     unsafe {
         libc::freeifaddrs(ifap);
     }
-    out
+    Some(out)
 }
 
 fn bsd_addresses() -> (String, String) {
@@ -565,8 +531,8 @@ fn bsd_addresses() -> (String, String) {
 }
 
 fn bsd_socket_counts() -> (u32, u32) {
-    let tcp = sysctl_u64(c"net.inet.tcp.pcbcount").unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-    let udp = sysctl_u64(c"net.inet.udp.pcbcount").unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+    let [tcp, udp] = [c"net.inet.tcp.pcbcount", c"net.inet.udp.pcbcount"]
+        .map(|name| sysctl_u64(name).unwrap_or(0).min(u64::from(u32::MAX)) as u32);
     (tcp, udp)
 }
 
