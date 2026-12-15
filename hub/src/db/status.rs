@@ -105,7 +105,7 @@ impl Db {
         self.write(TransactionBehavior::Immediate, |tx| {
             let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
             Self::purge_status_subscriptions(tx, &slug)?;
-            Ok(tx.execute("DELETE FROM status_page WHERE id = ?1", [id])? > 0)
+            apply_changed(tx, "DELETE FROM status_page WHERE id = ?1", [id])
         })
     }
 
@@ -151,15 +151,14 @@ impl Db {
         let now = crate::unix_now();
         let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let resolved = input.status == "resolved";
-        let changed = self.conn().execute(
+        self.change_one(
             "UPDATE incident
              SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
                  node_ids = COALESCE(?7, node_ids), updated_at = ?8,
                  resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
              WHERE id = ?1",
             params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, resolved],
-        )?;
-        Ok(changed > 0)
+        )
     }
 
     delete_by_id!(delete_incident, incident);

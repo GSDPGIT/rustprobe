@@ -180,23 +180,21 @@ impl Db {
     }
 
     pub(crate) fn update_domain_watch_in(tx: &Connection, id: i64, input: &DomainWatchInput) -> Result<bool> {
-        let changed = tx.execute(
+        apply_changed(tx,
             "UPDATE domain_watch SET domain_days = CASE WHEN domain = ?3 THEN domain_days ELSE NULL END, \
              cert_days = CASE WHEN domain = ?3 AND port = ?4 THEN cert_days ELSE NULL END, \
              last_check_at = CASE WHEN domain = ?3 AND port = ?4 AND expect_dns = ?5 THEN last_check_at ELSE 0 END, \
              name = ?2, domain = ?3, port = ?4, expect_dns = ?5, interval_secs = ?6, alert_days = ?7 WHERE id = ?1",
             params![id, input.name, input.domain, i64::from(input.port), input.expect_dns, input.interval_secs, input.alert_days],
-        )?;
-        Ok(changed > 0)
+        )
     }
 
     pub(crate) fn save_domain_watch_result(&self, id: i64, res: &DomainWatchCheckResult) -> Result<bool> {
-        let changed = self.conn().execute(
+        self.change_one(
             "UPDATE domain_watch SET domain_days = COALESCE(?2, domain_days), cert_days = ?3, chain_ok = ?4, \
              dns_ok = ?5, resolved_ips = ?6, last_error = ?7, last_check_at = ?8 WHERE id = ?1",
             params![id, res.domain_days, res.cert_days, i64::from(res.chain_ok), i64::from(res.dns_ok), res.resolved_ips, res.last_error, res.checked_at],
-        )?;
-        Ok(changed > 0)
+        )
     }
 
     delete_by_id!(delete_domain_watch, domain_watch);
@@ -251,11 +249,10 @@ impl Db {
     }
 
     pub(crate) fn update_push_check_in(tx: &Connection, id: i64, input: &PushCheckInput) -> Result<bool> {
-        let changed = tx.execute(
+        apply_changed(tx,
             "UPDATE push_check SET name = ?2, group_name = ?3, interval_secs = ?4, grace_secs = ?5, notify = ?6, public = ?7, node_id = ?8, chain = ?9, alert_after = ?10 WHERE id = ?1",
             params![id, input.name, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
-        )?;
-        Ok(changed > 0)
+        )
     }
 
     pub(crate) fn record_push_ping(
@@ -347,7 +344,7 @@ impl Db {
     // Claim transitions atomically, even for targets that have never reported.
     // A concurrent heartbeat cannot slip between a scan and a separate update.
     pub(crate) fn expire_checks(&self, now: i64) -> Result<Vec<PushCheckRow>> {
-        let mut expired = self.write(TransactionBehavior::Deferred, |tx| {
+        let mut expired: Vec<PushCheckRow> = self.write(TransactionBehavior::Deferred, |tx| {
             read_rows(tx, PushCheckRow::EXPIRE, [now], |row| PushCheckRow::decode(row, &self.keyring, false))
         })?;
         // SQLite does not order RETURNING rows.

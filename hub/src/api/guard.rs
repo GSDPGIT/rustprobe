@@ -31,7 +31,7 @@ struct AuthoredBody;
 
 impl SessionMeta {
     pub(super) fn groups(&self) -> impl Iterator<Item = &str> {
-        self.allowed_groups.split(',').map(str::trim).filter(|part| !part.is_empty())
+        crate::csv_items(&self.allowed_groups)
     }
 
     pub fn allows_group(&self, group_name: &str) -> bool {

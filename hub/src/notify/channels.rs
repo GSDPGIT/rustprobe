@@ -305,10 +305,6 @@ impl Delivery {
     }
 }
 
-pub(super) fn selectors(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(',').map(str::trim).filter(|item| !item.is_empty())
-}
-
 pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
     if !row.enabled || note.event == "test" {
         return row.enabled;
@@ -321,11 +317,11 @@ pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
                 || key.eq_ignore_ascii_case(bucket)
                 || stem.is_some_and(|base| key.eq_ignore_ascii_case(base))
         };
-        if !selectors(&row.events).any(accepts) {
+        if !crate::csv_items(&row.events).any(accepts) {
             return false;
         }
     }
-    let mut groups = selectors(&row.groups).peekable();
+    let mut groups = crate::csv_items(&row.groups).peekable();
     note.node.is_empty() || groups.peek().is_none()
         || groups.any(|allowed| note.groups.iter().any(|g| allowed.eq_ignore_ascii_case(g)))
 }

@@ -23,8 +23,7 @@ impl PanelUserBody {
             return Err(bad("授权分组列表长度不合法"));
         }
         // The all-groups marker is already a single trimmed item.
-        let items = groups.split(',').map(str::trim).filter(|group| !group.is_empty());
-        self.allowed_groups = items.collect::<Vec<_>>().join(",");
+        self.allowed_groups = crate::normalized_groups(groups);
         Ok(self)
     }
 

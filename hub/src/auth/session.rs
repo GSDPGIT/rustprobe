@@ -409,13 +409,7 @@ pub fn proxy_ip_secret_from_env() -> Option<String> {
 
 fn trusted_proxies() -> &'static [IpAddr] {
     static LIST: OnceLock<Vec<IpAddr>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        std::env::var("RUSTPROBE_TRUSTED_PROXY_IPS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
-            .collect()
-    })
+    LIST.get_or_init(|| crate::proxy_addresses("RUSTPROBE_TRUSTED_PROXY_IPS"))
 }
 
 fn parse_ip_token(raw: &str) -> Option<IpAddr> {

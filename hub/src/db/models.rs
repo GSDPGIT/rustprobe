@@ -1022,7 +1022,7 @@ fn distinct_ids(ids: impl Iterator<Item = i64>) -> impl Iterator<Item = i64> {
 }
 
 pub(super) fn parse_id_csv(raw: &str) -> Vec<i64> {
-    distinct_ids(raw.split(',').filter_map(|part| part.trim().parse().ok())).collect()
+    distinct_ids(crate::csv_items(raw).filter_map(|id| id.parse().ok())).collect()
 }
 
 pub(super) fn format_id_csv(ids: &[i64]) -> String {

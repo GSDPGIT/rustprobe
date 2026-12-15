@@ -3,7 +3,7 @@
 use super::sql::*;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-use sha2::{Digest, Sha256};
+pub(super) use crate::auth::sha256 as sha256_hex;
 use tracing::info;
 
 use crate::crypto::{Keyring, ENC_PREFIX};
@@ -71,10 +71,6 @@ pub(super) fn is_encrypted_setting(key: &str) -> bool {
     ENCRYPTED_SETTINGS.contains(&key)
 }
 
-pub(super) fn sha256_hex(input: &str) -> String {
-    hex::encode(Sha256::digest(input.as_bytes()))
-}
-
 pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     super::read_optional(conn, "SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0))
 }
@@ -112,17 +108,10 @@ pub(super) fn next_id(tx: &Transaction<'_>, table: &str) -> Result<i64> {
     Ok(next)
 }
 
-pub(super) fn visit_columns(db: &Connection, table: &str, mut accept: impl FnMut(String)) -> Result<()> {
-    visit_rows(db, "SELECT name FROM pragma_table_info(?1)", [table], |row| {
-        accept(row.get(0)?);
-        Ok(())
-    })
-}
+pub(super) const TABLE_COLUMNS: &str = "SELECT name FROM pragma_table_info(?1)";
 
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
-    let mut names = HashSet::new();
-    visit_columns(conn, table, |name| { names.insert(name); })?;
-    Ok(names)
+    read_rows(conn, TABLE_COLUMNS, [table], |row| row.get(0))
 }
 
 const EMPTY: &str = "TEXT NOT NULL DEFAULT ''";
@@ -504,11 +493,15 @@ impl Changes {
         let columns = match self.0.entry(table) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let names = columns_of(conn, table)?;
+                let names: HashSet<_> = read_rows(conn, TABLE_COLUMNS, [table], |row| {
+                    let mut name: String = row.get(0)?;
+                    name.make_ascii_lowercase();
+                    Ok(name)
+                })?;
                 if optional && names.is_empty() {
                     return Ok(());
                 }
-                slot.insert(names.into_iter().map(|s| s.to_ascii_lowercase()).collect())
+                slot.insert(names)
             }
         };
         for &(name, spec) in fields {
@@ -548,7 +541,7 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
 
     // Materialize each source before updating the same table. Do not read
     // through the active UPDATE cursor or re-seal already migrated values.
-    let triples = |sql| super::read_rows(conn, sql, [], |r| {
+    let triples = |sql| read_rows::<_, Vec<_>>(conn, sql, [], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     });
     let mut store_node = conn.prepare_cached("UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1")?;

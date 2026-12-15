@@ -63,7 +63,7 @@ async fn country(app: &Shared, addr: &str, rir: bool) -> reqwest::Result<Option<
     Ok(if rir { parse_ripestat_whois_country(&text) } else { iso2_country(&text) })
 }
 
-pub(super) fn schedule_locate(app: Shared, node_id: i64, addr: String) {
+pub(super) fn schedule_locate(app: &Shared, node_id: i64, addr: &str) {
     {
         let mut recent = lock(&GEO_COOLDOWN);
         if recent.get(&node_id).is_some_and(|at| at.elapsed() < GEO_RETRY_GAP) {
@@ -72,6 +72,8 @@ pub(super) fn schedule_locate(app: Shared, node_id: i64, addr: String) {
         recent.insert(node_id, Instant::now());
     }
 
+    let app = app.clone();
+    let addr = addr.to_owned();
     tokio::spawn(async move {
         let (geo, whois) = tokio::join!(country(&app, &addr, false), country(&app, &addr, true));
         let save = |result: reqwest::Result<Option<String>>, label: &str, write: fn(&Db, i64, &str, &str) -> anyhow::Result<()>| {

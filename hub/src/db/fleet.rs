@@ -211,7 +211,7 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
         return Ok(state);
     }
     // Repair only an existing node, then read the real database defaults.
-    if conn.execute("INSERT OR IGNORE INTO traffic (node_id) SELECT id FROM node WHERE id = ?1", [node_id])? > 0 {
+    if apply_changed(conn, "INSERT OR IGNORE INTO traffic (node_id) SELECT id FROM node WHERE id = ?1", [node_id])? {
         warn!("node {node_id}: healed missing traffic row");
     }
     Ok(statement.query_row([node_id], decode)?)
@@ -570,7 +570,7 @@ impl Db {
         let writer = self.conn();
         Self::check_unique(&writer, &digest, Some(id))?;
         let sql = "UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1";
-        Ok(writer.execute(sql, (id, sealed, digest))? > 0)
+        apply_changed(&writer, sql, (id, sealed, digest))
     }
 
     pub(crate) fn node_by_token(&self, token: &str) -> Result<Option<i64>> {

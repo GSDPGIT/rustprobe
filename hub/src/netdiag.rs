@@ -66,10 +66,7 @@ pub fn diagnose_node(
 }
 
 pub fn parse_rbl_hits(csv: &str) -> Vec<String> {
-    if csv.is_empty() {
-        return Vec::new();
-    }
-    csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    crate::csv_items(csv).map(str::to_owned).collect()
 }
 
 pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -551,7 +548,7 @@ pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult 
     resolved_strs.dedup();
     let resolved_ips = resolved_strs.join(",");
 
-    let expected: HashSet<IpAddr> = w.expect_dns.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let expected: HashSet<IpAddr> = crate::csv_items(&w.expect_dns).filter_map(|ip| ip.parse().ok()).collect();
     let dns_error = match resolved.as_slice() {
         [] => Some("DNS 未解析到任何记录".to_owned()),
         ips if !expected.is_empty() && ips.iter().any(|ip| !expected.contains(ip)) => {
@@ -678,7 +675,7 @@ pub(crate) fn validate_domain_watch(b: DomainWatchInput) -> Result<DomainWatchIn
         return Err("提前告警天数需在 0-365 天之间".into());
     }
     let mut expect_ips = Vec::new();
-    for item in b.expect_dns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for item in crate::csv_items(&b.expect_dns) {
         match item.parse::<IpAddr>() {
             Ok(ip) if is_public_ip(ip) => expect_ips.push(ip.to_string()),
             Ok(_) => return Err("预期 DNS 白名单仅支持公网 IP".into()),

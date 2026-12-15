@@ -253,9 +253,7 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
             return Err("自定义域名格式不合法（请填写类似 status.example.com 的纯域名）");
         }
     }
-    let groups = raw.groups.as_deref().map(|csv| {
-        csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")
-    });
+    let groups = raw.groups.as_deref().map(crate::normalized_groups);
     if groups.as_ref().is_some_and(|g| g.len() > 512 || g.chars().any(char::is_control)) {
         return Err("状态页分组列表过长或包含控制字符");
     }

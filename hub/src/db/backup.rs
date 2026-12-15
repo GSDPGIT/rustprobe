@@ -7,7 +7,7 @@ use anyhow::Context;
 use tracing::{info, warn};
 
 use super::schema::{
-    check_encrypted_credentials, columns_of, visit_columns, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
+    check_encrypted_credentials, columns_of, TABLE_COLUMNS, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
     initialize, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
@@ -124,8 +124,9 @@ impl Db {
         migrate(&reference, SCHEMA_VERSION, &ref_keyring)?;
         for table in managed_tables() {
             let mut required = columns_of(&reference, table)?;
-            visit_columns(&candidate, table, |column| {
-                required.remove(&column);
+            super::visit_rows(&candidate, TABLE_COLUMNS, [table], |column| {
+                required.remove(column.get_ref(0)?.as_str()?);
+                Ok(())
             })?;
             if !required.is_empty() {
                 let mut missing: Vec<_> = required.into_iter().collect();

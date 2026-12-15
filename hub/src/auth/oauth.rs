@@ -142,7 +142,7 @@ impl Callback {
 // ---- GitHub OAuth ----
 
 pub fn allowed_logins(raw: &str) -> Vec<String> {
-    raw.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+    crate::csv_items(raw).map(str::to_lowercase).collect()
 }
 
 pub(crate) fn github_id(entry: &str) -> Option<u64> {
@@ -311,7 +311,7 @@ pub fn oidc_enabled(app: &App) -> bool {
         && app
             .db
             .get("oidc_admin_subjects")
-            .is_some_and(|csv| csv.split(',').map(str::trim).any(|s| !s.is_empty()))
+            .is_some_and(|csv| crate::csv_items(csv).next().is_some())
 }
 
 pub fn oidc_name(app: &App) -> String {

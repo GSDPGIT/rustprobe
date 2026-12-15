@@ -223,7 +223,7 @@ pub async fn create_api_key(
     let raw = reply::input(body, "API Key 参数格式不对")?;
     let name = super::guard::caption(&raw.name, 64, true, "API Key 名称不能为空，最多 64 个字，不能含控制字符").map_err(bad)?;
     let mut scopes = Vec::new();
-    for item in raw.scopes.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for item in crate::csv_items(&raw.scopes) {
         let lower = item.to_ascii_lowercase();
         if !matches!(lower.as_str(), "metrics" | "read" | "widget") {
             return Err(bad("API Key 权限范围只能包含 metrics、read 和 widget"));

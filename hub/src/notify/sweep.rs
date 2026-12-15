@@ -12,7 +12,7 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 
 use super::{
-    channels::{has_any_channel, selectors, AlertPolicy, FLAP_GRACE_SECS},
+    channels::{has_any_channel, AlertPolicy, FLAP_GRACE_SECS},
     dispatch::{emit, format_clock, send, Note},
 };
 use crate::{agent_ws::{ContainerInfo, Report, SmartInfo}, db::Node, failure_log::Recurring, calendar_zone::Zone, App, Shared};
@@ -206,7 +206,7 @@ fn group_filter(app: &App) -> impl Fn(&str) -> bool {
 
 fn groups_from(values: &HashMap<String, String>) -> impl Fn(&str) -> bool + use<> {
     let raw = values.get("notify_groups").map_or("", String::as_str);
-    let groups: Vec<_> = selectors(raw).map(str::to_owned).collect();
+    let groups: Vec<_> = crate::csv_items(raw).map(str::to_owned).collect();
     move |name| groups.is_empty() || groups.iter().any(|g| g.eq_ignore_ascii_case(name.trim()))
 }
 

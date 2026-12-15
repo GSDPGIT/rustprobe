@@ -38,14 +38,7 @@ pub fn trusted_observed_address(peer: IpAddr, headers: &axum::http::HeaderMap) -
     use std::sync::OnceLock;
 
     static TRUSTED: OnceLock<Vec<IpAddr>> = OnceLock::new();
-    let trusted = TRUSTED.get_or_init(|| {
-        std::env::var("RUSTPROBE_DDNS_PROXY_IPS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|address| address.trim().parse::<IpAddr>().ok())
-            .map(|address| address.to_canonical())
-            .collect()
-    });
+    let trusted = TRUSTED.get_or_init(|| crate::proxy_addresses("RUSTPROBE_DDNS_PROXY_IPS"));
     let peer = peer.to_canonical();
     if crate::auth::has_conflicting_ip_headers(headers) {
         return None;

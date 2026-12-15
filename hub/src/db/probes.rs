@@ -333,8 +333,8 @@ impl Db {
             id, &task.name, &task.target, task.interval, task.auto_join, kind,
             task.expect_code, &task.expect_keyword, pin, &task.chain,
         );
-        let changed = tx.prepare_cached(sql)?.execute(values)?;
-        require!(task.id <= 0 || changed != 0, "监控不存在，可能已被删除");
+        let changed = apply_changed(tx, sql, values)?;
+        require!(task.id <= 0 || changed, "监控不存在，可能已被删除");
 
         let base = match task.base.as_deref() {
             Some(original) if task.id > 0 => original,
@@ -457,13 +457,12 @@ impl Db {
             "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login' AND received_at < ?2",
             params![node_id, now.saturating_sub(7 * 86_400)],
         )?;
-        let inserted = conn.execute(
+        apply_changed(&conn,
             "INSERT OR IGNORE INTO agent_event (node_id, kind, event_key, detail, received_at)
              SELECT id, 'ssh_login', ?2, ?3, ?4 FROM node WHERE id = ?1 AND (probe_extra & 4) != 0
                AND (SELECT COUNT(*) FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login') < 4096",
             params![node_id, id, addr, now],
-        )?;
-        Ok(inserted != 0)
+        )
     }
 
     pub(crate) fn apply_chain_alert(&self, node_id: i64, task_id: i64, chain_ok: bool, now: i64) -> Result<bool> {
@@ -478,7 +477,7 @@ impl Db {
             )?;
             return Ok(false);
         }
-        let written = conn.execute(
+        apply_changed(&conn,
             "INSERT INTO agent_event (node_id, kind, event_key, received_at)
              SELECT ?1, 'tls_chain', ?2, ?4 FROM ping_node AS a
              JOIN ping_task AS t ON t.id = a.task_id
@@ -487,8 +486,7 @@ impl Db {
              ON CONFLICT (node_id, kind, event_key) DO UPDATE SET received_at = excluded.received_at
              WHERE agent_event.received_at <= excluded.received_at - 86400",
             params![node_id, key, task_id, now],
-        )?;
-        Ok(written != 0)
+        )
     }
 
     pub(crate) fn focus_probes(&self, audience: ProbeScope, limit: usize) -> Result<Map<String, Value>> {
@@ -506,8 +504,8 @@ impl Db {
                       ORDER BY n.sort, n.id, t.sort, t.id";
         let samples = "SELECT ts, latency FROM ping_record
                        WHERE node_id = ?1 AND task_id = ?2 ORDER BY ts DESC LIMIT ?3";
-        let mut probes = Map::new();
         self.snapshot(|conn| {
+            let mut probes = Map::new();
             let mut series = conn.prepare_cached(samples)?;
             let mut previous = None;
             // The first pin in fleet order wins. Scoped readers can include
@@ -542,9 +540,9 @@ impl Db {
                 });
                 probes.insert(node.to_string(), card);
                 Ok(())
-            })
-        })?;
-        Ok(probes)
+            })?;
+            Ok(probes)
+        })
     }
 
     pub(crate) fn insert_pings(

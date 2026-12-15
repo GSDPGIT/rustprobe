@@ -87,7 +87,7 @@ mod sql {
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
     pub(super) use serde_json::{json, Value};
 
-    pub(super) use super::{verified_lookup, apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
+    pub(super) use super::{verified_lookup, apply_changed, apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
 }
 
 use std::{
@@ -314,13 +314,11 @@ pub(crate) struct CachedState {
 }
 
 pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<CachedState> {
-    let mut settings = HashMap::new();
-    visit_rows(conn, "SELECT key, value FROM setting", [], |row| {
+    let settings = read_rows(conn, "SELECT key, value FROM setting", [], |row| {
         let key: String = row.get(0)?;
         let raw: String = row.get(1)?;
         let value = if schema::is_encrypted_setting(&key) { keyring.open(&raw) } else { raw };
-        settings.insert(key, value);
-        Ok(())
+        Ok((key, value))
     })?;
     let has_passkeys = scalar(conn, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
     Ok(CachedState { settings, has_passkeys })
@@ -434,10 +432,15 @@ fn covers_selection(ids: &[i64], affected: usize) -> bool {
     affected == ids.len() || ids.iter().collect::<std::collections::HashSet<_>>().len() == affected
 }
 
-// Mutations that only need success/failure share the connection's statement
-// cache. Leave affected-row checks and domain constraints to their callers.
+// One prepared write path for both the live writer and transactions.
+// Decide from this statement's row count, never a connection-wide counter.
+fn apply_changed(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<bool> {
+    let mut statement = conn.prepare_cached(sql)?;
+    Ok(statement.execute(values)? != 0)
+}
+
 fn apply_sql(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<()> {
-    conn.prepare_cached(sql)?.execute(values).map(drop).map_err(Into::into)
+    apply_changed(conn, sql, values).map(drop)
 }
 
 // The caller chooses a read snapshot or the writer (which flushes pending
@@ -496,12 +499,14 @@ fn visit_rows(
     walk(&mut query, args, consume)
 }
 
-fn read_rows<T>(
+// Let the caller choose the collection: lists keep row order, snapshots
+// and schema lookups build their final map or set without a staging Vec.
+fn read_rows<T, Rows: FromIterator<T>>(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
     decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>> {
+) -> Result<Rows> {
     let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(params, decode)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -547,9 +552,7 @@ impl Db {
     }
 
     fn change_one(&self, sql: &'static str, args: impl rusqlite::Params) -> Result<bool> {
-        let writer = self.conn();
-        let changed = writer.prepare_cached(sql)?.execute(args)?;
-        Ok(changed != 0)
+        apply_changed(&self.conn(), sql, args)
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -865,7 +868,10 @@ impl Db {
                 }
             }
             let sql = "SELECT key, value FROM setting WHERE key GLOB 'theme_config:*'";
-            updates.extend(read_rows(tx, sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?);
+            visit_rows(tx, sql, [], |row| {
+                updates.push((row.get(0)?, row.get(1)?));
+                Ok(())
+            })?;
             Ok(result)
         })
     }

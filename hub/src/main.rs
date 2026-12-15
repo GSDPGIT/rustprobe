@@ -89,6 +89,24 @@ pub(crate) use runtime::router;
 
 pub(crate) type Shared = Arc<App>;
 
+// Unquoted configuration lists preserve order and duplicates. Callers
+// decide whether to validate, normalize case or deduplicate individual items.
+fn csv_items(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',').map(str::trim).filter(|item| !item.is_empty())
+}
+
+fn normalized_groups(raw: &str) -> String {
+    csv_items(raw).collect::<Vec<_>>().join(",")
+}
+
+// Parse each policy independently: forwarded addresses and DDNS have
+// separate allowlists, even when the deployment uses the same proxy.
+fn proxy_addresses(key: &str) -> Vec<std::net::IpAddr> {
+    let raw = std::env::var(key).unwrap_or_default();
+    csv_items(&raw).filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical()).collect()
+}
+
 /// Persisted seconds only; deadlines and backoff always use a monotonic clock.
 pub(crate) fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()

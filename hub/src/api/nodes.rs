@@ -111,7 +111,7 @@ fn clean_probes(list: Option<&mut String>, flags: Option<i64>) -> Validation {
         valid(text.len() <= 1024 && !text.chars().any(char::is_control),
             "服务监控目标总长度最多 1024 字节，不能含控制字符")?;
         let mut normalized = Vec::new();
-        for target in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for target in crate::csv_items(text) {
             valid(normalized.len() < agent_ws::MAX_SERVICES, "单个节点最多配置 32 个服务监控目标")?;
             valid(service_target(target), "服务监控目标格式应为 systemd:<单元>、proc:<进程名>、port:<端口> 或 win_svc:<服务名>")?;
             normalized.push(target);

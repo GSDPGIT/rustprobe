@@ -236,6 +236,8 @@ struct ConnState {
     probe_budget: WindowBudget,
     warned_bad: bool,
     session_id: Option<u64>,
+    retry_tasks: bool,
+    location: Option<String>,
     acked_rev: String,
     pending_ssh_ack: Option<String>,
     buffered_pings: Vec<(i64, i64, i64)>,
@@ -330,10 +332,13 @@ pub async fn upgrade_agent<const ECHO_ONLY: bool>(
     }
 
     let token = token.to_owned();
-    let peer = Peer { id: node_id, address: address.to_string(), trusted_peer };
     Ok(bounded_socket(upgrade).on_upgrade(move |ws| async move {
         observe(&app);
-        if let Err(err) = peer.serve(app, &token, ws).await {
+        let peer = Peer {
+            app: &app, id: node_id, address: address.to_string(),
+            trusted_peer, state: ConnState::default(),
+        };
+        if let Err(err) = peer.serve(&token, ws).await {
             debug!("node {node_id} disconnected: {err:#}");
         }
     }))
@@ -401,66 +406,64 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     }
 }
 
-struct Peer {
+// Frame handling, deferred work and acknowledgements have one owner for
+// the lifetime of a transport, including teardown after a failed send.
+struct Peer<'a> {
+    app: &'a Shared,
     id: i64,
     address: String,
     trusted_peer: Option<IpAddr>,
+    state: ConnState,
 }
 
-impl Peer {
-    async fn serve(self, app: Shared, credential: &str, ws: WebSocket) -> Result<()> {
-        let id = self.id;
-        let opened = run_blocking(|| register_session(&app, id, credential));
-        let Some(inbox) = opened else { return Ok(()) };
+impl Peer<'_> {
+    async fn serve(mut self, credential: &str, ws: WebSocket) -> Result<()> {
+        let (app, id) = (self.app, self.id);
+        let Some(inbox) = run_blocking(|| register_session(app, id, credential)) else { return Ok(()) };
         info!("node {id} connected from {}", self.address);
         let session = inbox.session;
-        let mut state = ConnState { session_id: Some(session), ..ConnState::default() };
-        let outcome = self.pump(&app, ws, inbox, &mut state).await;
+        self.state.session_id = Some(session);
+        let outcome = self.pump(ws, inbox).await;
 
-        // Always release this generation even if a send or read failed.
-        let closed = unregister_session(&app, id, session);
+        let closed = unregister_session(app, id, session);
         app.path_probes.disconnect((id, session));
         if closed.is_some() {
             info!("node {id} went offline");
         }
-        run_blocking(|| teardown_session(&app, id, closed.as_ref(), &mut state));
+        run_blocking(|| teardown_session(app, id, closed.as_ref(), &mut self.state));
         outcome
     }
 
-    async fn pump(&self, app: &Shared, mut ws: WebSocket, inbox: Inbox, state: &mut ConnState) -> Result<()> {
+    async fn pump(&mut self, mut ws: WebSocket, inbox: Inbox) -> Result<()> {
         let Inbox { session, mut tasks, mut commands } = inbox;
         let mut hb = tokio::time::interval(HEARTBEAT_EVERY);
         hb.tick().await;
         let mut last_activity = Instant::now();
-        let mut updates = SessionUpdates { app, node_id: self.id, retry_tasks: false, location: None };
+        let route = (self.id, session);
 
         ws.send(Message::Text(capabilities_frame().into())).await?;
-        updates.tasks(&mut ws).await?;
-        updates.config(&mut ws, "").await?;
+        self.sync(&mut ws, true).await?;
 
         loop {
             tokio::select! {
                 request = tasks.recv() => {
                     if request.is_none() { break; }
-                    updates.tasks(&mut ws).await?;
+                    self.tasks(&mut ws).await?;
                 },
                 Some(frame) = commands.recv() => {
                     if frame == CONFIG_DIRTY_SIGNAL {
-                        updates.config(&mut ws, &state.acked_rev).await?;
-                    } else if let Some(out) = app.path_probes.outbound((self.id, session), frame) {
+                        self.sync(&mut ws, false).await?;
+                    } else if let Some(out) = self.app.path_probes.outbound(route, frame) {
                         ws.send(Message::Text(out.into())).await?;
                     }
                 },
                 _ = hb.tick() => {
                     let idle = last_activity.elapsed();
                     ensure!(idle <= SILENCE_LIMIT, "silent for {}s", idle.as_secs());
-                    updates.refresh_location(state, &self.address);
-                    if updates.retry_tasks {
-                        updates.tasks(&mut ws).await?;
-                    }
-                    updates.config(&mut ws, &state.acked_rev).await?;
+                    self.refresh_location();
+                    self.sync(&mut ws, self.state.retry_tasks).await?;
                     if let Some(addr) = self.trusted_peer {
-                        crate::ddns::observe_peer(app, self.id, addr);
+                        crate::ddns::observe_peer(self.app, self.id, addr);
                     }
                     ws.send(Message::Ping(Vec::new().into())).await?;
                 },
@@ -471,15 +474,90 @@ impl Peer {
                     };
                     let stamp = Arrival::sample(Instant::now(), Utc::now());
                     last_activity = stamp.tick;
-                    updates.receive(state, &self.address, frame, stamp);
+                    self.receive(frame, stamp);
                 },
             }
-            if let Some(ev_id) = state.pending_ssh_ack.take() {
+            if let Some(ev_id) = self.state.pending_ssh_ack.take() {
                 let ack = json!({"method": "ssh_event_ack", "params": {"id": ev_id}}).to_string();
                 ws.send(Message::Text(ack.into())).await?;
             }
         }
         Ok(())
+    }
+
+    fn receive(&mut self, frame: Message, at: Arrival) {
+        let id = self.id;
+        let packet = Inbound { app: self.app, node_id: id, arrival: at };
+        let mut dispatch = |raw: &str| packet.dispatch(&self.address, raw, &mut self.state);
+        let (kind, outcome) = match frame {
+            Message::Text(text) => ("", dispatch(&text)),
+            Message::Binary(bytes) if bytes.len() > crate::api::MAX_FRAME => {
+                return self.state.note_issue(id, format_args!("oversized CBOR frame ({} bytes)", bytes.len()));
+            }
+            Message::Binary(bytes) => ("CBOR ", crate::cbor_wire::decode_to_json_string(&bytes)
+                .and_then(|text| dispatch(&text))),
+            _ => return,
+        };
+        match outcome {
+            Ok(Some(addr)) => {
+                schedule_locate(self.app, id, &addr);
+                self.state.location = Some(addr);
+            }
+            Err(err) => self.state.note_issue(id, format_args!("unusable {kind}message: {err:#}")),
+            _ => {}
+        }
+    }
+
+    fn refresh_location(&mut self) {
+        let id = self.id;
+        if let Some(facts) = self.state.take_due_hello(Instant::now()) {
+            match run_blocking(|| persist_facts(self.app, id, &self.address, &facts)) {
+                Ok(addr) => self.state.location = addr.or_else(|| self.state.location.take()),
+                Err(err) => self.state.note_issue(id, format_args!("storing held facts failed: {err:#}")),
+            }
+        }
+        if let Some(addr) = &self.state.location {
+            match run_blocking(|| self.app.db.country_owed(id, addr)) {
+                Ok(true) => schedule_locate(self.app, id, addr),
+                Ok(false) => self.state.location = None,
+                Err(err) => debug!("node {id}: country check failed: {err:#}"),
+            }
+        }
+    }
+
+    async fn send(ws: &mut WebSocket, frame: Option<String>) -> Result<()> {
+        match frame {
+            Some(payload) => ws.send(Message::Text(payload.into())).await.map_err(Into::into),
+            None => Ok(()),
+        }
+    }
+
+    async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
+        let node = self.id;
+        let tasks = run_blocking(|| self.app.db.ping_task_frame(node));
+        let retry = std::mem::replace(&mut self.state.retry_tasks, tasks.is_err());
+        let frame = tasks.inspect(|text| {
+            if retry {
+                info!("node {node}: its probe list was read and sent after failing");
+            }
+            if text.len() > MAX_FRAME {
+                warn!("node {node}: probe list ({} bytes) exceeds 64 KiB frame limit", text.len());
+            }
+        }).inspect_err(|err| match retry {
+            true => debug!("node {node}: reading its probe list failed again: {err:#}"),
+            false => warn!("node {node}: reading its probe list failed; retried each heartbeat: {err:#}"),
+        });
+        Self::send(ws, frame.ok()).await
+    }
+
+    async fn sync(&mut self, ws: &mut WebSocket, include_tasks: bool) -> Result<()> {
+        if include_tasks {
+            self.tasks(ws).await?;
+        }
+        let node = self.id;
+        let pending = run_blocking(|| pending_node_config(self.app, node, &self.state.acked_rev))
+            .inspect_err(|err| warn!("node {node}: reading node_config failed: {err:#}"));
+        Self::send(ws, pending.ok().flatten()).await
     }
 }
 
@@ -807,87 +885,6 @@ fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
     }
 }
 
-struct SessionUpdates<'a> {
-    app: &'a Shared,
-    node_id: i64,
-    retry_tasks: bool,
-    location: Option<String>,
-}
-
-impl SessionUpdates<'_> {
-    fn receive(&mut self, state: &mut ConnState, ip: &str, frame: Message, at: Arrival) {
-        let id = self.node_id;
-        let packet = Inbound { app: self.app, node_id: id, arrival: at };
-        let mut dispatch = |raw: &str| packet.dispatch(ip, raw, state);
-        let (kind, outcome) = match frame {
-            Message::Text(text) => ("", dispatch(&text)),
-            Message::Binary(bytes) if bytes.len() > crate::api::MAX_FRAME => {
-                return state.note_issue(id, format_args!("oversized CBOR frame ({} bytes)", bytes.len()));
-            }
-            Message::Binary(bytes) => ("CBOR ", crate::cbor_wire::decode_to_json_string(&bytes)
-                .and_then(|text| dispatch(&text))),
-            _ => return,
-        };
-        match outcome {
-            Ok(Some(addr)) => {
-                schedule_locate(self.app.clone(), id, addr.clone());
-                self.location = Some(addr);
-            }
-            Err(err) => state.note_issue(id, format_args!("unusable {kind}message: {err:#}")),
-            _ => {}
-        }
-    }
-
-    fn refresh_location(&mut self, state: &mut ConnState, ip: &str) {
-        let id = self.node_id;
-        if let Some(facts) = state.take_due_hello(Instant::now()) {
-            match run_blocking(|| persist_facts(self.app, id, ip, &facts)) {
-                Ok(addr) => self.location = addr.or_else(|| self.location.take()),
-                Err(err) => state.note_issue(id, format_args!("storing held facts failed: {err:#}")),
-            }
-        }
-        if let Some(addr) = &self.location {
-            match run_blocking(|| self.app.db.country_owed(id, addr)) {
-                Ok(true) => schedule_locate(self.app.clone(), id, addr.clone()),
-                Ok(false) => self.location = None,
-                Err(err) => debug!("node {id}: country check failed: {err:#}"),
-            }
-        }
-    }
-
-    async fn send(&self, ws: &mut WebSocket, frame: Option<String>) -> Result<()> {
-        if let Some(payload) = frame {
-            ws.send(Message::Text(payload.into())).await?;
-        }
-        Ok(())
-    }
-
-    async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
-        let node = self.node_id;
-        let tasks = run_blocking(|| self.app.db.ping_task_frame(node));
-        let retry = std::mem::replace(&mut self.retry_tasks, tasks.is_err());
-        let frame = tasks.inspect(|text| {
-            if retry {
-                info!("node {node}: its probe list was read and sent after failing");
-            }
-            if text.len() > MAX_FRAME {
-                warn!("node {node}: probe list ({} bytes) exceeds 64 KiB frame limit", text.len());
-            }
-        }).inspect_err(|err| match retry {
-            true => debug!("node {node}: reading its probe list failed again: {err:#}"),
-            false => warn!("node {node}: reading its probe list failed; retried each heartbeat: {err:#}"),
-        });
-        self.send(ws, frame.ok()).await
-    }
-
-    async fn config(&self, ws: &mut WebSocket, acknowledged: &str) -> Result<()> {
-        let node = self.node_id;
-        let pending = run_blocking(|| pending_node_config(self.app, node, acknowledged))
-            .inspect_err(|err| warn!("node {node}: reading node_config failed: {err:#}"));
-        self.send(ws, pending.ok().flatten()).await
-    }
-}
-
 pub(crate) fn push_ping_tasks(app: &App, only: Option<i64>) {
     visit_nodes(&app.agents(), only, |_, agent| { let _ = agent.tx.try_send(()); });
 }
@@ -901,7 +898,7 @@ fn rpc(method: &str, params: Value) -> Value {
 fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Option<String>> {
     let config = app.db.probe_config(node_id)?;
     Ok(config.and_then(|(raw_targets, flags)| {
-        let targets: Vec<_> = raw_targets.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let targets: Vec<_> = crate::csv_items(&raw_targets).collect();
         let mut params = json!({
             "watch_targets": targets,
             "enable_route_check": (flags & 1) != 0,
