@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
-    Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    Addresses, CpuSample, DiskInventory, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -44,11 +44,10 @@ const IF_OPER_STATUS_UP: i32 = 1;
 /// Bit 1 (`0x02`) of `MIB_IF_ROW2.InterfaceAndOperStatusFlags`: `FilterInterface`.
 const FILTER_INTERFACE_BIT: u8 = 0x02;
 
-type Drives = (u64, u64, Vec<DiskMount>);
 
 pub(super) struct Driver {
     devices: DeviceFeed,
-    drives: Background<Option<Drives>>,
+    drives: Background<Option<DiskInventory>>,
 }
 
 impl Driver {
@@ -74,9 +73,10 @@ impl Driver {
     }
 
     // A hello only needs an aggregate; avoid cloning cached mount rows.
-    pub(super) fn capacity_sample(&self) -> Storage {
+    pub(super) fn capacity_sample(&self, mut disks: DiskInventory) -> Storage {
         let mut sample = memory_and_procs().0;
-        sample.disks.0 = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.0));
+        disks.total = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.total));
+        sample.disks = disks;
         sample
     }
 
@@ -145,7 +145,7 @@ fn memory_and_procs() -> (Storage, u32) {
     (sample, perf.ProcessCount)
 }
 
-fn scan_fixed_drives() -> Drives {
+fn scan_fixed_drives() -> DiskInventory {
     let mask = unsafe { GetLogicalDrives() };
     let mut volumes = DiskInventory::default();
     let roots = (b'A'..=b'Z').filter(|&letter| mask & (1 << (letter - b'A')) != 0);
@@ -158,7 +158,7 @@ fn scan_fixed_drives() -> Drives {
             volume_filesystem(&root_w).unwrap_or_else(|| "NTFS".into())
         });
     }
-    volumes.finish()
+    volumes
 }
 
 fn fixed_capacity(root: &[u16; 4]) -> Option<(u64, u64)> {

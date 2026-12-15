@@ -50,6 +50,7 @@ use network::epoch;
 #[cfg(target_os = "linux")]
 use network::skip_iface;
 
+#[cfg(test)]
 impl Default for Collector {
     fn default() -> Self {
         Self::new(Ifaces::default())
@@ -60,18 +61,16 @@ pub use schema::{Capacities, PingResult};
 
 // Every eligible mount contributes to the totals. Keep the same stable
 // lexical prefix as sort + truncate, without retaining the entire table.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DiskInventory {
+    totals_only: bool,
     total: u64,
     used: u64,
     visible: Vec<DiskMount>,
 }
 
 impl DiskInventory {
-    /// Disk mount size threshold for inclusion in per-mount `disks` payloads (64 MiB).
     const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
-
-    /// Maximum per-mount rows included in a single telemetry snapshot.
     const MAX_DISK_MOUNTS: usize = 16;
 
     fn record(
@@ -83,7 +82,7 @@ impl DiskInventory {
     ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
-        if total <= DiskInventory::MIN_DISK_MOUNT_BYTES {
+        if self.totals_only || total <= Self::MIN_DISK_MOUNT_BYTES {
             return;
         }
         let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
@@ -96,9 +95,6 @@ impl DiskInventory {
         }
     }
 
-    fn finish(self) -> (u64, u64, Vec<DiskMount>) {
-        (self.total, self.used, self.visible)
-    }
 }
 
 // Shared by interface byte counters and Linux disk sectors. A failed read
@@ -151,7 +147,7 @@ fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
-    disks: (u64, u64, Vec<DiskMount>),
+    disks: DiskInventory,
 }
 
 // The OS driver owns native resources. A sample failure must never
@@ -217,11 +213,11 @@ impl Collector {
     }
 
     pub fn capacities(&mut self) -> Capacities {
-        let sample = self.driver.capacity_sample();
+        let sample = self.driver.capacity_sample(DiskInventory { totals_only: true, ..DiskInventory::default() });
         Capacities {
             mem_total: sample.memory.0,
             swap_total: sample.swap.0,
-            disk_total: sample.disks.0,
+            disk_total: sample.disks.total,
         }
     }
 
@@ -244,7 +240,9 @@ impl Metrics {
     fn set_storage(&mut self, sample: Storage) {
         (self.mem_total, self.mem_used, self.mem_cached) = sample.memory;
         (self.swap_total, self.swap_used) = sample.swap;
-        (self.disk_total, self.disk_used, self.disks) = sample.disks;
+        self.disk_total = sample.disks.total;
+        self.disk_used = sample.disks.used;
+        self.disks = sample.disks.visible;
     }
 }
 
@@ -591,7 +589,10 @@ mod tests {
             assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
         }
         inventory.record("/", size - 1, 1, || unreachable!());
-        let (total, used, volumes) = inventory.finish();
+        let DiskInventory { total, used, visible: volumes, .. } = inventory;
+        let mut brief = DiskInventory { totals_only: true, ..DiskInventory::default() };
+        brief.record("/home", size, 2, || unreachable!());
+        assert!(brief.visible.is_empty() && brief.total == size && brief.used == 2);
         assert_eq!((total, used), (33 * size - 1, 97));
         let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
         assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Message;
+use crate::transport::Message;
 
 use crate::cbor_wire;
 use crate::collect::{
@@ -10,10 +10,11 @@ use crate::collect::{
     SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
-#[derive(Serialize)]
-struct RpcEnvelope<'a, T: Serialize> {
-    method: &'a str,
-    params: T,
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct RpcEnvelope<M, P> {
+    pub method: M,
+    #[serde(default)]
+    pub params: P,
 }
 
 pub fn encode_rpc<T: Serialize>(method: &str, params: T, use_cbor: bool) -> Result<Message> {

@@ -2,16 +2,13 @@
 //! probe worker scheduling, and inbound RPC command dispatch.
 
 use crate::transport::*;
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Mutex;
+use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{Sink, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::cli::{build_auth_request, shared_tls_config, ws_buffer_config, ws_tls_connector, AgentConfig};
 use crate::collect::{self, Collector, Facts};
@@ -27,12 +24,7 @@ const ECHO_DEADLINE: Duration = Duration::from_secs(15);
 const ECHO_ATTEMPTS: u32 = 3;
 const ECHO_RETRY_GAP: Duration = Duration::from_secs(30);
 
-#[derive(Deserialize)]
-struct InboundRpc {
-    method: String,
-    #[serde(default)]
-    params: serde_json::Value,
-}
+type InboundRpc = crate::sticky::RpcEnvelope<String, serde_json::Value>;
 
 #[derive(Deserialize)]
 struct HubCapabilities {
@@ -96,15 +88,20 @@ pub fn decode_task_list(mut params: serde_json::Value) -> Option<Vec<PingTask>> 
     serde_json::from_value(params).ok()
 }
 
-pub async fn send_bounded(
-    sink: &mut (impl Sink<Message, Error = WsError> + Unpin),
-    frame: Message,
-    budget: Duration,
-) -> Result<()> {
-    tokio::time::timeout(budget, sink.send(frame))
-        .await
-        .map_err(|_| anyhow!("write stalled for {}s", budget.as_secs()))?
-        .context("write")
+// Outbound traffic does not extend the receive deadline.
+pub struct HubClock(pub Instant);
+
+impl HubClock {
+    fn remaining(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+
+    pub async fn send(&self, sink: &mut (impl Sink<Message, Error = WsError> + Unpin), frame: Message) -> Result<()> {
+        let budget = self.remaining();
+        tokio::time::timeout(budget, sink.send(frame)).await
+            .map_err(|_| anyhow!("write stalled for {}s", budget.as_secs()))?
+            .context("write")
+    }
 }
 
 pub fn format_error_chain(err: &anyhow::Error) -> String {
@@ -119,10 +116,6 @@ pub fn format_error_chain(err: &anyhow::Error) -> String {
         joined.push_str(&part);
     }
     joined
-}
-
-pub fn silence_budget(last_frame: Instant) -> Duration {
-    HUB_SILENCE.saturating_sub(last_frame.elapsed())
 }
 
 pub fn next_backoff_secs(prev_secs: u64, session_duration: Duration) -> u64 {
@@ -152,15 +145,14 @@ pub async fn run_agent_loop(
     log_linux_mount_warnings();
 
     let path_svc = init_path_service(&cfg, &ws_url).await;
-    let collector = Arc::new(Mutex::new(Collector::new(cfg.ifaces)));
+    let collector = Collector::new(cfg.ifaces);
+    let interfaces = collector.counted_ifaces();
+    let collector = Arc::new(Mutex::new(collector));
     #[cfg(windows)]
     wait_windows_disk_ready(&collector, &stop_rx).await;
 
-    let tracked = collector.lock().unwrap_or_else(|e| e.into_inner()).counted_ifaces();
-    eprintln!(
-        "counting traffic on: {}",
-        if tracked.is_empty() { "none".to_string() } else { tracked.join(" ") }
-    );
+    let tracked = interfaces.join(" ");
+    eprintln!("counting traffic on: {}", if interfaces.is_empty() { "none" } else { &tracked });
 
     let ops_identity = cfg
         .admin_pubkey
@@ -196,14 +188,11 @@ pub async fn run_agent_loop(
     };
 
     let mut backoff = 0u64;
-    loop {
-        if *stop_rx.borrow() {
-            return Ok(());
-        }
+    while !*stop_rx.borrow() {
         let mut established = None;
         let outcome = run_single_session(&ws_url, &cfg.token, &services, &mut established, &mut stop_rx).await;
         if *stop_rx.borrow() {
-            return Ok(());
+            break;
         }
         if let Err(err) = outcome {
             eprintln!("session ended: {}", format_error_chain(&err));
@@ -211,29 +200,21 @@ pub async fn run_agent_loop(
         backoff = next_backoff_secs(backoff, established.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Ok(());
-                }
-            }
+            _ = stop_rx.changed() => {}
         }
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn log_linux_mount_warnings() {
     let own = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    match std::fs::read_to_string("/proc/1/mounts") {
-        Ok(host) => {
-            for mp in collect::hidden_mounts(&host, &own) {
-                eprintln!("{mp} is not visible to this service and is not counted toward disk totals");
-            }
-        }
-        Err(_) => {
-            for mp in collect::shadowed_mounts(&own) {
-                eprintln!("{mp} is covered by another mount and is not counted toward disk totals");
-            }
-        }
+    let (missing, reason) = std::fs::read_to_string("/proc/1/mounts").map_or_else(
+        |_| (collect::shadowed_mounts(&own), "covered by another mount"),
+        |host| (collect::hidden_mounts(&host, &own), "not visible to this service"),
+    );
+    for mp in missing {
+        eprintln!("{mp} is {reason} and is not counted toward disk totals");
     }
     for (mp, err) in collect::unreadable_mounts(&own) {
         eprintln!("{mp} cannot be read ({err}) and is not counted toward disk totals");
@@ -339,27 +320,19 @@ async fn run_single_session(
     };
     trigger_echo(&facts);
 
-    let mut last_frame = Instant::now();
+    let mut clock = HubClock(Instant::now() + HUB_SILENCE);
     let caps = svc.sample(Collector::capacities).await.context("capacity collection failed")?;
     let hello = InitialHello { facts: &facts, capacities: caps };
-    send_bounded(&mut ws, encode_rpc("hello", &hello, use_cbor)?, silence_budget(last_frame)).await?;
+    clock.send(&mut ws, encode_rpc("hello", &hello, use_cbor)?).await?;
 
     svc.ops_verifier.mark_connected();
     if svc.ops_verifier.available() {
-        send_bounded(
-            &mut ws,
-            encode_rpc("ops_identity", svc.ops_identity, use_cbor)?,
-            silence_budget(last_frame),
-        )
-        .await?;
+        let identity = encode_rpc("ops_identity", svc.ops_identity, use_cbor)?;
+        clock.send(&mut ws, identity).await?;
     }
     if let Some(node) = svc.path_node {
-        send_bounded(
-            &mut ws,
-            encode_rpc("path_capability", node.capability(), use_cbor)?,
-            silence_budget(last_frame),
-        )
-        .await?;
+        let capability = encode_rpc("path_capability", node.capability(), use_cbor)?;
+        clock.send(&mut ws, capability).await?;
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
@@ -431,49 +404,46 @@ async fn run_single_session(
                         if Instant::now() >= next_ssh_push {
                             if let Some(ev) = homelab::pending_ssh_event(svc.homelab_state) {
                                 let frame = encode_rpc("ssh_event", ev, use_cbor)?;
-                                send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
+                                clock.send(&mut ws, frame).await?;
                                 next_ssh_push = Instant::now() + Duration::from_secs(15);
                             }
                         }
                     }
                 }
                 let frame = sticky.encode_report(&metrics, &mut report_scratch, use_cbor)?;
-                send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
+                clock.send(&mut ws, frame).await?;
             }
             _ = facts_tick.tick() => {
-                let fresh = match svc.sample(Collector::facts).await {
-                    Ok(f) => f,
-                    Err(err) => {
-                        eprintln!("facts recheck task failed: {err}");
-                        continue;
+                match svc.sample(Collector::facts).await {
+                    Err(err) => eprintln!("facts recheck task failed: {err}"),
+                    Ok(fresh) if !Arc::ptr_eq(&fresh, &facts) && fresh != facts => {
+                        if fresh.ipv4 != facts.ipv4 || fresh.ipv6 != facts.ipv6 {
+                            trigger_echo(&fresh);
+                        }
+                        let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
+                        clock.send(&mut ws, frame).await?;
+                        facts = fresh;
                     }
-                };
-                if fresh == facts {
-                    continue;
+                    Ok(_) => {}
                 }
-                if (&fresh.ipv4, &fresh.ipv6) != (&facts.ipv4, &facts.ipv6) {
-                    trigger_echo(&fresh);
-                }
-                let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
-                send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
-                facts = fresh;
             }
-            _ = tokio::time::sleep(silence_budget(last_frame)) => {
+            _ = tokio::time::sleep(clock.remaining()) => {
                 break Err(anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs()));
             }
             Some(_) = path_jobs.join_next() => {}
             Some(msg) = out_rx.recv() => {
-                send_bounded(&mut ws, msg, silence_budget(last_frame)).await?;
+                clock.send(&mut ws, msg).await?;
             }
             Some(()) = restart_rx.recv() => {
                 while let Ok(pending) = out_rx.try_recv() {
-                    let _ = send_bounded(&mut ws, pending, Duration::from_secs(3)).await;
+                    let drain = HubClock(Instant::now() + Duration::from_secs(3));
+                    let _ = drain.send(&mut ws, pending).await;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
                 std::process::exit(0);
             }
             frame = ws.next() => {
-                last_frame = Instant::now();
+                clock = HubClock(Instant::now() + HUB_SILENCE);
                 let rpc = match frame {
                     Some(Ok(Message::Text(txt))) => serde_json::from_str::<InboundRpc>(&txt).ok(),
                     Some(Ok(Message::Binary(bin))) => {
@@ -512,7 +482,7 @@ async fn run_single_session(
                             }
                             if let Some(revision) = rev {
                                 let ack = encode_rpc("node_config_ack", serde_json::json!({"revision": revision}), use_cbor)?;
-                                send_bounded(&mut ws, ack, silence_budget(last_frame)).await?;
+                                clock.send(&mut ws, ack).await?;
                             }
                         }
                     }
@@ -544,7 +514,7 @@ async fn run_single_session(
                             } else {
                                 let busy = path_probe::Report { id: cmd.id, result: path_probe::Measurement::busy() };
                                 let frame = encode_rpc("path_result", busy, use_cbor)?;
-                                send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
+                                clock.send(&mut ws, frame).await?;
                             }
                         }
                     }
@@ -580,7 +550,7 @@ async fn run_single_session(
                                     }
                                 });
                             } else if let Ok(msg) = encode_rpc("ops_result", ops::busy_result(&params), use_cbor) {
-                                send_bounded(&mut ws, msg, silence_budget(last_frame)).await?;
+                                clock.send(&mut ws, msg).await?;
                             }
                         }
                     }
@@ -695,14 +665,16 @@ pub fn sync_ping_workers(
         eprintln!("hub asked for {} ping tasks, capping at {MAX_PING_TASKS}", desired.len());
         desired.truncate(MAX_PING_TASKS);
     }
-    // Preserve an exact running match even if another entry repeats its ID.
-    // For a new ID the first definition wins, in the original request order.
-    desired.retain(|job| {
-        let Some(worker) = active.get_mut(&job.id) else { return true };
-        worker.matched |= worker.method == ctx.reply_method && worker.job.as_ref() == job;
-        !worker.matched
+    // Drop exact matches from the launch list, including duplicates. A
+    // stopped worker is never a match, even if the next schedule is identical.
+    desired.retain(|task| {
+        let Some(running) = active.get_mut(&task.id) else { return true };
+        running.matched |= running.method == ctx.reply_method
+            && running.job.as_ref() == task
+            && !running.handle.is_finished();
+        !running.matched
     });
-    active.retain(|_, worker| std::mem::take(&mut worker.matched));
+    active.retain(|_, running| std::mem::take(&mut running.matched));
     for job in desired {
         active.entry(job.id).or_insert_with(|| ctx.launch(job));
     }
@@ -718,27 +690,25 @@ impl ProbeRunnerCtx {
     async fn run(self, job: Arc<PingTask>) {
         let period = Duration::from_secs(job.interval.clamp(5, 3600));
         let mut ticker = cadence(Duration::ZERO, period);
-        let mut warned = false;
+        let mut warn_once = Some(&job.target);
         let mut jitter = JitterEstimator::default();
-        loop {
+        while !self.tx.is_closed() {
             ticker.tick().await;
-            let Some(mut res) = probe::execute_probe(&job, self.allow_private, &self.tls_cfg).await
-            else {
-                if !std::mem::replace(&mut warned, true) {
-                    eprintln!(
-                        "{}: DNS resolution exceeded {}ms; omitting sample",
-                        job.target,
-                        HANDSHAKE_DEADLINE.as_millis()
-                    );
+            match probe::execute_probe(&job, self.allow_private, &self.tls_cfg).await {
+                Some(mut result) => {
+                    result.jitter_ms = jitter.update(result.latency_ms);
+                    if let Ok(frame) = encode_rpc(self.reply_method, &result, self.use_cbor) {
+                        if self.tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
                 }
-                continue;
-            };
-            res.jitter_ms = jitter.update(res.latency_ms);
-            let Ok(frame) = encode_rpc(self.reply_method, &res, self.use_cbor) else {
-                continue;
-            };
-            if self.tx.send(frame).await.is_err() {
-                return;
+                None => {
+                    if let Some(target) = warn_once.take() {
+                        let ms = HANDSHAKE_DEADLINE.as_millis();
+                        eprintln!("{target}: DNS resolution exceeded {ms}ms; omitting sample");
+                    }
+                }
             }
         }
     }

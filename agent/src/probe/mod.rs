@@ -35,6 +35,20 @@ pub struct PingTask {
 }
 
 #[cfg(test)]
+pub(crate) const UTC_CERT_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----
+MIIBZjCCAQygAwIBAgICEAAwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo
+b3N0MB4XDTIwMDEwMTAwMDAwMFoXDTM2MTEyODEzMDgyNFowFDESMBAGA1UEAwwJ
+bG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEErExdzk9VRjo17wk
+e8deCd6Qa57iivH9E1dWVAnrjoDuAHJ+0ayndVr0iBdOdVm6esRQYjfK8TCnpDVh
+oeTSi6NOMEwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA8GA1UdEwEB/wQF
+MAMBAf8wHQYDVR0OBBYEFLPe+iRqpHoC0dkTtEsulhgf7YCJMAoGCCqGSM49BAMC
+A0gAMEUCIQCK9pnEXWptF9G/qRe3nE2rcmYgIyoz6c0AmS+LkvlO5gIgD5yVHG9H
+Fk9sS1L7C1aB+7gCp6LaXlvduDcPi+u+tdA=
+-----END CERTIFICATE-----
+";
+
+#[cfg(test)]
 impl PingTask {
     pub(crate) fn fixture(id: i64, target: impl Into<String>, interval: u64) -> Self {
         Self {
@@ -145,19 +159,6 @@ mod tests {
         cert_days_at, cert_is_self_issued, cert_not_after_unix, parse_asn1_utc, peer_chain_complete,
     };
     use super::*;
-
-    const UTC_CERT_PEM: &[u8] = b"\
------BEGIN CERTIFICATE-----
-MIIBZjCCAQygAwIBAgICEAAwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo
-b3N0MB4XDTIwMDEwMTAwMDAwMFoXDTM2MTEyODEzMDgyNFowFDESMBAGA1UEAwwJ
-bG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEErExdzk9VRjo17wk
-e8deCd6Qa57iivH9E1dWVAnrjoDuAHJ+0ayndVr0iBdOdVm6esRQYjfK8TCnpDVh
-oeTSi6NOMEwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA8GA1UdEwEB/wQF
-MAMBAf8wHQYDVR0OBBYEFLPe+iRqpHoC0dkTtEsulhgf7YCJMAoGCCqGSM49BAMC
-A0gAMEUCIQCK9pnEXWptF9G/qRe3nE2rcmYgIyoz6c0AmS+LkvlO5gIgD5yVHG9H
-Fk9sS1L7C1aB+7gCp6LaXlvduDcPi+u+tdA=
------END CERTIFICATE-----
-";
 
     const GEN_CERT_PEM: &[u8] = b"\
 -----BEGIN CERTIFICATE-----

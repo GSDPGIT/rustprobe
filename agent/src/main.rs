@@ -97,7 +97,7 @@ mod tests {
     use futures_util::Sink;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
-    use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+    use super::transport::{Message, WsError};
 
     use super::cli::{
         append_pem_roots, append_webpki_roots, build_auth_request, build_ws_url, cbor_flag_enabled,
@@ -107,7 +107,7 @@ mod tests {
     use super::probe::{handshake, tcp_ping, PingTask, HANDSHAKE_DEADLINE, MAX_PING_TASKS};
     use super::session::{
         connect_any, decode_task_list, derive_echo_url, dial_hub, format_error_chain,
-        next_backoff_secs, secondary_echo_is_v6, send_bounded, silence_budget, sync_ping_workers,
+        next_backoff_secs, secondary_echo_is_v6, HubClock, sync_ping_workers,
         ProbeRunnerCtx, HUB_SILENCE,
     };
     use super::sticky::{encode_rpc, StickyEncoder};
@@ -231,8 +231,15 @@ mod tests {
         let updated = workers[&1].handle.abort_handle();
         assert!(!updated.is_finished());
         let conflict = PingTask { interval: 9, ..changed.clone() };
-        sync_ping_workers(&mut workers, vec![conflict, changed], &ctx);
+        sync_ping_workers(&mut workers, vec![conflict, changed.clone()], &ctx);
         assert_eq!(workers[&1].handle.id(), updated.id());
+        updated.abort();
+        let stopped = &mut workers.get_mut(&1).unwrap().handle;
+        assert!(stopped.await.unwrap_err().is_cancelled());
+        assert!(updated.is_finished());
+        sync_ping_workers(&mut workers, vec![changed], &ctx);
+        assert_ne!(workers[&1].handle.id(), updated.id());
+        next().await.unwrap();
         sync_ping_workers(&mut workers, Vec::new(), &ctx);
         drop(ctx);
         assert!(next().await.is_none());
@@ -264,7 +271,7 @@ mod tests {
 
         let mark = Instant::now();
         let frame = encode_rpc("hello", serde_json::json!({}), true).unwrap();
-        assert!(send_bounded(&mut StalledSink, frame, silence_budget(mark)).await.is_err());
+        assert!(HubClock(mark + HUB_SILENCE).send(&mut StalledSink, frame).await.is_err());
         assert_eq!(mark.elapsed(), HUB_SILENCE);
         assert!(HANDSHAKE_DEADLINE < Duration::from_secs(1));
         assert!(HUB_SILENCE > Duration::from_secs(60) && HUB_SILENCE < Duration::from_secs(120));
@@ -304,11 +311,11 @@ mod tests {
         assert_eq!(workers.len(), 1);
         assert_ne!(workers[&1].handle.id(), previous);
 
-        let sample = |disk: u64| Metrics {
+        let mut sample = Metrics {
             boot_id: "b".into(), uptime: 10, cpu: 1.0,
             cpu_steal: Some(0.2), cpu_iowait: Some(0.3), load: [0.1, 0.2, 0.3],
-            mem_total: 100, mem_used: 40, mem_cached: Some(20), swap_total: 0, swap_used: 0,
-            disk_total: disk,
+            mem_total: 100, mem_used: 40, mem_cached: Some(20),
+            disk_total: 5,
             disk_used: 2,
             tcp: 1,
             procs: 5,
@@ -332,29 +339,30 @@ mod tests {
         };
         let mut buf = Vec::with_capacity(512);
         let mut plain = StickyEncoder::default();
-        assert_eq!(decode(plain.encode_report(&sample(5), &mut buf, false).unwrap()), decode(plain.encode_report(&sample(5), &mut buf, true).unwrap()));
+        assert_eq!(decode(plain.encode_report(&sample, &mut buf, false).unwrap()), decode(plain.encode_report(&sample, &mut buf, true).unwrap()));
 
-        let full = serde_json::to_value(sample(5)).unwrap();
+        let full = serde_json::to_value(&sample).unwrap();
         for key in ["boot_id", "iface", "mem_total", "swap_total", "disk_total", "smart"] {
             let mut one = StickyEncoder::from_keys(vec![key.into(), key.into()]);
-            let first = decode(one.encode_report(&sample(5), &mut buf, true).unwrap());
+            let first = decode(one.encode_report(&sample, &mut buf, true).unwrap());
             assert_eq!(first, full, "first report for {key}");
             let mut expected = full.clone();
             assert!(expected.as_object_mut().unwrap().remove(key).is_some());
             for cbor in [false, true] {
-                let delta = decode(one.encode_report(&sample(5), &mut buf, cbor).unwrap());
+                let delta = decode(one.encode_report(&sample, &mut buf, cbor).unwrap());
                 assert_eq!(delta["cpu"], 1.0);
                 assert_eq!(delta, expected, "only {key} should be omitted, cbor={cbor}");
             }
         }
 
         let mut enc = StickyEncoder::from_keys(vec!["boot_id".into(), "disk_total".into(), "smart".into()]);
-        let f1 = decode(enc.encode_report(&sample(5), &mut buf, true).unwrap());
+        let f1 = decode(enc.encode_report(&sample, &mut buf, true).unwrap());
         assert_eq!(f1["boot_id"], "b");
         assert!(f1.get("smart").is_some());
-        let f2 = decode(enc.encode_report(&sample(5), &mut buf, true).unwrap());
+        let f2 = decode(enc.encode_report(&sample, &mut buf, true).unwrap());
         assert!(f2.get("boot_id").is_none() && f2.get("disk_total").is_none() && f2.get("smart").is_none());
-        let f3 = decode(enc.encode_report(&sample(6), &mut buf, false).unwrap());
+        sample.disk_total = 6;
+        let f3 = decode(enc.encode_report(&sample, &mut buf, false).unwrap());
         assert!(f3.get("boot_id").is_none() && f3["disk_total"] == 6);
 
         let ws = ws_buffer_config();
@@ -362,7 +370,7 @@ mod tests {
         assert_eq!(ws.max_frame_size, Some(MAX_MESSAGE));
         assert_eq!(ws.max_message_size, Some(MAX_MESSAGE));
         let mut store = rustls::RootCertStore::empty();
-        assert_eq!(append_pem_roots(&mut store, b"-----BEGIN CERTIFICATE-----\nMIIBZjCCAQygAwIBAgICEAAwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo\nb3N0MB4XDTIwMDEwMTAwMDAwMFoXDTM2MTEyODEzMDgyNFowFDESMBAGA1UEAwwJ\nbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEErExdzk9VRjo17wk\ne8deCd6Qa57iivH9E1dWVAnrjoDuAHJ+0ayndVr0iBdOdVm6esRQYjfK8TCnpDVh\noeTSi6NOMEwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA8GA1UdEwEB/wQF\nMAMBAf8wHQYDVR0OBBYEFLPe+iRqpHoC0dkTtEsulhgf7YCJMAoGCCqGSM49BAMC\nA0gAMEUCIQCK9pnEXWptF9G/qRe3nE2rcmYgIyoz6c0AmS+LkvlO5gIgD5yVHG9H\nFk9sS1L7C1aB+7gCp6LaXlvduDcPi+u+tdA=\n-----END CERTIFICATE-----\n"), 1);
+        assert_eq!(append_pem_roots(&mut store, super::probe::UTC_CERT_PEM), 1);
         append_webpki_roots(&mut store);
         let n = store.len();
         append_webpki_roots(&mut store);

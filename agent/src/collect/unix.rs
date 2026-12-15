@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::collect_in_background;
 use super::{
-    lends_address, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    lends_address, Addresses, CpuSample, DiskInventory, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -101,12 +101,12 @@ impl Driver {
         super::link_names(raw_link_counters(ifaces))
     }
 
-    pub(super) fn capacity_sample(&self) -> Storage {
+    pub(super) fn capacity_sample(&self, inventory: DiskInventory) -> Storage {
         #[cfg(target_os = "macos")]
         let memory = read_memory(self.mach_host, self.page_size);
         #[cfg(target_os = "freebsd")]
         let memory = read_memory(self.page_size);
-        Storage { memory, swap: read_swap(), disks: scan_bsd_mounts() }
+        Storage { memory, swap: read_swap(), disks: scan_bsd_mounts(inventory) }
     }
 
     pub(super) fn local_identity() -> ((String, String), String) {
@@ -120,7 +120,7 @@ impl Driver {
         let ticks = read_cpu_ticks();
         host.report_cpu(frame, ticks);
         frame.load = read_loadavg();
-        frame.set_storage(self.capacity_sample());
+        frame.set_storage(self.capacity_sample(DiskInventory::default()));
         let rows = self.monotonic_link_counters(&host.ifaces);
         host.report_links(frame, Some(&rows), now);
         (frame.tcp, frame.udp) = bsd_socket_counts();
@@ -480,16 +480,15 @@ fn apfs_container_key(dev: &str) -> &str {
     &dev[.."/dev/disk".len() + digits]
 }
 
-fn scan_bsd_mounts() -> (u64, u64, Vec<DiskMount>) {
+fn scan_bsd_mounts(mut volumes: DiskInventory) -> DiskInventory {
     let mut mntbuf: *mut libc::statfs = std::ptr::null_mut();
     let count = unsafe { libc::getmntinfo(&mut mntbuf, libc::MNT_NOWAIT) };
     if count <= 0 || mntbuf.is_null() {
-        return (0, 0, Vec::new());
+        return volumes;
     }
     let slice = unsafe { std::slice::from_raw_parts(mntbuf, count as usize) };
 
     let mut seen = HashSet::new();
-    let mut volumes = DiskInventory::default();
     let mounts = slice.iter().filter_map(|st| {
         let (total, used) = local_capacity(st)?;
         let fs = c_char_slice_str(&st.f_fstypename);
@@ -511,7 +510,7 @@ fn scan_bsd_mounts() -> (u64, u64, Vec<DiskMount>) {
     for (mount, fs, total, used) in mounts {
         volumes.record(mount, total, used, || fs);
     }
-    volumes.finish()
+    volumes
 }
 
 fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {

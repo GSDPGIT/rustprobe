@@ -13,5 +13,6 @@ pub(crate) use tokio::{
     net::TcpStream,
 };
 pub(crate) use tokio_rustls::TlsConnector;
+pub(crate) use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 pub(crate) type ClientTls = Arc<rustls::ClientConfig>;

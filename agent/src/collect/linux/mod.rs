@@ -9,7 +9,7 @@ use std::{collections::HashMap, fs, path::Path, time::Instant};
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
-use super::{accumulate, skip_iface, CounterWindow, Facts, Host, Ifaces, Metrics, Storage};
+use super::{accumulate, skip_iface, CounterWindow, DiskInventory, Facts, Host, Ifaces, Metrics, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -99,7 +99,7 @@ impl Driver {
             .collect()
     }
 
-    pub(super) fn capacity_sample(&mut self) -> Storage {
+    pub(super) fn capacity_sample(&mut self, inventory: DiskInventory) -> Storage {
         let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
         let arc = if self.in_container {
             0
@@ -119,7 +119,7 @@ impl Driver {
             None => host,
         };
         let disks = read_into("/proc/self/mounts", &mut self.scratch)
-            .map(|mounts| scan_disks(mounts, Path::new(SYS_BTRFS)))
+            .map(|mounts| scan_disks(mounts, Path::new(SYS_BTRFS), inventory))
             .unwrap_or_default();
         Storage {
             memory: (total, used, (total > 0).then_some(cache)),
@@ -136,7 +136,7 @@ impl Driver {
     }
 
     pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
-        frame.set_storage(self.capacity_sample());
+        frame.set_storage(self.capacity_sample(DiskInventory::default()));
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
         self.sample_network(host, frame, now);
         (frame.tcp, frame.udp) = read_socket_totals();
@@ -335,31 +335,27 @@ mod tests {
         fs::write(devs.join("sdb1"), "").unwrap();
         fs::write(devs.join("sdc1"), "").unwrap();
 
-        let table = "\
-/dev/sda1 /boot/efi vfat rw 0 0\n\
-/dev/sda2 / ext4 rw 0 0\n\
-/dev/sdb1 /data btrfs rw,subvol=/@data 0 0\n\
-/dev/sdc1 /backup btrfs rw,subvol=/@backup 0 0\n\
-tank/root /tank zfs rw 0 0\n\
-tank/vms /tank/vms zfs rw 0 0\n\
-tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
-        let (tot, used, list) = scan_disks_with(table, &dir.0, |mp| {
-            let (unit, total, used, avail, fsid) = match mp {
-                "/boot/efi" => (mib, 32, 8, 24, 1),
-                "/" => (gib, 40, 10, 28, 2),
-                "/data" | "/backup" => (gib, 500, 200, 300, 99),
-                "/tank" => (gib, 850, 50, 800, 10),
-                "/tank/vms" => (gib, 950, 150, 800, 11),
-                _ => return None,
-            };
-            Some(VolumeStat {
+        let mut table = String::new();
+        let mut stats = HashMap::new();
+        let mut mount = |dev: &str, path: &str, fs: &str, unit: u64, [total, used, avail, fsid]: [u64; 4]| {
+            table.push_str(&format!("{dev} {path} {fs} 0 0\n"));
+            stats.insert(path.to_owned(), VolumeStat {
                 total: total * unit,
                 used: used * unit,
                 avail: avail * unit,
                 fsid,
-            })
-        });
+            });
+        };
+        mount("/dev/sda1", "/boot/efi", "vfat rw", mib, [32, 8, 24, 1]);
+        mount("/dev/sda2", "/", "ext4 rw", gib, [40, 10, 28, 2]);
+        mount("/dev/sdb1", "/data", "btrfs rw,subvol=/@data", gib, [500, 200, 300, 99]);
+        mount("/dev/sdc1", "/backup", "btrfs rw,subvol=/@backup", gib, [500, 200, 300, 99]);
+        mount("tank/root", "/tank", "zfs rw", gib, [850, 50, 800, 10]);
+        mount("tank/vms", "/tank/vms", "zfs rw", gib, [950, 150, 800, 11]);
+        table.push_str("tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n");
+        let DiskInventory { total: tot, used, visible: list, .. } =
+            scan_disks_with(&table, &dir.0, DiskInventory::default(), |mp| stats.get(mp).copied());
         assert_eq!(tot, 32 * mib + 1540 * gib);
         assert_eq!(used, 8 * mib + 410 * gib);
         let expected = [
@@ -374,17 +370,22 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
             used: used * gib,
         }));
 
-        let shadowed = "/dev/vda1 / ext4 rw 0 0\n/dev/vdb1 /home ext4 rw 0 0\ntmpfs /home tmpfs ro 0 0\n";
-        assert_eq!(list_real_mountpoints(shadowed), vec!["/"]);
-        assert_eq!(shadowed_mounts(shadowed), vec!["/home"]);
+        let root = "/dev/vda1 / ext4 rw 0 0\n";
+        let home = "/dev/vdb1 /home ext4 rw 0 0\n";
+        let tmp = "tmpfs /home tmpfs ro 0 0\n";
+        let shadowed = [root, home, tmp].concat();
+        assert_eq!(list_real_mountpoints(&shadowed), vec!["/"]);
+        assert_eq!(shadowed_mounts(&shadowed), vec!["/home"]);
 
-        let host = "/dev/vda1 / ext4 rw 0 0\n/dev/vdb1 /home ext4 rw 0 0\n/dev/vdc1 /home/data ext4 rw 0 0\n";
-        let own = "/dev/vda1 / ext4 rw 0 0\ntmpfs /home tmpfs ro 0 0\n";
-        assert_eq!(hidden_mounts(host, own), vec!["/home", "/home/data"]);
-        assert!(hidden_mounts(host, host).is_empty());
+        let host = [root, home, "/dev/vdc1 /home/data ext4 rw 0 0\n"].concat();
+        let own = [root, tmp].concat();
+        for (table, hidden) in [(&own, vec!["/home", "/home/data"]), (&host, vec![])] {
+            assert_eq!(hidden_mounts(&host, table), hidden);
+        }
 
-        for root in ["overlay / overlay rw 0 0", "fuse-overlayfs / fuse.fuse-overlayfs rw 0 0"] {
-            assert_eq!(list_real_mountpoints(&format!("{root}\ntmpfs /etc/hosts tmpfs rw 0 0\n")), vec!["/"]);
+        for (dev, kind) in [("overlay", "overlay"), ("fuse-overlayfs", "fuse.fuse-overlayfs")] {
+            let table = format!("{dev} / {kind} rw 0 0\ntmpfs /etc/hosts tmpfs rw 0 0\n");
+            assert_eq!(list_real_mountpoints(&table), vec!["/"]);
         }
     }
 

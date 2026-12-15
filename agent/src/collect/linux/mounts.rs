@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use super::super::volumes::{iter_mount_entries, mount_path, pool_of, ZfsUsage};
-use super::super::{DiskInventory, DiskMount};
+use super::super::DiskInventory;
 
 pub(super) use super::super::volumes::VolumeStat;
 
@@ -151,15 +151,16 @@ fn build_btrfs_dev_index(sys_btrfs: &Path) -> HashMap<String, String> {
     index
 }
 
-pub(super) fn scan_disks(table: &str, sys_btrfs: &Path) -> (u64, u64, Vec<DiskMount>) {
-    scan_disks_with(table, sys_btrfs, VolumeStat::read)
+pub(super) fn scan_disks(table: &str, sys_btrfs: &Path, volumes: DiskInventory) -> DiskInventory {
+    scan_disks_with(table, sys_btrfs, volumes, VolumeStat::read)
 }
 
 pub(super) fn scan_disks_with(
     table: &str,
     sys_btrfs: &Path,
+    mut volumes: DiskInventory,
     mut stat_volume: impl FnMut(&str) -> Option<VolumeStat>,
-) -> (u64, u64, Vec<DiskMount>) {
+) -> DiskInventory {
     let (entries, overlay) = live_mounts(table);
     let btrfs_index = if entries.iter().any(|&(_, _, fs)| fs == "btrfs") {
         build_btrfs_dev_index(sys_btrfs)
@@ -170,7 +171,6 @@ pub(super) fn scan_disks_with(
     let mut seen_devs = HashSet::new();
     let mut seen_btrfs_ids: HashSet<u64> = HashSet::new();
     let mut zfs = ZfsUsage::default();
-    let mut volumes = DiskInventory::default();
 
     for (dev, raw_mp, fs) in entries {
         if fs == "zfs" {
@@ -203,7 +203,7 @@ pub(super) fn scan_disks_with(
         }
     }
 
-    volumes.finish()
+    volumes
 }
 
 #[cfg(test)]
