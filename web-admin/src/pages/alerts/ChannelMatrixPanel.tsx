@@ -2,17 +2,15 @@ import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import {
   FlexItem,
   Flow,
   Badge,
   Button,
   Card,
-  Choice,
   Columns,
   Input,
-  SelectItem,
   Stack,
   Switch,
 } from "@/components/ui"
@@ -82,16 +80,11 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
           autoFocus={!editing}
           placeholder="运维主力飞书群"
         />
-        <Field label="推送平台">
-          <Choice value={kind} onValueChange={(v) => { setKind(v as NotifyChannelKind); setDropSecret(false) }}>
-            {(Object.keys(PLATFORMS) as NotifyChannelKind[]).map((k) => <SelectItem key={k} value={k}>{PLATFORMS[k].label}</SelectItem>)}
-          </Choice>
-        </Field>
+        <CatalogField label="推送平台" value={kind} catalog={PLATFORMS} onPick={key => { setKind(key); setDropSecret(false) }} />
       </Columns>
-      <TextField
+      <LiteralField
         label={spec.targetLbl}
         hint={spec.targetHint}
-        spellCheck={false}
         value={target}
         onValue={setTarget}
         placeholder={spec.targetPh}

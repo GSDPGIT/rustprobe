@@ -1,3 +1,4 @@
+import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -47,7 +48,7 @@ const SCHED_BADGE: Record<Sched, string> = { off: "手动 / 未启用", daily: "
 
 function OffsiteBackupSection() {
   const { s, get, text, set, save, reload } = useSettings(true)
-  const [busy, setBusy] = useState(false)
+  const [busy, perform] = useDialogSave()
   const hasSec = (k: string) => Boolean(s?.[`${k}_set`])
   const secHint = (k: string) => (hasSec(k) ? "已设置，留空保持不变" : "未设置，加密存储于 Hub")
   const sched: Sched = get("backup_schedule") === "daily" ? "daily" : get("backup_schedule") === "weekly" ? "weekly" : "off"
@@ -67,14 +68,11 @@ function OffsiteBackupSection() {
     return save(patch, "加密异地灾备设置已保存")
   }
 
-  const runNow = async () => {
-    setBusy(true)
-    try {
-      const r = await triggerRemoteBackup()
-      const info = [r.target && `目标 ${r.target.toUpperCase()}`, typeof r.bytes === "number" && `大小 ${bytes(r.bytes)}`].filter(Boolean).join(" · ")
-      toast.success(info ? `异地加密备份上传完成（${info}）` : "异地加密备份上传完成")
-    } catch (e) { toast.error((e as Error).message) } finally { reload(); setBusy(false) }
-  }
+  const runNow = () => perform(async () => {
+    const r = await triggerRemoteBackup()
+    const info = [r.target && `目标 ${r.target.toUpperCase()}`, typeof r.bytes === "number" && `大小 ${bytes(r.bytes)}`].filter(Boolean).join(" · ")
+    toast.success(info ? `异地加密备份上传完成（${info}）` : "异地加密备份上传完成")
+  }, { onSettled: reload })
 
   return (
     <AdvancedFold title="定时加密异地灾备 (S3 / Cloudflare R2 / WebDAV / Telegram)" summary="自动执行 VACUUM INTO 热快照 → Gzip 压缩 → ChaCha20-Poly1305 加密并上传至远端对象存储或私密频道" badge={<Badge variant={sched !== "off" ? "secondary" : "outline"} className="font-normal">{SCHED_BADGE[sched]}</Badge>} onOpen={reload}>
@@ -133,30 +131,26 @@ function OffsiteBackupSection() {
 function GitopsSection() {
   const [fmt, setFmt] = useState<GitopsFormat>("yaml")
   const [text, setText] = useState("")
-  const [expFmt, setExpFmt] = useState<GitopsFormat | "">("")
-  const [busy, setBusy] = useState(false)
+  const [expFmt, runExport] = usePendingAction<GitopsFormat | "">("")
+  const [busy, perform] = useDialogSave()
   const [stats, setStats] = useState<Record<string, number> | null>(null)
   const fileEl = useRef<HTMLInputElement>(null)
 
-  const doExport = async (f: GitopsFormat, intoBox = false) => {
-    setExpFmt(f)
-    try {
-      const body = await exportGitops(f)
-      if (intoBox) { setFmt(f); setText(body); toast.success(`已加载当前站点的 ${f.toUpperCase()} 声明式配置`) }
-      else { downloadBlobFile(`rustprobe-gitops.${f}`, body, f === "yaml" ? "text/yaml;charset=utf-8" : "application/json;charset=utf-8"); toast.success(`已导出 rustprobe-gitops.${f}`) }
-    } catch (e) { toast.error((e as Error).message) } finally { setExpFmt("") }
-  }
+  const doExport = (f: GitopsFormat, intoBox = false) => runExport(f, async () => {
+    const body = await exportGitops(f)
+    if (intoBox) { setFmt(f); setText(body); toast.success(`已加载当前站点的 ${f.toUpperCase()} 声明式配置`) }
+    else { downloadBlobFile(`rustprobe-gitops.${f}`, body, f === "yaml" ? "text/yaml;charset=utf-8" : "application/json;charset=utf-8"); toast.success(`已导出 rustprobe-gitops.${f}`) }
+  })
 
   const doApply = async () => {
     const clean = text.trim()
     if (!clean) return void toast.error("请粘贴或选择需要导入的 YAML / JSON 声明式配置内容")
-    setBusy(true)
-    try {
+    return perform(async () => {
       const r = await importGitops(fmt, clean)
       setStats(r.applied ?? null)
       const summary = r.applied ? Object.entries(r.applied).map(([k, v]) => `${k}: ${v}`).join(", ") : ""
       toast.success(summary ? `GitOps 配置已幂等应用（${summary}）` : "GitOps 声明式配置已同步生效")
-    } catch (e) { toast.error((e as Error).message) } finally { setBusy(false) }
+    })
   }
 
   return (

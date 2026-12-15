@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { BellRing, Clock, Trash2 } from "lucide-react"
-import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import {
   Flow,
@@ -60,28 +60,25 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
       submitLabel="保存状态页" noValidate preventAutoFocus descriptionClass="" saving={saving}
       maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" onClose={onClose} onSubmit={handleSubmit}>
       <Columns>
-        <TextField
+        <LiteralField
           label="路径标识 (slug)"
           hint={`公开访问地址：/s/${slug.trim().toLowerCase() || "example"}`}
           autoFocus={!editing}
           maxLength={48}
-          spellCheck={false}
-          className="font-mono text-xs lowercase"
+          styleKey="lower"
           value={slug}
           onValue={(value) => setSlug(value.toLowerCase())}
           placeholder="vip-asia"
         />
         <TextField {...title.input} placeholder="亚太专线服务状态" />
         <TextField {...subtitle.input} placeholder="7×24 小时实时可用率与核心链路监控" />
-        <TextField {...logoUrl.input}
-          spellCheck={false}
+        <LiteralField {...logoUrl.input}
           placeholder="https://example.com/logo.svg"
         />
-        <TextField {...domain.input}
+        <LiteralField {...domain.input}
           hint="将该域名 CNAME 解析至 Hub 并配置反代后，根路径直接渲染此分身状态页"
           fieldClassName="sm:col-span-2"
-          spellCheck={false}
-          className="font-mono text-xs lowercase"
+          styleKey="lower"
           placeholder="status.example.com"
         />
       </Columns>
@@ -133,16 +130,8 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
             {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
           </Choice>
         </Field>
-        <Field label="影响等级">
-          <Choice value={severity} onValueChange={(v) => setSeverity(v as IncidentSeverity)}>
-            {(Object.keys(SEVERITY_INFO) as IncidentSeverity[]).map((k) => <SelectItem key={k} value={k}>{SEVERITY_INFO[k].label}</SelectItem>)}
-          </Choice>
-        </Field>
-        <Field label="当前进展状态">
-          <Choice value={status} onValueChange={(v) => setStatus(v as IncidentStatus)}>
-            {(Object.keys(STATUS_INFO) as IncidentStatus[]).map((k) => <SelectItem key={k} value={k}>{STATUS_INFO[k].label}</SelectItem>)}
-          </Choice>
-        </Field>
+        <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={setSeverity} />
+        <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={setStatus} />
       </Columns>
       <Field label="时间轴进展记录" hint="建议每行一条带时间点的处理记录，清晰呈现排查与恢复过程"
         action={<button type="button" onClick={insertStamp} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><Clock className="size-3" /> 插入当前时间</button>}>

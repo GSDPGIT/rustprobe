@@ -2,7 +2,7 @@ import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
@@ -42,11 +42,10 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
     <DialogFormShell title={editing ? `编辑子账号「${initial.username}」` : "创建 RBAC 子账号"} description="子账号通过登录页「切换子账号登录」输入用户名与密码进入后台，自动按角色与授权分组隔离视野。"
       maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel={editing ? "保存修改" : "创建账号"}>
       <Columns>
-        <TextField
+        <LiteralField
           label="用户名"
           autoFocus={!editing}
           maxLength={32}
-          spellCheck={false}
           value={username}
           onValue={setUsername}
           placeholder="例如：ops-asia"

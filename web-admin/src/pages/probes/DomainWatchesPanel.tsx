@@ -2,7 +2,7 @@ import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
 import { useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
@@ -48,9 +48,8 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
       maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel="保存">
       <Columns>
         <TextField {...name.input} autoFocus={!editing} placeholder="例如：主站核心域名" />
-        <TextField {...domain.input}
+        <LiteralField {...domain.input}
           hint="不含协议头，如 example.com"
-          spellCheck={false}
           placeholder="example.com"
         />
       </Columns>
@@ -59,10 +58,9 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
         <TextField label="巡检间隔（秒）" {...period.input} />
         <TextField label="预警阈值（天）" {...days.input} />
       </Columns>
-      <TextField {...dnsTarget.input}
+      <LiteralField {...dnsTarget.input}
         hint="逗号分隔期望的 A / AAAA 解析结果；非空时若实际解析偏离将立即触发 DNS 劫持告警"
-        spellCheck={false}
-        className="font-mono text-xs"
+        styleKey="code"
         placeholder="例如：203.0.113.10, 2001:db8::1（留空则不校验固定 IP）"
       />
     </DialogFormShell>

@@ -255,66 +255,67 @@ export function widthAnchors(rows: Node[]) {
 // with variable-height rows must also measure its preceding boundary row.
 // Compact slots reserve their full height. A small positive lead keeps
 // incremental scrolling smooth without mounting two extra rows on jumps.
-const lead = 4
-const compactObserver = slotObserver(lead, flushSync)
-
-// On a full-screen jump, paint the destination in the scroll frame rather
-// than waiting for the post-layout observer. Use the actual row geometry:
-// wrapping and font changes make a nominal row height only an estimate.
-const pendingRows = new Map<Element, Parameters<typeof compactObserver>[1]>()
-const visibleRows = new Set<Element>()
-let previousY = 0
-function revealJump() {
-  const y = scrollY
-  const distance = Math.abs(y - previousY)
-  previousY = y
-  const height = innerHeight
-  if (distance < height) return
-  const first = pendingRows.keys().next().value
-  const rows = first?.closest("tbody")?.rows
-  if (!rows) return
-  let lo = 0, hi = rows.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (rows[mid].getBoundingClientRect().bottom < -lead) lo = mid + 1
-    else hi = mid
+function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver> {
+  const observe = slotObserver(top, flushSync, bottom)
+  // Measure the destination on scroll before the observer runs. The height
+  // of the row above it may differ from the estimate when metrics wrap.
+  const pendingRows = new Map<Element, Parameters<typeof observe>[1]>()
+  const visibleRows = new Set<Element>()
+  let previousY = 0
+  function revealJump() {
+    const y = scrollY
+    const distance = Math.abs(y - previousY)
+    previousY = y
+    const height = innerHeight
+    if (distance < height) return
+    const first = pendingRows.keys().next().value
+    const rows = first?.closest("tbody")?.rows
+    if (!rows) return
+    let lo = 0, hi = rows.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (rows[mid].getBoundingClientRect().bottom < -top) lo = mid + 1
+      else hi = mid
+    }
+    flushSync(() => {
+      for (const row of visibleRows) {
+        const box = row.getBoundingClientRect()
+        if (box.bottom < -top || box.top > height + bottom) pendingRows.get(row)?.(false, box.height)
+      }
+      for (let i = lo; i < rows.length; i++) {
+        const row = rows[i]
+        if (row.getBoundingClientRect().top > height + bottom) break
+        if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
+      }
+    })
   }
-  flushSync(() => {
-    for (const row of visibleRows) {
-      const box = row.getBoundingClientRect()
-      if (box.bottom < -lead || box.top > height + lead) pendingRows.get(row)?.(false, box.height)
+
+  return (row, visit) => {
+    if (!pendingRows.size) {
+      previousY = scrollY
+      addEventListener("scroll", revealJump, { passive: true })
     }
-    for (let i = lo; i < rows.length; i++) {
-      const row = rows[i]
-      if (row.getBoundingClientRect().top > height + lead) break
-      if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
+    const update: typeof visit = (active, height) => {
+      // Re-observation after print, search or a change of row type may
+      // start with cells already mounted even for an offscreen row.
+      if (active ? visibleRows.has(row) : !visibleRows.has(row) && !row.firstElementChild) return
+      if (active) visibleRows.add(row)
+      else visibleRows.delete(row)
+      visit(active, height)
     }
-  })
+    pendingRows.set(row, update)
+    const stop = observe(row, update)
+    return () => {
+      stop()
+      visibleRows.delete(row)
+      pendingRows.delete(row)
+      if (!pendingRows.size) removeEventListener("scroll", revealJump)
+    }
+  }
 }
 
-const compactSlots: typeof compactObserver = (row, visit) => {
-  if (!pendingRows.size) {
-    previousY = scrollY
-    addEventListener("scroll", revealJump, { passive: true })
-  }
-  const update: typeof visit = (active, height) => {
-    // Re-observation after print, search or a change of row type may
-    // start with cells already mounted even for an offscreen row.
-    if (active ? visibleRows.has(row) : !visibleRows.has(row) && !row.firstElementChild) return
-    if (active) visibleRows.add(row)
-    else visibleRows.delete(row)
-    visit(active, height)
-  }
-  pendingRows.set(row, update)
-  const stop = compactObserver(row, update)
-  return () => {
-    stop()
-    visibleRows.delete(row)
-    pendingRows.delete(row)
-    if (!pendingRows.size) removeEventListener("scroll", revealJump)
-  }
-}
-const variableSlots = slotObserver(84, flushSync, 8)
+const compactSlots = tableSlots(4, 4)
+const variableSlots = tableSlots(84, 8)
 const compactHeight = 61
 const rowHeight = (n: Node) => (n.metrics || (n.addresses?.length ?? 0) > 1) ? 81 : compactHeight
 

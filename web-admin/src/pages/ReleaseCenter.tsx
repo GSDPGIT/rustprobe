@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import { ChevronRight, Copy } from "lucide-react"
-import { toast } from "sonner"
+import { useDialogSave } from "@/lib/useDialogSave"
 import { copy, OptionRow } from "@/components/FieldKit"
 import { Flow, Badge, Button, Card, Stack, Switch } from "@/components/ui"
 import { api, behind, type Node, outdatedAgents } from "@/lib/controlClient"
@@ -35,7 +35,7 @@ function bucketByVer(nodes: Node[]): [string, Node[]][] {
 }
 
 export function Update({ versions, reload, nodes, site, refusal }: { versions: Versions | null; reload: () => void; nodes: Node[]; site: string; refusal: string }) {
-  const [saving, setSaving] = useState(false)
+  const [saving, save] = useDialogSave()
   const [plat, setPlat] = useState<CommandPlatform>("unix")
   if (!versions) return null
 
@@ -48,11 +48,10 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
   const cmd = refusal ? "" : upgradeCommand(site, plat)
   const hubStale = behind(versions.hub, versions.hub_latest)
 
-  const setNotice = async (on: boolean) => {
-    setSaving(true)
-    try { await api("/settings", { method: "PUT", body: JSON.stringify({ update_notice: on ? "on" : "off" }) }); reload() }
-    catch (e) { toast.error((e as Error).message) } finally { setSaving(false) }
-  }
+  const setNotice = (on: boolean) => save(async () => {
+    await api("/settings", { method: "PUT", body: JSON.stringify({ update_notice: on ? "on" : "off" }) })
+    reload()
+  })
 
   return (
     <Stack>

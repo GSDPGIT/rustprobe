@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { Upload } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
+import { LiteralField, AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
 import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
 import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/displayUnits"
@@ -70,10 +70,9 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             {...text("site_name")}
             placeholder="RustProbe"
           />
-          <TextField
+          <LiteralField
             label="站点主域名 (site_url)"
             hint="例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接"
-            spellCheck={false}
             {...text("site_url")}
             placeholder="https://probe.example.com"
           />

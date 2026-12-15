@@ -1,5 +1,7 @@
 import { useId, useState, type ComponentProps, type ReactNode } from "react"
 import {
+  Choice,
+  SelectItem,
   FlexItem,
   Flow,
   Button,
@@ -97,6 +99,34 @@ export function TextField({ label, hint, help, helpWidth, action, fieldClassName
   return (
     <Field label={label} hint={hint} help={help} helpWidth={helpWidth} action={action} className={fieldClassName}>
       <Input {...input} onChange={(event) => onValue(event.target.value)} />
+    </Field>
+  )
+}
+
+// Identifiers are literal values, not prose. Keep case styling separate from
+// normalization: controlled inputs must preserve the user's in-progress text.
+const literalStyles = {
+  plain: undefined,
+  code: "font-mono text-xs",
+  lower: "font-mono text-xs lowercase",
+  upper: "uppercase",
+}
+export function LiteralField({ styleKey = "plain", ...props }: TextFieldProps & { styleKey?: keyof typeof literalStyles }) {
+  return <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
+}
+
+export function CatalogField<K extends string>({ label, catalog, value, onPick }: {
+  label: string
+  catalog: Record<K, { label: string }>
+  value: K
+  onPick: (key: K) => void
+}) {
+  const keys = Object.keys(catalog) as K[]
+  return (
+    <Field label={label}>
+      <Choice value={value} onValueChange={key => onPick(key as K)}>
+        {keys.map(key => <SelectItem key={key} value={key}>{catalog[key].label}</SelectItem>)}
+      </Choice>
     </Field>
   )
 }

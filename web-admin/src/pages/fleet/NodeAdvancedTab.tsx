@@ -1,14 +1,12 @@
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, Field, Segments, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, AdvancedFold, Field, Segments, TextField } from "@/components/FieldKit"
 import {
   Flow,
   Badge,
   Button,
-  Choice,
   Columns,
-  SelectItem,
   Stack,
 } from "@/components/ui"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
@@ -116,24 +114,18 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
         {draft && meta && (
           <Stack space={3} className="rounded-lg border bg-background p-3 text-xs">
             <Columns gap={3}>
-              <Field label="服务商">
-                <Choice value={draft.provider} onValueChange={(v) => patch("provider", v as DdnsProvider)}>
-                  {(Object.keys(DDNS_META) as DdnsProvider[]).map((k) => <SelectItem key={k} value={k}>{DDNS_META[k].label}</SelectItem>)}
-                </Choice>
-              </Field>
+              <CatalogField label="服务商" value={draft.provider} catalog={DDNS_META} onPick={key => patch("provider", key)} />
               <Field label="地址协议"><Segments label="DDNS 地址栈" value={draft.ip_mode} onPick={(m) => patch("ip_mode", m)} options={IP_MODES} /></Field>
-              <TextField
+              <LiteralField
                 label="完整解析域名 (record_name)"
-                spellCheck={false}
-                className="font-mono text-xs"
+                styleKey="code"
                 value={draft.record_name}
                 onValue={(value) => patch("record_name", value)}
                 placeholder="hk1.example.com"
               />
-              <TextField
+              <LiteralField
                 label={meta.zoneLbl}
-                spellCheck={false}
-                className="font-mono text-xs"
+                styleKey="code"
                 value={draft.zone_id}
                 onValue={(value) => patch("zone_id", value)}
                 placeholder={meta.zonePh}

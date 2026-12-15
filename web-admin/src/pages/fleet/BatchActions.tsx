@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, Field, Segments, DialogFormShell } from "@/components/FieldKit"
 import { Flow, Badge, Button, Choice, Columns, SelectItem, Stack } from "@/components/ui"
 import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
@@ -47,11 +47,10 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
             {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
           </Choice>
         </Field>
-        <TextField
+        <LiteralField
           {...currency.input}
           hint="如 CNY、USD、EUR、HKD、JPY"
-          spellCheck={false}
-          className="uppercase"
+          styleKey="upper"
           placeholder="CNY"
         />
       </Columns>

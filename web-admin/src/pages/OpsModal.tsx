@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
-import { Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { LiteralField, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import {
   FlexItem,
@@ -170,12 +170,11 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                   <SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem>
                 </Choice>
               </Field>
-              <TextField
+              <LiteralField
                 label="容器或服务名称"
                 hint={svcKind === "docker" ? "例如 nginx-proxy（发送 docker:nginx-proxy）" : svcKind === "systemd" ? "例如 nginx 或 xray（发送 systemd:nginx）" : "例如 Spooler（发送 win_svc:Spooler）"}
                 value={svcName}
                 onValue={setSvcName}
-                spellCheck={false}
                 placeholder={svcKind === "docker" ? "nginx-proxy" : svcKind === "systemd" ? "nginx" : "Spooler"}
                 className="bg-background font-mono text-xs"
               />

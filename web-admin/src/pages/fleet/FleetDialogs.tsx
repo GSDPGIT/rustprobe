@@ -108,11 +108,15 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const periodMo = renewalMonths(form)
   const canRenew = unitKind !== "once" && Number.isInteger(periodMo) && periodMo > 0 && Boolean(form.expires_at)
   const setField = <K extends keyof typeof form>(k: K, v: typeof form[K]) => setForm((p) => ({ ...p, [k]: v }))
-  const input = (key: "name" | "public_remark" | "remark" | "ipv4_pin" | "ipv6_pin" | "watchStr" |
+  const field = (key: "name" | "public_remark" | "remark" | "ipv4_pin" | "ipv6_pin" | "watchStr" |
     "limitStr" | "dayStr" | "timeStr" | "priceStr" | "currency" | "unitQty" | "expires_at") => ({
     value: form[key] ?? "",
-    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setField(key, e.target.value),
+    onValue: (value: string) => setField(key, value),
   })
+  const input = (key: Parameters<typeof field>[0]) => {
+    const { value, onValue } = field(key)
+    return { value, onChange: (event: React.ChangeEvent<HTMLInputElement>) => onValue(event.target.value) }
+  }
   const addWatch = (example: string) => {
     const list = watchList(watchStr)
     if (!list.includes(example)) setField("watchStr", [...list, example].join(", "))
@@ -160,15 +164,15 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           {tab === "basic" && (
             <Stack>
               <Columns>
-                <Field label="名称"><Input maxLength={64} {...input("name")} /></Field>
+                <TextField label="名称" maxLength={64} {...field("name")} />
                 <Field label="分组" hint="公开页可见，留空为未分组"><GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => setField("group", v)} /></Field>
-                <Field label="公开备注"><Input {...input("public_remark")} placeholder="公开页可见，最多 100 字" /></Field>
-                <Field label="私有备注"><Input {...input("remark")} placeholder="仅管理员可见" /></Field>
+                <TextField label="公开备注" {...field("public_remark")} placeholder="公开页可见，最多 100 字" />
+                <TextField label="私有备注" {...field("remark")} placeholder="仅管理员可见" />
               </Columns>
               <section className="space-y-3">
                 <div className="grid gap-4 sm:grid-cols-[1fr_1fr_11rem]">
-                  <Field label="IPv4"><Input {...input("ipv4_pin")} placeholder={`自动：${node.ipv4_auto || "无"}`} /></Field>
-                  <Field label="IPv6"><Input {...input("ipv6_pin")} placeholder={`自动：${node.ipv6_auto || "无"}`} /></Field>
+                  <TextField label="IPv4" {...field("ipv4_pin")} placeholder={`自动：${node.ipv4_auto || "无"}`} />
+                  <TextField label="IPv6" {...field("ipv6_pin")} placeholder={`自动：${node.ipv6_auto || "无"}`} />
                   <Field label="国旗 / 国家地区" className="w-44 sm:w-auto" helpWidth="max-w-72" help={<><p>用于手动指定首页卡片显示的国旗与归属地区；适合广播 IP、中转机或 GeoIP 识别不准的机器。留空则按 IP 自动识别。</p><ExampleLine list={ISO_HINTS} /></>}>
                     <CountryPicker value={form.country_pin ?? ""} auto={node.country_auto} onChange={(v) => setField("country_pin", v)} />
                   </Field>
@@ -209,7 +213,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           {tab === "traffic" && (
             <Stack space={6}>
               <Tiles gap={4}>
-                <Field label="每月额度 (GB)"><Input type="number" {...input("limitStr")} placeholder="不限" /></Field>
+                <TextField label="每月额度 (GB)" type="number" {...field("limitStr")} placeholder="不限" />
                 <Field label="计算方式">
                   <Choice value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
                     {TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
@@ -248,10 +252,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           )}
           {tab === "billing" && (
             <Tiles gap={4}>
-              <Field label="价格"><Input type="number" min="0" step="0.01" {...input("priceStr")} placeholder="免费" /></Field>
-              <Field label="货币" hint={currencyNote(form.currency.toUpperCase())} helpWidth="max-w-72" help={<><p>填三个字母的货币代码，大小写都行。</p><ExampleLine list={FX_HINTS} /></>}>
-                <Input maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...input("currency")} placeholder="USD" />
-              </Field>
+              <TextField label="价格" type="number" min="0" step="0.01" {...field("priceStr")} placeholder="免费" />
+              <TextField label="货币" hint={currencyNote(form.currency.toUpperCase())} helpWidth="max-w-72" help={<><p>填三个字母的货币代码，大小写都行。</p><ExampleLine list={FX_HINTS} /></>} maxLength={3} autoCapitalize="characters" spellCheck={false} className="uppercase" {...field("currency")} placeholder="USD" />
               <Field label="付款周期" className="col-span-2 sm:col-span-1">
                 <Flow align="stretch">
                   {unitKind !== "once" && <Input type="number" min="1" step="1" aria-label="周期长度" className="w-16 shrink-0" {...input("unitQty")} />}
