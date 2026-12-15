@@ -1,6 +1,12 @@
 //! Shared mount parsing and dataset accounting for disk and pool reports.
 use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
+#[cfg(unix)]
+fn dataset_bytes(blocks: u64, free: u64, available: u64, unit: u64) -> (u64, u64) {
+    let used = blocks.saturating_sub(free);
+    (used.saturating_mul(unit), available.saturating_mul(unit))
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VolumeStat {
@@ -15,10 +21,11 @@ impl VolumeStat {
     pub(super) fn read(mountpoint: &str) -> Option<VolumeStat> {
         let raw = rustix::fs::statvfs(mountpoint).ok()?;
         let unit = if raw.f_frsize > 0 { raw.f_frsize } else { raw.f_bsize };
+        let (used, avail) = dataset_bytes(raw.f_blocks, raw.f_bfree, raw.f_bavail, unit);
         Some(VolumeStat {
             total: raw.f_blocks.saturating_mul(unit),
-            used: raw.f_blocks.saturating_sub(raw.f_bfree).saturating_mul(unit),
-            avail: raw.f_bavail.saturating_mul(unit),
+            used,
+            avail,
             fsid: raw.f_fsid,
         })
     }
@@ -38,22 +45,14 @@ fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+#[allow(clippy::unnecessary_cast)] // Counter widths vary by Unix target.
 fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
     let c_mount = std::ffi::CString::new(mount).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &raw mut st) };
     (rc == 0).then_some(())?;
-    #[allow(clippy::unnecessary_cast)]
-    let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
-    #[allow(clippy::unnecessary_cast)]
-    let blocks = st.f_blocks as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let bfree = st.f_bfree as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let bavail = st.f_bavail as u64;
-    let used = blocks.saturating_sub(bfree).saturating_mul(bs);
-    let avail = bavail.saturating_mul(bs);
-    Some((used, avail))
+    let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    Some(dataset_bytes(st.f_blocks as u64, st.f_bfree as u64, st.f_bavail as u64, unit))
 }
 
 pub(crate) fn iter_mount_entries(table: &str) -> impl DoubleEndedIterator<Item = (&str, &str, &str)> {

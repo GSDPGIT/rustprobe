@@ -67,20 +67,22 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
     let [mut slab, mut shared, mut swap, mut swap_free] = [0u64; 4];
     let mut estimate = None;
     for (key, tail) in content.lines().filter_map(|row| row.split_once(':')) {
-        let Some(kib) = tail.split_ascii_whitespace().next().and_then(|n| n.parse::<u64>().ok()) else {
-            continue;
+        // Parse only the counters we publish; keep the last good value.
+        let read = || {
+            let kib = tail.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
+            Some(kib.saturating_mul(1024))
         };
-        let bytes = kib.saturating_mul(1024);
+        let update = |slot: &mut u64| *slot = read().unwrap_or(*slot);
         match key {
-            "MemTotal" => total = bytes,
-            "MemFree" => free = bytes,
-            "Buffers" => buffers = bytes,
-            "Cached" => cached = bytes,
-            "SReclaimable" => slab = bytes,
-            "Shmem" => shared = bytes,
-            "SwapTotal" => swap = bytes,
-            "SwapFree" => swap_free = bytes,
-            "MemAvailable" => estimate = Some(bytes),
+            "MemTotal" => update(&mut total),
+            "MemFree" => update(&mut free),
+            "Buffers" => update(&mut buffers),
+            "Cached" => update(&mut cached),
+            "SReclaimable" => update(&mut slab),
+            "Shmem" => update(&mut shared),
+            "SwapTotal" => update(&mut swap),
+            "SwapFree" => update(&mut swap_free),
+            "MemAvailable" => estimate = read().or(estimate),
             _ => {}
         }
     }

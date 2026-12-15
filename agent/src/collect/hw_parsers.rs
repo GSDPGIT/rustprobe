@@ -2,7 +2,7 @@
 //! telemetry. Compiled across Linux, macOS, Windows, and unit tests.
 #![cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 
-use std::{borrow::Cow, fs, path::{Path, PathBuf}};
+use std::{borrow::Cow, fs, path::Path};
 use crate::transport::Deserialize;
 use super::{round2_f64, GpuInfo, SmartInfo};
 
@@ -161,20 +161,20 @@ pub(super) fn devices<T>(
     root: &Path,
     accept: impl Fn(&str) -> bool,
     limit: usize,
-    mut read: impl FnMut(String, PathBuf) -> Option<T>,
+    mut read: impl FnMut(String, &Path) -> Option<T>,
 ) -> Vec<T> {
     let mut names: Vec<_> = child_names(root)
         .filter(|name| accept(name))
         .collect();
     names.sort_unstable();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let path = root.join(&name);
-            read(name, path)
-        })
-        .take(limit)
-        .collect()
+    let mut path = root.to_owned();
+    let probe = |name: String| {
+        path.push(&name);
+        let result = read(name, &path);
+        path.pop();
+        result
+    };
+    names.into_iter().filter_map(probe).take(limit).collect()
 }
 
 // Connectors, NVML devices, and headless cards without metrics are not DRM samples.
@@ -302,7 +302,7 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
                 _ => "warn",
             };
             let prefix = format!("{name}n");
-            let device = child_names(&dir)
+            let device = child_names(dir)
                 .filter(|candidate| numbered(candidate, &prefix))
                 .min()
                 .unwrap_or(name);
@@ -310,7 +310,7 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
             let temp = children(&dir.join("hwmon"))
                 .find_map(|entry| temperature(&entry.path()))
                 .or_else(|| {
-                    children(&dir)
+                    children(dir)
                         .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"hwmon"))
                         .find_map(|entry| temperature(&entry.path()))
                 });
