@@ -595,12 +595,12 @@ read_model! {
 }
 
 read_model! {
-    record PanelUserRecord with username from panel_user (row) {
+    // Pre-verification lookup only. The insert transaction reads current
+    // access rights after rechecking id, name and password hash together.
+    record PanelUserRecord from panel_user (row) {
         BY_USER: "WHERE username = ?1",
     } {
         password_hash: String,
-        role: String,
-        allowed_groups: String,
     }
 }
 
