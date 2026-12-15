@@ -48,12 +48,8 @@ const APCUPSD_PATHS: &[&str] = &[r"C:\apcupsd\etc\apcupsd\apcupsd.status"];
 #[derive(Default)]
 pub struct HomelabState {
     ssh_queue_path: Option<PathBuf>,
-    pub ssh_status: Option<&'static str>,
-    pub pve: Option<PveInfo>,
-    pub ssh_failed: Option<u64>,
     ssh_alert_queue: VecDeque<SshEvent>,
-    pub ups: Option<UpsInfo>,
-    pub zfs: Vec<ZfsPool>,
+    report: HomelabReport,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -110,16 +106,7 @@ fn persist_ssh_queue(state: &HomelabState, queue: &VecDeque<SshEvent>) -> bool {
 
 /// Reads the cached Homelab and SSH audit telemetry.
 pub fn take_snapshot(shared: &SharedHomelab) -> HomelabReport {
-    let Ok(g) = shared.lock() else {
-        return HomelabReport::default();
-    };
-    HomelabReport {
-        pve: g.pve.clone(),
-        ssh_failed: g.ssh_failed,
-        ssh_status: g.ssh_status,
-        ups: g.ups.clone(),
-        zfs: g.zfs.clone(),
-    }
+    shared.lock().map(|state| state.report.clone()).unwrap_or_default()
 }
 
 /// Spawns or replaces the 60s background tasks for `enable_ssh_audit` and `enable_homelab`.
@@ -131,17 +118,18 @@ pub fn respawn_homelab(
 ) {
     *handles = tokio::task::JoinSet::new();
 
-    if !enable_ssh_audit {
-        if let Ok(mut g) = shared.lock() {
-            g.ssh_failed = None;
-            g.ssh_status = None;
+    if let Ok(mut state) = shared.lock() {
+        let report = &mut state.report;
+        if !enable_ssh_audit {
+            report.ssh_failed = None;
+            report.ssh_status = None;
+        } else if !cfg!(unix) {
+            report.ssh_status = Some("unavailable");
         }
-    }
-    if !enable_homelab {
-        if let Ok(mut g) = shared.lock() {
-            g.pve = None;
-            g.ups = None;
-            g.zfs.clear();
+        if !enable_homelab {
+            report.pve = None;
+            report.ups = None;
+            report.zfs.clear();
         }
     }
 
@@ -155,8 +143,8 @@ pub fn respawn_homelab(
                 ticker.tick().await;
                 let (failed, alerts, status) = tracker.sample_host().await;
                 if let Ok(mut g) = state.lock() {
-                    g.ssh_failed = failed;
-                    g.ssh_status = Some(status);
+                    g.report.ssh_failed = failed;
+                    g.report.ssh_status = Some(status);
                     let mut queue = g.ssh_alert_queue.clone();
                     let before = queue.len();
                     for ip in alerts {
@@ -183,13 +171,6 @@ pub fn respawn_homelab(
         });
     }
 
-    #[cfg(not(unix))]
-    if enable_ssh_audit {
-        if let Ok(mut state) = shared.lock() {
-            state.ssh_status = Some("unavailable");
-        }
-    }
-
     if enable_homelab {
         let state = Arc::clone(shared);
         handles.spawn(async move {
@@ -197,11 +178,10 @@ pub fn respawn_homelab(
             let mut ticker = crate::session::cadence(Duration::ZERO, SLOW_TICK);
             loop {
                 ticker.tick().await;
-                let (pve, ups, zfs) = sampler.sample().await;
+                let devices = sampler.sample().await;
                 if let Ok(mut g) = state.lock() {
-                    g.pve = pve;
-                    g.ups = ups;
-                    g.zfs = zfs;
+                    let report = &mut g.report;
+                    (report.pve, report.ups, report.zfs) = devices;
                 }
             }
         });
@@ -681,9 +661,47 @@ struct UpsSample<'a> {
     nominal: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+enum UpsSource {
+    Nut,
+    Apc,
+}
+
 impl UpsSample<'_> {
-    fn reading(value: &str) -> Option<f64> {
-        value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    fn parse<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>, source: UpsSource) -> Option<UpsInfo> {
+        use UpsSource::{Apc, Nut};
+        let mut sample = UpsSample::default();
+        for (key, text) in rows {
+            if matches!((source, key), (Nut, "ups.status") | (Apc, "STATUS")) {
+                if !text.is_empty() {
+                    sample.status = Some(text);
+                }
+                continue;
+            }
+            let mut words = text.split_ascii_whitespace();
+            let number = match source {
+                Nut => text,
+                Apc => words.next().unwrap_or_default(),
+            };
+            let Ok(v) = number.parse::<f64>() else { continue };
+            if !v.is_finite() || v < 0.0 {
+                continue;
+            }
+            match (source, key) {
+                (Nut, "battery.charge") | (Apc, "BCHARGE") => sample.charge = Some(v),
+                (Nut, "ups.load") | (Apc, "LOADPCT") => sample.load = Some(v),
+                (Nut, "battery.runtime") => sample.seconds = Some(v),
+                (Apc, "TIMELEFT") => {
+                    let seconds = words.next().is_some_and(|unit| unit.starts_with(['s', 'S']));
+                    sample.seconds = Some(if seconds { v } else { v * 60.0 });
+                }
+                (Nut, "ups.realpower") | (Apc, "OUTPUTPOWER" | "REALPOWER" | "LOADW") => sample.watts = Some(v),
+                (Nut, "ups.power") if sample.watts.is_none() => sample.watts = Some(v),
+                (Nut, "ups.realpower.nominal") | (Apc, "NOMPOWER") if v > 0.0 => sample.nominal = Some(v),
+                _ => {}
+            }
+        }
+        sample.finish()
     }
 
     fn finish(self) -> Option<UpsInfo> {
@@ -702,57 +720,22 @@ impl UpsSample<'_> {
 
 /// Parses NUT `LIST VAR <ups>` lines into [`UpsInfo`].
 pub fn parse_nut_vars(text: &str) -> Option<UpsInfo> {
-    let mut sample = UpsSample::default();
     let vars = text.lines().filter_map(|line| {
         let row = line.strip_prefix("VAR ")?.trim_start();
         let (_, fields) = row.split_once(char::is_whitespace)?;
         let (key, raw) = fields.trim_start().split_once(char::is_whitespace)?;
         Some((key, raw.trim().trim_matches('"').trim()))
     });
-    for (key, value) in vars {
-        if key == "ups.status" && !value.is_empty() {
-            sample.status = Some(value);
-            continue;
-        }
-        let Some(v) = UpsSample::reading(value) else { continue };
-        match key {
-            "battery.charge" => sample.charge = Some(v),
-            "ups.load" => sample.load = Some(v),
-            "battery.runtime" => sample.seconds = Some(v),
-            "ups.realpower" => sample.watts = Some(v),
-            "ups.power" if sample.watts.is_none() => sample.watts = Some(v),
-            "ups.realpower.nominal" if v > 0.0 => sample.nominal = Some(v),
-            _ => {}
-        }
-    }
-    sample.finish()
+    UpsSample::parse(vars, UpsSource::Nut)
 }
 
 /// apcupsd reports minutes by default, unlike NUT's seconds.
 pub fn parse_apcupsd_status(text: &str) -> Option<UpsInfo> {
-    let mut sample = UpsSample::default();
-    for (label, raw) in text.lines().filter_map(|line| line.split_once(':')) {
-        let key = label.trim();
-        let value = raw.trim();
-        if key == "STATUS" && !value.is_empty() {
-            sample.status = Some(value);
-            continue;
-        }
-        let mut parts = value.split_ascii_whitespace();
-        let Some(v) = parts.next().and_then(UpsSample::reading) else { continue };
-        match key {
-            "BCHARGE" => sample.charge = Some(v),
-            "LOADPCT" => sample.load = Some(v),
-            "TIMELEFT" => {
-                let seconds = parts.next().is_some_and(|unit| unit.starts_with(['s', 'S']));
-                sample.seconds = Some(if seconds { v } else { v * 60.0 });
-            }
-            "OUTPUTPOWER" | "REALPOWER" | "LOADW" => sample.watts = Some(v),
-            "NOMPOWER" if v > 0.0 => sample.nominal = Some(v),
-            _ => {}
-        }
-    }
-    sample.finish()
+    let vars = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        Some((key.trim(), value.trim()))
+    });
+    UpsSample::parse(vars, UpsSource::Apc)
 }
 
 // ---- 4. ZFS Pool Health & Capacity (`Vec<ZfsPool>`) ----
@@ -820,33 +803,14 @@ fn read_mounted_zfs_pool_caps() -> Vec<(String, u64, u64)> {
     let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
         return Vec::new();
     };
-    use std::collections::{HashMap, HashSet};
-    let mut datasets = HashSet::new();
-    let mut pools: HashMap<&str, (u64, u64)> = HashMap::new();
-    let mounted = mounts.lines().filter_map(|line| {
-        let mut fields = line.split_whitespace();
-        let (dev, path, fs) = (fields.next()?, fields.next()?, fields.next()?);
-        (fs == "zfs" && !dev.contains('@') && datasets.insert(dev)).then_some((dev, path))
-    });
-    for (dev, path) in mounted {
-        let mount;
-        let path = if path.contains("\\040") {
-            mount = path.replace("\\040", " ");
-            &mount
-        } else {
-            path
-        };
-        if let Some((used, avail)) = unix_statvfs_used_avail(path) {
-            let pool = dev.split_once('/').map_or(dev, |(pool, _)| pool);
-            let (allocated, free) = pools.entry(pool).or_default();
-            *allocated = allocated.saturating_add(used);
-            *free = (*free).max(avail);
+    use crate::collect::volumes::{iter_mount_entries, ZfsUsage};
+    let mut usage = ZfsUsage::default();
+    for (device, path, kind) in iter_mount_entries(&mounts) {
+        if kind == "zfs" {
+            usage.record(device, path, unix_statvfs_used_avail);
         }
     }
-    pools
-        .into_iter()
-        .map(|(pool, (used, avail))| (pool.to_owned(), used.saturating_add(avail), used))
-        .collect()
+    usage.pools().map(|(name, pool)| (name.to_owned(), pool.size(), pool.used)).collect()
 }
 
 #[cfg(unix)]
@@ -1112,7 +1076,7 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
         let shared = new_shared_homelab(Some(&dir.0));
         {
             let mut g = shared.lock().unwrap();
-            g.ssh_failed = Some(14);
+            g.report.ssh_failed = Some(14);
             g.ssh_alert_queue.push_back(SshEvent { id: "fixture".into(), ip: "203.0.113.44".into() });
             assert!(persist_ssh_queue(&g, &g.ssh_alert_queue));
         }

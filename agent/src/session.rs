@@ -304,7 +304,7 @@ async fn run_single_session(
         .trim_end_matches('/')
         .to_string();
 
-    let mut facts = svc.sample(|c| c.facts()).await.context("facts collection failed")?;
+    let mut facts = svc.sample(Collector::facts).await.context("facts collection failed")?;
     let prefer_v4 = facts.ipv4.parse::<IpAddr>().is_ok_and(|ip| !collect::is_public(ip));
 
     let handshake_fut = async {
@@ -340,7 +340,7 @@ async fn run_single_session(
     trigger_echo(&facts);
 
     let mut last_frame = Instant::now();
-    let caps = svc.sample(|c| c.capacities()).await.context("capacity collection failed")?;
+    let caps = svc.sample(Collector::capacities).await.context("capacity collection failed")?;
     let hello = InitialHello { facts: &facts, capacities: caps };
     send_bounded(&mut ws, encode_rpc("hello", &hello, use_cbor)?, silence_budget(last_frame)).await?;
 
@@ -418,7 +418,7 @@ async fn run_single_session(
                 metrics.routes = snap.routes;
                 metrics.unlocks = snap.unlocks;
 
-                if let Some(cfg) = &active_node_cfg {
+                if let Some(cfg) = active_node_cfg.as_ref().filter(|cfg| cfg.enable_homelab || cfg.enable_ssh_audit) {
                     let hl = homelab::take_snapshot(svc.homelab_state);
                     if cfg.enable_homelab {
                         metrics.pve = hl.pve;
@@ -441,7 +441,7 @@ async fn run_single_session(
                 send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
             }
             _ = facts_tick.tick() => {
-                let fresh = match svc.sample(|c| c.facts()).await {
+                let fresh = match svc.sample(Collector::facts).await {
                     Ok(f) => f,
                     Err(err) => {
                         eprintln!("facts recheck task failed: {err}");
@@ -454,7 +454,7 @@ async fn run_single_session(
                 if (&fresh.ipv4, &fresh.ipv6) != (&facts.ipv4, &facts.ipv6) {
                     trigger_echo(&fresh);
                 }
-                let frame = encode_rpc("hello", &fresh, use_cbor)?;
+                let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
                 send_bounded(&mut ws, frame, silence_budget(last_frame)).await?;
                 facts = fresh;
             }

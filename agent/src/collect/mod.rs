@@ -3,6 +3,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod refresh;
+#[cfg(any(unix, test))]
+pub(crate) mod volumes;
 mod network;
 mod schema;
 
@@ -41,6 +43,7 @@ pub use schema::{
 
 use network::{lends_address, link_local, Addresses, NetRateTracker};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 #[cfg(test)]
 use network::epoch;
@@ -76,18 +79,24 @@ struct DiskInventory {
 }
 
 impl DiskInventory {
-    fn record(&mut self, mount: String, total: u64, used: u64, filesystem: impl FnOnce() -> String) {
+    fn record(
+        &mut self,
+        mount: impl AsRef<str> + Into<String>,
+        total: u64,
+        used: u64,
+        filesystem: impl FnOnce() -> String,
+    ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
         if total <= MIN_DISK_MOUNT_BYTES {
             return;
         }
-        let index = self.visible.partition_point(|disk| disk.mount <= mount);
+        let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
         if index < MAX_DISK_MOUNTS {
             if self.visible.len() == MAX_DISK_MOUNTS {
                 self.visible.pop();
             }
-            let disk = DiskMount { mount, fs: filesystem(), total, used };
+            let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
             self.visible.insert(index, disk);
         }
     }
@@ -154,7 +163,7 @@ struct Storage {
 // Linux and the other drivers differ only in the native CPU counter type.
 struct Host<C> {
     ifaces: Ifaces,
-    identity: Facts,
+    identity: Arc<Facts>,
     boot: String,
     network: NetRateTracker,
     cpu: Option<C>,
@@ -162,15 +171,28 @@ struct Host<C> {
 
 impl<C> Host<C> {
     fn new(ifaces: Ifaces, boot: String, identity: Facts) -> Self {
-        Self { ifaces, identity, boot, network: NetRateTracker::default(), cpu: None }
+        Self { ifaces, identity: Arc::new(identity), boot, network: NetRateTracker::default(), cpu: None }
     }
 
-    fn links<N: AsRef<str>>(
+    // A session can retain its last hello while the collector refreshes.
+    // Most polls return that same snapshot, without copying the OS/CPU strings.
+    fn facts(&mut self, (ipv4, ipv6): (String, String), hostname: String) -> Arc<Facts> {
+        let last = &self.identity;
+        if last.hostname != hostname || last.ipv4 != ipv4 || last.ipv6 != ipv6 {
+            let next = Arc::make_mut(&mut self.identity);
+            (next.hostname, next.ipv4, next.ipv6) = (hostname, ipv4, ipv6);
+        }
+        Arc::clone(&self.identity)
+    }
+
+    fn report_links<N: AsRef<str>>(
         &mut self,
+        frame: &mut Metrics,
         rows: Option<&[(N, u64, u64)]>,
         at: Instant,
-    ) -> (String, u64, u64, u64, u64) {
-        self.network.report(&self.boot, rows, at)
+    ) {
+        (frame.boot_id, frame.net_rx_total, frame.net_tx_total, frame.net_rx, frame.net_tx) =
+            self.network.report(&self.boot, rows, at);
     }
 }
 
@@ -199,10 +221,6 @@ impl Metrics {
         (self.mem_total, self.mem_used, self.mem_cached) = sample.memory;
         (self.swap_total, self.swap_used) = sample.swap;
         (self.disk_total, self.disk_used, self.disks) = sample.disks;
-    }
-
-    fn set_links(&mut self, sample: (String, u64, u64, u64, u64)) {
-        (self.boot_id, self.net_rx_total, self.net_tx_total, self.net_rx, self.net_tx) = sample;
     }
 }
 
@@ -237,6 +255,21 @@ mod tests {
 
     use super::network::valid_iface_name;
     use super::*;
+    #[test]
+    fn hello_reuses_unchanged_facts_and_preserves_the_previous_snapshot() {
+        let mut host = Host::<CpuSample>::new(Ifaces::default(), String::new(), Facts::default());
+        let first = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
+        let same = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
+        assert!(Arc::ptr_eq(&first, &same));
+        let renamed = host.facts(("192.0.2.1".into(), String::new()), "new".into());
+        let moved = host.facts(("192.0.2.2".into(), "::1".into()), "new".into());
+        assert_eq!(first.hostname, "edge");
+        assert_eq!(renamed.hostname, "new");
+        assert_eq!(renamed.ipv4, first.ipv4);
+        assert_eq!(moved.ipv4, "192.0.2.2");
+        assert_eq!(moved.ipv6, "::1");
+    }
+
     #[test]
     fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
         let mut previous = None;
@@ -483,7 +516,7 @@ mod tests {
             inventory.record(format!("/{id:02}"), size, 3, || "test".into());
             assert!(inventory.visible.len() <= MAX_DISK_MOUNTS);
         }
-        inventory.record("/".into(), size - 1, 1, || unreachable!());
+        inventory.record("/", size - 1, 1, || unreachable!());
         let (total, used, volumes) = inventory.finish();
         assert_eq!((total, used), (33 * size - 1, 97));
         let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();

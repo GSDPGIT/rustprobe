@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use super::super::volumes::{iter_mount_entries, mount_path, pool_of, ZfsUsage};
 use super::super::{DiskInventory, DiskMount};
 
 #[derive(Clone, Copy, Debug)]
@@ -13,13 +14,6 @@ pub(super) struct VolumeStat {
     pub used: u64,
     pub avail: u64,
     pub fsid: u64,
-}
-
-struct ZfsPoolAcc<'a> {
-    pool: &'a str,
-    shortest_mount: String,
-    used: u64,
-    max_avail: u64,
 }
 
 pub(super) fn is_ignored_fs(fs: &str) -> bool {
@@ -64,94 +58,85 @@ pub(super) fn is_ignored_fs(fs: &str) -> bool {
     )
 }
 
-pub(super) fn iter_mount_entries(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
-    table.lines().filter_map(|row| {
-        let mut cols = row.split_whitespace();
-        Some((cols.next()?, cols.next()?, cols.next()?))
-    })
-}
-
-fn decode_mount_path(raw: &str) -> String {
-    if raw.contains("\\040") { raw.replace("\\040", " ") } else { raw.to_string() }
-}
-
 fn is_eligible_mount(dev: &str, fstype: &str) -> bool {
-    if is_ignored_fs(fstype) {
-        return false;
+    match fstype {
+        "zfs" => !dev.contains('@'),
+        "btrfs" => true,
+        _ => dev.starts_with('/') && !is_ignored_fs(fstype),
     }
-    if !dev.starts_with('/') && fstype != "zfs" && fstype != "btrfs" {
-        return false;
-    }
-    !(fstype == "zfs" && dev.contains('@'))
 }
 
-fn overlay_root_fstype<'a>(
-    entries: &[(&'a str, &'a str, &'a str)],
-    topmost: &HashMap<&'a str, usize>,
-) -> Option<&'a str> {
-    let &idx = topmost.get("/")?;
-    let fs = entries[idx].2;
-    matches!(fs, "overlay" | "fuse.fuse-overlayfs").then_some(fs)
-}
+// Newer mounts cover earlier entries, even when the new filesystem is
+// excluded. Walk backwards to avoid indexing every row twice, then restore
+// table order for stable device deduplication and per-pool tie breaking.
+type Mount<'a> = (&'a str, &'a str, &'a str);
 
-fn collect_real_mounts(table: &str) -> Vec<(String, String)> {
-    let entries: Vec<(&str, &str, &str)> = iter_mount_entries(table).collect();
-    let topmost: HashMap<&str, usize> =
-        entries.iter().enumerate().map(|(idx, &(_, mp, _))| (mp, idx)).collect();
-    let mut results: Vec<(String, String)> = Vec::new();
-
-    for (idx, &(dev, mp, fs)) in entries.iter().enumerate() {
-        if topmost.get(mp) != Some(&idx) || !is_eligible_mount(dev, fs) {
+fn live_mounts(table: &str) -> (Vec<Mount<'_>>, Option<&str>) {
+    let mut seen = HashSet::new();
+    let mut overlay = None;
+    let mut visible = Vec::new();
+    for (dev, path, fs) in iter_mount_entries(table).rev() {
+        if !seen.insert(path) {
             continue;
         }
-        let dedup_key = if fs == "zfs" { dev.split('/').next().unwrap_or(dev) } else { dev };
-        if !results.iter().any(|(existing, _)| existing == dedup_key) {
-            results.push((dedup_key.to_string(), decode_mount_path(mp)));
+        if path == "/" && matches!(fs, "overlay" | "fuse.fuse-overlayfs") {
+            overlay = Some(fs);
+        }
+        if is_eligible_mount(dev, fs) {
+            visible.push((dev, path, fs));
         }
     }
-    if results.is_empty() && overlay_root_fstype(&entries, &topmost).is_some() {
-        results.push(("/".to_string(), "/".to_string()));
+    visible.reverse();
+    (visible, overlay)
+}
+
+// Keep raw paths borrowed until a caller needs to display or stat one.
+fn collect_real_mounts(table: &str) -> impl Iterator<Item = (&str, &str)> {
+    let (mut entries, overlay) = live_mounts(table);
+    if entries.is_empty() && overlay.is_some() {
+        entries.push(("/", "/", "overlay"));
     }
-    results
+    let mut devices = HashSet::new();
+    entries.into_iter().filter_map(move |(device, path, kind)| {
+        let key = if kind == "zfs" { pool_of(device) } else { device };
+        devices.insert(key).then_some((key, path))
+    })
 }
 
 #[cfg(test)]
 pub(super) fn list_real_mountpoints(table: &str) -> Vec<String> {
-    collect_real_mounts(table).into_iter().map(|(_, mp)| mp).collect()
+    collect_real_mounts(table).map(|(_, mp)| mount_path(mp).into_owned()).collect()
 }
 
 pub fn shadowed_mounts(table: &str) -> Vec<String> {
-    let entries: Vec<(&str, &str, &str)> = iter_mount_entries(table).collect();
-    entries
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &(dev, mp, fs))| {
-            if !dev.starts_with('/') || is_ignored_fs(fs) {
-                return None;
-            }
-            let covered_by_virtual = entries[idx + 1..]
-                .iter()
-                .find(|(_, later_mp, _)| *later_mp == mp)
-                .is_some_and(|(_, _, later_fs)| is_ignored_fs(later_fs));
-            covered_by_virtual.then(|| decode_mount_path(mp))
-        })
-        .collect()
+    let mut next = HashMap::new();
+    let mut shadowed = Vec::new();
+    for (device, path, kind) in iter_mount_entries(table).rev() {
+        let ignored = is_ignored_fs(kind);
+        let covering = next.insert(path, ignored);
+        if covering == Some(true) && !ignored && device.starts_with('/') {
+            shadowed.push(mount_path(path).into_owned());
+        }
+    }
+    shadowed.reverse();
+    shadowed
 }
 
 pub fn hidden_mounts(host_table: &str, self_table: &str) -> Vec<String> {
-    let visible_devs: HashSet<String> =
-        collect_real_mounts(self_table).into_iter().map(|(dev, _)| dev).collect();
+    let visible: HashSet<_> = collect_real_mounts(self_table).map(|(dev, _)| dev).collect();
     collect_real_mounts(host_table)
-        .into_iter()
-        .filter(|(dev, _)| !visible_devs.contains(dev))
-        .map(|(_, mp)| mp)
+        .filter(|(dev, _)| !visible.contains(dev))
+        .map(|(_, path)| mount_path(path).into_owned())
         .collect()
 }
 
 pub fn unreadable_mounts(table: &str) -> Vec<(String, rustix::io::Errno)> {
     collect_real_mounts(table)
-        .into_iter()
-        .filter_map(|(_, mp)| rustix::fs::statvfs(mp.as_str()).err().map(|err| (mp, err)))
+        .filter_map(|(_, raw)| {
+            let path = mount_path(raw);
+            let error = rustix::fs::statvfs(path.as_ref()).err()?;
+            Some((path.into_owned(), error))
+        })
         .collect()
 }
 
@@ -192,9 +177,7 @@ pub(super) fn scan_disks_with(
     sys_btrfs: &Path,
     mut stat_volume: impl FnMut(&str) -> Option<VolumeStat>,
 ) -> (u64, u64, Vec<DiskMount>) {
-    let entries: Vec<(&str, &str, &str)> = iter_mount_entries(table).collect();
-    let topmost: HashMap<&str, usize> =
-        entries.iter().enumerate().map(|(idx, &(_, mp, _))| (mp, idx)).collect();
+    let (entries, overlay) = live_mounts(table);
     let btrfs_index = if entries.iter().any(|&(_, _, fs)| fs == "btrfs") {
         build_btrfs_dev_index(sys_btrfs)
     } else {
@@ -203,42 +186,19 @@ pub(super) fn scan_disks_with(
 
     let mut seen_devs = HashSet::new();
     let mut seen_btrfs_ids: HashSet<u64> = HashSet::new();
-    let mut seen_zfs_sets: HashSet<&str> = HashSet::new();
-    let mut zfs_acc: Vec<ZfsPoolAcc<'_>> = Vec::new();
+    let mut zfs = ZfsUsage::default();
     let mut volumes = DiskInventory::default();
 
-    let eligible = entries.iter().copied().enumerate().filter(|(index, (dev, mp, fs))| {
-        topmost.get(mp) == Some(index) && is_eligible_mount(dev, fs)
-    });
-    for (_, (dev, raw_mp, fs)) in eligible {
-        let mount = decode_mount_path(raw_mp);
+    for (dev, raw_mp, fs) in entries {
         if fs == "zfs" {
-            if !seen_zfs_sets.insert(dev) {
-                continue;
-            }
-            let Some(vol) = stat_volume(&mount) else { continue };
-            let pool_name = dev.split('/').next().unwrap_or(dev);
-            if let Some(acc) = zfs_acc.iter_mut().find(|item| item.pool == pool_name) {
-                acc.used = acc.used.saturating_add(vol.used);
-                acc.max_avail = acc.max_avail.max(vol.avail);
-                if mount.len() < acc.shortest_mount.len() {
-                    acc.shortest_mount = mount;
-                }
-            } else {
-                zfs_acc.push(ZfsPoolAcc {
-                    pool: pool_name,
-                    shortest_mount: mount,
-                    used: vol.used,
-                    max_avail: vol.avail,
-                });
-            }
+            zfs.record(dev, raw_mp, |mp| stat_volume(mp).map(|v| (v.used, v.avail)));
             continue;
         }
-
         let dev_key = if fs == "btrfs" { btrfs_index.get(dev).map_or(dev, String::as_str) } else { dev };
         if seen_devs.contains(dev_key) {
             continue;
         }
+        let mount = mount_path(raw_mp);
         let Some(vol) = stat_volume(&mount) else { continue };
         if fs == "btrfs" && vol.fsid != 0 && !seen_btrfs_ids.insert(vol.fsid) {
             continue;
@@ -247,15 +207,15 @@ pub(super) fn scan_disks_with(
         volumes.record(mount, vol.total, vol.used, || fs.to_owned());
     }
 
-    for pool in zfs_acc {
-        let total = pool.used.saturating_add(pool.max_avail);
-        volumes.record(pool.shortest_mount, total, pool.used, || "zfs".into());
+    for (_, pool) in zfs.pools() {
+        let total = pool.size();
+        volumes.record(pool.mount, total, pool.used, || "zfs".into());
     }
 
     if seen_devs.is_empty() && volumes.total == 0 {
-        if let Some(fs) = overlay_root_fstype(&entries, &topmost) {
+        if let Some(fs) = overlay {
             if let Some(root) = stat_volume("/") {
-                volumes.record("/".into(), root.total, root.used, || fs.to_owned());
+                volumes.record("/", root.total, root.used, || fs.to_owned());
             }
         }
     }

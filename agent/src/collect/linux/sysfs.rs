@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::{hw_parsers, is_public, lends_address, link_local, Addresses, CpuSample};
 use super::arm_cpus::decode_arm_cpu;
-use super::mounts::iter_mount_entries;
+use super::super::volumes::iter_mount_entries;
 
 pub(super) const READ_BUF_CAP: usize = 8192;
 pub(super) const SYS_NET: &str = "/sys/class/net";
@@ -177,13 +177,12 @@ pub(super) fn apply_cgroup_memory(
 
 pub(super) fn parse_cgroup_cpu_quota(raw: &str, host_cores: u32) -> u32 {
     let mut cols = raw.split_ascii_whitespace();
-    let Some(first) = cols.next() else { return host_cores };
-    if first == "max" {
-        return host_cores;
-    }
-    let Ok(quota) = first.parse::<u64>() else { return host_cores };
-    let period = cols.next().and_then(|tok| tok.parse::<u64>().ok()).unwrap_or(100_000);
-    if quota == 0 || period == 0 {
+    // A missing or malformed period defaults to 100 ms. Explicit zero
+    // and non-numeric quotas (including "max") leave the host limit intact.
+    let mut number = || cols.next()?.parse::<u64>().ok();
+    let Some(quota) = number().filter(|&n| n > 0) else { return host_cores };
+    let period = number().unwrap_or(100_000);
+    if period == 0 {
         return host_cores;
     }
     let capped = quota.div_ceil(period).clamp(1, u64::from(u32::MAX)) as u32;

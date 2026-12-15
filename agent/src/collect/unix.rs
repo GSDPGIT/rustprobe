@@ -110,8 +110,8 @@ impl Collector {
         Storage { memory, swap: read_swap(), disks: scan_bsd_mounts() }
     }
 
-    pub fn facts(&self) -> Facts {
-        self.host.identity.current(bsd_addresses(), bsd_hostname())
+    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
+        self.host.facts(bsd_addresses(), bsd_hostname())
     }
 
     pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
@@ -123,7 +123,7 @@ impl Collector {
         frame.load = read_loadavg();
         frame.set_storage(self.capacity_sample());
         let rows = self.monotonic_link_counters();
-        frame.set_links(self.host.links(Some(&rows), now));
+        self.host.report_links(frame, Some(&rows), now);
         (frame.tcp, frame.udp) = bsd_socket_counts();
         frame.procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -159,22 +159,12 @@ impl Collector {
     }
 }
 
-fn sysctl_str(name: &CStr) -> Option<String> {
-    let mut len: libc::size_t = 0;
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len == 0 || len > 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; len + 1];
-    let rc = unsafe {
+// Only fixed-size counters and bounded strings are read here. Pass the
+// buffer capacity to the kernel once and reject failed or oversized reads.
+fn sysctl_into<'a>(name: &CStr, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut len = buf.len();
+    // SAFETY: the C name and the writable byte slice outlive this read.
+    let status = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
             buf.as_mut_ptr().cast::<c_void>(),
@@ -183,35 +173,24 @@ fn sysctl_str(name: &CStr) -> Option<String> {
             0,
         )
     };
-    if rc != 0 {
-        return None;
-    }
-    let end = buf[..len.min(buf.len())].iter().position(|&b| b == 0).unwrap_or(len.min(buf.len()));
-    let s = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
-    (!s.is_empty()).then_some(s)
+    if status != 0 { return None; }
+    buf.get(..len)
+}
+
+fn sysctl_str(name: &CStr) -> Option<String> {
+    let mut storage = [0; 1024];
+    let bytes = sysctl_into(name, &mut storage)?.split(|&b| b == 0).next()?;
+    let text = String::from_utf8_lossy(bytes);
+    let value = text.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn sysctl_u64(name: &CStr) -> Option<u64> {
-    let mut buf = [0u8; 8];
-    let mut len: libc::size_t = buf.len();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast::<c_void>(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    match len {
-        8 => Some(u64::from_ne_bytes(buf)),
-        4 => {
-            let b4 = [buf[0], buf[1], buf[2], buf[3]];
-            Some(u64::from(u32::from_ne_bytes(b4)))
-        }
+    let mut storage = [0; 8];
+    let bytes = sysctl_into(name, &mut storage)?;
+    match bytes.len() {
+        4 => Some(u64::from(u32::from_ne_bytes(bytes.try_into().ok()?))),
+        8 => Some(u64::from_ne_bytes(bytes.try_into().ok()?)),
         _ => None,
     }
 }
@@ -407,16 +386,14 @@ fn read_memory(host_port: libc::mach_port_t, page_size: u64) -> (u64, u64, Optio
         return (total, 0, None);
     }
     // macOS app memory formula: App Memory (internal - purgeable) + Wired + Compressed.
-    let app_pages = u64::from(vm.internal_page_count).saturating_sub(u64::from(vm.purgeable_count));
-    let used_pages = if vm.internal_page_count > 0 {
-        app_pages
-            .saturating_add(u64::from(vm.wire_count))
-            .saturating_add(u64::from(vm.compressor_page_count))
+    let app_pages = if vm.internal_page_count > 0 {
+        vm.internal_page_count.saturating_sub(vm.purgeable_count)
     } else {
-        u64::from(vm.active_count)
-            .saturating_add(u64::from(vm.wire_count))
-            .saturating_add(u64::from(vm.compressor_page_count))
+        vm.active_count
     };
+    let used_pages = u64::from(app_pages)
+        .saturating_add(u64::from(vm.wire_count))
+        .saturating_add(u64::from(vm.compressor_page_count));
     let cached_pages =
         u64::from(vm.external_page_count).saturating_add(u64::from(vm.purgeable_count));
 
@@ -581,12 +558,10 @@ fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
         if (flags & libc::IFF_LOOPBACK) != 0 || (flags & libc::IFF_UP) == 0 {
             continue;
         }
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
-        let include = match ifaces.matches_explicit(&name) {
-            Some(explicit) => explicit,
-            None => !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)),
-        };
-        if !include {
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        let include = ifaces.matches_explicit(&name)
+            .unwrap_or_else(|| !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)));
+        if !include || out.iter().any(|(n, _, _)| n == name.as_ref()) {
             continue;
         }
 
@@ -596,9 +571,7 @@ fn raw_link_counters(ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
         #[cfg(target_os = "freebsd")]
         let (rx, tx) = (data.ifi_ibytes, data.ifi_obytes);
 
-        if !out.iter().any(|(n, _, _)| n == &name) {
-            out.push((name, rx, tx));
-        }
+        out.push((name.into_owned(), rx, tx));
     }
 
     unsafe {

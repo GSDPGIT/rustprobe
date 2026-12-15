@@ -58,11 +58,6 @@ impl Facts {
             ..Self::default()
         }
     }
-
-    /// Only network identity and hostname change between hello frames.
-    pub(super) fn current(&self, (ipv4, ipv6): (String, String), hostname: String) -> Self {
-        Self { hostname, ipv4, ipv6, ..self.clone() }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

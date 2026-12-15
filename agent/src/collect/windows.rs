@@ -85,8 +85,8 @@ impl Collector {
         self.drives.inspect(Option::is_some)
     }
 
-    pub fn facts(&self) -> Facts {
-        self.host.identity.current(windows_addresses(), windows_hostname())
+    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
+        self.host.facts(windows_addresses(), windows_hostname())
     }
 
     pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
@@ -98,7 +98,7 @@ impl Collector {
         frame.set_storage(storage);
 
         let rows = query_net_interfaces(&self.host.ifaces);
-        frame.set_links(self.host.links(rows.as_deref(), now));
+        self.host.report_links(frame, rows.as_deref(), now);
         (frame.tcp, frame.udp) = socket_counts();
         frame.uptime = (unsafe { GetTickCount64() } / 1000).max(1);
     }
@@ -235,7 +235,6 @@ fn query_net_interfaces(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
         if alias.is_empty() {
             continue;
         }
-        let desc = utf16_z(&row.Description);
         let flags_byte = if std::mem::size_of_val(&row.InterfaceAndOperStatusFlags) >= 1 {
             unsafe { *(&raw const row.InterfaceAndOperStatusFlags).cast::<u8>() }
         } else {
@@ -246,11 +245,7 @@ fn query_net_interfaces(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
             continue;
         }
 
-        let include = match ifaces.matches_explicit(&alias) {
-            Some(explicit) => explicit,
-            None => is_physical_windows_nic(row, &alias, &desc),
-        };
-        if !include {
+        if !ifaces.matches_explicit(&alias).unwrap_or_else(|| is_physical_windows_nic(row, &alias)) {
             continue;
         }
         // Deduplicate by alias in case multiple bindings share one friendly name.
@@ -264,43 +259,31 @@ fn query_net_interfaces(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
     Some(out)
 }
 
-fn is_physical_windows_nic(row: &MIB_IF_ROW2, alias: &str, desc: &str) -> bool {
-    if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL || row.TunnelType != 0 {
-        return false;
-    }
-    if row.OperStatus != IF_OPER_STATUS_UP {
-        return false;
-    }
-    if alias.ends_with("-0000") {
-        return false;
-    }
-    let al = alias.to_ascii_lowercase();
-    let dl = desc.to_ascii_lowercase();
+// Counter selection and primary address preference have a common set of
+// software adapters, but differ on e.g. VM guest NICs and tunnel aliases.
+fn software_alias(lower: &str) -> bool {
+    [
+        "vethernet", "wsl", "tailscale", "wireguard", "wintun",
+        "clash", "mihomo", "meta", "docker",
+    ].iter().any(|part| lower.contains(part))
+}
 
-    // Exclude virtual bridges/switches, VPNs, proxies, and NDIS filter/miniport rows.
-    // Note: Azure/Hyper-V guest primary NICs use Description "Microsoft Hyper-V Network Adapter"
-    // with Alias "Ethernet", which MUST be counted, whereas local Hyper-V switches use
-    // Alias "vEthernet (...)" and Description "Hyper-V Virtual Ethernet Adapter".
-    let skip_alias = [
-        "vethernet",
-        "loopback",
-        "wsl",
-        "tailscale",
-        "wireguard",
-        "wintun",
-        "clash",
-        "mihomo",
-        "meta",
-        "utun",
-        "docker",
-        "zerotier",
-        "teredo",
-        "isatap",
-    ];
-    if skip_alias.iter().any(|p| al.starts_with(p) || al.contains(p)) {
+fn is_physical_windows_nic(row: &MIB_IF_ROW2, alias: &str) -> bool {
+    if matches!(row.Type, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL)
+        || row.TunnelType != 0 || row.OperStatus != IF_OPER_STATUS_UP || alias.ends_with("-0000")
+    {
+        return false;
+    }
+    let lower = alias.to_ascii_lowercase();
+    let excluded = ["loopback", "utun", "zerotier", "teredo", "isatap"];
+    if software_alias(&lower) || excluded.iter().any(|part| lower.contains(part)) {
         return false;
     }
 
+    // A Hyper-V guest's "Microsoft Hyper-V Network Adapter" is physical
+    // for accounting purposes, unlike a local virtual Ethernet switch.
+    let mut description = utf16_z(&row.Description);
+    description.make_ascii_lowercase();
     let skip_desc = [
         "hyper-v virtual ethernet",
         "wan miniport",
@@ -319,7 +302,7 @@ fn is_physical_windows_nic(row: &MIB_IF_ROW2, alias: &str, desc: &str) -> bool {
         "isatap",
         "kernel debug",
     ];
-    !skip_desc.iter().any(|p| dl.contains(p))
+    !skip_desc.iter().any(|p| description.contains(p))
 }
 
 fn socket_counts() -> (u32, u32) {
@@ -350,28 +333,17 @@ fn windows_addresses() -> (String, String) {
         if ip.is_loopback() || link_local(ip) {
             continue;
         }
-        let lower = iface.name.to_ascii_lowercase();
         let is_docker_bridge = matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [172, 17]);
         if is_docker_bridge {
             continue;
         }
         fallback.consider(ip, &[]);
-        let is_virtual = [
-            "vethernet",
-            "wsl",
-            "tailscale",
-            "wireguard",
-            "wintun",
-            "clash",
-            "mihomo",
-            "meta",
-            "docker",
-            "vmware",
-            "virtualbox",
-        ]
-        .iter()
-        .any(|p| lower.contains(p));
-        if !is_virtual && super::lends_address(&lower, ip) {
+        let lower = iface.name.to_ascii_lowercase();
+        if !software_alias(&lower)
+            && !lower.contains("vmware")
+            && !lower.contains("virtualbox")
+            && super::lends_address(&lower, ip)
+        {
             primary.consider(ip, &[]);
         }
     }

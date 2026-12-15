@@ -355,7 +355,7 @@ struct SmartPowerTimeNode {
     hours: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct NvmeHealthLog {
     critical_warning: Option<u64>,
     temperature: Option<f64>,
@@ -390,78 +390,37 @@ pub(super) fn parse_smartctl_json(device: &str, json_bytes: &[u8]) -> Option<Sma
         .map(|m| m.trim().to_owned())
         .filter(|m| !m.is_empty())?;
 
-    let smart_passed = doc.smart_status.as_ref().and_then(|s| s.passed);
-    let mut is_crit = smart_passed == Some(false);
-    let mut is_warn = false;
-    let mut temp = doc
-        .temperature
-        .as_ref()
-        .and_then(|t| t.current)
-        .filter(|&c| (1.0..=120.0).contains(&c));
-    let mut wear_pct: Option<u8> = None;
-    let mut power_hours = doc.power_on_time.as_ref().and_then(|p| p.hours);
+    let nvme = doc.nvme_smart_health_information_log.unwrap_or_default();
+    let valid_temp = |degrees: &f64| (1.0..=120.0).contains(degrees);
+    let mut temp = doc.temperature.and_then(|t| t.current).filter(valid_temp)
+        .or_else(|| nvme.temperature.filter(valid_temp));
+    let mut power_hours = doc.power_on_time.and_then(|t| t.hours).or(nvme.power_on_hours);
+    let mut wear_pct = nvme.percentage_used.map(|used| used.min(100) as u8);
+    let mut bad_sectors = false;
 
-    if let Some(nvme) = doc.nvme_smart_health_information_log {
-        if nvme.critical_warning.unwrap_or(0) != 0 {
-            is_crit = true;
-        }
-        if temp.is_none() {
-            temp = nvme.temperature.filter(|&c| (1.0..=120.0).contains(&c));
-        }
-        if power_hours.is_none() {
-            power_hours = nvme.power_on_hours;
-        }
-        if let Some(pct_used) = nvme.percentage_used {
-            if pct_used >= 100 {
-                is_crit = true;
-            } else if pct_used >= 90 {
-                is_warn = true;
+    // ATA attributes fill gaps in the generic and NVMe readings. Evaluate
+    // wear thresholds once, after choosing the highest-priority source.
+    for attr in doc.ata_smart_attributes.into_iter().flat_map(|ata| ata.table) {
+        let raw = attr.raw.and_then(|r| r.value);
+        match attr.id {
+            5 | 197 | 198 => bad_sectors |= raw.unwrap_or_default() > 0,
+            9 => power_hours = power_hours.or(raw),
+            190 | 194 if temp.is_none() => {
+                temp = raw.map(|r| (r & 0xff) as f64).filter(valid_temp);
             }
-            wear_pct = Some(pct_used.min(100) as u8);
+            177 | 202 | 231 | 233 if wear_pct.is_none() => {
+                wear_pct = attr.value.filter(|&v| v <= 100).map(|remaining| 100 - remaining as u8);
+            }
+            _ => {}
         }
     }
 
-    if let Some(ata) = doc.ata_smart_attributes {
-        for attr in ata.table {
-            let raw_val = attr.raw.as_ref().and_then(|r| r.value);
-            match attr.id {
-                // Reallocated / Pending / Uncorrectable sectors indicate degrading media.
-                5 | 197 | 198 if raw_val.unwrap_or(0) > 0 => {
-                    is_warn = true;
-                }
-                9 if power_hours.is_none() => {
-                    power_hours = raw_val;
-                }
-                190 | 194 if temp.is_none() => {
-                    if let Some(v) = raw_val.map(|r| (r & 0xff) as f64).filter(|&c| (1.0..=120.0).contains(&c)) {
-                        temp = Some(v);
-                    }
-                }
-                // Normalized SSD remaining-life attributes (100 = brand new, 0 = worn out).
-                177 | 202 | 231 | 233 if wear_pct.is_none() => {
-                    if let Some(rem) = attr.value.filter(|&v| v <= 100) {
-                        let used = (100 - rem) as u8;
-                        if used >= 100 {
-                            is_crit = true;
-                        } else if used >= 90 {
-                            is_warn = true;
-                        }
-                        wear_pct = Some(used);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let health = if is_crit {
-        "crit"
-    } else if is_warn {
-        "warn"
-    } else if smart_passed == Some(true) {
-        "ok"
-    } else {
-        "unknown"
+    let health = match doc.smart_status.and_then(|s| s.passed) {
+        Some(false) => "crit",
+        _ if nvme.critical_warning.unwrap_or_default() != 0 || wear_pct == Some(100) => "crit",
+        _ if bad_sectors || wear_pct.is_some_and(|p| p >= 90) => "warn",
+        Some(true) => "ok",
+        None => "unknown",
     };
 
     Some(SmartInfo {

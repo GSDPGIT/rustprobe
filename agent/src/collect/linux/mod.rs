@@ -135,8 +135,8 @@ impl Collector {
         }
     }
 
-    pub fn facts(&self) -> Facts {
-        self.host.identity.current(
+    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
+        self.host.facts(
             collect_host_addresses(),
             read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string()),
         )
@@ -145,7 +145,7 @@ impl Collector {
     pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
         frame.set_storage(self.capacity_sample());
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
-        frame.set_links(self.sample_network(now));
+        self.sample_network(frame, now);
         (frame.tcp, frame.udp) = read_socket_totals();
         (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = self.sample_cpu();
 
@@ -162,17 +162,14 @@ impl Collector {
         frame.temp = sample_temperature(&self.temp_primary, &self.temp_secondary);
     }
 
-    fn sample_network(&mut self, now: Instant) -> (String, u64, u64, u64, u64) {
-        let Some(table) = read_into("/proc/net/dev", &mut self.scratch) else {
-            return self.host.links::<&str>(None, now);
-        };
+    fn sample_network(&mut self, frame: &mut Metrics, now: Instant) {
         let sys_net = Path::new(SYS_NET);
-        let active: Vec<(&str, u64, u64)> = iter_net_dev(table)
-            .filter(|(iface, ..)| {
-                self.host.ifaces.includes_linux(sys_net, iface, Some(&mut self.iface_skip_cache))
-            })
-            .collect();
-        self.host.links(Some(&active), now)
+        let rows = read_into("/proc/net/dev", &mut self.scratch).map(|table| {
+            iter_net_dev(table)
+                .filter(|(name, ..)| self.host.ifaces.includes_linux(sys_net, name, Some(&mut self.iface_skip_cache)))
+                .collect::<Vec<_>>()
+        });
+        self.host.report_links(frame, rows.as_deref(), now);
     }
 
     fn sample_cpu(&mut self) -> (f32, Option<f32>, Option<f32>) {
