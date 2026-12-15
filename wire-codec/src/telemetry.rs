@@ -1,33 +1,39 @@
 //! Telemetry records with identical fields and serialization order at both endpoints.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct RouteInfo {
-    pub carrier: String,
-    pub detail: String,
-    pub line: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<u32>,
+// One policy for all sparse inspector records. The declaration order
+// below is also the serialization order used by the existing clients.
+macro_rules! records {
+    ($($record:ident { $($(#[$attr:meta])* $field:ident: $ty:ty,)+ })+) => {
+        $(
+            #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+            #[serde(default)]
+            pub struct $record {
+                $($(#[$attr])* pub $field: $ty,)+
+            }
+        )+
+    };
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ServiceStatus {
-    pub detail: String,
-    pub kind: String,
-    pub name: String,
-    pub ok: bool,
-    pub target: String,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct UnlockInfo {
-    pub region: String,
-    pub service: String,
-    pub status: String,
+records! {
+    RouteInfo {
+        carrier: String,
+        detail: String,
+        line: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
+    }
+    ServiceStatus {
+        detail: String,
+        kind: String,
+        name: String,
+        ok: bool,
+        target: String,
+    }
+    UnlockInfo {
+        region: String,
+        service: String,
+        status: String,
+    }
 }
 
 #[cfg(test)]

@@ -1,18 +1,20 @@
 //! v5.0 Opt-in SSH Brute-Force Audit & Homelab Deep Telemetry (PVE, UPS, ZFS).
 //! Evaluated on a low-frequency 60s background loop controlled by `node_config`.
 
-use crate::transport::*;
-use std::{collections::VecDeque, fs, path::PathBuf, sync::Mutex};
-#[cfg(any(unix, test))]
-use std::path::Path;
+use crate::{session::periodic, transport::*};
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 #[cfg(unix)]
 use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
-    process::Stdio,
 };
-#[cfg(unix)]
-use tokio::process::Command;
 
 #[cfg(any(unix, test))]
 use crate::collect::volumes::ZfsUsage;
@@ -31,11 +33,7 @@ const MAX_SSH_ALERT_QUEUE: usize = 128;
 const BTMP_RECORD_SIZE_64: u64 = 384;
 
 #[cfg(not(windows))]
-const APCUPSD_PATHS: &[&str] = &[
-    "/var/log/apcupsd.status",
-    "/run/apcupsd.status",
-    "/var/run/apcupsd.status",
-];
+const APCUPSD_PATHS: &[&str] = &["/var/log/apcupsd.status", "/run/apcupsd.status", "/var/run/apcupsd.status"];
 #[cfg(windows)]
 const APCUPSD_PATHS: &[&str] = &[r"C:\apcupsd\etc\apcupsd\apcupsd.status"];
 
@@ -63,9 +61,11 @@ pub struct SshEvent {
     pub ip: String,
 }
 
-pub fn new_shared_homelab(state_dir: Option<&std::path::Path>) -> SharedHomelab {
-    let ssh_queue_path = state_dir.filter(|p| p.is_absolute() && p.is_dir()).map(|p| p.join("ssh-events.json"));
-    let ssh_alert_queue = ssh_queue_path.as_ref()
+pub fn new_shared_homelab(state_dir: Option<&Path>) -> SharedHomelab {
+    let ssh_queue_path =
+        state_dir.filter(|p| p.is_absolute() && p.is_dir()).map(|p| p.join("ssh-events.json"));
+    let ssh_alert_queue = ssh_queue_path
+        .as_deref()
         .and_then(|p| fs::File::open(p).ok())
         .and_then(|file| serde_json::from_reader(file).ok())
         .unwrap_or_default();
@@ -77,25 +77,46 @@ pub fn pending_ssh_event(shared: &SharedHomelab) -> Option<SshEvent> {
 }
 
 pub fn acknowledge_ssh_event(shared: &SharedHomelab, id: &str) {
-    if let Ok(mut state) = shared.lock() {
-        if state.ssh_alert_queue.front().is_some_and(|event| event.id == id) {
-            let mut queue = state.ssh_alert_queue.clone();
-            queue.pop_front();
-            if persist_ssh_queue(&state, &queue) {
-                state.ssh_alert_queue = queue;
+    let Ok(mut state) = shared.lock() else { return };
+    if state.ssh_alert_queue.front().is_some_and(|event| event.id == id) {
+        // Apply and undo under one lock instead of copying the entire queue.
+        if let Some(event) = state.ssh_alert_queue.pop_front() {
+            if !state.persist() {
+                state.ssh_alert_queue.push_front(event);
             }
         }
     }
 }
 
-fn persist_ssh_queue(state: &HomelabState, queue: &VecDeque<SshEvent>) -> bool {
-    if let Some(path) = &state.ssh_queue_path {
-        if let Err(err) = crate::ops::write_state(path, queue) {
-            eprintln!("cannot persist SSH events: {err}");
-            return false;
+impl HomelabState {
+    fn persist(&self) -> bool {
+        self.ssh_queue_path.as_ref().is_none_or(|path| {
+            crate::ops::write_state(path, &self.ssh_alert_queue)
+                .inspect_err(|err| eprintln!("cannot persist SSH events: {err}"))
+                .is_ok()
+        })
+    }
+
+    #[cfg(unix)]
+    fn enqueue(&mut self, alerts: Vec<String>) {
+        use base64::Engine as _;
+        use ring::rand::{SecureRandom, SystemRandom};
+        let before = self.ssh_alert_queue.len();
+        for ip in alerts {
+            if self.ssh_alert_queue.len() >= MAX_SSH_ALERT_QUEUE {
+                eprintln!("SSH audit event queue is full");
+                break;
+            }
+            let mut bytes = [0; 16];
+            if SystemRandom::new().fill(&mut bytes).is_ok() {
+                let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+                self.ssh_alert_queue.push_back(SshEvent { id, ip });
+            }
+        }
+        if self.ssh_alert_queue.len() != before {
+            self.persist();
         }
     }
-    true
 }
 
 /// Reads the cached Homelab and SSH audit telemetry.
@@ -130,55 +151,27 @@ pub fn respawn_homelab(
     #[cfg(unix)]
     if enable_ssh_audit {
         let state = Arc::clone(shared);
-        handles.spawn(async move {
-            let mut tracker = SshLogTracker::default();
-            let mut ticker = crate::session::cadence(Duration::ZERO, SLOW_TICK);
-            loop {
-                ticker.tick().await;
-                let (failed, alerts, status) = tracker.sample_host().await;
-                if let Ok(mut g) = state.lock() {
-                    g.report.ssh_failed = failed;
-                    g.report.ssh_status = Some(status);
-                    let mut queue = g.ssh_alert_queue.clone();
-                    let before = queue.len();
-                    for ip in alerts {
-                        if queue.len() >= MAX_SSH_ALERT_QUEUE {
-                            eprintln!("SSH audit event queue is full");
-                            break;
-                        }
-                        use ring::rand::{SecureRandom, SystemRandom};
-                        use base64::Engine as _;
-                        let mut id = [0u8; 16];
-                        if SystemRandom::new().fill(&mut id).is_ok() {
-                            queue.push_back(SshEvent {
-                                id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id),
-                                ip,
-                            });
-                        }
-                    }
-                    if queue.len() != before {
-                        let _ = persist_ssh_queue(&g, &queue);
-                        g.ssh_alert_queue = queue;
-                    }
-                }
+        let mut tracker = SshLogTracker::default();
+        handles.spawn(periodic(Duration::ZERO, SLOW_TICK, async move || {
+            let (failed, alerts, status) = tracker.sample_host().await;
+            if let Ok(mut g) = state.lock() {
+                g.report.ssh_failed = failed;
+                g.report.ssh_status = Some(status);
+                g.enqueue(alerts);
             }
-        });
+        }));
     }
 
     if enable_homelab {
         let state = Arc::clone(shared);
-        handles.spawn(async move {
-            let mut sampler = HomelabSampler::default();
-            let mut ticker = crate::session::cadence(Duration::ZERO, SLOW_TICK);
-            loop {
-                ticker.tick().await;
-                let devices = sampler.sample().await;
-                if let Ok(mut g) = state.lock() {
-                    let report = &mut g.report;
-                    (report.pve, report.ups, report.zfs) = devices;
-                }
+        let mut sampler = HomelabSampler::default();
+        handles.spawn(periodic(Duration::ZERO, SLOW_TICK, async move || {
+            let devices = sampler.sample().await;
+            if let Ok(mut g) = state.lock() {
+                let report = &mut g.report;
+                (report.pve, report.ups, report.zfs) = devices;
             }
-        });
+        }));
     }
 }
 
@@ -224,10 +217,17 @@ impl HomelabSampler {
             }
         }
         match &self.snapshot {
-            Some((_, cached)) => cached.iter().map(|pool| {
-                let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
-                ZfsPool { health: health.unwrap_or_else(|| pool.health.clone()), name: pool.name.clone(), ..*pool }
-            }).collect(),
+            Some((_, cached)) => cached
+                .iter()
+                .map(|pool| {
+                    let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
+                    ZfsPool {
+                        health: health.unwrap_or_else(|| pool.health.clone()),
+                        name: pool.name.clone(),
+                        ..*pool
+                    }
+                })
+                .collect(),
             None if live => {
                 let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
                 parse_kstat_zfs_pools(kstat, &ZfsUsage::from_mounts(&table))
@@ -252,51 +252,42 @@ pub fn btmp_failed_count(byte_len: u64) -> u64 {
 /// Counts failed SSH login lines in a tail slice of `/var/log/auth.log` or `/var/log/secure`.
 #[cfg(any(unix, test))]
 pub fn count_ssh_failed_lines(text: &str) -> u64 {
-    let mut count = 0u64;
-    for line in text.lines() {
-        if !line.contains("sshd") {
-            continue;
-        }
-        if line.contains("Failed password")
-            || line.contains("Invalid user")
-            || line.contains("Failed keyboard-interactive")
-        {
-            count = count.saturating_add(1);
-        }
-    }
-    count
+    const EVENTS: [&str; 3] = ["Failed password", "Invalid user", "Failed keyboard-interactive"];
+    text.lines()
+        .filter(|line| line.contains("sshd") && EVENTS.iter().any(|&event| line.contains(event)))
+        .count() as u64
 }
 
 /// Extracts non-loopback source IP from `sshd[...]: Accepted (password|publickey|...) for root from <IP>`.
 #[cfg(any(unix, test))]
 pub fn extract_accepted_root_ssh_ip(line: &str) -> Option<String> {
-    if !line.contains("sshd") {
-        return None;
-    }
-    let idx = line.find("Accepted ")?;
-    let after = &line[idx + "Accepted ".len()..];
-    let mut toks = after.split_ascii_whitespace();
-    let method = toks.next()?;
-    if !matches!(method, "password" | "publickey" | "keyboard-interactive")
-        && !method.starts_with("keyboard-interactive/")
-    {
-        return None;
-    }
-    if toks.next()? != "for" || toks.next()? != "root" || toks.next()? != "from" {
-        return None;
-    }
-    let ip_raw = toks.next()?;
-    let ip: IpAddr = ip_raw.parse().ok()?;
+    line.contains("sshd").then_some(())?;
+    let (_, detail) = line.split_once("Accepted ")?;
+    let mut parts = detail.split_ascii_whitespace();
+    let method = parts.next()?;
+    let supported = matches!(method, "password" | "publickey" | "keyboard-interactive")
+        || method.starts_with("keyboard-interactive/");
+    (supported && parts.by_ref().take(3).eq(["for", "root", "from"])).then_some(())?;
+    let ip = parts.next()?.parse::<IpAddr>().ok()?;
     (!ip.is_loopback()).then(|| ip.to_string())
+}
+
+#[cfg(any(unix, test))]
+fn alerts_from(delta: Option<&str>) -> Vec<String> {
+    let mut ips = Vec::new();
+    for ip in delta.unwrap_or_default().lines().filter_map(extract_accepted_root_ssh_ip) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 #[cfg(any(unix, test))]
 #[derive(Default)]
 pub struct SshLogTracker {
-    primed: bool,
-    last_path: String,
-    last_id: u64,
-    last_len: u64,
+    // Absent until the baseline has been sampled, even for an empty file.
+    file: Option<(String, u64, u64)>,
     #[cfg(any(target_os = "linux", test))]
     journal_since: Option<u64>,
     #[cfg(any(target_os = "linux", test))]
@@ -322,28 +313,8 @@ impl SshLogTracker {
         let total = btmp_n.max(log_n);
         let ssh_failed = (total > 0).then_some(total);
 
-        let was_primed = self.primed;
-        self.primed = true;
-        self.last_path.clear();
-        self.last_path.push_str(path_key);
-        self.last_id = file_id;
-        self.last_len = file_len;
-
-        if !was_primed {
-            return (ssh_failed, Vec::new());
-        }
-
-        let mut alerts = Vec::new();
-        if let Some(delta) = delta_text {
-            for line in delta.lines() {
-                if let Some(ip) = extract_accepted_root_ssh_ip(line) {
-                    if !alerts.contains(&ip) {
-                        alerts.push(ip);
-                    }
-                }
-            }
-        }
-        (ssh_failed, alerts)
+        let previous = self.file.replace((path_key.to_owned(), file_id, file_len));
+        (ssh_failed, alerts_from(previous.and(delta_text)))
     }
 
     #[cfg(unix)]
@@ -360,30 +331,17 @@ impl SshLogTracker {
                 continue;
             };
 
-            let delta_text = if !self.primed {
-                None
-            } else if self.last_path == candidate && self.last_id == ino {
-                if len > self.last_len {
-                    let from = self.last_len.max(len.saturating_sub(SSH_TAIL_BYTES));
-                    let skip_partial = from > self.last_len;
-                    read_file_range(candidate, from, len - from, skip_partial)
-                } else if len < self.last_len {
-                    read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false)
-                } else {
-                    None
+            let delta_text = self.file.as_ref().and_then(|(path, id, size)| {
+                if path != candidate || *id != ino || len < *size {
+                    return read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false);
                 }
-            } else {
-                read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false)
-            };
+                let from = (*size).max(tail_start);
+                (len > *size).then_some(())?;
+                read_file_range(candidate, from, len - from, from > *size)
+            });
 
-            let (failed, alerts) = self.process_log_state(
-                candidate,
-                ino,
-                len,
-                &tail_text,
-                delta_text.as_deref(),
-                btmp_bytes,
-            );
+            let (failed, alerts) =
+                self.process_log_state(candidate, ino, len, &tail_text, delta_text.as_deref(), btmp_bytes);
             return (failed, alerts, "file");
         }
 
@@ -400,16 +358,7 @@ impl SshLogTracker {
         if let Some(cursor) = text.lines().last().and_then(|line| line.strip_prefix("-- cursor: ")) {
             self.journal_cursor = Some(cursor.to_owned());
         }
-        let mut alerts = Vec::new();
-        if self.journal_since.is_some() {
-            for line in text.lines() {
-                if let Some(ip) = extract_accepted_root_ssh_ip(line) {
-                    if !alerts.contains(&ip) {
-                        alerts.push(ip);
-                    }
-                }
-            }
-        }
+        let alerts = alerts_from(self.journal_since.map(|_| text));
         self.journal_since.get_or_insert(now);
         (count_ssh_failed_lines(text), alerts)
     }
@@ -418,8 +367,19 @@ impl SshLogTracker {
     async fn sample_journal(&mut self) -> Option<(u64, Vec<String>)> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
         let previous = self.journal_since.unwrap_or(now).min(now);
-        let mut cmd = Command::new("journalctl");
-        cmd.args(["--no-pager", "--show-cursor", "-o", "short", "-n", "2000", "-t", "sshd", "-t", "sshd-session"]);
+        let mut cmd = tokio::process::Command::new("journalctl");
+        cmd.args([
+            "--no-pager",
+            "--show-cursor",
+            "-o",
+            "short",
+            "-n",
+            "2000",
+            "-t",
+            "sshd",
+            "-t",
+            "sshd-session",
+        ]);
         if let Some(cursor) = &self.journal_cursor {
             cmd.arg(format!("--after-cursor={cursor}"));
         } else {
@@ -492,17 +452,12 @@ pub fn parse_pve_vmlist_in(fs_root: &Path, vmlist_json: &str, local_node: Option
     let guests = GuestActivity::at(fs_root);
     let local = ids.iter().filter(|(id, guest)| {
         let host = guest.get("node").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
-        numeric_id(id)
-            && filter_node.zip(host).is_none_or(|(node, owner)| owner.eq_ignore_ascii_case(node))
+        numeric_id(id) && filter_node.zip(host).is_none_or(|(node, owner)| owner.eq_ignore_ascii_case(node))
     });
     for (id, guest) in local {
         let (total, running, active) = match guest.get("type").and_then(serde_json::Value::as_str) {
-            Some("qemu") => {
-                (&mut counts.qemu_total, &mut counts.qemu_running, guests.qemu(id))
-            }
-            Some("lxc" | "openvz") => {
-                (&mut counts.lxc_total, &mut counts.lxc_running, guests.lxc(id))
-            }
+            Some("qemu") => (&mut counts.qemu_total, &mut counts.qemu_running, guests.qemu(id)),
+            Some("lxc" | "openvz") => (&mut counts.lxc_total, &mut counts.lxc_running, guests.lxc(id)),
             _ => continue,
         };
         *total = total.saturating_add(1);
@@ -544,12 +499,13 @@ impl GuestActivity {
         let filename = format!("{id}.pid");
         self.pid_dirs.iter().any(|dir| {
             let marker = dir.join(&filename);
-            marker.exists() && self.proc.as_ref().is_none_or(|proc| {
-                fs::read_to_string(marker).map_or(true, |text| {
-                    let pid = text.trim();
-                    !numeric_id(pid) || proc.join(pid).exists()
+            marker.exists()
+                && self.proc.as_ref().is_none_or(|proc| {
+                    fs::read_to_string(marker).map_or(true, |text| {
+                        let pid = text.trim();
+                        !numeric_id(pid) || proc.join(pid).exists()
+                    })
                 })
-            })
         })
     }
 
@@ -562,8 +518,12 @@ impl GuestActivity {
             let list = dir.join("cgroup.procs");
             !list.exists() || fs::read_to_string(list).map_or(true, |text| !text.trim().is_empty())
         });
-        populated || self.openvz.get_or_init(|| fs::read_to_string(&self.veinfo).unwrap_or_default())
-            .lines().any(|line| line.split_ascii_whitespace().next() == Some(id))
+        populated
+            || self
+                .openvz
+                .get_or_init(|| fs::read_to_string(&self.veinfo).unwrap_or_default())
+                .lines()
+                .any(|line| line.split_ascii_whitespace().next() == Some(id))
     }
 }
 
@@ -578,49 +538,39 @@ async fn collect_ups() -> Option<UpsInfo> {
 async fn query_nut_ups(addr: &str) -> Option<UpsInfo> {
     let fut = async {
         let mut stream = TcpStream::connect(addr).await.ok()?;
-        stream.write_all(b"LIST UPS\n").await.ok()?;
-        stream.flush().await.ok()?;
-
-        let list_resp = read_nut_block(&mut stream, "END LIST UPS", 8192).await?;
-        let ups_name = parse_nut_ups_list(&list_resp)?;
-
-        let cmd = format!("LIST VAR {ups_name}\nLOGOUT\n");
-        stream.write_all(cmd.as_bytes()).await.ok()?;
-        stream.flush().await.ok()?;
-
-        let var_resp = read_nut_block(&mut stream, "END LIST VAR", 16384).await?;
-        parse_nut_vars(&var_resp)
+        let list = nut_command(&mut stream, "LIST UPS\n", "END LIST UPS", 8192).await?;
+        let name = parse_nut_ups_list(&list)?;
+        let request = format!("LIST VAR {name}\nLOGOUT\n");
+        let variables = nut_command(&mut stream, &request, "END LIST VAR", 16384).await?;
+        parse_nut_vars(&variables)
     };
     tokio::time::timeout(NUT_TIMEOUT, fut).await.ok().flatten()
 }
 
-async fn read_nut_block(stream: &mut TcpStream, end_marker: &str, cap: usize) -> Option<String> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    while buf.len() < cap {
-        let Ok(n) = stream.read(&mut chunk).await else { break };
-        if n == 0 {
+async fn nut_command(stream: &mut TcpStream, command: &str, end: &str, cap: usize) -> Option<String> {
+    stream.write_all(command.as_bytes()).await.ok()?;
+    stream.flush().await.ok()?;
+    let mut reply = Vec::with_capacity(1024);
+    let mut block = [0; 1024];
+    let mut input = stream.take(cap as u64);
+    while let Ok(size @ 1..) = input.read(&mut block).await {
+        reply.extend_from_slice(&block[..size]);
+        let complete = std::str::from_utf8(&reply)
+            .is_ok_and(|text| text.lines().any(|line| line.starts_with(end) || line.starts_with("ERR ")));
+        if complete {
             break;
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Ok(s) = std::str::from_utf8(&buf) {
-            if s.lines().any(|l| l.starts_with(end_marker) || l.starts_with("ERR ")) {
-                break;
-            }
-        }
     }
-    (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
+    (!reply.is_empty()).then(|| String::from_utf8_lossy(&reply).into_owned())
 }
 
 /// Extracts the first valid UPS identifier from NUT `LIST UPS` output.
 pub fn parse_nut_ups_list(text: &str) -> Option<String> {
-    text.lines()
-        .filter_map(|s| s.strip_prefix("UPS ")?.split_ascii_whitespace().next())
-        .find(|name| {
-            name.len() <= 64
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        })
-        .map(str::to_owned)
+    text.lines().find_map(|row| {
+        let id = row.strip_prefix("UPS ")?.split_ascii_whitespace().next()?;
+        let safe = id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+        safe.then(|| id.to_owned())
+    })
 }
 
 #[derive(Default)]
@@ -639,38 +589,41 @@ enum UpsSource {
     Apc,
 }
 
+impl UpsSource {
+    fn reading(self, key: &str, text: &str) -> Option<f64> {
+        let mut words = text.split_ascii_whitespace();
+        let raw = match self {
+            Self::Nut => text,
+            Self::Apc => words.next()?,
+        };
+        let value = raw.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
+        let minutes = matches!(self, Self::Apc)
+            && key == "TIMELEFT"
+            && !words.next().is_some_and(|unit| unit.starts_with(['s', 'S']));
+        Some(if minutes { value * 60.0 } else { value })
+    }
+}
+
 impl UpsSample<'_> {
     fn parse<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>, source: UpsSource) -> Option<UpsInfo> {
         use UpsSource::{Apc, Nut};
         let mut sample = UpsSample::default();
         for (key, text) in rows {
-            if matches!((source, key), (Nut, "ups.status") | (Apc, "STATUS")) {
-                if !text.is_empty() {
-                    sample.status = Some(text);
+            let field = (source, key);
+            if matches!(field, (Nut, "ups.status") | (Apc, "STATUS")) {
+                sample.status = (!text.is_empty()).then_some(text).or(sample.status);
+            } else if let Some(v) = source.reading(key, text) {
+                match field {
+                    (Nut, "battery.charge") | (Apc, "BCHARGE") => sample.charge = Some(v),
+                    (Nut, "ups.load") | (Apc, "LOADPCT") => sample.load = Some(v),
+                    (Nut, "battery.runtime") | (Apc, "TIMELEFT") => sample.seconds = Some(v),
+                    (Nut, "ups.realpower") | (Apc, "OUTPUTPOWER" | "REALPOWER" | "LOADW") => {
+                        sample.watts = Some(v)
+                    }
+                    (Nut, "ups.power") if sample.watts.is_none() => sample.watts = Some(v),
+                    (Nut, "ups.realpower.nominal") | (Apc, "NOMPOWER") if v > 0.0 => sample.nominal = Some(v),
+                    _ => {}
                 }
-                continue;
-            }
-            let mut words = text.split_ascii_whitespace();
-            let number = match source {
-                Nut => text,
-                Apc => words.next().unwrap_or_default(),
-            };
-            let Ok(v) = number.parse::<f64>() else { continue };
-            if !v.is_finite() || v < 0.0 {
-                continue;
-            }
-            match (source, key) {
-                (Nut, "battery.charge") | (Apc, "BCHARGE") => sample.charge = Some(v),
-                (Nut, "ups.load") | (Apc, "LOADPCT") => sample.load = Some(v),
-                (Nut, "battery.runtime") => sample.seconds = Some(v),
-                (Apc, "TIMELEFT") => {
-                    let seconds = words.next().is_some_and(|unit| unit.starts_with(['s', 'S']));
-                    sample.seconds = Some(if seconds { v } else { v * 60.0 });
-                }
-                (Nut, "ups.realpower") | (Apc, "OUTPUTPOWER" | "REALPOWER" | "LOADW") => sample.watts = Some(v),
-                (Nut, "ups.power") if sample.watts.is_none() => sample.watts = Some(v),
-                (Nut, "ups.realpower.nominal") | (Apc, "NOMPOWER") if v > 0.0 => sample.nominal = Some(v),
-                _ => {}
             }
         }
         sample.finish()
@@ -754,16 +707,9 @@ pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &ZfsUsage<'_>) ->
 #[cfg(unix)]
 async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
     const ZPOOL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
-    let mut cmd = Command::new("zpool");
-    cmd.args(["list", "-Hp", "-o", "name,size,alloc,health"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(ZPOOL_CMD_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let args = ["list", "-Hp", "-o", "name,size,alloc,health"];
+    let out = crate::inspect::output("zpool", &args, ZPOOL_CMD_TIMEOUT).await?;
+    out.status.success().then_some(())?;
     let text = String::from_utf8_lossy(&out.stdout);
     let pools = parse_zpool_list(&text);
     (!pools.is_empty()).then_some(pools)
@@ -774,7 +720,6 @@ async fn query_zpool_list() -> Option<Vec<ZfsPool>> {
 mod tests {
     use super::*;
     use crate::scratch::TempDir;
-    use tokio::net::TcpListener;
 
     #[test]
     fn ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins() {
@@ -875,15 +820,7 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
         }"#;
 
         let info = parse_pve_vmlist_in(root, vmlist, Some("pve1")).unwrap();
-        assert_eq!(
-            info,
-            PveInfo {
-                lxc_running: 1,
-                lxc_total: 2,
-                qemu_running: 1,
-                qemu_total: 2,
-            }
-        );
+        assert_eq!(info, PveInfo { lxc_running: 1, lxc_total: 2, qemu_running: 1, qemu_total: 2 });
 
         fs::create_dir_all(root.join("proc")).unwrap();
         let guests = GuestActivity::at(root);
@@ -898,8 +835,7 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
 
         let serialized = serde_json::to_string(&info).unwrap();
         assert_eq!(
-            serialized,
-            r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#,
+            serialized, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#,
             "PveInfo keys must serialize in strict ASCII alphabetical order"
         );
     }
@@ -909,25 +845,26 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
         let nut = parse_nut_vars(
             "VAR a ups.status OL\nVAR a ups.power 99\nVAR a ups.realpower 42.6\n\
              VAR a ups.realpower NaN\nVAR a ups.power 16",
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(nut.power_w, Some(43));
         let apc = parse_apcupsd_status(
             "STATUS: ON BATT\nTIMELEFT: 23 Sec\nLOADPCT: 12.45 %\nNOMPOWER: 1000 W\nLOADW: -1",
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!((apc.runtime_secs, apc.load_pct, apc.power_w), (Some(23), Some(12), Some(125)));
     }
 
     #[tokio::test]
     async fn nut_tcp_protocol_and_apcupsd_parsers_extract_ups_telemetry() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let (listener, endpoint) = crate::loopback().await;
+        let addr = endpoint.to_string();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut req = [0u8; 256];
                 let _ = sock.read(&mut req).await;
-                let _ = sock
-                    .write_all(b"BEGIN LIST UPS\nUPS rack_ups \"APC Smart-UPS\"\nEND LIST UPS\n")
-                    .await;
+                let _ =
+                    sock.write_all(b"BEGIN LIST UPS\nUPS rack_ups \"APC Smart-UPS\"\nEND LIST UPS\n").await;
                 let _ = sock.read(&mut req).await;
                 let vars = "\
 BEGIN LIST VAR rack_ups\n\
@@ -1010,12 +947,7 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
         let kstat_pools = parse_kstat_zfs_pools(kstat, &usage);
         assert_eq!(
             kstat_pools,
-            vec![ZfsPool {
-                alloc: 250,
-                health: "ONLINE".into(),
-                name: "rpool".into(),
-                size: 1000,
-            }]
+            vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }]
         );
     }
 
@@ -1027,7 +959,7 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
             let mut g = shared.lock().unwrap();
             g.report.ssh_failed = Some(14);
             g.ssh_alert_queue.push_back(SshEvent { id: "fixture".into(), ip: "203.0.113.44".into() });
-            assert!(persist_ssh_queue(&g, &g.ssh_alert_queue));
+            assert!(g.persist());
         }
         assert_eq!(take_snapshot(&shared).ssh_failed, Some(14));
         assert_eq!(pending_ssh_event(&shared).unwrap().ip, "203.0.113.44");

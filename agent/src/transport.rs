@@ -16,3 +16,14 @@ pub(crate) use tokio_rustls::TlsConnector;
 pub(crate) use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 pub(crate) type ClientTls = Arc<rustls::ClientConfig>;
+
+// Both the release client and the measurement client use HTTP Host syntax.
+pub(crate) fn authority(host: &str, port: u16, tls: bool) -> String {
+    let default = if tls { 443 } else { 80 };
+    match (host.contains(':'), port == default) {
+        (false, true) => host.to_owned(),
+        (false, false) => format!("{host}:{port}"),
+        (true, true) => format!("[{host}]"),
+        (true, false) => format!("[{host}]:{port}"),
+    }
+}

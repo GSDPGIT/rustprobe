@@ -95,35 +95,49 @@ impl<'a> Decoder<'a> {
                     Hub => anyhow!("unknown CBOR dictionary key index {idx}"),
                 })
             }
-            3 => {
-                let len = self.length(ai, if self.receiver == Agent { "string key" } else { "text key" })?;
-                let key = std::str::from_utf8(self.take(len)?)
-                    .map_err(|_| anyhow!("invalid UTF-8 in CBOR map key"))?;
-                Ok(key.to_owned())
-            }
+            3 => self.text(ai, "string key", "text key", "map key"),
             major => bail!("unsupported CBOR map key major type {major}"),
         }
     }
 
     // Only the Hub accepts indefinite text, arrays and maps. A missing break
     // must still read the next item so truncation reports the usual EOF error.
-    fn items(&mut self, len: Option<usize>, mut read: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
-        if let Some(n) = len {
-            for _ in 0..n {
-                read(self)?;
+    fn items<T>(
+        &mut self,
+        len: Option<usize>,
+        mut output: T,
+        mut read: impl FnMut(&mut Self, &mut T) -> Result<()>,
+    ) -> Result<T> {
+        match len {
+            Some(n) => {
+                for _ in 0..n {
+                    read(self, &mut output)?;
+                }
             }
-        } else {
-            while self.rest.first() != Some(&0xff) {
-                read(self)?;
+            None => {
+                while self.rest.first() != Some(&0xff) {
+                    read(self, &mut output)?;
+                }
+                self.take(1)?;
             }
-            self.take(1)?;
         }
-        Ok(())
+        Ok(output)
     }
 
-    fn count(&mut self, ai: u8, map: bool) -> Result<Option<usize>> {
+    fn text(&mut self, ai: u8, agent: &str, hub: &str, context: &str) -> Result<String> {
+        let kind = match self.receiver {
+            Agent => agent,
+            Hub => hub,
+        };
+        let n = self.length(ai, kind)?;
+        std::str::from_utf8(self.take(n)?)
+            .map(str::to_owned)
+            .map_err(|_| anyhow!("invalid UTF-8 in CBOR {context}"))
+    }
+
+    fn container(&mut self, ai: u8, map: bool) -> Result<(Option<usize>, usize)> {
         if ai == 31 && self.receiver == Hub {
-            return Ok(None);
+            return Ok((None, 0));
         }
         let kind = if map { "map" } else { "array" };
         let len = self.length(ai, kind)?;
@@ -136,7 +150,12 @@ impl<'a> Decoder<'a> {
             let unit = if map { "entries" } else { "items" };
             bail!("CBOR {kind} claims {len} {unit} with only {rem} byte(s) remaining");
         }
-        Ok(Some(len))
+        let reserve = match self.receiver {
+            Agent => 1024,
+            Hub if map => 128,
+            Hub => 256,
+        };
+        Ok((Some(len), len.min(reserve)))
     }
 
     fn value(&mut self, depth: usize) -> Result<Value> {
@@ -167,43 +186,32 @@ impl<'a> Decoder<'a> {
                     Hub => Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
                 })
             }
-            3 if ai == 31 && self.receiver == Hub => {
-                let mut out = String::new();
-                self.items(None, |reader| {
+            3 if ai == 31 && self.receiver == Hub => self
+                .items(None, String::new(), |reader, out| {
                     let Value::String(chunk) = reader.value(depth + 1)? else {
                         bail!("non-text chunk inside indefinite CBOR text");
                     };
                     out.push_str(&chunk);
                     Ok(())
-                })?;
-                Ok(Value::String(out))
-            }
-            3 => {
-                let len = self.length(ai, if self.receiver == Agent { "text string" } else { "text" })?;
-                let text = std::str::from_utf8(self.take(len)?)
-                    .map_err(|_| anyhow!("invalid UTF-8 in CBOR text string"))?;
-                Ok(Value::String(text.to_owned()))
-            }
+                })
+                .map(Value::String),
+            3 => self.text(ai, "text string", "text", "text string").map(Value::String),
             4 => {
-                let len = self.count(ai, false)?;
-                let cap = if self.receiver == Agent { 1024 } else { 256 };
-                let mut arr = Vec::with_capacity(len.unwrap_or(0).min(cap));
-                self.items(len, |reader| {
-                    arr.push(reader.value(depth + 1)?);
-                    Ok(())
-                })?;
-                Ok(Value::Array(arr))
+                let (len, cap) = self.container(ai, false)?;
+                self.items(len, Vec::with_capacity(cap), |reader, out| {
+                    reader.value(depth + 1).map(|v| out.push(v))
+                })
+                .map(Value::Array)
             }
             5 => {
-                let len = self.count(ai, true)?;
-                let cap = if self.receiver == Agent { 1024 } else { 128 };
-                let mut map = Map::with_capacity(len.unwrap_or(0).min(cap));
-                self.items(len, |reader| {
+                let (len, cap) = self.container(ai, true)?;
+                self.items(len, Map::with_capacity(cap), |reader, out| {
                     let key = reader.key()?;
-                    map.insert(key, reader.value(depth + 1)?);
-                    Ok(())
-                })?;
-                Ok(Value::Object(map))
+                    reader.value(depth + 1).map(|v| {
+                        out.insert(key, v);
+                    })
+                })
+                .map(Value::Object)
             }
             6 => {
                 self.argument(ai)?;

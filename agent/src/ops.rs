@@ -9,18 +9,22 @@
 //! - The agent can inspect processes or restart a resource on its local allowlist.
 
 use crate::transport::*;
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 
 const JOURNAL_LIMIT: usize = 4096;
@@ -34,8 +38,8 @@ const UPGRADE_FETCH_DEADLINE: Duration = Duration::from_secs(45);
 /// An agent will NEVER install an update whose binary and release manifest do not verify
 /// cryptographically under this embedded key.
 const RELEASE_SIGNING_KEY: [u8; 32] = [
-    0x5c, 0x09, 0x70, 0x7d, 0x14, 0x8f, 0x3c, 0xe0, 0x9a, 0x90, 0xf7, 0xbb, 0x05, 0xfd, 0x2d, 0xcb,
-    0xf5, 0x2c, 0x77, 0x84, 0x70, 0x55, 0xfe, 0x2f, 0x79, 0x2c, 0xfe, 0x14, 0x57, 0xeb, 0x1b, 0xa5,
+    0x5c, 0x09, 0x70, 0x7d, 0x14, 0x8f, 0x3c, 0xe0, 0x9a, 0x90, 0xf7, 0xbb, 0x05, 0xfd, 0x2d, 0xcb, 0xf5,
+    0x2c, 0x77, 0x84, 0x70, 0x55, 0xfe, 0x2f, 0x79, 0x2c, 0xfe, 0x14, 0x57, 0xeb, 0x1b, 0xa5,
 ];
 
 #[derive(Clone)]
@@ -105,13 +109,7 @@ pub struct OpsResult {
 
 impl OpsResult {
     pub fn err(req_id: impl Into<String>, msg: impl Into<String>) -> Self {
-        Self {
-            req_id: req_id.into(),
-            ok: false,
-            error: msg.into(),
-            status: "rejected".into(),
-            data: None,
-        }
+        Self { req_id: req_id.into(), ok: false, error: msg.into(), status: "rejected".into(), data: None }
     }
 
     pub fn ok(req_id: impl Into<String>, data: OpsData) -> Self {
@@ -147,23 +145,14 @@ pub fn parse_admin_pubkey(raw: &str) -> Result<[u8; 32], String> {
 }
 
 fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    let encoded = raw.trim();
+    (!encoded.is_empty()).then_some(())?;
+    let unpadded = encoded.trim_end_matches('=');
+    if let Ok(bytes) = URL_SAFE_NO_PAD.decode(unpadded) {
+        return Some(bytes);
     }
-    let url_norm: String = trimmed
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            other => other,
-        })
-        .collect();
-    URL_SAFE_NO_PAD
-        .decode(url_norm.as_bytes())
-        .or_else(|_| B64_STD.decode(trimmed.as_bytes()))
-        .ok()
+    let url = unpadded.replace('+', "-").replace('/', "_");
+    URL_SAFE_NO_PAD.decode(url).or_else(|_| B64_STD.decode(encoded)).ok()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -190,8 +179,22 @@ impl OpsIdentity {
     }
 }
 
+fn private_writer() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
-    anyhow::ensure!(dir.is_absolute() && dir.is_dir(), "operations state directory must exist and be absolute");
+    anyhow::ensure!(
+        dir.is_absolute() && dir.is_dir(),
+        "operations state directory must exist and be absolute"
+    );
     let id_path = dir.join("ops-node-id");
     let id = match fs::read_to_string(&id_path) {
         Ok(id) => id,
@@ -199,14 +202,7 @@ pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
             let mut random = [0u8; 32];
             SystemRandom::new().fill(&mut random).map_err(|_| anyhow::anyhow!("cannot generate node ID"))?;
             let id = URL_SAFE_NO_PAD.encode(random);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&id_path) {
+            match private_writer().create_new(true).open(&id_path) {
                 Ok(mut file) => {
                     file.write_all(id.as_bytes())?;
                     file.sync_all()?;
@@ -259,7 +255,8 @@ impl OpsVerifier {
     }
 
     pub fn available(&self) -> bool {
-        self.pinned_pubkey.is_some() && valid_audience(&self.identity.node)
+        self.pinned_pubkey.is_some()
+            && valid_audience(&self.identity.node)
             && self.state_dir.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir())
     }
 
@@ -297,9 +294,9 @@ impl OpsVerifier {
             }
         }
 
-        let sig_bytes = decode_b64_flexible(&params.sig_b64)
-            .filter(|b| b.len() == 64)
-            .ok_or_else(|| OpsResult::err(untrusted_req_id.clone(), "Ed25519 签名格式无效（需为 64 字节）"))?;
+        let sig_bytes = decode_b64_flexible(&params.sig_b64).filter(|b| b.len() == 64).ok_or_else(|| {
+            OpsResult::err(untrusted_req_id.clone(), "Ed25519 签名格式无效（需为 64 字节）")
+        })?;
 
         UnparsedPublicKey::new(&ED25519, &pubkey)
             .verify(&payload_bytes, &sig_bytes)
@@ -311,12 +308,17 @@ impl OpsVerifier {
         if payload.v != 2 {
             return Err(OpsResult::err(&payload.req_id, "不支持的指令协议版本"));
         }
-        if payload.req_id.is_empty() || payload.req_id.len() > 64
-            || !payload.req_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        if payload.req_id.is_empty()
+            || payload.req_id.len() > 64
+            || !payload.req_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
             return Err(OpsResult::err(&payload.req_id, "无效的请求 req_id"));
         }
         if payload.node != self.identity.node || payload.deployment != self.identity.deployment {
-            return Err(OpsResult::err(&payload.req_id, "Signed operation is for a different node or deployment"));
+            return Err(OpsResult::err(
+                &payload.req_id,
+                "Signed operation is for a different node or deployment",
+            ));
         }
         if payload.exp > now_unix.saturating_add(MAX_TTL_SECS) {
             return Err(OpsResult::err(&payload.req_id, "指令有效期超出安全上限 (300s)"));
@@ -336,20 +338,13 @@ fn read_journal(path: &Path) -> std::io::Result<BTreeMap<String, JournalEntry>> 
 
 pub(crate) fn write_state(path: &Path, state: &impl Serialize) -> std::io::Result<()> {
     let tmp = path.with_extension("new");
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     // Recover a temporary file left by a crash. This service owns the state directory.
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let mut file = options.open(&tmp)?;
+    let mut file = private_writer().create_new(true).open(&tmp)?;
     let result = (|| {
         serde_json::to_writer(&mut file, state).map_err(std::io::Error::other)?;
         file.flush()?;
@@ -373,8 +368,7 @@ fn unknown(req_id: &str, reason: &str) -> OpsResult {
 }
 
 fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 pub fn generate_signing_key(path: &Path) -> anyhow::Result<()> {
@@ -382,14 +376,7 @@ pub fn generate_signing_key(path: &Path) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("could not generate Ed25519 key"))?;
     let pair = Ed25519KeyPair::from_pkcs8(key.as_ref())
         .map_err(|_| anyhow::anyhow!("could not read generated key"))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    let mut file = private_writer().create_new(true).open(path)?;
     writeln!(file, "-----BEGIN PRIVATE KEY-----")?;
     writeln!(file, "{}", B64_STD.encode(key.as_ref()))?;
     writeln!(file, "-----END PRIVATE KEY-----")?;
@@ -400,14 +387,19 @@ pub fn generate_signing_key(path: &Path) -> anyhow::Result<()> {
 
 pub fn sign_operation(key: &Path, identity_path: &Path, action: &str, target: &str) -> anyhow::Result<()> {
     let identity: OpsIdentity = serde_json::from_reader(fs::File::open(identity_path)?)?;
-    anyhow::ensure!(valid_audience(&identity.node) && valid_audience(&identity.deployment),
-        "invalid node or deployment audience in the trusted identity file");
     anyhow::ensure!(
-        (action == "inspect_top" && target.is_empty()) ||
-            (action == "restart_unit" && target.split_once(':').is_some_and(|(kind, name)| {
-                matches!(kind, "docker" | "systemd" | "win_svc") && valid_unit_token(name) && !name.starts_with('-')
-            })) ||
-            (action == "upgrade_agent" && (target.is_empty() || parse_semver(target).is_some())),
+        valid_audience(&identity.node) && valid_audience(&identity.deployment),
+        "invalid node or deployment audience in the trusted identity file"
+    );
+    anyhow::ensure!(
+        (action == "inspect_top" && target.is_empty())
+            || (action == "restart_unit"
+                && target.split_once(':').is_some_and(|(kind, name)| {
+                    matches!(kind, "docker" | "systemd" | "win_svc")
+                        && valid_unit_token(name)
+                        && !name.starts_with('-')
+                }))
+            || (action == "upgrade_agent" && (target.is_empty() || parse_semver(target).is_some())),
         "unsupported operation or target"
     );
     let text = fs::read_to_string(key)?;
@@ -466,122 +458,98 @@ pub async fn handle_ops_exec_with_upgrade(
     params: OpsExecParams,
     upgrade_ctx: Option<&UpgradeContext>,
 ) -> (OpsResult, bool) {
+    match record_operation(verifier, params, upgrade_ctx).await {
+        Ok(outcome) => outcome,
+        Err(reply) => (reply, false),
+    }
+}
+
+// A replay, verification failure or journal error returns a reply but never
+// schedules a restart. Keep the journal lock through execution and the final write.
+async fn record_operation(
+    verifier: &OpsVerifier,
+    params: OpsExecParams,
+    upgrade_ctx: Option<&UpgradeContext>,
+) -> Result<(OpsResult, bool), OpsResult> {
     let now_unix = unix_now();
-
-    let payload = match verifier.verify(&params, now_unix) {
-        Ok(p) => p,
-        Err(res) => return (res, false),
-    };
-
-    let Some(dir) = verifier.state_dir.as_ref().filter(|p| p.is_absolute() && p.is_dir()) else {
-        return (OpsResult::err(&payload.req_id, "Agent operation state directory is unavailable"), false);
-    };
-    let mut lock_options = OpenOptions::new();
-    lock_options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        lock_options.mode(0o600);
-    }
-    let lock = match lock_options.open(dir.join("ops-journal.lock")) {
-        Ok(lock) => lock,
-        Err(err) => return (OpsResult::err(&payload.req_id, format!("cannot open operation lock: {err}")), false),
-    };
-    if lock.try_lock().is_err() {
-        return (unknown(&payload.req_id, "Another operation is updating the journal. Retry the same request"), false);
-    }
+    let payload = verifier.verify(&params, now_unix)?;
+    let id = payload.req_id.as_str();
+    let reject = |reason| OpsResult::err(id, reason);
+    let dir = verifier
+        .state_dir
+        .as_ref()
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| reject("Agent operation state directory is unavailable"))?;
+    let lock = private_writer()
+        .create(true)
+        .truncate(false)
+        .open(dir.join("ops-journal.lock"))
+        .map_err(|e| OpsResult::err(id, format!("cannot open operation lock: {e}")))?;
+    lock.try_lock()
+        .map_err(|_| unknown(id, "Another operation is updating the journal. Retry the same request"))?;
     let _lock_guard = JournalLockGuard(lock);
     let journal_path = dir.join("ops-journal.json");
-    let mut journal = match read_journal(&journal_path) {
-        Ok(journal) => journal,
-        Err(err) => return (OpsResult::err(&payload.req_id, format!("cannot read operations journal: {err}")), false),
-    };
+    let mut journal = read_journal(&journal_path)
+        .map_err(|e| OpsResult::err(id, format!("cannot read operations journal: {e}")))?;
     journal.retain(|_, entry| entry.payload.exp.saturating_add(JOURNAL_RETENTION_SECS) >= now_unix);
-    if let Some(entry) = journal.get(&payload.req_id) {
+    if let Some(entry) = journal.get(id) {
         if entry.payload != payload {
-            return (OpsResult::err(&payload.req_id, "Request ID already belongs to a different operation"), false);
+            return Err(reject("Request ID already belongs to a different operation"));
         }
-        return (entry.result.clone().unwrap_or_else(|| unknown(&payload.req_id, "Operation was recorded, outcome is unknown")), false);
+        return Err(entry
+            .result
+            .clone()
+            .unwrap_or_else(|| unknown(id, "Operation was recorded, outcome is unknown")));
     }
     if payload.exp < now_unix.saturating_sub(MAX_CLOCK_SKEW_SECS) {
-        return (OpsResult::err(&payload.req_id, "Signed operation expired"), false);
+        return Err(reject("Signed operation expired"));
     }
     if journal.len() >= JOURNAL_LIMIT {
-        return (OpsResult::err(&payload.req_id, "Operations journal is full"), false);
-    }
-    let req_id = payload.req_id.clone();
-    journal.insert(req_id.clone(), JournalEntry { payload: payload.clone(), result: None });
-    if let Err(err) = write_state(&journal_path, &journal) {
-        return (OpsResult::err(req_id, format!("cannot persist operation: {err}")), false);
+        return Err(reject("Operations journal is full"));
     }
 
-    let (mut result, should_restart) = execute_ops(payload, &verifier.restart_allowlist, upgrade_ctx).await;
+    let req_id = payload.req_id.clone();
+    journal.insert(req_id.clone(), JournalEntry { payload, result: None });
+    write_state(&journal_path, &journal)
+        .map_err(|e| OpsResult::err(&req_id, format!("cannot persist operation: {e}")))?;
+
+    let saved = &journal[&req_id].payload;
+    let outcome = execute_ops(&saved.action, &saved.target, &verifier.restart_allowlist, upgrade_ctx).await;
+    let (mut result, should_restart) = match outcome {
+        Ok((data, restart)) => (OpsResult::ok(&req_id, data), restart),
+        Err(RestartFailure::Failed(msg)) => (OpsResult::err(&req_id, msg), false),
+        Err(RestartFailure::Unknown(msg)) => (unknown(&req_id, &msg), false),
+    };
     if result.status == "rejected" {
         result.status = "finished".into();
     }
     if let Some(entry) = journal.get_mut(&req_id) {
         entry.result = Some(result.clone());
     }
-    if write_state(&journal_path, &journal).is_err() {
-        return (unknown(&req_id, "Operation result could not be saved. Check the node state before retrying"), false);
-    }
-    (result, should_restart)
+    write_state(&journal_path, &journal).map_err(|_| {
+        unknown(&req_id, "Operation result could not be saved. Check the node state before retrying")
+    })?;
+    Ok((result, should_restart))
 }
 
 async fn execute_ops(
-    payload: OpsPayload,
+    action: &str,
+    target: &str,
     restart_allowlist: &[String],
     upgrade_ctx: Option<&UpgradeContext>,
-) -> (OpsResult, bool) {
-    match payload.action.as_str() {
-        "inspect_top" => {
-            let (processes, ports) = inspect_top_and_ports().await;
-            (
-                OpsResult::ok(
-                    payload.req_id,
-                    OpsData {
-                        processes,
-                        ports,
-                        message: String::new(),
-                    },
-                ),
-                false,
-            )
-        }
-        "restart_unit" => match restart_whitelisted_unit(&payload.target, restart_allowlist).await {
-            Ok(msg) => (
-                OpsResult::ok(
-                    payload.req_id,
-                    OpsData {
-                        message: msg,
-                        ..OpsData::default()
-                    },
-                ),
-                false,
-            ),
-            Err(RestartFailure::Failed(err)) => (OpsResult::err(payload.req_id, err), false),
-            Err(RestartFailure::Unknown(err)) => (unknown(&payload.req_id, &err), false),
-        },
+) -> Result<(OpsData, bool), RestartFailure> {
+    let mut data = OpsData::default();
+    let mut restart = false;
+    match action {
+        "inspect_top" => (data.processes, data.ports) = inspect_top_and_ports().await,
+        "restart_unit" => data.message = restart_whitelisted_unit(target, restart_allowlist).await?,
         "upgrade_agent" => {
-            let Some(ctx) = upgrade_ctx else {
-                return (OpsResult::err(payload.req_id, "当前连接上下文不支持远程自升级"), false);
-            };
-            match perform_signed_self_upgrade(ctx, &payload.target).await {
-                Ok((msg, installed)) => (
-                    OpsResult::ok(
-                        payload.req_id,
-                        OpsData {
-                            message: msg,
-                            ..OpsData::default()
-                        },
-                    ),
-                    installed,
-                ),
-                Err(err) => (OpsResult::err(payload.req_id, err), false),
-            }
+            let ctx = upgrade_ctx.ok_or("当前连接上下文不支持远程自升级")?;
+            (data.message, restart) = perform_signed_self_upgrade(ctx, target).await?;
         }
-        other => (OpsResult::err(payload.req_id, format!("未知的受控动作: {other}")), false),
+        other => return Err(format!("未知的受控动作: {other}").into()),
     }
+    Ok((data, restart))
 }
 
 fn current_agent_target() -> Option<(&'static str, &'static str)> {
@@ -604,21 +572,15 @@ fn current_agent_target() -> Option<(&'static str, &'static str)> {
 }
 
 fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let mut parts = trimmed.split('.');
-    let parse_part = |s: &str| -> Option<u32> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
-            return None;
-        }
-        s.parse::<u32>().ok()
+    let version = raw.trim();
+    let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+    let mut component = || {
+        let part = parts.next()?;
+        let digits = part.bytes().all(|b| b.is_ascii_digit());
+        (digits && (part == "0" || !part.starts_with('0'))).then(|| part.parse::<u32>().ok())?
     };
-    let major = parse_part(parts.next()?)?;
-    let minor = parse_part(parts.next()?)?;
-    let patch = parse_part(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
+    let result = (component()?, component()?, component()?);
+    parts.next().is_none().then_some(result)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -639,9 +601,7 @@ fn verify_signed_release(
     expected_asset: &str,
 ) -> Result<(String, (u32, u32, u32)), String> {
     let pubkey = UnparsedPublicKey::new(&ED25519, key);
-    pubkey
-        .verify(binary, sig)
-        .map_err(|_| "Agent 二进制 Ed25519 发布签名校验失败".to_owned())?;
+    pubkey.verify(binary, sig).map_err(|_| "Agent 二进制 Ed25519 发布签名校验失败".to_owned())?;
     pubkey
         .verify(manifest, manifest_sig)
         .map_err(|_| "Agent 发布清单 (.release) Ed25519 签名校验失败".to_owned())?;
@@ -684,91 +644,59 @@ fn decode_chunked_body(raw: &[u8], max_len: usize) -> Result<Vec<u8>, String> {
     Err("分块响应未正常结束".to_owned())
 }
 
-async fn read_http_bounded<S: tokio::io::AsyncRead + Unpin>(
-    mut stream: S,
-    max_total: usize,
+async fn release_response(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    request: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| format!("读取升级包网络流失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        if buf.len().saturating_add(n) > max_total {
-            return Err("下载体积超过安全上限 (16 MiB)".to_owned());
-        }
-        buf.extend_from_slice(&chunk[..n]);
+    stream.write_all(request.as_bytes()).await.map_err(|e| format!("发送下载请求失败: {e}"))?;
+    let _ = stream.flush().await;
+    // A one-byte sentinel distinguishes a complete frame from a truncated oversized response.
+    let cap = MAX_AGENT_BINARY + 32 * 1024;
+    let mut response = Vec::with_capacity(64 * 1024);
+    stream
+        .take(cap as u64 + 1)
+        .read_to_end(&mut response)
+        .await
+        .map_err(|e| format!("读取升级包网络流失败: {e}"))?;
+    if response.len() > cap {
+        return Err("下载体积超过安全上限 (16 MiB)".to_owned());
     }
-    Ok(buf)
+    Ok(response)
 }
 
 async fn fetch_hub_agent_release(
     ctx: &UpgradeContext,
     route_arch: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
-    let default_port = if ctx.is_tls { 443 } else { 80 };
-    let host_part = if ctx.host.contains(':') {
-        format!("[{}]", ctx.host)
-    } else {
-        ctx.host.clone()
-    };
-    let host_hdr = if ctx.port == default_port {
-        host_part
-    } else {
-        format!("{host_part}:{}", ctx.port)
-    };
+    let host_hdr = authority(&ctx.host, ctx.port, ctx.is_tls);
     let base_prefix = ctx.base_path.trim_end_matches('/');
     let req = format!(
         "GET {base_prefix}/agent/{route_arch} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: rustprobe-agent/{}\r\nConnection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
-    let max_total = MAX_AGENT_BINARY + 32 * 1024;
 
     let raw = tokio::time::timeout(UPGRADE_FETCH_DEADLINE, async {
         let tcp = TcpStream::connect((ctx.host.as_str(), ctx.port))
             .await
             .map_err(|e| format!("连接 Hub 下载升级包失败: {e}"))?;
-        if ctx.is_tls {
-            let server_name = ServerName::try_from(ctx.host.clone())
-                .map_err(|_| "Hub 主机名无法用于 TLS 校验".to_owned())?;
-            let connector = TlsConnector::from(Arc::clone(&ctx.tls_cfg));
-            let mut tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format!("Hub TLS 握手失败: {e}"))?;
-            tls.write_all(req.as_bytes())
-                .await
-                .map_err(|e| format!("发送下载请求失败: {e}"))?;
-            let _ = tls.flush().await;
-            read_http_bounded(tls, max_total).await
-        } else {
-            let mut tcp = tcp;
-            tcp.write_all(req.as_bytes())
-                .await
-                .map_err(|e| format!("发送下载请求失败: {e}"))?;
-            let _ = tcp.flush().await;
-            read_http_bounded(tcp, max_total).await
+        if !ctx.is_tls {
+            return release_response(tcp, &req).await;
         }
+        let server_name =
+            ServerName::try_from(ctx.host.clone()).map_err(|_| "Hub 主机名无法用于 TLS 校验".to_owned())?;
+        let connector = TlsConnector::from(Arc::clone(&ctx.tls_cfg));
+        let tls = connector.connect(server_name, tcp).await.map_err(|e| format!("Hub TLS 握手失败: {e}"))?;
+        release_response(tls, &req).await
     })
     .await
     .map_err(|_| "从 Hub 拉取签名升级包超时 (45s)".to_owned())??;
 
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Hub 升级响应头格式无效".to_owned())?;
+    let sep =
+        raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| "Hub 升级响应头格式无效".to_owned())?;
     let head = std::str::from_utf8(&raw[..sep]).map_err(|_| "Hub 响应头编码无效".to_owned())?;
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
+    let status_code = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
     if status_code != 200 {
         return Err(format!("Hub 返回异常状态码 HTTP {status_code}"));
     }
@@ -807,9 +735,7 @@ async fn fetch_hub_agent_release(
 
     let decode_hdr = |opt: Option<String>, name: &str| -> Result<Vec<u8>, String> {
         let raw = opt.ok_or_else(|| format!("Hub 响应缺少签名头 {name}"))?;
-        B64_STD
-            .decode(raw.as_bytes())
-            .map_err(|_| format!("Hub 响应签名头 {name} Base64 无效"))
+        B64_STD.decode(raw.as_bytes()).map_err(|_| format!("Hub 响应签名头 {name} Base64 无效"))
     };
     let sig = decode_hdr(sig_b64, "x-rustprobe-signature")?;
     let manifest = decode_hdr(rel_b64, "x-rustprobe-release")?;
@@ -819,13 +745,8 @@ async fn fetch_hub_agent_release(
 
 fn install_binary_atomically(binary: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前可执行文件: {e}"))?;
-    let parent = exe
-        .parent()
-        .ok_or_else(|| "可执行文件缺少父目录".to_owned())?;
-    let fname = exe
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "可执行文件名无效".to_owned())?;
+    let parent = exe.parent().ok_or_else(|| "可执行文件缺少父目录".to_owned())?;
+    let fname = exe.file_name().and_then(|s| s.to_str()).ok_or_else(|| "可执行文件名无效".to_owned())?;
     let staging = parent.join(format!(".{fname}.new"));
     let _ = fs::remove_file(&staging);
 
@@ -838,18 +759,21 @@ fn install_binary_atomically(binary: &[u8]) -> Result<(), String> {
             opts.mode(0o755);
         }
         let mut file = opts.open(&staging).map_err(|e| {
-            if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) {
-                format!("当前 Agent 运行在只读/降权目录，无权自替换二进制（请给目录写权限或用安装脚本升级）: {e}")
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                format!(
+                    "当前 Agent 运行在只读/降权目录，无权自替换二进制（请给目录写权限或用安装脚本升级）: {e}"
+                )
             } else {
                 format!("无法写入临时升级文件: {e}")
             }
         })?;
-        file.write_all(binary)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&staging);
-                format!("写入新版本二进制失败: {e}")
-            })?;
+        file.write_all(binary).and_then(|()| file.sync_all()).map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            format!("写入新版本二进制失败: {e}")
+        })?;
     }
 
     #[cfg(unix)]
@@ -893,12 +817,11 @@ async fn perform_signed_self_upgrade(ctx: &UpgradeContext, target: &str) -> Resu
 
     let wanted = target.trim();
     if !wanted.is_empty() {
-        let wanted_ver = parse_semver(wanted).ok_or_else(|| "期望目标版本号格式无效（应为如 0.1.0）".to_owned())?;
+        let wanted_ver =
+            parse_semver(wanted).ok_or_else(|| "期望目标版本号格式无效（应为如 0.1.0）".to_owned())?;
         if wanted_ver != new_semver {
             let wanted_clean = wanted.strip_prefix('v').unwrap_or(wanted);
-            return Err(format!(
-                "Hub 中继的签名版本为 v{new_ver_str}，与目标版本 v{wanted_clean} 不一致"
-            ));
+            return Err(format!("Hub 中继的签名版本为 v{new_ver_str}，与目标版本 v{wanted_clean} 不一致"));
         }
     }
 
@@ -918,44 +841,47 @@ async fn perform_signed_self_upgrade(ctx: &UpgradeContext, target: &str) -> Resu
 // ---- Action 1: Read-Only Top 15 Processes & Listening Ports ----
 
 async fn inspect_top_and_ports() -> (Vec<OpsProcess>, Vec<OpsPort>) {
+    #[cfg(any(target_os = "linux", windows))]
+    async fn blocking<T: Default + Send + 'static>(
+        label: &str,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| {
+            eprintln!("{label} task failed: {e}");
+            T::default()
+        })
+    }
     #[cfg(target_os = "linux")]
     {
-        match tokio::task::spawn_blocking(|| (linux_top_processes(), linux_listening_sockets())).await {
-            Ok(res) => res,
-            Err(e) => {
-                eprintln!("inspect_top_and_ports task failed: {e}");
-                (Vec::new(), Vec::new())
-            }
-        }
+        blocking("inspect_top_and_ports", || (linux_top_processes(), linux_listening_sockets())).await
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     {
-        let procs = match tokio::task::spawn_blocking(windows_top_processes).await {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("windows_top_processes task failed: {e}");
-                Vec::new()
-            }
-        };
-        (procs, windows_listening_sockets().await)
+        #[cfg(windows)]
+        let list = blocking("windows_top_processes", windows_top_processes).await;
+        #[cfg(not(windows))]
+        let list = bsd_top_processes().await;
+        (list, netstat().await)
     }
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    {
-        (bsd_top_processes().await, bsd_listening_sockets().await)
-    }
+}
+
+fn top_by_memory(mut rows: Vec<OpsProcess>) -> Vec<OpsProcess> {
+    rows.sort_by(|a, b| {
+        let by_mem = b.mem.cmp(&a.mem);
+        #[cfg(target_os = "linux")]
+        let by_mem = by_mem.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        by_mem
+    });
+    rows.truncate(15);
+    rows
 }
 
 #[cfg(target_os = "linux")]
 fn linux_top_processes() -> Vec<OpsProcess> {
-    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .ok()
-        .filter(|&v| v > 0)
-        .unwrap_or(4096);
+    let page_size =
+        u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|&v| v > 0).unwrap_or(4096);
     let clk_tck = f64::from(
-        u32::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(100),
+        u32::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&v| v > 0).unwrap_or(100),
     );
     let uptime_sec = std::fs::read_to_string("/proc/uptime")
         .ok()
@@ -963,74 +889,41 @@ fn linux_top_processes() -> Vec<OpsProcess> {
         .unwrap_or(1.0)
         .max(1.0);
 
-    let mut list = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else { return list };
-    for entry in entries.flatten() {
-        let Ok(pid_str) = entry.file_name().into_string() else { continue };
-        let Ok(pid) = pid_str.parse::<u32>() else { continue };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
-        let (Some(lparen), Some(rparen)) = (stat.find('('), stat.rfind(')')) else { continue };
-        if rparen <= lparen {
-            continue;
-        }
-        let name = stat[lparen + 1..rparen].to_owned();
-        let fields: Vec<&str> = stat[rparen + 1..].split_ascii_whitespace().collect();
-        if fields.len() < 22 {
-            continue;
-        }
-        let utime = fields[11].parse::<u64>().unwrap_or(0);
-        let stime = fields[12].parse::<u64>().unwrap_or(0);
-        let starttime = fields[19].parse::<u64>().unwrap_or(0);
-        let rss_pages = fields[21].parse::<u64>().unwrap_or(0);
-
-        let proc_secs = (uptime_sec - (starttime as f64 / clk_tck)).max(1.0);
-        let cpu_pct = (((utime.saturating_add(stime)) as f64 / clk_tck) / proc_secs * 100.0).clamp(0.0, 999.0);
-        let mem = rss_pages.saturating_mul(page_size);
-
-        list.push(OpsProcess {
-            pid,
-            name,
-            cpu: (cpu_pct * 10.0).round() / 10.0,
-            mem,
-        });
-    }
-
-    list.sort_by(|a, b| {
-        b.mem
-            .cmp(&a.mem)
-            .then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
+    let rows = crate::inspect::processes().filter_map(|(pid, path)| {
+        let stat = fs::read_to_string(path.join("stat")).ok()?;
+        let (_, tail) = stat.split_once('(')?;
+        let (name, fields) = tail.rsplit_once(')')?;
+        let mut columns = fields.split_ascii_whitespace();
+        let mut counter = |skip| columns.nth(skip).map(|raw| raw.parse::<u64>().unwrap_or_default());
+        let ticks = counter(11)?.saturating_add(counter(0)?);
+        let start = counter(6)?;
+        let mem = counter(1)?.saturating_mul(page_size);
+        let seconds = (uptime_sec - start as f64 / clk_tck).max(1.0);
+        let usage = (ticks as f64 / clk_tck / seconds * 100.0).clamp(0.0, 999.0);
+        Some(OpsProcess { pid, name: name.to_owned(), cpu: (usage * 10.0).round() / 10.0, mem })
     });
-    list.truncate(15);
-    list
+    top_by_memory(rows.collect())
+}
+
+const PORT_ROWS: usize = 24;
+
+impl OpsPort {
+    fn listener(proto: &str, local: String, pid: u32) -> Self {
+        Self { proto: proto.into(), local, pid, name: String::new() }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_listening_sockets() -> Vec<OpsPort> {
-    let mut out = Vec::new();
-    for (proto, path, is_v6) in [
-        ("tcp", "/proc/net/tcp", false),
-        ("tcp6", "/proc/net/tcp6", true),
-    ] {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
-        for line in text.lines().skip(1) {
-            if out.len() >= 24 {
-                break;
-            }
-            let cols: Vec<&str> = line.split_ascii_whitespace().collect();
-            if cols.len() < 4 || cols[3] != "0A" {
-                continue;
-            }
-            if let Some(local) = format_proc_hex_addr(cols[1], is_v6) {
-                out.push(OpsPort {
-                    proto: proto.into(),
-                    local,
-                    pid: 0,
-                    name: String::new(),
-                });
-            }
+    let mut rows = Vec::with_capacity(PORT_ROWS);
+    crate::inspect::visit_listeners(|v6, address| {
+        if let Some(local) = format_proc_hex_addr(address, v6) {
+            let proto = if v6 { "tcp6" } else { "tcp" };
+            rows.push(OpsPort::listener(proto, local, 0));
         }
-    }
-    out
+        rows.len() < PORT_ROWS
+    });
+    rows
 }
 
 #[cfg(target_os = "linux")]
@@ -1048,156 +941,85 @@ fn format_proc_hex_addr(raw: &str, is_v6: bool) -> Option<String> {
 
 #[cfg(windows)]
 fn windows_top_processes() -> Vec<OpsProcess> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
     };
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-    let mut list = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return list;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &raw mut entry) != 0 {
-            loop {
-                let pid = entry.th32ProcessID;
-                if pid > 0 {
-                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    let mut mem = 0u64;
-                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if !h.is_null() {
-                        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-                        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-                        if GetProcessMemoryInfo(h, &raw mut pmc, pmc.cb) != 0 {
-                            mem = pmc.WorkingSetSize as u64;
-                        }
-                        let _ = CloseHandle(h);
+    let mut rows = Vec::new();
+    crate::inspect::visit_processes(|pid, name| {
+        if pid > 0 {
+            let mut mem = 0;
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !handle.is_null() {
+                    let mut usage: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+                    usage.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                    if GetProcessMemoryInfo(handle, &raw mut usage, usage.cb) != 0 {
+                        mem = usage.WorkingSetSize as u64;
                     }
-                    list.push(OpsProcess { pid, name, cpu: 0.0, mem });
-                }
-                if Process32NextW(snap, &raw mut entry) == 0 {
-                    break;
+                    let _ = CloseHandle(handle);
                 }
             }
+            rows.push(OpsProcess { pid, name, cpu: 0.0, mem });
         }
-        let _ = CloseHandle(snap);
-    }
-    list.sort_by_key(|a| std::cmp::Reverse(a.mem));
-    list.truncate(15);
-    list
+    });
+    top_by_memory(rows)
 }
 
-#[cfg(windows)]
-async fn windows_listening_sockets() -> Vec<OpsPort> {
-    let mut cmd = Command::new("netstat");
-    cmd.creation_flags(0x0800_0000)
-        .args(["-ano", "-p", "TCP"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
+#[cfg(not(target_os = "linux"))]
+async fn diagnostic_rows<T>(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    parse: fn(&str) -> Option<T>,
+) -> Vec<T> {
+    let Some(output) = crate::inspect::output(program, args, Duration::from_secs(3)).await else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut ports = Vec::new();
-    for line in text.lines() {
-        if ports.len() >= 24 {
-            break;
-        }
-        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
-        if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[3] == "LISTENING" {
-            let pid = cols[4].parse::<u32>().unwrap_or(0);
-            ports.push(OpsPort {
-                proto: "tcp".into(),
-                local: cols[1].to_owned(),
-                pid,
-                name: String::new(),
-            });
-        }
-    }
-    ports
+    String::from_utf8_lossy(&output.stdout).lines().filter_map(parse).take(limit).collect()
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 async fn bsd_top_processes() -> Vec<OpsProcess> {
-    let res = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("ps")
-            .args(["-axo", "pid=,pcpu=,rss=,comm="])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
+    let rows = diagnostic_rows("ps", &["-axo", "pid=,pcpu=,rss=,comm="], usize::MAX, |row| {
+        let mut fields = row.split_ascii_whitespace();
+        let pid = fields.next()?.parse().ok()?;
+        let usage = fields.next()?.parse::<f64>().ok()?;
+        let mem = fields.next()?.parse::<u64>().ok()?.saturating_mul(1024);
+        let name = fields.collect::<Vec<_>>().join(" ");
+        let cpu = (usage * 10.0).round() / 10.0;
+        (!name.is_empty()).then_some(OpsProcess { pid, name, cpu, mem })
+    })
     .await;
-    let Ok(Ok(out)) = res else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut list = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split_ascii_whitespace();
-        let Some(pid) = it.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Some(cpu) = it.next().and_then(|s| s.parse::<f64>().ok()) else { continue };
-        let Some(rss_kb) = it.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
-        let name: String = it.collect::<Vec<_>>().join(" ");
-        if !name.is_empty() {
-            list.push(OpsProcess {
-                pid,
-                name,
-                cpu: (cpu * 10.0).round() / 10.0,
-                mem: rss_kb.saturating_mul(1024),
-            });
-        }
-    }
-    list.sort_by_key(|a| std::cmp::Reverse(a.mem));
-    list.truncate(15);
-    list
+    top_by_memory(rows)
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-async fn bsd_listening_sockets() -> Vec<OpsPort> {
-    let res = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("netstat")
-            .args(["-an", "-p", "tcp"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let Ok(Ok(out)) = res else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut ports = Vec::new();
-    for line in text.lines() {
-        if ports.len() >= 24 {
-            break;
+#[cfg(not(target_os = "linux"))]
+async fn netstat() -> Vec<OpsPort> {
+    #[cfg(windows)]
+    let args = ["-ano", "-p", "TCP"];
+    #[cfg(not(windows))]
+    let args = ["-an", "-p", "tcp"];
+    diagnostic_rows("netstat", &args, PORT_ROWS, |row| {
+        let mut fields = row.split_ascii_whitespace();
+        let proto = fields.next()?;
+        #[cfg(windows)]
+        {
+            let local = fields.next()?;
+            (proto.eq_ignore_ascii_case("TCP") && fields.nth(1)? == "LISTENING").then_some(())?;
+            let pid = fields.next()?.parse().unwrap_or_default();
+            Some(OpsPort::listener("tcp", local.to_owned(), pid))
         }
-        if !line.contains("LISTEN") {
-            continue;
+        #[cfg(not(windows))]
+        {
+            row.contains("LISTEN").then_some(())?;
+            Some(OpsPort::listener(proto, fields.nth(2)?.to_owned(), 0))
         }
-        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
-        if cols.len() >= 4 {
-            ports.push(OpsPort {
-                proto: cols[0].to_owned(),
-                local: cols[3].to_owned(),
-                pid: 0,
-                name: String::new(),
-            });
-        }
-    }
-    ports
+    })
+    .await
 }
 
 // ---- Action 2: Safe Whitelisted Unit / Container Restart ----
@@ -1246,9 +1068,12 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
         "systemd" => {
             #[cfg(target_os = "linux")]
             {
-                let unit = if name.ends_with(".service") { name.to_owned() } else { format!("{name}.service") };
+                let unit =
+                    if name.ends_with(".service") { name.to_owned() } else { format!("{name}.service") };
                 if unit == "rustprobe-agent.service" {
-                    return Err("The RustProbe Agent cannot restart its own service through this connection".into());
+                    return Err(
+                        "The RustProbe Agent cannot restart its own service through this connection".into()
+                    );
                 }
                 let out = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -1261,15 +1086,14 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
                         .output(),
                 )
                 .await
-                .map_err(|_| RestartFailure::Unknown("systemctl restart timed out; check the service state".into()))?
+                .map_err(|_| {
+                    RestartFailure::Unknown("systemctl restart timed out; check the service state".into())
+                })?
                 .map_err(|e| format!("无法执行 systemctl: {e}"))?;
                 if out.status.success() {
                     Ok(format!("systemd 服务 {unit} 已重启"))
                 } else {
-                    Err(format!(
-                        "重启 {unit} 失败: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ).into())
+                    Err(format!("重启 {unit} 失败: {}", String::from_utf8_lossy(&out.stderr).trim()).into())
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -1281,14 +1105,20 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
             #[cfg(windows)]
             {
                 if name.eq_ignore_ascii_case("RustProbeAgent") {
-                    return Err("The RustProbe Agent cannot restart its own service through this connection".into());
+                    return Err(
+                        "The RustProbe Agent cannot restart its own service through this connection".into()
+                    );
                 }
                 let service = name.to_owned();
                 tokio::task::spawn_blocking(move || crate::service_win::restart(&service))
                     .await
                     .map_err(|e| format!("Windows service restart worker: {e}"))?
                     .map(|()| format!("Windows 服务 {name} 已重启"))
-                    .map_err(|e| RestartFailure::Unknown(format!("Windows service {name}: {e}. Check the current service state")))
+                    .map_err(|e| {
+                        RestartFailure::Unknown(format!(
+                            "Windows service {name}: {e}. Check the current service state"
+                        ))
+                    })
             }
             #[cfg(not(windows))]
             {
@@ -1314,17 +1144,26 @@ async fn restart_container_socket(name: &str) -> Result<String, RestartFailure> 
             tokio::time::timeout(Duration::from_secs(3), stream.write_all(req.as_bytes()))
                 .await
                 .map_err(|_| RestartFailure::Unknown("Container restart request timed out".into()))?
-                .map_err(|err| RestartFailure::Unknown(format!("Container request could not be sent: {err}")))?;
+                .map_err(|err| {
+                    RestartFailure::Unknown(format!("Container request could not be sent: {err}"))
+                })?;
             let mut response = BufReader::new(stream.take(256));
             let mut head = String::new();
             tokio::time::timeout(Duration::from_secs(10), response.read_line(&mut head))
                 .await
-                .map_err(|_| RestartFailure::Unknown("Container restart timed out; check the container state".into()))?
-                .map_err(|err| RestartFailure::Unknown(format!("Container status could not be read: {err}")))?;
+                .map_err(|_| {
+                    RestartFailure::Unknown("Container restart timed out; check the container state".into())
+                })?
+                .map_err(|err| {
+                    RestartFailure::Unknown(format!("Container status could not be read: {err}"))
+                })?;
             if head.starts_with("HTTP/1.1 204") || head.starts_with("HTTP/1.0 204") {
                 return Ok(format!("容器 {name} 已成功重启"));
             }
-            return Err(RestartFailure::Unknown(format!("Unexpected container restart response: {}", head.trim())));
+            return Err(RestartFailure::Unknown(format!(
+                "Unexpected container restart response: {}",
+                head.trim()
+            )));
         }
         Err("未能连接 Docker/Podman Socket（请确认 Agent 拥有 Socket 权限）".into())
     }
@@ -1345,7 +1184,8 @@ mod tests {
         let rng = SystemRandom::new();
         let mut random_name = [0u8; 16];
         rng.fill(&mut random_name).unwrap();
-        let dir = std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
+        let dir =
+            std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
         fs::create_dir(&dir).unwrap();
         let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
@@ -1440,12 +1280,8 @@ mod tests {
         assert!(verifier.verify(&tampered_env, now).is_err());
 
         // Old signatures can retrieve journal entries after expiration, but future TTL is bounded.
-        let expired_bytes = serde_json::to_vec(&OpsPayload {
-            req_id: "req-003".into(),
-            exp: now + 600,
-            ..payload
-        })
-        .unwrap();
+        let expired_bytes =
+            serde_json::to_vec(&OpsPayload { req_id: "req-003".into(), exp: now + 600, ..payload }).unwrap();
         let exp_sig = kp.sign(&expired_bytes);
         let expired_env = OpsExecParams {
             payload_b64: URL_SAFE_NO_PAD.encode(&expired_bytes),

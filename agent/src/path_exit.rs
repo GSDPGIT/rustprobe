@@ -1,14 +1,14 @@
 //! Terminal-only ICMP and download measurements for explicitly configured targets.
 
-use crate::transport::*;
-use std::collections::BTreeMap;
-use std::net::Ipv6Addr;
+use crate::{
+    path_probe::{valid_id, Reply, TargetCapability, MAX_DOWNLOAD_BYTES},
+    transport::*,
+};
+use std::{collections::BTreeMap, net::Ipv6Addr};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
-
-use crate::path_probe::{valid_id, Reply, TargetCapability, MAX_DOWNLOAD_BYTES};
 
 const MAX_TARGETS: usize = 12;
 const MAX_URL_BYTES: usize = 2 * 1024;
@@ -26,16 +26,25 @@ const CLOUDFLARE_DOWNLOAD: &str = "https://speed.cloudflare.com/__down?bytes=209
 #[derive(Default)]
 pub(crate) struct ExitTargets(BTreeMap<String, LocalTarget>);
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalTarget {
+    #[serde(deserialize_with = "parse_host")]
     host: String,
+    #[serde(default, rename = "download_url", deserialize_with = "parse_download")]
     download: Option<DownloadUrl>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TargetConfig {
-    host: String,
-    download_url: Option<String>,
+fn parse_host<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let host = String::deserialize(input)?;
+    checked_host(&host).ok_or_else(|| serde::de::Error::custom("invalid path target host"))
+}
+
+fn parse_download<'de, D: Deserializer<'de>>(input: D) -> Result<Option<DownloadUrl>, D::Error> {
+    Option::<String>::deserialize(input)?
+        .map(|url| DownloadUrl::parse(&url))
+        .transpose()
+        .map_err(|_| serde::de::Error::custom("invalid path target download URL"))
 }
 
 impl<'de> Deserialize<'de> for ExitTargets {
@@ -67,16 +76,7 @@ impl<'de> Deserialize<'de> for ExitTargets {
                     if targets.contains_key(&id) {
                         return Err(M::Error::custom("duplicate path target alias"));
                     }
-                    let config = map.next_value::<TargetConfig>()?;
-                    let host = checked_host(&config.host)
-                        .ok_or_else(|| M::Error::custom("invalid path target host"))?;
-                    let download = config
-                        .download_url
-                        .as_deref()
-                        .map(DownloadUrl::parse)
-                        .transpose()
-                        .map_err(|_| M::Error::custom("invalid path target download URL"))?;
-                    targets.insert(id, LocalTarget { host, download });
+                    targets.insert(id, map.next_value()?);
                 }
                 Ok(ExitTargets(targets))
             }
@@ -162,12 +162,11 @@ impl std::fmt::Display for ExitError {
 
 impl std::error::Error for ExitError {}
 
-#[derive(Debug, PartialEq, Eq)]
+// Validate and render the request once per configured target. Numeric
+// addresses are intentionally resolved and checked again on each sample.
 struct DownloadUrl {
-    host: String,
-    host_header: String,
-    path: String,
-    port: u16,
+    endpoint: (String, u16),
+    request: String,
 }
 
 impl DownloadUrl {
@@ -180,29 +179,33 @@ impl DownloadUrl {
         let origin = raw.strip_prefix("https://").ok_or(ExitError::Target)?;
         let i = origin.find(['/', '?']).unwrap_or(origin.len());
         let (authority, path) = origin.split_at(i);
-        let (address, port) = if let Some(inner) = authority.strip_prefix('[') {
-            let (address, port) = inner.split_once(']').ok_or(ExitError::Target)?;
-            address.parse::<Ipv6Addr>().map_err(|_| ExitError::Target)?;
-            (address, port)
-        } else {
-            authority.find(':').map_or((authority, ""), |index| authority.split_at(index))
+        let (address, suffix) = match authority.strip_prefix('[') {
+            Some(inner) => {
+                let (address, suffix) = inner.split_once(']').ok_or(ExitError::Target)?;
+                address.parse::<Ipv6Addr>().map_err(|_| ExitError::Target)?;
+                (address, suffix)
+            }
+            None => authority.split_at(authority.find(':').unwrap_or(authority.len())),
         };
         let host = checked_host(address).ok_or(ExitError::Target)?;
-        let port = if port.is_empty() {
-            443
-        } else {
-            let value = port.strip_prefix(':').ok_or(ExitError::Target)?;
-            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(ExitError::Target);
-            }
-            value.parse::<u16>().ok().filter(|port| *port != 0).ok_or(ExitError::Target)?
+        let port = match suffix {
+            "" => 443,
+            text => text
+                .strip_prefix(':')
+                .filter(|value| value.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|&n| n > 0)
+                .ok_or(ExitError::Target)?,
         };
-        let mut host_header = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-        if port != 443 {
-            host_header.push_str(&format!(":{port}"));
-        }
+        let host_header = crate::transport::authority(&host, port, true);
         let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
-        Ok(Self { host, host_header, path, port })
+        let last_byte = MAX_DOWNLOAD_BYTES - 1;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\n\
+             User-Agent: RustProbe path measurement\r\nAccept-Encoding: identity\r\n\
+             Cache-Control: no-cache\r\nRange: bytes=0-{last_byte}\r\nConnection: close\r\n\r\n"
+        );
+        Ok(Self { endpoint: (host, port), request })
     }
 }
 
@@ -211,23 +214,19 @@ fn checked_host(raw: &str) -> Option<String> {
         return public_ip(ip).then(|| ip.to_string());
     }
     let name = raw.strip_suffix('.').unwrap_or(raw);
-    if name.len() > 253
-        || !name.contains('.')
-        || !name.bytes().any(|byte| byte.is_ascii_alphabetic())
-        || !name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
-        return None;
-    }
-    let name = name.to_ascii_lowercase();
-    if name.ends_with(".localhost") || name.ends_with(".local") {
-        return None;
-    }
-    Some(name)
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let valid = name.len() <= 253
+        && name.contains('.')
+        && name.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && name.split('.').all(valid_label);
+    let suffix = name.rsplit('.').next()?;
+    let local = suffix.eq_ignore_ascii_case("localhost") || suffix.eq_ignore_ascii_case("local");
+    (valid && !local).then(|| name.to_ascii_lowercase())
 }
 
 pub(crate) fn public_ip(ip: IpAddr) -> bool {
@@ -271,28 +270,25 @@ async fn latency(host: &str) -> Result<u64, ExitError> {
     Err(ExitError::Incomplete)
 }
 
-async fn sample_download(url: &DownloadUrl, output: &mut Reply<'_>) -> Result<()> {
-    let addresses = public_addresses(&url.host, url.port).await?;
-    let server_name = ServerName::try_from(url.host.clone()).map_err(|_| ExitError::Target)?;
-    let connector = TlsConnector::from(crate::cli::shared_tls_config());
-    let mut connected = None;
+async fn connect_target(addresses: Vec<SocketAddr>) -> Result<TcpStream, ExitError> {
     for address in addresses {
         if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-            connected = Some(stream);
-            break;
+            return Ok(stream);
         }
     }
-    let stream = connected.ok_or(ExitError::Connect)?;
+    Err(ExitError::Connect)
+}
+
+async fn sample_download(url: &DownloadUrl, output: &mut Reply<'_>) -> Result<()> {
+    let (host, port) = &url.endpoint;
+    let addresses = public_addresses(host, *port).await?;
+    let server_name = ServerName::try_from(host.clone()).map_err(|_| ExitError::Target)?;
+    let connector = TlsConnector::from(crate::cli::shared_tls_config());
+    let stream = connect_target(addresses).await?;
     let mut stream = connector.connect(server_name, stream).await.map_err(|_| ExitError::Tls)?;
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustProbe path measurement\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nRange: bytes=0-{}\r\nConnection: close\r\n\r\n",
-        url.path, url.host_header, MAX_DOWNLOAD_BYTES - 1,
-    );
-    stream.write_all(request.as_bytes()).await.map_err(|_| ExitError::Connect)?;
+    stream.write_all(url.request.as_bytes()).await.map_err(|_| ExitError::Connect)?;
     let mut body = Body::read_headers(stream).await?;
-    if body.remaining < MIN_DOWNLOAD_BYTES {
-        return Err(ExitError::Incomplete.into());
-    }
+    ensure!(body.remaining >= MIN_DOWNLOAD_BYTES, ExitError::Incomplete);
     output.download(body.remaining).await?;
     while body.remaining != 0 {
         let count = body.next().await?;
@@ -474,10 +470,13 @@ mod tests {
     #[test]
     fn strict_https_target_rejects_unusable_or_ambiguous_addresses() {
         let url = DownloadUrl::parse("https://[2606:4700:4700::1111]:8443?bytes=2048").unwrap();
-        assert_eq!(url.host, "2606:4700:4700::1111");
-        assert_eq!(url.host_header, "[2606:4700:4700::1111]:8443");
-        assert_eq!(url.path, "/?bytes=2048");
-        assert_eq!(url.port, 8443);
+        assert_eq!(url.endpoint.0, "2606:4700:4700::1111");
+        let mut lines = url.request.split("\r\n");
+        assert_eq!(lines.next(), Some("GET /?bytes=2048 HTTP/1.1"));
+        assert_eq!(lines.next(), Some("Host: [2606:4700:4700::1111]:8443"));
+        assert_eq!(url.endpoint.1, 8443);
+        assert!(lines.any(|row| row == "Range: bytes=0-2097151"));
+        assert!(url.request.ends_with("\r\n\r\n"));
         for url in [
             "http://example.com/",
             "https://internal/",

@@ -3,13 +3,36 @@
 //! 2. Carrier return-route ASN/hop fingerprinting (`routes`, opt-in every 12h)
 //! 3. Non-intrusive Streaming & AI region unlock checks (`unlocks`, opt-in every 12h)
 
-use crate::transport::*;
-use std::process::Stdio;
-use std::sync::Mutex;
-
+use crate::{
+    collect::{RouteInfo, ServiceStatus, UnlockInfo},
+    session::periodic,
+    transport::*,
+};
+use std::{
+    process::{Output, Stdio},
+    sync::Mutex,
+};
 use tokio::process::Command;
 
-use crate::collect::{RouteInfo, ServiceStatus, UnlockInfo};
+fn diagnostic(program: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+pub(crate) async fn output(program: &str, args: &[&str], limit: Duration) -> Option<Output> {
+    let mut cmd = diagnostic(program, args);
+    tokio::time::timeout(limit, cmd.stdout(Stdio::piped()).output()).await.ok()?.ok()
+}
+
+#[cfg(unix)]
+async fn successful(program: &str, args: &[&str]) -> bool {
+    let mut cmd = diagnostic(program, args);
+    let exit = tokio::time::timeout(Duration::from_secs(2), cmd.stdout(Stdio::null()).status()).await;
+    matches!(exit, Ok(Ok(status)) if status.success())
+}
 
 const MAX_WATCH_TARGETS: usize = 16;
 const SERVICE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -56,14 +79,8 @@ pub fn respawn_inspector(
 ) {
     *handles = tokio::task::JoinSet::new();
 
-    let targets: Vec<String> = cfg
-        .watch_targets
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && s.len() <= 96)
-        .take(MAX_WATCH_TARGETS)
-        .map(str::to_owned)
-        .collect();
+    let targets: Vec<_> =
+        cfg.watch_targets.iter().filter_map(|raw| Watch::parse(raw)).take(MAX_WATCH_TARGETS).collect();
 
     if let Ok(mut snapshot) = shared.lock() {
         if targets.is_empty() {
@@ -79,16 +96,12 @@ pub fn respawn_inspector(
 
     if !targets.is_empty() {
         let state = shared.clone();
-        handles.spawn(async move {
-            let mut ticker = crate::session::cadence(Duration::ZERO, SERVICE_CHECK_INTERVAL);
-            loop {
-                ticker.tick().await;
-                let results = check_all_services(&targets).await;
-                if let Ok(mut snapshot) = state.lock() {
-                    snapshot.services = results;
-                }
+        handles.spawn(periodic(Duration::ZERO, SERVICE_CHECK_INTERVAL, async move || {
+            let fresh = check_all_services(&targets).await;
+            if let Ok(mut snapshot) = state.lock() {
+                snapshot.services = fresh;
             }
-        });
+        }));
     }
 
     let delay = |seconds| if immediate { Duration::ZERO } else { Duration::from_secs(seconds) };
@@ -111,19 +124,15 @@ async fn refresh_deep<T, F: std::future::Future<Output = Vec<T>>>(
     read: impl Fn() -> F,
     field: fn(&mut InspectorSnapshot) -> &mut Vec<T>,
 ) {
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
-    let mut schedule = crate::session::cadence(Duration::ZERO, DEEP_PROBE_INTERVAL);
-    loop {
-        schedule.tick().await;
+    periodic(delay, DEEP_PROBE_INTERVAL, async || {
         let fresh = read().await;
         if !fresh.is_empty() {
             if let Ok(mut snapshot) = state.lock() {
                 *field(&mut snapshot) = fresh;
             }
         }
-    }
+    })
+    .await;
 }
 
 // ---- 1. Service / Process / Port Health Watcher ----
@@ -135,168 +144,154 @@ fn is_safe_identifier(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
 }
 
-async fn check_all_services(targets: &[String]) -> Vec<ServiceStatus> {
-    #[cfg(target_os = "linux")]
-    let linux_ports = read_linux_listening_ports();
-    #[cfg(target_os = "linux")]
-    let linux_procs = read_linux_process_names();
-    #[cfg(windows)]
-    let win_procs = read_windows_process_names();
+struct Watch {
+    target: String,
+    name: String,
+    kind: &'static str,
+}
 
-    let mut out = Vec::with_capacity(targets.len());
-    for raw in targets {
-        let (kind, name) = match raw.split_once(':') {
-            Some((k, n)) => (k.trim().to_ascii_lowercase(), n.trim()),
-            None => {
-                if raw.bytes().all(|b| b.is_ascii_digit()) {
-                    ("port".to_owned(), raw.as_str())
-                } else {
-                    ("proc".to_owned(), raw.as_str())
-                }
-            }
-        };
-        if name.is_empty() {
-            continue;
+impl Watch {
+    fn parse(input: &str) -> Option<Self> {
+        let target = input.trim();
+        if target.is_empty() || target.len() > 96 {
+            return None;
         }
-
-        let (ok, detail) = match kind.as_str() {
-            "port" => {
-                if let Some(port) = name.parse::<u16>().ok().filter(|&p| p > 0) {
-                    #[cfg(target_os = "linux")]
-                    let listening = linux_ports.contains(&port);
-                    #[cfg(not(target_os = "linux"))]
-                    let listening = probe_local_port(port).await;
-                    (listening, if listening { format!("listening :{port}") } else { format!("closed :{port}") })
-                } else {
-                    (false, "invalid port".into())
-                }
-            }
-            "systemd" => {
-                if is_safe_identifier(name) {
-                    let active = check_systemd_unit(name).await;
-                    (active, if active { "active".into() } else { "inactive".into() })
-                } else {
-                    (false, "invalid unit".into())
-                }
-            }
-            "win_svc" => {
-                if is_safe_identifier(name) {
-                    let running = check_windows_service(name);
-                    (running, if running { "running".into() } else { "stopped".into() })
-                } else {
-                    (false, "invalid service".into())
-                }
-            }
-            _ => {
-                if is_safe_identifier(name) {
-                    #[cfg(target_os = "linux")]
-                    let alive = linux_procs.iter().any(|p| p.eq_ignore_ascii_case(name));
-                    #[cfg(windows)]
-                    let alive = win_procs.iter().any(|p| p.eq_ignore_ascii_case(name) || p.eq_ignore_ascii_case(&format!("{name}.exe")));
-                    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                    let alive = check_bsd_proc(name).await;
-                    (alive, if alive { "running".into() } else { "not found".into() })
-                } else {
-                    (false, "invalid process".into())
-                }
-            }
+        let (kind, name) = match target.split_once(':') {
+            Some((kind, name)) => (kind.trim(), name.trim()),
+            None if target.bytes().all(|b| b.is_ascii_digit()) => ("port", target),
+            None => ("proc", target),
         };
+        let kind = ["port", "systemd", "win_svc"]
+            .into_iter()
+            .find(|k| k.eq_ignore_ascii_case(kind))
+            .unwrap_or("proc");
+        Some(Self { target: target.to_owned(), name: name.to_owned(), kind })
+    }
+}
 
-        let norm_kind = match kind.as_str() {
-            "port" | "systemd" | "win_svc" => kind,
-            _ => "proc".into(),
-        };
-        out.push(ServiceStatus {
-            detail,
-            kind: norm_kind,
-            name: name.to_owned(),
-            ok,
-            target: raw.clone(),
+async fn check_all_services(targets: &[Watch]) -> Vec<ServiceStatus> {
+    #[cfg(target_os = "linux")]
+    let mut ports = std::collections::HashSet::new();
+    #[cfg(target_os = "linux")]
+    if targets.iter().any(|t| t.kind == "port") {
+        visit_listeners(|_, local| {
+            if let Some(port) = local.rsplit_once(':').and_then(|(_, hex)| u16::from_str_radix(hex, 16).ok())
+            {
+                ports.insert(port);
+            }
+            true
         });
     }
-    out
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn read_linux_listening_ports() -> Vec<u16> {
-    let mut ports = Vec::new();
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
-        for line in text.lines().skip(1) {
-            let mut cols = line.split_ascii_whitespace();
-            let _slot = cols.next();
-            let Some(local) = cols.next() else { continue };
-            let _rem = cols.next();
-            let Some(state) = cols.next() else { continue };
-            // `0A` == `TCP_LISTEN`
-            if state != "0A" {
-                continue;
+    #[cfg(any(target_os = "linux", windows))]
+    let mut names = std::collections::HashSet::new();
+    #[cfg(any(target_os = "linux", windows))]
+    if targets.iter().any(|t| t.kind == "proc") {
+        #[cfg(target_os = "linux")]
+        for (_, path) in processes() {
+            if let Ok(comm) = std::fs::read_to_string(path.join("comm")) {
+                names.insert(comm.trim().to_ascii_lowercase());
             }
-            if let Some((_, hex_port)) = local.rsplit_once(':') {
-                if let Ok(port) = u16::from_str_radix(hex_port, 16) {
-                    if !ports.contains(&port) {
-                        ports.push(port);
-                    }
+        }
+        #[cfg(windows)]
+        visit_processes(|_, exe| {
+            names.insert(exe.to_ascii_lowercase());
+        });
+    }
+
+    let status = |ok, yes: &str, no: &str| (ok, (if ok { yes } else { no }).to_owned());
+    let mut results = Vec::with_capacity(targets.len());
+    for item in targets.iter().filter(|t| !t.name.is_empty()) {
+        let name = item.name.as_str();
+        let (ok, detail) = match item.kind {
+            "port" => match name.parse::<u16>().ok().filter(|&n| n > 0) {
+                Some(port) => {
+                    #[cfg(target_os = "linux")]
+                    let live = ports.contains(&port);
+                    #[cfg(not(target_os = "linux"))]
+                    let live = probe_local_port(port).await;
+                    let state = if live { "listening" } else { "closed" };
+                    (live, format!("{state} :{port}"))
                 }
+                None => (false, "invalid port".into()),
+            },
+            kind if !is_safe_identifier(name) => {
+                let label = match kind {
+                    "systemd" => "unit",
+                    "win_svc" => "service",
+                    _ => "process",
+                };
+                (false, format!("invalid {label}"))
             }
-        }
+            "systemd" => status(check_systemd_unit(name).await, "active", "inactive"),
+            "win_svc" => status(check_windows_service(name), "running", "stopped"),
+            _ => {
+                #[cfg(target_os = "linux")]
+                let live = names.contains(&name.to_ascii_lowercase());
+                #[cfg(windows)]
+                let live = {
+                    let key = name.to_ascii_lowercase();
+                    names.contains(&key) || names.contains(&format!("{key}.exe"))
+                };
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                let live = successful("pgrep", &["-x", "--", name]).await;
+                status(live, "running", "not found")
+            }
+        };
+        results.push(ServiceStatus {
+            detail,
+            kind: item.kind.into(),
+            name: item.name.clone(),
+            ok,
+            target: item.target.clone(),
+        });
     }
-    ports
+    results
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_process_names() -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else { return out };
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        if !fname.as_encoded_bytes().iter().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
+pub(crate) fn visit_listeners(mut visit: impl FnMut(bool, &str) -> bool) {
+    for (v6, file) in [(false, "/proc/net/tcp"), (true, "/proc/net/tcp6")] {
+        let Ok(table) = std::fs::read_to_string(file) else { continue };
+        let listening = table.lines().skip(1).filter_map(|row| {
+            let mut fields = row.split_ascii_whitespace();
+            let local = fields.nth(1)?;
+            (fields.nth(1)? == "0A").then_some(local)
+        });
+        for local in listening {
+            if !visit(v6, local) {
+                return;
             }
         }
     }
-    out
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn processes() -> impl Iterator<Item = (u32, std::path::PathBuf)> {
+    std::fs::read_dir("/proc").into_iter().flatten().filter_map(|entry| {
+        let item = entry.ok()?;
+        let pid = item.file_name().to_str()?.parse().ok()?;
+        Some((pid, item.path()))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
 async fn probe_local_port(port: u16) -> bool {
-    let v4 = tokio::time::timeout(
-        Duration::from_millis(200),
-        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-    )
-    .await;
-    if matches!(v4, Ok(Ok(_))) {
-        return true;
+    let v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    for host in [v4, v6] {
+        let attempt = TcpStream::connect((host, port));
+        if matches!(tokio::time::timeout(Duration::from_millis(200), attempt).await, Ok(Ok(_))) {
+            return true;
+        }
     }
-    let v6 = tokio::time::timeout(
-        Duration::from_millis(200),
-        TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
-    )
-    .await;
-    matches!(v6, Ok(Ok(_)))
+    false
 }
 
 async fn check_systemd_unit(unit: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let full = if unit.contains('.') { unit.to_owned() } else { format!("{unit}.service") };
-        let res = tokio::time::timeout(
-            Duration::from_secs(2),
-            Command::new("systemctl")
-                .args(["is-active", "--quiet", "--", &full])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await;
-        matches!(res, Ok(Ok(st)) if st.success())
+        successful("systemctl", &["is-active", "--quiet", "--", &full]).await
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -309,8 +304,8 @@ fn check_windows_service(name: &str) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Services::{
-            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-            SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+            SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
         };
         unsafe {
             let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -338,18 +333,16 @@ fn check_windows_service(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn read_windows_process_names() -> Vec<String> {
+pub(crate) fn visit_processes(mut accept: impl FnMut(u32, String)) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
 
-    let mut names = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return names;
+            return;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -357,9 +350,7 @@ pub(crate) fn read_windows_process_names() -> Vec<String> {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if !exe.is_empty() {
-                    names.push(exe);
-                }
+                accept(entry.th32ProcessID, exe);
                 if Process32NextW(snap, &raw mut entry) == 0 {
                     break;
                 }
@@ -367,32 +358,12 @@ pub(crate) fn read_windows_process_names() -> Vec<String> {
         }
         let _ = CloseHandle(snap);
     }
-    names
-}
-
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-async fn check_bsd_proc(name: &str) -> bool {
-    let res = tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new("pgrep")
-            .args(["-x", "--", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await;
-    matches!(res, Ok(Ok(st)) if st.success())
 }
 
 // ---- 2. Carrier Return-Route Fingerprinting ----
 
-const CARRIER_TARGETS: &[(&str, &str)] = &[
-    ("CT", "113.108.81.189"),
-    ("CU", "210.21.196.6"),
-    ("CM", "120.196.165.24"),
-];
+const CARRIER_TARGETS: &[(&str, &str)] =
+    &[("CT", "113.108.81.189"), ("CU", "210.21.196.6"), ("CM", "120.196.165.24")];
 
 /// Classifies an ordered list of return-route hop IPs into well-known carrier
 /// backbone / premium route tiers (`CN2 GIA`, `163`, `CU 9929`, `CU 4837`, `CMIN2`, `CMI`, etc.).
@@ -473,12 +444,7 @@ async fn probe_one_carrier(carrier: &str, target: &str) -> Option<RouteInfo> {
         return None;
     }
     let (line, detail) = classify_route_hops(carrier, &hops);
-    Some(RouteInfo {
-        carrier: carrier.to_owned(),
-        detail: detail.to_owned(),
-        line: line.to_owned(),
-        rtt_ms,
-    })
+    Some(RouteInfo { carrier: carrier.to_owned(), detail: detail.to_owned(), line: line.to_owned(), rtt_ms })
 }
 
 /// Zero-dependency Linux native UDP traceroute using unprivileged `IP_RECVERR` +
@@ -569,11 +535,7 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
             break;
         }
 
-        let mut pfd = libc::pollfd {
-            fd: fd.0,
-            events: libc::POLLERR | libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLERR | libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` points to a single valid `pollfd` entry.
         let ready = unsafe { libc::poll(&raw mut pfd, 1, 450) };
         if ready <= 0 {
@@ -586,10 +548,8 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
 
         let mut data_buf = [0u8; 256];
         let mut ctrl_buf = [0u8; 512];
-        let mut iov = libc::iovec {
-            iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
-            iov_len: data_buf.len(),
-        };
+        let mut iov =
+            libc::iovec { iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(), iov_len: data_buf.len() };
         // SAFETY: Zero-initialized `msghdr` avoids musl/glibc private padding mismatches.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &raw mut iov;
@@ -649,25 +609,22 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
         }
     }
 
-    if hops.is_empty() { None } else { Some((hops, last_rtt)) }
+    if hops.is_empty() {
+        None
+    } else {
+        Some((hops, last_rtt))
+    }
 }
 
 async fn run_cmd_traceroute(program: &str, args: &[&str]) -> Option<(Vec<IpAddr>, Option<u32>)> {
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(TRACE_DEADLINE, cmd.output()).await.ok()?.ok()?;
+    let out = output(program, args, TRACE_DEADLINE).await?;
     let text = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_traceroute_output(&text);
-    if parsed.0.is_empty() { None } else { Some(parsed) }
+    if parsed.0.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
 }
 
 async fn run_traceroute(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
@@ -694,7 +651,9 @@ async fn run_traceroute(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
 
     #[cfg(not(windows))]
     {
-        if let Some(res) = run_cmd_traceroute("traceroute", &["-n", "-q", "1", "-w", "1", "-m", "18", target]).await {
+        if let Some(res) =
+            run_cmd_traceroute("traceroute", &["-n", "-q", "1", "-w", "1", "-m", "18", target]).await
+        {
             return Some(res);
         }
         if let Some(res) = run_cmd_traceroute("tracepath", &["-n", "-m", "18", target]).await {
@@ -762,47 +721,32 @@ async fn probe_unlocks(tls_cfg: &ClientTls) -> Vec<UnlockInfo> {
 
     // Best-effort observed region from Cloudflare trace or YouTube GL to enrich
     // services whose 200 OK page does not redirect to a country-prefixed URL.
-    let fallback_region = [&gpt, &claude, &grok, &yt, &tiktok]
+    let fallback = [&gpt, &claude, &grok, &yt, &tiktok]
         .into_iter()
-        .flatten()
-        .find_map(|u| (!u.region.is_empty()).then(|| u.region.clone()))
-        .unwrap_or_default();
-
-    let mut out = Vec::with_capacity(12);
-    for item in [nf, disney, yt, tiktok, spotify, prime, gpt, claude, gemini, grok, bili, bahamut]
-        .into_iter()
-        .flatten()
-    {
-        let mut enriched = item;
-        if enriched.region.is_empty()
-            && enriched.status != "no"
-            && !fallback_region.is_empty()
-            && !matches!(enriched.service.as_str(), "Bilibili 港澳台" | "Bahamut")
+        .find_map(|entry| entry.as_ref().map(|u| &u.region).filter(|s| !s.is_empty()).cloned());
+    let rows = [nf, disney, yt, tiktok, spotify, prime, gpt, claude, gemini, grok, bili, bahamut];
+    let mut results = Vec::with_capacity(rows.len());
+    for mut item in rows.into_iter().flatten() {
+        if item.region.is_empty()
+            && item.status != "no"
+            && !matches!(item.service.as_str(), "Bilibili 港澳台" | "Bahamut")
         {
-            enriched.region = fallback_region.clone();
+            if let Some(region) = &fallback {
+                item.region.clone_from(region);
+            }
         }
-        // Apply regional AI/Disney/TikTok blocks when edge HTTP returned 200 without redirect.
-        if enriched.service == "Gemini"
-            && enriched.status == "ok"
-            && AI_BLOCKED_REGIONS.contains(&enriched.region.as_str())
-        {
-            enriched.status = "no".into();
+        let excluded = match item.service.as_str() {
+            "Gemini" => AI_BLOCKED_REGIONS,
+            "Disney+" => DISNEY_BLOCKED_REGIONS,
+            "TikTok" => TIKTOK_BLOCKED_REGIONS,
+            _ => &[],
+        };
+        if item.status == "ok" && excluded.contains(&item.region.as_str()) {
+            item.status = "no".into();
         }
-        if enriched.service == "Disney+"
-            && enriched.status == "ok"
-            && DISNEY_BLOCKED_REGIONS.contains(&enriched.region.as_str())
-        {
-            enriched.status = "no".into();
-        }
-        if enriched.service == "TikTok"
-            && enriched.status == "ok"
-            && TIKTOK_BLOCKED_REGIONS.contains(&enriched.region.as_str())
-        {
-            enriched.status = "no".into();
-        }
-        out.push(enriched);
+        results.push(item);
     }
-    out
+    results
 }
 
 async fn https_fetch_limited(
@@ -823,24 +767,11 @@ async fn https_fetch_limited(
         tls.flush().await.ok()?;
 
         let mut buf = Vec::with_capacity(max_bytes.min(16384));
-        let mut chunk = [0u8; 4096];
-        while buf.len() < max_bytes {
-            let Ok(n) = tls.read(&mut chunk).await else { break };
-            if n == 0 {
-                break;
-            }
-            let take = n.min(max_bytes - buf.len());
-            buf.extend_from_slice(&chunk[..take]);
-        }
-        let raw = String::from_utf8_lossy(&buf).into_owned();
-        let (hdr, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-        let code = hdr
-            .lines()
-            .next()?
-            .split_ascii_whitespace()
-            .nth(1)?
-            .parse::<u16>()
-            .ok()?;
+        // Like the previous incremental reader, keep a useful partial response.
+        let _ = tls.take(max_bytes as u64).read_to_end(&mut buf).await;
+        let raw = String::from_utf8_lossy(&buf);
+        let (hdr, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
+        let code = hdr.lines().next()?.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
         Some((code, hdr.to_owned(), body.to_owned()))
     };
     tokio::time::timeout(UNLOCK_DEADLINE, fut).await.ok().flatten()
@@ -862,7 +793,9 @@ fn extract_header_region(headers: &str) -> String {
                 if seg.len() == 5 && seg.as_bytes()[2] == b'-' {
                     let first = &seg[..2];
                     let second = &seg[3..5];
-                    if first.bytes().all(|b| b.is_ascii_alphabetic()) && second.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    if first.bytes().all(|b| b.is_ascii_alphabetic())
+                        && second.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
                         let f_up = first.to_ascii_uppercase();
                         let s_up = second.to_ascii_uppercase();
                         if matches!(f_up.as_str(), "EN" | "ZH" | "JA" | "KO" | "FR" | "DE" | "ES") {
@@ -881,7 +814,10 @@ fn extract_json_region(body: &str, key: &str) -> String {
     let needle = format!("\"{key}\":\"");
     if let Some(idx) = body.find(&needle) {
         let rest = &body[idx + needle.len()..];
-        if rest.len() >= 3 && rest.as_bytes()[2] == b'"' && rest.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) {
+        if rest.len() >= 3
+            && rest.as_bytes()[2] == b'"'
+            && rest.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+        {
             return rest[..2].to_ascii_uppercase();
         }
     }
@@ -896,13 +832,10 @@ async fn check_netflix(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
         region = extract_json_region(&body, "currentCountry");
     }
     if matches!(code, 200 | 301 | 302) && !hdr.to_ascii_lowercase().contains("notavailable") {
-        return Some(UnlockInfo {
-            region,
-            service: "Netflix".into(),
-            status: "ok".into(),
-        });
+        return Some(UnlockInfo { region, service: "Netflix".into(), status: "ok".into() });
     }
-    let (orig_code, orig_hdr, _) = https_fetch_limited(tls_cfg, "www.netflix.com", "/title/80018499", 8192).await?;
+    let (orig_code, orig_hdr, _) =
+        https_fetch_limited(tls_cfg, "www.netflix.com", "/title/80018499", 8192).await?;
     if matches!(orig_code, 200 | 301 | 302) {
         Some(UnlockInfo {
             region: extract_header_region(&orig_hdr),
@@ -910,11 +843,7 @@ async fn check_netflix(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
             status: "org".into(),
         })
     } else {
-        Some(UnlockInfo {
-            region: String::new(),
-            service: "Netflix".into(),
-            status: "no".into(),
-        })
+        Some(UnlockInfo { region: String::new(), service: "Netflix".into(), status: "no".into() })
     }
 }
 
@@ -948,11 +877,7 @@ async fn check_disney(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     })
 }
 
-async fn check_cf_trace_unlock(
-    tls_cfg: &ClientTls,
-    service: &str,
-    host: &str,
-) -> Option<UnlockInfo> {
+async fn check_cf_trace_unlock(tls_cfg: &ClientTls, service: &str, host: &str) -> Option<UnlockInfo> {
     let (code, _, body) = service_response(tls_cfg, host, "/cdn-cgi/trace", 4096).await?;
     let mut loc = String::new();
     for line in body.lines() {
@@ -1064,13 +989,8 @@ async fn check_bilibili_hktw(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
 }
 
 async fn check_bahamut(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
-    let (code, _, body) = service_response(
-        tls_cfg,
-        "ani.gamer.com.tw",
-        "/ajax/token.php?adID=89422&sn=14667",
-        4096,
-    )
-    .await?;
+    let (code, _, body) =
+        service_response(tls_cfg, "ani.gamer.com.tw", "/ajax/token.php?adID=89422&sn=14667", 4096).await?;
     let ok = code == 200 && body.contains("\"animeSn\"");
     Some(UnlockInfo {
         region: if ok { "TW".into() } else { String::new() },
@@ -1086,35 +1006,18 @@ mod tests {
 
     #[test]
     fn route_hop_classifier_distinguishes_premium_and_standard_carrier_tiers() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(
-            classify_route_hops("CT", &[ip("10.0.0.1"), ip("59.43.187.21"), ip("113.108.81.189")]),
-            ("CN2 GIA", "59.43.* 全程精品网")
-        );
-        assert_eq!(
-            classify_route_hops("CT", &[ip("202.97.34.1"), ip("59.43.130.2")]),
-            ("CN2 GT", "AS4809/AS4134 混合半程")
-        );
-        assert_eq!(
-            classify_route_hops("CT", &[ip("202.97.51.9"), ip("113.108.81.189")]),
-            ("163 骨干", "AS4134 202.97.* 普通直连")
-        );
-        assert_eq!(
-            classify_route_hops("CU", &[ip("218.105.2.1"), ip("210.21.196.6")]),
-            ("CU 9929", "AS9929 联通精品网")
-        );
-        assert_eq!(
-            classify_route_hops("CU", &[ip("219.158.10.1"), ip("210.21.196.6")]),
-            ("CU 4837", "AS4837 联通普通骨干")
-        );
-        assert_eq!(
-            classify_route_hops("CM", &[ip("223.118.10.5"), ip("120.196.165.24")]),
-            ("CMIN2", "AS58807 移动精品网")
-        );
-        assert_eq!(
-            classify_route_hops("CM", &[ip("221.183.55.1"), ip("120.196.165.24")]),
-            ("CMI", "AS58453 移动国际直连")
-        );
+        for (carrier, path, tier, label) in [
+            ("CT", "10.0.0.1 59.43.187.21 113.108.81.189", "CN2 GIA", "59.43.* 全程精品网"),
+            ("CT", "202.97.34.1 59.43.130.2", "CN2 GT", "AS4809/AS4134 混合半程"),
+            ("CT", "202.97.51.9 113.108.81.189", "163 骨干", "AS4134 202.97.* 普通直连"),
+            ("CU", "218.105.2.1 210.21.196.6", "CU 9929", "AS9929 联通精品网"),
+            ("CU", "219.158.10.1 210.21.196.6", "CU 4837", "AS4837 联通普通骨干"),
+            ("CM", "223.118.10.5 120.196.165.24", "CMIN2", "AS58807 移动精品网"),
+            ("CM", "221.183.55.1 120.196.165.24", "CMI", "AS58453 移动国际直连"),
+        ] {
+            let hops: Vec<IpAddr> = path.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(classify_route_hops(carrier, &hops), (tier, label), "{carrier}: {path}");
+        }
     }
 
     #[test]
@@ -1145,14 +1048,36 @@ traceroute to 113.108.81.189 (113.108.81.189), 18 hops max, 60 byte packets
 
     #[test]
     fn unlock_helpers_extract_region_from_headers_and_json() {
-        assert_eq!(extract_header_region("HTTP/1.1 302\r\nLocation: https://www.netflix.com/sg-en/title/1\r\n"), "SG");
-        assert_eq!(extract_header_region("HTTP/1.1 302\r\nLocation: https://www.disneyplus.com/en-jp\r\n"), "JP");
-        assert_eq!(extract_json_region(r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL"), "US");
+        assert_eq!(
+            extract_header_region("HTTP/1.1 302\r\nLocation: https://www.netflix.com/sg-en/title/1\r\n"),
+            "SG"
+        );
+        assert_eq!(
+            extract_header_region("HTTP/1.1 302\r\nLocation: https://www.disneyplus.com/en-jp\r\n"),
+            "JP"
+        );
+        assert_eq!(
+            extract_json_region(r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL"),
+            "US"
+        );
         assert_eq!(extract_json_region(r#"{"region":"TW"}"#, "region"), "TW");
     }
 
     #[test]
     fn safe_identifier_rejects_leading_dash_flags() {
+        for (raw, category, name) in [
+            (" 443 ", "port", "443"),
+            (" nginx ", "proc", "nginx"),
+            ("SYSTEMD: unit.service", "systemd", "unit.service"),
+            ("other: App", "proc", "App"),
+            ("win_SVC: svc", "win_svc", "svc"),
+        ] {
+            let task = Watch::parse(raw).unwrap();
+            assert_eq!((task.kind, task.name.as_str(), task.target.as_str()), (category, name, raw.trim()));
+        }
+        assert!(Watch::parse(" ").is_none());
+        assert!(Watch::parse(&"a".repeat(97)).is_none());
+
         assert!(is_safe_identifier("nginx"));
         assert!(is_safe_identifier("docker-proxy"));
         assert!(!is_safe_identifier(""));

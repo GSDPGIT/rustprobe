@@ -81,6 +81,19 @@ pub(crate) fn cadence(delay: Duration, period: Duration) -> tokio::time::Interva
     timer
 }
 
+// Delay the first deep poll, then run one sample at a time. Cancellation
+// is owned by the caller's JoinSet, including while a sample is in flight.
+pub(crate) async fn periodic(delay: Duration, interval: Duration, mut poll: impl AsyncFnMut()) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let mut ticks = cadence(Duration::ZERO, interval);
+    loop {
+        ticks.tick().await;
+        poll().await;
+    }
+}
+
 pub fn decode_task_list(mut params: serde_json::Value) -> Option<Vec<PingTask>> {
     if params.is_object() {
         params = params.get_mut("tasks")?.take();

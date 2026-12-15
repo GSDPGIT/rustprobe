@@ -1,21 +1,29 @@
 //! Opt-in measurements across locally configured Agent peers. The wire accepts
 //! a finite probe operation and forwards timing plus generated sample bytes.
 use crate::transport::*;
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::path::Path;
-use std::sync::Mutex;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::Path,
+    sync::Mutex,
+};
 
 use anyhow::{ensure, Context, Result};
-use base64::Engine;
-use ring::rand::SecureRandom;
-use ring::{hmac, rand};
-use serde::de::{self, MapAccess, Visitor};
-use serde::Deserializer;
-use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio::time::{timeout, Instant};
+use base64::{engine::general_purpose, Engine};
+use ring::{
+    hmac,
+    rand::{self, SecureRandom},
+};
+use serde::{
+    de::{self, MapAccess, Visitor},
+    Deserializer,
+};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::Semaphore,
+    task::JoinSet,
+    time::{timeout, Instant},
+};
 
 use crate::path_exit::{public_ip, ExitTargets};
 
@@ -44,59 +52,59 @@ pub(crate) struct Capability {
     targets: Vec<TargetCapability>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Command {
-    pub id: String,
-    route: Vec<String>,
-    target: String,
-    mode: String,
+// The Hub envelope has an id; each peer envelope has a source. Keep
+// identical route fields without accepting the other envelope's identity.
+macro_rules! path_envelope {
+    ($vis:vis $name:ident, $identity:ident) => {
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        $vis struct $name {
+            $vis $identity: String,
+            route: Vec<String>,
+            target: String,
+            mode: String,
+        }
+    };
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    source: String,
-    route: Vec<String>,
-    target: String,
-    mode: String,
+path_envelope!(pub(crate) Command, id);
+path_envelope!(Request, source);
+
+// Peer codes are part of the wire format, not declaration order.
+macro_rules! faults {
+    ($($code:literal => $variant:ident: $label:literal,)+) => {
+        #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+        #[repr(u8)]
+        enum Fault { $($variant = $code,)+ }
+
+        impl Fault {
+            fn code(self) -> u64 {
+                self as u64
+            }
+
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $label,)+ }
+            }
+
+            fn from_code(number: u64) -> Option<Self> {
+                match number {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
-    Busy,
-    RouteUnconfigured,
-    PeerUnreachable,
-    PeerAuth,
-    ExitFailed,
-    Incomplete,
-    Timeout,
-    BadRequest,
-}
-
-const FAULTS: [(Fault, &str); 8] = [
-    (Fault::Busy, "busy"),
-    (Fault::RouteUnconfigured, "route_unconfigured"),
-    (Fault::PeerUnreachable, "peer_unreachable"),
-    (Fault::PeerAuth, "peer_auth"),
-    (Fault::ExitFailed, "exit_failed"),
-    (Fault::Incomplete, "incomplete"),
-    (Fault::Timeout, "timeout"),
-    (Fault::BadRequest, "bad_request"),
-];
-
-impl Fault {
-    fn name(self) -> &'static str {
-        FAULTS.iter().find(|(kind, _)| *kind == self).map_or("bad_request", |(_, name)| *name)
-    }
-
-    fn code(self) -> u64 {
-        FAULTS.iter().position(|(kind, _)| *kind == self).map_or(8, |i| i as u64 + 1)
-    }
-
-    fn from_code(code: u64) -> Option<Self> {
-        FAULTS.get(usize::try_from(code.checked_sub(1)?).ok()?).map(|(kind, _)| *kind)
-    }
+faults! {
+    1 => Busy: "busy",
+    2 => RouteUnconfigured: "route_unconfigured",
+    3 => PeerUnreachable: "peer_unreachable",
+    4 => PeerAuth: "peer_auth",
+    5 => ExitFailed: "exit_failed",
+    6 => Incomplete: "incomplete",
+    7 => Timeout: "timeout",
+    8 => BadRequest: "bad_request",
 }
 
 #[derive(Serialize)]
@@ -138,26 +146,21 @@ struct Config {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum PeerConfig {
-    Legacy(LegacyPeer),
-    Candidates(PeerLinks),
+    Legacy { address: SocketAddr, source: IpAddr, allow_from: Option<IpAddr>, key: String },
+    Candidates { links: Vec<PeerLink>, key: String },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyPeer {
-    address: SocketAddr,
-    source: IpAddr,
-    allow_from: Option<IpAddr>,
-    key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PeerLinks {
-    links: Vec<PeerLink>,
-    key: String,
+impl PeerConfig {
+    fn into_links(self) -> (Vec<PeerLink>, String) {
+        match self {
+            Self::Legacy { address, source, allow_from, key } => {
+                (vec![PeerLink { address, source, allow_from }], key)
+            }
+            Self::Candidates { links, key } => (links, key),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq)]
@@ -273,13 +276,7 @@ fn decode_config(text: &str) -> Result<(Node, Vec<SocketAddr>)> {
     let mut used_keys = HashSet::new();
     for (alias, peer_config) in config.peers {
         ensure!(valid_id(&alias) && alias != config.alias, "invalid path peer alias");
-        let (links, secret) = match peer_config {
-            PeerConfig::Legacy(peer) => (
-                vec![PeerLink { address: peer.address, source: peer.source, allow_from: peer.allow_from }],
-                peer.key,
-            ),
-            PeerConfig::Candidates(peer) => (peer.links, peer.key),
-        };
+        let (links, secret) = peer_config.into_links();
         ensure!(
             !links.is_empty() && links.len() <= MAX_LINKS_PER_PEER,
             "each path peer must have 1-3 link candidates"
@@ -303,7 +300,7 @@ fn decode_config(text: &str) -> Result<(Node, Vec<SocketAddr>)> {
         }
         candidates.sort_by_key(|candidate| !private(candidate.address.ip()));
 
-        let secret = base64::engine::general_purpose::STANDARD
+        let secret = general_purpose::STANDARD
             .decode(&secret)
             .map_err(|_| anyhow::anyhow!("path peer key must be a Base64-encoded 32-byte random key"))?;
         ensure!(
@@ -333,7 +330,7 @@ pub(crate) async fn open(path: &Path, optional: bool) -> Result<Option<Service>>
     };
     ensure!(info.is_file() && info.len() <= MAX_CONFIG, "path probe config must be a small regular file");
     let file = {
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = std::fs::File::options();
         options.read(true);
         #[cfg(unix)]
         {
