@@ -216,7 +216,7 @@ async fn send_single_webpush(
     let ua_pub = decode_b64_flexible(&sub.p256dh)?;
     let auth_sec = decode_b64_flexible(&sub.auth)?;
     let body = encrypt_rfc8291_aes128gcm(&ua_pub, &auth_sec, payload_bytes)?;
-    let auth_hdr = build_vapid_authorization(pkcs8_der, &sub.endpoint, subject, Utc::now().timestamp())?;
+    let auth_hdr = build_vapid_authorization(pkcs8_der, &sub.endpoint, subject, crate::unix_now())?;
 
     let resp = tokio::time::timeout(
         WEBPUSH_TIMEOUT,
@@ -257,7 +257,7 @@ pub async fn broadcast_scope(app: &Shared, scope: &str, title: &str, body: &str,
     let Ok((key, _)) = ensure_vapid_keys(&app.db) else { return 0 };
     let from = app.db.get("site_url").unwrap_or_default();
     let url = if url.is_empty() { "/" } else { url };
-    let encode = |body: &str| json!({ "title": title, "body": body, "url": url, "ts": Utc::now().timestamp() }).to_string();
+    let encode = |body: &str| json!({ "title": title, "body": body, "url": url, "ts": crate::unix_now() }).to_string();
     let mut payload = encode(body);
     if payload.len() > 3500 {
         payload = encode(&body.chars().take(400).collect::<String>());
@@ -291,18 +291,22 @@ pub async fn vapid_public_key(State(app): State<Shared>) -> Response {
     reply::field("public_key", ensure_vapid_keys(&app.db).map(|(_, key)| key))
 }
 
-#[derive(Deserialize)]
-pub struct SubscribeKeys {
-    pub p256dh: String,
-    pub auth: String,
-}
-
-#[derive(Deserialize)]
-pub struct SubscribeBody {
-    #[serde(default = "default_admin_scope")]
-    pub scope: String,
-    pub endpoint: String,
-    pub keys: SubscribeKeys,
+input_models! {
+    pub(crate) SubscribeKeys {
+        p256dh: String,
+        auth: String,
+    }
+    pub(crate) SubscribeBody {
+        scope: String => (default = "default_admin_scope"),
+        endpoint: String,
+        keys: SubscribeKeys,
+    }
+    pub(crate) SubscriptionRequest {
+        scope: String,
+        endpoint: String,
+        auth: String,
+        cancel: bool => (default),
+    }
 }
 
 fn default_admin_scope() -> String {
@@ -370,15 +374,6 @@ pub async fn subscribe(
         None => app.db.upsert_webpush_sub(&scope, endpoint, &p256dh, &auth, session.as_deref()),
     };
     result.map_or_else(crate::api::fail, reply::record)
-}
-
-#[derive(Deserialize)]
-pub struct SubscriptionRequest {
-    scope: String,
-    endpoint: String,
-    auth: String,
-    #[serde(default)]
-    cancel: bool,
 }
 
 pub async fn subscription(

@@ -430,7 +430,7 @@ pub(crate) async fn watch(app: Shared) {
     loop {
         let steady = clock.tick().await;
         let batch = tokio::task::block_in_place(|| {
-            let timestamp = Utc::now().timestamp();
+            let timestamp = crate::unix_now();
             check_push_watchdogs(&app, timestamp);
             run_sweep(&app, &mut state, timestamp, steady)
         });
@@ -908,306 +908,299 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
     note
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn muted_samples_interrupt_streaks_but_group_removal_forgets_active_alerts() {
-        let (app, id) = fixture("east", &["notify_cpu"]);
-        let mut observe = samples(&app, id, START);
-        let mut tick = |step: i64, cpu: i64| {
-            let events = observe(step * 30, json!({"cpu": cpu})).unwrap();
-            events.iter().map(|note| note.event).collect::<Vec<_>>()
+scenarios! {
+    shared {
+        use crate::{agent_ws::Agent, api::endpoint::json};
+        use crate::db::{NodePatch, NotifyChannelInput, PingTask, TrafficPatch};
+        use crate::notify::channels::{
+            channel_matches, render_template, setting_error, sign_dingtalk_url, sign_feishu,
+            unpin_default_text, DEFAULT_BODY, DEFAULT_TEXT,
         };
-        assert!(tick(0, 90).is_empty());
-        assert!(tick(1, 90).is_empty());
-        app.db.update_node(id, &NodePatch { mute_until: Some(START + 90), ..Default::default() }).unwrap();
-        for step in 2..5 {
-            assert!(tick(step, 90).is_empty());
+
+        const START: i64 = 1_850_000_000;
+
+        fn mk_node(app: &App, name: &str, notify: bool, seen: i64) -> i64 {
+            let seed = Node { name: name.into(), traffic_reset_day: 1, ..Node::default() };
+            let id = app.db.create_node(&seed, name).unwrap();
+            let flags = NodePatch { notify: Some(notify), ..NodePatch::default() };
+            app.db.update_node(id, &flags).unwrap();
+            app.db.touch_seen(id, seen, [None; 3]).unwrap();
+            id
         }
-        assert_eq!(tick(5, 90), ["cpu"]);
-        app.db.set("notify_groups", "other").unwrap();
-        assert!(tick(6, 90).is_empty());
-        app.db.set("notify_groups", "").unwrap();
-        assert!(tick(7, 10).is_empty());
-    }
 
-    #[test]
-    fn a_missing_inventory_pauses_but_an_empty_one_clears_failures() {
-        let mut active = Failures::default();
-        assert!(active.mark("disk"));
-        active.finish();
-        assert!(!active.mark("disk"));
-        assert!(!active.mark("disk"));
-        active.finish();
-        active.finish();
-        assert!(active.mark("disk"));
-    }
+        fn online(app: &App, id: i64) {
+            app.agents_mut().insert(id, Agent::new(1, tokio::sync::mpsc::channel(1).0));
+        }
 
-    #[test]
-    fn regression_oom_baseline_tracks_boot_not_interface_membership() {
-        for (second, expected_count) in [
-            ("bootA/1111111111111111", 1),
-            ("bootA/2222222222222222", 1),
-            ("bootB/1111111111111111", 0),
-        ] {
-            let (app, id) = fixture("fixture", &[]);
-            let mut observe = samples(&app, id, START);
-            for (dt, kills, boot) in [(0, 3, "bootA/1111111111111111"), (30, 5, second)] {
-                let fields = json!({"boot_id": boot, "cpu": 5.0, "oom_kills": kills});
-                let notices = observe(dt, fields).unwrap();
-                if dt > 0 {
-                    let count = notices.iter().filter(|n| n.event == "oom").count();
-                    assert_eq!(count, expected_count);
-                }
+        fn arm(app: &App) {
+            let url = "http://127.0.0.1:9/";
+            app.db.set("notify_webhook_url", url).unwrap();
+        }
+
+        fn fixture(name: &str, thresholds: &[&str]) -> (App, i64) {
+            let app = App::isolated();
+            arm(&app);
+            let id = mk_node(&app, name, true, START);
+            online(&app, id);
+            for key in thresholds {
+                app.db.set(key, "80").unwrap();
+            }
+            (app, id)
+        }
+
+        fn samples(app: &App, id: i64, start: i64) -> impl FnMut(i64, serde_json::Value) -> Result<Vec<Note>> + '_ {
+            let mut state = WatchState::default();
+            move |elapsed, fields| {
+                let reading = serde_json::from_value(fields)?;
+                app.agents_mut().get_mut(&id).expect("connected node").publish_report(reading);
+                run_sweep(app, &mut state, start + elapsed, elapsed)
             }
         }
     }
 
-    use super::*;
-    use crate::{agent_ws::Agent, api::endpoint::json};
-    use crate::db::{NodePatch, NotifyChannelInput, PingTask, TrafficPatch};
-    use crate::notify::channels::{
-        channel_matches, render_template, setting_error, sign_dingtalk_url, sign_feishu,
-        unpin_default_text, DEFAULT_BODY, DEFAULT_TEXT,
-    };
-
-    const START: i64 = 1_850_000_000;
-
-    fn mk_node(app: &App, name: &str, notify: bool, seen: i64) -> i64 {
-        let seed = Node { name: name.into(), traffic_reset_day: 1, ..Node::default() };
-        let id = app.db.create_node(&seed, name).unwrap();
-        let flags = NodePatch { notify: Some(notify), ..NodePatch::default() };
-        app.db.update_node(id, &flags).unwrap();
-        app.db.touch_seen(id, seen, [None; 3]).unwrap();
-        id
-    }
-
-    fn online(app: &App, id: i64) {
-        app.agents_mut().insert(id, Agent::new(1, tokio::sync::mpsc::channel(1).0));
-    }
-
-    fn arm(app: &App) {
-        let url = "http://127.0.0.1:9/";
-        app.db.set("notify_webhook_url", url).unwrap();
-    }
-
-    fn fixture(name: &str, thresholds: &[&str]) -> (App, i64) {
-        let app = App::isolated();
-        arm(&app);
-        let id = mk_node(&app, name, true, START);
-        online(&app, id);
-        for key in thresholds {
-            app.db.set(key, "80").unwrap();
-        }
-        (app, id)
-    }
-
-    fn samples(app: &App, id: i64, start: i64) -> impl FnMut(i64, serde_json::Value) -> Result<Vec<Note>> + '_ {
-        let mut state = WatchState::default();
-        move |elapsed, fields| {
-            let reading = serde_json::from_value(fields)?;
-            app.agents_mut().get_mut(&id).expect("connected node").publish_report(reading);
-            run_sweep(app, &mut state, start + elapsed, elapsed)
-        }
-    }
-
-    #[test]
-    fn template_rendering_validation_and_signing() -> Result<()> {
-        let sample = crate::notify::channels::template_probe("l1\nl2");
-        let wire = serde_json::to_string(&json!({
-            "t": "{{title}}", "m": "{{message}}", "n": "{{node}}",
-            "s": "{{site}}", "x": "{{other}}"
-        }))?;
-        let rendered = render_template(&wire, &sample, r#"hub "1""#, Zone::default(), true);
-        let parsed: serde_json::Value = serde_json::from_str(&rendered)?;
-        for (key, value) in [("t", "{{message}}"), ("m", "l1\nl2"), ("n", r#"a"b\c"#), ("x", "{{other}}")] {
-            assert_eq!(parsed[key], value, "{key}");
-        }
-        let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::default(), false);
-        assert_eq!(mixed, "{{other{{message}}test {{");
-
-        for (key, value, valid) in [
-            ("notify_webhook_body", DEFAULT_BODY, true),
-            ("notify_webhook_body", r#"{"x": {{title}}}"#, false),
-            ("notify_telegram_token", "123:a/../b", false),
-            ("notify_telegram_token", "12345:AA-b_c", true),
-            ("notify_grace", "30", true),
-            ("notify_grace", "31", false),
-            ("notify_expiry_sent", "2026-01-01", false),
-        ] {
-            assert_eq!(setting_error(key, value).is_none(), valid, "{key}: {value}");
+    @check {
+        muted_samples_interrupt_streaks_but_group_removal_forgets_active_alerts {
+            let (app, id) = fixture("east", &["notify_cpu"]);
+            let mut observe = samples(&app, id, START);
+            let mut tick = |step: i64, cpu: i64| {
+                let events = observe(step * 30, json!({"cpu": cpu})).unwrap();
+                events.iter().map(|note| note.event).collect::<Vec<_>>()
+            };
+            assert!(tick(0, 90).is_empty());
+            assert!(tick(1, 90).is_empty());
+            app.db.update_node(id, &NodePatch { mute_until: Some(START + 90), ..Default::default() }).unwrap();
+            for step in 2..5 {
+                assert!(tick(step, 90).is_empty());
+            }
+            assert_eq!(tick(5, 90), ["cpu"]);
+            app.db.set("notify_groups", "other").unwrap();
+            assert!(tick(6, 90).is_empty());
+            app.db.set("notify_groups", "").unwrap();
+            assert!(tick(7, 10).is_empty());
         }
 
-        let app = App::isolated();
-        let setting = "notify_telegram_text";
-        app.db.set(setting, DEFAULT_TEXT)?;
-        unpin_default_text(&app)?;
-        assert_eq!(app.db.get(setting).as_deref(), Some(""));
+        a_missing_inventory_pauses_but_an_empty_one_clears_failures {
+            let mut active = Failures::default();
+            assert!(active.mark("disk"));
+            active.finish();
+            assert!(!active.mark("disk"));
+            assert!(!active.mark("disk"));
+            active.finish();
+            active.finish();
+            assert!(active.mark("disk"));
+        }
 
-        let s1 = sign_feishu(1_700_000_000, "sec");
-        assert!(!s1.is_empty() && s1 == sign_feishu(1_700_000_000, "sec"));
-        assert!(sign_dingtalk_url("https://oapi.dingtalk.com/robot/send?a=1", 1000, "sec")
-            .contains("&timestamp=1000&sign="));
+        regression_oom_baseline_tracks_boot_not_interface_membership {
+            for (second, expected_count) in [
+                ("bootA/1111111111111111", 1),
+                ("bootA/2222222222222222", 1),
+                ("bootB/1111111111111111", 0),
+            ] {
+                let (app, id) = fixture("fixture", &[]);
+                let mut observe = samples(&app, id, START);
+                for (dt, kills, boot) in [(0, 3, "bootA/1111111111111111"), (30, 5, second)] {
+                    let fields = json!({"boot_id": boot, "cpu": 5.0, "oom_kills": kills});
+                    let notices = observe(dt, fields).unwrap();
+                    if dt > 0 {
+                        let count = notices.iter().filter(|n| n.event == "oom").count();
+                        assert_eq!(count, expected_count);
+                    }
+                }
+            }
+        }
 
-        let names: Vec<String> = (0..30).map(|i| format!("n{i}")).collect();
-        let note = pack_simple("offline", "🔴", "离线", names.iter().map(|n| (n.as_str(), "d".into())).collect()).unwrap();
-        assert_eq!(note.message.lines().count(), MAX_LISTED_ITEMS + 1);
-        Ok(())
+        template_rendering_validation_and_signing {
+            let sample = crate::notify::channels::template_probe("l1\nl2");
+            let wire = serde_json::to_string(&json!({
+                "t": "{{title}}", "m": "{{message}}", "n": "{{node}}",
+                "s": "{{site}}", "x": "{{other}}"
+            }))?;
+            let rendered = render_template(&wire, &sample, r#"hub "1""#, Zone::default(), true);
+            let parsed: serde_json::Value = serde_json::from_str(&rendered)?;
+            for (key, value) in [("t", "{{message}}"), ("m", "l1\nl2"), ("n", r#"a"b\c"#), ("x", "{{other}}")] {
+                assert_eq!(parsed[key], value, "{key}");
+            }
+            let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::default(), false);
+            assert_eq!(mixed, "{{other{{message}}test {{");
+
+            for (key, value, valid) in [
+                ("notify_webhook_body", DEFAULT_BODY, true),
+                ("notify_webhook_body", r#"{"x": {{title}}}"#, false),
+                ("notify_telegram_token", "123:a/../b", false),
+                ("notify_telegram_token", "12345:AA-b_c", true),
+                ("notify_grace", "30", true),
+                ("notify_grace", "31", false),
+                ("notify_expiry_sent", "2026-01-01", false),
+            ] {
+                assert_eq!(setting_error(key, value).is_none(), valid, "{key}: {value}");
+            }
+
+            let app = App::isolated();
+            let setting = "notify_telegram_text";
+            app.db.set(setting, DEFAULT_TEXT)?;
+            unpin_default_text(&app)?;
+            assert_eq!(app.db.get(setting).as_deref(), Some(""));
+
+            let s1 = sign_feishu(1_700_000_000, "sec");
+            assert!(!s1.is_empty() && s1 == sign_feishu(1_700_000_000, "sec"));
+            assert!(sign_dingtalk_url("https://oapi.dingtalk.com/robot/send?a=1", 1000, "sec")
+                .contains("&timestamp=1000&sign="));
+
+            let names: Vec<String> = (0..30).map(|i| format!("n{i}")).collect();
+            let note = pack_simple("offline", "🔴", "离线", names.iter().map(|n| (n.as_str(), "d".into())).collect()).unwrap();
+            assert_eq!(note.message.lines().count(), MAX_LISTED_ITEMS + 1);
+        }
+
+        gauge_order_and_service_recovery_survive_suppressed_realerts {
+            let (app, id) = fixture("fixture", &["notify_mem", "notify_disk"]);
+            let mut observe = samples(&app, id, START);
+            let mut sweep = |dt: i64, used: u64, ok: bool| {
+                observe(dt, json!({
+                    "mem_used": used, "mem_total": 100, "disk_used": used, "disk_total": 100,
+                    "disks": [{"fs": "ext4", "mount": "/data", "used": used, "total": 100}],
+                    "services": [{"name": "db", "ok": ok}]
+                })).unwrap()
+            };
+            assert!(sweep(0, 80, true).is_empty());
+            assert!(sweep(30, 80, true).is_empty());
+            let high = sweep(60, 80, false);
+            assert_eq!(high.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem", "disk", "service"]);
+            assert_eq!(high[1].message, "分区 /data 已用 80.0%（阈值 80%）");
+            let low = sweep(90, 70, true);
+            assert_eq!(low.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem_ok", "disk_ok", "service"]);
+            assert_eq!(low[1].message, "当前 70.0%");
+            assert!(sweep(120, 70, false).is_empty());
+            assert!(sweep(390, 70, false).is_empty());
+            assert_eq!(sweep(420, 70, true)[0].message, "服务 db 已恢复正常");
+            assert_eq!(sweep(450, 70, false)[0].message, "服务 db 异常停止");
+        }
     }
 
-    #[test]
-    fn offline_flap_traffic_and_expiry_lifecycle() -> Result<()> {
-        let app = App::isolated();
-        const EPOCH: i64 = 1_000_000;
-        let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
-        let mut st = WatchState::default();
-        let mut advance = |offset| {
-            let tick = EPOCH + offset;
-            run_sweep(&app, &mut st, tick, tick)
-        };
+    @check(app = App::isolated()) {
+        offline_flap_traffic_and_expiry_lifecycle {
+            const EPOCH: i64 = 1_000_000;
+            let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
+            let mut st = WatchState::default();
+            let mut advance = |offset| {
+                let tick = EPOCH + offset;
+                run_sweep(&app, &mut st, tick, tick)
+            };
 
-        assert!(advance(0)?.is_empty());
-        assert!(advance(180)?.is_empty());
-        arm(&app);
-        let down = advance(210)?;
-        assert_eq!(down.len(), 1);
-        assert_eq!(down[0].event, "offline");
-        assert!(advance(240)?.is_empty());
+            assert!(advance(0)?.is_empty());
+            assert!(advance(180)?.is_empty());
+            arm(&app);
+            let down = advance(210)?;
+            assert_eq!(down.len(), 1);
+            assert_eq!(down[0].event, "offline");
+            assert!(advance(240)?.is_empty());
 
-        online(&app, a);
-        let back = advance(900)?;
-        assert_eq!(back[0].event, "online");
+            online(&app, a);
+            let back = advance(900)?;
+            assert_eq!(back[0].event, "online");
 
-        // Flapping requires FLAP_GRACE_SECS
-        app.agents_mut().remove(&a);
-        assert!(advance(1_200)?.is_empty());
-        assert!(advance(1_800)?.is_empty());
-        assert_eq!(
-            advance(1_200 + FLAP_GRACE_SECS)?[0]
-                .event,
-            "offline"
-        );
+            // Flapping requires FLAP_GRACE_SECS
+            app.agents_mut().remove(&a);
+            assert!(advance(1_200)?.is_empty());
+            assert!(advance(1_800)?.is_empty());
+            assert_eq!(
+                advance(1_200 + FLAP_GRACE_SECS)?[0]
+                    .event,
+                "offline"
+            );
 
-        // Traffic step alerting
-        const GIB: i64 = 1 << 30;
-        let quota = NodePatch { traffic_limit: Some(100 * GIB), ..NodePatch::default() };
-        let usage = TrafficPatch { month_rx: Some(85 * GIB), month_tx: Some(0), ..TrafficPatch::default() };
-        assert!(app.db.update_node(a, &quota)?);
-        assert!(app.db.set_traffic(a, &usage)?);
-        app.db.set(TRAFFIC_ALERTED, "{}")?;
-        let t_notes = advance(5_000)?;
-        assert!(t_notes.iter().any(|n| n.event == "traffic"));
+            // Traffic step alerting
+            const GIB: i64 = 1 << 30;
+            let quota = NodePatch { traffic_limit: Some(100 * GIB), ..NodePatch::default() };
+            let usage = TrafficPatch { month_rx: Some(85 * GIB), month_tx: Some(0), ..TrafficPatch::default() };
+            assert!(app.db.update_node(a, &quota)?);
+            assert!(app.db.set_traffic(a, &usage)?);
+            app.db.set(TRAFFIC_ALERTED, "{}")?;
+            let t_notes = advance(5_000)?;
+            assert!(t_notes.iter().any(|n| n.event == "traffic"));
 
-        // Expiry digest
-        let at9 = chrono::Local.with_ymd_and_hms(2026, 9, 15, 9, 0, 0).unwrap();
-        app.db.set_expiry(a, "2026-09-18")?;
-        let exp = expiry_digest(&app, at9)?.expect("expiry at 9");
-        assert_eq!(exp.event, "expiry");
-        assert!(expiry_digest(&app, at9)?.is_none());
-        Ok(())
+            // Expiry digest
+            let at9 = chrono::Local.with_ymd_and_hms(2026, 9, 15, 9, 0, 0).unwrap();
+            app.db.set_expiry(a, "2026-09-18")?;
+            let exp = expiry_digest(&app, at9)?.expect("expiry at 9");
+            assert_eq!(exp.event, "expiry");
+            assert!(expiry_digest(&app, at9)?.is_none());
+        }
+
+        hysteresis_hardware_service_oom_routing_and_digest {
+            let ch_id = app
+                .db
+                .create_notify_channel(&NotifyChannelInput {
+                    name: "APAC".into(),
+                    kind: "feishu".into(),
+                    target: "https://open.feishu.cn/open-apis/bot/v2/hook/x".into(),
+                    secret: "sec".into(),
+                    clear_secret: false,
+                    groups: "APAC".into(),
+                    events: "load,hardware,service,oom".into(),
+                    enabled: true,
+                })?;
+            app.db.set("notify_cpu", "80")?;
+            app.db.set("notify_container", "on")?;
+            app.db.set("notify_cert", "14")?;
+
+            let now = 1_800_000_000;
+            let id = mk_node(&app, "sg-1", true, now);
+            app.db
+                .update_node(id, &NodePatch { group: Some("APAC".into()), price: Some(12.0), ..Default::default() })?;
+            online(&app, id);
+
+            let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
+            let task = app.db.save_ping_task(&https)?;
+            app.db.update_ping_task_meta(id, task, [Some(200), Some(5), None])?;
+
+            let mut observe = samples(&app, id, now);
+            let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {
+                observe(elapsed, json!({
+                    "boot_id": "b1", "cpu": cpu, "oom_kills": oom,
+                    "containers": [{"name": "app", "image": "x", "state": "dead", "status": "Dead"}],
+                    "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
+                }))
+            };
+            let n1 = publish(0, 85.0, 1, false)?;
+            assert!(n1.iter().any(|n| n.event == "container"));
+            assert!(n1.iter().any(|n| n.event == "service"));
+            assert!(n1.iter().any(|n| n.event == "cert"));
+            let ch = app.db.notify_channel(ch_id)?.expect("saved channel");
+            let public = serde_json::to_value(&ch)?;
+            assert_eq!(public["secret_set"], true);
+            assert!(public.get("secret").is_none());
+            assert_eq!(public["groups"], "APAC");
+            assert!(channel_matches(&ch, n1.iter().find(|n| n.event == "container").unwrap()));
+
+            let n2 = publish(30, 86.0, 3, false)?;
+            assert_eq!(n2.iter().map(|n| n.event).collect::<Vec<_>>(), ["oom"]);
+
+            let n3 = publish(60, 87.0, 3, true)?;
+            assert!(n3.iter().any(|n| n.event == "cpu"));
+            assert!(n3.iter().any(|n| n.event == "service" && n.title.contains("已恢复")));
+
+            // Inside deadband (77 >= 75) stays alerting; below deadband (74 < 75) recovers
+            assert!(publish(90, 77.0, 3, true)?.is_empty());
+            let n4 = publish(120, 74.0, 3, true)?;
+            assert_eq!(n4.iter().map(|n| n.event).collect::<Vec<_>>(), ["cpu_ok"]);
+
+            // Fleet digest
+            app.db.set("digest_schedule", "daily")?;
+            app.db.set("digest_hour", "8")?;
+            let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
+            assert!(d.message.contains("USD 12.00"));
+        }
     }
 
-    #[test]
-    fn hysteresis_hardware_service_oom_routing_and_digest() -> Result<()> {
-        let app = App::isolated();
-        let ch_id = app
-            .db
-            .create_notify_channel(&NotifyChannelInput {
-                name: "APAC".into(),
-                kind: "feishu".into(),
-                target: "https://open.feishu.cn/open-apis/bot/v2/hook/x".into(),
-                secret: "sec".into(),
-                clear_secret: false,
-                groups: "APAC".into(),
-                events: "load,hardware,service,oom".into(),
-                enabled: true,
-            })?;
-        app.db.set("notify_cpu", "80")?;
-        app.db.set("notify_container", "on")?;
-        app.db.set("notify_cert", "14")?;
-
-        let now = 1_800_000_000;
-        let id = mk_node(&app, "sg-1", true, now);
-        app.db
-            .update_node(id, &NodePatch { group: Some("APAC".into()), price: Some(12.0), ..Default::default() })?;
-        online(&app, id);
-
-        let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
-        let task = app.db.save_ping_task(&https)?;
-        app.db.update_ping_task_meta(id, task, [Some(200), Some(5), None])?;
-
-        let mut observe = samples(&app, id, now);
-        let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {
-            observe(elapsed, json!({
-                "boot_id": "b1", "cpu": cpu, "oom_kills": oom,
-                "containers": [{"name": "app", "image": "x", "state": "dead", "status": "Dead"}],
-                "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
-            }))
-        };
-        let n1 = publish(0, 85.0, 1, false)?;
-        assert!(n1.iter().any(|n| n.event == "container"));
-        assert!(n1.iter().any(|n| n.event == "service"));
-        assert!(n1.iter().any(|n| n.event == "cert"));
-        let ch = app.db.notify_channel(ch_id)?.expect("saved channel");
-        let public = serde_json::to_value(&ch)?;
-        assert_eq!(public["secret_set"], true);
-        assert!(public.get("secret").is_none());
-        assert_eq!(public["groups"], "APAC");
-        assert!(channel_matches(&ch, n1.iter().find(|n| n.event == "container").unwrap()));
-
-        let n2 = publish(30, 86.0, 3, false)?;
-        assert_eq!(n2.iter().map(|n| n.event).collect::<Vec<_>>(), ["oom"]);
-
-        let n3 = publish(60, 87.0, 3, true)?;
-        assert!(n3.iter().any(|n| n.event == "cpu"));
-        assert!(n3.iter().any(|n| n.event == "service" && n.title.contains("已恢复")));
-
-        // Inside deadband (77 >= 75) stays alerting; below deadband (74 < 75) recovers
-        assert!(publish(90, 77.0, 3, true)?.is_empty());
-        let n4 = publish(120, 74.0, 3, true)?;
-        assert_eq!(n4.iter().map(|n| n.event).collect::<Vec<_>>(), ["cpu_ok"]);
-
-        // Fleet digest
-        app.db.set("digest_schedule", "daily")?;
-        app.db.set("digest_hour", "8")?;
-        let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
-        assert!(d.message.contains("USD 12.00"));
-        Ok(())
-    }
-
-    #[test]
-    fn gauge_order_and_service_recovery_survive_suppressed_realerts() {
-        let (app, id) = fixture("fixture", &["notify_mem", "notify_disk"]);
-        let mut observe = samples(&app, id, START);
-        let mut sweep = |dt: i64, used: u64, ok: bool| {
-            observe(dt, json!({
-                "mem_used": used, "mem_total": 100, "disk_used": used, "disk_total": 100,
-                "disks": [{"fs": "ext4", "mount": "/data", "used": used, "total": 100}],
-                "services": [{"name": "db", "ok": ok}]
-            })).unwrap()
-        };
-        assert!(sweep(0, 80, true).is_empty());
-        assert!(sweep(30, 80, true).is_empty());
-        let high = sweep(60, 80, false);
-        assert_eq!(high.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem", "disk", "service"]);
-        assert_eq!(high[1].message, "分区 /data 已用 80.0%（阈值 80%）");
-        let low = sweep(90, 70, true);
-        assert_eq!(low.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem_ok", "disk_ok", "service"]);
-        assert_eq!(low[1].message, "当前 70.0%");
-        assert!(sweep(120, 70, false).is_empty());
-        assert!(sweep(390, 70, false).is_empty());
-        assert_eq!(sweep(420, 70, true)[0].message, "服务 db 已恢复正常");
-        assert_eq!(sweep(450, 70, false)[0].message, "服务 db 异常停止");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sweep_clock_counts_stalls_as_single_tick() {
-        let mut clk = SweepClock::default();
-        assert_eq!(clk.tick().await, 0);
-        assert_eq!(clk.tick().await, 30);
-        tokio::time::advance(Duration::from_secs(200)).await;
-        let resumed = tokio::time::Instant::now();
-        assert_eq!(clk.tick().await, 60);
-        assert_eq!(resumed.elapsed(), SWEEP_PERIOD);
+    @paused {
+        sweep_clock_counts_stalls_as_single_tick {
+            let mut clk = SweepClock::default();
+            assert_eq!(clk.tick().await, 0);
+            assert_eq!(clk.tick().await, 30);
+            tokio::time::advance(Duration::from_secs(200)).await;
+            let resumed = tokio::time::Instant::now();
+            assert_eq!(clk.tick().await, 60);
+            assert_eq!(resumed.elapsed(), SWEEP_PERIOD);
+        }
     }
 }

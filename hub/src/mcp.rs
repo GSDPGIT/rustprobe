@@ -223,7 +223,7 @@ const CATALOG: &[Tool] = &[
         input: Input::Empty,
         run: |hub, _| {
             hub.db
-                .latency_matrix(24, crate::db::ProbeScope::All, Utc::now().timestamp())
+                .latency_matrix(24, crate::db::ProbeScope::All, crate::unix_now())
                 .map_err(|_| "Ping matrix query failed".into())
         },
     },
@@ -384,218 +384,210 @@ fn figure(report: Option<&Report>, name: &str) -> Value {
     report.and_then(|report| report.figure(name)).cloned().map(Value::Number).unwrap_or(Value::Null)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        body::{to_bytes, Body},
-        http::{header, Request},
-        Router,
-    };
-    use tower::ServiceExt;
+scenarios! {
+    shared {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{header, Request},
+            Router,
+        };
+        use tower::ServiceExt;
 
-    const TOKEN: &str = "mcp-test-token";
+        const TOKEN: &str = "mcp-test-token";
 
-    fn app(enabled: bool) -> Shared {
-        let mut app = crate::App::isolated();
-        app.mcp = Config { enabled, token_hash: Some(Sha256::digest(TOKEN.as_bytes()).into()) };
-        std::sync::Arc::new(app)
-    }
-
-    fn router(state: Shared) -> Router {
-        Router::new().route("/mcp", axum::routing::post(handle)).with_state(state)
-    }
-
-    async fn exchange(service: Router, request: axum::http::request::Builder, data: String, status: StatusCode) -> Response {
-        let response = service.oneshot(request.body(Body::from(data)).expect("valid request")).await.unwrap();
-        assert_eq!(response.status(), status, "MCP transport");
-        response
-    }
-
-    fn post(mime: &str, token: Option<&str>) -> axum::http::request::Builder {
-        let builder = Request::builder().method("POST").uri("/mcp").header(header::CONTENT_TYPE, mime);
-        match token {
-            Some(value) => builder.header(header::AUTHORIZATION, format!("Bearer {value}")),
-            None => builder,
-        }
-    }
-
-    async fn send(state: Shared, value: Value, token: Option<&str>, status: StatusCode) -> Response {
-        exchange(router(state), post("application/json", token), value.to_string(), status).await
-    }
-
-    fn init() -> Value {
-        json!({"jsonrpc":"2.0", "id":1, "method":"initialize"})
-    }
-
-    async fn rpc(state: Shared, payload: Value) -> Value {
-        let response = send(state, payload, Some(TOKEN), StatusCode::OK).await;
-        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        serde_json::from_slice(&bytes).expect("JSON reply")
-    }
-
-    async fn call(state: Shared, id: u32, name: &str, arguments: Value) -> Value {
-        let params = json!({"name": name, "arguments": arguments});
-        rpc(state, json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params})).await
-    }
-
-    fn fleet() -> (Shared, i64) {
-        let state = app(true);
-        let id = state.db.seed_node("fixture-node", false, "private-node-token");
-        let patch = crate::db::NodePatch { country_pin: Some("JP".into()), ..Default::default() };
-        assert!(state.db.update_node(id, &patch).expect("fixture region"));
-        (state, id)
-    }
-
-    #[tokio::test]
-    async fn disabled_endpoint_is_not_found() {
-        send(app(false), init(), None, StatusCode::NOT_FOUND).await;
-        exchange(router(app(false)), post("text/plain", None), "not JSON".into(), StatusCode::NOT_FOUND).await;
-    }
-
-    #[test]
-    fn tool_rate_limit_bounds_a_minute_and_resets() {
-        let start = Instant::now();
-        let mut window = WindowBudget::default();
-        for _ in 0..MCP_REQUESTS_PER_MINUTE {
-            assert!(admit_request(&mut window, start));
-        }
-        assert!(!admit_request(&mut window, start));
-        assert!(admit_request(&mut window, start + Duration::from_secs(60)));
-    }
-
-    #[tokio::test]
-    async fn missing_or_invalid_bearer_token_is_unauthorized() {
-        for token in [None, Some("wrong-token")] {
-            send(app(true), init(), token, StatusCode::UNAUTHORIZED).await;
-        }
-        let mut missing = app(true);
-        std::sync::Arc::get_mut(&mut missing).unwrap().mcp.token_hash = None;
-        send(missing, init(), None, StatusCode::UNAUTHORIZED).await;
-    }
-
-    #[tokio::test]
-    async fn invalid_origin_and_protocol_headers_are_rejected() {
-        let mut same_origin = HeaderMap::new();
-        same_origin.insert(header::HOST, "rustprobe.example".parse().unwrap());
-        same_origin.insert(header::ORIGIN, "https://rustprobe.example".parse().unwrap());
-        assert!(valid_origin(&same_origin));
-
-        let service = router(app(true));
-        for (token, expected) in [(Some(TOKEN), StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
-            let request = post("application/json", token)
-                .header(header::HOST, "rustprobe.example")
-                .header(header::ORIGIN, "https://attacker.example");
-            exchange(service.clone(), request, init().to_string(), expected).await;
-        }
-        let version = post("application/json", Some(TOKEN)).header("mcp-protocol-version", "2099-01-01");
-        exchange(service, version, init().to_string(), StatusCode::BAD_REQUEST).await;
-    }
-
-    #[tokio::test]
-    async fn initialize_negotiates_a_supported_protocol_version() {
-        let mut request = init();
-        request["params"] = json!({"protocolVersion":"2025-06-18"});
-        let body = rpc(app(true), request).await;
-        assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(body["result"]["capabilities"]["tools"], json!({}));
-        assert_eq!(body["result"]["serverInfo"]["name"], "rustprobe-hub");
-    }
-
-    #[tokio::test]
-    async fn initialized_notification_has_no_json_rpc_response() {
-        let notify = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
-        let accepted = send(app(true), notify, Some(TOKEN), StatusCode::ACCEPTED).await;
-        assert!(to_bytes(accepted.into_body(), 1024).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn request_without_id_is_rejected() {
-        let missing = json!({"jsonrpc":"2.0", "method":"tools/list"});
-        send(app(true), missing, Some(TOKEN), StatusCode::BAD_REQUEST).await;
-    }
-
-    #[tokio::test]
-    async fn enabled_endpoint_rejects_non_json_and_malformed_payloads() {
-        let service = router(app(true));
-        for (mime, expected) in [
-            ("text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            ("application/json", StatusCode::BAD_REQUEST),
-        ] {
-            exchange(service.clone(), post(mime, Some(TOKEN)), "not JSON".into(), expected).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn tools_list_contains_only_the_five_read_only_tools() {
-        let body = rpc(app(true), json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"})).await;
-        let tools = body["result"]["tools"].as_array().unwrap();
-        let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(
-            names,
-            ["list_nodes", "get_node_detail", "get_ping_matrix", "get_unlock_status", "get_recent_alerts"]
-        );
-    }
-
-    #[tokio::test]
-    async fn tools_call_returns_node_data_without_credentials_or_addresses() {
-        let (state, id) = fleet();
-        let body = call(state, 3, "get_node_detail", json!({"node_id":id})).await;
-        assert_eq!(body["result"]["isError"], false);
-        assert_eq!(body["result"]["structuredContent"]["name"], "fixture-node");
-        assert_eq!(body["result"]["structuredContent"]["region"], "JP");
-        assert_eq!(body["result"]["structuredContent"].get("token"), None);
-        assert_eq!(body["result"]["structuredContent"].get("ip"), None);
-    }
-
-    #[tokio::test]
-    async fn tools_call_supports_fleet_ping_unlock_and_bounded_alert_queries() {
-        let (app, _) = fleet();
-        for title in ["mcp-first", "mcp-second"] {
-            app.db
-                .insert_alert_log(&crate::db::AlertLogInput {
-                    event: "offline",
-                    node_name: "fixture-node",
-                    channel_id: 1,
-                    channel_name: "test",
-                    channel_kind: "webhook",
-                    title,
-                    message: "test alert",
-                    status: "sent",
-                    http_code: 200,
-                    error_msg: "",
-                })
-                .unwrap();
+        fn app(enabled: bool) -> Shared {
+            let mut app = crate::App::isolated();
+            app.mcp = Config { enabled, token_hash: Some(Sha256::digest(TOKEN.as_bytes()).into()) };
+            std::sync::Arc::new(app)
         }
 
-        for (name, arguments) in [
-            ("list_nodes", json!({})),
-            ("get_ping_matrix", json!({})),
-            ("get_unlock_status", json!({})),
-            ("get_recent_alerts", json!({"limit": 1})),
-        ] {
-            let body = call(app.clone(), 7, name, arguments).await;
-            assert_eq!(body["result"]["isError"], false, "{name}");
-            match name {
-                "list_nodes" => assert_eq!(body["result"]["structuredContent"][0]["id"], 1),
-                "get_ping_matrix" => {
-                    assert_eq!(body["result"]["structuredContent"]["nodes"][0]["node_id"], 1)
-                }
-                "get_unlock_status" => {
-                    assert_eq!(body["result"]["structuredContent"][0]["name"], "fixture-node")
-                }
-                "get_recent_alerts" => {
-                    assert_eq!(body["result"]["structuredContent"].as_array().unwrap().len(), 1)
-                }
-                _ => unreachable!(),
+        fn router(state: Shared) -> Router {
+            Router::new().route("/mcp", axum::routing::post(handle)).with_state(state)
+        }
+
+        async fn exchange(service: Router, request: axum::http::request::Builder, data: String, status: StatusCode) -> Response {
+            let response = service.oneshot(request.body(Body::from(data)).expect("valid request")).await.unwrap();
+            assert_eq!(response.status(), status, "MCP transport");
+            response
+        }
+
+        fn post(mime: &str, token: Option<&str>) -> axum::http::request::Builder {
+            let builder = Request::builder().method("POST").uri("/mcp").header(header::CONTENT_TYPE, mime);
+            match token {
+                Some(value) => builder.header(header::AUTHORIZATION, format!("Bearer {value}")),
+                None => builder,
             }
         }
+
+        async fn send(state: Shared, value: Value, token: Option<&str>, status: StatusCode) -> Response {
+            exchange(router(state), post("application/json", token), value.to_string(), status).await
+        }
+
+        fn init() -> Value {
+            json!({"jsonrpc":"2.0", "id":1, "method":"initialize"})
+        }
+
+        async fn rpc(state: Shared, payload: Value) -> Value {
+            let response = send(state, payload, Some(TOKEN), StatusCode::OK).await;
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            serde_json::from_slice(&bytes).expect("JSON reply")
+        }
+
+        async fn call(state: Shared, id: u32, name: &str, arguments: Value) -> Value {
+            let params = json!({"name": name, "arguments": arguments});
+            rpc(state, json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":params})).await
+        }
+
+        fn fleet() -> (Shared, i64) {
+            let state = app(true);
+            let id = state.db.seed_node("fixture-node", false, "private-node-token");
+            let patch = crate::db::NodePatch { country_pin: Some("JP".into()), ..Default::default() };
+            assert!(state.db.update_node(id, &patch).expect("fixture region"));
+            (state, id)
+        }
     }
 
-    #[tokio::test]
-    async fn unknown_tool_returns_a_tool_error() {
-        let body = call(app(true), 4, "run_command", json!({})).await;
-        assert_eq!(body["error"]["code"], -32602);
-        assert!(body["error"]["message"].as_str().unwrap().contains("Unknown tool"));
+    @task {
+        disabled_endpoint_is_not_found {
+            send(app(false), init(), None, StatusCode::NOT_FOUND).await;
+            exchange(router(app(false)), post("text/plain", None), "not JSON".into(), StatusCode::NOT_FOUND).await;
+        }
+
+        missing_or_invalid_bearer_token_is_unauthorized {
+            for token in [None, Some("wrong-token")] {
+                send(app(true), init(), token, StatusCode::UNAUTHORIZED).await;
+            }
+            let mut missing = app(true);
+            std::sync::Arc::get_mut(&mut missing).unwrap().mcp.token_hash = None;
+            send(missing, init(), None, StatusCode::UNAUTHORIZED).await;
+        }
+
+        invalid_origin_and_protocol_headers_are_rejected {
+            let mut same_origin = HeaderMap::new();
+            same_origin.insert(header::HOST, "rustprobe.example".parse().unwrap());
+            same_origin.insert(header::ORIGIN, "https://rustprobe.example".parse().unwrap());
+            assert!(valid_origin(&same_origin));
+
+            let service = router(app(true));
+            for (token, expected) in [(Some(TOKEN), StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
+                let request = post("application/json", token)
+                    .header(header::HOST, "rustprobe.example")
+                    .header(header::ORIGIN, "https://attacker.example");
+                exchange(service.clone(), request, init().to_string(), expected).await;
+            }
+            let version = post("application/json", Some(TOKEN)).header("mcp-protocol-version", "2099-01-01");
+            exchange(service, version, init().to_string(), StatusCode::BAD_REQUEST).await;
+        }
+
+        initialize_negotiates_a_supported_protocol_version {
+            let mut request = init();
+            request["params"] = json!({"protocolVersion":"2025-06-18"});
+            let body = rpc(app(true), request).await;
+            assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+            assert_eq!(body["result"]["capabilities"]["tools"], json!({}));
+            assert_eq!(body["result"]["serverInfo"]["name"], "rustprobe-hub");
+        }
+
+        initialized_notification_has_no_json_rpc_response {
+            let notify = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+            let accepted = send(app(true), notify, Some(TOKEN), StatusCode::ACCEPTED).await;
+            assert!(to_bytes(accepted.into_body(), 1024).await.unwrap().is_empty());
+        }
+
+        request_without_id_is_rejected {
+            let missing = json!({"jsonrpc":"2.0", "method":"tools/list"});
+            send(app(true), missing, Some(TOKEN), StatusCode::BAD_REQUEST).await;
+        }
+
+        enabled_endpoint_rejects_non_json_and_malformed_payloads {
+            let service = router(app(true));
+            for (mime, expected) in [
+                ("text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                ("application/json", StatusCode::BAD_REQUEST),
+            ] {
+                exchange(service.clone(), post(mime, Some(TOKEN)), "not JSON".into(), expected).await;
+            }
+        }
+
+        tools_list_contains_only_the_five_read_only_tools {
+            let body = rpc(app(true), json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"})).await;
+            let tools = body["result"]["tools"].as_array().unwrap();
+            let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+            assert_eq!(
+                names,
+                ["list_nodes", "get_node_detail", "get_ping_matrix", "get_unlock_status", "get_recent_alerts"]
+            );
+        }
+
+        tools_call_returns_node_data_without_credentials_or_addresses {
+            let (state, id) = fleet();
+            let body = call(state, 3, "get_node_detail", json!({"node_id":id})).await;
+            assert_eq!(body["result"]["isError"], false);
+            assert_eq!(body["result"]["structuredContent"]["name"], "fixture-node");
+            assert_eq!(body["result"]["structuredContent"]["region"], "JP");
+            assert_eq!(body["result"]["structuredContent"].get("token"), None);
+            assert_eq!(body["result"]["structuredContent"].get("ip"), None);
+        }
+
+        tools_call_supports_fleet_ping_unlock_and_bounded_alert_queries {
+            let (app, _) = fleet();
+            for title in ["mcp-first", "mcp-second"] {
+                app.db
+                    .insert_alert_log(&crate::db::AlertLogInput {
+                        event: "offline",
+                        node_name: "fixture-node",
+                        channel_id: 1,
+                        channel_name: "test",
+                        channel_kind: "webhook",
+                        title,
+                        message: "test alert",
+                        status: "sent",
+                        http_code: 200,
+                        error_msg: "",
+                    })
+                    .unwrap();
+            }
+
+            for (name, arguments) in [
+                ("list_nodes", json!({})),
+                ("get_ping_matrix", json!({})),
+                ("get_unlock_status", json!({})),
+                ("get_recent_alerts", json!({"limit": 1})),
+            ] {
+                let body = call(app.clone(), 7, name, arguments).await;
+                assert_eq!(body["result"]["isError"], false, "{name}");
+                match name {
+                    "list_nodes" => assert_eq!(body["result"]["structuredContent"][0]["id"], 1),
+                    "get_ping_matrix" => {
+                        assert_eq!(body["result"]["structuredContent"]["nodes"][0]["node_id"], 1)
+                    }
+                    "get_unlock_status" => {
+                        assert_eq!(body["result"]["structuredContent"][0]["name"], "fixture-node")
+                    }
+                    "get_recent_alerts" => {
+                        assert_eq!(body["result"]["structuredContent"].as_array().unwrap().len(), 1)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        unknown_tool_returns_a_tool_error {
+            let body = call(app(true), 4, "run_command", json!({})).await;
+            assert_eq!(body["error"]["code"], -32602);
+            assert!(body["error"]["message"].as_str().unwrap().contains("Unknown tool"));
+        }
+    }
+
+    @check {
+        tool_rate_limit_bounds_a_minute_and_resets {
+            let start = Instant::now();
+            let mut window = WindowBudget::default();
+            for _ in 0..MCP_REQUESTS_PER_MINUTE {
+                assert!(admit_request(&mut window, start));
+            }
+            assert!(!admit_request(&mut window, start));
+            assert!(admit_request(&mut window, start + Duration::from_secs(60)));
+        }
     }
 }

@@ -10,7 +10,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Map;
 
-use crate::api::{answer, err, BodyResult, Shared};
+use crate::api::{bad, err, reply, BodyResult, Shared};
 use crate::auth::Admin;
 use crate::db::{defaults, editor_input, Db, GitOpsPushCheck, Node, NodePatch, PingTask, PushCheckInput, StatusPageRow};
 pub use crate::db::DomainWatchInput as GitOpsDomainWatch;
@@ -852,10 +852,14 @@ fn config_ids(tx: &rusqlite::Transaction<'_>, table: &str, key: &str) -> Result<
 
 // ---- HTTP Handlers ----
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub struct ExportQuery {
-    format: String,
+input_models! {
+    pub(crate) ExportQuery + Default {
+        format: String => (default),
+    }
+    pub(crate) ImportGitOpsBody {
+        format: String => (default),
+        content: String,
+    }
 }
 
 impl ExportQuery {
@@ -871,267 +875,238 @@ impl ExportQuery {
     }
 }
 
-pub async fn export_gitops(Admin(app): Admin, Query(query): Query<ExportQuery>) -> Response {
-    let export = app.db_task(move |db| query.render(db)).await;
-    let (mime, file, body) = match export {
-        Ok(ready) => ready,
-        Err(error) => return err(error),
-    };
+pub async fn export_gitops(Admin(app): Admin, Query(query): Query<ExportQuery>) -> ApiResult {
+    let (mime, file, body) = app.db_task(move |db| query.render(db)).await.map_err(err)?;
     let disposition = format!("attachment; filename=\"{file}\"");
     let headers = [(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, disposition.as_str())];
-    (headers, body).into_response()
+    Ok((headers, body).into_response())
 }
 
-#[derive(Deserialize)]
-pub struct ImportGitOpsBody {
-    #[serde(default)]
-    pub format: String,
-    pub content: String,
+pub async fn import_gitops(Admin(app): Admin, body: BodyResult<ImportGitOpsBody>) -> ApiResult<Json<Value>> {
+    let input = reply::validated(body, |request| {
+        (request.content.len() <= 512 * 1024)
+            .then_some(request)
+            .ok_or_else(|| bad("GitOps 配置文件体积超过 512 KiB 上限"))
+    })?;
+    let cfg = parse_yaml_or_json(&input.format, &input.content).map_err(|e| bad(&e.to_string()))?;
+    apply_gitops_config(&app, cfg)
+        .map(|applied| Json(json!({ "ok": true, "applied": applied })))
+        .map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
+            Some(_) => err(e),
+            None => bad(&e.to_string()),
+        })
 }
 
-pub async fn import_gitops(
-    Admin(app): Admin,
-    body: BodyResult<ImportGitOpsBody>,
-) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
-    if b.content.len() > 512 * 1024 {
-        return answer(StatusCode::BAD_REQUEST, "GitOps 配置文件体积超过 512 KiB 上限");
-    }
-    let cfg = match parse_yaml_or_json(&b.format, &b.content) {
-        Ok(c) => c,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    match apply_gitops_config(&app, cfg) {
-        Ok(applied) => Json(serde_json::json!({ "ok": true, "applied": applied })).into_response(),
-        Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => err(e),
-        Err(e) => answer(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config_fixture() -> Shared {
-        std::sync::Arc::new(crate::App::for_test(Db::memory()))
+scenarios! {
+    shared {
+        fn config_fixture() -> Shared {
+            std::sync::Arc::new(crate::App::for_test(Db::memory()))
+        }
     }
 
-    #[test]
-    fn legacy_heartbeat_exports_round_trip_without_duplicate_sections() -> Result<()> {
-        let input = r#"{"push_jobs":[{"name":"daily","interval_secs":600,"grace_secs":60}]}"#;
-        let cfg = parse_yaml_or_json("json", input)?;
-        assert_eq!(cfg.push_checks[0].name, "daily");
-        let yaml = to_yaml_string(&cfg)?;
-        assert!(yaml.contains("push_checks:") && !yaml.contains("push_jobs:"));
-        assert_eq!(parse_yaml_or_json("yaml", &yaml)?.push_checks[0].interval_secs, 600);
-        assert!(parse_yaml_or_json("json", r#"{"push_jobs":[],"push_checks":[]}"#).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn failed_import_leaves_existing_privacy_and_nodes_intact() -> Result<()> {
-        let app = config_fixture();
-        let existing = app.db.seed_node("private", false, "token");
-        let cfg: GitOpsConfig = serde_json::from_value(serde_json::json!({
-            "nodes": [{"name":"private"}, {"name":"second"}],
-            "domain_watches": [{"name":"invalid", "domain":"localhost"}]
-        }))?;
-        assert!(apply_gitops_config(&app, cfg).is_err());
-        assert_eq!(app.db.nodes()?.len(), 1);
-        assert!(!app.db.node(existing)?.expect("existing node").public);
-        let cfg: GitOpsConfig =
-            serde_json::from_value(serde_json::json!({ "nodes": [{"name":"private"}, {"name":"second"}] }))?;
-        apply_gitops_config(&app, cfg)?;
-        assert!(app.db.nodes()?.iter().all(|node| !node.public));
-        Ok(())
-    }
-
-    #[test]
-    fn pure_rust_yaml_round_trips_declarative_gitops_config() -> Result<()> {
-        let mut sample_theme = Map::new();
-        sample_theme.insert("layout".into(), Value::String("s317".into()));
-        sample_theme.insert("wallpaper_blur".into(), Value::Number(12.into()));
-        sample_theme.insert("show_billing".into(), Value::Bool(true));
-        sample_theme.insert("custom_css".into(), Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into()));
-        let sample = GitOpsConfig {
-            version: "5.0".into(),
-            theme_config: Some(sample_theme),
-            nodes: vec![GitOpsNode {
-                name: "HK-Edge-01".into(),
-                group: "APAC: Prime".into(),
-                public: Some(true),
-                price: 9.9,
-                currency: "USD".into(),
-                billing_cycle: "monthly".into(),
-                expires_at: Some("2027-06-01".into()),
-                public_remark: "CN2 GIA #1".into(),
-                traffic_limit: 1_099_511_627_776,
-                traffic_base: 1024,
-                traffic_mode: "sum".into(),
-                traffic_reset_day: 1,
-                notify: defaults::enabled(),
-                watch_targets: "systemd:nginx,port:443".into(),
-                probe_extra: 15,
-            }],
-            ping_tasks: vec![GitOpsPingTask::export(
-                PingTask {
-                    auto_join: defaults::enabled(),
-                    chain: "HK -> CF".into(),
-                    card_pin: true,
-                    ..PingTask::fixture(1, "Cloudflare Anycast", "1.1.1.1:443", "tcp", 60)
-                },
-                |ids| {
-                    assert_eq!(ids, [1]);
-                    vec!["HK-Edge-01".into()]
-                },
-            )],
-            domain_watches: vec![GitOpsDomainWatch {
-                name: "Main Domain".into(),
-                domain: "status.example.com".into(),
-                port: 443,
-                expect_dns: "93.184.216.34".into(),
-                interval_secs: 3600,
-                alert_days: 14,
-            }],
-            push_checks: vec![GitOpsPushCheck {
-                name: "Nightly Restic".into(),
-                group_name: "Backup".into(),
-                interval_secs: 86400,
-                grace_secs: 600,
-                ..GitOpsPushCheck::default()
-            }],
-            status_pages: vec![GitOpsStatusPage {
-                slug: "apac-core".into(),
-                title: "APAC Core Status".into(),
-                subtitle: "24/7 Edge SLA".into(),
-                logo_url: String::new(),
-                groups: "APAC: Prime".into(),
-                nodes: vec!["HK-Edge-01".into()],
-                show_hardware: false,
-                show_matrix: true,
-                custom_domain: "status.example.com".into(),
-            }],
-        };
-
-        let probe = &sample.ping_tasks[0];
-        assert_eq!((probe.expect_code, probe.expect_keyword.as_str()), (0, ""));
-        let job = &sample.push_checks[0];
-        assert!(job.notify && !job.public && job.node_name.is_empty() && job.chain.is_empty());
-        assert_eq!(job.alert_after, 3);
-        let yaml = to_yaml_string(&sample)?;
-        let decoded = parse_yaml_or_json("yaml", &yaml)?;
-        assert_eq!(decoded.nodes.len(), 1);
-        assert_eq!(decoded.nodes[0].name, "HK-Edge-01");
-        assert_eq!(decoded.nodes[0].group, "APAC: Prime");
-        assert_eq!(decoded.nodes[0].public_remark, "CN2 GIA #1");
-        assert_eq!(decoded.nodes[0].probe_extra, 15);
-        assert_eq!(decoded.ping_tasks[0].nodes, vec!["HK-Edge-01".to_owned()]);
-        assert_eq!(decoded.domain_watches[0].domain, "status.example.com");
-        assert_eq!(decoded.push_checks[0].interval_secs, 86400);
-        assert_eq!(decoded.status_pages[0].custom_domain, "status.example.com");
-        let tc = decoded.theme_config.expect("theme_config should round-trip in YAML");
-        assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
-        assert_eq!(tc.get("show_billing"), Some(&Value::Bool(true)));
-        assert_eq!(
-            tc.get("custom_css"),
-            Some(&Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into()))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn gitops_theme_config_sanitizes_secrets_and_rejects_xss() -> Result<()> {
-        let app = config_fixture();
-
-        // Unknown / secret keys are stripped on export & import
-        app.db
-            .set(
-                "theme_config:default",
-                r#"{"layout":"s317","card_opacity":0.88,"api_token":"leaked","password":"secret"}"#,
-            )?;
-        let exported = build_export_config(&app.db)?;
-        let tc = exported.theme_config.expect("sanitized theme_config present");
-        assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
-        assert!(tc.get("api_token").is_none());
-        assert!(tc.get("password").is_none());
-
-        // Reject dangerous wallpaper URLs & unsafe custom_css rules
-        for bad in [
-            serde_json::json!({ "theme_config": { "wallpaper_url": "javascript:alert(1)" } }),
-            serde_json::json!({ "theme_config": { "wallpaper_url": "https://good.example@evil.example/bg.jpg" } }),
-            serde_json::json!({ "theme_config": { "wallpaper_url": "//evil.example.com/bg.jpg" } }),
-            serde_json::json!({ "theme_config": { "custom_css": "</style><script>alert(1)</script>" } }),
-            serde_json::json!({ "theme_config": { "custom_css": "@import url('https://evil.example/x.css');" } }),
-        ] {
-            let cfg: GitOpsConfig = serde_json::from_value(bad)?;
-            assert!(apply_gitops_config(&app, cfg).is_err());
+    @check {
+        legacy_heartbeat_exports_round_trip_without_duplicate_sections {
+            let input = r#"{"push_jobs":[{"name":"daily","interval_secs":600,"grace_secs":60}]}"#;
+            let cfg = parse_yaml_or_json("json", input)?;
+            assert_eq!(cfg.push_checks[0].name, "daily");
+            let yaml = to_yaml_string(&cfg)?;
+            assert!(yaml.contains("push_checks:") && !yaml.contains("push_jobs:"));
+            assert_eq!(parse_yaml_or_json("yaml", &yaml)?.push_checks[0].interval_secs, 600);
+            assert!(parse_yaml_or_json("json", r#"{"push_jobs":[],"push_checks":[]}"#).is_err());
         }
 
-        // Valid theme_config applies cleanly and strips non-allowlisted keys
-        let valid_cfg: GitOpsConfig = serde_json::from_value(serde_json::json!({
-            "theme_config": {
-                "layout": "s309",
-                "wallpaper_url": "https://cdn.example.com/bg.webp",
-                "secret_token": "must-drop"
-            }
-        }))?;
-        let res = apply_gitops_config(&app, valid_cfg)?;
-        assert_eq!(res.get("theme_config"), Some(&Value::Number(1.into())));
-        let stored: Map<String, Value> =
-            serde_json::from_str(&app.db.get("theme_config:default").expect("saved theme settings"))?;
-        assert_eq!(stored.get("layout"), Some(&Value::String("s309".into())));
-        assert!(stored.get("secret_token").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn gitops_rejects_dangerous_logo_url_bad_price_and_invalid_domain_watch() -> Result<()> {
-        let app = config_fixture();
-
-        for bad_logo in [
-            "javascript:alert(1)",
-            "data:image/svg+xml;base64,PHN2Zz4=",
-            "//evil.example.com/logo.png",
-            "https://example.com/bad\nlogo.png",
-        ] {
-            let cfg = GitOpsConfig {
-                status_pages: vec![GitOpsStatusPage {
-                    slug: "bad-logo".into(),
-                    title: "Bad Logo".into(),
-                    logo_url: bad_logo.into(),
-                    show_matrix: true,
-                    ..GitOpsStatusPage::default()
+        pure_rust_yaml_round_trips_declarative_gitops_config {
+            let mut sample_theme = Map::new();
+            sample_theme.insert("layout".into(), Value::String("s317".into()));
+            sample_theme.insert("wallpaper_blur".into(), Value::Number(12.into()));
+            sample_theme.insert("show_billing".into(), Value::Bool(true));
+            sample_theme.insert("custom_css".into(), Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into()));
+            let sample = GitOpsConfig {
+                version: "5.0".into(),
+                theme_config: Some(sample_theme),
+                nodes: vec![GitOpsNode {
+                    name: "HK-Edge-01".into(),
+                    group: "APAC: Prime".into(),
+                    public: Some(true),
+                    price: 9.9,
+                    currency: "USD".into(),
+                    billing_cycle: "monthly".into(),
+                    expires_at: Some("2027-06-01".into()),
+                    public_remark: "CN2 GIA #1".into(),
+                    traffic_limit: 1_099_511_627_776,
+                    traffic_base: 1024,
+                    traffic_mode: "sum".into(),
+                    traffic_reset_day: 1,
+                    notify: defaults::enabled(),
+                    watch_targets: "systemd:nginx,port:443".into(),
+                    probe_extra: 15,
                 }],
-                ..Default::default()
+                ping_tasks: vec![GitOpsPingTask::export(
+                    PingTask {
+                        auto_join: defaults::enabled(),
+                        chain: "HK -> CF".into(),
+                        card_pin: true,
+                        ..PingTask::fixture(1, "Cloudflare Anycast", "1.1.1.1:443", "tcp", 60)
+                    },
+                    |ids| {
+                        assert_eq!(ids, [1]);
+                        vec!["HK-Edge-01".into()]
+                    },
+                )],
+                domain_watches: vec![GitOpsDomainWatch {
+                    name: "Main Domain".into(),
+                    domain: "status.example.com".into(),
+                    port: 443,
+                    expect_dns: "93.184.216.34".into(),
+                    interval_secs: 3600,
+                    alert_days: 14,
+                }],
+                push_checks: vec![GitOpsPushCheck {
+                    name: "Nightly Restic".into(),
+                    group_name: "Backup".into(),
+                    interval_secs: 86400,
+                    grace_secs: 600,
+                    ..GitOpsPushCheck::default()
+                }],
+                status_pages: vec![GitOpsStatusPage {
+                    slug: "apac-core".into(),
+                    title: "APAC Core Status".into(),
+                    subtitle: "24/7 Edge SLA".into(),
+                    logo_url: String::new(),
+                    groups: "APAC: Prime".into(),
+                    nodes: vec!["HK-Edge-01".into()],
+                    show_hardware: false,
+                    show_matrix: true,
+                    custom_domain: "status.example.com".into(),
+                }],
             };
-            assert!(apply_gitops_config(&app, cfg).is_err(), "logo_url should be rejected: {bad_logo}");
+
+            let probe = &sample.ping_tasks[0];
+            assert_eq!((probe.expect_code, probe.expect_keyword.as_str()), (0, ""));
+            let job = &sample.push_checks[0];
+            assert!(job.notify && !job.public && job.node_name.is_empty() && job.chain.is_empty());
+            assert_eq!(job.alert_after, 3);
+            let yaml = to_yaml_string(&sample)?;
+            let decoded = parse_yaml_or_json("yaml", &yaml)?;
+            assert_eq!(decoded.nodes.len(), 1);
+            assert_eq!(decoded.nodes[0].name, "HK-Edge-01");
+            assert_eq!(decoded.nodes[0].group, "APAC: Prime");
+            assert_eq!(decoded.nodes[0].public_remark, "CN2 GIA #1");
+            assert_eq!(decoded.nodes[0].probe_extra, 15);
+            assert_eq!(decoded.ping_tasks[0].nodes, vec!["HK-Edge-01".to_owned()]);
+            assert_eq!(decoded.domain_watches[0].domain, "status.example.com");
+            assert_eq!(decoded.push_checks[0].interval_secs, 86400);
+            assert_eq!(decoded.status_pages[0].custom_domain, "status.example.com");
+            let tc = decoded.theme_config.expect("theme_config should round-trip in YAML");
+            assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
+            assert_eq!(tc.get("show_billing"), Some(&Value::Bool(true)));
+            assert_eq!(
+                tc.get("custom_css"),
+                Some(&Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into()))
+            );
         }
 
-        for bad_price in [f64::NAN, f64::INFINITY, -1.0] {
-            let mut cfg: GitOpsConfig =
-                serde_json::from_value(serde_json::json!({ "nodes": [{"name": "n1"}] }))?;
-            cfg.nodes[0].price = bad_price;
-            assert!(apply_gitops_config(&app, cfg).is_err(), "price should be rejected: {bad_price}");
+        yaml_parser_rejects_deeply_nested_inline_arrays {
+            let nested = format!("nodes: {}{}", "[".repeat(48), "]".repeat(48));
+            assert!(parse_yaml_or_json("yaml", &nested).is_err());
         }
-
-        let empty_watch_name: GitOpsConfig = serde_json::from_value(serde_json::json!({
-            "domain_watches": [{"name": "   ", "domain": "example.com"}]
-        }))?;
-        assert!(apply_gitops_config(&app, empty_watch_name).is_err());
-
-        let private_expect_dns: GitOpsConfig = serde_json::from_value(serde_json::json!({
-            "domain_watches": [{"name": "Main", "domain": "example.com", "expect_dns": "127.0.0.1"}]
-        }))?;
-        assert!(apply_gitops_config(&app, private_expect_dns).is_err());
-        Ok(())
     }
 
-    #[test]
-    fn yaml_parser_rejects_deeply_nested_inline_arrays() {
-        let nested = format!("nodes: {}{}", "[".repeat(48), "]".repeat(48));
-        assert!(parse_yaml_or_json("yaml", &nested).is_err());
+    @check(app = config_fixture()) {
+        failed_import_leaves_existing_privacy_and_nodes_intact {
+            let existing = app.db.seed_node("private", false, "token");
+            let cfg: GitOpsConfig = serde_json::from_value(serde_json::json!({
+                "nodes": [{"name":"private"}, {"name":"second"}],
+                "domain_watches": [{"name":"invalid", "domain":"localhost"}]
+            }))?;
+            assert!(apply_gitops_config(&app, cfg).is_err());
+            assert_eq!(app.db.nodes()?.len(), 1);
+            assert!(!app.db.node(existing)?.expect("existing node").public);
+            let cfg: GitOpsConfig =
+                serde_json::from_value(serde_json::json!({ "nodes": [{"name":"private"}, {"name":"second"}] }))?;
+            apply_gitops_config(&app, cfg)?;
+            assert!(app.db.nodes()?.iter().all(|node| !node.public));
+        }
+
+        gitops_theme_config_sanitizes_secrets_and_rejects_xss {
+
+            // Unknown / secret keys are stripped on export & import
+            app.db
+                .set(
+                    "theme_config:default",
+                    r#"{"layout":"s317","card_opacity":0.88,"api_token":"leaked","password":"secret"}"#,
+                )?;
+            let exported = build_export_config(&app.db)?;
+            let tc = exported.theme_config.expect("sanitized theme_config present");
+            assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
+            assert!(tc.get("api_token").is_none());
+            assert!(tc.get("password").is_none());
+
+            // Reject dangerous wallpaper URLs & unsafe custom_css rules
+            for bad in [
+                serde_json::json!({ "theme_config": { "wallpaper_url": "javascript:alert(1)" } }),
+                serde_json::json!({ "theme_config": { "wallpaper_url": "https://good.example@evil.example/bg.jpg" } }),
+                serde_json::json!({ "theme_config": { "wallpaper_url": "//evil.example.com/bg.jpg" } }),
+                serde_json::json!({ "theme_config": { "custom_css": "</style><script>alert(1)</script>" } }),
+                serde_json::json!({ "theme_config": { "custom_css": "@import url('https://evil.example/x.css');" } }),
+            ] {
+                let cfg: GitOpsConfig = serde_json::from_value(bad)?;
+                assert!(apply_gitops_config(&app, cfg).is_err());
+            }
+
+            // Valid theme_config applies cleanly and strips non-allowlisted keys
+            let valid_cfg: GitOpsConfig = serde_json::from_value(serde_json::json!({
+                "theme_config": {
+                    "layout": "s309",
+                    "wallpaper_url": "https://cdn.example.com/bg.webp",
+                    "secret_token": "must-drop"
+                }
+            }))?;
+            let res = apply_gitops_config(&app, valid_cfg)?;
+            assert_eq!(res.get("theme_config"), Some(&Value::Number(1.into())));
+            let stored: Map<String, Value> =
+                serde_json::from_str(&app.db.get("theme_config:default").expect("saved theme settings"))?;
+            assert_eq!(stored.get("layout"), Some(&Value::String("s309".into())));
+            assert!(stored.get("secret_token").is_none());
+        }
+
+        gitops_rejects_dangerous_logo_url_bad_price_and_invalid_domain_watch {
+
+            for bad_logo in [
+                "javascript:alert(1)",
+                "data:image/svg+xml;base64,PHN2Zz4=",
+                "//evil.example.com/logo.png",
+                "https://example.com/bad\nlogo.png",
+            ] {
+                let cfg = GitOpsConfig {
+                    status_pages: vec![GitOpsStatusPage {
+                        slug: "bad-logo".into(),
+                        title: "Bad Logo".into(),
+                        logo_url: bad_logo.into(),
+                        show_matrix: true,
+                        ..GitOpsStatusPage::default()
+                    }],
+                    ..Default::default()
+                };
+                assert!(apply_gitops_config(&app, cfg).is_err(), "logo_url should be rejected: {bad_logo}");
+            }
+
+            for bad_price in [f64::NAN, f64::INFINITY, -1.0] {
+                let mut cfg: GitOpsConfig =
+                    serde_json::from_value(serde_json::json!({ "nodes": [{"name": "n1"}] }))?;
+                cfg.nodes[0].price = bad_price;
+                assert!(apply_gitops_config(&app, cfg).is_err(), "price should be rejected: {bad_price}");
+            }
+
+            let empty_watch_name: GitOpsConfig = serde_json::from_value(serde_json::json!({
+                "domain_watches": [{"name": "   ", "domain": "example.com"}]
+            }))?;
+            assert!(apply_gitops_config(&app, empty_watch_name).is_err());
+
+            let private_expect_dns: GitOpsConfig = serde_json::from_value(serde_json::json!({
+                "domain_watches": [{"name": "Main", "domain": "example.com", "expect_dns": "127.0.0.1"}]
+            }))?;
+            assert!(apply_gitops_config(&app, private_expect_dns).is_err());
+        }
     }
 }

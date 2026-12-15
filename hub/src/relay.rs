@@ -297,82 +297,83 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
     (headers, body).into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+scenarios! {
+    shared {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    use super::*;
-    use crate::db::Db;
-
-    #[test]
-    fn ed25519_arch_and_manifest_verification_reject_tampering() {
-        let random = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).expect("test signing key");
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pubk = kp.public_key().as_ref();
-
-        let mut elf = vec![0_u8; 64];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[18] = 62;
-        let sig = kp.sign(&elf);
-
-        assert!(verify_ed25519(pubk, &elf, sig.as_ref()));
-        assert!(matches_arch_header(&elf, "x86_64"));
-        assert!(!matches_arch_header(&elf, "aarch64"));
-
-        let asset = asset_for_arch("x86_64").unwrap();
-        let digest = hex::encode(Sha256::digest(&elf));
-        let manifest = format!("v5.9.0\n{digest}  {asset}\n");
-        let msig = kp.sign(manifest.as_bytes());
-        assert!(verify_manifest(pubk, &elf, manifest.as_bytes(), msig.as_ref(), asset));
-        assert!(!verify_manifest(pubk, &elf, manifest.as_bytes(), msig.as_ref(), "other-bin"));
+        use crate::db::Db;
     }
 
-    #[test]
-    fn proxy_and_redirect_policy_enforce_public_https() {
-        let app = App::for_test(Db::memory());
-        let asset = asset_for_arch("x86_64").unwrap();
-        let direct = latest_asset_url(&app, asset);
-        assert!(direct.starts_with("https://github.com/GSDPGIT/rustprobe/releases/"));
+    @check {
+        ed25519_arch_and_manifest_verification_reject_tampering {
+            let random = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).expect("test signing key");
+            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pubk = kp.public_key().as_ref();
 
-        app.db.set("github_proxy", "https://ghfast.top/").unwrap();
-        assert_eq!(latest_asset_url(&app, asset), format!("https://ghfast.top/{direct}"));
+            let mut elf = vec![0_u8; 64];
+            elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            elf[18] = 62;
+            let sig = kp.sign(&elf);
 
-        app.db.set("github_proxy", "https://127.0.0.1/").unwrap();
-        assert_eq!(latest_asset_url(&app, asset), direct);
+            assert!(verify_ed25519(pubk, &elf, sig.as_ref()));
+            assert!(matches_arch_header(&elf, "x86_64"));
+            assert!(!matches_arch_header(&elf, "aarch64"));
 
-        let source = reqwest::Url::parse("https://github.com/a/b").unwrap();
-        for (destination, hops, permitted) in [
-            ("https://1.1.1.1/x", 1, true),
-            ("http://1.1.1.1/x", 1, false),
-            ("https://127.0.0.1/x", 1, false),
-            ("https://169.254.169.254/x", 1, false),
-            ("https://1.1.1.1/x", 10, false),
-        ] {
-            let target = reqwest::Url::parse(destination).unwrap();
-            let allowed = egress::allow_redirect(&source, &target, hops).is_ok();
-            assert_eq!(allowed, permitted, "{destination} after {hops} hops");
+            let asset = asset_for_arch("x86_64").unwrap();
+            let digest = hex::encode(Sha256::digest(&elf));
+            let manifest = format!("v5.9.0\n{digest}  {asset}\n");
+            let msig = kp.sign(manifest.as_bytes());
+            assert!(verify_manifest(pubk, &elf, manifest.as_bytes(), msig.as_ref(), asset));
+            assert!(!verify_manifest(pubk, &elf, manifest.as_bytes(), msig.as_ref(), "other-bin"));
+        }
+
+        proxy_and_redirect_policy_enforce_public_https {
+            let app = App::for_test(Db::memory());
+            let asset = asset_for_arch("x86_64").unwrap();
+            let direct = latest_asset_url(&app, asset);
+            assert!(direct.starts_with("https://github.com/GSDPGIT/rustprobe/releases/"));
+
+            app.db.set("github_proxy", "https://ghfast.top/").unwrap();
+            assert_eq!(latest_asset_url(&app, asset), format!("https://ghfast.top/{direct}"));
+
+            app.db.set("github_proxy", "https://127.0.0.1/").unwrap();
+            assert_eq!(latest_asset_url(&app, asset), direct);
+
+            let source = reqwest::Url::parse("https://github.com/a/b").unwrap();
+            for (destination, hops, permitted) in [
+                ("https://1.1.1.1/x", 1, true),
+                ("http://1.1.1.1/x", 1, false),
+                ("https://127.0.0.1/x", 1, false),
+                ("https://169.254.169.254/x", 1, false),
+                ("https://1.1.1.1/x", 10, false),
+            ] {
+                let target = reqwest::Url::parse(destination).unwrap();
+                let allowed = egress::allow_redirect(&source, &target, hops).is_ok();
+                assert_eq!(allowed, permitted, "{destination} after {hops} hops");
+            }
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn metered_permit_releases_on_drop_and_deadline() {
-        use tokio::task::yield_now;
-        let reserve = || RELAY_SEMAPHORE.try_acquire().unwrap();
-        let held: Vec<_> = (1..RELAY_CONCURRENCY).map(|_| reserve()).collect();
-        let response = || Delivery::hold(Bytes::new(), reserve());
-        let stream = response();
-        yield_now().await;
-        assert!(RELAY_SEMAPHORE.try_acquire().is_err());
-        drop(stream);
-        yield_now().await;
-        drop(reserve());
+    @paused {
+        metered_permit_releases_on_drop_and_deadline {
+            use tokio::task::yield_now;
+            let reserve = || RELAY_SEMAPHORE.try_acquire().unwrap();
+            let held: Vec<_> = (1..RELAY_CONCURRENCY).map(|_| reserve()).collect();
+            let response = || Delivery::hold(Bytes::new(), reserve());
+            let stream = response();
+            yield_now().await;
+            assert!(RELAY_SEMAPHORE.try_acquire().is_err());
+            drop(stream);
+            yield_now().await;
+            drop(reserve());
 
-        let stalled = response();
-        yield_now().await;
-        time::advance(RELAY_TRANSFER_CAP + Duration::from_secs(1)).await;
-        yield_now().await;
-        assert!(RELAY_SEMAPHORE.try_acquire().is_ok());
-        drop((stalled, held));
+            let stalled = response();
+            yield_now().await;
+            time::advance(RELAY_TRANSFER_CAP + Duration::from_secs(1)).await;
+            yield_now().await;
+            assert!(RELAY_SEMAPHORE.try_acquire().is_ok());
+            drop((stalled, held));
+        }
     }
 }

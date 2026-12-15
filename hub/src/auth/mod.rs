@@ -1,6 +1,43 @@
 //! Authentication subsystem: sessions, Argon2 login & throttling, GitHub/OIDC SSO,
 //! TOTP 2FA, WebAuthn Passkeys, and RBAC sub-account management.
 
+fn viewer_default() -> String {
+    "viewer".to_owned()
+}
+
+input_models! {
+    pub(crate) LoginBody {
+        username: Option<String>,
+        password: String,
+        totp_code: Option<String>,
+    }
+    pub(crate) PasskeyRegisterFinishBody {
+        name: String => (default),
+        credential_id: String,
+        client_data_json: String,
+        attestation_object: Option<String>,
+        public_key: Option<String> => (default, alias = "public_key_spki"),
+        public_key_alg: Option<i64> => (default, alias = "alg"),
+        authenticator_data: Option<String>,
+    }
+    pub(crate) PasskeyLoginFinishBody {
+        credential_id: String,
+        authenticator_data: String,
+        client_data_json: String,
+        signature: String,
+    }
+    pub(crate) PanelUserBody {
+        username: String,
+        password: String => (default),
+        role: String => (default = "viewer_default"),
+        allowed_groups: String => (default),
+    }
+    pub(crate) TotpEnableBody {
+        secret: String,
+        code: String,
+    }
+}
+
 mod oauth;
 mod passkey;
 mod session;
@@ -64,7 +101,7 @@ mod flow {
 #[cfg(test)]
 mod fixture {
     use crate::api::endpoint::*;
-    use super::session::{login, LoginBody};
+    use super::{session::login, LoginBody};
 
     pub fn peer(app: &Shared, headers: HeaderMap) -> PeerRequest {
         (State(app.clone()), ConnectInfo("198.51.100.7:40000".parse().unwrap()), headers)

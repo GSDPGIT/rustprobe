@@ -1,6 +1,7 @@
 //! Password hashing, session cookies, per-IP/64 throttling, proxy IP attestation,
 //! and local/sub-account login & logout handlers.
 
+use super::LoginBody;
 use super::flow::{Digest, Result, Semaphore, Sha256};
 use crate::api::endpoint::*;
 use std::{
@@ -172,18 +173,7 @@ pub(super) fn format_cookie(name: &str, value: &str, max_age: i64, secure: bool)
     format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; {flags}")
 }
 
-pub(super) fn percent_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
+pub(super) use crate::egress::percent_encode;
 
 pub(super) fn failure_cookie(reason: &str, secure: bool) -> String {
     let flags = cookie_flags(60, secure);
@@ -225,7 +215,7 @@ pub(super) fn issue_cookie<T>(
     app: &App, headers: &HeaderMap, store: impl FnOnce(&str, i64) -> Result<T>,
 ) -> Result<(T, String)> {
     let token = random_token();
-    let saved = store(&sha256(&token), Utc::now().timestamp() + SESSION_TTL)?;
+    let saved = store(&sha256(&token), crate::unix_now() + SESSION_TTL)?;
     let cookie = format_cookie(COOKIE, &token, SESSION_TTL, app.secure_cookies(headers));
     Ok((saved, cookie))
 }
@@ -263,13 +253,6 @@ pub(super) fn issue_sso_session(
     })?;
     require!(accepted, "身份提供方配置已变化，请重新登录");
     Ok(cookie)
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LoginBody {
-    pub(super) username: Option<String>,
-    pub(super) password: String,
-    pub(super) totp_code: Option<String>,
 }
 
 pub(super) struct SignIn<'a> {
@@ -344,7 +327,7 @@ pub async fn login(
         let step = decode_base32(&secret_b32).and_then(|secret| {
             let _lock = crate::db::lock(&app.login.totp_step_lock);
             let previous = app.db.get(TOTP_LAST_STEP).and_then(|s| s.parse().ok());
-            let current = verify_totp_step(&secret, code, Utc::now().timestamp(), previous)?;
+            let current = verify_totp_step(&secret, code, crate::unix_now(), previous)?;
             Some(app.db.set(TOTP_LAST_STEP, &current.to_string()))
         });
         match step.map_or_else(|| consume_recovery_code(&app, code), |written| written.map(|_| true)) {
@@ -402,7 +385,7 @@ async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Resp
         Err(err) => return fail(err),
     };
     attempt.verified();
-    let _ = app.db.touch_panel_user_login(user.id, Utc::now().timestamp());
+    let _ = app.db.touch_panel_user_login(user.id, crate::unix_now());
     let profile = json!({"ok": true, "role": meta.role, "username": meta.username});
     attempt.complete(&format!("子账号 ({})", meta.username), cookie, profile)
 }
@@ -535,93 +518,94 @@ pub(super) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sign_proxy(domain: &str, secret: &str, ip: IpAddr) -> String {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        hex::encode(hmac::sign(&key, format!("{domain}:{}", ip.to_canonical()).as_bytes()).as_ref())
+scenarios! {
+    shared {
+        fn sign_proxy(domain: &str, secret: &str, ip: IpAddr) -> String {
+            let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+            hex::encode(hmac::sign(&key, format!("{domain}:{}", ip.to_canonical()).as_bytes()).as_ref())
+        }
     }
 
-    #[test]
-    fn password_throttle_cookie_and_proxy_attestation() {
-        let h = hash_password("alpha-secret").unwrap();
-        assert!(check_password("alpha-secret", &h));
-        assert!(!check_password("wrong", &h));
-        assert!(!check_password("x", "invalid-hash"));
-        assert_ne!(hash_password("dup").unwrap(), hash_password("dup").unwrap());
+    @check {
+        password_throttle_cookie_and_proxy_attestation {
+            let h = hash_password("alpha-secret").unwrap();
+            assert!(check_password("alpha-secret", &h));
+            assert!(!check_password("wrong", &h));
+            assert!(!check_password("x", "invalid-hash"));
+            assert_ne!(hash_password("dup").unwrap(), hash_password("dup").unwrap());
 
-        let t = Throttle { window: Duration::from_millis(40), ..Default::default() };
-        let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        for _ in 0..FAIL_LIMIT {
+            let t = Throttle { window: Duration::from_millis(40), ..Default::default() };
+            let ip: IpAddr = "203.0.113.7".parse().unwrap();
+            for _ in 0..FAIL_LIMIT {
+                assert!(!t.locked(ip));
+                t.record_failure(ip);
+            }
+            assert!(t.locked(ip));
+            std::thread::sleep(Duration::from_millis(80));
             assert!(!t.locked(ip));
-            t.record_failure(ip);
+
+            // IPv6 /64 grouping
+            let v6_t = Throttle::default();
+            for i in 0..FAIL_LIMIT {
+                v6_t.record_failure(format!("2001:db8:1:2::{i:x}").parse().unwrap());
+            }
+            assert!(v6_t.locked("2001:db8:1:2:ffff::9".parse().unwrap()));
+            assert!(!v6_t.locked("2001:db8:1:3::1".parse().unwrap()));
+
+            // Proxy IP attestation: IPv4/IPv6, duplicate, mixed and invalid signatures.
+            let mut app = App::for_test(crate::db::Db::memory());
+            let sec = "proxy-attestation-key-with-at-least-32-bytes";
+            app.web.proxy_secret = Some(sec.into());
+            app.db.set("origin_cdn_only", "on").unwrap();
+            let peer: IpAddr = "127.0.0.1".parse().unwrap();
+            let target: IpAddr = "198.51.100.12".parse().unwrap();
+
+            let mut v2 = HeaderMap::new();
+            v2.insert("x-rustprobe-client-ip", target.to_string().parse().unwrap());
+            v2.insert(
+                "x-rustprobe-client-ip-signature",
+                sign_proxy("rustprobe-client-ip-v1", sec, target).parse().unwrap(),
+            );
+            assert_eq!(client_ip(&app, &v2, peer), target);
+
+            let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+            let mut signed_v6 = HeaderMap::new();
+            signed_v6.insert(CLIENT_IP, ipv6.to_string().parse().unwrap());
+            signed_v6.insert(CLIENT_SIGNATURE, sign_proxy("rustprobe-client-ip-v1", sec, ipv6).parse().unwrap());
+            assert_eq!(client_ip(&app, &signed_v6, peer), ipv6);
+
+            let mut mixed = v2.clone();
+            mixed.insert("x-other-client-ip", "198.51.100.9".parse().unwrap());
+            assert_eq!(client_ip(&app, &mixed, peer), peer);
+            let mut duplicate = v2.clone();
+            duplicate.append(CLIENT_IP, target.to_string().parse().unwrap());
+            assert_eq!(client_ip(&app, &duplicate, peer), peer);
+            v2.insert(CLIENT_SIGNATURE, sign_proxy("wrong-context", sec, target).parse().unwrap());
+            assert_eq!(client_ip(&app, &v2, peer), peer);
+
+            // Node IP trusts CDN forwarding for geo while client_ip ignores unsigned XFF
+            let mut edge = HeaderMap::new();
+            edge.insert("x-forwarded-for", "198.51.100.77, 162.158.88.126".parse().unwrap());
+            assert_eq!(node_ip(&app, &edge, peer), "198.51.100.77".parse::<IpAddr>().unwrap());
+            assert_eq!(client_ip(&app, &edge, peer), peer);
         }
-        assert!(t.locked(ip));
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(!t.locked(ip));
-
-        // IPv6 /64 grouping
-        let v6_t = Throttle::default();
-        for i in 0..FAIL_LIMIT {
-            v6_t.record_failure(format!("2001:db8:1:2::{i:x}").parse().unwrap());
-        }
-        assert!(v6_t.locked("2001:db8:1:2:ffff::9".parse().unwrap()));
-        assert!(!v6_t.locked("2001:db8:1:3::1".parse().unwrap()));
-
-        // Proxy IP attestation: IPv4/IPv6, duplicate, mixed and invalid signatures.
-        let mut app = App::for_test(crate::db::Db::memory());
-        let sec = "proxy-attestation-key-with-at-least-32-bytes";
-        app.web.proxy_secret = Some(sec.into());
-        app.db.set("origin_cdn_only", "on").unwrap();
-        let peer: IpAddr = "127.0.0.1".parse().unwrap();
-        let target: IpAddr = "198.51.100.12".parse().unwrap();
-
-        let mut v2 = HeaderMap::new();
-        v2.insert("x-rustprobe-client-ip", target.to_string().parse().unwrap());
-        v2.insert(
-            "x-rustprobe-client-ip-signature",
-            sign_proxy("rustprobe-client-ip-v1", sec, target).parse().unwrap(),
-        );
-        assert_eq!(client_ip(&app, &v2, peer), target);
-
-        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
-        let mut signed_v6 = HeaderMap::new();
-        signed_v6.insert(CLIENT_IP, ipv6.to_string().parse().unwrap());
-        signed_v6.insert(CLIENT_SIGNATURE, sign_proxy("rustprobe-client-ip-v1", sec, ipv6).parse().unwrap());
-        assert_eq!(client_ip(&app, &signed_v6, peer), ipv6);
-
-        let mut mixed = v2.clone();
-        mixed.insert("x-other-client-ip", "198.51.100.9".parse().unwrap());
-        assert_eq!(client_ip(&app, &mixed, peer), peer);
-        let mut duplicate = v2.clone();
-        duplicate.append(CLIENT_IP, target.to_string().parse().unwrap());
-        assert_eq!(client_ip(&app, &duplicate, peer), peer);
-        v2.insert(CLIENT_SIGNATURE, sign_proxy("wrong-context", sec, target).parse().unwrap());
-        assert_eq!(client_ip(&app, &v2, peer), peer);
-
-        // Node IP trusts CDN forwarding for geo while client_ip ignores unsigned XFF
-        let mut edge = HeaderMap::new();
-        edge.insert("x-forwarded-for", "198.51.100.77, 162.158.88.126".parse().unwrap());
-        assert_eq!(node_ip(&app, &edge, peer), "198.51.100.77".parse::<IpAddr>().unwrap());
-        assert_eq!(client_ip(&app, &edge, peer), peer);
     }
 
-    #[tokio::test]
-    async fn password_login_and_logout_roundtrip() {
-        let _guard = GATE_LOCK.lock().await;
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
-        app.db.replace_password(&hash_password("right-pass").unwrap()).unwrap();
-        use crate::auth::fixture;
-        let bad = fixture::password(&app, None, "nope").await;
-        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    @task {
+        password_login_and_logout_roundtrip {
+            let _guard = GATE_LOCK.lock().await;
+            let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
+            app.db.replace_password(&hash_password("right-pass").unwrap()).unwrap();
+            use crate::auth::fixture;
+            let bad = fixture::password(&app, None, "nope").await;
+            assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-        let ok = fixture::password(&app, None, "right-pass").await;
-        let headers = fixture::session(&ok);
-        let tok = read_cookie(&headers, COOKIE).expect("session token");
-        assert!(app.db.session_valid(&sha256(&tok)));
-        logout((State(app.clone()), headers)).await;
-        assert!(!app.db.session_valid(&sha256(&tok)));
+            let ok = fixture::password(&app, None, "right-pass").await;
+            let headers = fixture::session(&ok);
+            let tok = read_cookie(&headers, COOKIE).expect("session token");
+            assert!(app.db.session_valid(&sha256(&tok)));
+            logout((State(app.clone()), headers)).await;
+            assert!(!app.db.session_valid(&sha256(&tok)));
+        }
     }
 }

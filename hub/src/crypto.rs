@@ -154,36 +154,36 @@ fn load_or_write_key_file(path: &str, ensure_new_key_safe: impl FnOnce() -> Resu
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+scenarios! {
+    shared {
+        storage_case!(key_file_is_persisted_beside_database_and_reused_across_reopens, "keyring", |dir| {
+            let db_path = dir.0.join("rustprobe.db").to_string_lossy().into_owned();
+            let k1 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
+            let ct = k1.seal("persisted-secret").unwrap();
+            assert!(std::path::Path::new(&format!("{db_path}.key")).is_file());
 
-    #[test]
-    fn seal_and_open_round_trip_passthrough_and_fail_gracefully_on_wrong_key() {
-        let k1 = Keyring::from_bytes([0x11; 32]).unwrap();
-        let k2 = Keyring::from_bytes([0x22; 32]).unwrap();
-
-        assert_eq!(k1.seal("").unwrap(), "");
-        assert_eq!(k1.open(""), "");
-        assert_eq!(k1.open("legacy-plaintext-token"), "legacy-plaintext-token");
-
-        let sealed_a = k1.seal("secret-node-token-123").unwrap();
-        let sealed_b = k1.seal("secret-node-token-123").unwrap();
-        assert!(sealed_a.starts_with(ENC_PREFIX));
-        assert_ne!(sealed_a, sealed_b, "random 96-bit nonce per encryption");
-        assert_eq!(k1.open(&sealed_a), "secret-node-token-123");
-        assert_eq!(k1.open(&sealed_b), "secret-node-token-123");
-        assert_eq!(k2.open(&sealed_a), "", "wrong key yields empty string instead of panicking");
-        assert_eq!(k1.open("enc:v1:broken"), "");
+            let k2 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
+            assert_eq!(k2.open(&ct), "persisted-secret");
+        });
     }
 
-    storage_case!(key_file_is_persisted_beside_database_and_reused_across_reopens, "keyring", |dir| {
-        let db_path = dir.0.join("rustprobe.db").to_string_lossy().into_owned();
-        let k1 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
-        let ct = k1.seal("persisted-secret").unwrap();
-        assert!(std::path::Path::new(&format!("{db_path}.key")).is_file());
+    @check {
+        seal_and_open_round_trip_passthrough_and_fail_gracefully_on_wrong_key {
+            let k1 = Keyring::from_bytes([0x11; 32]).unwrap();
+            let k2 = Keyring::from_bytes([0x22; 32]).unwrap();
 
-        let k2 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
-        assert_eq!(k2.open(&ct), "persisted-secret");
-    });
+            assert_eq!(k1.seal("").unwrap(), "");
+            assert_eq!(k1.open(""), "");
+            assert_eq!(k1.open("legacy-plaintext-token"), "legacy-plaintext-token");
+
+            let sealed_a = k1.seal("secret-node-token-123").unwrap();
+            let sealed_b = k1.seal("secret-node-token-123").unwrap();
+            assert!(sealed_a.starts_with(ENC_PREFIX));
+            assert_ne!(sealed_a, sealed_b, "random 96-bit nonce per encryption");
+            assert_eq!(k1.open(&sealed_a), "secret-node-token-123");
+            assert_eq!(k1.open(&sealed_b), "secret-node-token-123");
+            assert_eq!(k2.open(&sealed_a), "", "wrong key yields empty string instead of panicking");
+            assert_eq!(k1.open("enc:v1:broken"), "");
+        }
+    }
 }

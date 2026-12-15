@@ -1,6 +1,7 @@
 //! Native WebAuthn Passkeys (ES256 & Ed25519) with inline CBOR decoding,
 //! strict origin/UV verification, and sign-count clone detection.
 
+use super::{PasskeyRegisterFinishBody, PasskeyLoginFinishBody};
 use super::flow::*;
 use tracing::warn;
 
@@ -398,20 +399,6 @@ pub async fn passkey_register_start(
     .into_response()
 }
 
-#[derive(Deserialize)]
-pub struct PasskeyRegisterFinishBody {
-    #[serde(default)]
-    pub name: String,
-    pub credential_id: String,
-    pub client_data_json: String,
-    pub attestation_object: Option<String>,
-    #[serde(default, alias = "public_key_spki")]
-    pub public_key: Option<String>,
-    #[serde(default, alias = "alg")]
-    pub public_key_alg: Option<i64>,
-    pub authenticator_data: Option<String>,
-}
-
 fn complete_registration(app: &App, body: PasskeyRegisterFinishBody) -> Result<i64> {
     let clean_name = crate::db::reported_text(body.name.trim(), 64);
     let label = if clean_name.is_empty() { "Passkey".to_owned() } else { clean_name };
@@ -511,14 +498,6 @@ pub async fn passkey_login_start(
         "allow_credentials": allow,
     }))
     .into_response()
-}
-
-#[derive(Deserialize)]
-pub struct PasskeyLoginFinishBody {
-    pub credential_id: String,
-    pub authenticator_data: String,
-    pub client_data_json: String,
-    pub signature: String,
 }
 
 fn verify_assertion(app: &App, body: &PasskeyLoginFinishBody) -> Result<(PasskeyRecord, i64)> {

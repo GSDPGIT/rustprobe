@@ -15,7 +15,7 @@ mod uploads;
 mod views;
 
 pub(crate) use guard::{
-    accepts, answer, changed, fail, fail as err, https_domain, json_answer, saved, updated, INTERNAL,
+    accepts, answer, bad, changed, fail, fail as err, https_domain, json_answer, saved, updated, INTERNAL,
 };
 pub use guard::{plain_errors, same_origin_writes, Admin, BodyResult};
 

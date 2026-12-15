@@ -75,42 +75,39 @@ impl Recurring {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rewind(tracker: &Recurring, delta: Duration) {
-        let mut guard = tracker.state.lock().unwrap();
-        let streak = guard.as_mut().unwrap();
-        streak.latest_at -= delta;
-        if let Some((_, ts)) = &mut streak.last_alert {
-            *ts -= delta;
+scenarios! {
+    shared {
+        fn rewind(tracker: &Recurring, delta: Duration) {
+            let mut guard = tracker.state.lock().unwrap();
+            let streak = guard.as_mut().unwrap();
+            streak.latest_at -= delta;
+            if let Some((_, ts)) = &mut streak.last_alert {
+                *ts -= delta;
+            }
         }
     }
 
-    #[test]
-    fn warns_on_first_category_change_and_hourly() {
-        let tracker = Recurring::new("probe-test");
-        assert!(tracker.failed(1, "initial"));
-        assert!(!tracker.failed(1, "repeat"));
-        assert!(tracker.failed(2, "new-category"));
-        assert!(!tracker.failed(2, "repeat-2"));
-        rewind(&tracker, REMINDER);
-        assert!(tracker.failed(2, "hourly-reminder"));
-        assert_eq!(tracker.failures(), 5);
-    }
+    @check(tracker = Recurring::new("probe-test")) {
+        warns_on_first_category_change_and_hourly {
+            assert!(tracker.failed(1, "initial"));
+            assert!(!tracker.failed(1, "repeat"));
+            assert!(tracker.failed(2, "new-category"));
+            assert!(!tracker.failed(2, "repeat-2"));
+            rewind(&tracker, REMINDER);
+            assert!(tracker.failed(2, "hourly-reminder"));
+            assert_eq!(tracker.failures(), 5);
+        }
 
-    #[test]
-    fn clears_streak_only_after_settled_window() {
-        let tracker = Recurring::new("probe-test");
-        assert!(!tracker.succeeded());
-        assert!(tracker.failed(1, "err"));
-        assert!(!tracker.succeeded());
-        assert!(!tracker.failed(1, "err2"));
-        rewind(&tracker, SETTLED);
-        assert!(tracker.succeeded());
-        assert!(!tracker.succeeded());
-        assert_eq!(tracker.failures(), 0);
-        assert!(tracker.failed(1, "fresh-run"));
+        clears_streak_only_after_settled_window {
+            assert!(!tracker.succeeded());
+            assert!(tracker.failed(1, "err"));
+            assert!(!tracker.succeeded());
+            assert!(!tracker.failed(1, "err2"));
+            rewind(&tracker, SETTLED);
+            assert!(tracker.succeeded());
+            assert!(!tracker.succeeded());
+            assert_eq!(tracker.failures(), 0);
+            assert!(tracker.failed(1, "fresh-run"));
+        }
     }
 }

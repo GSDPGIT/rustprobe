@@ -24,6 +24,29 @@ macro_rules! require {
     };
 }
 
+// Input-only records: no Debug or Serialize on credential-bearing data.
+// Missing fields stay errors unless explicitly optional/defaulted. Keep
+// field-specific aliases together with the decoder they belong to.
+macro_rules! input_models {
+    ($($vis:vis $record:ident $(+ $extra:ident)* {
+        $($field:ident: $value:ty $(=> ($($policy:tt)*))?,)+
+    })+) => {
+        $(
+            #[derive(serde::Deserialize $(, $extra)*)]
+            $vis struct $record {
+                $(
+                    $(#[serde($($policy)*)])?
+                    $vis $field: $value,
+                )+
+            }
+        )+
+    };
+}
+
+#[macro_use]
+#[path = "../../test-support/scenarios.rs"]
+mod scenarios;
+
 #[cfg(test)]
 #[macro_use]
 #[path = "../../test-support/scratch.rs"]
@@ -54,6 +77,12 @@ pub(crate) use relay::{agent_repo, hub_repo, proxied};
 pub(crate) use runtime::router;
 
 pub(crate) type Shared = Arc<App>;
+
+/// Persisted seconds only; deadlines and backoff always use a monotonic clock.
+pub(crate) fn unix_now() -> i64 {
+    Utc::now().timestamp()
+}
+
 const DEFAULT_LISTEN: &str = "127.0.0.1:28080";
 
 #[derive(Default, Clone)]

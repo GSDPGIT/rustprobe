@@ -26,6 +26,55 @@ pub(crate) struct Callback {
     error_description: Option<String>,
 }
 
+// Provider documents are decoded only. Validation still belongs to each provider.
+input_models! {
+    GithubToken {
+        access_token: Option<String>,
+        error_description: Option<String>,
+    }
+    GhProfile {
+        login: String,
+        id: i64,
+    }
+    OidcDiscovery + Clone {
+        issuer: String,
+        authorization_endpoint: String,
+        token_endpoint: String,
+        jwks_uri: String,
+        token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    }
+    OidcToken {
+        id_token: String,
+    }
+    JwkSet {
+        keys: Vec<JwkRsa>,
+    }
+    JwkRsa {
+        kty: String,
+        kid: Option<String>,
+        alg: Option<String>,
+        usage: Option<String> => (rename = "use"),
+        key_ops: Option<Vec<String>>,
+        n: Option<String>,
+        e: Option<String>,
+    }
+    Header {
+        alg: String,
+        kid: Option<String>,
+        crit: Option<Vec<String>>,
+    }
+    Claims {
+        iss: String,
+        sub: String,
+        aud: Audience,
+        azp: Option<String>,
+        exp: i64,
+        iat: i64,
+        nbf: Option<i64>,
+        nonce: String,
+    }
+}
+
 struct Provider {
     cookie: &'static str,
     lifetime: i64,
@@ -158,12 +207,6 @@ async fn github_request(request: reqwest::RequestBuilder) -> Result<reqwest::Res
     request.send().await.map_err(gh_http_err)
 }
 
-#[derive(Deserialize)]
-struct GithubToken {
-    access_token: Option<String>,
-    error_description: Option<String>,
-}
-
 async fn gh_exchange_code(app: &App, code: &str) -> Result<String> {
     let (id, secret) = app.db.get(GH_ID).zip(app.db.get(GH_SECRET)).context(Shown(GH_SETUP.into()))?;
     require!(github_enabled(app), "没有配置允许登录的 GitHub 账号 ID");
@@ -191,12 +234,6 @@ fn admit_gh_account(app: &App, login: &str, account_id: &str) -> Result<()> {
         refuse!("GitHub 用户 {login} 已经不是第一次登录时的那个账号，请在允许名单中填写核验后的账号 ID");
     }
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct GhProfile {
-    login: String,
-    id: i64,
 }
 
 impl GhProfile {
@@ -284,15 +321,6 @@ pub fn oidc_name(app: &App) -> String {
 pub(crate) fn oidc_issuer_url(raw: &str) -> Option<reqwest::Url> {
     let url = crate::egress::public_https_url(raw)?;
     (url.query().is_none() && url.fragment().is_none()).then_some(url)
-}
-
-#[derive(Clone, Deserialize)]
-struct OidcDiscovery {
-    issuer: String,
-    authorization_endpoint: String,
-    token_endpoint: String,
-    jwks_uri: String,
-    token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 struct PendingOidc {
@@ -435,23 +463,6 @@ pub async fn oidc_start((State(app), ConnectInfo(peer), headers): PeerRequest) -
 }
 
 #[derive(Deserialize)]
-struct JwkSet {
-    keys: Vec<JwkRsa>,
-}
-
-#[derive(Deserialize)]
-struct JwkRsa {
-    kty: String,
-    kid: Option<String>,
-    alg: Option<String>,
-    #[serde(rename = "use")]
-    usage: Option<String>,
-    key_ops: Option<Vec<String>>,
-    n: Option<String>,
-    e: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(untagged)]
 enum Audience {
     One(String),
@@ -459,23 +470,6 @@ enum Audience {
 }
 
 fn verify_id_token(jwt: &str, jwks: JwkSet, issuer: &str, client_id: &str, nonce: &str) -> Result<String> {
-    #[derive(Deserialize)]
-    struct Header {
-        alg: String,
-        kid: Option<String>,
-        crit: Option<Vec<String>>,
-    }
-    #[derive(Deserialize)]
-    struct Claims {
-        iss: String,
-        sub: String,
-        aud: Audience,
-        azp: Option<String>,
-        exp: i64,
-        iat: i64,
-        nbf: Option<i64>,
-        nonce: String,
-    }
     let (signing_input, sig_b64) = jwt.rsplit_once('.').context("malformed ID token")?;
     let (hdr_b64, body_b64) = signing_input.split_once('.').context("malformed ID token")?;
     let hdr: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(hdr_b64)?)?;
@@ -507,7 +501,7 @@ fn verify_id_token(jwt: &str, jwks: JwkSet, issuer: &str, client_id: &str, nonce
         Audience::One(a) => std::slice::from_ref(a),
         Audience::List(v) => v.as_slice(),
     };
-    let now = Utc::now().timestamp();
+    let now = crate::unix_now();
     let bad_claims = claims.iss != issuer
         || claims.sub.is_empty()
         || claims.sub.len() > 255
@@ -548,10 +542,6 @@ pub async fn oidc_callback(
             refuse!("OIDC 配置已变化，请重新登录");
         }
 
-        #[derive(Deserialize)]
-        struct OidcToken {
-            id_token: String,
-        }
         let client = crate::egress::public_client()?;
         let mut form = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}",

@@ -309,11 +309,9 @@ fn verify_bearer<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str)
 pub async fn upgrade_agent<const ECHO_ONLY: bool>(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     upgrade: WebSocketUpgrade,
-) -> Response {
-    let (node_id, token) = match verify_bearer(&app, &headers) {
-        Ok(authenticated) => authenticated,
-        Err(msg) => return crate::api::answer(StatusCode::UNAUTHORIZED, msg),
-    };
+) -> ApiResult {
+    let (node_id, token) = verify_bearer(&app, &headers)
+        .map_err(|reason| crate::api::answer(StatusCode::UNAUTHORIZED, reason))?;
     let address = node_ip(&app, &headers, peer.ip());
     let trusted_peer = crate::ddns::trusted_observed_address(peer.ip(), &headers);
     let observe = move |app: &Shared| {
@@ -328,17 +326,17 @@ pub async fn upgrade_agent<const ECHO_ONLY: bool>(
             }
         }
         observe(&app);
-        return upgrade.on_upgrade(|_| async {});
+        return Ok(upgrade.on_upgrade(|_| async {}));
     }
 
     let token = token.to_owned();
-    bounded_socket(upgrade).on_upgrade(move |ws| async move {
-            observe(&app);
-            let peer = Peer { id: node_id, address: address.to_string(), trusted_peer };
-            if let Err(err) = peer.serve(app, &token, ws).await {
-                debug!("node {node_id} disconnected: {err:#}");
-            }
-        })
+    let peer = Peer { id: node_id, address: address.to_string(), trusted_peer };
+    Ok(bounded_socket(upgrade).on_upgrade(move |ws| async move {
+        observe(&app);
+        if let Err(err) = peer.serve(app, &token, ws).await {
+            debug!("node {node_id} disconnected: {err:#}");
+        }
+    }))
 }
 
 fn run_blocking<R>(op: impl FnOnce() -> R) -> R {
@@ -500,31 +498,28 @@ struct Inbound<'a> {
 impl Inbound<'_> {
     fn dispatch(&self, conn_ip: &str, raw: &str, state: &mut ConnState) -> Result<Option<String>> {
         let Self { app, node_id, arrival } = *self;
-        let env: RpcEnvelope = serde_json::from_str(raw)?;
-        let params = env.params.map_or("null", RawValue::get);
-
-        let method = env.method.as_ref();
-        if matches!(method, "path_capability" | "path_result") {
-            if let Some(sid) = state.session_id {
+        let RpcEnvelope { method, params } = serde_json::from_str(raw)?;
+        let params = params.map_or("null", RawValue::get);
+        if matches!(method.as_ref(), "path_capability" | "path_result") {
+            return state.session_id.map_or(Ok(None), |sid| {
                 let peer = (node_id, sid);
-                match method {
+                match method.as_ref() {
                     "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
                     _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
                 }
-            }
-            return Ok(None);
+                Ok(None)
+            });
         }
 
         state.finish_minute(app, node_id, arrival.minute());
         let parse_val = || serde_json::from_str::<Value>(params);
-        match method {
+        match method.as_ref() {
+            "hello" if state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) => {
+                state.deferred_hello = None;
+                let facts = parse_val()?;
+                return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
+            }
             "hello" => {
-                let accepted = state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1);
-                if accepted {
-                    state.deferred_hello = None;
-                    let facts = parse_val()?;
-                    return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
-                }
                 debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
                 state.deferred_hello = Some(parse_val()?);
             }
@@ -961,453 +956,432 @@ pub fn send_ops_exec(
         .is_some_and(|tx| tx.try_send(frame).is_ok())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::LazyLock;
-    use chrono::{Local, TimeZone, Duration as Offset};
+scenarios! {
+    shared {
+        use std::sync::LazyLock;
+        use chrono::{Local, TimeZone, Duration as Offset};
 
-    use super::*;
-    use crate::agent_ws::geo::{iso2_country, parse_ripestat_whois_country};
-    use crate::agent_ws::report::{
-        IFACE_MAX_BYTES, MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_PVE_GUESTS, MAX_SMART,
-    };
-    use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
-
-    #[test]
-    fn minute_rate_keeps_the_first_baseline_and_resets_on_a_boot_change() {
-        let mut anchor = None;
-        let mut read = |epoch, seconds, counters, emit| {
-            let point = Transfer { epoch, counters, arrival: arrival_sec(seconds) };
-            point.rate(&mut anchor, emit)
+        use crate::agent_ws::geo::{iso2_country, parse_ripestat_whois_country};
+        use crate::agent_ws::report::{
+            IFACE_MAX_BYTES, MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_PVE_GUESTS, MAX_SMART,
         };
-        assert_eq!(read("a", 0, (10, 40), false), None);
-        assert_eq!(read("a", 22, (22, 41), false), None);
-        assert_eq!(read("a", 60, (130, 20), true), Some((2, 0)));
-        assert_eq!(read("b", 61, (300, 60), true), None);
-        assert_eq!(read("b", 121, (360, 240), true), Some((1, 3)));
-    }
+        use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
 
-    #[test]
-    fn publishing_reuses_private_storage_and_preserves_inflight_samples() -> Result<()> {
-        let mut agent = Agent::new(1, mpsc::channel(1).0);
-        agent.publish_report(Report::parse(r#"{"cpu":1}"#)?);
-        let slot = Arc::as_ptr(agent.metrics.as_ref().unwrap());
-        agent.publish_report(Report::parse(r#"{"cpu":2}"#)?);
-        let reading = agent.metrics.clone().unwrap();
-        assert_eq!(slot, Arc::as_ptr(&reading));
-        agent.publish_report(Report::parse(r#"{"cpu":3}"#)?);
-        assert_eq!(reading.figure("cpu").and_then(Number::as_u64), Some(2));
-        assert_eq!(agent.metrics_json()["cpu"], 3);
-        Ok(())
-    }
-
-    #[test]
-    fn bounded_reports_validate_discarded_items_and_preserve_clear_semantics() -> Result<()> {
-        let disk = json!({"mount": "/", "fs": "ext4", "used": 1, "total": 2});
-        let mut disks = vec![disk; MAX_DISKS + 1];
-        let report = Report::parse(&json!({"disks": disks}).to_string())?;
-        assert_eq!(report.disks().unwrap().len(), MAX_DISKS);
-        disks[MAX_DISKS]["used"] = json!("wrong type");
-        assert!(Report::parse(&json!({"disks": disks}).to_string()).is_err());
-
-        let mut guests = vec![json!({"vmid": 1}); MAX_PVE_GUESTS + 1];
-        let parse_guests = |items: &[Value]| Report::parse(&json!({"pve":{"guests": items}}).to_string());
-        assert_eq!(parse_guests(&guests)?.pve().unwrap().guests.len(), MAX_PVE_GUESTS);
-        guests[MAX_PVE_GUESTS]["vmid"] = json!(-1);
-        assert!(parse_guests(&guests).is_err());
-
-        let cleared = Report::parse(r#"{"disks":[],"routes":[],"zfs":null}"#)?;
-        assert!(cleared.disks().unwrap().is_empty());
-        assert!(cleared.routes().is_none() && cleared.zfs().is_none());
-        assert!(Report::parse("{}")?.disks().is_none());
-        assert!(Report::parse(r#"{"disks":null}"#).is_err());
-        Ok(())
-    }
-
-    fn add_node(app: &App) -> i64 {
-        let node = Node { name: "n".into(), traffic_reset_day: 1, ..Node::default() };
-        app.db.create_node(&node, &crate::auth::random_token()).unwrap()
-    }
-
-    fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
-        let id = add_node(app);
-        let (tx, rx) = mpsc::channel(4);
-        app.agents_mut().insert(id, Agent::new(1, tx));
-        (id, rx)
-    }
-
-    fn connected() -> (App, i64, mpsc::Receiver<()>, ConnState) {
-        let app = App::isolated();
-        let (id, inbox) = connect_node(&app);
-        (app, id, inbox, ConnState::default())
-    }
-
-    fn arrival_ms(ms: u64) -> Arrival {
-        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let wall = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
-        Arrival::sample(
-            *EPOCH + Duration::from_millis(ms),
-            (wall + Offset::milliseconds(ms as i64)).with_timezone(&Utc),
-        )
-    }
-
-    fn arrival_sec(secs: u64) -> Arrival {
-        arrival_ms(secs * 1_000)
-    }
-
-    fn feed(app: &App, id: i64, st: &mut ConnState, secs: u64, frame: &str) -> Result<Option<String>> {
-        Inbound { app, node_id: id, arrival: arrival_sec(secs) }.dispatch("ip", frame, st)
-    }
-
-    fn mk_report(boot: &str, rx: i64, tx: i64) -> String {
-        rpc("report", json!({
-            "boot_id": boot,
-            "cpu": 12.5,
-            "load": [0.5, 0.4, 0.3],
-            "mem_used": 100,
-            "net_rx_total": rx,
-            "net_tx_total": tx
-        })).to_string()
-    }
-
-    fn add_probe(app: &App, node_id: i64, name: &str) -> i64 {
-        let task = PingTask::fixture(node_id, name, "1.1.1.1:443", "tcp", 60);
-        app.db.save_ping_task(&task).unwrap()
-    }
-
-    fn mk_ping(task: i64, latency: i64) -> String {
-        let reply = json!({"task_id": task, "latency_ms": latency});
-        rpc("ping.result", reply).to_string()
-    }
-
-    fn recorded_pings(app: &App, id: i64) -> Vec<(i64, i64)> {
-        let points = app.db.node_history(id, Span::minutes(0, 60), Some("ping")).unwrap().ping;
-        let mut rows = Vec::with_capacity(points.len());
-        for point in points {
-            let value = serde_json::to_value(point).unwrap();
-            rows.push((value["task_id"].as_i64().unwrap(), value["latency"].as_i64().unwrap()));
-        }
-        rows.sort();
-        rows
-    }
-
-    fn rx_total(app: &App, id: i64) -> i64 {
-        app.db.all_traffic()[&id].total_rx
-    }
-
-    #[test]
-    fn auth_enlist_release_and_bearer_rules() {
-        let app = App::isolated();
-        let tok = crate::auth::random_token();
-        let id = app.db.seed_node("n", false, &tok);
-
-        let mk_hdr = |value: &str| HeaderMap::from_iter([(header::AUTHORIZATION, value.parse().unwrap())]);
-        assert_eq!(verify_bearer(&app, &mk_hdr(&format!("Bearer {tok}"))).ok(), Some((id, tok.as_str())));
-        assert!(verify_bearer(&app, &HeaderMap::new()).is_err());
-        assert!(verify_bearer(&app, &mk_hdr("Bearer wrong")).is_err());
-        assert_eq!(bearer(&mk_hdr("Bearer ")), None);
-
-        assert!(register_session(&app, id, &tok).is_some());
-        app.db.reset_token(id, &crate::auth::random_token()).unwrap();
-        app.agents_mut().remove(&id);
-        assert!(register_session(&app, id, &tok).is_none());
-
-        // Stale release must never evict newer session
-        let (t1, _) = mpsc::channel(1);
-        let (t2, _) = mpsc::channel(1);
-        app.agents_mut().insert(id, Agent::new(1, t1));
-        app.agents_mut().insert(id, Agent::new(2, t2));
-        assert!(unregister_session(&app, id, 1).is_none());
-        assert!(app.agents().contains_key(&id));
-    }
-
-    #[test]
-    fn reports_validation_counters_and_contract_coverage() -> Result<()> {
-        let (app, id, _rx, mut st) = connected();
-        feed(&app, id, &mut st, 0, &mk_report("b1", 1_000, 500)).unwrap();
-        let snap = app.agents()[&id].metrics_json();
-        for bad in [
-            json!({"load": null}),
-            json!({"load": [1, "x", 3]}),
-            json!({"cpu": -1}),
-            json!([]),
-        ] {
-            assert!(Report::parse(&bad.to_string())
-                .and_then(|r| ingest_report(&app, id, r, arrival_sec(15)))
-                .is_err());
-            assert_eq!(app.agents()[&id].metrics_json(), snap);
+        fn add_node(app: &App) -> i64 {
+            let node = Node { name: "n".into(), traffic_reset_day: 1, ..Node::default() };
+            app.db.create_node(&node, &crate::auth::random_token()).unwrap()
         }
 
-        // Counter saturation & ignoring missing epoch/counters
-        let totals = TrafficPatch { total_rx: Some(i64::MAX - 5), ..TrafficPatch::default() };
-        app.db.set_traffic(id, &totals)?;
-        for (second, count) in [(120, 0), (180, i64::MAX)] {
-            let input = json!({"boot_id": "sat", "net_rx_total": count, "net_tx_total": 0});
-            ingest_report(&app, id, Report::parse(&input.to_string())?, arrival_sec(second))?;
+        fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
+            let id = add_node(app);
+            let (tx, rx) = mpsc::channel(4);
+            app.agents_mut().insert(id, Agent::new(1, tx));
+            (id, rx)
         }
-        assert_eq!(rx_total(&app, id), i64::MAX);
 
-        // Contract check matches Report numeric fields
-        let fields: Vec<_> = contract_fields().map(|(key, _)| key).collect();
-        for req in ["uptime", "mem_total", "swap_total", "disk_total", "boot_id", "net_rx_total"] {
-            assert!(fields.contains(&req));
+        fn connected() -> (App, i64, mpsc::Receiver<()>, ConnState) {
+            let app = App::isolated();
+            let (id, inbox) = connect_node(&app);
+            (app, id, inbox, ConnState::default())
         }
-        let mut names = Report::default().numeric_entries().map(|(key, _)| key).to_vec();
-        let mut covered = fields;
-        covered.retain(|key| !matches!(*key,
-            "boot_id" | "load" | "disks" | "containers" | "gpus" | "smart" | "routes"
-                | "services" | "unlocks" | "pve" | "ups" | "zfs"
-        ));
-        for keys in [&mut names, &mut covered] {
-            keys.sort_unstable();
-        }
-        assert_eq!(names, covered);
-        Ok(())
-    }
 
-    #[test]
-    fn typed_minutes_keep_sparse_means_peaks_and_latest_live_values() -> Result<()> {
-        let (app, node, _rx, mut state) = connected();
-        for (second, params) in [
-            (0, json!({"cpu": 30, "mem_used": 12, "mem_total": 42, "net_rx": 800})),
-            (30, json!({"temp": 42, "cpu_steal": 4, "net_tx": 700})),
-            (60, json!({"cpu": 12, "mem_used": 15, "net_rx": 55, "net_tx": 88})),
-        ] {
-            let frame = json!({"method": "report", "params": params});
-            feed(&app, node, &mut state, second, &frame.to_string())?;
-        }
-        app.db.commit_batch();
-        let rows = app.db.metrics(node, Span::minutes(0, 60))?;
-        let [row] = rows.as_slice() else { panic!("expected one complete minute") };
-        let agents = app.agents();
-        assert_eq!(agents[&node].interval(), Some(30));
-        assert_eq!(agents[&node].reported_at(), Some(arrival_sec(60).at.timestamp()));
-        drop(agents);
-        assert_eq!(row["cpu"], 21.0);
-        assert_eq!(row["cpu_max"], 30.0);
-        assert_eq!(row["mem_used"], 14);
-        assert_eq!(row["cpu_steal"], 4.0);
-        assert_eq!(row["temp"], 42.0);
-        assert_eq!(row["net_rx"], 55);
-        assert_eq!(row["net_tx"], 88);
-        assert_eq!(row["net_rx_max"], 800);
-        assert_eq!(row["net_tx_max"], 700);
-        assert_eq!(app.db.node(node)?.unwrap().mem_total, 42);
-        assert_eq!(app.agents()[&node].metrics_json()["cpu"], 12);
-        Ok(())
-    }
-
-    #[test]
-    fn config_ack_suppresses_only_the_matching_revision() -> Result<()> {
-        let app = App::isolated();
-        let node = add_node(&app);
-        let update = |flags| app.db.update_node(node, &NodePatch {
-            watch_targets: Some("dns, , http ".into()),
-            probe_extra: Some(flags),
-            ..Default::default()
-        });
-        assert!(update(5)?);
-        let raw = pending_node_config(&app, node, "")?.unwrap();
-        let frame: Value = serde_json::from_str(&raw)?;
-        let params = &frame["params"];
-        assert_eq!(params["watch_targets"], json!(["dns", "http"]));
-        assert_eq!(params["enable_route_check"], true);
-        assert_eq!(params["enable_unlock_check"], false);
-        assert_eq!(params["enable_ssh_audit"], true);
-        assert_eq!(params["enable_homelab"], false);
-        let ack = params["revision"].as_str().unwrap();
-        assert!(pending_node_config(&app, node, ack)?.is_none());
-        assert!(update(13)?);
-        assert!(pending_node_config(&app, node, ack)?.is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn minute_aggregation_traffic_booking_and_teardown() -> Result<()> {
-        let (app, id, _rx, mut st) = connected();
-        let task = add_probe(&app, id, "p1");
-
-        for sec in 0..60 {
-            feed(&app, id, &mut st, sec, &mk_report("b1", 1_000 + sec as i64 * 100, 0))?;
-        }
-        assert_eq!(rx_total(&app, id), 0);
-        assert!(app.db.metrics(id, Span::minutes(0, 60))?.is_empty());
-
-        feed(&app, id, &mut st, 60, &mk_report("b1", 7_000, 0))?;
-        assert_eq!(rx_total(&app, id), 5_900);
-        assert_eq!(app.db.metrics(id, Span::minutes(0, 60))?.len(), 1);
-
-        // Held reading & pings flush on teardown
-        feed(&app, id, &mut st, 70, &mk_report("b1", 9_000, 0))?;
-        feed(&app, id, &mut st, 71, &mk_ping(task, 33))?;
-        let ended = unregister_session(&app, id, 1).expect("session was live");
-        teardown_session(&app, id, Some(&ended), &mut st);
-        assert_eq!(rx_total(&app, id), 8_000);
-        assert_eq!(recorded_pings(&app, id), vec![(task, 33)]);
-        Ok(())
-    }
-
-    #[test]
-    fn flushing_one_node_leaves_other_pending_counters_untouched() -> Result<()> {
-        let app = App::isolated();
-        let (first, _first_rx) = connect_node(&app);
-        let (second, _second_rx) = connect_node(&app);
-        for id in [first, second] {
-            let mut connection = ConnState::default();
-            for (at, rx) in [(0, 200), (5, 800)] {
-                feed(&app, id, &mut connection, at, &mk_report("same-boot", rx, 20))?;
-            }
-        }
-        book_held(&app, Some(first));
-        book_held(&app, Some(first));
-        assert_eq!(rx_total(&app, first), 600);
-        assert_eq!(rx_total(&app, second), 0);
-        book_held(&app, None);
-        assert_eq!(rx_total(&app, second), 600);
-        assert_eq!(rx_total(&app, first), 600);
-        Ok(())
-    }
-
-    #[test]
-    fn holding_readings_matches_immediate_booking_and_recovers_on_rollback() -> Result<()> {
-        let app = App::isolated();
-        let (held, immediate) = (add_node(&app), add_node(&app));
-        app.db
-            .update_nodes(
-                &[held, immediate],
-                &NodePatch { traffic_reset_time: Some(17), ..Default::default() },
-            )?;
-        for sec in 0..200u64 {
-            let (ep, rx, tx) = if sec < 150 {
-                ("a", 10_000 + sec as i64 * 1000, 5_000 + sec as i64 * 300)
-            } else {
-                ("b", 100 + (sec - 150) as i64 * 700, 50 + (sec - 150) as i64 * 200)
-            };
-            let arr = arrival_sec(sec);
-            let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
-            record_reading(&app, held, &sample, None)?;
-            app.db.accumulate(immediate, sample.ledger(), None)?;
-        }
-        book_held(&app, Some(held));
-        assert_eq!(app.db.stored_traffic(held), app.db.stored_traffic(immediate));
-
-        // Rollback recovery
-        let (rb_id, _rx) = connect_node(&app);
-        let mut st = ConnState::default();
-        feed(&app, rb_id, &mut st, 0, &mk_report("rb-a", 1_000, 0))?;
-        app.db.execute_for_test(
-            "CREATE TRIGGER fail_m BEFORE INSERT ON metric BEGIN SELECT RAISE(ROLLBACK, 'full'); END",
-        );
-        assert!(feed(&app, rb_id, &mut st, 60, &mk_report("rb-a", 5_000, 0)).is_err());
-        app.db.execute_for_test("DROP TRIGGER fail_m");
-        feed(&app, rb_id, &mut st, 70, &mk_report("rb-b", 100, 0))?;
-        assert_eq!(rx_total(&app, rb_id), 4_000);
-        Ok(())
-    }
-
-    #[test]
-    fn sticky_fields_spacing_geo_and_extended_telemetry_roundtrip() -> Result<()> {
-        let (app, id, _rx, mut st) = connected();
-
-        // Sticky fields survive dropped & refused reports
-        let mut send = |ms, params: Value| {
-            let frame = json!({"method":"report", "params": params}).to_string();
-            Inbound { app: &app, node_id: id, arrival: arrival_ms(ms) }.dispatch("ip", &frame, &mut st)
-        };
-        for (millis, cpu, counter, extra) in [
-            (0, 1.0, 10, json!({
-                "boot_id": "b1", "iface": "eth0", "mem_total": 1000,
-                "swap_total": 0, "disk_total": 5000,
-            })),
-            (200, 2.0, 20, json!({"disk_total": 6000})),
-            (1_000, 3.0, 30, json!({"iface": "x".repeat(IFACE_MAX_BYTES + 5)})),
-        ] {
-            let mut params = extra;
-            params["cpu"] = json!(cpu);
-            params["net_rx_total"] = json!(counter);
-            params["net_tx_total"] = json!(counter);
-            send(millis, params)?;
-        }
-        let live = app.agents()[&id].metrics_json();
-        assert_eq!(live["disk_total"], 6000);
-        assert_eq!(live["iface"], "eth0");
-        assert_eq!(live["boot_id"], "b1");
-
-        assert!(send(2_000, json!({"mem_total": 2000, "cpu": "bad"})).is_err());
-        assert_eq!(app.agents()[&id].metrics_json(), live);
-        send(3_000, json!({"cpu": 4.0})).unwrap();
-        assert_eq!(app.agents()[&id].metrics_json()["mem_total"], 2000);
-
-        // Geo IP & RIR WHOIS parsing
-        assert!(!public("10.0.0.1".parse().unwrap()));
-        assert!(!public("100.64.0.1".parse().unwrap()));
-        assert!(!public("198.18.0.1".parse().unwrap()));
-        assert!(public("1.1.1.1".parse().unwrap()));
-        assert!(public("2401:b60:1c::5".parse().unwrap()));
-        assert_eq!(
-            pick_lookup_ip("198.51.100.77", "192.168.1.5", "2409:8a1e::5").map(|a| a.to_string()),
-            Some("2409:8a1e::5".into())
-        );
-        assert_eq!(iso2_country(" jp\n").as_deref(), Some("JP"));
-        assert_eq!(iso2_country("USA"), None);
-        assert_eq!(
-            parse_ripestat_whois_country(
-                r#"{"data":{"records":[[{"key":"country","value":"SG"}]]}}"#
+        fn arrival_ms(ms: u64) -> Arrival {
+            static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+            let wall = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
+            Arrival::sample(
+                *EPOCH + Duration::from_millis(ms),
+                (wall + Offset::milliseconds(ms as i64)).with_timezone(&Utc),
             )
-            .as_deref(),
-            Some("SG")
-        );
-
-        // Extended caps & CBOR decode + ops/config/ssh_event
-        fn inventory(count: usize, item: impl Fn(usize) -> Value) -> Vec<Value> {
-            (0..count).map(item).collect()
         }
-        let mut payload = json!({
-            "boot_id": "b2", "cpu": 10.0, "ssh_alert_ip": "198.51.100.200",
-            "net_rx_total": 100, "net_tx_total": 100
-        });
-        payload["disks"] = Value::Array(inventory(20, |i| json!({"mount": format!("/d{i}<x>"), "fs": "ext4", "total": 100u64, "used": 50u64})));
-        payload["containers"] = Value::Array(inventory(40, |i| json!({"name": format!("c{i}"), "image": "img", "state": "running", "status": "Up", "cpu": 1.0, "mem": 10u64})));
-        payload["gpus"] = Value::Array(inventory(12, |i| json!({"name": format!("g{i}"), "util": 120.0, "mem_used": 1u64, "mem_total": 2u64, "temp": 50.0, "power_w": 100.0})));
-        payload["smart"] = Value::Array(inventory(20, |i| json!({"device": format!("nvme{i}"), "model": "m", "health": "ok", "temp": 40.0, "wear_pct": 120})));
-        let extended = rpc("report", payload);
-        let cbor = crate::cbor_wire::encode(&extended);
-        let decoded = crate::cbor_wire::decode_to_json_string(&cbor).unwrap();
-        feed(&app, id, &mut st, 10, &decoded).unwrap();
-        let m = app.agents()[&id].metrics_json();
-        assert_eq!(m["disks"].as_array().unwrap().len(), MAX_DISKS);
-        assert_eq!(m["containers"].as_array().unwrap().len(), MAX_CONTAINERS);
-        assert_eq!(m["gpus"].as_array().unwrap().len(), MAX_GPUS);
-        assert_eq!(m["gpus"][0]["util"], 100.0);
-        assert_eq!(m["smart"].as_array().unwrap().len(), MAX_SMART);
-        assert_eq!(m["smart"][0]["wear_pct"], 100);
-        assert!(m.get("ssh_alert_ip").is_none());
 
-        // Ops command & node config
-        let (tx, _rx2) = mpsc::channel(2);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
-        app.agents_mut().insert(id, Agent::with_cmd(5, tx, cmd_tx));
-        st.session_id = Some(5);
-        push_node_config(&app, &[id]);
-        assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);
-        let (wtx, mut wrx) = tokio::sync::oneshot::channel();
-        app.fleet.replies.lock().unwrap().insert((id, 5, "r1".into()), wtx);
-        assert!(send_ops_exec(&app, id, 5, "p", "s", "k"));
-        assert!(cmd_rx.try_recv().unwrap().contains("ops_exec"));
-        feed(
-            &app,
-            id,
-            &mut st,
-            12,
-            &json!({"method":"ops_result","params":{"req_id":"r1","ok":true,"data":{"ok":1}}}).to_string(),
-        )
-        .unwrap();
-        assert!(wrx.try_recv().unwrap().ok);
+        fn arrival_sec(secs: u64) -> Arrival {
+            arrival_ms(secs * 1_000)
+        }
 
-        // SSH event ack & dedup
-        let ev = json!({"method":"ssh_event","params":{"id":"aaaaaaaaaaaaaaaaaaaaaa","ip":"198.51.100.200"}}).to_string();
-        feed(&app, id, &mut st, 15, &ev).unwrap();
-        assert_eq!(st.pending_ssh_ack.take().as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaa"));
-        Ok(())
+        fn feed(app: &App, id: i64, st: &mut ConnState, secs: u64, frame: &str) -> Result<Option<String>> {
+            Inbound { app, node_id: id, arrival: arrival_sec(secs) }.dispatch("ip", frame, st)
+        }
+
+        fn mk_report(boot: &str, rx: i64, tx: i64) -> String {
+            rpc("report", json!({
+                "boot_id": boot,
+                "cpu": 12.5,
+                "load": [0.5, 0.4, 0.3],
+                "mem_used": 100,
+                "net_rx_total": rx,
+                "net_tx_total": tx
+            })).to_string()
+        }
+
+        fn add_probe(app: &App, node_id: i64, name: &str) -> i64 {
+            let task = PingTask::fixture(node_id, name, "1.1.1.1:443", "tcp", 60);
+            app.db.save_ping_task(&task).unwrap()
+        }
+
+        fn mk_ping(task: i64, latency: i64) -> String {
+            let reply = json!({"task_id": task, "latency_ms": latency});
+            rpc("ping.result", reply).to_string()
+        }
+
+        fn recorded_pings(app: &App, id: i64) -> Vec<(i64, i64)> {
+            let points = app.db.node_history(id, Span::minutes(0, 60), Some("ping")).unwrap().ping;
+            let mut rows = Vec::with_capacity(points.len());
+            for point in points {
+                let value = serde_json::to_value(point).unwrap();
+                rows.push((value["task_id"].as_i64().unwrap(), value["latency"].as_i64().unwrap()));
+            }
+            rows.sort();
+            rows
+        }
+
+        fn rx_total(app: &App, id: i64) -> i64 {
+            app.db.all_traffic()[&id].total_rx
+        }
+    }
+
+    @check {
+        minute_rate_keeps_the_first_baseline_and_resets_on_a_boot_change {
+            let mut anchor = None;
+            let mut read = |epoch, seconds, counters, emit| {
+                let point = Transfer { epoch, counters, arrival: arrival_sec(seconds) };
+                point.rate(&mut anchor, emit)
+            };
+            assert_eq!(read("a", 0, (10, 40), false), None);
+            assert_eq!(read("a", 22, (22, 41), false), None);
+            assert_eq!(read("a", 60, (130, 20), true), Some((2, 0)));
+            assert_eq!(read("b", 61, (300, 60), true), None);
+            assert_eq!(read("b", 121, (360, 240), true), Some((1, 3)));
+        }
+
+        publishing_reuses_private_storage_and_preserves_inflight_samples {
+            let mut agent = Agent::new(1, mpsc::channel(1).0);
+            agent.publish_report(Report::parse(r#"{"cpu":1}"#)?);
+            let slot = Arc::as_ptr(agent.metrics.as_ref().unwrap());
+            agent.publish_report(Report::parse(r#"{"cpu":2}"#)?);
+            let reading = agent.metrics.clone().unwrap();
+            assert_eq!(slot, Arc::as_ptr(&reading));
+            agent.publish_report(Report::parse(r#"{"cpu":3}"#)?);
+            assert_eq!(reading.figure("cpu").and_then(Number::as_u64), Some(2));
+            assert_eq!(agent.metrics_json()["cpu"], 3);
+        }
+
+        bounded_reports_validate_discarded_items_and_preserve_clear_semantics {
+            let disk = json!({"mount": "/", "fs": "ext4", "used": 1, "total": 2});
+            let mut disks = vec![disk; MAX_DISKS + 1];
+            let report = Report::parse(&json!({"disks": disks}).to_string())?;
+            assert_eq!(report.disks().unwrap().len(), MAX_DISKS);
+            disks[MAX_DISKS]["used"] = json!("wrong type");
+            assert!(Report::parse(&json!({"disks": disks}).to_string()).is_err());
+
+            let mut guests = vec![json!({"vmid": 1}); MAX_PVE_GUESTS + 1];
+            let parse_guests = |items: &[Value]| Report::parse(&json!({"pve":{"guests": items}}).to_string());
+            assert_eq!(parse_guests(&guests)?.pve().unwrap().guests.len(), MAX_PVE_GUESTS);
+            guests[MAX_PVE_GUESTS]["vmid"] = json!(-1);
+            assert!(parse_guests(&guests).is_err());
+
+            let cleared = Report::parse(r#"{"disks":[],"routes":[],"zfs":null}"#)?;
+            assert!(cleared.disks().unwrap().is_empty());
+            assert!(cleared.routes().is_none() && cleared.zfs().is_none());
+            assert!(Report::parse("{}")?.disks().is_none());
+            assert!(Report::parse(r#"{"disks":null}"#).is_err());
+        }
+
+        typed_minutes_keep_sparse_means_peaks_and_latest_live_values {
+            let (app, node, _rx, mut state) = connected();
+            for (second, params) in [
+                (0, json!({"cpu": 30, "mem_used": 12, "mem_total": 42, "net_rx": 800})),
+                (30, json!({"temp": 42, "cpu_steal": 4, "net_tx": 700})),
+                (60, json!({"cpu": 12, "mem_used": 15, "net_rx": 55, "net_tx": 88})),
+            ] {
+                let frame = json!({"method": "report", "params": params});
+                feed(&app, node, &mut state, second, &frame.to_string())?;
+            }
+            app.db.commit_batch();
+            let rows = app.db.metrics(node, Span::minutes(0, 60))?;
+            let [row] = rows.as_slice() else { panic!("expected one complete minute") };
+            let agents = app.agents();
+            assert_eq!(agents[&node].interval(), Some(30));
+            assert_eq!(agents[&node].reported_at(), Some(arrival_sec(60).at.timestamp()));
+            drop(agents);
+            assert_eq!(row["cpu"], 21.0);
+            assert_eq!(row["cpu_max"], 30.0);
+            assert_eq!(row["mem_used"], 14);
+            assert_eq!(row["cpu_steal"], 4.0);
+            assert_eq!(row["temp"], 42.0);
+            assert_eq!(row["net_rx"], 55);
+            assert_eq!(row["net_tx"], 88);
+            assert_eq!(row["net_rx_max"], 800);
+            assert_eq!(row["net_tx_max"], 700);
+            assert_eq!(app.db.node(node)?.unwrap().mem_total, 42);
+            assert_eq!(app.agents()[&node].metrics_json()["cpu"], 12);
+        }
+    }
+
+    @check(app = App::isolated()) {
+        auth_enlist_release_and_bearer_rules {
+            let tok = crate::auth::random_token();
+            let id = app.db.seed_node("n", false, &tok);
+
+            let mk_hdr = |value: &str| HeaderMap::from_iter([(header::AUTHORIZATION, value.parse().unwrap())]);
+            assert_eq!(verify_bearer(&app, &mk_hdr(&format!("Bearer {tok}"))).ok(), Some((id, tok.as_str())));
+            assert!(verify_bearer(&app, &HeaderMap::new()).is_err());
+            assert!(verify_bearer(&app, &mk_hdr("Bearer wrong")).is_err());
+            assert_eq!(bearer(&mk_hdr("Bearer ")), None);
+
+            assert!(register_session(&app, id, &tok).is_some());
+            app.db.reset_token(id, &crate::auth::random_token()).unwrap();
+            app.agents_mut().remove(&id);
+            assert!(register_session(&app, id, &tok).is_none());
+
+            // Stale release must never evict newer session
+            let (t1, _) = mpsc::channel(1);
+            let (t2, _) = mpsc::channel(1);
+            app.agents_mut().insert(id, Agent::new(1, t1));
+            app.agents_mut().insert(id, Agent::new(2, t2));
+            assert!(unregister_session(&app, id, 1).is_none());
+            assert!(app.agents().contains_key(&id));
+        }
+
+        config_ack_suppresses_only_the_matching_revision {
+            let node = add_node(&app);
+            let update = |flags| app.db.update_node(node, &NodePatch {
+                watch_targets: Some("dns, , http ".into()),
+                probe_extra: Some(flags),
+                ..Default::default()
+            });
+            assert!(update(5)?);
+            let raw = pending_node_config(&app, node, "")?.unwrap();
+            let frame: Value = serde_json::from_str(&raw)?;
+            let params = &frame["params"];
+            assert_eq!(params["watch_targets"], json!(["dns", "http"]));
+            assert_eq!(params["enable_route_check"], true);
+            assert_eq!(params["enable_unlock_check"], false);
+            assert_eq!(params["enable_ssh_audit"], true);
+            assert_eq!(params["enable_homelab"], false);
+            let ack = params["revision"].as_str().unwrap();
+            assert!(pending_node_config(&app, node, ack)?.is_none());
+            assert!(update(13)?);
+            assert!(pending_node_config(&app, node, ack)?.is_some());
+        }
+
+        flushing_one_node_leaves_other_pending_counters_untouched {
+            let (first, _first_rx) = connect_node(&app);
+            let (second, _second_rx) = connect_node(&app);
+            for id in [first, second] {
+                let mut connection = ConnState::default();
+                for (at, rx) in [(0, 200), (5, 800)] {
+                    feed(&app, id, &mut connection, at, &mk_report("same-boot", rx, 20))?;
+                }
+            }
+            book_held(&app, Some(first));
+            book_held(&app, Some(first));
+            assert_eq!(rx_total(&app, first), 600);
+            assert_eq!(rx_total(&app, second), 0);
+            book_held(&app, None);
+            assert_eq!(rx_total(&app, second), 600);
+            assert_eq!(rx_total(&app, first), 600);
+        }
+
+        holding_readings_matches_immediate_booking_and_recovers_on_rollback {
+            let (held, immediate) = (add_node(&app), add_node(&app));
+            app.db
+                .update_nodes(
+                    &[held, immediate],
+                    &NodePatch { traffic_reset_time: Some(17), ..Default::default() },
+                )?;
+            for sec in 0..200u64 {
+                let (ep, rx, tx) = if sec < 150 {
+                    ("a", 10_000 + sec as i64 * 1000, 5_000 + sec as i64 * 300)
+                } else {
+                    ("b", 100 + (sec - 150) as i64 * 700, 50 + (sec - 150) as i64 * 200)
+                };
+                let arr = arrival_sec(sec);
+                let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
+                record_reading(&app, held, &sample, None)?;
+                app.db.accumulate(immediate, sample.ledger(), None)?;
+            }
+            book_held(&app, Some(held));
+            assert_eq!(app.db.stored_traffic(held), app.db.stored_traffic(immediate));
+
+            // Rollback recovery
+            let (rb_id, _rx) = connect_node(&app);
+            let mut st = ConnState::default();
+            feed(&app, rb_id, &mut st, 0, &mk_report("rb-a", 1_000, 0))?;
+            app.db.execute_for_test(
+                "CREATE TRIGGER fail_m BEFORE INSERT ON metric BEGIN SELECT RAISE(ROLLBACK, 'full'); END",
+            );
+            assert!(feed(&app, rb_id, &mut st, 60, &mk_report("rb-a", 5_000, 0)).is_err());
+            app.db.execute_for_test("DROP TRIGGER fail_m");
+            feed(&app, rb_id, &mut st, 70, &mk_report("rb-b", 100, 0))?;
+            assert_eq!(rx_total(&app, rb_id), 4_000);
+        }
+    }
+
+    @check((app, id, _rx, mut st) = connected()) {
+        reports_validation_counters_and_contract_coverage {
+            feed(&app, id, &mut st, 0, &mk_report("b1", 1_000, 500)).unwrap();
+            let snap = app.agents()[&id].metrics_json();
+            for bad in [
+                json!({"load": null}),
+                json!({"load": [1, "x", 3]}),
+                json!({"cpu": -1}),
+                json!([]),
+            ] {
+                assert!(Report::parse(&bad.to_string())
+                    .and_then(|r| ingest_report(&app, id, r, arrival_sec(15)))
+                    .is_err());
+                assert_eq!(app.agents()[&id].metrics_json(), snap);
+            }
+
+            // Counter saturation & ignoring missing epoch/counters
+            let totals = TrafficPatch { total_rx: Some(i64::MAX - 5), ..TrafficPatch::default() };
+            app.db.set_traffic(id, &totals)?;
+            for (second, count) in [(120, 0), (180, i64::MAX)] {
+                let input = json!({"boot_id": "sat", "net_rx_total": count, "net_tx_total": 0});
+                ingest_report(&app, id, Report::parse(&input.to_string())?, arrival_sec(second))?;
+            }
+            assert_eq!(rx_total(&app, id), i64::MAX);
+
+            // Contract check matches Report numeric fields
+            let fields: Vec<_> = contract_fields().map(|(key, _)| key).collect();
+            for req in ["uptime", "mem_total", "swap_total", "disk_total", "boot_id", "net_rx_total"] {
+                assert!(fields.contains(&req));
+            }
+            let mut names = Report::default().numeric_entries().map(|(key, _)| key).to_vec();
+            let mut covered = fields;
+            covered.retain(|key| !matches!(*key,
+                "boot_id" | "load" | "disks" | "containers" | "gpus" | "smart" | "routes"
+                    | "services" | "unlocks" | "pve" | "ups" | "zfs"
+            ));
+            for keys in [&mut names, &mut covered] {
+                keys.sort_unstable();
+            }
+            assert_eq!(names, covered);
+        }
+
+        minute_aggregation_traffic_booking_and_teardown {
+            let task = add_probe(&app, id, "p1");
+
+            for sec in 0..60 {
+                feed(&app, id, &mut st, sec, &mk_report("b1", 1_000 + sec as i64 * 100, 0))?;
+            }
+            assert_eq!(rx_total(&app, id), 0);
+            assert!(app.db.metrics(id, Span::minutes(0, 60))?.is_empty());
+
+            feed(&app, id, &mut st, 60, &mk_report("b1", 7_000, 0))?;
+            assert_eq!(rx_total(&app, id), 5_900);
+            assert_eq!(app.db.metrics(id, Span::minutes(0, 60))?.len(), 1);
+
+            // Held reading & pings flush on teardown
+            feed(&app, id, &mut st, 70, &mk_report("b1", 9_000, 0))?;
+            feed(&app, id, &mut st, 71, &mk_ping(task, 33))?;
+            let ended = unregister_session(&app, id, 1).expect("session was live");
+            teardown_session(&app, id, Some(&ended), &mut st);
+            assert_eq!(rx_total(&app, id), 8_000);
+            assert_eq!(recorded_pings(&app, id), vec![(task, 33)]);
+        }
+
+        sticky_fields_spacing_geo_and_extended_telemetry_roundtrip {
+
+            // Sticky fields survive dropped & refused reports
+            let mut send = |ms, params: Value| {
+                let frame = json!({"method":"report", "params": params}).to_string();
+                Inbound { app: &app, node_id: id, arrival: arrival_ms(ms) }.dispatch("ip", &frame, &mut st)
+            };
+            for (millis, cpu, counter, extra) in [
+                (0, 1.0, 10, json!({
+                    "boot_id": "b1", "iface": "eth0", "mem_total": 1000,
+                    "swap_total": 0, "disk_total": 5000,
+                })),
+                (200, 2.0, 20, json!({"disk_total": 6000})),
+                (1_000, 3.0, 30, json!({"iface": "x".repeat(IFACE_MAX_BYTES + 5)})),
+            ] {
+                let mut params = extra;
+                params["cpu"] = json!(cpu);
+                params["net_rx_total"] = json!(counter);
+                params["net_tx_total"] = json!(counter);
+                send(millis, params)?;
+            }
+            let live = app.agents()[&id].metrics_json();
+            assert_eq!(live["disk_total"], 6000);
+            assert_eq!(live["iface"], "eth0");
+            assert_eq!(live["boot_id"], "b1");
+
+            assert!(send(2_000, json!({"mem_total": 2000, "cpu": "bad"})).is_err());
+            assert_eq!(app.agents()[&id].metrics_json(), live);
+            send(3_000, json!({"cpu": 4.0})).unwrap();
+            assert_eq!(app.agents()[&id].metrics_json()["mem_total"], 2000);
+
+            // Geo IP & RIR WHOIS parsing
+            assert!(!public("10.0.0.1".parse().unwrap()));
+            assert!(!public("100.64.0.1".parse().unwrap()));
+            assert!(!public("198.18.0.1".parse().unwrap()));
+            assert!(public("1.1.1.1".parse().unwrap()));
+            assert!(public("2401:b60:1c::5".parse().unwrap()));
+            assert_eq!(
+                pick_lookup_ip("198.51.100.77", "192.168.1.5", "2409:8a1e::5").map(|a| a.to_string()),
+                Some("2409:8a1e::5".into())
+            );
+            assert_eq!(iso2_country(" jp\n").as_deref(), Some("JP"));
+            assert_eq!(iso2_country("USA"), None);
+            assert_eq!(
+                parse_ripestat_whois_country(
+                    r#"{"data":{"records":[[{"key":"country","value":"SG"}]]}}"#
+                )
+                .as_deref(),
+                Some("SG")
+            );
+
+            // Extended caps & CBOR decode + ops/config/ssh_event
+            fn inventory(count: usize, item: impl Fn(usize) -> Value) -> Vec<Value> {
+                (0..count).map(item).collect()
+            }
+            let mut payload = json!({
+                "boot_id": "b2", "cpu": 10.0, "ssh_alert_ip": "198.51.100.200",
+                "net_rx_total": 100, "net_tx_total": 100
+            });
+            payload["disks"] = Value::Array(inventory(20, |i| json!({"mount": format!("/d{i}<x>"), "fs": "ext4", "total": 100u64, "used": 50u64})));
+            payload["containers"] = Value::Array(inventory(40, |i| json!({"name": format!("c{i}"), "image": "img", "state": "running", "status": "Up", "cpu": 1.0, "mem": 10u64})));
+            payload["gpus"] = Value::Array(inventory(12, |i| json!({"name": format!("g{i}"), "util": 120.0, "mem_used": 1u64, "mem_total": 2u64, "temp": 50.0, "power_w": 100.0})));
+            payload["smart"] = Value::Array(inventory(20, |i| json!({"device": format!("nvme{i}"), "model": "m", "health": "ok", "temp": 40.0, "wear_pct": 120})));
+            let extended = rpc("report", payload);
+            let cbor = crate::cbor_wire::encode(&extended);
+            let decoded = crate::cbor_wire::decode_to_json_string(&cbor).unwrap();
+            feed(&app, id, &mut st, 10, &decoded).unwrap();
+            let m = app.agents()[&id].metrics_json();
+            assert_eq!(m["disks"].as_array().unwrap().len(), MAX_DISKS);
+            assert_eq!(m["containers"].as_array().unwrap().len(), MAX_CONTAINERS);
+            assert_eq!(m["gpus"].as_array().unwrap().len(), MAX_GPUS);
+            assert_eq!(m["gpus"][0]["util"], 100.0);
+            assert_eq!(m["smart"].as_array().unwrap().len(), MAX_SMART);
+            assert_eq!(m["smart"][0]["wear_pct"], 100);
+            assert!(m.get("ssh_alert_ip").is_none());
+
+            // Ops command & node config
+            let (tx, _rx2) = mpsc::channel(2);
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+            app.agents_mut().insert(id, Agent::with_cmd(5, tx, cmd_tx));
+            st.session_id = Some(5);
+            push_node_config(&app, &[id]);
+            assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);
+            let (wtx, mut wrx) = tokio::sync::oneshot::channel();
+            app.fleet.replies.lock().unwrap().insert((id, 5, "r1".into()), wtx);
+            assert!(send_ops_exec(&app, id, 5, "p", "s", "k"));
+            assert!(cmd_rx.try_recv().unwrap().contains("ops_exec"));
+            feed(
+                &app,
+                id,
+                &mut st,
+                12,
+                &json!({"method":"ops_result","params":{"req_id":"r1","ok":true,"data":{"ok":1}}}).to_string(),
+            )
+            .unwrap();
+            assert!(wrx.try_recv().unwrap().ok);
+
+            // SSH event ack & dedup
+            let ev = json!({"method":"ssh_event","params":{"id":"aaaaaaaaaaaaaaaaaaaaaa","ip":"198.51.100.200"}}).to_string();
+            feed(&app, id, &mut st, 15, &ev).unwrap();
+            assert_eq!(st.pending_ssh_ack.take().as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaa"));
+        }
     }
 }

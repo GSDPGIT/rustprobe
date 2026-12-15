@@ -19,6 +19,7 @@ use ring::hmac;
 
 use crate::api::{answer, reply, App, BodyResult, Shared};
 use crate::auth::Admin;
+use crate::egress::percent_encode;
 use crate::db::{DdnsRuleInput, DdnsRuleRow, Node};
 use crate::netdiag::{is_public_ip, is_public_ipv4};
 
@@ -98,33 +99,24 @@ fn remember_peer<T: Copy + Eq>(
     changed
 }
 
+// A configured pin takes precedence even when invalid. Only unpinned
+// address families are allowed to fall back to a recent observed peer.
+fn effective_address<T: std::str::FromStr>(
+    pin: &str, observed: Option<(T, Instant)>, public: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    match pin.trim() {
+        "" => observed.filter(|(_, at)| at.elapsed() < PEER_TTL).map(|(ip, _)| ip),
+        configured => configured.parse().ok().filter(public),
+    }
+}
+
 fn dns_addresses(app: &App, node: &Node) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
     let peers = crate::db::lock(&app.fleet.peers);
     let peer = peers.get(&node.id);
-    let ipv4 = if node.ipv4_pin.trim().is_empty() {
-        peer.and_then(|p| p.v4).filter(|(_, at)| at.elapsed() < PEER_TTL).map(|(ip, _)| ip)
-    } else {
-        node.ipv4_pin.trim().parse().ok().filter(|ip| is_public_ipv4(*ip))
-    };
-    let ipv6 = if node.ipv6_pin.trim().is_empty() {
-        peer.and_then(|p| p.v6).filter(|(_, at)| at.elapsed() < PEER_TTL).map(|(ip, _)| ip)
-    } else {
-        node.ipv6_pin.trim().parse().ok().filter(|ip| is_public_ip(IpAddr::V6(*ip)))
-    };
-    (ipv4, ipv6)
-}
-
-/// RFC 3986 percent-encoding required by Aliyun OpenAPI RPC signatures.
-pub fn rfc3986_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    (
+        effective_address(&node.ipv4_pin, peer.and_then(|p| p.v4), |v| is_public_ipv4(*v)),
+        effective_address(&node.ipv6_pin, peer.and_then(|p| p.v6), |v| is_public_ip(IpAddr::V6(*v))),
+    )
 }
 
 /// Builds a signed Aliyun Alidns OpenAPI query string using `HMAC-SHA1`.
@@ -149,15 +141,15 @@ pub fn build_aliyun_signed_query(
 
     let canonical: String = params
         .iter()
-        .map(|(k, v)| format!("{}={}", rfc3986_encode(k), rfc3986_encode(v)))
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
 
-    let string_to_sign = format!("GET&%2F&{}", rfc3986_encode(&canonical));
+    let string_to_sign = format!("GET&%2F&{}", percent_encode(&canonical));
     let signing_key = format!("{access_key_secret}&");
     let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, signing_key.as_bytes());
     let sig = BASE64_STD.encode(hmac::sign(&key, string_to_sign.as_bytes()).as_ref());
-    format!("{canonical}&Signature={}", rfc3986_encode(&sig))
+    format!("{canonical}&Signature={}", percent_encode(&sig))
 }
 
 fn split_sub_and_root<'a>(fqdn: &'a str, explicit_root: &'a str) -> Result<(&'a str, &'a str)> {
@@ -215,8 +207,8 @@ impl Update<'_> {
         }
         let name = self.rule.record_name.trim();
         let token = self.rule.token.trim();
-        let base = format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records", rfc3986_encode(zone));
-        let url = format!("{base}?type={}&name={}", rfc3986_encode(self.rtype), rfc3986_encode(name));
+        let base = format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records", percent_encode(zone));
+        let url = format!("{base}?type={}&name={}", percent_encode(self.rtype), percent_encode(name));
         let list = provider_json(http.get(url).bearer_auth(token), "Cloudflare API").await?;
         if list["success"].as_bool() != Some(true) {
             bail!("Cloudflare 查询记录失败");
@@ -228,7 +220,7 @@ impl Update<'_> {
                 if record["content"].as_str() == Some(self.ip) {
                     return Ok(());
                 }
-                let update = http.put(format!("{base}/{}", rfc3986_encode(id)));
+                let update = http.put(format!("{base}/{}", percent_encode(id)));
                 (update, "Cloudflare update", "Cloudflare 更新记录失败")
             }
             None => (http.post(base), "Cloudflare create", "Cloudflare 创建记录失败"),
@@ -331,10 +323,10 @@ impl Update<'_> {
         };
         let name = self.rule.record_name.trim();
         let rendered = template
-            .replace("{{ip}}", &rfc3986_encode(self.ip))
-            .replace("{{ipv4}}", &rfc3986_encode(ipv4))
-            .replace("{{ipv6}}", &rfc3986_encode(ipv6))
-            .replace("{{domain}}", &rfc3986_encode(name))
+            .replace("{{ip}}", &percent_encode(self.ip))
+            .replace("{{ipv4}}", &percent_encode(ipv4))
+            .replace("{{ipv6}}", &percent_encode(ipv6))
+            .replace("{{domain}}", &percent_encode(name))
             .replace("{{type}}", self.rtype);
         let endpoint = crate::egress::public_https_url(&rendered)
             .ok_or_else(|| anyhow!("Webhook DDNS 仅允许公网 HTTPS 地址"))?;
@@ -363,10 +355,8 @@ async fn execute_rule_sync(app: &App, rule: &DdnsRuleRow) -> Result<(String, Str
     let targets = [("A", v4.as_str(), mode != "ipv6"), ("AAAA", v6.as_str(), dual || mode == "ipv6")];
     let mut synced = Vec::new();
     let mut errors = Vec::new();
-    for (rtype, ip, enabled) in targets {
-        if !enabled || ip.is_empty() {
-            continue;
-        }
+    let active = targets.into_iter().filter(|(_, ip, enabled)| *enabled && !ip.is_empty());
+    for (rtype, ip, _) in active {
         let change = Update { rule, rtype, ip };
         let operation = async {
             match rule.provider.as_str() {
@@ -404,7 +394,7 @@ async fn sync_rule_and_record(app: &App, id: i64) -> Result<String> {
         Ok(state) => state,
         Err(error) => (String::new(), error.to_string()),
     };
-    app.db.save_ddns_sync_result(rule.id, &ips, Utc::now().timestamp(), &error)?;
+    app.db.save_ddns_sync_result(rule.id, &ips, crate::unix_now(), &error)?;
     if !error.is_empty() {
         bail!("{error}");
     }
@@ -426,9 +416,7 @@ pub fn trigger_for_node(app: Shared, node_id: i64) {
 }
 
 pub async fn reconcile(app: Shared) {
-    let mut tick = crate::runtime::polling_clock(Duration::from_secs(30));
-    loop {
-        tick.tick().await;
+    crate::runtime::poll_while(Duration::from_secs(30), || async {
         {
             let now = Instant::now();
             crate::db::lock(&app.fleet.peers).retain(|_, peer| {
@@ -436,17 +424,18 @@ pub async fn reconcile(app: Shared) {
                     || peer.v6.is_some_and(|(_, at)| now.duration_since(at) < PEER_TTL)
             });
         }
-        let Ok(rules) = app.db.ddns_rules() else { continue };
-        let now = Utc::now().timestamp();
-        for rule in rules {
+        let Ok(rules) = app.db.ddns_rules() else { return true };
+        let now = crate::unix_now();
+        let due = rules.iter().filter(|rule| {
             let interval = if rule.last_error.is_empty() { RECONCILE_SECS } else { 60 };
-            if !rule.enabled || now.saturating_sub(rule.last_sync_at) < interval {
-                continue;
-            }
-            let Ok(_permit) = DNS_UPDATE.acquire().await else { return };
+            rule.enabled && now.saturating_sub(rule.last_sync_at) >= interval
+        });
+        for rule in due {
+            let Ok(_permit) = DNS_UPDATE.acquire().await else { return false };
             let _ = sync_rule_and_record(&app, rule.id).await;
         }
-    }
+        true
+    }).await
 }
 
 fn validate_ddns_body(b: DdnsRuleInput, is_create: bool) -> ApiResult<DdnsRuleInput> {
@@ -541,35 +530,46 @@ pub async fn sync_ddns_rule_now(Admin(app): Admin, Path(id): Path<i64>) -> Respo
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+scenarios! {
+    @check {
+        pins_override_fresh_observations_even_when_invalid {
+            let peer = Ipv4Addr::new(1, 1, 1, 1);
+            let observed = Some((peer, Instant::now()));
+            for (pin, expected) in [
+                (" ", Some(peer)),
+                (" 8.8.8.8 ", Some(Ipv4Addr::new(8, 8, 8, 8))),
+                ("invalid", None),
+                ("127.0.0.1", None),
+            ] {
+                assert_eq!(effective_address(pin, observed, |v| is_public_ipv4(*v)), expected, "{pin}");
+            }
+            assert_eq!(percent_encode("a Z+~/中"), "a%20Z%2B~%2F%E4%B8%AD");
+        }
 
-    #[test]
-    fn aliyun_rpc_signature_and_fqdn_split_are_deterministic() {
-        let q = build_aliyun_signed_query(
-            "testid",
-            "testsecret",
-            &[("Action", "DescribeSubDomainRecords"), ("SubDomain", "hk1.example.com")],
-            "2026-12-02T00:00:00Z",
-            "nonce123",
-        );
-        assert!(q.contains("AccessKeyId=testid"));
-        assert!(q.contains("Signature="));
+        aliyun_rpc_signature_and_fqdn_split_are_deterministic {
+            let q = build_aliyun_signed_query(
+                "testid",
+                "testsecret",
+                &[("Action", "DescribeSubDomainRecords"), ("SubDomain", "hk1.example.com")],
+                "2026-12-02T00:00:00Z",
+                "nonce123",
+            );
+            assert!(q.contains("AccessKeyId=testid"));
+            assert!(q.contains("Signature="));
 
-        assert_eq!(split_sub_and_root("hk1.example.com", "").unwrap(), ("hk1", "example.com"));
-        assert_eq!(split_sub_and_root("a.b.example.com", "example.com").unwrap(), ("a.b", "example.com"));
-        assert_eq!(split_sub_and_root("example.com", "example.com").unwrap(), ("@", "example.com"));
-    }
+            assert_eq!(split_sub_and_root("hk1.example.com", "").unwrap(), ("hk1", "example.com"));
+            assert_eq!(split_sub_and_root("a.b.example.com", "example.com").unwrap(), ("a.b", "example.com"));
+            assert_eq!(split_sub_and_root("example.com", "example.com").unwrap(), ("@", "example.com"));
+        }
 
-    #[test]
-    fn untrusted_proxy_headers_fail_closed_while_direct_public_peer_passes() {
-        let public_peer: IpAddr = "93.184.216.34".parse().unwrap();
-        let empty = axum::http::HeaderMap::new();
-        assert_eq!(trusted_observed_address(public_peer, &empty), Some(public_peer));
+        untrusted_proxy_headers_fail_closed_while_direct_public_peer_passes {
+            let public_peer: IpAddr = "93.184.216.34".parse().unwrap();
+            let empty = axum::http::HeaderMap::new();
+            assert_eq!(trusted_observed_address(public_peer, &empty), Some(public_peer));
 
-        let mut proxied = axum::http::HeaderMap::new();
-        proxied.insert("x-forwarded-for", "1.1.1.1".parse().unwrap());
-        assert_eq!(trusted_observed_address(public_peer, &proxied), None);
+            let mut proxied = axum::http::HeaderMap::new();
+            proxied.insert("x-forwarded-for", "1.1.1.1".parse().unwrap());
+            assert_eq!(trusted_observed_address(public_peer, &proxied), None);
+        }
     }
 }

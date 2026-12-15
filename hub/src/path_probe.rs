@@ -440,207 +440,206 @@ pub async fn run(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{body::{to_bytes, Body}, http::Request as HttpRequest, Router};
-    use tower::ServiceExt;
-    use crate::{agent_ws::Agent, auth::sha256, db::Db};
+scenarios! {
+    shared {
+        use axum::{body::{to_bytes, Body}, http::Request as HttpRequest, Router};
+        use tower::ServiceExt;
+        use crate::{agent_ws::Agent, auth::sha256, db::Db};
 
-    fn routes(include_viewer: bool) -> (Shared, Router) {
-        let state = Arc::new(App::for_test(Db::memory()));
-        state.db.create_session(&sha256("admin"), i64::MAX).expect("admin fixture");
-        if include_viewer {
-            state.db.create_user_session(&sha256("viewer"), i64::MAX, 1, "view", "viewer", "").expect("viewer fixture");
-        }
-        let service = crate::router(state.clone());
-        (state, service)
-    }
-
-    fn attach(app: &App, alias: &str, session: u64, download: bool) -> (Peer, mpsc::Receiver<String>) {
-        let id = app.db.seed_node(alias, false, &format!("token-{session}"));
-        let (cmd_tx, rx) = mpsc::channel(2);
-        app.agents_mut().insert(id, Agent::with_cmd(session, mpsc::channel(1).0, cmd_tx));
-        let capability =
-            Capability { alias: alias.to_owned(), targets: vec![Target { id: "public".into(), download }] };
-        let peer = (id, session);
-        advertise(app, peer, capability);
-        (peer, rx)
-    }
-
-    fn http(method: &str, session: &str, body: Value) -> HttpRequest<Body> {
-        HttpRequest::builder()
-            .method(method)
-            .uri("/api/path-probes")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
-            .header("sec-fetch-site", "same-origin")
-            .body(Body::from(body.to_string()))
-            .unwrap()
-    }
-
-    async fn response_json(response: Response) -> Value {
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
-
-    async fn next_command(rx: &mut mpsc::Receiver<String>) -> String {
-        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()
-    }
-
-    #[tokio::test]
-    async fn path_probe_routes_require_admin_and_correlate_replies_to_the_current_entry() {
-        let (app, routes) = routes(true);
-        let (entry, mut rx) = attach(&app, "entry", 11, false);
-        let (exit, _exit_rx) = attach(&app, "exit", 12, true);
-        let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
-        for (session, expected) in [("", StatusCode::UNAUTHORIZED), ("viewer", StatusCode::FORBIDDEN)] {
-            for (method, data) in [("GET", Value::Null), ("POST", payload.clone())] {
-                let request = http(method, session, data);
-                let reply = routes.clone().oneshot(request).await.expect("test service");
-                assert_eq!(reply.status(), expected, "{method} for {session}");
+        fn routes(include_viewer: bool) -> (Shared, Router) {
+            let state = Arc::new(App::for_test(Db::memory()));
+            state.db.create_session(&sha256("admin"), i64::MAX).expect("admin fixture");
+            if include_viewer {
+                state.db.create_user_session(&sha256("viewer"), i64::MAX, 1, "view", "viewer", "").expect("viewer fixture");
             }
-        }
-        let response = routes.clone().oneshot(http("GET", "admin", Value::Null)).await.unwrap();
-        let body = response_json(response).await;
-        let nodes = body["nodes"].as_array().unwrap();
-        assert!(nodes.contains(&json!({
-            "id": exit.0, "name":"exit", "alias":"exit", "targets":[{"id":"public","download":true}]
-        })));
-        assert_eq!(nodes.len(), 2);
-        for invalid in [
-            json!({"nodes":[entry.0, entry.0], "target":"public", "mode":"latency"}),
-            json!({"nodes":[entry.0], "target":"public", "mode":"download"}),
-            json!({"nodes":[exit.0], "target":"https://example.test", "mode":"download"}),
-        ] {
-            let response = routes.clone().oneshot(http("POST", "admin", invalid)).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let service = crate::router(state.clone());
+            (state, service)
         }
 
-        let serve = routes.oneshot(http("POST", "admin", payload));
-        let reply = async {
-            let queued = next_command(&mut rx).await;
-            let outbound = app.path_probes.outbound(entry, queued).unwrap();
-            let command: Value = serde_json::from_str(&outbound).unwrap();
-            let id = command["params"]["id"].as_str().unwrap();
-            assert_eq!(id.len(), 32);
-            assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        fn attach(app: &App, alias: &str, session: u64, download: bool) -> (Peer, mpsc::Receiver<String>) {
+            let id = app.db.seed_node(alias, false, &format!("token-{session}"));
+            let (cmd_tx, rx) = mpsc::channel(2);
+            app.agents_mut().insert(id, Agent::with_cmd(session, mpsc::channel(1).0, cmd_tx));
+            let capability =
+                Capability { alias: alias.to_owned(), targets: vec![Target { id: "public".into(), download }] };
+            let peer = (id, session);
+            advertise(app, peer, capability);
+            (peer, rx)
+        }
+
+        fn http(method: &str, session: &str, body: Value) -> HttpRequest<Body> {
+            HttpRequest::builder()
+                .method(method)
+                .uri("/api/path-probes")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+
+        async fn response_json(response: Response) -> Value {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        async fn next_command(rx: &mut mpsc::Receiver<String>) -> String {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()
+        }
+    }
+
+    @task {
+        path_probe_routes_require_admin_and_correlate_replies_to_the_current_entry {
+            let (app, routes) = routes(true);
+            let (entry, mut rx) = attach(&app, "entry", 11, false);
+            let (exit, _exit_rx) = attach(&app, "exit", 12, true);
+            let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
+            for (session, expected) in [("", StatusCode::UNAUTHORIZED), ("viewer", StatusCode::FORBIDDEN)] {
+                for (method, data) in [("GET", Value::Null), ("POST", payload.clone())] {
+                    let request = http(method, session, data);
+                    let reply = routes.clone().oneshot(request).await.expect("test service");
+                    assert_eq!(reply.status(), expected, "{method} for {session}");
+                }
+            }
+            let response = routes.clone().oneshot(http("GET", "admin", Value::Null)).await.unwrap();
+            let body = response_json(response).await;
+            let nodes = body["nodes"].as_array().unwrap();
+            assert!(nodes.contains(&json!({
+                "id": exit.0, "name":"exit", "alias":"exit", "targets":[{"id":"public","download":true}]
+            })));
+            assert_eq!(nodes.len(), 2);
+            for invalid in [
+                json!({"nodes":[entry.0, entry.0], "target":"public", "mode":"latency"}),
+                json!({"nodes":[entry.0], "target":"public", "mode":"download"}),
+                json!({"nodes":[exit.0], "target":"https://example.test", "mode":"download"}),
+            ] {
+                let response = routes.clone().oneshot(http("POST", "admin", invalid)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+
+            let serve = routes.oneshot(http("POST", "admin", payload));
+            let reply = async {
+                let queued = next_command(&mut rx).await;
+                let outbound = app.path_probes.outbound(entry, queued).unwrap();
+                let command: Value = serde_json::from_str(&outbound).unwrap();
+                let id = command["params"]["id"].as_str().unwrap();
+                assert_eq!(id.len(), 32);
+                assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                assert_eq!(
+                    command,
+                    json!({"method":"path_probe", "params":{
+                        "id":id, "route":["entry", "exit"], "target":"public", "mode":"latency"
+                    }})
+                );
+                let raw = json!({"id":id, "result":{"end_to_end_us":100, "exit_rtt_us":30}}).to_string();
+                app.path_probes.complete(exit, serde_json::from_str(&raw).unwrap());
+                app.path_probes.complete((entry.0, entry.1 + 1), serde_json::from_str(&raw).unwrap());
+                assert_eq!(lock(&app.path_probes.inner).waiters.len(), 1);
+                app.path_probes.complete(entry, serde_json::from_str(&raw).unwrap());
+            };
+            let (response, ()) = tokio::join!(serve, reply);
+            let response = response.unwrap();
             assert_eq!(
-                command,
-                json!({"method":"path_probe", "params":{
-                    "id":id, "route":["entry", "exit"], "target":"public", "mode":"latency"
-                }})
+                response_json(response).await,
+                json!({
+                    "end_to_end_us":100, "exit_rtt_us":30, "bytes":null, "elapsed_us":null, "error":null
+                })
             );
-            let raw = json!({"id":id, "result":{"end_to_end_us":100, "exit_rtt_us":30}}).to_string();
-            app.path_probes.complete(exit, serde_json::from_str(&raw).unwrap());
-            app.path_probes.complete((entry.0, entry.1 + 1), serde_json::from_str(&raw).unwrap());
-            assert_eq!(lock(&app.path_probes.inner).waiters.len(), 1);
-            app.path_probes.complete(entry, serde_json::from_str(&raw).unwrap());
-        };
-        let (response, ()) = tokio::join!(serve, reply);
-        let response = response.unwrap();
-        assert_eq!(
-            response_json(response).await,
-            json!({
-                "end_to_end_us":100, "exit_rtt_us":30, "bytes":null, "elapsed_us":null, "error":null
-            })
-        );
-        assert!(lock(&app.path_probes.inner).waiters.is_empty());
+            assert!(lock(&app.path_probes.inner).waiters.is_empty());
+        }
     }
 
-    #[tokio::test]
-    async fn path_probe_alias_collisions_hide_nodes_and_cancel_pending_routes() {
-        let (app, routes) = routes(false);
-        let (entry, mut rx) = attach(&app, "entry", 21, false);
-        let (exit, _exit_rx) = attach(&app, "exit", 22, true);
-        let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
-        let serve = routes.clone().oneshot(http("POST", "admin", payload.clone()));
-        let advertise_duplicate = async {
-            let marker = next_command(&mut rx).await;
-            let (_duplicate, duplicate_rx) = attach(&app, "exit", 23, false);
-            assert!(app.path_probes.outbound(entry, marker).is_none());
-            duplicate_rx
-        };
-        let (response, _duplicate_rx) = tokio::join!(serve, advertise_duplicate);
-        assert_eq!(response.unwrap().status(), StatusCode::CONFLICT);
-        let response = routes.clone().oneshot(http("GET", "admin", Value::Null)).await.unwrap();
-        assert_eq!(response_json(response).await["nodes"].as_array().unwrap().len(), 1);
-        let response = routes.oneshot(http("POST", "admin", payload)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+    @task((app, routes) = routes(false)) {
+        path_probe_alias_collisions_hide_nodes_and_cancel_pending_routes {
+            let (entry, mut rx) = attach(&app, "entry", 21, false);
+            let (exit, _exit_rx) = attach(&app, "exit", 22, true);
+            let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
+            let serve = routes.clone().oneshot(http("POST", "admin", payload.clone()));
+            let advertise_duplicate = async {
+                let marker = next_command(&mut rx).await;
+                let (_duplicate, duplicate_rx) = attach(&app, "exit", 23, false);
+                assert!(app.path_probes.outbound(entry, marker).is_none());
+                duplicate_rx
+            };
+            let (response, _duplicate_rx) = tokio::join!(serve, advertise_duplicate);
+            assert_eq!(response.unwrap().status(), StatusCode::CONFLICT);
+            let response = routes.clone().oneshot(http("GET", "admin", Value::Null)).await.unwrap();
+            assert_eq!(response_json(response).await["nodes"].as_array().unwrap().len(), 1);
+            let response = routes.oneshot(http("POST", "admin", payload)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn path_probe_expiry_returns_gateway_timeout_and_skips_queued_work() {
-        let (app, routes) = routes(false);
-        let (entry, mut rx) = attach(&app, "entry", 31, false);
-        let payload = json!({"nodes":[entry.0], "target":"public", "mode":"latency"});
-        let serve = routes.oneshot(http("POST", "admin", payload));
-        let expire = async {
-            let marker = next_command(&mut rx).await;
+    @paused((app, routes) = routes(false)) {
+        path_probe_expiry_returns_gateway_timeout_and_skips_queued_work {
+            let (entry, mut rx) = attach(&app, "entry", 31, false);
+            let payload = json!({"nodes":[entry.0], "target":"public", "mode":"latency"});
+            let serve = routes.oneshot(http("POST", "admin", payload));
+            let expire = async {
+                let marker = next_command(&mut rx).await;
+                tokio::time::advance(DEADLINE).await;
+                assert!(app.path_probes.outbound(entry, marker).is_none());
+            };
+            let (response, ()) = tokio::join!(serve, expire);
+            assert_eq!(response.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+            assert!(lock(&app.path_probes.inner).waiters.is_empty());
+        }
+    }
+
+    @paused(probes = Arc::new(Probes::default())) {
+        path_probe_capacity_survives_cancellation_after_dispatch {
+            let (tx, mut rx) = mpsc::channel(4);
+            let latency = RunRequest { nodes: vec![1, 2], target: "public".into(), mode: Mode::Latency };
+            let reserve = |peer, exit| probes.start(&latency, vec![peer, exit], &["a", "b"], &tx, Instant::now());
+            let peer = (1, 10);
+            let exit = (2, 20);
+            let mut first = reserve(peer, exit).unwrap();
+            let dispatched = rx.recv().await.unwrap();
+            assert!(probes.outbound(peer, dispatched).is_some());
+            probes.disconnect(exit);
+            assert!(first.reply.try_recv().is_err());
+            drop(first);
+            assert!(matches!(reserve((3, 30), (4, 40)), Err(StartError::Busy)));
+            tokio::time::advance(START_COOLDOWN).await;
+            assert!(matches!(reserve((1, 11), (4, 40)), Err(StartError::Busy)));
+            let second = reserve((3, 30), (4, 40)).unwrap();
+            let queued = rx.recv().await.unwrap();
+            assert!(probes.outbound((3, 30), queued).is_some());
+            drop(second);
+            tokio::time::advance(START_COOLDOWN).await;
+            assert!(matches!(reserve((5, 50), (6, 60)), Err(StartError::Busy)));
             tokio::time::advance(DEADLINE).await;
-            assert!(app.path_probes.outbound(entry, marker).is_none());
-        };
-        let (response, ()) = tokio::join!(serve, expire);
-        assert_eq!(response.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
-        assert!(lock(&app.path_probes.inner).waiters.is_empty());
-    }
+            let third = reserve((5, 50), (6, 60)).unwrap();
+            drop(third);
+            assert!(probes.outbound((5, 50), rx.recv().await.unwrap()).is_none());
+            assert!(lock(&probes.inner).waiters.is_empty());
+        }
 
-    #[tokio::test(start_paused = true)]
-    async fn path_probe_capacity_survives_cancellation_after_dispatch() {
-        let probes = Arc::new(Probes::default());
-        let (tx, mut rx) = mpsc::channel(4);
-        let latency = RunRequest { nodes: vec![1, 2], target: "public".into(), mode: Mode::Latency };
-        let reserve = |peer, exit| probes.start(&latency, vec![peer, exit], &["a", "b"], &tx, Instant::now());
-        let peer = (1, 10);
-        let exit = (2, 20);
-        let mut first = reserve(peer, exit).unwrap();
-        let dispatched = rx.recv().await.unwrap();
-        assert!(probes.outbound(peer, dispatched).is_some());
-        probes.disconnect(exit);
-        assert!(first.reply.try_recv().is_err());
-        drop(first);
-        assert!(matches!(reserve((3, 30), (4, 40)), Err(StartError::Busy)));
-        tokio::time::advance(START_COOLDOWN).await;
-        assert!(matches!(reserve((1, 11), (4, 40)), Err(StartError::Busy)));
-        let second = reserve((3, 30), (4, 40)).unwrap();
-        let queued = rx.recv().await.unwrap();
-        assert!(probes.outbound((3, 30), queued).is_some());
-        drop(second);
-        tokio::time::advance(START_COOLDOWN).await;
-        assert!(matches!(reserve((5, 50), (6, 60)), Err(StartError::Busy)));
-        tokio::time::advance(DEADLINE).await;
-        let third = reserve((5, 50), (6, 60)).unwrap();
-        drop(third);
-        assert!(probes.outbound((5, 50), rx.recv().await.unwrap()).is_none());
-        assert!(lock(&probes.inner).waiters.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn path_probe_download_cooldown_and_result_bounds() {
-        let probes = Arc::new(Probes::default());
-        let (tx, mut rx) = mpsc::channel(2);
-        let download = RunRequest { nodes: vec![1], target: "public".into(), mode: Mode::Download };
-        let peer = (1, 10);
-        let reserve = || probes.start(&download, vec![peer], &["a"], &tx, Instant::now());
-        let mut first = reserve().unwrap();
-        probes.outbound(peer, rx.recv().await.unwrap()).unwrap();
-        let malformed =
-            json!({"id":first.id, "result":{"bytes":MAX_DOWNLOAD_BYTES + 1, "elapsed_us":1}}).to_string();
-        probes.complete(peer, serde_json::from_str(&malformed).unwrap());
-        assert!(matches!((&mut first.reply).await.unwrap(), Outcome::Malformed));
-        tokio::time::advance(DOWNLOAD_COOLDOWN - START_COOLDOWN).await;
-        assert!(matches!(reserve(), Err(StartError::Busy)));
-        tokio::time::advance(START_COOLDOWN).await;
-        let mut second = reserve().unwrap();
-        probes.outbound(peer, rx.recv().await.unwrap()).unwrap();
-        let measured =
-            json!({"id":second.id, "result":{"bytes":MAX_DOWNLOAD_BYTES, "elapsed_us":1}}).to_string();
-        probes.complete(peer, serde_json::from_str(&measured).unwrap());
-        assert!(matches!(
-            (&mut second.reply).await.unwrap(),
-            Outcome::Measured(Measurement { bytes: Some(MAX_DOWNLOAD_BYTES), elapsed_us: Some(1), .. })
-        ));
+        path_probe_download_cooldown_and_result_bounds {
+            let (tx, mut rx) = mpsc::channel(2);
+            let download = RunRequest { nodes: vec![1], target: "public".into(), mode: Mode::Download };
+            let peer = (1, 10);
+            let reserve = || probes.start(&download, vec![peer], &["a"], &tx, Instant::now());
+            let mut first = reserve().unwrap();
+            probes.outbound(peer, rx.recv().await.unwrap()).unwrap();
+            let malformed =
+                json!({"id":first.id, "result":{"bytes":MAX_DOWNLOAD_BYTES + 1, "elapsed_us":1}}).to_string();
+            probes.complete(peer, serde_json::from_str(&malformed).unwrap());
+            assert!(matches!((&mut first.reply).await.unwrap(), Outcome::Malformed));
+            tokio::time::advance(DOWNLOAD_COOLDOWN - START_COOLDOWN).await;
+            assert!(matches!(reserve(), Err(StartError::Busy)));
+            tokio::time::advance(START_COOLDOWN).await;
+            let mut second = reserve().unwrap();
+            probes.outbound(peer, rx.recv().await.unwrap()).unwrap();
+            let measured =
+                json!({"id":second.id, "result":{"bytes":MAX_DOWNLOAD_BYTES, "elapsed_us":1}}).to_string();
+            probes.complete(peer, serde_json::from_str(&measured).unwrap());
+            assert!(matches!(
+                (&mut second.reply).await.unwrap(),
+                Outcome::Measured(Measurement { bytes: Some(MAX_DOWNLOAD_BYTES), elapsed_us: Some(1), .. })
+            ));
+        }
     }
 }

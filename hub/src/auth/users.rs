@@ -1,65 +1,44 @@
 //! RBAC panel sub-account CRUD handlers (`/api/users`).
 
+use super::PanelUserBody;
 use crate::api::endpoint::*;
 use super::session::hash_password;
-use crate::api::{reply, answer, fail, Admin, BodyResult};
+use crate::api::{reply, bad, fail, Admin, BodyResult};
 use crate::db::PanelUserInput;
 
-fn viewer_default() -> String {
-    "viewer".to_owned()
-}
+impl PanelUserBody {
+    fn validate(mut self) -> ApiResult<Self> {
+        self.username = self.username.trim().to_ascii_lowercase();
+        let uname = &self.username;
+        let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.');
+        if !(2..=32).contains(&uname.len()) || uname == "admin" || !uname.bytes().all(valid) {
+            return Err(bad("子账号用户名需为 2-32 位字母/数字/下划线/短横线，且不能为 admin"));
+        }
+        self.role = self.role.trim().to_ascii_lowercase();
+        if !matches!(self.role.as_str(), "admin" | "operator" | "viewer") {
+            return Err(bad("角色必须为 admin、operator 或 viewer"));
+        }
+        let groups = &self.allowed_groups;
+        if groups.len() > 512 || groups.chars().any(char::is_control) {
+            return Err(bad("授权分组列表长度不合法"));
+        }
+        // The all-groups marker is already a single trimmed item.
+        let items = groups.split(',').map(str::trim).filter(|group| !group.is_empty());
+        self.allowed_groups = items.collect::<Vec<_>>().join(",");
+        Ok(self)
+    }
 
-#[derive(Deserialize)]
-pub struct PanelUserBody {
-    pub username: String,
-    #[serde(default)]
-    pub password: String,
-    #[serde(default = "viewer_default")]
-    pub role: String,
-    #[serde(default)]
-    pub allowed_groups: String,
-}
-
-fn check_user_fields(
-    raw_name: &str,
-    raw_role: &str,
-    raw_groups: &str,
-) -> Result<(String, String, String), Response> {
-    let uname = raw_name.trim().to_ascii_lowercase();
-    let valid_chars = uname
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
-    if !(2..=32).contains(&uname.len()) || uname == "admin" || !valid_chars {
-        return Err(answer(
-            StatusCode::BAD_REQUEST,
-            "子账号用户名需为 2-32 位字母/数字/下划线/短横线，且不能为 admin",
-        ));
+    async fn into_patch(self, editing: bool) -> ApiResult<PanelUserInput> {
+        let Self { username, role, allowed_groups, password } = self;
+        let password_hash = match password.as_str() {
+            "" if editing => None,
+            raw if raw.chars().count() < 10 || raw.len() > 256 => {
+                return Err(bad("子账号密码长度需在 10 到 256 位之间"));
+            }
+            _ => Some(tokio::task::spawn_blocking(move || hash_password(&password)).await.map_err(fail)?.map_err(fail)?),
+        };
+        Ok(PanelUserInput { username, password_hash, role, allowed_groups })
     }
-    let role = raw_role.trim().to_ascii_lowercase();
-    if !matches!(role.as_str(), "admin" | "operator" | "viewer") {
-        return Err(answer(StatusCode::BAD_REQUEST, "角色必须为 admin、operator 或 viewer"));
-    }
-    if raw_groups.len() > 512 || raw_groups.chars().any(char::is_control) {
-        return Err(answer(StatusCode::BAD_REQUEST, "授权分组列表长度不合法"));
-    }
-    let groups = if raw_groups.trim() == "*" {
-        "*".to_owned()
-    } else {
-        raw_groups
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    Ok((uname, role, groups))
-}
-
-fn check_password_len(pw: &str) -> Result<(), Response> {
-    if pw.chars().count() < 10 || pw.len() > 256 {
-        return Err(answer(StatusCode::BAD_REQUEST, "子账号密码长度需在 10 到 256 位之间"));
-    }
-    Ok(())
 }
 
 pub async fn list_users(Admin(app): Admin) -> Response {
@@ -70,44 +49,16 @@ pub async fn save_user(
     Admin(app): Admin,
     target: Option<Path<i64>>,
     body: BodyResult<PanelUserBody>,
-) -> Response {
-    let Json(input) = match body {
-        Ok(v) => v,
-        Err(err) => return answer(StatusCode::BAD_REQUEST, err.body_text()),
-    };
-    let (uname, role, groups) = match check_user_fields(&input.username, &input.role, &input.allowed_groups) {
-        Ok(v) => v,
-        Err(res) => return res,
-    };
-    let pw_hash = if target.is_some() && input.password.is_empty() {
-        None
-    } else {
-        if let Err(res) = check_password_len(&input.password) {
-            return res;
-        }
-        let pw = input.password;
-        match tokio::task::spawn_blocking(move || hash_password(&pw)).await {
-            Ok(Ok(h)) => Some(h),
-            Ok(Err(err)) => return fail(err),
-            Err(err) => return fail(err),
-        }
-    };
+) -> ApiResult {
+    let user = reply::validated(body, PanelUserBody::validate)?;
+    let patch = user.into_patch(target.is_some()).await?;
     if let Some(Path(id)) = target {
-        let patch = PanelUserInput {
-            username: uname,
-            password_hash: pw_hash,
-            role,
-            allowed_groups: groups,
-        };
-        return crate::api::changed(app.db.update_panel_user(id, &patch), None);
+        return Ok(crate::api::changed(app.db.update_panel_user(id, &patch), None));
     }
-    let Some(hashed) = pw_hash else {
-        return answer(StatusCode::BAD_REQUEST, "请填写密码");
-    };
-    match app.db.create_panel_user(&uname, &hashed, &role, &groups) {
-        Ok(id) => crate::api::saved(id),
-        Err(err) => fail(err),
-    }
+    let hashed = patch.password_hash.as_deref().ok_or_else(|| bad("请填写密码"))?;
+    app.db.create_panel_user(&patch.username, hashed, &patch.role, &patch.allowed_groups)
+        .map(crate::api::saved)
+        .map_err(fail)
 }
 
 pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
@@ -118,6 +69,12 @@ pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 #[tokio::test]
 async fn rbac_user_creation_and_scoped_login() {
     use crate::auth::{fixture, session::{authed, session_user, GATE_LOCK}};
+    let body: PanelUserBody = serde_json::from_str(r#"{"username":"  Ops_Alice  "}"#).unwrap();
+    let user = body.validate().unwrap();
+    assert_eq!(user.username, "ops_alice");
+    assert_eq!(user.role, "viewer");
+    assert!(user.password.is_empty() && user.allowed_groups.is_empty());
+    assert!(user.into_patch(true).await.unwrap().password_hash.is_none());
     let _guard = GATE_LOCK.lock().await;
     let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::memory()));
     let res = save_user(
@@ -130,7 +87,7 @@ async fn rbac_user_creation_and_scoped_login() {
             allowed_groups: "APAC, Homelab".into(),
         })),
     )
-    .await;
+    .await.into_response();
     assert_eq!(res.status(), StatusCode::OK);
 
     let ok = fixture::password(&app, Some("ops_alice"), "operator-password-123").await;

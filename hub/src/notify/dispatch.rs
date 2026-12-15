@@ -125,7 +125,7 @@ impl Note {
     }
 
     pub(super) fn test(message: String) -> Self {
-        Self::compose("test", "✅ 测试通知", message).at(Utc::now().timestamp())
+        Self::compose("test", "✅ 测试通知", message).at(crate::unix_now())
     }
 }
 
@@ -173,7 +173,7 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
                 }
             });
             if !secret.is_empty() {
-                let ts = Utc::now().timestamp();
+                let ts = crate::unix_now();
                 body["timestamp"] = json!(ts.to_string());
                 body["sign"] = json!(sign_feishu(ts, secret));
             }
@@ -326,7 +326,7 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
 }
 
 pub fn send(app: &App, note: Note) {
-    let queued = app.notes.try_send(note.at(Utc::now().timestamp()));
+    let queued = app.notes.try_send(note.at(crate::unix_now()));
     if let Err(mpsc::error::TrySendError::Full(dropped)) = queued {
         warn!("notification queue is full; dropped {:?}", dropped.title);
     }
@@ -449,7 +449,7 @@ pub fn fanout_incident(
                 "status": status,
                 "severity": severity,
                 "body": body,
-                "ts": Utc::now().timestamp(),
+                "ts": crate::unix_now(),
             }).to_string());
             let urls = subs
                 .into_iter()
@@ -557,7 +557,7 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         Ok(None) => return answer(StatusCode::NOT_FOUND, "告警记录不存在"),
         Err(err) => return fail(err),
     };
-    let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(Utc::now().timestamp());
+    let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now());
     note.node = row.node_name;
     let targets: Vec<Target> = if row.channel_id > 0 {
         match db_blocking(|| app.db.notify_channel(row.channel_id)) {

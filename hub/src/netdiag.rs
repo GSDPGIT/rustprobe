@@ -278,7 +278,7 @@ pub async fn check_ipv4_rbl(ip: Ipv4Addr) -> Vec<String> {
 }
 
 pub async fn run_node_rbl_check(app: &Shared, node: &Node) -> Result<(Option<Ipv4Addr>, Vec<String>, i64)> {
-    let now = Utc::now().timestamp();
+    let now = crate::unix_now();
     let Some(ip) = node_public_ipv4(node) else {
         app.db.set_node_rbl(node.id, "", now)?;
         app.bust_snapshot();
@@ -314,14 +314,11 @@ pub async fn sweep_rbl(app: &Shared) {
         return;
     }
     let Ok(nodes) = app.db.nodes() else { return };
-    let now = Utc::now().timestamp();
-    for node in nodes {
-        if now.saturating_sub(node.rbl_checked_at) < 6 * 3_600 {
-            continue;
-        }
-        if node_public_ipv4(&node).is_none() {
-            continue;
-        }
+    let now = crate::unix_now();
+    let due = nodes.into_iter().filter(|node| {
+        now.saturating_sub(node.rbl_checked_at) >= 6 * 3_600 && node_public_ipv4(node).is_some()
+    });
+    for node in due {
         let _ = run_node_rbl_check(app, &node).await;
     }
 }
@@ -538,7 +535,7 @@ pub fn validate_watch_domain(raw: &str) -> Result<String> {
 }
 
 pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult {
-    let now = Utc::now().timestamp();
+    let now = crate::unix_now();
     let mut errors: Vec<String> = Vec::new();
 
     // 1. Raw UDP DNS A + AAAA resolution & anti-hijack assertion
@@ -554,26 +551,16 @@ pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult 
     resolved_strs.dedup();
     let resolved_ips = resolved_strs.join(",");
 
-    let expected_set: HashSet<String> = w
-        .expect_dns
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<IpAddr>().ok().map(|ip| ip.to_string()))
-        .collect();
-
-    let dns_ok = if resolved.is_empty() {
-        errors.push("DNS 未解析到任何记录".into());
-        false
-    } else if !expected_set.is_empty() {
-        let all_match = resolved_strs.iter().all(|ip| expected_set.contains(ip));
-        if !all_match {
-            errors.push(format!("DNS 解析结果 ({resolved_ips}) 与预期白名单不符"));
+    let expected: HashSet<IpAddr> = w.expect_dns.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let dns_error = match resolved.as_slice() {
+        [] => Some("DNS 未解析到任何记录".to_owned()),
+        ips if !expected.is_empty() && ips.iter().any(|ip| !expected.contains(ip)) => {
+            Some(format!("DNS 解析结果 ({resolved_ips}) 与预期白名单不符"))
         }
-        all_match
-    } else {
-        true
+        _ => None,
     };
+    let dns_ok = dns_error.is_none();
+    errors.extend(dns_error);
 
     // 2. RDAP domain expiration check
     let domain_days = fetch_rdap_days(&w.domain, now).await;
@@ -662,18 +649,15 @@ fn watch_due(last: i64, interval: i64, now: i64) -> bool {
 // Watches can run every minute. Keep them independent of hourly DB maintenance,
 // without overlapping sweeps or replaying missed ticks after a slow lookup.
 pub(crate) async fn watch_domains(app: Shared) {
-    let mut tick = crate::runtime::polling_clock(Duration::from_secs(15));
-    loop {
-        tick.tick().await;
-        let Ok(watches) = app.db.domain_watches() else {
-            continue;
-        };
-        for watch in watches {
-            if watch_due(watch.last_check_at, watch.interval_secs, Utc::now().timestamp()) {
+    crate::runtime::poll_while(Duration::from_secs(15), || async {
+        if let Ok(watches) = app.db.domain_watches() {
+            let due = watches.into_iter().filter(|w| watch_due(w.last_check_at, w.interval_secs, crate::unix_now()));
+            for watch in due {
                 let _ = check_and_record_watch(&app, &watch).await;
             }
         }
-    }
+        true
+    }).await
 }
 
 // ---- HTTP Handlers ----
@@ -762,91 +746,86 @@ pub async fn check_node_rbl_now(Admin(app): Admin, Path(id): Path<i64>) -> Respo
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+scenarios! {
+    @check {
+        domain_watches_follow_individual_intervals {
+            assert!(watch_due(0, 3600, 100));
+            assert!(!watch_due(100, 60, 159));
+            assert!(watch_due(100, 60, 160));
+            assert!(!watch_due(100, 3600, 160));
+            assert!(!watch_due(100, 60, 99));
+            assert!(!watch_due(100, 1, 110));
+            assert!(watch_due(100, i64::MAX, 86_500));
+        }
 
-    #[test]
-    fn domain_watches_follow_individual_intervals() {
-        assert!(watch_due(0, 3600, 100));
-        assert!(!watch_due(100, 60, 159));
-        assert!(watch_due(100, 60, 160));
-        assert!(!watch_due(100, 3600, 160));
-        assert!(!watch_due(100, 60, 99));
-        assert!(!watch_due(100, 1, 110));
-        assert!(watch_due(100, i64::MAX, 86_500));
-    }
+        three_state_diagnosis_distinguishes_port_block_ip_block_and_true_down {
+            let now = 1_700_000_000;
+            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, None), "");
 
-    #[test]
-    fn three_state_diagnosis_distinguishes_port_block_ip_block_and_true_down() {
-        let now = 1_700_000_000;
-        assert_eq!(diagnose_node(true, now - 5, 0, 0, now, None), "");
+            let port_blocked =
+                ProbeDiagSummary { icmp_ok: 1, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 2 };
+            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(port_blocked)), "port_blocked");
 
-        let port_blocked =
-            ProbeDiagSummary { icmp_ok: 1, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 2 };
-        assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(port_blocked)), "port_blocked");
+            let ip_blocked =
+                ProbeDiagSummary { icmp_ok: 0, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 3 };
+            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(ip_blocked)), "ip_blocked");
 
-        let ip_blocked =
-            ProbeDiagSummary { icmp_ok: 0, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 3 };
-        assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(ip_blocked)), "ip_blocked");
+            // Offline within grace window (down_since == 0) stays empty to avoid false flicker.
+            assert_eq!(diagnose_node(false, now - 30, 0, 0, now, None), "");
+            // Confirmed down past grace window -> true_down.
+            assert_eq!(diagnose_node(false, now - 300, now - 300, 0, now, None), "true_down");
+            // Muted node suppresses diagnosis badge.
+            assert_eq!(diagnose_node(false, now - 300, now - 300, now + 600, now, None), "");
+        }
 
-        // Offline within grace window (down_since == 0) stays empty to avoid false flicker.
-        assert_eq!(diagnose_node(false, now - 30, 0, 0, now, None), "");
-        // Confirmed down past grace window -> true_down.
-        assert_eq!(diagnose_node(false, now - 300, now - 300, 0, now, None), "true_down");
-        // Muted node suppresses diagnosis badge.
-        assert_eq!(diagnose_node(false, now - 300, now - 300, now + 600, now, None), "");
-    }
+        rfc1035_dns_packet_builder_and_compressed_response_parser_work {
+            let q = build_dns_query(0x42a1, "Example.COM.", DNS_TYPE_A).unwrap();
+            assert_eq!(&q[0..2], &[0x42, 0xa1]);
+            assert_eq!(&q[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
 
-    #[test]
-    fn rfc1035_dns_packet_builder_and_compressed_response_parser_work() {
-        let q = build_dns_query(0x42a1, "Example.COM.", DNS_TYPE_A).unwrap();
-        assert_eq!(&q[0..2], &[0x42, 0xa1]);
-        assert_eq!(&q[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
+            // Build synthetic DNS response with 0xc00c compression pointer + A record 93.184.216.34
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&[0x42, 0xa1, 0x81, 0x80]); // QR=1, RD=1, RA=1, NOERROR
+            resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            resp.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+            resp.extend_from_slice(&[0xc0, 0x0c]); // pointer to offset 12
+            resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
+            resp.extend_from_slice(&[93, 184, 216, 34]);
 
-        // Build synthetic DNS response with 0xc00c compression pointer + A record 93.184.216.34
-        let mut resp = Vec::new();
-        resp.extend_from_slice(&[0x42, 0xa1, 0x81, 0x80]); // QR=1, RD=1, RA=1, NOERROR
-        resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
-        resp.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
-        resp.extend_from_slice(&[0xc0, 0x0c]); // pointer to offset 12
-        resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
-        resp.extend_from_slice(&[93, 184, 216, 34]);
+            let ips = parse_dns_response(&resp, 0x42a1, DNS_TYPE_A).unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
 
-        let ips = parse_dns_response(&resp, 0x42a1, DNS_TYPE_A).unwrap();
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+            // NXDOMAIN (rcode = 3) returns empty Vec cleanly.
+            let mut nx = resp.clone();
+            nx[3] = 0x83;
+            assert!(parse_dns_response(&nx, 0x42a1, DNS_TYPE_A).unwrap().is_empty());
+        }
 
-        // NXDOMAIN (rcode = 3) returns empty Vec cleanly.
-        let mut nx = resp.clone();
-        nx[3] = 0x83;
-        assert!(parse_dns_response(&nx, 0x42a1, DNS_TYPE_A).unwrap().is_empty());
-    }
+        rdap_and_x509_der_validity_parsers_extract_exact_timestamps {
+            let rdap = serde_json::json!({
+                "events": [
+                    { "eventAction": "registration", "eventDate": "2020-01-01T00:00:00Z" },
+                    { "eventAction": "expiration", "eventDate": "2027-06-15T12:00:00Z" }
+                ]
+            });
+            let exp = parse_rdap_expiration_ts(&rdap).unwrap();
+            assert_eq!(exp, 1_813_060_800);
 
-    #[test]
-    fn rdap_and_x509_der_validity_parsers_extract_exact_timestamps() {
-        let rdap = serde_json::json!({
-            "events": [
-                { "eventAction": "registration", "eventDate": "2020-01-01T00:00:00Z" },
-                { "eventAction": "expiration", "eventDate": "2027-06-15T12:00:00Z" }
-            ]
-        });
-        let exp = parse_rdap_expiration_ts(&rdap).unwrap();
-        assert_eq!(exp, 1_813_060_800);
+            // Minimal synthetic X.509 v3 DER certificate structure up to Validity.notAfter
+            let validity = b"\x30\x1e\x17\x0d260101000000Z\x17\x0d271231235959Z";
+            let mut tbs = Vec::new();
+            tbs.extend_from_slice(b"\xa0\x03\x02\x01\x02"); // [0] v3
+            tbs.extend_from_slice(b"\x02\x01\x01"); // serial
+            tbs.extend_from_slice(b"\x30\x00"); // sigAlg
+            tbs.extend_from_slice(b"\x30\x00"); // issuer
+            tbs.extend_from_slice(validity);
+            let mut tbs_tlv = vec![0x30, tbs.len() as u8];
+            tbs_tlv.extend_from_slice(&tbs);
+            let mut cert_tlv = vec![0x30, tbs_tlv.len() as u8];
+            cert_tlv.extend_from_slice(&tbs_tlv);
 
-        // Minimal synthetic X.509 v3 DER certificate structure up to Validity.notAfter
-        let validity = b"\x30\x1e\x17\x0d260101000000Z\x17\x0d271231235959Z";
-        let mut tbs = Vec::new();
-        tbs.extend_from_slice(b"\xa0\x03\x02\x01\x02"); // [0] v3
-        tbs.extend_from_slice(b"\x02\x01\x01"); // serial
-        tbs.extend_from_slice(b"\x30\x00"); // sigAlg
-        tbs.extend_from_slice(b"\x30\x00"); // issuer
-        tbs.extend_from_slice(validity);
-        let mut tbs_tlv = vec![0x30, tbs.len() as u8];
-        tbs_tlv.extend_from_slice(&tbs);
-        let mut cert_tlv = vec![0x30, tbs_tlv.len() as u8];
-        cert_tlv.extend_from_slice(&tbs_tlv);
-
-        let not_after = parse_x509_not_after(&cert_tlv).unwrap();
-        assert_eq!(not_after, Utc.with_ymd_and_hms(2027, 12, 31, 23, 59, 59).unwrap().timestamp());
+            let not_after = parse_x509_not_after(&cert_tlv).unwrap();
+            assert_eq!(not_after, Utc.with_ymd_and_hms(2027, 12, 31, 23, 59, 59).unwrap().timestamp());
+        }
     }
 }

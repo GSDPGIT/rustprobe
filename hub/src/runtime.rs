@@ -43,7 +43,7 @@ pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     let site = &app.web.site;
     let address = advertised_url(site, listen);
     init_first_run_password(&app, &address)?;
-    attempt("recording hub restart window", app.db.record_hub_restart(Utc::now().timestamp()));
+    attempt("recording hub restart window", app.db.record_hub_restart(crate::unix_now()));
     warn_exposure(listen, &address);
     if !site.is_empty() && api::https_domain(site).is_none() {
         warn!("--site {site} is not an https domain entry, so adding and installing nodes will be refused");
@@ -57,16 +57,23 @@ pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     serve(listener, router(app.clone())).await;
 
     agent_ws::book_held(&app, None);
-    attempt("recording hub stop timestamp", app.db.record_hub_stop(Utc::now().timestamp()));
+    attempt("recording hub stop timestamp", app.db.record_hub_stop(crate::unix_now()));
     app.db.commit_batch();
     Ok(())
 }
 
-// Poll immediately, then skip missed slots instead of replaying work.
-pub(crate) fn polling_clock(period: Duration) -> time::Interval {
+// Poll immediately, skip missed slots, and never overlap two runs of
+// the same job. The caller can stop the loop by closing its resource.
+pub(crate) async fn poll_while<F>(period: Duration, mut job: impl FnMut() -> F)
+where
+    F: std::future::Future<Output = bool>,
+{
     let mut clock = time::interval(period);
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    clock
+    clock.tick().await;
+    while job().await {
+        clock.tick().await;
+    }
 }
 
 fn start_jobs(hub: &Shared, inbox: tokio::sync::mpsc::Receiver<notify::Note>) {
@@ -174,7 +181,7 @@ pub(crate) fn attempt<T>(job: &str, outcome: Result<T>) -> Option<T> {
 }
 
 fn maintain_history(db: &Db) -> Result<usize> {
-    let now = Utc::now().timestamp();
+    let now = crate::unix_now();
     let keep = db.retention_days();
     if let Some(hours) = attempt("folding history", db.roll_up(now, keep)).filter(|&n| n > 1) {
         info!("folded {hours} hours of history into the hourly tier");
@@ -198,7 +205,7 @@ async fn housekeeping(app: Shared) {
                 notify::send(&app, note);
             }
         }
-        let current = Utc::now().timestamp().div_euclid(3_600);
+        let current = crate::unix_now().div_euclid(3_600);
         if last_folded_hour.replace(current) != Some(current) {
             attempt("maintaining history", app.db_task(maintain_history).await);
             netdiag::sweep_rbl(&app).await;
@@ -565,210 +572,209 @@ pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{body::Body, http::{Request, Uri}, response::Response};
-    use chrono::{FixedOffset, Local, TimeZone};
-    use crate::{agent_ws::Agent, TempDir};
+scenarios! {
+    shared {
+        use axum::{body::Body, http::{Request, Uri}, response::Response};
+        use chrono::{FixedOffset, Local, TimeZone};
+        use crate::{agent_ws::Agent, TempDir};
 
-    fn mk_app(site: &str) -> App {
-        let mut app = App::for_test(Db::memory());
-        app.web.site = site.to_owned();
-        app
-    }
-
-    fn json_request(method: &str, uri: &str, site: &str) -> axum::http::request::Builder {
-        let builder = Request::builder().uri(uri).method(method);
-        builder.header(header::CONTENT_TYPE, "application/json").header("sec-fetch-site", site)
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn batch_committer_flushes_metrics_on_tick() {
-        let dir = TempDir::new("rt-batch");
-        let path = dir.0.join("hub.db").to_string_lossy().into_owned();
-        let app = Shared::new(App::for_test(Db::open(&path).unwrap()));
-        let nid = app.db.seed_node("n1", false, "tok");
-        let observer = db::open_read_only(&path).unwrap();
-        let count_rows = || observer.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
-        spawn(app.clone().commit_batches());
-        time::sleep(db::BATCH / 2).await;
-        let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
-        app.db.insert_metric(nid, &sample).unwrap();
-        assert_eq!(count_rows(), 0);
-        time::sleep(db::BATCH).await;
-        assert_eq!(count_rows(), 1);
-    }
-
-    #[tokio::test]
-    async fn admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids() {
-        let app = Shared::new(App::for_test(Db::memory()));
-        let routes = router(app.clone());
-        let staff = crate::auth::sha256("staff");
-        let manager = crate::auth::sha256("manager");
-        app.db.create_user_session(&staff, i64::MAX, 3, "test", "operator", "").unwrap();
-        app.db.create_session(&manager, i64::MAX).unwrap();
-        let request = |method: &str, path: &str, session: &str, body: &'static str| {
-            let req = json_request(method, path, "same-origin")
-                .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
-                .body(Body::from(body))
-                .unwrap();
-            routes.clone().oneshot(req)
-        };
-        let collection = "/api/admin/incidents";
-        let payload = r#"{"title":"test incident","node_ids":[2]}"#;
-        for (session, expected) in [("expired", 401), ("staff", 403)] {
-            let response = request("POST", collection, session, payload).await.unwrap();
-            assert_eq!(response.status().as_u16(), expected);
+        fn mk_app(site: &str) -> App {
+            let mut app = App::for_test(Db::memory());
+            app.web.site = site.to_owned();
+            app
         }
-        assert!(app.db.incidents().unwrap().is_empty());
-        let created = request("POST", collection, "manager", payload).await.unwrap();
-        assert_eq!(created.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(created.into_body(), 1024).await.unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let id = app.db.incidents().unwrap()[0].id;
-        assert_eq!(reply, serde_json::json!({"ok": true, "id": id}));
 
-        for (suffix, expected) in [("xyz", 400), ("999", 404)] {
-            let url = format!("{collection}/{suffix}");
-            let response = request("PUT", &url, "manager", payload).await.unwrap();
-            assert_eq!(response.status().as_u16(), expected);
+        fn json_request(method: &str, uri: &str, site: &str) -> axum::http::request::Builder {
+            let builder = Request::builder().uri(uri).method(method);
+            builder.header(header::CONTENT_TYPE, "application/json").header("sec-fetch-site", site)
         }
-        let url = format!("{collection}/{id}");
-        let edit = request("PUT", &url, "manager", r#"{"title":"updated"}"#).await.unwrap();
-        assert_eq!(edit.status(), StatusCode::OK);
-        let items = app.db.incidents().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "updated");
-        assert_eq!(items[0].node_ids, vec![2]);
-        let removed = request("DELETE", &url, "manager", "").await.unwrap();
-        assert_eq!(removed.status(), StatusCode::OK);
-        assert!(app.db.incidents().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn router_applies_body_limits_csrf_and_compression_correctly() {
-        let routes = router(Shared::new(App::for_test(Db::memory())));
-        let make_req = |method: &str, uri: &str, len: usize, site: &str| {
-            json_request(method, uri, site)
-                .header(header::CONTENT_LENGTH, len)
-                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
-                .body(Body::from(vec![b' '; len]))
-                .unwrap()
-        };
-        let login = "/api/auth/login";
-        let too_large = StatusCode::PAYLOAD_TOO_LARGE;
-        let denied = StatusCode::UNAUTHORIZED;
-        let limit = 65 * 1024;
-        for (method, uri, len, site, expected, message) in [
-            ("POST", login, limit, "same-origin", too_large, Some("提交的内容过大")),
-            ("POST", login, 1024, "same-site", StatusCode::FORBIDDEN, Some("请求来自其他网站，已拒绝")),
-            ("GET", "/api/badge/summary.svg", 0, "none", StatusCode::OK, None),
-            ("GET", "/api/incidents", 0, "none", StatusCode::OK, None),
-            ("GET", "/api/metrics", 0, "same-origin", denied, None),
-            ("POST", "/api/db/restore", limit, "same-origin", denied, None),
-            ("POST", "/api/db/restore", api::MAX_CHUNK + 1, "same-origin", too_large, None),
-            ("POST", "/api/themes", limit, "same-origin", denied, None),
-            ("POST", "/api/themes", api::MAX_CHUNK + 1, "same-origin", too_large, None),
-        ] {
-            let request = make_req(method, uri, len, site);
-            let reply = routes.clone().oneshot(request).await.unwrap();
-            assert_eq!(reply.status(), expected, "{method} {uri}, {site}, {len}");
-            let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap();
-            if let Some(text) = message {
-                assert_eq!(String::from_utf8_lossy(&bytes), text, "{uri}, {site}");
+    @paused {
+        batch_committer_flushes_metrics_on_tick {
+            let dir = TempDir::new("rt-batch");
+            let path = dir.0.join("hub.db").to_string_lossy().into_owned();
+            let app = Shared::new(App::for_test(Db::open(&path).unwrap()));
+            let nid = app.db.seed_node("n1", false, "tok");
+            let observer = db::open_read_only(&path).unwrap();
+            let count_rows = || observer.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
+            spawn(app.clone().commit_batches());
+            time::sleep(db::BATCH / 2).await;
+            let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
+            app.db.insert_metric(nid, &sample).unwrap();
+            assert_eq!(count_rows(), 0);
+            time::sleep(db::BATCH).await;
+            assert_eq!(count_rows(), 1);
+        }
+
+        idle_http1_connection_times_out {
+            use tokio::io::AsyncReadExt;
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let endpoint = listener.local_addr().expect("test address");
+            let server = spawn(serve(listener, Router::new()));
+            let mut conn = TcpStream::connect(endpoint).await.unwrap();
+            let mut sink = Vec::new();
+            let closed = time::timeout(Duration::from_secs(31), conn.read_to_end(&mut sink)).await;
+            server.abort();
+            assert!(matches!(closed, Ok(Ok(_))));
+        }
+    }
+
+    @task {
+        admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids {
+            let app = Shared::new(App::for_test(Db::memory()));
+            let routes = router(app.clone());
+            let staff = crate::auth::sha256("staff");
+            let manager = crate::auth::sha256("manager");
+            app.db.create_user_session(&staff, i64::MAX, 3, "test", "operator", "").unwrap();
+            app.db.create_session(&manager, i64::MAX).unwrap();
+            let request = |method: &str, path: &str, session: &str, body: &'static str| {
+                let req = json_request(method, path, "same-origin")
+                    .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
+                    .body(Body::from(body))
+                    .unwrap();
+                routes.clone().oneshot(req)
+            };
+            let collection = "/api/admin/incidents";
+            let payload = r#"{"title":"test incident","node_ids":[2]}"#;
+            for (session, expected) in [("expired", 401), ("staff", 403)] {
+                let response = request("POST", collection, session, payload).await.unwrap();
+                assert_eq!(response.status().as_u16(), expected);
             }
+            assert!(app.db.incidents().unwrap().is_empty());
+            let created = request("POST", collection, "manager", payload).await.unwrap();
+            assert_eq!(created.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(created.into_body(), 1024).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let id = app.db.incidents().unwrap()[0].id;
+            assert_eq!(reply, serde_json::json!({"ok": true, "id": id}));
+
+            for (suffix, expected) in [("xyz", 400), ("999", 404)] {
+                let url = format!("{collection}/{suffix}");
+                let response = request("PUT", &url, "manager", payload).await.unwrap();
+                assert_eq!(response.status().as_u16(), expected);
+            }
+            let url = format!("{collection}/{id}");
+            let edit = request("PUT", &url, "manager", r#"{"title":"updated"}"#).await.unwrap();
+            assert_eq!(edit.status(), StatusCode::OK);
+            let items = app.db.incidents().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "updated");
+            assert_eq!(items[0].node_ids, vec![2]);
+            let removed = request("DELETE", &url, "manager", "").await.unwrap();
+            assert_eq!(removed.status(), StatusCode::OK);
+            assert!(app.db.incidents().unwrap().is_empty());
         }
 
-        let health = routes.clone().oneshot(make_req("GET", "/healthz", 0, "none")).await.unwrap();
-        assert_eq!(health.status(), StatusCode::NO_CONTENT);
-        assert_eq!(health.headers()[header::CACHE_CONTROL], "no-store");
+        router_applies_body_limits_csrf_and_compression_correctly {
+            let routes = router(Shared::new(App::for_test(Db::memory())));
+            let make_req = |method: &str, uri: &str, len: usize, site: &str| {
+                json_request(method, uri, site)
+                    .header(header::CONTENT_LENGTH, len)
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
+                    .body(Body::from(vec![b' '; len]))
+                    .unwrap()
+            };
+            let login = "/api/auth/login";
+            let too_large = StatusCode::PAYLOAD_TOO_LARGE;
+            let denied = StatusCode::UNAUTHORIZED;
+            let limit = 65 * 1024;
+            for (method, uri, len, site, expected, message) in [
+                ("POST", login, limit, "same-origin", too_large, Some("提交的内容过大")),
+                ("POST", login, 1024, "same-site", StatusCode::FORBIDDEN, Some("请求来自其他网站，已拒绝")),
+                ("GET", "/api/badge/summary.svg", 0, "none", StatusCode::OK, None),
+                ("GET", "/api/incidents", 0, "none", StatusCode::OK, None),
+                ("GET", "/api/metrics", 0, "same-origin", denied, None),
+                ("POST", "/api/db/restore", limit, "same-origin", denied, None),
+                ("POST", "/api/db/restore", api::MAX_CHUNK + 1, "same-origin", too_large, None),
+                ("POST", "/api/themes", limit, "same-origin", denied, None),
+                ("POST", "/api/themes", api::MAX_CHUNK + 1, "same-origin", too_large, None),
+            ] {
+                let request = make_req(method, uri, len, site);
+                let reply = routes.clone().oneshot(request).await.unwrap();
+                assert_eq!(reply.status(), expected, "{method} {uri}, {site}, {len}");
+                let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+                if let Some(text) = message {
+                    assert_eq!(String::from_utf8_lossy(&bytes), text, "{uri}, {site}");
+                }
+            }
 
-        let mut sh_req = make_req("GET", "/install.sh", 0, "none");
-        sh_req.headers_mut().insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let sh_resp = routes.clone().oneshot(sh_req).await.unwrap();
-        assert_eq!(sh_resp.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
-    }
+            let health = routes.clone().oneshot(make_req("GET", "/healthz", 0, "none")).await.unwrap();
+            assert_eq!(health.status(), StatusCode::NO_CONTENT);
+            assert_eq!(health.headers()[header::CACHE_CONTROL], "no-store");
 
-    #[test]
-    fn billing_rollover_and_quarter_hour_schedule() {
-        let date = |text: &str| text.parse::<NaiveDate>().unwrap();
-        for (start, cycle, now, expected) in [
-            ("2026-01-31", "monthly", "2026-02-01", Some("2026-02-28")),
-            ("2026-03-10", "60m", "2026-08-28", Some("2031-03-10")),
-            ("2026-08-28", "monthly", "2026-08-28", None),
-            ("2020-01-01", "once", "2026-08-28", None),
-        ] {
-            let actual = roll_expiry(date(start), cycle, date(now));
-            assert_eq!(actual, expected.map(date), "{start} {cycle} {now}");
+            let mut sh_req = make_req("GET", "/install.sh", 0, "none");
+            sh_req.headers_mut().insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+            let sh_resp = routes.clone().oneshot(sh_req).await.unwrap();
+            assert_eq!(sh_resp.headers().get(header::CONTENT_ENCODING).map(|v| v.as_bytes()), Some(&b"gzip"[..]));
         }
 
-        let app = mk_app("");
-        let yesterday = Local::now().date_naive().pred_opt().unwrap().to_string();
-        let expired = |name: &str, token| {
-            let node = db::Node { name: name.into(), billing_cycle: "monthly".into(), ..Default::default() };
-            let id = app.db.create_node(&node, token).unwrap();
-            app.db.set_expiry(id, &yesterday).unwrap();
-            id
-        };
-        let up_id = expired("up", "u");
-        let dn_id = expired("dn", "d");
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        app.agents_mut().insert(up_id, Agent::new(1, tx));
-        renew_online_nodes(&app).unwrap();
-        assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
-        assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);
-
-        let nepal = FixedOffset::east_opt(345 * 60).unwrap();
-        let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
-        assert_eq!(next_quarter_delay(dt).as_secs(), 30);
+        spa_fallback_rejects_unknown_api_and_stale_assets {
+            let app = Shared::new(mk_app("http://localhost:8080"));
+            let hit = |p: &str| frontend::serve((axum::extract::State(app.clone()), HeaderMap::new()), p.parse::<Uri>().unwrap());
+            assert_eq!(hit("/api/missing").await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(hit("/assets/missing-hash.js").await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(hit("/admin/nodes").await.status(), StatusCode::OK);
+            assert_eq!(hit("/").await.status(), StatusCode::OK);
+        }
     }
 
-    #[test]
-    fn compression_cookie_and_exposure_guards() {
-        let mut resp = Response::new(Body::from("a".repeat(1024)));
-        resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-        assert!(compressible().should_compress(&resp));
-        resp.headers_mut().insert(header::CACHE_CONTROL, "no-store, no-transform".parse().unwrap());
-        assert!(!compressible().should_compress(&resp));
+    @check {
+        billing_rollover_and_quarter_hour_schedule {
+            let date = |text: &str| text.parse::<NaiveDate>().unwrap();
+            for (start, cycle, now, expected) in [
+                ("2026-01-31", "monthly", "2026-02-01", Some("2026-02-28")),
+                ("2026-03-10", "60m", "2026-08-28", Some("2031-03-10")),
+                ("2026-08-28", "monthly", "2026-08-28", None),
+                ("2020-01-01", "once", "2026-08-28", None),
+            ] {
+                let actual = roll_expiry(date(start), cycle, date(now));
+                assert_eq!(actual, expected.map(date), "{start} {cycle} {now}");
+            }
 
-        assert!(!is_plain_http_exposed("http://127.0.0.1:28080"));
-        assert!(is_plain_http_exposed("http://127.0.0.1.nip.io"));
-        assert!(is_plain_http_exposed("http://127.0.0.1:28080@hub.example.com"));
-        assert!(!is_plain_http_exposed("https://hub.example.com"));
+            let app = mk_app("");
+            let yesterday = Local::now().date_naive().pred_opt().unwrap().to_string();
+            let expired = |name: &str, token| {
+                let node = db::Node { name: name.into(), billing_cycle: "monthly".into(), ..Default::default() };
+                let id = app.db.create_node(&node, token).unwrap();
+                app.db.set_expiry(id, &yesterday).unwrap();
+                id
+            };
+            let up_id = expired("up", "u");
+            let dn_id = expired("dn", "d");
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            app.agents_mut().insert(up_id, Agent::new(1, tx));
+            renew_online_nodes(&app).unwrap();
+            assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
+            assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);
 
-        let app = mk_app("");
-        let initialize = || init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
-        let stored = || app.db.get("admin_password_hash").expect("initialized password");
-        initialize();
-        let original = stored();
-        assert!(original.starts_with("$argon2"));
-        initialize();
-        assert_eq!(stored(), original);
-        rotate_emergency_password(&app.db).unwrap();
-        assert_ne!(stored(), original);
-    }
+            let nepal = FixedOffset::east_opt(345 * 60).unwrap();
+            let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
+            assert_eq!(next_quarter_delay(dt).as_secs(), 30);
+        }
 
-    #[tokio::test]
-    async fn spa_fallback_rejects_unknown_api_and_stale_assets() {
-        let app = Shared::new(mk_app("http://localhost:8080"));
-        let hit = |p: &str| frontend::serve((axum::extract::State(app.clone()), HeaderMap::new()), p.parse::<Uri>().unwrap());
-        assert_eq!(hit("/api/missing").await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(hit("/assets/missing-hash.js").await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(hit("/admin/nodes").await.status(), StatusCode::OK);
-        assert_eq!(hit("/").await.status(), StatusCode::OK);
-    }
+        compression_cookie_and_exposure_guards {
+            let mut resp = Response::new(Body::from("a".repeat(1024)));
+            resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+            assert!(compressible().should_compress(&resp));
+            resp.headers_mut().insert(header::CACHE_CONTROL, "no-store, no-transform".parse().unwrap());
+            assert!(!compressible().should_compress(&resp));
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_http1_connection_times_out() {
-        use tokio::io::AsyncReadExt;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let endpoint = listener.local_addr().expect("test address");
-        let server = spawn(serve(listener, Router::new()));
-        let mut conn = TcpStream::connect(endpoint).await.unwrap();
-        let mut sink = Vec::new();
-        let closed = time::timeout(Duration::from_secs(31), conn.read_to_end(&mut sink)).await;
-        server.abort();
-        assert!(matches!(closed, Ok(Ok(_))));
+            assert!(!is_plain_http_exposed("http://127.0.0.1:28080"));
+            assert!(is_plain_http_exposed("http://127.0.0.1.nip.io"));
+            assert!(is_plain_http_exposed("http://127.0.0.1:28080@hub.example.com"));
+            assert!(!is_plain_http_exposed("https://hub.example.com"));
+
+            let app = mk_app("");
+            let initialize = || init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
+            let stored = || app.db.get("admin_password_hash").expect("initialized password");
+            initialize();
+            let original = stored();
+            assert!(original.starts_with("$argon2"));
+            initialize();
+            assert_eq!(stored(), original);
+            rotate_emergency_password(&app.db).unwrap();
+            assert_ne!(stored(), original);
+        }
     }
 }

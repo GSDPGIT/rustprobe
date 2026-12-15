@@ -177,66 +177,65 @@ pub(crate) fn utc_offset(offset_secs: i32) -> String {
     format!("UTC{prefix}{:02}:{:02}", total_mins / 60, total_mins % 60)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse_wall(spec: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(spec, "%Y-%m-%d %H:%M:%S").unwrap()
+scenarios! {
+    shared {
+        fn parse_wall(spec: &str) -> NaiveDateTime {
+            NaiveDateTime::parse_from_str(spec, "%Y-%m-%d %H:%M:%S").unwrap()
+        }
     }
 
-    #[test]
-    fn parse_validation_and_zone_catalog() {
-        assert_eq!(Zone::parse(""), Some(Zone::default()));
-        let cn = Zone::parse("Asia/Shanghai").unwrap();
-        assert_eq!(cn.name(), Some("Asia/Shanghai"));
-        let again = Zone::parse("Asia/Shanghai").unwrap();
-        assert!(Arc::ptr_eq(cn.0.as_ref().unwrap(), again.0.as_ref().unwrap()));
-        for (invalid, reason) in [
-            ("asia/shanghai", "noncanonical case"),
-            ("UTC+8", "UTC offset"),
-            ("CST-8", "POSIX offset"),
-            ("../zoneinfo/UTC", "traversal"),
-            ("/etc/localtime", "absolute path"),
-            ("Asia//Shanghai", "empty segment"),
-            ("zone.tab", "catalog, not a zone"),
-        ] {
-            assert_eq!(Zone::parse(invalid), None, "{reason}: unexpectedly parsed {invalid}");
+    @check {
+        parse_validation_and_zone_catalog {
+            assert_eq!(Zone::parse(""), Some(Zone::default()));
+            let cn = Zone::parse("Asia/Shanghai").unwrap();
+            assert_eq!(cn.name(), Some("Asia/Shanghai"));
+            let again = Zone::parse("Asia/Shanghai").unwrap();
+            assert!(Arc::ptr_eq(cn.0.as_ref().unwrap(), again.0.as_ref().unwrap()));
+            for (invalid, reason) in [
+                ("asia/shanghai", "noncanonical case"),
+                ("UTC+8", "UTC offset"),
+                ("CST-8", "POSIX offset"),
+                ("../zoneinfo/UTC", "traversal"),
+                ("/etc/localtime", "absolute path"),
+                ("Asia//Shanghai", "empty segment"),
+                ("zone.tab", "catalog, not a zone"),
+            ] {
+                assert_eq!(Zone::parse(invalid), None, "{reason}: unexpectedly parsed {invalid}");
+            }
+
+            let pacific = Zone::parse("America/Los_Angeles").unwrap();
+            assert_eq!(Zone::billing("", &pacific), pacific);
+            assert_eq!(Zone::billing("Invalid/Zone", &pacific), pacific);
+            assert_eq!(Zone::hub(Some("Invalid/Zone")), Zone::default());
+
+            let catalog = Zone::names();
+            assert_eq!(catalog.first().map(String::as_str), Some("UTC"));
+            assert!(catalog.iter().any(|z| z == "Asia/Kolkata"));
+            assert!(!catalog.iter().any(|z| z == "Asia/Calcutta"));
+            assert!(catalog.iter().all(|z| Zone::parse(z).is_some()));
+
+            assert_eq!(utc_offset(5 * 3600 + 45 * 60), "UTC+05:45");
+            assert_eq!(utc_offset(-(3 * 3600 + 30 * 60)), "UTC-03:30");
         }
 
-        let pacific = Zone::parse("America/Los_Angeles").unwrap();
-        assert_eq!(Zone::billing("", &pacific), pacific);
-        assert_eq!(Zone::billing("Invalid/Zone", &pacific), pacific);
-        assert_eq!(Zone::hub(Some("Invalid/Zone")), Zone::default());
+        dst_transitions_and_fractional_offsets {
+            let la = Zone::parse("America/Los_Angeles").unwrap();
+            let to_utc = |s: &str| parse_wall(s).and_utc();
 
-        let catalog = Zone::names();
-        assert_eq!(catalog.first().map(String::as_str), Some("UTC"));
-        assert!(catalog.iter().any(|z| z == "Asia/Kolkata"));
-        assert!(!catalog.iter().any(|z| z == "Asia/Calcutta"));
-        assert!(catalog.iter().all(|z| Zone::parse(z).is_some()));
+            assert_eq!(la.instant(parse_wall("2026-03-08 02:30:17")), to_utc("2026-03-08 10:00:00"));
+            assert_eq!(la.instant(parse_wall("2026-11-01 01:30:00")), to_utc("2026-11-01 08:30:00"));
+            assert_eq!(la.instant(parse_wall("2026-11-01 02:30:00")), to_utc("2026-11-01 10:30:00"));
+            assert_eq!(la.instant(parse_wall("2026-07-01 00:00:00")), to_utc("2026-07-01 07:00:00"));
+            assert_eq!(la.date(to_utc("2026-07-01 06:59:59")).to_string(), "2026-06-30");
+            assert_eq!(la.instant(parse_wall("2090-07-01 00:00:00")), to_utc("2090-07-01 07:00:00"));
 
-        assert_eq!(utc_offset(5 * 3600 + 45 * 60), "UTC+05:45");
-        assert_eq!(utc_offset(-(3 * 3600 + 30 * 60)), "UTC-03:30");
-    }
+            let syd = Zone::parse("Australia/Sydney").unwrap();
+            assert_eq!(syd.instant(parse_wall("2026-04-05 00:00:00")), to_utc("2026-04-04 13:00:00"));
+            assert_eq!(syd.instant(parse_wall("2026-04-05 02:30:00")), to_utc("2026-04-04 15:30:00"));
+            assert_eq!(syd.instant(parse_wall("2026-10-04 02:30:00")), to_utc("2026-10-03 16:00:00"));
 
-    #[test]
-    fn dst_transitions_and_fractional_offsets() {
-        let la = Zone::parse("America/Los_Angeles").unwrap();
-        let to_utc = |s: &str| parse_wall(s).and_utc();
-
-        assert_eq!(la.instant(parse_wall("2026-03-08 02:30:17")), to_utc("2026-03-08 10:00:00"));
-        assert_eq!(la.instant(parse_wall("2026-11-01 01:30:00")), to_utc("2026-11-01 08:30:00"));
-        assert_eq!(la.instant(parse_wall("2026-11-01 02:30:00")), to_utc("2026-11-01 10:30:00"));
-        assert_eq!(la.instant(parse_wall("2026-07-01 00:00:00")), to_utc("2026-07-01 07:00:00"));
-        assert_eq!(la.date(to_utc("2026-07-01 06:59:59")).to_string(), "2026-06-30");
-        assert_eq!(la.instant(parse_wall("2090-07-01 00:00:00")), to_utc("2090-07-01 07:00:00"));
-
-        let syd = Zone::parse("Australia/Sydney").unwrap();
-        assert_eq!(syd.instant(parse_wall("2026-04-05 00:00:00")), to_utc("2026-04-04 13:00:00"));
-        assert_eq!(syd.instant(parse_wall("2026-04-05 02:30:00")), to_utc("2026-04-04 15:30:00"));
-        assert_eq!(syd.instant(parse_wall("2026-10-04 02:30:00")), to_utc("2026-10-03 16:00:00"));
-
-        let np = Zone::parse("Asia/Kathmandu").unwrap();
-        assert_eq!(np.instant(parse_wall("2026-01-01 00:00:00")), to_utc("2025-12-31 18:15:00"));
+            let np = Zone::parse("Asia/Kathmandu").unwrap();
+            assert_eq!(np.instant(parse_wall("2026-01-01 00:00:00")), to_utc("2025-12-31 18:15:00"));
+        }
     }
 }

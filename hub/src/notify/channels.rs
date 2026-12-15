@@ -402,15 +402,7 @@ pub(super) fn sign_dingtalk_url(base_url: &str, ts_ms: i64, secret: &str) -> Str
     let payload = format!("{ts_ms}\n{secret}");
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     let sig = B64_STD.encode(ring::hmac::sign(&key, payload.as_bytes()).as_ref());
-    let mut pct = String::with_capacity(sig.len() * 2);
-    for b in sig.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            pct.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(pct, "%{b:02X}");
-        }
-    }
+    let pct = crate::egress::percent_encode(&sig);
     let joiner = if base_url.contains('?') { '&' } else { '?' };
     format!("{base_url}{joiner}timestamp={ts_ms}&sign={pct}")
 }

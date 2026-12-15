@@ -1,6 +1,7 @@
 //! RFC 6238 TOTP two-factor authentication (HMAC-SHA1, 6 digits, 30s period)
 //! with single-use recovery codes and replay prevention.
 
+use super::TotpEnableBody;
 use crate::api::endpoint::*;
 use anyhow::Result;
 
@@ -163,12 +164,6 @@ pub async fn totp_setup(Admin(app): Admin) -> Response {
     Json(serde_json::json!({ "secret": secret, "otpauth_url": uri })).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct TotpEnableBody {
-    pub secret: String,
-    pub code: String,
-}
-
 pub async fn totp_enable(
     Admin(app): Admin,
     Json(body): Json<TotpEnableBody>,
@@ -176,7 +171,7 @@ pub async fn totp_enable(
     let Some(secret_bytes) = decode_base32(&body.secret).filter(|b| (10..=64).contains(&b.len())) else {
         return answer(StatusCode::BAD_REQUEST, "TOTP 密钥格式不正确");
     };
-    if verify_totp_step(&secret_bytes, &body.code, Utc::now().timestamp(), None).is_none() {
+    if verify_totp_step(&secret_bytes, &body.code, crate::unix_now(), None).is_none() {
         return answer(StatusCode::BAD_REQUEST, "动态口令校验未通过，请确认设备时间同步后重试");
     }
     let canon = encode_base32(&secret_bytes);

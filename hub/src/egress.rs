@@ -10,6 +10,25 @@ use std::{
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect::Policy, Client, Url};
 
+/// RFC 3986 component encoding for query values, signatures and cookie data.
+/// Escape bytes rather than Unicode scalars; hexadecimal digits must be uppercase.
+pub(crate) fn percent_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'-' | b'_' | b'.' | b'~' => out.push(char::from(byte)),
+            b if b.is_ascii_alphanumeric() => out.push(char::from(b)),
+            _ => {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+    }
+    out
+}
+
 /// Bound decoded bytes as they arrive, including chunked responses.
 /// HTTP status, redirects and timeouts remain endpoint policy.
 pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(

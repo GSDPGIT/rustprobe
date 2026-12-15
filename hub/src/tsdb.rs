@@ -409,114 +409,110 @@ pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
     MetricSample::read_columns(&mut BitReader::new(&blob[7..]), count)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zigzag_handles_extremes_cleanly() {
-        for v in [0i64, 1, -1, 60, -60, i64::MAX, i64::MIN, 1_700_000_000] {
-            assert_eq!(zigzag_decode(zigzag_encode(v)), v);
-        }
-    }
-
-    #[test]
-    fn gorilla_tsdb_round_trips_60_minute_hour_compactly_and_losslessly() {
-        let base_ts = 1_764_633_600i64;
-        let mut samples = Vec::with_capacity(60);
-        for m in 0..60 {
-            let jitter = if m == 17 { 2 } else { 0 };
-            samples.push(MetricSample {
-                ts: base_ts + m * 60 + jitter,
-                cpu: 12.5 + (m % 7) as f64 * 0.25,
-                cpu_max: 45.0 + (m % 5) as f64 * 1.5,
-                mem_used: 2_147_483_648 + m * 4096,
-                swap_used: 0,
-                disk_used: 10_737_418_240 + (m / 15) * 65_536,
-                net_rx: 125_000 + (m % 11) * 1024,
-                net_tx: 84_000 + (m % 9) * 512,
-                net_rx_max: 500_000,
-                net_tx_max: 320_000,
-                tcp: 42 + (m % 3),
-                udp: 8,
-                procs: 135,
-                disk_read: if m % 10 == 0 { 16_384 } else { 0 },
-                disk_write: 4096,
-                temp: 48.5,
-                cpu_steal: 0.0,
-            });
+scenarios! {
+    @check {
+        zigzag_handles_extremes_cleanly {
+            for v in [0i64, 1, -1, 60, -60, i64::MAX, i64::MIN, 1_700_000_000] {
+                assert_eq!(zigzag_decode(zigzag_encode(v)), v);
+            }
         }
 
-        let blob = encode_chunk(&samples).unwrap();
-        assert!(blob.starts_with(CHUNK_MAGIC));
-        // Raw 60 * 17 * 8 bytes = 8160 bytes; Gorilla + DoD packs well under 800 bytes.
-        assert!(blob.len() < 800, "unexpectedly large chunk: {} bytes", blob.len());
+        gorilla_tsdb_round_trips_60_minute_hour_compactly_and_losslessly {
+            let base_ts = 1_764_633_600i64;
+            let mut samples = Vec::with_capacity(60);
+            for m in 0..60 {
+                let jitter = if m == 17 { 2 } else { 0 };
+                samples.push(MetricSample {
+                    ts: base_ts + m * 60 + jitter,
+                    cpu: 12.5 + (m % 7) as f64 * 0.25,
+                    cpu_max: 45.0 + (m % 5) as f64 * 1.5,
+                    mem_used: 2_147_483_648 + m * 4096,
+                    swap_used: 0,
+                    disk_used: 10_737_418_240 + (m / 15) * 65_536,
+                    net_rx: 125_000 + (m % 11) * 1024,
+                    net_tx: 84_000 + (m % 9) * 512,
+                    net_rx_max: 500_000,
+                    net_tx_max: 320_000,
+                    tcp: 42 + (m % 3),
+                    udp: 8,
+                    procs: 135,
+                    disk_read: if m % 10 == 0 { 16_384 } else { 0 },
+                    disk_write: 4096,
+                    temp: 48.5,
+                    cpu_steal: 0.0,
+                });
+            }
 
-        let mut previous = blob[..blob.len() - CHECKSUM_LEN].to_vec();
-        previous[..2].copy_from_slice(b"LP");
-        let mut old_chunk = append_checksum(previous);
-        assert_eq!(decode_chunk(&old_chunk).unwrap(), samples);
-        old_chunk[0] = b'R';
-        assert!(decode_chunk(&old_chunk).is_err());
+            let blob = encode_chunk(&samples).unwrap();
+            assert!(blob.starts_with(CHUNK_MAGIC));
+            // Raw 60 * 17 * 8 bytes = 8160 bytes; Gorilla + DoD packs well under 800 bytes.
+            assert!(blob.len() < 800, "unexpectedly large chunk: {} bytes", blob.len());
 
-        let unpacked = decode_chunk(&blob).unwrap();
-        assert_eq!(unpacked, samples);
-    }
+            let mut previous = blob[..blob.len() - CHECKSUM_LEN].to_vec();
+            previous[..2].copy_from_slice(b"LP");
+            let mut old_chunk = append_checksum(previous);
+            assert_eq!(decode_chunk(&old_chunk).unwrap(), samples);
+            old_chunk[0] = b'R';
+            assert!(decode_chunk(&old_chunk).is_err());
 
-    #[test]
-    fn gorilla_tsdb_handles_single_sample_empty_and_extreme_values() {
-        let empty = encode_chunk(&[]).unwrap();
-        assert!(decode_chunk(&empty).unwrap().is_empty());
-
-        for diff in [-2048, -2047, -256, -255, -64, -63, 0, 64, 65, 256, 257, 2048, 2049] {
-            let samples = [0, 60, 120 + diff].map(|ts| MetricSample { ts, ..MetricSample::default() });
-            let encoded = encode_chunk(&samples).unwrap();
-            assert_eq!(decode_chunk(&encoded).unwrap(), samples, "delta of delta {diff}");
+            let unpacked = decode_chunk(&blob).unwrap();
+            assert_eq!(unpacked, samples);
         }
 
-        let edge = vec![
-            MetricSample {
-                ts: 0,
-                cpu: 0.0,
-                cpu_max: 100.0,
-                mem_used: i64::MAX,
-                swap_used: i64::MIN,
-                disk_used: 1,
-                net_rx: 0,
-                net_tx: -1,
-                net_rx_max: 999_999_999_999,
-                net_tx_max: 0,
-                tcp: 65535,
-                udp: 0,
-                procs: 1,
-                disk_read: 0,
-                disk_write: i64::MAX - 7,
-                temp: std::f64::consts::PI,
-                cpu_steal: f64::MIN_POSITIVE,
-            },
-            MetricSample {
-                ts: 86_400 * 400,
-                cpu: 99.9999999,
-                cpu_max: 0.0000001,
-                mem_used: 0,
-                swap_used: 42,
-                disk_used: i64::MAX,
-                net_rx: 123456,
-                net_tx: 654321,
-                net_rx_max: 0,
-                net_tx_max: 777,
-                tcp: 1,
-                udp: 2,
-                procs: 3,
-                disk_read: 999,
-                disk_write: 0,
-                temp: 0.0,
-                cpu_steal: 13.37,
-            },
-        ];
-        let blob = encode_chunk(&edge).unwrap();
-        assert_eq!(decode_chunk(&blob).unwrap(), edge);
-        assert!(decode_chunk(b"BAD!!00").is_err());
-        assert!(decode_chunk(&blob[..blob.len() - 3]).is_err());
+        gorilla_tsdb_handles_single_sample_empty_and_extreme_values {
+            let empty = encode_chunk(&[]).unwrap();
+            assert!(decode_chunk(&empty).unwrap().is_empty());
+
+            for diff in [-2048, -2047, -256, -255, -64, -63, 0, 64, 65, 256, 257, 2048, 2049] {
+                let samples = [0, 60, 120 + diff].map(|ts| MetricSample { ts, ..MetricSample::default() });
+                let encoded = encode_chunk(&samples).unwrap();
+                assert_eq!(decode_chunk(&encoded).unwrap(), samples, "delta of delta {diff}");
+            }
+
+            let edge = vec![
+                MetricSample {
+                    ts: 0,
+                    cpu: 0.0,
+                    cpu_max: 100.0,
+                    mem_used: i64::MAX,
+                    swap_used: i64::MIN,
+                    disk_used: 1,
+                    net_rx: 0,
+                    net_tx: -1,
+                    net_rx_max: 999_999_999_999,
+                    net_tx_max: 0,
+                    tcp: 65535,
+                    udp: 0,
+                    procs: 1,
+                    disk_read: 0,
+                    disk_write: i64::MAX - 7,
+                    temp: std::f64::consts::PI,
+                    cpu_steal: f64::MIN_POSITIVE,
+                },
+                MetricSample {
+                    ts: 86_400 * 400,
+                    cpu: 99.9999999,
+                    cpu_max: 0.0000001,
+                    mem_used: 0,
+                    swap_used: 42,
+                    disk_used: i64::MAX,
+                    net_rx: 123456,
+                    net_tx: 654321,
+                    net_rx_max: 0,
+                    net_tx_max: 777,
+                    tcp: 1,
+                    udp: 2,
+                    procs: 3,
+                    disk_read: 999,
+                    disk_write: 0,
+                    temp: 0.0,
+                    cpu_steal: 13.37,
+                },
+            ];
+            let blob = encode_chunk(&edge).unwrap();
+            assert_eq!(decode_chunk(&blob).unwrap(), edge);
+            assert!(decode_chunk(b"BAD!!00").is_err());
+            assert!(decode_chunk(&blob[..blob.len() - 3]).is_err());
+        }
     }
 }
