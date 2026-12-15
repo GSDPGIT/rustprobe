@@ -104,7 +104,7 @@ pub struct OpsResult {
     pub error: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<OpsData>,
+    pub data: Option<Box<OpsData>>,
 }
 
 impl OpsResult {
@@ -118,7 +118,7 @@ impl OpsResult {
             ok: true,
             error: String::new(),
             status: "finished".into(),
-            data: Some(data),
+            data: Some(Box::new(data)),
         }
     }
 }
@@ -260,7 +260,6 @@ impl OpsVerifier {
             && self.state_dir.as_ref().is_some_and(|p| p.is_absolute() && p.is_dir())
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn verify(&self, params: &OpsExecParams, now_unix: i64) -> Result<OpsPayload, OpsResult> {
         if params.payload_b64.len() > 4096 {
             return Err(OpsResult::err("", "Signed operation is too large"));
