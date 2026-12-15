@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::models::{weighted_median, weighted_percentile};
 use super::telemetry::rolled_watermark;
+use super::probes::{detail_start, LAST_SAMPLE};
 use super::{DETAIL_DAYS, MAX_RETENTION_DAYS};
 
 #[derive(Default)]
@@ -158,21 +159,20 @@ impl Db {
         let start = now.saturating_sub(hours * 3600);
         self.snapshot(|snapshot| {
             let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);
-            let mut roster = snapshot
-                .prepare_cached("SELECT id, name, country FROM node WHERE ?1 OR public != 0 ORDER BY sort, id")?;
-            let candidates = roster.query_map([full || only_nodes.is_some()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-            })?;
+            let roster = "SELECT id, name, country FROM node WHERE ?1 OR public != 0 ORDER BY sort, id";
             let mut selected = Vec::new();
-            for candidate in candidates {
-                let node = candidate?;
-                if only_nodes.is_none_or(|scope| scope.contains(&node.0)) {
-                    selected.push(node);
+            visit_rows(snapshot, roster, [full || only_nodes.is_some()], |row| {
+                let id: i64 = row.get(0)?;
+                let name: String = row.get(1)?;
+                let country: String = row.get(2)?;
+                if only_nodes.is_none_or(|scope| scope.contains(&id)) {
+                    selected.push((id, name, country));
                 }
-            }
+                Ok(())
+            })?;
             let audience = (!full).then(|| selected.iter().map(|entry| entry.0).collect());
             let catalog = Catalog::read(snapshot, audience.as_ref())?;
-            let mut latest = snapshot.prepare_cached("SELECT MAX(ts) FROM ping_record WHERE node_id = ?1")?;
+            let mut latest = snapshot.prepare_cached(LAST_SAMPLE)?;
             let mut hours_query = snapshot.prepare_cached(HOURLY)?;
             let mut detail_query = snapshot.prepare_cached(DETAIL)?;
             let mut nodes = Vec::with_capacity(selected.len());
@@ -182,11 +182,10 @@ impl Db {
                 let mut boundary = start;
                 if hours > DETAIL_DAYS * 24 {
                     let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
-                    boundary = start.max(rolled_until).max(last.unwrap_or(0).saturating_sub(DETAIL_DAYS * 86400));
+                    boundary = detail_start(start, rolled_until, last);
                 }
                 if boundary > start {
-                    let mut rollups = hours_query.query(params![id, start, boundary])?;
-                    while let Some(row) = rollups.next()? {
+                    walk(&mut hours_query, [id, start, boundary], |row| {
                         let key = row.get(0)?;
                         if catalog.jitter.contains_key(&key) {
                             let count = |col: usize| row.get::<_, i64>(col).map(|v| v.max(0) as u64);
@@ -197,15 +196,16 @@ impl Db {
                                 row.get(4)?,
                             );
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
-                let mut detail = detail_query.query([id, boundary])?;
-                while let Some(row) = detail.next()? {
+                walk(&mut detail_query, [id, boundary], |row| {
                     let key = row.get(0)?;
                     if catalog.jitter.contains_key(&key) {
                         distributions.entry(key).or_default().sample(row.get(1)?);
                     }
-                }
+                    Ok(())
+                })?;
                 let mut index = serde_json::Map::new();
                 for (task, data) in distributions {
                     if let Some(stats) = data.finish(catalog.jitter[&task]) {

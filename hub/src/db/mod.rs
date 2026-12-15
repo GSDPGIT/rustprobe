@@ -55,7 +55,7 @@ mod sql {
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
     pub(super) use serde_json::{json, Value};
 
-    pub(super) use super::{apply_sql, read_optional, read_rows, Db};
+    pub(super) use super::{apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
 }
 
 use std::{
@@ -284,16 +284,15 @@ pub(crate) struct CachedState {
 }
 
 pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<CachedState> {
-    let settings = conn
-        .prepare("SELECT key, value FROM setting")?
-        .query_map([], |r| {
-            let key: String = r.get(0)?;
-            let raw: String = r.get(1)?;
-            let val = if schema::is_encrypted_setting(&key) { keyring.open(&raw) } else { raw };
-            Ok((key, val))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    let has_passkeys: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM passkey)", [], |r| r.get(0))?;
+    let mut settings = HashMap::new();
+    visit_rows(conn, "SELECT key, value FROM setting", [], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let value = if schema::is_encrypted_setting(&key) { keyring.open(&raw) } else { raw };
+        settings.insert(key, value);
+        Ok(())
+    })?;
+    let has_passkeys = scalar(conn, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
     Ok(CachedState { settings, has_passkeys })
 }
 
@@ -364,6 +363,34 @@ fn apply_sql(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Res
 
 // The caller chooses a read snapshot or the writer (which flushes pending
 // telemetry). Keep that decision explicit even for single-statement reads.
+fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<T> {
+    Ok(conn.prepare_cached(sql)?.query_row(args, |row| row.get(0))?)
+}
+
+// Stream aggregates without collecting a Vec per query. A repeated scan
+// can hold its prepared statement across nodes, not across transactions.
+fn walk(
+    query: &mut rusqlite::Statement<'_>,
+    args: impl rusqlite::Params,
+    mut consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut rows = query.query(args)?;
+    while let Some(row) = rows.next()? {
+        consume(row)?;
+    }
+    Ok(())
+}
+
+fn visit_rows(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut query = conn.prepare_cached(sql)?;
+    walk(&mut query, args, consume)
+}
+
 fn read_rows<T>(
     conn: &Connection,
     sql: &str,

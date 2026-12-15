@@ -90,9 +90,12 @@ pub(super) fn next_id(tx: &Transaction<'_>, table: &str) -> Result<i64> {
 }
 
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
-    let mut info = conn.prepare_cached("SELECT name FROM pragma_table_info(?1)")?;
-    let names = info.query_map([table], |row| row.get(0))?;
-    Ok(names.collect::<rusqlite::Result<_>>()?)
+    let mut names = HashSet::new();
+    visit_rows(conn, "SELECT name FROM pragma_table_info(?1)", [table], |row| {
+        names.insert(row.get(0)?);
+        Ok(())
+    })?;
+    Ok(names)
 }
 
 const EMPTY: &str = "TEXT NOT NULL DEFAULT ''";
@@ -101,8 +104,7 @@ const REAL_ZERO: &str = "REAL NOT NULL DEFAULT 0";
 
 fn schema_contains(conn: &Connection, table: &str, fragment: &str) -> Result<bool> {
     let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1 AND sql LIKE ?2)";
-    let mut check = conn.prepare_cached(sql)?;
-    Ok(check.query_row(params![table, format!("%{fragment}%")], |row| row.get(0))?)
+    scalar(conn, sql, (table, format!("%{fragment}%")))
 }
 
 /// Identify the pre-v26 heartbeat table by its schema, not a product name.
@@ -116,7 +118,7 @@ pub(super) fn prepare_credentials<T>(
     if version >= 26 {
         return verify(conn);
     }
-    let parent: Option<String> = conn.query_row(
+    let parent: Option<String> = read_optional(conn,
         "SELECT s.name FROM sqlite_schema s
          WHERE s.type = 'table' AND s.name GLOB 'push_*' AND s.name != 'push_check'
          AND s.name NOT GLOB '*[^a-z_]*'
@@ -124,15 +126,15 @@ pub(super) fn prepare_credentials<T>(
               WHERE name IN ('token_enc','token_hash','last_push_at','interval_secs')) = 4",
         [],
         |row| row.get(0),
-    ).optional()?;
+    )?;
     let Some(table) = parent else { return verify(conn) };
     let tx = conn.unchecked_transaction()?;
     let stem = &table["push_".len()..];
-    let foreign_key: Option<String> = tx.query_row(
+    let foreign_key: Option<String> = read_optional(&tx,
         "SELECT \"from\" FROM pragma_foreign_key_list('push_sample')
          WHERE \"table\" = ?1 AND \"to\" = 'id'",
         [&table], |row| row.get(0),
-    ).optional()?;
+    )?;
     // Only interpolate validated identifiers; the input can be an uploaded backup.
     anyhow::ensure!(table.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'), "invalid table name");
     tx.execute_batch(&format!(
@@ -143,17 +145,17 @@ pub(super) fn prepare_credentials<T>(
         anyhow::ensure!(key == format!("{stem}_id"), "unexpected heartbeat reference");
         tx.execute_batch(&format!("ALTER TABLE push_sample RENAME COLUMN {key} TO check_id"))?;
     }
-    tx.execute(
+    apply_sql(&tx,
         "UPDATE setting SET key = 'push_check_id_issued' WHERE key = ?1",
         [format!("{table}_id_issued")],
     )?;
-    tx.execute(
+    apply_sql(&tx,
         "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
          AND lower(trim(value)) = ?1",
         [stem],
     )?;
     if columns_of(&tx, "incident")?.contains("status") {
-        tx.execute("UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
+        apply_sql(&tx,"UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
     }
     let result = verify(&tx)?;
     tx.commit()?;
@@ -186,10 +188,7 @@ pub(super) fn visit_encrypted_credentials(
         let present = columns_of(conn, table)?;
         for col in cols.iter().filter(|c| present.contains(**c)) {
             let mut stmt = conn.prepare(&format!("SELECT {col} FROM {table} WHERE {col} GLOB 'enc:v1:*'"))?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                on_entry(table, row.get_ref(0)?.as_str()?)?;
-            }
+            walk(&mut stmt, [], |row| on_entry(table, row.get_ref(0)?.as_str()?))?;
         }
     }
     Ok(())

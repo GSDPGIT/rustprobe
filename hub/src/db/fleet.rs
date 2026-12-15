@@ -68,48 +68,46 @@ fn next_reset(day: NaiveDate, reset_day: u32, reset_time: u32, zone: &Zone) -> i
     zone.instant(month_anchor(next, reset_day).and_time(reset_clock(reset_time))).timestamp()
 }
 
-// All readers use the same seven adjacent counters. A display read skips
-// expired buckets; an accounting read keeps them for the rollover decision.
+// Keep the accounting, list and single-node reads on one column order.
+macro_rules! counter_columns {
+    () => { "t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start, t.day_rx, t.day_tx" };
+}
+
+#[derive(PartialEq)]
+struct Schedule(u32, u32, String);
+
+impl Schedule {
+    fn load(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self(row.get(start)?, row.get(start + 1)?, row.get(start + 2)?))
+    }
+
+    fn period(&self, now: DateTime<Utc>, hub: &Zone) -> String {
+        let date = billing_date(now, self.1, &Zone::billing(&self.2, hub));
+        period_start(date, self.0).to_string()
+    }
+}
+
 impl Traffic {
-    fn active_period(row: &rusqlite::Row<'_>, start: usize, now: DateTime<Utc>, hub: &Zone) -> rusqlite::Result<String> {
-        let tz: String = row.get(start + 2)?;
-        Ok(Self::period(now, hub, row.get(start)?, row.get(start + 1)?, &tz))
-    }
-
-    fn period(now: DateTime<Utc>, hub: &Zone, day: u32, time: u32, tz: &str) -> String {
-        let date = billing_date(now, time, &Zone::billing(tz, hub));
-        period_start(date, day).to_string()
-    }
-
-    fn read(row: &rusqlite::Row<'_>, base: usize, active: Option<(&str, &str)>) -> rusqlite::Result<Self> {
-        let stored: String = row.get(base + 4)?;
-        let pair = |index: usize, current: bool| -> rusqlite::Result<(i64, i64)> {
-            if current {
-                Ok((row.get(index)?, row.get(index + 1)?))
-            } else {
-                Ok((0, 0))
-            }
+    // Never read an expired pair. Accounting reads keep both for rollover.
+    fn read(row: &Row<'_>, base: usize, active: Option<(&str, &str)>) -> rusqlite::Result<Self> {
+        let pair = |index: usize| -> rusqlite::Result<(i64, i64)> {
+            Ok((row.get(index)?, row.get(index + 1)?))
         };
-        let (month_start, same_month, same_day) = match active {
-            None => (stored, true, true),
-            Some((period, today)) => {
-                let same = period == stored;
-                let current = if same { stored } else { period.to_owned() };
-                (current, same, row.get::<_, String>(base + 7)? == today)
-            }
+        let mut counters = Self { month_start: row.get(base + 4)?, ..Self::default() };
+        (counters.total_rx, counters.total_tx) = pair(base)?;
+        if let Some((period, _)) = active.filter(|&(p, _)| p != counters.month_start) {
+            period.clone_into(&mut counters.month_start);
+        } else {
+            (counters.month_rx, counters.month_tx) = pair(base + 2)?;
+        }
+        let current = match active {
+            Some((_, today)) => row.get::<_, String>(base + 7)? == today,
+            None => true,
         };
-        let (month_rx, month_tx) = pair(base + 2, same_month)?;
-        let (day_rx, day_tx) = pair(base + 5, same_day)?;
-        Ok(Self {
-            total_rx: row.get(base)?,
-            total_tx: row.get(base + 1)?,
-            month_rx,
-            month_tx,
-            month_start,
-            day_rx,
-            day_tx,
-            next_reset: 0,
-        })
+        if current {
+            (counters.day_rx, counters.day_tx) = pair(base + 5)?;
+        }
+        Ok(counters)
     }
 
     fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
@@ -161,12 +159,12 @@ impl TrafficRowState {
 }
 
 fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
-    let mut statement = conn.prepare_cached(
-        "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx,
-                t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen,
-                n.traffic_reset_time, n.billing_timezone, (SELECT value FROM setting WHERE key = 'timezone')
-         FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1",
-    )?;
+    let mut statement = conn.prepare_cached(concat!(
+        "SELECT t.boot_id, t.last_rx, t.last_tx, ", counter_columns!(),
+        ", t.day_start, n.traffic_reset_day, n.last_seen, n.traffic_reset_time, n.billing_timezone,
+         (SELECT value FROM setting WHERE key = 'timezone')
+         FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1"
+    ))?;
     let decode = |row: &rusqlite::Row<'_>| {
         Ok(TrafficRowState {
             prev_boot: row.get(0)?,
@@ -291,22 +289,20 @@ impl Db {
 
     // Matrix and focus queries need group membership only, not host details.
     pub(crate) fn visible_node_ids(&self, viewer: &SessionMeta) -> Result<HashSet<i64>> {
-        let conn = self.conn();
-        let mut groups = conn.prepare_cached("SELECT id, group_name FROM node")?;
-        let mut rows = groups.query([])?;
         let mut ids = HashSet::new();
-        while let Some(row) = rows.next()? {
+        visit_rows(&self.conn(), "SELECT id, group_name FROM node", [], |row| {
             if viewer.allows_group(row.get_ref(1)?.as_str()?) {
                 ids.insert(row.get(0)?);
             }
-        }
+            Ok(())
+        })?;
         Ok(ids)
     }
 
     // Existence checks must not decode a full node or open its sealed fields.
     pub(crate) fn contains_node(&self, id: i64) -> Result<bool> {
         let sql = "SELECT EXISTS(SELECT 1 FROM node WHERE id = ?1)";
-        Ok(self.conn().prepare_cached(sql)?.query_row([id], |row| row.get(0))?)
+        scalar(&self.conn(), sql, [id])
     }
 
     fn inventory(&self, query: &'static str, args: impl rusqlite::Params) -> Result<Vec<Node>> {
@@ -474,13 +470,12 @@ impl Db {
 
     fn cluster_into_group(tx: &Transaction<'_>, ids: &[i64], target_group: &str) -> Result<()> {
         let selected: HashSet<_> = ids.iter().copied().collect();
-        let mut ordered = tx.prepare_cached("SELECT id, group_name FROM node ORDER BY sort, id")?;
+        let ordered = "SELECT id, group_name FROM node ORDER BY sort, id";
         let mut kept = Vec::new();
         let mut moving = Vec::with_capacity(selected.len());
         let mut target_end = None;
         let mut origin = None::<String>;
-        let mut rows = ordered.query([])?;
-        while let Some(row) = rows.next()? {
+        visit_rows(tx, ordered, [], |row| {
             let id = row.get(0)?;
             let group = row.get_ref(1)?.as_str()?;
             if selected.contains(&id) && group != target_group {
@@ -495,12 +490,13 @@ impl Db {
                     target_end = Some(kept.len());
                 }
             }
-        }
+            Ok(())
+        })?;
         let Some(origin) = origin else { return Ok(()) };
         // Only the potential whole-group rename needs a second lookup.
         // The ordinary move keeps two ID lists and one shared name.
         if target_end.is_none() && !origin.is_empty() {
-            let count: i64 = tx.query_row("SELECT count(*) FROM node WHERE group_name = ?1", [origin], |r| r.get(0))?;
+            let count: i64 = scalar(tx, "SELECT count(*) FROM node WHERE group_name = ?1", [origin])?;
             if count == moving.len() as i64 {
                 return Ok(());
             }
@@ -583,11 +579,10 @@ impl Db {
             return Ok(None);
         }
         let want = sha256_hex(token);
-        let found: Option<(i64, String)> = self
-            .conn()
-            .prepare_cached("SELECT id, token_hash FROM node WHERE token_hash = ?1")?
-            .query_row([&want], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+        let sql = "SELECT id, token_hash FROM node WHERE token_hash = ?1";
+        let found: Option<(i64, String)> = read_optional(&self.conn(), sql, [&want], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
         Ok(found
             .filter(|(_, stored)| crate::auth::constant_eq(stored.as_bytes(), want.as_bytes()))
             .map(|(id, _)| id))
@@ -610,7 +605,7 @@ impl Db {
                 text("cpu_name"), num("cpu_cores"), text("agent_version"), ip, text("ipv4"), text("ipv6"), source,
             ],
         )?;
-        let empty: bool = conn.query_row("SELECT country = '' FROM node WHERE id = ?1", [id], |r| r.get(0))?;
+        let empty: bool = scalar(&conn, "SELECT country = '' FROM node WHERE id = ?1", [id])?;
         Ok(empty && !source.is_empty())
     }
 
@@ -624,45 +619,42 @@ impl Db {
         self.write_node(sql, (id, cc, source))
     }
 
+    // Always obtain the zone before the writer lock, but anchor the period
+    // only after buffered reports have been flushed.
+    fn with_calendar<T>(&self, read: impl FnOnce(&Connection, &Zone, DateTime<Utc>) -> T) -> T {
+        let zone = self.hub_zone();
+        read(&self.conn(), &zone, Utc::now())
+    }
+
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
-        let hub = self.hub_zone();
-        let conn = self.conn();
-        let now = Utc::now();
-        let today = hub.date(now).to_string();
-        let mut counters = HashMap::new();
-        let sql = "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
-                          t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
-                          n.billing_timezone FROM traffic t JOIN node n ON n.id = t.node_id";
-        if let Ok(mut query) = conn.prepare_cached(sql) {
-            // Consecutive nodes usually share a calendar. Keep one result for
-            // this read only, never across a time-zone change or a rollover.
+        const LIST: &str = concat!(
+            "SELECT t.node_id, ", counter_columns!(),
+            ", t.day_start, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
+             FROM traffic t JOIN node n ON n.id = t.node_id"
+        );
+        self.with_calendar(|conn, hub, now| {
+            let today = hub.date(now).to_string();
             let mut last = None;
             let mut period = String::new();
+            let mut query = conn.prepare_cached(LIST).ok()?;
             let rows = query.query_map([], |row| {
-                let calendar: (u32, u32, String) = (row.get(9)?, row.get(10)?, row.get(11)?);
-                if last.as_ref() != Some(&calendar) {
-                    period = Traffic::period(now, &hub, calendar.0, calendar.1, &calendar.2);
-                    last = Some(calendar);
+                let schedule = Schedule::load(row, 9)?;
+                if last.as_ref() != Some(&schedule) {
+                    period = schedule.period(now, hub);
+                    last = Some(schedule);
                 }
-                Ok((row.get(0)?, Traffic::read(row, 1, Some((&period, &today)))?))
-            });
-            if let Ok(rows) = rows {
-                counters.extend(rows.flatten());
-            }
-        }
-        counters
+                let active = Some((period.as_str(), today.as_str()));
+                Ok((row.get(0)?, Traffic::read(row, 1, active)?))
+            }).ok()?;
+            Some(rows.flatten().collect())
+        }).unwrap_or_default()
     }
 
     #[cfg(test)]
     pub fn stored_traffic(&self, node_id: i64) -> Traffic {
-        self.conn()
-            .query_row(
-                "SELECT total_rx, total_tx, month_rx, month_tx, month_start, day_rx, day_tx
-                 FROM traffic WHERE node_id = ?1",
-                [node_id],
-                |row| Traffic::read(row, 0, None),
-            )
-            .expect("traffic row exists")
+        let sql = concat!("SELECT ", counter_columns!(), " FROM traffic t WHERE node_id = ?1");
+        let decode = |row: &Row<'_>| Traffic::read(row, 0, None);
+        self.conn().query_row(sql, [node_id], decode).expect("traffic row exists")
     }
 
     pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<Traffic> {
@@ -699,28 +691,24 @@ impl Db {
     }
 
     pub fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {
-        let hub = self.hub_zone();
-        let conn = self.conn();
-        let schedule = read_optional(
-            &conn,
-            "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id = ?1",
-            [node_id],
-            |row| Traffic::active_period(row, 0, Utc::now(), &hub),
-        )?;
-        let Some(period) = schedule else { return Ok(false) };
-        apply_sql(&conn, "INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
-        apply_sql(
-            &conn,
-            "UPDATE traffic
-             SET total_rx = COALESCE(?2, total_rx),
-                 total_tx = COALESCE(?3, total_tx),
-                 month_rx = COALESCE(?4, CASE WHEN month_start = ?6 THEN month_rx ELSE 0 END),
-                 month_tx = COALESCE(?5, CASE WHEN month_start = ?6 THEN month_tx ELSE 0 END),
-                 month_start = ?6
-             WHERE node_id = ?1",
-            params![node_id, patch.total_rx, patch.total_tx, patch.month_rx, patch.month_tx, period],
-        )?;
-        Ok(true)
+        self.with_calendar(|conn, hub, now| {
+            let sql = "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id = ?1";
+            let schedule = read_optional(conn, sql, [node_id], |row| Ok(Schedule::load(row, 0)?.period(now, hub)))?;
+            let Some(period) = schedule else { return Ok(false) };
+            apply_sql(conn, "INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
+            apply_sql(
+                conn,
+                "UPDATE traffic
+                 SET total_rx = COALESCE(?2, total_rx),
+                     total_tx = COALESCE(?3, total_tx),
+                     month_rx = COALESCE(?4, CASE WHEN month_start = ?6 THEN month_rx ELSE 0 END),
+                     month_tx = COALESCE(?5, CASE WHEN month_start = ?6 THEN month_tx ELSE 0 END),
+                     month_start = ?6
+                 WHERE node_id = ?1",
+                params![node_id, patch.total_rx, patch.total_tx, patch.month_rx, patch.month_tx, period],
+            )?;
+            Ok(true)
+        })
     }
 }
 

@@ -326,16 +326,50 @@ impl Traffic {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct NotifyChannelInput {
-    pub name: String,
-    pub kind: String,
-    pub target: String,
-    #[serde(default)] pub secret: String,
-    #[serde(default)] pub clear_secret: bool,
-    #[serde(default)] pub groups: String,
-    #[serde(default)] pub events: String,
-    #[serde(default = "defaults::enabled")] pub enabled: bool,
+// Keep required fields explicit. Optional fields can use separate wire
+// defaults and direct-construction defaults (e.g. channel.enabled).
+macro_rules! editor_input {
+    ($name:ident $(+ $derive:ident)* {
+        required { $($key:ident: $kind:ty,)+ }
+        optional { $($field:ident: $ty:ty $(= $fallback:literal)? $( [$($rule:tt)*] )? $(; $init:path)?,)+ }
+    }) => {
+        #[derive(Debug, Clone, Deserialize $(, $derive)*)]
+        pub struct $name {
+            $(pub $key: $kind,)+
+            $(
+                #[serde(default $(= $fallback)? $(, $($rule)*)?)]
+                pub $field: $ty,
+            )+
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($key: Default::default(),)+
+                    $($field: editor_input!(@init $($init)?),)+
+                }
+            }
+        }
+    };
+    (@init) => { Default::default() };
+    (@init $init:path) => { $init() };
+}
+
+editor_input! {
+    NotifyChannelInput {
+        required {
+            name: String,
+            kind: String,
+            target: String,
+        }
+        optional {
+            secret: String,
+            clear_secret: bool,
+            groups: String,
+            events: String,
+            enabled: bool = "defaults::enabled",
+        }
+    }
 }
 
 // The first field starts the projection. Subsequent fields can map to
@@ -356,19 +390,20 @@ macro_rules! read_model {
 
         impl Default for $name {
             fn default() -> Self {
-                Self { $($field: read_model!(@init $($init)?),)+ }
+                Self { $($field: editor_input!(@init $($init)?),)+ }
             }
         }
     };
-    (@init) => { Default::default() };
-    (@init $init:path) => { $init() };
-    // The first two columns of named resources are also the identity
-    // projection used by lists. Keep private records opt-in for serialization.
-    ($(#[$extra:meta])* named $name:ident from $table:ident $args:tt $queries:tt { $($fields:tt)* }) => {
+    // All ID-based records share an identity projection. Serialization is
+    // explicit; private records never acquire it via the table they use.
+    (exposed $($record:tt)+) => {
+        read_model!(#[derive(Serialize)] record $($record)+);
+    };
+    ($(#[$extra:meta])* record $name:ident $(with $label:ident)? from $table:ident $args:tt $queries:tt { $($fields:tt)* }) => {
         read_model! {
             $(#[$extra])* $name from $table $args $queries {
                 id: i64,
-                name: String,
+                $($label: String,)?
                 $($fields)*
             }
         }
@@ -406,8 +441,7 @@ fn secret_present<S: serde::Serializer>(secret: &str, out: S) -> Result<S::Ok, S
 }
 
 read_model! {
-    #[derive(Serialize)]
-    named NotifyChannelRow from notify_channel (row, keyring: &Keyring) {
+    exposed NotifyChannelRow with name from notify_channel (row, keyring: &Keyring) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
     } {
@@ -447,7 +481,7 @@ read_model! {
 // Only public projections opt into serialization. Internal records never do.
 read_model! {
     #[derive(Serialize, PartialEq, Eq)]
-    named PasskeyInfo from passkey (row) {
+    record PasskeyInfo with name from passkey (row) {
         ORDERED: "ORDER BY id",
     } {
         created_at: i64,
@@ -456,7 +490,7 @@ read_model! {
 }
 
 read_model! {
-    named PasskeyRecord from passkey (row) {
+    record PasskeyRecord with name from passkey (row) {
         BY_CREDENTIAL: "WHERE cred_id = ?1",
     } {
         alg: i64,
@@ -466,8 +500,7 @@ read_model! {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    named ApiKeyInfo from api_key (row) {
+    exposed ApiKeyInfo with name from api_key (row) {
         RECENT: "ORDER BY id DESC",
     } {
         prefix: String,
@@ -479,11 +512,9 @@ read_model! {
 
 read_model! {
     #[derive(Serialize, PartialEq, Eq)]
-    PanelUserRow from panel_user (row) {
+    record PanelUserRow with username from panel_user (row) {
         ORDERED: "ORDER BY id",
     } {
-        id: i64,
-        username: String,
         role: String,
         allowed_groups: String,
         created_at: i64,
@@ -492,11 +523,9 @@ read_model! {
 }
 
 read_model! {
-    PanelUserRecord from panel_user (row) {
+    record PanelUserRecord with username from panel_user (row) {
         BY_USER: "WHERE username = ?1",
     } {
-        id: i64,
-        username: String,
         password_hash: String,
         role: String,
         allowed_groups: String,
@@ -504,8 +533,7 @@ read_model! {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    named CertificateCheck from ping_task (row) {
+    exposed CertificateCheck with name from ping_task (row) {
         HTTP: "WHERE kind = 'http' ORDER BY sort, id",
     } {
         last_cert_days: Option<i64>,
@@ -513,12 +541,10 @@ read_model! {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    AlertLogRow from alert_log (row) {
+    exposed AlertLogRow from alert_log (row) {
         RECENT: "ORDER BY id DESC LIMIT ?1",
         BY_ID: "WHERE id = ?1",
     } {
-        id: i64,
         created_at: i64,
         event: String,
         node_name: String,
@@ -540,13 +566,11 @@ pub struct AlertLogInput<'a> {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    StatusPageRow from status_page (row) {
+    exposed StatusPageRow from status_page (row) {
         ORDERED: "ORDER BY id",
         BY_SLUG: "WHERE slug = ?1",
         BY_DOMAIN: "WHERE custom_domain = ?1 LIMIT 1",
     } {
-        id: i64,
         slug: String,
         title: String,
         subtitle: String,
@@ -592,19 +616,22 @@ pub(crate) fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
     Ok(Some(ids))
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct StatusPageInput {
-    pub slug: String,
-    pub title: String,
-    #[serde(default)] pub subtitle: String,
-    #[serde(default)] pub logo_url: String,
-    #[serde(default)] pub custom_domain: String,
-    #[serde(default, deserialize_with = "provided_groups")]
-    pub groups: Option<String>,
-    #[serde(default, deserialize_with = "deser_id_list")]
-    pub node_ids: Option<Vec<i64>>,
-    #[serde(default)] pub show_hardware: bool,
-    #[serde(default = "defaults::enabled")] pub show_matrix: bool,
+editor_input! {
+    StatusPageInput {
+        required {
+            slug: String,
+            title: String,
+        }
+        optional {
+            subtitle: String,
+            logo_url: String,
+            custom_domain: String,
+            groups: Option<String> [deserialize_with = "provided_groups"],
+            node_ids: Option<Vec<i64>> [deserialize_with = "deser_id_list"],
+            show_hardware: bool,
+            show_matrix: bool = "defaults::enabled",
+        }
+    }
 }
 
 // The public incident object has canonical alphabetical field order.
@@ -646,8 +673,7 @@ pub struct SessionMeta { pub expires_at: i64, pub user_id: i64, pub username: St
 pub struct PanelUserInput { pub username: String, pub password_hash: Option<String>, pub role: String, pub allowed_groups: String }
 
 read_model! {
-    #[derive(Serialize)]
-    named DomainWatchRow from domain_watch (row) {
+    exposed DomainWatchRow with name from domain_watch (row) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
     } {
@@ -684,8 +710,7 @@ pub struct DomainWatchCheckResult {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    named PushCheckRow from push_check (row, keyring: &Keyring, reveal: bool) {
+    exposed PushCheckRow with name from push_check (row, keyring: &Keyring, reveal: bool) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
         PUBLIC: "WHERE public != 0 ORDER BY id",
@@ -723,25 +748,22 @@ read_model! {
 // binds by numeric ID only. Neither input includes a stored check-in token.
 macro_rules! push_input {
     ($name:ident, $link:ident: $ty:ty $(, aliases $every:literal, $grace:literal)?) => {
-        #[derive(Debug, Clone, Deserialize, Serialize)]
-        pub struct $name {
-            pub name: String,
-            #[serde(default)]
-            pub group_name: String,
-            #[serde(default = "defaults::push_interval" $(, alias = $every)?)]
-            pub interval_secs: i64,
-            #[serde(default = "defaults::push_grace" $(, alias = $grace)?)]
-            pub grace_secs: i64,
-            #[serde(default = "defaults::enabled")]
-            pub notify: bool,
-            #[serde(default)]
-            pub public: bool,
-            #[serde(default)]
-            pub $link: $ty,
-            #[serde(default)]
-            pub chain: String,
-            #[serde(default = "defaults::alert_after")]
-            pub alert_after: i64,
+        editor_input! {
+            $name + Serialize {
+                required {
+                    name: String,
+                }
+                optional {
+                    group_name: String,
+                    interval_secs: i64 = "defaults::push_interval" $([alias = $every])?; defaults::push_interval,
+                    grace_secs: i64 = "defaults::push_grace" $([alias = $grace])?; defaults::push_grace,
+                    notify: bool = "defaults::enabled"; defaults::enabled,
+                    public: bool,
+                    $link: $ty,
+                    chain: String,
+                    alert_after: i64 = "defaults::alert_after"; defaults::alert_after,
+                }
+            }
         }
     };
 }
@@ -749,20 +771,20 @@ macro_rules! push_input {
 push_input!(PushCheckInput, node_id: Option<i64>);
 push_input!(GitOpsPushCheck, node_name: String, aliases "interval_s", "grace_s");
 
-impl Default for PushCheckInput {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            group_name: String::new(),
-            interval_secs: defaults::push_interval(),
-            grace_secs: defaults::push_grace(),
-            notify: defaults::enabled(),
-            public: false,
-            node_id: None,
-            chain: String::new(),
-            alert_after: defaults::alert_after(),
-        }
-    }
+#[test]
+fn editor_defaults_preserve_required_fields_and_rest_names() -> serde_json::Result<()> {
+    use serde_json::{from_value, json};
+    let aliases = json!({"name": "day", "interval_s": 42, "grace_s": 11});
+    let git: GitOpsPushCheck = from_value(aliases.clone())?;
+    let rest: PushCheckInput = from_value(aliases)?;
+    assert_eq!((git.interval_secs, git.grace_secs), (42, 11));
+    assert_eq!((rest.interval_secs, rest.grace_secs, rest.notify), (300, 60, true));
+    assert!(from_value::<PushCheckInput>(json!({})).is_err());
+    assert!(from_value::<NotifyChannelInput>(json!({"kind":"mail", "target":"box"})).is_err());
+    let page: StatusPageInput = from_value(json!({"title":"Home", "slug":"home"}))?;
+    assert!(page.show_matrix && !page.show_hardware && page.groups.is_none());
+    assert!(!StatusPageInput::default().show_matrix);
+    Ok(())
 }
 
 impl PushCheckInput {
@@ -782,13 +804,11 @@ pub struct StatusSubscriberRow {
 }
 
 read_model! {
-    #[derive(Serialize)]
-    DdnsRuleRow from ddns_rule (row, keyring: &Keyring) {
+    exposed DdnsRuleRow from ddns_rule (row, keyring: &Keyring) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
         ACTIVE: "WHERE node_id = ?1 AND enabled <> 0 ORDER BY id",
     } {
-        id: i64,
         node_id: i64,
         provider: String,
         zone_id: String,
