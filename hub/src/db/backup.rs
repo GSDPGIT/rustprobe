@@ -1,63 +1,58 @@
 //! Storage statistics, online `VACUUM INTO` export, compaction, validation, and atomic restore.
 
 use super::sql::*;
-use std::fs::OpenOptions;
-use std::path::Path;
+use std::{collections::BTreeMap, fs::OpenOptions, path::Path};
 
 use anyhow::Context;
-use serde_json::Map;
 use tracing::{info, warn};
 
 use super::schema::{
-    check_encrypted_credentials, columns_of, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
+    check_encrypted_credentials, columns_of, visit_columns, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
     initialize, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
-use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only};
+use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only, schema_version, truncate_wal};
 use crate::crypto::Keyring;
 
+fn page_bytes(db: &Connection) -> Result<i64> {
+    scalar(db, "PRAGMA page_size", [])
+}
+
+fn storage_usage(db: &Connection, retention_days: i64, compact: bool) -> Result<Value> {
+    let path = main_file(db);
+    let pages: i64 = scalar(db, "PRAGMA freelist_count", [])?;
+    let first = oldest_timestamp(db, &["metric_hour", "ping_hour", "metric", "ping_record"])?;
+    let counts: BTreeMap<_, i64> = managed_tables().map(|table| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        Ok((table, scalar(db, &sql, [])?))
+    }).collect::<Result<_>>()?;
+    Ok(json!({
+        "path": path,
+        "size": file_bytes(&path),
+        "wal": file_bytes(&format!("{path}-wal")),
+        "free": pages * page_bytes(db)?,
+        "oldest": first,
+        "oldest_ago": first.map(|ts| (Utc::now().timestamp() - ts).max(0)),
+        "retention": retention_days,
+        "metric_chunks": counts.get("metric_chunk").copied().unwrap_or_default(),
+        "tsdb_compact": compact,
+        "rows": counts,
+    }))
+}
+
 impl Db {
-    /// Returns file size, WAL size, free page bytes, oldest sample timestamp, and per-table row counts.
+    /// Read both settings together. File-backed scans keep their own connection
+    /// so large table counts never tie up a reader slot used by live charts.
     pub fn stats(&self) -> Result<Value> {
-        let retention = self.retention_days();
+        let (days, compact) = self.read_settings(|settings| (
+            Self::retention_from(settings),
+            settings.get("tsdb_compact").is_none_or(|value| value != "off"),
+        ));
         self.flush_if_idle();
-        let (dedicated, writer_guard);
-        let conn: &Connection = if let Some(pool) = &self.pool {
-            dedicated = open_read_only(pool.database())?;
-            &dedicated
-        } else {
-            writer_guard = self.conn();
-            &writer_guard
-        };
-
-        let file = main_file(conn);
-        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-        let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-        let oldest = oldest_timestamp(conn, &["metric_hour", "ping_hour", "metric", "ping_record"])?;
-
-        let mut rows = Map::new();
-        let mut metric_chunks = 0i64;
-        for table in managed_tables() {
-            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-            if table == "metric_chunk" {
-                metric_chunks = count;
-            }
-            rows.insert(table.to_owned(), json!(count));
+        match &self.pool {
+            Some(pool) => storage_usage(&open_read_only(pool.database())?, days, compact),
+            None => storage_usage(&self.conn(), days, compact),
         }
-
-        let tsdb_compact = self.get("tsdb_compact").as_deref() != Some("off");
-        Ok(json!({
-            "path": file,
-            "size": file_bytes(&file),
-            "wal": file_bytes(&format!("{file}-wal")),
-            "free": freelist * page_size,
-            "oldest": oldest,
-            "oldest_ago": oldest.map(|ts| (Utc::now().timestamp() - ts).max(0)),
-            "retention": retention,
-            "metric_chunks": metric_chunks,
-            "tsdb_compact": tsdb_compact,
-            "rows": rows,
-        }))
     }
 
     /// Exports a consistent compacted snapshot to `dest` with `0600` owner-only permissions.
@@ -73,17 +68,17 @@ impl Db {
 
     /// Runs `VACUUM` + best-effort WAL truncation, returning reclaimed disk bytes.
     pub fn vacuum(&self) -> Result<i64> {
-        let conn = self.conn();
-        let file = main_file(&conn);
-        let before = disk_usage(&file);
-        conn.execute_batch("VACUUM")?;
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        Ok((before - disk_usage(&file)).max(0))
+        let writer = self.conn();
+        let path = main_file(&writer);
+        let before = disk_usage(&path);
+        writer.execute_batch("VACUUM")?;
+        truncate_wal(&writer);
+        Ok((before - disk_usage(&path)).max(0))
     }
 
     /// Validates and migrates a candidate backup file in-place against the live database's page size and keyring.
     pub fn check_backup(&self, src: &str) -> Result<()> {
-        let page_size: i64 = self.conn().query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_size = page_bytes(&self.conn())?;
         Self::validate_backup_file(Path::new(src), &self.keyring, Some(page_size))
     }
 
@@ -95,20 +90,15 @@ impl Db {
     fn validate_backup_file(src: &Path, keyring: &Keyring, expected_page_size: Option<i64>) -> Result<()> {
         const INVALID_MSG: &str = "这不是 hub 导出的备份文件";
         let candidate = Connection::open(src)?;
-        let integrity: String = candidate
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        let integrity: String = scalar(&candidate, "PRAGMA integrity_check", [])
             .context(crate::Shown(INVALID_MSG.to_owned()))?;
         if integrity != "ok" {
             info!("candidate backup failed integrity_check: {integrity}");
             refuse!("备份文件已损坏，数据库完整性检查没有通过");
         }
 
-        let forbidden: i64 = candidate.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('view', 'trigger')",
-            [],
-            |r| r.get(0),
-        )?;
-        if forbidden > 0 {
+        let foreign_objects = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('view', 'trigger'))";
+        if scalar::<bool>(&candidate, foreign_objects, [])? {
             refuse!("文件里有视图或触发器，不是 hub 导出的备份");
         }
 
@@ -123,31 +113,33 @@ impl Db {
             }
         }
 
-        let version: i64 = candidate.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version = schema_version(&candidate)?;
         if version > SCHEMA_VERSION {
             refuse!(
                 "备份来自更新版本的 hub（数据库版本 {version}，这台只认到 {SCHEMA_VERSION}），先升级 hub 再恢复"
             );
         }
 
-        let src_page_size: i64 = candidate.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let src_page_size = page_bytes(&candidate)?;
         if let Some(target_ps) = expected_page_size.filter(|&ps| ps != src_page_size) {
             refuse!("备份的页大小是 {src_page_size} 字节，这台 hub 是 {target_ps} 字节，无法恢复");
         }
 
         super::schema::prepare_credentials(&candidate, version, |db| check_encrypted_credentials(db, keyring))?;
         migrate(&candidate, version, keyring)?;
-        let _ = candidate.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal(&candidate);
 
         let reference = Connection::open_in_memory()?;
         initialize(&reference)?;
         let ref_keyring = Keyring::from_bytes([0u8; 32])?;
         migrate(&reference, SCHEMA_VERSION, &ref_keyring)?;
         for table in managed_tables() {
-            let want = columns_of(&reference, table)?;
-            let got = columns_of(&candidate, table)?;
-            let mut missing: Vec<&str> = want.difference(&got).map(String::as_str).collect();
-            if !missing.is_empty() {
+            let mut required = columns_of(&reference, table)?;
+            visit_columns(&candidate, table, |column| {
+                required.remove(&column);
+            })?;
+            if !required.is_empty() {
+                let mut missing: Vec<_> = required.into_iter().collect();
                 missing.sort_unstable();
                 refuse!("{INVALID_MSG}：{table} 表缺少字段 {}", missing.join("、"));
             }
@@ -198,6 +190,10 @@ mod tests {
         let snap_path = dir.0.join("snap.db");
         let db = Db::open(live_path.to_str().unwrap()).unwrap();
         let n1 = db.seed_node("alpha", false, "tok-a");
+        let usage = db.stats().unwrap();
+        assert_eq!(usage["rows"]["node"], 1);
+        assert_eq!(usage["metric_chunks"], usage["rows"]["metric_chunk"]);
+        assert_eq!(usage["retention"], db.retention_days());
         db.backup_into(snap_path.to_str().unwrap()).unwrap();
 
         // Advance ID mark after snapshot.

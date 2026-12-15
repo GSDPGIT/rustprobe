@@ -8,6 +8,12 @@ pub(super) fn app_at(root: &std::path::Path) -> crate::Shared {
     std::sync::Arc::new(app)
 }
 
+pub(super) fn manifest(name: &str, short: &str, version: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "name": name, "short": short, "description": "", "version": version, "author": "a", "url": ""
+    })).unwrap()
+}
+
 pub(super) struct Package(Builder<GzEncoder<Vec<u8>>>);
 
 impl Package {
@@ -23,10 +29,19 @@ impl Package {
     }
 
     pub(super) fn file(&mut self, path: &str, bytes: &[u8], mode: u32) {
+        self.append(path, bytes, bytes.len() as u64, mode);
+    }
+
+    pub(super) fn zeros(&mut self, path: &str, size: u64) {
+        use std::io::Read;
+        self.append(path, std::io::repeat(0).take(size), size, 0o644);
+    }
+
+    fn append(&mut self, path: &str, data: impl std::io::Read, size: u64, mode: u32) {
         let mut header = Header::new_gnu();
         header.set_mode(mode);
-        header.set_size(bytes.len() as u64);
-        self.0.append_data(&mut header, path, bytes).expect("append test file");
+        header.set_size(size);
+        self.0.append_data(&mut header, path, data).expect("append test file");
     }
 
     pub(super) fn directory(&mut self, path: &str) {

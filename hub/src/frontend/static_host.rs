@@ -1,8 +1,8 @@
 //! HTTP asset delivery, ETag revalidation, icon stamping, and CSP sandboxing.
 
 use crate::api::endpoint::*;
-use std::borrow::Cow;
-use std::io::Read;
+use std::{borrow::Cow, io::Read};
+use base64::{engine::general_purpose::STANDARD, Engine};
 
 use axum::body::Bytes;
 use axum::http::{HeaderValue, Uri};
@@ -63,41 +63,31 @@ self.addEventListener('notificationclick', (e) => {
 });
 "#;
 
-const ICON_MAP: &[(&str, &str)] = &[
-    ("favicon.svg", "favicon"),
-    ("favicon.ico", "favicon"),
-    ("admin/favicon.svg", "favicon"),
-    ("apple-touch-icon.png", "touch_icon"),
-    ("apple-touch-icon-precomposed.png", "touch_icon"),
-    ("admin/apple-touch-icon.png", "touch_icon"),
+// Paths which appear in HTML are versioned; legacy URL aliases are served but not stamped.
+const ICONS: [(&str, [&str; 2], &str); 2] = [
+    ("favicon", ["favicon.svg", "admin/favicon.svg"], "favicon.ico"),
+    ("touch_icon", ["apple-touch-icon.png", "admin/apple-touch-icon.png"], "apple-touch-icon-precomposed.png"),
 ];
 
-const STAMP_TARGETS: [&str; 4] = [
-    "favicon.svg",
-    "admin/favicon.svg",
-    "apple-touch-icon.png",
-    "admin/apple-touch-icon.png",
-];
+fn icon_key(path: &str) -> Option<&'static str> {
+    ICONS.iter().find_map(|(key, html, alias)| (html.contains(&path) || path == *alias).then_some(*key))
+}
 
 const MAX_ICON_BYTES: usize = 20 * 1024;
 type HtmlRewriter<'a> = &'a dyn Fn(Vec<u8>) -> Vec<u8>;
 
 pub async fn serve((State(app), headers): SiteRequest, uri: Uri) -> Response {
-    let etag = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     let rel = uri.path().trim_start_matches('/');
-    route_request(&app, rel, uri.query(), etag, &headers, &|doc| stamp_icons(&app, doc))
+    AssetRequest::new(&headers).dispatch(&app, rel, uri.query(), &|doc| stamp_icons(&app, doc))
 }
 
 pub fn site_icon(raw: &str) -> Result<(&'static str, Vec<u8>), &'static str> {
-    use base64::Engine;
     const BAD_FORMAT: &str = "站点图标只支持 PNG、ICO、SVG、WebP、JPEG、GIF";
 
-    let b64 = raw
-        .strip_prefix("data:image/")
-        .and_then(|s| s.split_once(";base64,"))
-        .map(|(_, data)| data)
+    let (_, b64) = raw.strip_prefix("data:image/")
+        .and_then(|image| image.split_once(";base64,"))
         .ok_or(BAD_FORMAT)?;
-    let decoded = base64::engine::general_purpose::STANDARD
+    let decoded = STANDARD
         .decode(b64)
         .map_err(|_| BAD_FORMAT)?;
     if decoded.len() > MAX_ICON_BYTES {
@@ -220,15 +210,12 @@ fn render_manifest(app: &App) -> Response {
             { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
         ]
     });
-    let res = (
-        [
-            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        doc.to_string(),
-    )
-        .into_response();
-    asset_headers(res, AssetPolicy::Public)
+    public_resource("application/manifest+json; charset=utf-8", doc.to_string().into())
+}
+
+fn public_resource(mime: &'static str, body: Bytes) -> Response {
+    let headers = [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")];
+    asset_headers((headers, body).into_response(), AssetPolicy::Public)
 }
 
 fn embedded_bytes(bytes: Cow<'static, [u8]>) -> Bytes {
@@ -242,71 +229,63 @@ fn render_service_worker() -> Response {
     let script = ThemeBundle::get("sw.js")
         .map(|f| embedded_bytes(f.data))
         .unwrap_or_else(|| Bytes::from_static(FALLBACK_SW.as_bytes()));
-    let res = (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::HeaderName::from_static("service-worker-allowed"), "/"),
-        ],
-        script,
-    )
-        .into_response();
-    asset_headers(res, AssetPolicy::Public)
+    let mut script = public_resource("application/javascript; charset=utf-8", script);
+    script.headers_mut().insert("service-worker-allowed", HeaderValue::from_static("/"));
+    script
 }
 
-fn route_request(
-    app: &App,
-    path: &str,
-    query: Option<&str>,
-    if_none_match: Option<&str>,
-    req_headers: &HeaderMap,
-    rewrite: HtmlRewriter,
-) -> Response {
-    if path == "api" || path.starts_with("api/") {
-        return answer(StatusCode::NOT_FOUND, format!("没有这个接口：/{path}"));
-    }
-    if path == "manifest.webmanifest" {
-        return render_manifest(app);
-    }
-    if path == "sw.js" {
-        return render_service_worker();
+struct AssetRequest<'a> {
+    headers: &'a HeaderMap,
+    known: Option<&'a str>,
+}
+
+impl<'a> AssetRequest<'a> {
+    fn new(headers: &'a HeaderMap) -> Self {
+        let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+        Self { headers, known }
     }
 
-    let custom_icon = || {
-        let (_, key) = ICON_MAP.iter().find(|(icon, _)| *icon == path)?;
-        let setting = app.db.get(key).filter(|value| !value.is_empty())?;
-        site_icon(&setting).ok()
-    };
-    if let Some((mime, bytes)) = (query != Some("theme")).then(custom_icon).flatten() {
-        return icon_response(path, mime, bytes, if_none_match);
-    }
-
-    if path == "admin" || path == "admin/" {
-        let dest = match query {
-            Some(q) => format!("/admin/nodes?{q}"),
-            None => "/admin/nodes".to_owned(),
+    fn dispatch(&self, app: &App, path: &str, query: Option<&str>, rewrite: HtmlRewriter) -> Response {
+        match path {
+            "manifest.webmanifest" => return render_manifest(app),
+            "sw.js" => return render_service_worker(),
+            _ if path == "api" || path.starts_with("api/") => {
+                return answer(StatusCode::NOT_FOUND, format!("没有这个接口：/{path}"))
+            }
+            "admin" | "admin/" => {
+                let dest = query.map_or_else(|| "/admin/nodes".into(), |q| format!("/admin/nodes?{q}"));
+                return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Admin);
+            }
+            _ => {}
+        }
+        let custom_icon = || {
+            let key = icon_key(path)?;
+            let setting = app.db.get(key).filter(|value| !value.is_empty())?;
+            site_icon(&setting).ok()
         };
-        return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Admin);
-    }
-    let request = AssetRequest { headers: req_headers, known: if_none_match };
-    if let Some(sub) = path.strip_prefix("admin/") {
-        return request.embedded::<AdminBundle>(sub, rewrite);
-    }
+        if let Some((mime, bytes)) = (query != Some("theme")).then(custom_icon).flatten() {
+            return icon_response(path, mime, bytes, self.known);
+        }
 
-    let builtin = |name: &str, transform: HtmlRewriter| request.embedded::<ThemeBundle>(name, transform);
-    if (path == "s" || path.starts_with("s/")) && !path.contains('.') {
-        return builtin("index.html", rewrite);
-    }
-    if let Some(sp) = extract_host_domain(req_headers)
-        .and_then(|h| app.db.status_page_by_domain(&h).ok().flatten())
-    {
-        return builtin(path, &|html| attach_status_slug(&sp.slug, rewrite(html)));
-    }
+        if let Some(sub) = path.strip_prefix("admin/") {
+            return self.embedded::<AdminBundle>(sub, rewrite);
+        }
 
-    let selected = app.db.get("theme").unwrap_or_default();
-    external_theme_dist(&app.themes, &selected)
-        .and_then(|dir| request.disk_theme(&dir, path, rewrite))
-        .unwrap_or_else(|| builtin(path, rewrite))
+        let builtin = |name: &str, transform: HtmlRewriter| self.embedded::<ThemeBundle>(name, transform);
+        if (path == "s" || path.starts_with("s/")) && !path.contains('.') {
+            return builtin("index.html", rewrite);
+        }
+        if let Some(sp) = extract_host_domain(self.headers)
+            .and_then(|h| app.db.status_page_by_domain(&h).ok().flatten())
+        {
+            return builtin(path, &|html| attach_status_slug(&sp.slug, rewrite(html)));
+        }
+
+        let selected = app.db.get("theme").unwrap_or_default();
+        external_theme_dist(&app.themes, &selected)
+            .and_then(|dir| self.disk_theme(&dir, path, rewrite))
+            .unwrap_or_else(|| builtin(path, rewrite))
+    }
 }
 
 fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
@@ -315,18 +294,17 @@ fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
         Err(err) => return err.into_bytes(),
     };
     let empty_hdrs = HeaderMap::new();
-    for target in STAMP_TARGETS {
+    let local = AssetRequest::new(&empty_hdrs);
+    for target in ICONS.into_iter().flat_map(|(_, paths, _)| paths) {
         let needle = format!("\"/{target}\"");
-        if !doc.contains(&needle) {
-            continue;
+        if doc.contains(&needle) {
+            let probe = local.dispatch(app, target, None, &|b| b);
+            if let Some(etag) = probe.headers().get(header::ETAG).and_then(|v| v.to_str().ok()) {
+                let tag = etag.trim_matches('"');
+                let ver = tag.get(..8).unwrap_or(tag);
+                doc = doc.replace(&needle, &format!("\"/{target}?v={ver}\""));
+            }
         }
-        let probe = route_request(app, target, None, None, &empty_hdrs, &|b| b);
-        let Some(etag) = probe.headers().get(header::ETAG).and_then(|v| v.to_str().ok()) else {
-            continue;
-        };
-        let short = etag.trim_matches('"');
-        let ver = short.get(..8).unwrap_or(short);
-        doc = doc.replace(&needle, &format!("\"/{target}?v={ver}\""));
     }
     doc.into_bytes()
 }
@@ -363,7 +341,7 @@ fn resolve_asset<T>(
     if let Some(asset) = read(path) {
         return Some((path, asset));
     }
-    if is_hashed_asset(path) || (external && ICON_MAP.iter().any(|&(icon, _)| icon == path)) {
+    if is_hashed_asset(path) || (external && icon_key(path).is_some()) {
         return None;
     }
     read(INDEX).map(|asset| (INDEX, asset))
@@ -385,11 +363,6 @@ impl Bundle for ThemeBundle {
     const TABLE: &'static [(&'static str, Body)] = packed::THEME;
     const MISSING: &'static str = "默认主题没有构建，在 web-theme/ 下运行 npm run build";
     const POLICY: AssetPolicy = AssetPolicy::Public;
-}
-
-struct AssetRequest<'a> {
-    headers: &'a HeaderMap,
-    known: Option<&'a str>,
 }
 
 impl AssetRequest<'_> {
@@ -446,21 +419,18 @@ fn serve_precompressed(
     req_headers: &HeaderMap,
 ) -> Option<Response> {
     let idx = table.binary_search_by_key(&path, |&(k, _)| k).ok()?;
-    let (payload, enc) = match table[idx].1 {
+    let (br, gzip) = match table[idx].1 {
         Body::Plain(raw) => return Some(build_file_response(path, Bytes::from_static(raw), None)),
-        Body::Packed { br, .. } if crate::api::accepts(req_headers, "br") => {
-            (Bytes::from_static(br), Some("br"))
-        }
-        Body::Packed { gzip, .. } if crate::api::accepts(req_headers, "gzip") => {
-            (Bytes::from_static(gzip), Some("gzip"))
-        }
-        Body::Packed { gzip, .. } => {
-            let mut inflated = Vec::new();
-            flate2::read::GzDecoder::new(gzip).read_to_end(&mut inflated).ok()?;
-            (Bytes::from(inflated), None)
-        }
+        Body::Packed { br, gzip } => (br, gzip),
     };
-    Some(negotiated_response(path, payload, enc))
+    for (coding, payload) in [("br", br), ("gzip", gzip)] {
+        if crate::api::accepts(req_headers, coding) {
+            return Some(negotiated_response(path, Bytes::from_static(payload), Some(coding)));
+        }
+    }
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(gzip).read_to_end(&mut raw).ok()?;
+    Some(negotiated_response(path, raw, None))
 }
 
 // Identity also varies by Accept-Encoding when the resource has a sidecar.
@@ -498,7 +468,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use crate::frontend::fixture::{app_at, Package};
+    use crate::frontend::fixture::{app_at, manifest, Package};
     use crate::frontend::theme_pkg::{install, themes};
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -554,17 +524,16 @@ mod tests {
     #[tokio::test]
     async fn sandbox_shim_csp_and_sidecar_gzip_for_external_theme() {
         let tmp = crate::TempDir::new("sandbox-theme");
-        let base = tmp.0.clone();
-        let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#;
+        let base = &tmp.0;
         let html = b"<!doctype html><html><head><title>RustProbe</title></head><body>ok</body></html>";
         let js = b"console.log('sample theme bundle');".repeat(32);
 
-        let mut archive = Package::theme(manifest.as_bytes(), html, 0o644);
+        let mut archive = Package::theme(&manifest("RustProbe", "sample", "1"), html, 0o644);
         archive.file("dist/assets/app-123.js", &js, 0o644);
-        install(&base, archive.finish().as_slice(), None).unwrap();
+        install(base, archive.finish().as_slice(), None).unwrap();
         assert!(base.join("sample/dist/assets/app-123.js.gz").is_file());
 
-        let shared = app_at(&base);
+        let shared = app_at(base);
         shared.db.set("theme", "sample").unwrap();
         let get = |path: &str, headers| serve((State(shared.clone()), headers), path.parse().unwrap());
         let doc_res = get("/", HeaderMap::new()).await;
@@ -605,19 +574,25 @@ mod tests {
         let hashed = build_file_response("assets/main-abc.js", b"1".to_vec(), None);
         assert_eq!(etag_of(&hashed), None);
 
-        use base64::Engine;
         let data_url = |kind: &str, raw: &[u8]| {
-            format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(raw))
+            format!("data:image/{kind};base64,{}", STANDARD.encode(raw))
         };
-        let png = b"\x89PNG\r\n\x1a\n....";
-        assert_eq!(site_icon(&data_url("png", png)).unwrap(), ("image/png", png.to_vec()));
-        assert_eq!(site_icon(&data_url("x-icon", b"\0\0\x01\0rest")).unwrap().0, "image/x-icon");
-        assert_eq!(site_icon(&data_url("png", b"<svg xmlns='http://www.w3.org/2000/svg'/>")).unwrap().0, "image/svg+xml");
-        assert_eq!(site_icon(&data_url("webp", b"RIFF\0\0\0\0WEBPVP8 ")).unwrap().0, "image/webp");
-        assert_eq!(site_icon(&data_url("png", b"\xff\xd8\xff\xe0\0\x10JFIF")).unwrap().0, "image/jpeg");
-        assert_eq!(site_icon(&data_url("png", b"GIF89a\x01\0\x01\0")).unwrap().0, "image/gif");
+        let png_bytes = b"\x89PNG\r\n\x1a\n....";
+        let icons: [(&str, &[u8], &str); 6] = [
+            ("png", png_bytes, "image/png"),
+            ("x-icon", b"\0\0\x01\0rest", "image/x-icon"),
+            ("png", b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml"),
+            ("webp", b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
+            ("png", b"\xff\xd8\xff\xe0\0\x10JFIF", "image/jpeg"),
+            ("png", b"GIF89a\x01\0\x01\0", "image/gif"),
+        ];
+        for (declared, body, detected) in icons {
+            let (mime, bytes) = site_icon(&data_url(declared, body)).unwrap();
+            assert_eq!(mime, detected);
+            assert_eq!(bytes, body);
+        }
         assert!(site_icon(&data_url("png", b"<html><script>")).is_err());
-        assert!(site_icon(&data_url("png", &[png.as_slice(), &[0; MAX_ICON_BYTES]].concat())).is_err());
+        assert!(site_icon(&data_url("png", &[png_bytes.as_slice(), &[0; MAX_ICON_BYTES]].concat())).is_err());
 
         let app = App::for_test(crate::db::Db::memory());
         let tpl = br#"<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#;
@@ -642,20 +617,18 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, data).unwrap();
         };
-        let mk_manifest = |s: &str| {
-            format!(r#"{{"name":"{s}","short":"{s}","description":"","version":"1","author":"a","url":""}}"#)
-        };
-        write_rel("themes/sample/theme.json", mk_manifest("sample").as_bytes());
+        let mk_manifest = |short: &str| manifest(short, short, "1");
+        write_rel("themes/sample/theme.json", &mk_manifest("sample"));
         write_rel(
             "themes/sample/dist/index.html",
             br#"<html>sample<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
         );
         write_rel("themes/sample/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
         write_rel("themes/sample/dist/apple-touch-icon.png", b"sample icon");
-        write_rel("themes/broken/theme.json", mk_manifest("broken").as_bytes());
-        write_rel("outside/escape/theme.json", mk_manifest("escape").as_bytes());
+        write_rel("themes/broken/theme.json", &mk_manifest("broken"));
+        write_rel("outside/escape/theme.json", &mk_manifest("escape"));
         write_rel("outside/escape/dist/index.html", b"<html>escape</html>");
-        write_rel("themes/inner/theme.json", mk_manifest("inner").as_bytes());
+        write_rel("themes/inner/theme.json", &mk_manifest("inner"));
         write_rel("outside/dist/index.html", b"<html>inner</html>");
         #[cfg(unix)]
         {

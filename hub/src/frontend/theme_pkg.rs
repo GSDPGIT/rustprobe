@@ -2,16 +2,15 @@
 //! preview lookup, and deletion.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, DirEntry};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::random_token;
-use crate::App;
+use crate::{App, auth::random_token};
 
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -32,14 +31,24 @@ const ERR_NOT_GZIP: &str = "选的不是主题包：到主题仓库的 Releases 
 #[include = "preview.png"]
 struct EmbeddedPreview;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+// Only the update service needs to consume manifest values directly. Catalog
+// flags are maintained here; a package never controls builtin or preview.
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Theme {
-    pub name: String, pub short: String, pub description: String,
-    pub version: String, pub author: String, pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub config: Option<serde_json::Value>,
-    #[serde(default)] pub selected: bool,
-    #[serde(skip_deserializing)] pub builtin: bool,
-    #[serde(skip_deserializing)] pub preview: bool,
+    name: String,
+    pub(super) short: String,
+    description: String,
+    pub version: String,
+    author: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) selected: bool,
+    #[serde(skip_deserializing)]
+    builtin: bool,
+    #[serde(skip_deserializing)]
+    preview: bool,
 }
 
 pub fn valid_short(short: &str) -> bool {
@@ -54,6 +63,39 @@ pub fn valid_short(short: &str) -> bool {
 pub(super) struct ThemeDir(PathBuf);
 
 impl ThemeDir {
+    fn open(path: &Path) -> Option<Self> {
+        path.canonicalize().ok().map(Self)
+    }
+
+    fn package(&self, short: &str) -> Option<Self> {
+        valid_short(short).then_some(short).and_then(|key| self.directory(key))
+    }
+
+    fn inspect(&self, entry: DirEntry, only: Option<&str>) -> Option<Theme> {
+        let name = entry.file_name();
+        let short = name.to_str()?;
+        if only.is_some_and(|wanted| wanted != short) || !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        let root = self.package(short)?;
+        root.dist()?;
+        let manifest = root.read("theme.json")?;
+        match decode_manifest(&manifest) {
+            Ok(mut meta) if meta.short == short => {
+                let url = meta.url.trim();
+                if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+                    meta.url.clear();
+                }
+                Some(meta)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!("{short}/theme.json is not a valid manifest; the theme is left out: {err:#}");
+                None
+            }
+        }
+    }
+
     fn resolve(&self, rel: &str) -> Option<PathBuf> {
         let path = self.0.join(rel).canonicalize().ok()?;
         path.starts_with(&self.0).then_some(path)
@@ -77,15 +119,12 @@ impl ThemeDir {
 }
 
 fn read_inside(root: &Path, rel: &str) -> Option<Vec<u8>> {
-    ThemeDir(root.canonicalize().ok()?).read(rel)
+    ThemeDir::open(root)?.read(rel)
 }
 
 pub(super) fn external_theme_dist(themes_dir: &Path, short: &str) -> Option<ThemeDir> {
     let key = if short.is_empty() { "default" } else { short };
-    if !valid_short(key) {
-        return None;
-    }
-    ThemeDir(themes_dir.canonicalize().ok()?).directory(key)?.dist()
+    ThemeDir::open(themes_dir)?.package(key)?.dist()
 }
 
 fn decode_manifest(raw: &[u8]) -> Result<Theme> {
@@ -93,19 +132,6 @@ fn decode_manifest(raw: &[u8]) -> Result<Theme> {
         refuse!("theme.json 过大");
     }
     serde_json::from_slice(raw).context(crate::Shown("theme.json 格式不对".into()))
-}
-
-fn load_manifest(pkg_dir: &ThemeDir, short: &str) -> Option<Theme> {
-    let mut meta = decode_manifest(&pkg_dir.read("theme.json")?)
-        .inspect_err(|err| {
-            tracing::warn!("{short}/theme.json is not a valid manifest; the theme is left out: {err:#}");
-        })
-        .ok()?;
-    let trimmed = meta.url.trim();
-    if !trimmed.is_empty() && !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        meta.url.clear();
-    }
-    (meta.short == short).then_some(meta)
 }
 
 fn builtin_theme() -> Theme {
@@ -120,48 +146,41 @@ fn builtin_theme() -> Theme {
     theme
 }
 
-// Keep directory-entry matching (including case and symlink handling) identical
-// for selection and listing, but load only the requested manifest on lookups.
-fn catalog(app: &App, only: Option<&str>) -> std::io::Result<Vec<Theme>> {
-    let mut catalog = Vec::new();
-    if only.is_none_or(|short| short == "default") {
-        catalog.push(builtin_theme());
-    }
-    let Ok(base) = app.themes.canonicalize().map(ThemeDir) else { return Ok(catalog) };
-    for entry in fs::read_dir(&base.0)?.flatten() {
-        let name = entry.file_name();
-        let Some(short) = name.to_str() else { continue };
-        if only.is_some_and(|wanted| wanted != short) || !valid_short(short) {
-            continue;
-        }
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let Some(pkg) = base.directory(short) else { continue };
-        if pkg.dist().is_none() {
-            continue;
-        }
-        if let Some(meta) = load_manifest(&pkg, short) {
-            if short == "default" { catalog[0] = meta; } else { catalog.push(meta); }
-        }
-    }
-    Ok(catalog)
+// Share directory-entry matching (case and symlinks included). Point lookups
+// stop at the first match and do not parse unrelated manifests or previews.
+fn catalog<'a>(app: &App, only: Option<&'a str>) -> io::Result<impl Iterator<Item = Theme> + 'a> {
+    let base = ThemeDir::open(&app.themes);
+    let entries = base.as_ref().map(|root| fs::read_dir(&root.0)).transpose()?;
+    Ok(entries.into_iter().flatten().filter_map(move |item| base.as_ref()?.inspect(item.ok()?, only)))
 }
 
-pub fn themes(app: &App) -> std::io::Result<Vec<Theme>> {
-    let mut catalog = catalog(app, None)?;
+pub fn themes(app: &App) -> io::Result<Vec<Theme>> {
+    let mut list = Vec::new();
+    let mut replacement = None;
+    for theme in catalog(app, None)? {
+        match theme.short.as_str() {
+            "default" => replacement = Some(theme),
+            _ => list.push(theme),
+        }
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list.insert(0, replacement.unwrap_or_else(builtin_theme));
     let wanted = app.db.get("theme").unwrap_or_default();
-    let active = if catalog.iter().any(|t| t.short == wanted) { wanted.as_str() } else { "default" };
-    for item in &mut catalog {
-        item.selected = item.short == active;
+    let mut selected = 0;
+    for (position, item) in list.iter_mut().enumerate() {
+        if item.short == wanted {
+            selected = position;
+        }
+        item.selected = false;
         item.preview = open_preview(&app.themes, &item.short).is_some();
     }
-    catalog[1..].sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(catalog)
+    list[selected].selected = true;
+    Ok(list)
 }
 
-pub fn installed_theme(app: &App, short: &str) -> std::io::Result<Option<Theme>> {
-    Ok(catalog(app, Some(short))?.pop())
+pub fn installed_theme(app: &App, short: &str) -> io::Result<Option<Theme>> {
+    let found = catalog(app, Some(short))?.next();
+    Ok(found.or_else(|| (short == "default").then(builtin_theme)))
 }
 
 pub fn selectable(app: &App, short: &str) -> bool {
@@ -269,21 +288,19 @@ fn unpack_bounded<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -> Result
 
 fn generate_gzip_sidecars(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() {
-            generate_gzip_sidecars(&entry.path());
-        } else if kind.is_file() {
-            let _ = compress_asset(&entry.path());
+    for asset in entries.flatten() {
+        let path = asset.path();
+        match asset.file_type() {
+            Ok(kind) if kind.is_dir() => generate_gzip_sidecars(&path),
+            Ok(kind) if kind.is_file() => { let _ = compress_asset(&path); }
+            _ => {}
         }
     }
 }
 
 fn compress_asset(path: &Path) -> Option<()> {
-    let name = path.file_name()?.to_str()?;
-    if name.ends_with(".gz") || name.ends_with(".br") {
-        return None;
-    }
+    let name = path.file_name()?.to_str()
+        .filter(|value| !value.ends_with(".gz") && !value.ends_with(".br"))?;
     let raw = fs::read(path).ok().filter(|bytes| !bytes.is_empty())?;
     let gzip = crate::api::gzip_bytes(&raw).filter(|bytes| bytes.len() < raw.len())?;
     let output = path.with_file_name(format!("{name}.gz"));
@@ -346,21 +363,15 @@ enum Preview {
 }
 
 fn open_preview(themes_dir: &Path, short: &str) -> Option<Preview> {
-    if !valid_short(short) {
-        return None;
-    }
-    let pkg = themes_dir.join(short);
-    if let Ok(stat) = fs::metadata(pkg.join(PREVIEW_FILE)) {
-        if stat.len() > MAX_SINGLE_FILE {
-            return None;
+    let pkg = themes_dir.join(valid_short(short).then_some(short)?);
+    match fs::metadata(pkg.join(PREVIEW_FILE)) {
+        Ok(stat) if stat.len() <= MAX_SINGLE_FILE => {
+            let path = ThemeDir::open(&pkg)?.file(PREVIEW_FILE)?;
+            fs::File::open(path).ok().map(Preview::Disk)
         }
-        let file = ThemeDir(pkg.canonicalize().ok()?).file(PREVIEW_FILE)?;
-        return fs::File::open(file).ok().map(Preview::Disk);
+        Err(_) if short == "default" => EmbeddedPreview::get(PREVIEW_FILE).map(|f| Preview::Embedded(f.data)),
+        _ => None,
     }
-    if short != "default" {
-        return None;
-    }
-    Some(Preview::Embedded(EmbeddedPreview::get(PREVIEW_FILE)?.data))
 }
 
 pub fn preview(themes_dir: &Path, short: &str) -> Option<Vec<u8>> {
@@ -375,21 +386,16 @@ pub fn preview(themes_dir: &Path, short: &str) -> Option<Vec<u8>> {
 }
 
 pub fn remove(themes_dir: &Path, short: &str) -> Result<()> {
-    if !valid_short(short) {
-        refuse!("没有这个主题");
-    }
-    let base = ThemeDir(themes_dir.canonicalize()?);
-    let Some(target) = base.directory(short) else {
-        refuse!("没有这个主题");
-    };
-    fs::remove_dir_all(target.0)?;
-    Ok(())
+    let missing = || crate::Shown("没有这个主题".into());
+    let key = valid_short(short).then_some(short).with_context(missing)?;
+    let target = ThemeDir(themes_dir.canonicalize()?).directory(key).with_context(missing)?;
+    fs::remove_dir_all(target.0).map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontend::fixture::Package;
+    use crate::frontend::fixture::{Package, manifest};
 
     fn shown(result: Result<Theme>) -> String {
         result.unwrap_err().downcast::<crate::Shown>().unwrap().0
@@ -398,15 +404,16 @@ mod tests {
     #[test]
     fn path_containment_blocks_traversal_and_symlinks() {
         let tmp = crate::TempDir::new("theme-containment");
-        let base = tmp.0.clone();
+        let base = &tmp.0;
         let dist = base.join("pkg/dist");
         fs::create_dir_all(dist.join("assets")).unwrap();
         fs::write(dist.join("assets/ok.js"), "ok").unwrap();
         fs::write(base.join("secret"), "nope").unwrap();
 
         assert_eq!(read_inside(&dist, "assets/ok.js").unwrap(), b"ok");
-        assert!(read_inside(&dist, "../../secret").is_none());
-        assert!(read_inside(&dist, "/etc/passwd").is_none());
+        for outside in ["../../secret", "/etc/passwd"] {
+            assert!(read_inside(&dist, outside).is_none(), "{outside}");
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(base.join("secret"), dist.join("assets/sym")).unwrap();
@@ -417,19 +424,21 @@ mod tests {
     #[test]
     fn size_and_entry_ceilings_are_enforced_at_boundary() {
         let tmp = crate::TempDir::new("theme-limits");
-        let base = tmp.0.clone();
-        let manifest = br#"{"name":"x","short":"x","description":"","version":"1","author":"a","url":""}"#;
-
-        let install_sizes = |sizes: &[u64]| {
-            let mut archive = Package::theme(manifest, b"x", 0o644);
+        let base = &tmp.0;
+        let spec = manifest("x", "x", "1");
+        let package = |fill: &dyn Fn(&mut Package)| {
+            let mut archive = Package::theme(&spec, b"x", 0o644);
             archive.directory("dist/");
-            for (i, &size) in sizes.iter().enumerate() {
-                archive.file(&format!("dist/{i}.bin"), &vec![0; size as usize], 0o644);
-            }
-            install(&base, archive.finish().as_slice(), None)
+            fill(&mut archive);
+            install(base, archive.finish().as_slice(), None)
         };
+        let install_sizes = |sizes: &[u64]| package(&|archive| {
+            for (index, bytes) in sizes.iter().copied().enumerate() {
+                archive.zeros(&format!("dist/{index}.bin"), bytes);
+            }
+        });
 
-        let headroom = MAX_TOTAL_EXPANDED - (manifest.len() as u64 + 1);
+        let headroom = MAX_TOTAL_EXPANDED - (spec.len() as u64 + 1);
         assert!(install_sizes(&[MAX_SINGLE_FILE]).is_ok());
         assert!(install_sizes(&[MAX_SINGLE_FILE + 1]).is_err());
         let mut sizes = vec![MAX_SINGLE_FILE; 7];
@@ -438,22 +447,20 @@ mod tests {
         sizes.push(1);
         assert!(install_sizes(&sizes).is_err());
 
-        let pack_entries = |total: usize| {
-            let extra = (total - 3) % 2 == 1;
-            let spread = (total - 3 - usize::from(extra)) / 2;
-            let mut archive = Package::theme(manifest, b"x", 0o644);
-            archive.directory("dist/");
-            if extra {
+        let pack_entries = |total: usize| package(&|archive| {
+            // Three fixed entries, then pairs (directory + file). Alternate
+            // explicit and implicit directories; both count against the limit.
+            let remaining = total - 3;
+            for index in 0..remaining / 2 {
+                if index & 1 == 0 {
+                    archive.directory(&format!("d{index}/"));
+                }
+                archive.file(&format!("d{index}/f"), b"x", 0o644);
+            }
+            if remaining & 1 != 0 {
                 archive.file("dist/extra", b"x", 0o644);
             }
-            for i in 0..spread {
-                if i % 2 == 0 {
-                    archive.directory(&format!("d{i}/"));
-                }
-                archive.file(&format!("d{i}/f"), b"x", 0o644);
-            }
-            install(&base, archive.finish().as_slice(), None)
-        };
+        });
         assert!(pack_entries(MAX_ENTRIES).is_ok());
         assert_eq!(
             shown(pack_entries(MAX_ENTRIES + 1)),
@@ -464,11 +471,11 @@ mod tests {
     #[test]
     fn install_replace_reject_corrupt_and_remove_lifecycle() {
         let tmp = crate::TempDir::new("theme-lifecycle");
-        let base = tmp.0.clone();
-        let manifest = r#"{"name":"RustProbe","short":"sample","description":"","version":"1","author":"a","url":""}"#.as_bytes();
+        let base = &tmp.0;
+        let sample_meta = manifest("RustProbe", "sample", "1");
 
-        let load = |bytes: &[u8]| install(&base, bytes, None);
-        let sample = |index: &[u8]| Package::theme(manifest, index, 0o666);
+        let load = |bytes: &[u8]| install(base, bytes, None);
+        let sample = |index: &[u8]| Package::theme(&sample_meta, index, 0o666);
         let publish = |archive: Package| load(&archive.finish()).unwrap();
         assert_eq!(publish(sample(b"v1")).short, "sample");
         #[cfg(unix)]
@@ -485,12 +492,12 @@ mod tests {
         assert!(!base.join("sample/dist/old.js").exists());
 
         let mut incomplete = Package::new();
-        incomplete.file("theme.json", manifest, 0o666);
+        incomplete.file("theme.json", &sample_meta, 0o666);
         assert!(load(&incomplete.finish()).is_err());
         let mut linked = sample(b"x");
         linked.symlink("dist/l", "/etc/passwd");
         assert!(load(&linked.finish()).is_err());
-        assert!(install(&base, sample(b"v4").finish().as_slice(), Some("other")).is_err());
+        assert!(install(base, sample(b"v4").finish().as_slice(), Some("other")).is_err());
         assert_eq!(shown(load(b"PK\x03\x04")), ERR_NOT_GZIP);
 
         let mut damaged = sample(b"v9").finish();
@@ -503,24 +510,34 @@ mod tests {
         let mut previewed = sample(b"v3");
         previewed.file("preview.png", b"PNG", 0o666);
         publish(previewed);
-        assert_eq!(preview(&base, "sample").unwrap(), b"PNG");
+        assert_eq!(preview(base, "sample").unwrap(), b"PNG");
 
-        let def_m = r#"{"name":"默认主题","short":"default","description":"","version":"9","author":"a","url":""}"#.as_bytes();
-        let mut replacement = Package::theme(def_m, b"d1", 0o666);
+        let mut replacement = Package::theme(&manifest("默认主题", "default", "9"), b"d1", 0o666);
         replacement.file("preview.png", b"DISK", 0o666);
         publish(replacement);
-        assert_eq!(preview(&base, "default").unwrap(), b"DISK");
-        let app = crate::frontend::fixture::app_at(&base);
-        let list = themes(&app).unwrap();
-        assert_eq!(list.iter().filter(|t| t.short == "default").count(), 1);
-        assert!(!list[0].builtin && list[0].version == "9");
-        remove(&base, "default").unwrap();
-        assert!(themes(&app).unwrap()[0].builtin);
+        let app = crate::frontend::fixture::app_at(base);
+        let check_default = |builtin: bool| {
+            let catalog = themes(&app).unwrap();
+            let defaults: Vec<_> = catalog.iter().filter(|item| item.short == "default").collect();
+            assert_eq!(defaults.len(), 1);
+            assert_eq!(catalog[0].short, "default");
+            assert_eq!(catalog[0].builtin, builtin);
+            let current = installed_theme(&app, "default").unwrap().unwrap();
+            assert_eq!(catalog[0].version, current.version);
+            assert_eq!(current.builtin, builtin);
+            if !builtin {
+                assert_eq!(current.version, "9");
+                assert_eq!(preview(base, "default").as_deref(), Some(b"DISK".as_slice()));
+            }
+        };
+        check_default(false);
+        remove(base, "default").unwrap();
+        check_default(true);
 
         assert!(valid_short("my-theme_2") && !valid_short("../x") && !valid_short("a/b"));
         assert!(selectable(&app, "") && selectable(&app, "default") && selectable(&app, "sample"));
-        remove(&base, "sample").unwrap();
+        remove(base, "sample").unwrap();
         assert!(!selectable(&app, "sample"));
-        assert!(remove(&base, "sample").is_err());
+        assert!(remove(base, "sample").is_err());
     }
 }

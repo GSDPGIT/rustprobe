@@ -89,12 +89,16 @@ pub(super) fn next_id(tx: &Transaction<'_>, table: &str) -> Result<i64> {
     Ok(next)
 }
 
+pub(super) fn visit_columns(db: &Connection, table: &str, mut accept: impl FnMut(String)) -> Result<()> {
+    visit_rows(db, "SELECT name FROM pragma_table_info(?1)", [table], |row| {
+        accept(row.get(0)?);
+        Ok(())
+    })
+}
+
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
-    visit_rows(conn, "SELECT name FROM pragma_table_info(?1)", [table], |row| {
-        names.insert(row.get(0)?);
-        Ok(())
-    })?;
+    visit_columns(conn, table, |name| { names.insert(name); })?;
     Ok(names)
 }
 

@@ -11,8 +11,10 @@ use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
 use super::uploads::{
     accept_chunk, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
 };
-use crate::auth::random_token;
+use crate::{auth::random_token, frontend};
+use tokio::sync::SemaphorePermit;
 
+const INSTALL_BUSY: &str = "另一项主题安装正在应用";
 const THEME_ARCHIVE: &str = "theme.tar.gz";
 const RELEASE_CACHE_SECS: i64 = 6 * 3_600;
 const RELEASE_RETRY_SECS: i64 = 600;
@@ -43,15 +45,14 @@ pub(crate) fn is_release_fresh(cached: &crate::Releases, now_ts: i64) -> bool {
     cached.read_at != 0 && (0..ttl).contains(&(now_ts - cached.read_at))
 }
 
+async fn checked(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    request.send().await?.error_for_status()
+}
+
 async fn query_latest_release(app: &App, slug: &str) -> reqwest::Result<GhRelease> {
-    app.http
-        .get(format!("https://api.github.com/repos/{slug}/releases/latest"))
-        .header(header::USER_AGENT, "rustprobe-hub")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
+    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    let request = app.http.get(url).header(header::USER_AGENT, "rustprobe-hub");
+    checked(request).await?.json().await
 }
 
 impl GhRelease {
@@ -101,8 +102,20 @@ pub(crate) fn parse_github_repo(url: &str) -> Option<(&str, &str)> {
     (is_safe_segment(owner) && is_safe_segment(repo)).then_some((owner, repo))
 }
 
-async fn resolve_theme_release(app: &App, owner: &str, repo: &str) -> anyhow::Result<GhRelease> {
-    query_latest_release(app, &format!("{owner}/{repo}")).await.or_else(|err| {
+async fn sync_theme(
+    app: &App,
+    url: &str,
+    prior: Option<(&str, frontend::Theme)>,
+) -> anyhow::Result<(bool, frontend::Theme)> {
+    let Some((owner, repo)) = parse_github_repo(url) else {
+        let message = match prior {
+            Some(_) => "这个主题的 url 不是 https://github.com/<owner>/<repo>，只能手动上传新包",
+            None => "填主题的 GitHub 仓库地址，形如 https://github.com/作者/仓库",
+        };
+        refuse!("{message}");
+    };
+    let slug = format!("{owner}/{repo}");
+    let release = query_latest_release(app, &slug).await.or_else(|err| {
         let reason = match err.status().map(|s| s.as_u16()) {
             None if err.is_decode() => "GitHub 的回复无法识别，稍后再试",
             Some(404) => "仓库不存在，或者还没有正式 release",
@@ -110,25 +123,21 @@ async fn resolve_theme_release(app: &App, owner: &str, repo: &str) -> anyhow::Re
             Some(_) => "GitHub 接口出错，稍后再试",
             None => "hub 连不上 api.github.com，检查它的网络",
         };
-        Err(err).context(crate::Shown(format!("读不到 {owner}/{repo} 的最新 release：{reason}")))
-    })
-}
-
-async fn download_and_install_theme(
-    app: &App,
-    owner: &str,
-    repo: &str,
-    release: &GhRelease,
-    expected_short: Option<&str>,
-) -> anyhow::Result<crate::frontend::Theme> {
-    let tag = &release.tag_name;
+        Err(err).context(crate::Shown(format!("读不到 {slug} 的最新 release：{reason}")))
+    })?;
+    let expected = match prior {
+        Some((_, theme)) if theme.version == release.version() => return Ok((false, theme)),
+        Some((short, _)) => Some(short.to_owned()),
+        None => None,
+    };
+    let tag = release.tag_name.as_str();
     if !is_safe_segment(tag) {
         refuse!("release 的 tag {tag:?} 不能出现在下载地址里");
     }
     if !release.assets.iter().any(|a| a.name == THEME_ARCHIVE) {
         refuse!("release {tag} 里没有 {THEME_ARCHIVE}");
     }
-    let direct_url = format!("https://github.com/{owner}/{repo}/releases/download/{tag}/{THEME_ARCHIVE}");
+    let direct_url = format!("https://github.com/{slug}/releases/download/{tag}/{THEME_ARCHIVE}");
     let fetch_url = crate::proxied(app, direct_url.clone());
     let via_proxy = fetch_url != direct_url;
     let net_err = || {
@@ -139,14 +148,8 @@ async fn download_and_install_theme(
         })
     };
 
-    let resp = app
-        .http
-        .get(fetch_url)
-        .timeout(Duration::from_secs(75))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .with_context(net_err)?;
+    let download = app.http.get(fetch_url).timeout(Duration::from_secs(75));
+    let resp = checked(download).await.with_context(net_err)?;
 
     match resp.content_length() {
         Some(len) if len <= MAX_THEME => {}
@@ -161,23 +164,30 @@ async fn download_and_install_theme(
     }
 
     let archive = resp.bytes().await.with_context(net_err)?;
-    if !archive.starts_with(&crate::frontend::GZIP_MAGIC) {
-        if via_proxy {
-            refuse!("GitHub 代理返回的不是主题包，换一个代理，或清空代理让 hub 直连");
+    if !archive.starts_with(&frontend::GZIP_MAGIC) {
+        match via_proxy {
+            true => refuse!("GitHub 代理返回的不是主题包，换一个代理，或清空代理让 hub 直连"),
+            false => refuse!("release {tag} 里的 {THEME_ARCHIVE} 不是 gzip 格式，包本身有问题，请联系主题作者"),
         }
-        refuse!("release {tag} 里的 {THEME_ARCHIVE} 不是 gzip 格式，包本身有问题，请联系主题作者");
     }
+    let permit = THEME_APPLY.try_acquire().map_err(|_| anyhow::Error::msg(crate::Shown(INSTALL_BUSY.into())))?;
+    let theme = apply_package(app, permit, move |root| {
+        frontend::install(root, std::io::Cursor::new(archive), expected.as_deref())
+    }).await?;
+    Ok((true, theme))
+}
 
-    let Ok(permit) = THEME_APPLY.try_acquire() else {
-        refuse!("另一项主题安装正在应用");
-    };
-    let themes_dir = app.themes.clone();
-    let expected = expected_short.map(str::to_owned);
+// The blocking task must own the permit even if the HTTP request is cancelled.
+async fn apply_package(
+    app: &App,
+    permit: SemaphorePermit<'static>,
+    install: impl FnOnce(&std::path::Path) -> anyhow::Result<frontend::Theme> + Send + 'static,
+) -> anyhow::Result<frontend::Theme> {
+    let root = app.themes.clone();
     tokio::task::spawn_blocking(move || {
         let _hold = permit;
-        crate::frontend::install(&themes_dir, std::io::Cursor::new(archive), expected.as_deref())
-    })
-    .await?
+        install(&root)
+    }).await?
 }
 
 pub async fn upload_theme(
@@ -187,54 +197,38 @@ pub async fn upload_theme(
     body: Body,
 ) -> Response {
     let Ok(permit) = THEME_APPLY.try_acquire() else {
-        return answer(StatusCode::CONFLICT, "另一项主题安装正在应用");
+        return answer(StatusCode::CONFLICT, INSTALL_BUSY);
     };
+    let local_path = |name: &str| app.themes.join(name).to_string_lossy().into_owned();
     let target = UploadTarget {
         slot: &THEME_UPLOAD,
         limit: MAX_THEME,
-        incoming: app.themes.join(".upload.tar.gz").to_string_lossy().into_owned(),
-        staged: app
-            .themes
-            .join(format!(".installing-{}.tar.gz", &random_token()[..16]))
-            .to_string_lossy()
-            .into_owned(),
+        incoming: local_path(".upload.tar.gz"),
+        staged: local_path(&format!(".installing-{}.tar.gz", &random_token()[..16])),
     };
     let staged = match accept_chunk(&app, &headers, query, body, target).await {
         Ok(path) => path,
         Err(resp) => return resp,
     };
 
-    let installed = tokio::task::spawn_blocking(move || {
-        let _hold = permit;
-        let res = std::fs::File::open(&staged)
-            .map_err(anyhow::Error::from)
-            .and_then(|file| crate::frontend::install(&app.themes, file, None));
-        let _ = std::fs::remove_file(&staged);
-        res
-    })
-    .await;
-
-    reply::field("theme", installed.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r))
-}
-
-async fn run_theme_update(app: &App, short: &str) -> anyhow::Result<(bool, String)> {
-    let Some(installed) = crate::frontend::installed_theme(app, short)? else {
-        refuse!("没有这个主题");
-    };
-    let Some((owner, repo)) = parse_github_repo(&installed.url) else {
-        refuse!("这个主题的 url 不是 https://github.com/<owner>/<repo>，只能手动上传新包");
-    };
-    let release = resolve_theme_release(app, owner, repo).await?;
-    if release.version() == installed.version {
-        return Ok((false, installed.version));
-    }
-    let updated = download_and_install_theme(app, owner, repo, &release, Some(short)).await?;
-    Ok((true, updated.version))
+    let installed = apply_package(&app, permit, move |root| {
+        let result = std::fs::File::open(&staged).map_err(anyhow::Error::from)
+            .and_then(|package| frontend::install(root, package, None));
+        let _ = std::fs::remove_file(staged);
+        result
+    }).await;
+    reply::field("theme", installed)
 }
 
 pub async fn update_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    match run_theme_update(&app, &short).await {
-        Ok((updated, version)) => Json(json!({ "updated": updated, "version": version })).into_response(),
+    let installed = match frontend::installed_theme(&app, &short) {
+        Ok(Some(theme)) => theme,
+        Ok(None) => return bad("没有这个主题"),
+        Err(err) => return fail(err),
+    };
+    let url = installed.url.clone();
+    match sync_theme(&app, &url, Some((&short, installed))).await {
+        Ok((updated, theme)) => Json(json!({ "updated": updated, "version": theme.version })).into_response(),
         Err(err) => fail(err),
     }
 }
@@ -242,33 +236,29 @@ pub async fn update_theme(Admin(app): Admin, Path(short): Path<String>) -> Respo
 pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> Response {
     let raw = body.url.trim();
     let full_url = raw.starts_with("github.com/").then(|| format!("https://{raw}"));
-    let Some((owner, repo)) = parse_github_repo(full_url.as_deref().unwrap_or(raw)) else {
-        return bad("填主题的 GitHub 仓库地址，形如 https://github.com/作者/仓库");
-    };
-    let release = match resolve_theme_release(&app, owner, repo).await {
-        Ok(rel) => rel,
-        Err(err) => return fail(err),
-    };
-    reply::field("theme", download_and_install_theme(&app, owner, repo, &release, None).await)
+    let result = sync_theme(&app, full_url.as_deref().unwrap_or(raw), None).await;
+    reply::field("theme", result.map(|(_, theme)| theme))
 }
 
 pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    let Some(png) = crate::frontend::preview(&app.themes, &short) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
-    (headers, png).into_response()
+    match frontend::preview(&app.themes, &short) {
+        Some(png) => {
+            let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
+            (headers, png).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub async fn delete_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
     let Ok(_permit) = THEME_APPLY.try_acquire() else {
-        return answer(StatusCode::CONFLICT, "另一项主题安装正在应用");
+        return answer(StatusCode::CONFLICT, INSTALL_BUSY);
     };
-    super::reply::empty(crate::frontend::remove(&app.themes, &short))
+    reply::empty(frontend::remove(&app.themes, &short))
 }
 
-fn config_storage_key(short: &str) -> String {
-    format!("theme_config:{short}")
+fn config_storage_key(short: &str) -> Option<String> {
+    frontend::valid_short(short).then(|| format!("theme_config:{short}"))
 }
 
 pub async fn theme_config(
@@ -279,10 +269,10 @@ pub async fn theme_config(
     if viewer.is_none() && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    if !crate::frontend::valid_short(&short) {
+    let Some(key) = config_storage_key(&short) else {
         return with_public_cors(StatusCode::NOT_FOUND);
-    }
-    let body = app.db.get(&config_storage_key(&short)).unwrap_or_else(|| "{}".to_owned());
+    };
+    let body = app.db.get(&key).unwrap_or_else(|| "{}".to_owned());
     with_public_cors(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
@@ -291,12 +281,12 @@ pub async fn save_theme_config(
     Path(short): Path<String>,
     Json(values): Json<serde_json::Map<String, Value>>,
 ) -> Response {
-    if !crate::frontend::valid_short(&short) || !crate::frontend::selectable(&app, &short) {
-        return bad("主题没有安装");
+    match config_storage_key(&short) {
+        Some(key) if frontend::selectable(&app, &short) => reply::empty(app.db.set(&key, &Value::Object(values).to_string())),
+        _ => bad("主题没有安装"),
     }
-    super::reply::empty(app.db.set(&config_storage_key(&short), &Value::Object(values).to_string()))
 }
 
 pub async fn themes(Admin(app): Admin) -> Response {
-    reply::field("themes", crate::frontend::themes(&app))
+    reply::field("themes", frontend::themes(&app))
 }

@@ -367,6 +367,14 @@ fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, args: impl 
     Ok(conn.prepare_cached(sql)?.query_row(args, |row| row.get(0))?)
 }
 
+fn truncate_wal(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
+fn schema_version(conn: &Connection) -> Result<i64> {
+    scalar(conn, "PRAGMA user_version", [])
+}
+
 // Stream aggregates without collecting a Vec per query. A repeated scan
 // can hold its prepared statement across nodes, not across transactions.
 fn walk(
@@ -430,7 +438,7 @@ impl Db {
 impl Db {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version = schema_version(&conn)?;
         anyhow::ensure!(version <= schema::SCHEMA_VERSION, "数据库版本 {version} 高于此 Hub 支持的 {}", schema::SCHEMA_VERSION);
         let keyring = schema::prepare_credentials(&conn, version, |db| {
             let keyring = Keyring::load_or_create(path, || {
@@ -613,7 +621,7 @@ impl Db {
         if let Ok(writer) = self.conn.try_lock() {
             self.settle(&writer);
             let _ = writer.busy_timeout(Duration::ZERO);
-            let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            truncate_wal(&writer);
             let _ = writer.busy_timeout(BUSY_LIMIT);
         }
         Some(first)
