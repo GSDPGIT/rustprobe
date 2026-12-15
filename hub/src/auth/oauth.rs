@@ -311,7 +311,7 @@ pub fn oidc_enabled(app: &App) -> bool {
         && app
             .db
             .get("oidc_admin_subjects")
-            .is_some_and(|csv| crate::csv_items(csv).next().is_some())
+            .is_some_and(|csv| crate::csv_items(&csv).next().is_some())
 }
 
 pub fn oidc_name(app: &App) -> String {
