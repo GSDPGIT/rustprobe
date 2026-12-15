@@ -28,19 +28,23 @@ use sysfs::{
 
 impl Ifaces {
     fn includes_linux(
-        &self,
-        sys_net: &Path,
-        iface: &str,
-        cache: Option<&mut HashMap<String, (u32, bool)>>,
+        &self, root: &Path, name: &str, cache: Option<&mut HashMap<String, (u32, bool)>>,
     ) -> bool {
-        self.matches_explicit(iface).unwrap_or_else(|| {
-            if skip_iface(iface) || is_stacked_iface(iface) {
-                return false;
-            }
-            !match cache {
-                Some(saved) => is_counted_elsewhere_cached(sys_net, iface, saved),
-                None => is_counted_elsewhere(sys_net, iface),
-            }
+        match self.matches_explicit(name) {
+            Some(decision) => decision,
+            None if skip_iface(name) || is_stacked_iface(name) => false,
+            None => match cache {
+                Some(saved) => !is_counted_elsewhere_cached(root, name, saved),
+                None => !is_counted_elsewhere(root, name),
+            },
+        }
+    }
+
+    fn linux_counters<'a, 'b>(
+        &'b self, content: &'a str, mut cache: Option<&'b mut HashMap<String, (u32, bool)>>,
+    ) -> impl Iterator<Item = (&'a str, u64, u64)> + 'b where 'a: 'b {
+        iter_net_dev(content).filter(move |(name, ..)| {
+            self.includes_linux(Path::new(SYS_NET), name, cache.as_deref_mut())
         })
     }
 }
@@ -92,11 +96,7 @@ impl Driver {
 
     pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
         let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        let sys_net = Path::new(SYS_NET);
-        iter_net_dev(&content)
-            .filter(|(iface, ..)| ifaces.includes_linux(sys_net, iface, None))
-            .map(|(iface, ..)| iface.to_string())
-            .collect()
+        ifaces.linux_counters(&content, None).map(|(name, ..)| name.to_owned()).collect()
     }
 
     pub(super) fn capacity_sample(&mut self, inventory: DiskInventory) -> Storage {
@@ -153,12 +153,8 @@ impl Driver {
         frame.temp = self.sensors.peak();
 
         // Borrow names from the final read of this poll, without copying /proc.
-        let cache = &mut self.iface_skip_cache;
-        let links = read_into("/proc/net/dev", &mut self.scratch).map(|table| {
-            iter_net_dev(table)
-                .filter(|(name, ..)| ifaces.includes_linux(Path::new(SYS_NET), name, Some(cache)))
-                .collect()
-        });
+        let links = read_into("/proc/net/dev", &mut self.scratch)
+            .map(|text| ifaces.linux_counters(text, Some(&mut self.iface_skip_cache)).collect());
         Readings { cpu, links, sockets, storage }
     }
 

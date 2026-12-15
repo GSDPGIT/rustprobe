@@ -2,245 +2,192 @@
 //! and TLS leaf expiry + certificate chain completeness reporting.
 
 use crate::transport::*;
-use std::time::Instant;
-
+use std::{borrow::Cow, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::collect;
-
 use super::x509::{cert_remaining_days, peer_chain_complete};
-use super::{PingResult, PingTask, MAX_PING_ADDRS};
+use super::{elapsed_ms, endpoints, PingResult, PingTask, MAX_PING_ADDRS};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_LIMIT: usize = 8 * 1024;
 const BODY_LIMIT: usize = 16 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct TargetUrl {
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Expectations {
+    pub expect_code: i32,
+    pub expect_keyword: String,
+}
+
+pub(super) struct TargetUrl<'a> {
     pub tls: bool,
-    pub host: String,
-    pub host_header: String,
+    pub host: &'a str,
+    pub host_header: Cow<'a, str>,
     pub port: u16,
-    pub path: String,
+    pub path: Cow<'a, str>,
 }
 
-pub(super) fn parse_target_url(raw: &str) -> Option<TargetUrl> {
-    let s = raw.trim();
-    if s.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-        return None;
-    }
-    let (scheme, after_scheme) = s.split_once("://")?;
-    let tls = if scheme.eq_ignore_ascii_case("https") {
-        true
-    } else if scheme.eq_ignore_ascii_case("http") {
-        false
-    } else {
-        return None;
-    };
-    let clean = after_scheme.split('#').next().unwrap_or(after_scheme);
-    let (authority, path) = match clean.find(['/', '?']) {
-        Some(pos) => {
-            let rest = &clean[pos..];
-            let req_path = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
-            (&clean[..pos], req_path)
-        }
-        None => (clean, "/".to_string()),
-    };
-    if authority.is_empty() || authority.contains('@') {
+pub(super) fn parse_target_url(raw: &str) -> Option<TargetUrl<'_>> {
+    let input = raw.trim();
+    let (scheme, suffix) = input.split_once("://")?;
+    let tls = [("http", false), ("https", true)]
+        .into_iter()
+        .find_map(|(name, secure)| scheme.eq_ignore_ascii_case(name).then_some(secure))?;
+    let clean = suffix.split('#').next()?;
+    let (authority, tail) = clean.split_at(clean.find(['/', '?']).unwrap_or(clean.len()));
+    if authority.contains('@') || suffix.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return None;
     }
 
-    let std_port = if tls { 443 } else { 80 };
-    let (host, port, host_header) = if let Some(v6_tail) = authority.strip_prefix('[') {
-        let (addr, tail) = v6_tail.split_once(']')?;
-        if addr.is_empty() {
-            return None;
+    let (host, literal, port_text) = match authority.strip_prefix('[') {
+        Some(bracket) => {
+            let (ip, rest) = bracket.split_once(']')?;
+            let addr = authority.strip_suffix(rest)?;
+            let port = match rest {
+                "" => None,
+                text => Some(text.strip_prefix(':')?),
+            };
+            (ip, addr, port)
         }
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().ok().filter(|&n| n > 0)?,
-            None if tail.is_empty() => std_port,
-            None => return None,
-        };
-        let hdr = if port == std_port { format!("[{addr}]") } else { format!("[{addr}]:{port}") };
-        (addr.to_string(), port, hdr)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.is_empty() {
-            return None;
-        }
-        let port = p.parse::<u16>().ok().filter(|&n| n > 0)?;
-        let hdr = if port == std_port { h.to_string() } else { format!("{h}:{port}") };
-        (h.to_string(), port, hdr)
-    } else {
-        (authority.to_string(), std_port, authority.to_string())
+        None => match authority.rsplit_once(':') {
+            Some((name, port)) => (name, name, Some(port)),
+            None => (authority, authority, None),
+        },
     };
-
-    Some(TargetUrl { tls, host, host_header, port, path })
+    let default = if tls { 443 } else { 80 };
+    let port = port_text.map(str::parse::<u16>).transpose().ok()?.unwrap_or(default);
+    let path = match tail.as_bytes().first() {
+        Some(b'?') => Cow::Owned(format!("/{tail}")),
+        Some(_) => Cow::Borrowed(tail),
+        None => Cow::Borrowed("/"),
+    };
+    let host_header = match port == default {
+        true => Cow::Borrowed(literal),
+        false => Cow::Owned(format!("{literal}:{port}")),
+    };
+    (!host.is_empty() && port != 0).then_some(TargetUrl { tls, host, host_header, port, path })
 }
 
-pub(super) async fn run_http_probe(
-    task: &PingTask,
-    allow_private: bool,
-    tls_cfg: &ClientTls,
-) -> Option<PingResult> {
-    let Some(url) = parse_target_url(&task.target) else {
-        return Some(PingResult::failed(task.id));
-    };
-    let endpoints: Vec<SocketAddr> = if let Ok(ip) = url.host.parse::<IpAddr>() {
-        if !allow_private && !collect::is_public(ip) {
-            return Some(PingResult::failed(task.id));
-        }
-        vec![SocketAddr::new(ip, url.port)]
-    } else {
-        let Ok(resolved) =
-            tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((url.host.as_str(), url.port)))
-                .await
-        else {
-            return None;
-        };
-        let Ok(iter) = resolved else {
-            return Some(PingResult::failed(task.id));
-        };
-        iter.filter(|sa| allow_private || collect::is_public(sa.ip()))
-            .take(MAX_PING_ADDRS)
-            .collect()
-    };
-    if endpoints.is_empty() {
-        return Some(PingResult::failed(task.id));
+pub(super) struct Request<'a> {
+    remote: (&'a str, u16),
+    secure: bool,
+    bytes: String,
+}
+
+impl<'a> Request<'a> {
+    pub(super) fn compile(target: &'a str) -> Option<Self> {
+        let url = parse_target_url(target)?;
+        let bytes = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustProbe/5.9\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            url.path, url.host_header
+        );
+        Some(Self { remote: (url.host, url.port), secure: url.tls, bytes })
     }
 
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustProbe/5.9\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        url.path, url.host_header
-    )
-    .into_bytes();
-
-    let mut fallback = PingResult::failed(task.id);
-    for endpoint in endpoints {
-        let fut = probe_endpoint(task, &url, endpoint, &request, tls_cfg);
-        if let Ok(Some(outcome)) = tokio::time::timeout(ATTEMPT_TIMEOUT, fut).await {
-            if outcome.latency_ms >= 0 || outcome.status_code.is_some() || outcome.cert_days.is_some() {
-                return Some(outcome);
-            }
-            if outcome.chain_ok.is_some() || fallback.chain_ok.is_none() {
-                fallback = outcome;
+    pub(super) async fn run(&self, job: &PingTask, private: bool, tls: &ClientTls) -> Option<PingResult> {
+        let resolved = endpoints(self.remote, private, DNS_TIMEOUT).await?;
+        let mut fallback = job.result(-1);
+        for addr in resolved.take(MAX_PING_ADDRS) {
+            let attempt = self.attempt(addr, job, tls);
+            if let Ok(Some(sample)) = tokio::time::timeout(ATTEMPT_TIMEOUT, attempt).await {
+                if sample.status_code.is_some() || sample.cert_days.is_some() || sample.latency_ms >= 0 {
+                    return Some(sample);
+                }
+                if sample.chain_ok.is_some() || fallback.chain_ok.is_none() {
+                    fallback = sample;
+                }
             }
         }
+        Some(fallback)
     }
-    Some(fallback)
+
+    async fn attempt(&self, endpoint: SocketAddr, job: &PingTask, config: &ClientTls) -> Option<PingResult> {
+        let start = Instant::now();
+        let socket = TcpStream::connect(endpoint).await.ok()?;
+        let mut result = job.result(-1);
+        let check = &job.http;
+        let request = self.bytes.as_bytes();
+        let measured = if self.secure {
+            let name = ServerName::try_from(self.remote.0.to_owned()).ok()?;
+            let connector = TlsConnector::from(config.clone());
+            match connector.connect(name, socket).await {
+                Ok(session) => {
+                    let peers = session.get_ref().1.peer_certificates();
+                    result.cert_days = peers
+                        .and_then(|list| list.first())
+                        .and_then(|leaf| cert_remaining_days(leaf.as_ref()));
+                    result.chain_ok = Some(peers.is_some_and(peer_chain_complete));
+                    check.exchange(session, request, start, &mut result.status_code).await
+                }
+                Err(err) => {
+                    result.chain_ok = is_cert_validation_failure(&err).then_some(false);
+                    None
+                }
+            }
+        } else {
+            check.exchange(socket, request, start, &mut result.status_code).await
+        };
+        result.latency_ms = measured.unwrap_or(-1);
+        Some(result)
+    }
 }
 
 fn is_cert_validation_failure(err: &std::io::Error) -> bool {
-    err.get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        .is_some_and(|tls| {
-            matches!(tls, rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)
-        })
+    err.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()).is_some_and(|tls| {
+        matches!(tls, rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)
+    })
 }
 
-async fn probe_endpoint(
-    task: &PingTask,
-    url: &TargetUrl,
-    addr: SocketAddr,
-    request: &[u8],
-    tls_cfg: &ClientTls,
-) -> Option<PingResult> {
-    let t0 = Instant::now();
-    let mut tcp = TcpStream::connect(addr).await.ok()?;
-    if !url.tls {
-        return Some(send_and_inspect(&mut tcp, request, t0, task, None, None).await);
-    }
-    let Ok(sni) = ServerName::try_from(url.host.clone()) else {
-        return Some(PingResult::failed(task.id));
-    };
-    let connector = TlsConnector::from(Arc::clone(tls_cfg));
-    let mut tls = match connector.connect(sni, tcp).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            let mut failed = PingResult::failed(task.id);
-            if is_cert_validation_failure(&err) {
-                failed.chain_ok = Some(false);
+impl Expectations {
+    // Preserve the TLS diagnostics and parsed status even if the body is
+    // missing, truncated or does not contain the requested keyword.
+    async fn exchange(
+        &self,
+        mut io: impl AsyncRead + AsyncWrite + Unpin,
+        request: &[u8],
+        start: Instant,
+        observed: &mut Option<u16>,
+    ) -> Option<i32> {
+        io.write_all(request).await.ok()?;
+        io.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(2048);
+        let mut block = [0; 2048];
+        let split = loop {
+            let size = io.read(&mut block).await.ok()?;
+            if size == 0 {
+                break raw.len();
             }
-            return Some(failed);
-        }
-    };
-    let certs = tls.get_ref().1.peer_certificates();
-    let cert_days = certs.and_then(|list| list.first()).and_then(|leaf| cert_remaining_days(leaf.as_ref()));
-    let chain_ok = Some(certs.is_some_and(peer_chain_complete));
-    Some(send_and_inspect(&mut tls, request, t0, task, cert_days, chain_ok).await)
-}
-
-async fn send_and_inspect<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut S,
-    request: &[u8],
-    t0: Instant,
-    task: &PingTask,
-    cert_days: Option<i64>,
-    chain_ok: Option<bool>,
-) -> PingResult {
-    let make_res = |latency_ms, status_code| PingResult {
-        task_id: task.id,
-        latency_ms,
-        jitter_ms: None,
-        status_code,
-        cert_days,
-        chain_ok,
-    };
-
-    if io.write_all(request).await.is_err() || io.flush().await.is_err() {
-        return make_res(-1, None);
-    }
-
-    let mut raw = Vec::with_capacity(2048);
-    let mut scratch = [0u8; 2048];
-    let split_pos = loop {
-        let Ok(n) = io.read(&mut scratch).await else { return make_res(-1, None) };
-        if n == 0 {
-            break raw.len();
-        }
-        raw.extend_from_slice(&scratch[..n]);
-        if let Some(end) = locate_header_boundary(&raw) {
-            break end;
-        }
-        if raw.len() >= HEADER_LIMIT {
-            return make_res(-1, None);
-        }
-    };
-
-    let elapsed_ms = t0.elapsed().as_millis().min(i32::MAX as u128) as i32;
-    let headers = &raw[..split_pos];
-    let Some(status) = parse_http_status(headers) else {
-        return make_res(-1, None);
-    };
-
-    let status_ok = if task.expect_code > 0 {
-        i32::from(status) == task.expect_code
-    } else {
-        (200..400).contains(&status)
-    };
-
-    let mut keyword_ok = true;
-    if !task.expect_keyword.is_empty() {
-        let needle = task.expect_keyword.as_bytes();
-        let chunked = has_chunked_transfer(headers);
-        let mut body = Vec::with_capacity(raw.len().saturating_sub(split_pos).min(BODY_LIMIT));
-        if split_pos < raw.len() {
-            let head_body = &raw[split_pos..];
-            body.extend_from_slice(&head_body[..head_body.len().min(BODY_LIMIT)]);
-        }
-        keyword_ok = body_contains_keyword(&body, needle, chunked);
-        while !keyword_ok && body.len() < BODY_LIMIT {
-            let cap = (BODY_LIMIT - body.len()).min(scratch.len());
-            let Ok(n) = io.read(&mut scratch[..cap]).await else { break };
-            if n == 0 {
-                break;
+            let offset = raw.len().saturating_sub(3);
+            raw.extend_from_slice(&block[..size]);
+            if let Some(end) = locate_header_boundary(&raw[offset..]) {
+                break offset + end;
             }
-            body.extend_from_slice(&scratch[..n]);
-            keyword_ok = body_contains_keyword(&body, needle, chunked);
-        }
-    }
+            (raw.len() < HEADER_LIMIT).then_some(())?;
+        };
 
-    make_res(if status_ok && keyword_ok { elapsed_ms } else { -1 }, Some(status))
+        let latency = elapsed_ms(start);
+        let status = parse_http_status(&raw[..split])?;
+        *observed = Some(status);
+        let valid = match self.expect_code {
+            1.. => self.expect_code == i32::from(status),
+            _ => (200..400).contains(&status),
+        };
+        let keyword = self.expect_keyword.as_bytes();
+        if !keyword.is_empty() {
+            let chunked = has_chunked_transfer(&raw[..split]);
+            // The first body bytes may already be in the header buffer.
+            while !body_contains_keyword(&raw[split..], keyword, chunked) {
+                let remaining = BODY_LIMIT.saturating_sub(raw.len() - split);
+                let limit = block.len().min(remaining);
+                (limit > 0).then_some(())?;
+                let size = io.read(&mut block[..limit]).await.ok()?;
+                (size > 0).then_some(())?;
+                raw.extend_from_slice(&block[..size]);
+            }
+        }
+        valid.then_some(latency)
+    }
 }
 
 fn locate_header_boundary(buf: &[u8]) -> Option<usize> {
@@ -251,17 +198,12 @@ fn locate_header_boundary(buf: &[u8]) -> Option<usize> {
 }
 
 pub fn parse_http_status(header_bytes: &[u8]) -> Option<u16> {
-    let eol = header_bytes.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(header_bytes.len());
-    let first_line = std::str::from_utf8(header_bytes.get(..eol)?).ok()?;
-    if !first_line.starts_with("HTTP/") {
-        return None;
-    }
-    let code_tok = first_line.split_ascii_whitespace().nth(1)?;
-    if code_tok.len() != 3 || !code_tok.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let code = code_tok.parse::<u16>().ok()?;
-    (100..=599).contains(&code).then_some(code)
+    let line = header_bytes.split(|c| matches!(c, b'\r' | b'\n')).next()?;
+    let text = std::str::from_utf8(line).ok()?;
+    let mut words = text.starts_with("HTTP/").then(|| text.split_ascii_whitespace())?;
+    let token = words.nth(1)?;
+    let digits = token.len() == 3 && token.bytes().all(|c| c.is_ascii_digit());
+    token.parse().ok().filter(|code| digits && (100..=599).contains(code))
 }
 
 fn has_chunked_transfer(header_bytes: &[u8]) -> bool {
@@ -288,12 +230,7 @@ fn unchunk_prefix(mut rem: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(rem.len());
     while !rem.is_empty() {
         let Some(crlf) = rem.windows(2).position(|w| w == b"\r\n") else { break };
-        let hex_len = std::str::from_utf8(&rem[..crlf])
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_len = std::str::from_utf8(&rem[..crlf]).unwrap_or("").split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(hex_len, 16) else { break };
         if size == 0 {
             break;

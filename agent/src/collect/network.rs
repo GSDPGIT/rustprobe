@@ -2,8 +2,10 @@
 //! and per-interface throughput rate tracking.
 
 use super::{accumulate, CounterWindow};
-use std::net::{IpAddr, Ipv6Addr};
-use std::time::Instant;
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    time::Instant,
+};
 
 /// Cloudflare WARP `/32` IPv6 prefix excluded from host identity addresses.
 const WARP_V6_PREFIX: [u16; 2] = [0x2606, 0x4700];
@@ -21,66 +23,66 @@ pub struct Ifaces {
 }
 
 pub(in crate::collect) fn valid_iface_name(candidate: &str, allow_spaces: bool) -> bool {
-    let invalid_shape = candidate.is_empty()
-        || candidate.starts_with('-')
-        || candidate.chars().any(char::is_control);
-    if invalid_shape {
-        return false;
-    }
-    allow_spaces || !candidate.contains(char::is_whitespace)
+    !candidate.is_empty()
+        && !candidate.starts_with('-')
+        && !candidate.chars().any(|ch| ch.is_control() || (!allow_spaces && ch.is_whitespace()))
 }
 
 impl Ifaces {
     pub fn parse(raw_spec: &str) -> Result<Self, String> {
-        let tokens: Vec<&str> =
-            raw_spec.split(',').map(str::trim).filter(|item| !item.is_empty()).collect();
-        let mut parsed = Self { spec: tokens.join(","), only: Vec::new(), skip: Vec::new() };
-        for token in tokens {
-            let (bucket, iface) = if let Some(excluded) = token.strip_prefix('-') {
-                (&mut parsed.skip, excluded)
-            } else {
-                (&mut parsed.only, token)
+        let mut result = Self::default();
+        for token in raw_spec.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            let (bucket, name) = match token.strip_prefix('-') {
+                Some(name) => (&mut result.skip, name),
+                None => (&mut result.only, token),
             };
-            if !valid_iface_name(iface, cfg!(windows)) {
-                return Err(format!(
-                    "--iface: {token:?} is not an interface name; give full names separated by commas"
-                ));
+            if !valid_iface_name(name, cfg!(windows)) {
+                let hint = "give full names separated by commas";
+                return Err(format!("--iface: {token:?} is not an interface name; {hint}"));
             }
-            bucket.push(iface.to_string());
+            bucket.push(name.to_owned());
+            if !result.spec.is_empty() {
+                result.spec.push(',');
+            }
+            result.spec.push_str(token);
         }
-        Ok(parsed)
+        Ok(result)
     }
 
     pub(in crate::collect) fn matches_explicit(&self, iface: &str) -> Option<bool> {
-        if self.skip.iter().any(|item| item == iface) {
+        if self.skip.iter().any(|name| name == iface) {
             return Some(false);
         }
-        if !self.only.is_empty() {
-            return Some(self.only.iter().any(|item| item == iface));
-        }
-        None
+        (!self.only.is_empty()).then(|| self.only.iter().any(|name| name == iface))
     }
 }
 
 pub use net_policy::is_public;
 
 pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
-    if iface.eq_ignore_ascii_case("meta") {
-        return true;
-    }
     // Only compare virtual-interface prefixes sharing the first byte. This
     // keeps a short path for common physical eth/en/wlan device names.
     match iface.as_bytes().first() {
         Some(b'b') => iface.starts_with("br-"),
-        Some(b'c') => iface.starts_with("clash") || iface.starts_with("cni") || iface.starts_with("cali") || iface.starts_with("cilium"),
+        Some(b'c') => {
+            iface.starts_with("clash")
+                || iface.starts_with("cni")
+                || iface.starts_with("cali")
+                || iface.starts_with("cilium")
+        }
         Some(b'd') => iface.starts_with("docker"),
         Some(b'e') => iface.starts_with("erspan"),
-        Some(b'f') => iface.starts_with("flannel") || iface.starts_with("fwbr") || iface.starts_with("fwpr") || iface.starts_with("fwln"),
+        Some(b'f') => {
+            iface.starts_with("flannel")
+                || iface.starts_with("fwbr")
+                || iface.starts_with("fwpr")
+                || iface.starts_with("fwln")
+        }
         Some(b'g') => iface.starts_with("gretap"),
         Some(b'i') => iface.starts_with("ifb"),
         Some(b'k') => iface.starts_with("kube"),
         Some(b'l') => iface.starts_with("lo") || iface.starts_with("lxc"),
-        Some(b'm') => iface.starts_with("mihomo"),
+        Some(b'm' | b'M') => iface.eq_ignore_ascii_case("meta") || iface.starts_with("mihomo"),
         Some(b'n') => iface.starts_with("nerdctl"),
         Some(b'p') => iface.starts_with("podman"),
         Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
@@ -93,22 +95,8 @@ pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
 }
 
 pub(in crate::collect) fn lends_address(iface: &str, addr: IpAddr) -> bool {
-    if let IpAddr::V6(v6) = addr {
-        if v6.segments()[..2] == WARP_V6_PREFIX {
-            return false;
-        }
-    }
-    if !skip_iface(iface) {
-        return true;
-    }
-    iface.starts_with("wg") && addr.is_ipv6() && is_public(addr)
-}
-
-pub(super) fn link_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    }
+    let warp = matches!(addr, IpAddr::V6(v6) if v6.segments()[..2] == WARP_V6_PREFIX);
+    !warp && (!skip_iface(iface) || (iface.starts_with("wg") && addr.is_ipv6() && is_public(addr)))
 }
 
 type RankedAddress = ((bool, bool), IpAddr);
@@ -130,7 +118,11 @@ impl Addresses {
         let mut chosen = Self::default();
         for item in if_addrs::get_if_addrs().unwrap_or_default() {
             let ip = item.ip();
-            if item.is_oper_up() && !link_local(ip) && accept(&item.name, ip, item.is_loopback()) {
+            let local = match ip {
+                IpAddr::V4(ip) => ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            };
+            if item.is_oper_up() && !local && accept(&item.name, ip, item.is_loopback()) {
                 chosen.consider(ip, transient);
             }
         }
@@ -153,14 +145,15 @@ impl Addresses {
 
     #[cfg(windows)]
     pub(super) fn or_else(self, fallback: Self) -> Self {
-        if self.best == [None, None] { fallback } else { self }
+        if self.best == [None, None] {
+            fallback
+        } else {
+            self
+        }
     }
 }
 
-pub(in crate::collect) fn epoch<'a>(
-    boot_id: &str,
-    iface_names: impl Iterator<Item = &'a str>,
-) -> String {
+pub(in crate::collect) fn epoch<'a>(boot_id: &str, iface_names: impl Iterator<Item = &'a str>) -> String {
     format!("{boot_id}/{:016x}", fingerprint(iface_names))
 }
 
@@ -234,9 +227,9 @@ impl NetRateTracker {
     }
 
     fn epoch(&mut self, boot: &str) -> String {
-        let hash = self.membership.get_or_insert_with(|| {
-            fingerprint(self.window.devices.keys().map(String::as_str))
-        });
+        let hash = self
+            .membership
+            .get_or_insert_with(|| fingerprint(self.window.devices.keys().map(String::as_str)));
         format!("{boot}/{hash:016x}")
     }
 

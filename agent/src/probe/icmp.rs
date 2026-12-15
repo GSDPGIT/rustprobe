@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
-use crate::collect;
-
-use super::{HANDSHAKE_DEADLINE, MAX_PING_ADDRS};
+use super::{elapsed_ms, endpoints, HANDSHAKE_DEADLINE, MAX_PING_ADDRS};
 
 #[cfg(target_os = "linux")]
 const ICMP_SOCKET_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -157,28 +155,13 @@ pub async fn icmp_ping(target: &str, allow_private: bool) -> Option<i32> {
     let Some(host) = extract_icmp_host(target) else {
         return Some(-1);
     };
-    let mut targets: Vec<IpAddr> = Vec::with_capacity(MAX_PING_ADDRS);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !allow_private && !collect::is_public(ip) {
-            return Some(-1);
-        }
-        targets.push(ip);
-    } else {
-        let Ok(lookup) =
-            tokio::time::timeout(HANDSHAKE_DEADLINE, tokio::net::lookup_host((host, 0))).await
-        else {
-            return None;
-        };
-        let Ok(iter) = lookup else {
-            return Some(-1);
-        };
-        for sa in iter {
-            let ip = sa.ip();
-            if (allow_private || collect::is_public(ip)) && !targets.contains(&ip) {
-                targets.push(ip);
-                if targets.len() >= MAX_PING_ADDRS {
-                    break;
-                }
+    let mut targets = Vec::with_capacity(MAX_PING_ADDRS);
+    for addr in endpoints((host, 0), allow_private, HANDSHAKE_DEADLINE).await? {
+        let ip = addr.ip();
+        if !targets.contains(&ip) {
+            targets.push(ip);
+            if targets.len() == MAX_PING_ADDRS {
+                break;
             }
         }
     }
@@ -230,7 +213,7 @@ async fn linux_dgram_echo(ip: IpAddr, seq: u16) -> Result<i32, ()> {
         loop {
             let len = sock.recv(&mut rx).await.map_err(|_| ())?;
             if parse_icmp_echo_reply(is_v6, &rx[..len], seq, &ICMP_ECHO_MAGIC) {
-                return Ok(t0.elapsed().as_millis().min(i32::MAX as u128) as i32);
+                return Ok(elapsed_ms(t0));
             }
         }
     };
@@ -253,7 +236,7 @@ async fn cli_ping_fallback(ip: IpAddr) -> i32 {
         return -1;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_ping_output(&text).unwrap_or_else(|| t0.elapsed().as_millis().min(i32::MAX as u128) as i32)
+    parse_ping_output(&text).unwrap_or_else(|| elapsed_ms(t0))
 }
 
 #[cfg(target_os = "linux")]

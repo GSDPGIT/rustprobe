@@ -6,9 +6,8 @@ mod icmp;
 mod x509;
 
 use crate::transport::*;
+use crate::collect::{is_public, PingResult};
 use std::time::Instant;
-
-use crate::collect;
 
 pub use http::parse_http_status;
 pub use icmp::icmp_ping;
@@ -28,10 +27,8 @@ pub struct PingTask {
     pub interval: u64,
     #[serde(default = "default_probe_kind")]
     pub kind: String,
-    #[serde(default)]
-    pub expect_code: i32,
-    #[serde(default)]
-    pub expect_keyword: String,
+    #[serde(flatten)]
+    pub http: http::Expectations,
 }
 
 #[cfg(test)]
@@ -56,25 +53,56 @@ impl PingTask {
             target: target.into(),
             interval,
             kind: default_probe_kind(),
-            expect_code: 0,
-            expect_keyword: String::new(),
+            http: http::Expectations::default(),
         }
     }
 }
 
-pub use crate::collect::PingResult;
+// Compile endpoints once per installed schedule. DNS, reachability and
+// certificate state are deliberately re-evaluated on every observation.
+pub(crate) struct Schedule<'a> {
+    task: &'a PingTask,
+    check: Check<'a>,
+    private: bool,
+    tls: &'a ClientTls,
+    jitter: JitterEstimator,
+}
 
-impl PingResult {
-    fn failed(task_id: i64) -> Self {
-        Self::simple(task_id, -1)
+enum Check<'a> {
+    Tcp,
+    Icmp,
+    Web(Option<http::Request<'a>>),
+}
+
+impl PingTask {
+    pub fn schedule<'a>(&'a self, private: bool, tls: &'a ClientTls) -> Schedule<'a> {
+        let kind = &self.kind;
+        let check = if kind.eq_ignore_ascii_case("icmp") {
+            Check::Icmp
+        } else if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https") {
+            Check::Web(http::Request::compile(&self.target))
+        } else {
+            Check::Tcp
+        };
+        Schedule { task: self, check, private, tls, jitter: JitterEstimator::default() }
     }
 
-    fn simple(task_id: i64, latency_ms: i32) -> Self {
-        Self {
-            task_id,
-            latency_ms,
-            ..Self::default()
-        }
+    fn result(&self, latency_ms: i32) -> PingResult {
+        PingResult { task_id: self.id, latency_ms, ..PingResult::default() }
+    }
+}
+
+impl Schedule<'_> {
+    pub async fn sample(&mut self) -> Option<PingResult> {
+        let task = self.task;
+        let mut result = match &self.check {
+            Check::Tcp => task.result(tcp_ping(&task.target, self.private).await?),
+            Check::Icmp => task.result(icmp_ping(&task.target, self.private).await?),
+            Check::Web(Some(request)) => request.run(task, self.private, self.tls).await?,
+            Check::Web(None) => task.result(-1),
+        };
+        result.jitter_ms = self.jitter.update(result.latency_ms);
+        Some(result)
     }
 }
 
@@ -97,46 +125,31 @@ impl JitterEstimator {
     }
 }
 
-pub async fn execute_probe(
-    task: &PingTask,
-    allow_private: bool,
-    tls_cfg: &ClientTls,
-) -> Option<PingResult> {
-    let kind = task.kind.as_str();
-    if kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https") {
-        return http::run_http_probe(task, allow_private, tls_cfg).await;
-    }
-    let latency = if kind.eq_ignore_ascii_case("icmp") {
-        icmp_ping(&task.target, allow_private).await
-    } else {
-        tcp_ping(&task.target, allow_private).await
-    };
-    latency.map(|ms| PingResult::simple(task.id, ms))
+// Tokio handles numeric endpoints without a blocking resolver. A timeout
+// omits this sample; a lookup error or a denied address produces a miss.
+async fn endpoints(
+    target: impl tokio::net::ToSocketAddrs,
+    private: bool,
+    deadline: Duration,
+) -> Option<impl Iterator<Item = SocketAddr>> {
+    let result = tokio::time::timeout(deadline, tokio::net::lookup_host(target)).await.ok()?;
+    Some(result.into_iter().flatten().filter(move |addr| private || is_public(addr.ip())))
 }
 
-pub async fn tcp_ping(target: &str, allow_private: bool) -> Option<i32> {
-    if let Ok(addr) = target.parse::<SocketAddr>() {
-        if !allow_private && !collect::is_public(addr.ip()) {
-            return Some(-1);
-        }
-        return Some(handshake(std::iter::once(addr)).await);
-    }
-    let Ok(lookup) = tokio::time::timeout(HANDSHAKE_DEADLINE, tokio::net::lookup_host(target)).await
-    else {
-        return None;
-    };
-    let Ok(addrs) = lookup else {
-        return Some(-1);
-    };
-    let permitted = addrs.filter(|sa| allow_private || collect::is_public(sa.ip()));
-    Some(handshake(permitted).await)
+pub(crate) async fn tcp_ping(target: &str, private: bool) -> Option<i32> {
+    let targets = endpoints(target, private, HANDSHAKE_DEADLINE).await?;
+    Some(handshake(targets).await)
+}
+
+fn elapsed_ms(started: Instant) -> i32 {
+    i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX)
 }
 
 pub async fn handshake(addrs: impl Iterator<Item = SocketAddr>) -> i32 {
     for addr in addrs.take(MAX_PING_ADDRS) {
-        let t0 = Instant::now();
+        let started = Instant::now();
         if let Ok(Ok(_)) = tokio::time::timeout(HANDSHAKE_DEADLINE, TcpStream::connect(addr)).await {
-            return t0.elapsed().as_millis().min(i32::MAX as u128) as i32;
+            return elapsed_ms(started);
         }
     }
     -1
@@ -146,8 +159,7 @@ pub async fn handshake(addrs: impl Iterator<Item = SocketAddr>) -> i32 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::loopback;
     use tokio_rustls::TlsAcceptor;
 
     use super::http::{body_contains_keyword, parse_target_url};
@@ -241,7 +253,7 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
 
         let parsed = parse_target_url("https://example.com:8443/api/health?x=1#top").unwrap();
         assert!(parsed.tls && parsed.host == "example.com" && parsed.host_header == "example.com:8443");
-        assert_eq!((parsed.port, parsed.path.as_str()), (8443, "/api/health?x=1"));
+        assert_eq!((parsed.port, parsed.path.as_ref()), (8443, "/api/health?x=1"));
         let v6 = parse_target_url("http://[2001:db8::1]/").unwrap();
         assert!(!v6.tls && v6.host == "2001:db8::1" && v6.host_header == "[2001:db8::1]" && v6.port == 80);
         assert!(parse_target_url("http://user@example.com/").is_none());
@@ -256,10 +268,9 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
 
     #[tokio::test]
     async fn ssrf_policy_and_http_https_probes_end_to_end() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::cli::init_crypto();
 
-        let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp_addr = tcp_srv.local_addr().unwrap();
+        let (tcp_srv, tcp_addr) = loopback().await;
         tokio::spawn(async move { while tcp_srv.accept().await.is_ok() {} });
         assert_eq!(tcp_ping(&tcp_addr.to_string(), false).await, Some(-1));
         assert!(tcp_ping(&tcp_addr.to_string(), true).await.unwrap() >= 0);
@@ -267,8 +278,7 @@ sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
         assert_eq!(icmp_ping("127.0.0.1", false).await, Some(-1));
         assert!(icmp_ping("127.0.0.1:443", true).await.unwrap() >= 0);
 
-        let http_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = http_srv.local_addr().unwrap();
+        let (http_srv, http_addr) = loopback().await;
         tokio::spawn(async move {
             while let Ok((mut s, _)) = http_srv.accept().await {
                 let mut req = [0u8; 512];
@@ -302,19 +312,28 @@ fmnA/nslrOwEVUw=\n\
 
         let http_task = |id, url: String, code, keyword: &str| PingTask {
             kind: "http".into(),
-            expect_code: code,
-            expect_keyword: keyword.into(),
+            http: http::Expectations { expect_code: code, expect_keyword: keyword.into() },
             ..PingTask::fixture(id, url, 60)
         };
-        let task = http_task(7, format!("http://{http_addr}/ok"), 0, "healthy");
-        assert_eq!(execute_probe(&task, false, &cfg).await.unwrap().latency_ms, -1);
-        let ok = execute_probe(&task, true, &cfg).await.unwrap();
+        let ok_url = format!("http://{http_addr}/ok");
+        let task = http_task(7, ok_url.clone(), 0, "healthy");
+        let denied = task.schedule(false, &cfg).sample().await.unwrap();
+        assert_eq!(denied.latency_ms, -1);
+        let ok = task.schedule(true, &cfg).sample().await.unwrap();
         assert!(ok.latency_ms >= 0 && ok.status_code == Some(200) && ok.cert_days.is_none() && ok.chain_ok.is_none());
-        let miss = execute_probe(&PingTask { expect_keyword: "nope".into(), ..task.clone() }, true, &cfg).await.unwrap();
-        assert!(miss.latency_ms == -1 && miss.status_code == Some(200));
-        let err_t = PingTask { target: format!("http://{http_addr}/500"), expect_keyword: String::new(), ..task };
-        assert_eq!(execute_probe(&err_t, true, &cfg).await.unwrap().latency_ms, -1);
-        assert!(execute_probe(&PingTask { expect_code: 500, ..err_t }, true, &cfg).await.unwrap().latency_ms >= 0);
+        for (url, code, keyword, status, success) in [
+            (ok_url, 0, "nope", 200, false),
+            (format!("http://{http_addr}/500"), 0, "", 500, false),
+            (format!("http://{http_addr}/500"), 500, "", 500, true),
+        ] {
+            let check = http_task(7, url, code, keyword);
+            let actual = check.schedule(true, &cfg).sample().await.unwrap();
+            assert_eq!(actual.status_code, Some(status));
+            assert_eq!(actual.latency_ms >= 0, success);
+            if !success {
+                assert_eq!(actual.latency_ms, -1);
+            }
+        }
 
         let leaf = CertificateDer::from_pem_slice(
             b"-----BEGIN CERTIFICATE-----\n\
@@ -343,8 +362,7 @@ daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
             rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf.clone()], key).unwrap(),
         );
         let acceptor = TlsAcceptor::from(srv_cfg);
-        let tls_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tls_addr = tls_srv.local_addr().unwrap();
+        let (tls_srv, tls_addr) = loopback().await;
         tokio::spawn(async move {
             while let Ok((tcp, _)) = tls_srv.accept().await {
                 let acc = acceptor.clone();
@@ -360,14 +378,14 @@ daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
         });
 
         let https_t = http_task(42, format!("https://{tls_addr}/probe"), 201, "tls-ready");
-        let tls_out = execute_probe(&https_t, true, &cfg).await.unwrap();
+        let tls_out = https_t.schedule(true, &cfg).sample().await.unwrap();
         assert!(tls_out.latency_ms >= 0 && tls_out.status_code == Some(201) && tls_out.cert_days.is_some());
         assert_eq!(tls_out.chain_ok, Some(false));
 
         let empty_cfg = Arc::new(
             rustls::ClientConfig::builder().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth(),
         );
-        let untrusted = execute_probe(&https_t, true, &empty_cfg).await.unwrap();
+        let untrusted = https_t.schedule(true, &empty_cfg).sample().await.unwrap();
         assert!(untrusted.latency_ms == -1 && untrusted.chain_ok == Some(false));
 
         let root_cert = CertificateDer::from_pem_slice(UTC_CERT_PEM).unwrap();

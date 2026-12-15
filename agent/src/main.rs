@@ -20,9 +20,7 @@ mod session;
 mod sticky;
 mod transport;
 
-use std::path::Path;
-
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::watch;
 
 fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -33,37 +31,28 @@ fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    match argv.first().map(String::as_str) {
-        Some("ops-keygen") => {
-            ensure!(argv.len() == 2, "usage: rustprobe-agent ops-keygen <new-key.pem>");
-            return ops::generate_signing_key(Path::new(&argv[1]));
-        }
-        Some("ops-sign") => {
-            ensure!(
-                (4..=5).contains(&argv.len()),
-                "usage: rustprobe-agent ops-sign <key.pem> <trusted-node-identity.json> <action> [target]"
-            );
-            return ops::sign_operation(
-                Path::new(&argv[1]),
-                Path::new(&argv[2]),
-                &argv[3],
-                argv.get(4).map_or("", String::as_str),
-            );
-        }
-        _ => {}
-    }
-
-    let identity_only = argv.first().is_some_and(|a| a == "ops-identity");
-    let cfg = cli::parse_cli(argv)?;
-    let ws_url = cli::build_ws_url(&cfg.server, cfg.insecure)?;
-
+    cli::init_crypto();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let identity_only = match args.first().map(String::as_str) {
+        Some("ops-keygen") => match args.as_slice() {
+            [_, key] => return ops::generate_signing_key(key.as_ref()),
+            _ => bail!("usage: rustprobe-agent ops-keygen <new-key.pem>"),
+        },
+        Some("ops-sign") => match args.as_slice() {
+            [_, key, identity, action, tail @ ..] if tail.len() <= 1 => {
+                let target = tail.first().map_or("", String::as_str);
+                return ops::sign_operation(key.as_ref(), identity.as_ref(), action, target);
+            }
+            _ => bail!("usage: rustprobe-agent ops-sign <key.pem> <trusted-node-identity.json> <action> [target]"),
+        },
+        command => command == Some("ops-identity"),
+    };
+    let cfg = cli::parse_cli(args.into_iter().skip(usize::from(identity_only)))?;
     if identity_only {
         let dir = cfg.ops_state_dir.as_deref().context("set RUSTPROBE_OPS_STATE_DIR")?;
         let install_id = ops::installation_id(dir, false)
             .context("run the Agent once before exporting its operations identity")?;
-        let id = ops::OpsIdentity::new(&cfg.token, &ws_url, &install_id);
+        let id = ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &install_id);
         println!("{}", serde_json::to_string(&id)?);
         return Ok(());
     }
@@ -71,32 +60,46 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if cfg.service {
         return service_win::run_as_windows_service(move |stop_rx| {
-            if let Ok(rt) = agent_runtime() {
-                if let Err(err) = rt.block_on(session::run_agent_loop(cfg, ws_url, stop_rx)) {
-                    eprintln!("Windows Agent stopped: {err:#}");
-                }
-                rt.shutdown_timeout(std::time::Duration::from_secs(3));
+            if let Err(err) = serve(cfg, stop_rx) {
+                eprintln!("Windows Agent stopped: {err:#}");
             }
         });
     }
-
     let (_stop_tx, stop_rx) = watch::channel(false);
+    serve(cfg, stop_rx)
+}
+
+fn serve(cfg: cli::AgentConfig, stop_rx: watch::Receiver<bool>) -> Result<()> {
     let rt = agent_runtime().context("tokio runtime")?;
-    rt.block_on(session::run_agent_loop(cfg, ws_url, stop_rx))
+    #[cfg(windows)]
+    let service = cfg.service;
+    let result = rt.block_on(session::run_agent_loop(cfg, stop_rx));
+    #[cfg(windows)]
+    if service {
+        rt.shutdown_timeout(std::time::Duration::from_secs(3));
+    }
+    result
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+async fn loopback() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::net::SocketAddr;
-    use std::pin::Pin;
-    use std::task::{Context as TaskCtx, Poll};
-    use std::time::Duration;
+    use super::loopback;
+    use std::{
+        net::SocketAddr, pin::Pin, task::{Context as TaskCtx, Poll}, time::Duration,
+    };
 
     use anyhow::anyhow;
     use futures_util::Sink;
-    use tokio::sync::mpsc;
-    use tokio::time::Instant;
+    use tokio::{sync::mpsc, time::Instant};
     use super::transport::{Message, WsError};
 
     use super::cli::{
@@ -172,8 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_ping_dial_and_fallback_behavior() {
-        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = srv.local_addr().unwrap();
+        let (srv, addr) = loopback().await;
         tokio::spawn(async move { while srv.accept().await.is_ok() {} });
         assert!(tcp_ping(&addr.to_string(), true).await.unwrap() >= 0);
         assert_eq!(tcp_ping("127.0.0.1:1", true).await, Some(-1));
@@ -189,9 +191,9 @@ mod tests {
 
     #[tokio::test]
     async fn dual_stack_dial_prefers_ipv4_without_rewriting_ipv6_literals() {
-        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = v4.local_addr().unwrap().port();
-        let Ok(_v6) = std::net::TcpListener::bind(("::1", port)) else {
+        let (_v4, endpoint) = loopback().await;
+        let port = endpoint.port();
+        let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
             return eprintln!("skipped: no IPv6 loopback on the same port");
         };
         assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
@@ -259,8 +261,7 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
-        let _live_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let live = _live_srv.local_addr().unwrap();
+        let (_live_srv, live) = loopback().await;
         let t0 = Instant::now();
         let stream = connect_any(&[dead, live]).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live);
@@ -312,12 +313,7 @@ mod tests {
         assert_ne!(workers[&1].handle.id(), previous);
 
         let mut sample = Metrics {
-            boot_id: "b".into(), uptime: 10, cpu: 1.0,
-            cpu_steal: Some(0.2), cpu_iowait: Some(0.3), load: [0.1, 0.2, 0.3],
-            mem_total: 100, mem_used: 40, mem_cached: Some(20),
-            disk_total: 5,
-            disk_used: 2,
-            tcp: 1,
+            uptime: 10,
             procs: 5,
             containers_running: Some(2),
             containers_total: Some(3),
@@ -326,16 +322,19 @@ mod tests {
             routes: vec![RouteInfo { carrier: "CT".into(), detail: "59.43.*".into(), line: "CN2".into(), rtt_ms: Some(34) }],
             pve: Some(PveInfo { lxc_running: 2, lxc_total: 3, qemu_running: 1, qemu_total: 1 }),
             ssh_failed: Some(7),
-            ..Metrics::default()
+            ..Metrics::sample_frame((1.0, Some(0.3), Some(0.2)), [0.1, 0.2, 0.3], (100, 40, Some(20)))
         };
+        sample.boot_id = "b".into();
+        sample.tcp = 1;
+        (sample.disk_total, sample.disk_used) = (5, 2);
         let decode = |m: Message| -> serde_json::Value {
-            let v: serde_json::Value = match m {
+            let mut v: serde_json::Value = match m {
                 Message::Text(t) => serde_json::from_str(&t).unwrap(),
                 Message::Binary(b) => cbor_wire::decode(&b).unwrap(),
                 other => panic!("{other:?}"),
             };
             assert_eq!(v["method"], "report");
-            v["params"].clone()
+            v["params"].take()
         };
         let mut buf = Vec::with_capacity(512);
         let mut plain = StickyEncoder::default();

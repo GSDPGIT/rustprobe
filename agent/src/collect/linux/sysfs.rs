@@ -1,14 +1,14 @@
 //! Low-overhead `/proc` and `/sys` readers and parsers for Linux hosts.
 
-use std::collections::HashMap;
-use std::fs;
-use std::io::Read;
-use std::net::{IpAddr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap, fs, io::Read,
+    net::{IpAddr, Ipv6Addr}, path::{Path, PathBuf},
+};
 
-use super::super::{hw_parsers, is_public, lends_address, Addresses, CpuSample};
-use super::arm_cpus::decode_arm_cpu;
-use super::super::volumes::iter_mount_entries;
+use super::{
+    super::{hw_parsers::{self, children}, is_public, lends_address, volumes::iter_mount_entries, Addresses, CpuSample},
+    arm_cpus::decode_arm_cpu,
+};
 
 pub(super) const READ_BUF_CAP: usize = 8192;
 pub(super) const SYS_NET: &str = "/sys/class/net";
@@ -19,8 +19,6 @@ pub(super) const SYS_HWMON: &str = "/sys/class/hwmon";
 
 const SKIP_BLOCK_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"];
 const TUNNEL_IFACE_TYPES: &[&str] = &["65534", "768", "769", "776", "778", "823"];
-const TUNNEL_DEVTYPES: &[&str] = &["DEVTYPE=vxlan", "DEVTYPE=geneve"];
-const STACKED_DEVTYPES: &[&str] = &["DEVTYPE=bridge", "DEVTYPE=bond"];
 const STACKED_NAME_PREFIXES: &[&str] = &["bond", "br", "vlan", "vmbr", "pppoe-"];
 
 pub(in crate::collect) fn read_into(path: impl AsRef<Path>, out: &mut String) -> Option<&str> {
@@ -46,19 +44,22 @@ pub(super) struct MemSnapshot {
     pub(super) swap: (u64, u64),
 }
 
-pub(super) fn read_loadavg() -> [f32; 3] {
-    let mut scratch = [0u8; 128];
-    let text = read_small_str("/proc/loadavg", &mut scratch).unwrap_or_default();
+// Small proc files are single reads. Missing or malformed fields default
+// individually, so a bad column never shifts the remaining measurements.
+fn proc_numbers<T: Default + std::str::FromStr, const N: usize>(path: &str) -> [T; N] {
+    let mut scratch = [0; 128];
+    let text = read_small_str(path, &mut scratch).unwrap_or_default();
     let mut columns = text.split_ascii_whitespace();
     std::array::from_fn(|_| columns.next().and_then(|value| value.parse().ok()).unwrap_or_default())
 }
 
+pub(super) fn read_loadavg() -> [f32; 3] {
+    proc_numbers("/proc/loadavg")
+}
+
 pub(super) fn read_uptime_secs() -> u64 {
-    let mut scratch = [0u8; 64];
-    read_small_str("/proc/uptime", &mut scratch)
-        .and_then(|raw| raw.split_ascii_whitespace().next()?.parse::<f64>().ok())
-        .map(|secs| secs as u64)
-        .unwrap_or(0)
+    let [seconds]: [f64; 1] = proc_numbers("/proc/uptime");
+    seconds as u64
 }
 
 fn kibibytes(tail: &str) -> Option<u64> {
@@ -122,7 +123,7 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
 }
 
 impl MemSnapshot {
-    pub(super) fn usage(&self, arc: u64) -> (u64, u64, u64) {
+    pub(super) fn usage(&self, arc: u64) -> RamUsage {
         let held = self.total.saturating_sub(self.available);
         let used = held.saturating_sub(arc.saturating_sub(self.arc_credit));
         let cached = self.page_cache.saturating_add(arc).min(self.total - used);
@@ -137,24 +138,21 @@ pub(super) fn locate_cgroup_dir() -> Option<PathBuf> {
     }
     let mut scratch = [0u8; 256];
     let text = read_small_str("/proc/self/cgroup", &mut scratch)?;
-    for row in text.lines() {
-        let Some(subpath) = row.strip_prefix("0::/").map(str::trim) else { continue };
-        if !subpath.is_empty() && !subpath.ends_with("rustprobe-agent.service") {
-            let dir = base.join(subpath);
-            if dir.exists() {
-                return Some(dir);
-            }
-        }
-    }
-    None
+    text.lines()
+        .filter_map(|row| row.strip_prefix("0::/").map(str::trim))
+        .filter(|p| !p.is_empty() && !p.ends_with("rustprobe-agent.service"))
+        .map(|p| base.join(p))
+        .find(|dir| dir.exists())
 }
 
+type RamUsage = (u64, u64, u64);
+
 pub(super) fn apply_cgroup_memory(
-    host: (u64, u64, u64),
+    host: RamUsage,
     max_raw: &str,
     cur_raw: &str,
     stat_raw: &str,
-) -> (u64, u64, u64) {
+) -> RamUsage {
     let limit = max_raw.trim().parse::<u64>().ok().filter(|cap| (1..host.0).contains(cap));
     let Some(cap) = limit else { return host };
     let (usage, cache) = match cur_raw.trim().parse::<u64>() {
@@ -189,59 +187,38 @@ pub(super) fn read_cpu_counters() -> Option<CpuSample> {
 
 pub(super) fn parse_cpu_line(content: &str) -> Option<CpuSample> {
     let tail = content.lines().next()?.strip_prefix("cpu ")?;
-    let mut slots = [0u64; 8];
-    let mut len = 0usize;
-    for tok in tail.split_ascii_whitespace().take(8) {
-        slots[len] = tok.parse().ok()?;
-        len += 1;
-    }
-    if len < 5 {
-        return None;
-    }
-    let total = slots[..len].iter().copied().sum();
-    let iowait = slots[4];
-    let idle = slots[3].saturating_add(iowait);
-    let steal = (len >= 8).then_some(slots[7]);
-    Some(CpuSample { total, idle, wait: Some(iowait), stolen: steal })
+    let mut values = tail.split_ascii_whitespace().map(str::parse::<u64>);
+    let mut next = || values.next()?.ok();
+    let (user, nice, system, idle, wait) = (next()?, next()?, next()?, next()?, next()?);
+    let irq = values.next().transpose().ok()?.unwrap_or_default();
+    let soft_irq = values.next().transpose().ok()?.unwrap_or_default();
+    let stolen = values.next().transpose().ok()?;
+    let total = user + nice + system + idle + wait + irq + soft_irq + stolen.unwrap_or_default();
+    Some(CpuSample { total, idle: idle.saturating_add(wait), wait: Some(wait), stolen })
 }
 
 pub(super) fn collect_host_addresses() -> (String, String) {
     let inet6 = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
     let transient = parse_transient_v6(&inet6);
-    let sys_net = Path::new(SYS_NET);
-    Addresses::discover(&transient, |name, ip, _| is_reportable_addr(sys_net, name, ip)).finish()
+    Addresses::discover(&transient, |name, ip, _| is_reportable_addr(Path::new(SYS_NET), name, ip)).finish()
 }
 
 // The shared discovery pass already discarded down and link-local addresses.
 pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {
-    lends_address(iface, addr) && !is_virtual_addr_link(sys_net, iface, addr)
-}
-
-fn is_virtual_addr_link(sys_net: &Path, iface: &str, addr: IpAddr) -> bool {
-    let link_dir = sys_net.join(iface);
-    if !link_dir.exists() {
+    if !lends_address(iface, addr) {
         return false;
     }
-    if link_dir.join("tun_flags").exists() {
-        return true;
+    let dir = sys_net.join(iface);
+    let bridge = dir.join("brif");
+    let has_port = || children(&bridge).any(|e| sys_net.join(e.file_name()).join("device").exists());
+    if dir.join("tun_flags").exists() || (bridge.exists() && !has_port()) {
+        return false;
     }
-    let brif = link_dir.join("brif");
-    if brif.exists() {
-        let has_phys_port = fs::read_dir(&brif).is_ok_and(|dir| {
-            dir.flatten().any(|entry| sys_net.join(entry.file_name()).join("device").exists())
-        });
-        if !has_phys_port {
-            return true;
-        }
-    }
-    if !link_dir.join("device").exists() {
-        let mut scratch = [0u8; 32];
-        let kind = read_small_str(link_dir.join("type"), &mut scratch).map_or("", str::trim);
-        if kind == "65534" && !(iface.starts_with("wg") && addr.is_ipv6() && is_public(addr)) {
-            return true;
-        }
-    }
-    false
+    // An absent sysfs entry has no type information: keep the OS address.
+    let mut bytes = [0; 32];
+    dir.join("device").exists()
+        || (iface.starts_with("wg") && addr.is_ipv6() && is_public(addr))
+        || read_small_str(dir.join("type"), &mut bytes).map(str::trim) != Some("65534")
 }
 
 pub(super) fn parse_transient_v6(table: &str) -> Vec<Ipv6Addr> {
@@ -308,12 +285,17 @@ pub(super) fn is_counted_elsewhere_cached(
 pub(super) fn is_counted_elsewhere(sys_net: &Path, iface: &str) -> bool {
     let dev = sys_net.join(iface);
     let uevent = fs::read_to_string(dev.join("uevent")).unwrap_or_default();
-    let has_devtype = |targets: &[&str]| uevent.lines().any(|row| targets.contains(&row));
-    has_devtype(STACKED_DEVTYPES)
-        || hw_parsers::children(&dev).any(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_"))
+    let mut tunnel = false;
+    for line in uevent.lines() {
+        match line {
+            "DEVTYPE=bridge" | "DEVTYPE=bond" => return true,
+            "DEVTYPE=vxlan" | "DEVTYPE=geneve" => tunnel = true,
+            _ => {}
+        }
+    }
+    children(&dev).any(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_"))
         || (!dev.join("device").exists()
-            && (dev.join("brport").exists()
-                || has_devtype(TUNNEL_DEVTYPES)
+            && (tunnel || dev.join("brport").exists()
                 || read_trim(dev.join("type")).is_some_and(|ty| TUNNEL_IFACE_TYPES.contains(&ty.as_str()))))
 }
 
@@ -348,7 +330,7 @@ impl TemperatureSources {
     pub(super) fn scan(thermal: &Path, hwmon: &Path) -> Self {
         let mut sources = Self { primary: Vec::new(), fallback: Vec::new() };
         for (base, prefix, label) in [(thermal, "thermal_zone", "type"), (hwmon, "hwmon", "name")] {
-            let dirs = hw_parsers::children(base)
+            let dirs = children(base)
                 .filter(|e| e.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()));
             for dir in dirs.map(|e| e.path()) {
                 sources.inspect(&dir, label);
@@ -370,7 +352,7 @@ impl TemperatureSources {
         };
         match label {
             "type" => inputs.extend(Some(dir.join("temp")).filter(|path| path.exists())),
-            _ => inputs.extend(hw_parsers::children(dir).filter_map(|entry| {
+            _ => inputs.extend(children(dir).filter_map(|entry| {
                 let file = entry.file_name();
                 let key = file.as_encoded_bytes();
                 (key.starts_with(b"temp") && key.ends_with(b"_input")).then(|| entry.path())
@@ -417,22 +399,16 @@ pub(super) fn parse_sockstat(v4: &str, v6: Option<&str>) -> Option<(u32, u32)> {
 }
 
 pub(super) fn read_socket_totals() -> (u32, u32) {
-    let mut b4 = [0u8; 1024];
-    let mut b6 = [0u8; 1024];
-    if let Some(v4) = read_small_str("/proc/net/sockstat", &mut b4) {
-        let v6 = read_small_str("/proc/net/sockstat6", &mut b6);
-        if let Some(counts) = parse_sockstat(v4, v6) {
-            return counts;
-        }
+    let mut b4 = [0; 1024];
+    let mut b6 = [0; 1024];
+    let summary = read_small_str("/proc/net/sockstat", &mut b4)
+        .and_then(|v4| parse_sockstat(v4, read_small_str("/proc/net/sockstat6", &mut b6)));
+    if let Some(pair) = summary {
+        return pair;
     }
-    let sum_tables = |paths: &[&str], skip_tw: bool| -> u32 {
-        paths.iter().fold(0u32, |acc, path| {
-            let n = fs::File::open(path)
-                .and_then(|fh| count_socket_table(fh, skip_tw))
-                .unwrap_or(0);
-            acc.saturating_add(n)
-        })
-    };
+    let sum_tables = |paths: &[&str], skip_tw| paths.iter()
+        .filter_map(|file| count_socket_table(fs::File::open(file).ok()?, skip_tw).ok())
+        .fold(0, u32::saturating_add);
     (
         sum_tables(&["/proc/net/tcp", "/proc/net/tcp6"], true),
         sum_tables(&["/proc/net/udp", "/proc/net/udp6", "/proc/net/udplite", "/proc/net/udplite6"], false),
@@ -482,16 +458,15 @@ pub(super) fn count_socket_table(mut src: impl Read, skip_time_wait: bool) -> st
 }
 
 pub(super) fn count_running_procs() -> u32 {
-    use rustix::fs::{openat, Dir, Mode, OFlags, CWD};
-    let Ok(fd) = openat(CWD, c"/proc", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-    else {
-        return 0;
-    };
-    let Ok(iter) = Dir::read_from(&fd) else { return 0 };
-    iter.flatten().filter(|entry| {
-        let bytes = entry.file_name().to_bytes();
-        !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
-    }).fold(0u32, |n, _| n.saturating_add(1))
+    use rustix::fs::{self as procfs, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let entries = procfs::openat(procfs::CWD, c"/proc", flags, procfs::Mode::empty())
+        .and_then(|fd| procfs::Dir::read_from(&fd));
+    let count = entries.into_iter().flatten().flatten().filter(|item| {
+        let name = item.file_name().to_bytes();
+        !name.is_empty() && name.iter().all(u8::is_ascii_digit)
+    }).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {
@@ -514,15 +489,10 @@ pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {
 }
 
 pub(super) fn read_os_pretty_name() -> String {
-    ["/etc/os-release", "/usr/lib/os-release"]
-        .into_iter()
-        .find_map(|path| fs::read_to_string(path).ok())
-        .and_then(|text| {
-            text.lines().find_map(|row| {
-                Some(row.strip_prefix("PRETTY_NAME=")?.trim_matches(['"', '\'']).to_string())
-            })
-        })
-        .unwrap_or_else(|| "Linux".to_string())
+    let contents = fs::read_to_string("/etc/os-release").or_else(|_| fs::read_to_string("/usr/lib/os-release"));
+    let label = contents.as_deref().ok()
+        .and_then(|raw| raw.lines().find_map(|row| row.strip_prefix("PRETTY_NAME=")));
+    label.map_or("Linux", |value| value.trim_matches(['"', '\''])).to_owned()
 }
 
 pub(super) fn detect_container(root: &Path, mounts: &str) -> Option<String> {

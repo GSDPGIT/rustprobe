@@ -10,9 +10,9 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::cli::{build_auth_request, shared_tls_config, ws_buffer_config, ws_tls_connector, AgentConfig};
+use crate::cli::{build_auth_request, shared_tls_config, upgrade, AgentConfig, Hub};
 use crate::collect::{self, Collector, Facts};
-use crate::probe::{self, JitterEstimator, PingTask, HANDSHAKE_DEADLINE, MAX_PING_TASKS};
+use crate::probe::{PingTask, HANDSHAKE_DEADLINE, MAX_PING_TASKS};
 use crate::sticky::{encode_rpc, StickyEncoder};
 use crate::{cbor_wire, homelab, inspect, ops, path_probe};
 
@@ -138,13 +138,12 @@ pub fn derive_echo_url(ws_session_url: &str) -> Result<String> {
 
 pub async fn run_agent_loop(
     cfg: AgentConfig,
-    ws_url: String,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     log_linux_mount_warnings();
 
-    let path_svc = init_path_service(&cfg, &ws_url).await;
+    let path_svc = init_path_service(&cfg).await;
     let collector = Collector::new(cfg.ifaces);
     let interfaces = collector.counted_ifaces();
     let collector = Arc::new(Mutex::new(collector));
@@ -158,7 +157,7 @@ pub async fn run_agent_loop(
         .admin_pubkey
         .and_then(|_| {
             cfg.ops_state_dir.as_deref().and_then(|dir| match ops::installation_id(dir, true) {
-                Ok(id) => Some(ops::OpsIdentity::new(&cfg.token, &ws_url, &id)),
+                Ok(id) => Some(ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &id)),
                 Err(err) => {
                     eprintln!("signed operations unavailable: {err:#}");
                     None
@@ -176,7 +175,7 @@ pub async fn run_agent_loop(
     ));
     let ops_gate = Arc::new(Semaphore::new(1));
     let services = SessionServices {
-        report_period: Duration::from_secs(cfg.interval),
+        report_period: cfg.report_period,
         allow_private_ping: cfg.allow_private_ping,
         use_cbor: cfg.use_cbor,
         collector: &collector,
@@ -190,7 +189,7 @@ pub async fn run_agent_loop(
     let mut backoff = 0u64;
     while !*stop_rx.borrow() {
         let mut established = None;
-        let outcome = run_single_session(&ws_url, &cfg.token, &services, &mut established, &mut stop_rx).await;
+        let outcome = run_single_session(&cfg.hub, &services, &mut established, &mut stop_rx).await;
         if *stop_rx.borrow() {
             break;
         }
@@ -232,7 +231,7 @@ async fn wait_windows_disk_ready(collector: &Arc<Mutex<Collector>>, stop_rx: &wa
     }
 }
 
-async fn init_path_service(cfg: &AgentConfig, ws_url: &str) -> Option<path_probe::Service> {
+async fn init_path_service(cfg: &AgentConfig) -> Option<path_probe::Service> {
     let inferred = cfg
         .ops_state_dir
         .as_deref()
@@ -242,7 +241,7 @@ async fn init_path_service(cfg: &AgentConfig, ws_url: &str) -> Option<path_probe
     if cfg.path_config.is_none() && !path.exists() {
         return None;
     }
-    let secure_or_local = ws_url.parse::<tokio_tungstenite::tungstenite::http::Uri>().is_ok_and(|uri| {
+    let secure_or_local = cfg.hub.url.parse::<tokio_tungstenite::tungstenite::http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("wss")
             || uri.host().is_some_and(|h| {
                 h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -262,44 +261,31 @@ async fn init_path_service(cfg: &AgentConfig, ws_url: &str) -> Option<path_probe
 }
 
 async fn run_single_session(
-    ws_url: &str,
-    token: &str,
+    hub: &Hub,
     svc: &SessionServices<'_>,
     connected_at: &mut Option<Instant>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let use_cbor = svc.use_cbor;
-    let req = build_auth_request(ws_url, token)?;
+    let req = build_auth_request(&hub.url, &hub.token)?;
     let uri = req.uri();
-    let is_tls = uri.scheme_str() == Some("wss");
-    let host = uri
-        .host()
-        .context("server URL has no host")?
-        .trim_matches(['[', ']'])
-        .to_string();
-    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
-    let base_path = uri
-        .path()
-        .strip_suffix("/api/agent/ws")
-        .unwrap_or("")
-        .trim_end_matches('/')
-        .to_string();
+    let secure = uri.scheme_str() == Some("wss");
+    let host = uri.host().context("server URL has no host")?.trim_matches(['[', ']']);
+    let route = ops::UpgradeContext {
+        host: host.to_owned(),
+        is_tls: secure,
+        port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+        base_path: uri.path().strip_suffix("/api/agent/ws").unwrap_or_default().trim_end_matches('/').to_owned(),
+        tls_cfg: shared_tls_config(),
+    };
 
     let mut facts = svc.sample(Collector::facts).await.context("facts collection failed")?;
     let prefer_v4 = facts.ipv4.parse::<IpAddr>().is_ok_and(|ip| !collect::is_public(ip));
 
     let handshake_fut = async {
-        let tcp = dial_hub(&host, port, prefer_v4).await?;
+        let tcp = dial_hub(&route.host, route.port, prefer_v4).await?;
         let peer = tcp.peer_addr()?;
-        let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
-            req,
-            tcp,
-            Some(ws_buffer_config()),
-            ws_tls_connector(is_tls),
-        )
-        .await
-        .context("handshake")?;
-        anyhow::Ok((ws, peer))
+        upgrade(req, tcp).await.context("handshake").map(|ws| (ws, peer))
     };
     let (mut ws, peer) = tokio::select! {
         res = tokio::time::timeout(CONNECT_DEADLINE, handshake_fut) => {
@@ -314,7 +300,7 @@ async fn run_single_session(
     let mut trigger_echo = |f: &Facts| {
         if let Some(use_v6) = secondary_echo_is_v6(peer.is_ipv6(), &f.ipv4, &f.ipv6) {
             echoes = JoinSet::new();
-            let echo = run_echo_probe(ws_url.to_owned(), token.to_owned(), host.clone(), port, use_v6);
+            let echo = run_echo_probe(hub.clone(), route.host.clone(), route.port, use_v6);
             echoes.spawn(echo);
         }
     };
@@ -351,7 +337,7 @@ async fn run_single_session(
         reply_method: "ping",
         allow_private: svc.allow_private_ping,
         use_cbor,
-        tls_cfg: shared_tls_config(),
+        tls_cfg: route.tls_cfg.clone(),
     };
     let tls_cfg = &runner.tls_cfg;
 
@@ -530,13 +516,7 @@ async fn run_single_session(
                             if let Ok(permit) = Arc::clone(svc.ops_gate).try_acquire_owned() {
                                 let verifier = Arc::clone(svc.ops_verifier);
                                 let tx = runner.tx.clone();
-                                let upg = ops::UpgradeContext {
-                                    host: host.clone(),
-                                    port,
-                                    is_tls,
-                                    base_path: base_path.clone(),
-                                    tls_cfg: Arc::clone(tls_cfg),
-                                };
+                                let upg = route.clone();
                                 let restart = restart_tx.clone();
                                 tokio::spawn(async move {
                                     let (reply, needs_restart) =
@@ -566,10 +546,10 @@ enum EchoOutcome {
     Rejected(u16),
 }
 
-async fn run_echo_probe(ws_url: String, token: String, host: String, port: u16, v6: bool) {
+async fn run_echo_probe(hub: Hub, host: String, port: u16, v6: bool) {
     let fam = if v6 { "IPv6" } else { "IPv4" };
     for try_no in 1..=ECHO_ATTEMPTS {
-        match tokio::time::timeout(ECHO_DEADLINE, probe_echo_once(&ws_url, &token, &host, port, v6)).await {
+        match tokio::time::timeout(ECHO_DEADLINE, probe_echo_once(&hub, &host, port, v6)).await {
             Ok(Ok(EchoOutcome::Done)) => return,
             Ok(Ok(EchoOutcome::Rejected(code))) => {
                 eprintln!("hub answered {code} on echo route over {fam}; exit address not recorded");
@@ -593,22 +573,14 @@ async fn hub_endpoints(host: &str, port: u16, family_v6: Option<bool>) -> Result
     Ok(resolved.filter(wanted).collect())
 }
 
-async fn probe_echo_once(ws_url: &str, token: &str, host: &str, port: u16, v6: bool) -> Result<EchoOutcome> {
+async fn probe_echo_once(hub: &Hub, host: &str, port: u16, v6: bool) -> Result<EchoOutcome> {
     let addrs = hub_endpoints(host, port, Some(v6)).await?;
     if addrs.is_empty() {
         return Ok(EchoOutcome::Done);
     }
     let tcp = connect_any(&addrs).await?;
-    let req = build_auth_request(&derive_echo_url(ws_url)?, token)?;
-    let use_tls = req.uri().scheme_str() == Some("wss");
-    match tokio_tungstenite::client_async_tls_with_config(
-        req,
-        tcp,
-        Some(ws_buffer_config()),
-        ws_tls_connector(use_tls),
-    )
-    .await
-    {
+    let req = build_auth_request(&derive_echo_url(&hub.url)?, &hub.token)?;
+    match upgrade(req, tcp).await {
         Ok(_) => Ok(EchoOutcome::Done),
         Err(WsError::Http(resp)) => Ok(EchoOutcome::Rejected(resp.status().as_u16())),
         Err(err) => Err(anyhow::Error::new(err).context("handshake")),
@@ -691,12 +663,11 @@ impl ProbeRunnerCtx {
         let period = Duration::from_secs(job.interval.clamp(5, 3600));
         let mut ticker = cadence(Duration::ZERO, period);
         let mut warn_once = Some(&job.target);
-        let mut jitter = JitterEstimator::default();
+        let mut schedule = job.schedule(self.allow_private, &self.tls_cfg);
         while !self.tx.is_closed() {
             ticker.tick().await;
-            match probe::execute_probe(&job, self.allow_private, &self.tls_cfg).await {
-                Some(mut result) => {
-                    result.jitter_ms = jitter.update(result.latency_ms);
+            match schedule.sample().await {
+                Some(result) => {
                     if let Ok(frame) = encode_rpc(self.reply_method, &result, self.use_cbor) {
                         if self.tx.send(frame).await.is_err() {
                             break;

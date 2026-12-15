@@ -206,6 +206,14 @@ impl Host {
 }
 
 impl Metrics {
+    #[cfg(test)]
+    pub(crate) fn sample_frame(cpu: CpuLoad, load: [f32; 3], memory: (u64, u64, Option<u64>)) -> Self {
+        let mut frame = Self { load, ..Self::default() };
+        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = cpu;
+        frame.set_storage(Storage { memory, ..Storage::default() });
+        frame
+    }
+
     fn set_storage(&mut self, Storage { memory, swap, disks }: Storage) {
         (self.mem_total, self.mem_used, self.mem_cached) = memory;
         (self.swap_total, self.swap_used) = swap;
@@ -312,8 +320,7 @@ impl CpuSample {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use std::time::{Duration, Instant};
+    use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
 
     use super::network::valid_iface_name;
     use super::*;
@@ -352,13 +359,9 @@ mod tests {
 
     #[test]
     fn metrics_json_rounds_floats_and_skips_absent_keys() {
-        let mut base = Metrics::default();
-        base.set_storage(Storage {
-            memory: (1024, 512, Some(256)),
-            ..Storage::default()
-        });
-        (base.cpu, base.cpu_iowait, base.cpu_steal) = (1.995, Some(2.104), Some(0.456));
-        base.load = [0.15, 0.12, 7.0];
+        let mut base = Metrics::sample_frame(
+            (1.995, Some(2.104), Some(0.456)), [0.15, 0.12, 7.0], (1024, 512, Some(256)),
+        );
 
         let serialized = serde_json::to_value(&base).unwrap().to_string();
         for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {
