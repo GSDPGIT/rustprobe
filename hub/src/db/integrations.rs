@@ -120,18 +120,6 @@ impl Heartbeat {
 }
 
 impl PushCheckRow {
-    // The watchdog also covers never-reported targets. Public cards, in
-    // contrast, only mark a check stale after its first actual report.
-    pub(crate) fn overdue_for(&self, now: i64) -> Option<i64> {
-        let baseline = match self.last_push_at {
-            last if last > 0 => last,
-            _ => self.created_at,
-        };
-        let elapsed = now.saturating_sub(baseline);
-        let window = self.interval_secs.max(15).saturating_add(self.grace_secs.max(5));
-        (baseline > 0 && elapsed > window).then_some(elapsed)
-    }
-
     // Explicit public projection: do not serialize credentials or routing options.
     fn card(&self, now: i64, node_id: Option<i64>) -> Value {
         let stale = self.last_push_at > 0
@@ -368,19 +356,15 @@ impl Db {
         })
     }
 
-    pub fn set_push_check_down(
-        &self,
-        id: i64,
-        expected_last_push_at: i64,
-        down_since: i64,
-        status: &str,
-    ) -> Result<bool> {
-        let changed = self.conn().execute(
-            "UPDATE push_check SET down_since = ?3, last_status = ?4
-             WHERE id = ?1 AND last_push_at = ?2 AND down_since = 0",
-            params![id, expected_last_push_at, down_since, status],
-        )?;
-        Ok(changed > 0)
+    // Claim transitions atomically, even for targets that have never reported.
+    // A concurrent heartbeat cannot slip between a scan and a separate update.
+    pub(crate) fn expire_checks(&self, now: i64) -> Result<Vec<PushCheckRow>> {
+        let mut expired = self.write(TransactionBehavior::Deferred, |tx| {
+            read_rows(tx, PushCheckRow::EXPIRE, [now], |row| PushCheckRow::decode(row, &self.keyring, false))
+        })?;
+        // SQLite does not order RETURNING rows.
+        expired.sort_unstable_by_key(|check| check.id);
+        Ok(expired)
     }
 
     pub fn delete_push_check(&self, id: i64) -> Result<bool> {
@@ -504,5 +488,12 @@ mod tests {
         assert!(quiet[0]["avg_ms_1h"].is_null());
         assert!(quiet[0]["node_id"].is_null());
         assert_eq!(db.public_push_checks(t0 + 4000, true, None).unwrap()[0]["node_id"], b);
+
+        assert!(db.expire_checks(t0 + 240).unwrap().is_empty());
+        let late = db.expire_checks(t0 + 241).unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!((late[0].id, late[0].down_since), (pm_id, t0 + 241));
+        assert_eq!(late[0].last_status, "down");
+        assert!(db.expire_checks(t0 + 242).unwrap().is_empty());
     }
 }

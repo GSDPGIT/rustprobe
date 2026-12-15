@@ -100,38 +100,33 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn read(db: &Transaction<'_>, audience: Option<&HashSet<i64>>) -> Result<Self> {
-        let mut assigned = HashSet::new();
-        if let Some(visible) = audience {
-            let mut links = db.prepare_cached("SELECT task_id, node_id FROM ping_node")?;
-            let mut pairs = links.query([])?;
-            while let Some(link) = pairs.next()? {
-                if visible.contains(&link.get::<_, i64>(1)?) {
-                    assigned.insert(link.get::<_, i64>(0)?);
-                }
-            }
-        }
-        let mut list = db.prepare_cached(
-            "SELECT id, name, kind, last_status, last_cert_days, last_jitter, chain
-             FROM ping_task ORDER BY sort, id",
-        )?;
-        let mut cursor = list.query([])?;
+    fn read(db: &Transaction<'_>, full: bool, scope: Option<&str>) -> Result<Self> {
+        // A public request follows the node flag. A supplied scope takes
+        // precedence, including an explicitly empty selection.
+        // Use the node-first assignment index instead of transferring every link.
+        let sql = "SELECT id, name, kind, last_status, last_cert_days, last_jitter, chain
+                   FROM ping_task WHERE ?1 OR id IN (
+                       SELECT task_id FROM ping_node WHERE node_id IN (
+                           SELECT id FROM node WHERE ?2 IS NULL AND public != 0
+                           UNION ALL SELECT value FROM json_each(?2) WHERE value IN (SELECT id FROM node)
+                       )
+                   ) ORDER BY sort, id";
         let mut catalog = Self { tasks: Vec::new(), jitter: HashMap::new() };
-        while let Some(task) = cursor.next()? {
-            let id = task.get::<_, i64>(0)?;
-            let chain = task.get::<_, String>(6)?;
-            if chain.trim().starts_with("push:") || (audience.is_some() && !assigned.contains(&id)) {
-                continue;
+        visit_rows(db, sql, (full, scope), |task| {
+            if task.get::<_, String>(6)?.trim().starts_with("push:") {
+                return Ok(());
             }
+            let id = task.get(0)?;
             let days = task.get::<_, Option<i64>>(4)?;
-            let jitter = task.get::<_, Option<i64>>(5)?;
+            let jitter = task.get(5)?;
             catalog.jitter.insert(id, jitter);
             catalog.tasks.push(json!({
                 "id": id, "name": task.get::<_, String>(1)?, "kind": task.get::<_, String>(2)?,
                 "last_status": task.get::<_, Option<i64>>(3)?,
                 "last_cert_days": days, "cert_days": days, "last_jitter": jitter,
             }));
-        }
+            Ok(())
+        })?;
         Ok(catalog)
     }
 }
@@ -159,25 +154,19 @@ impl Db {
         let start = now.saturating_sub(hours * 3600);
         self.snapshot(|snapshot| {
             let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);
-            let roster = "SELECT id, name, country FROM node WHERE ?1 OR public != 0 ORDER BY sort, id";
-            let mut selected = Vec::new();
-            visit_rows(snapshot, roster, [full || only_nodes.is_some()], |row| {
-                let id: i64 = row.get(0)?;
-                let name: String = row.get(1)?;
-                let country: String = row.get(2)?;
-                if only_nodes.is_none_or(|scope| scope.contains(&id)) {
-                    selected.push((id, name, country));
-                }
-                Ok(())
-            })?;
-            let audience = (!full).then(|| selected.iter().map(|entry| entry.0).collect());
-            let catalog = Catalog::read(snapshot, audience.as_ref())?;
+            let roster = "SELECT id, name, country FROM node
+                          WHERE (?1 OR public != 0)
+                          AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
+                          ORDER BY sort, id";
+            let scope = only_nodes.map(serde_json::to_string).transpose()?;
+            let catalog = Catalog::read(snapshot, full, scope.as_deref())?;
             let mut latest = snapshot.prepare_cached(LAST_SAMPLE)?;
             let mut hours_query = snapshot.prepare_cached(HOURLY)?;
             let mut detail_query = snapshot.prepare_cached(DETAIL)?;
-            let mut nodes = Vec::with_capacity(selected.len());
+            let mut nodes = Vec::new();
             let mut cells = Vec::new();
-            for (id, name, country) in selected {
+            visit_rows(snapshot, roster, (full || scope.is_some(), scope), |host| {
+                let id: i64 = host.get(0)?;
                 let mut distributions = BTreeMap::<i64, Distribution>::new();
                 let mut boundary = start;
                 if hours > DETAIL_DAYS * 24 {
@@ -218,9 +207,21 @@ impl Db {
                         cells.push(flat);
                     }
                 }
-                nodes.push(json!({ "id": id, "node_id": id, "name": name, "country": country, "cells": index }));
-            }
-            Ok(json!({ "hours": hours, "nodes": nodes, "tasks": catalog.tasks, "cells": cells }))
+                let mut row = json!({
+                    "id": id, "node_id": id,
+                    "name": host.get::<_, String>(1)?,
+                    "country": host.get::<_, String>(2)?,
+                });
+                row["cells"] = Value::Object(index);
+                nodes.push(row);
+                Ok(())
+            })?;
+            // Move both wire views; serializing through json! here would deep-copy every cell.
+            let mut grid = json!({ "hours": hours });
+            grid["nodes"] = Value::Array(nodes);
+            grid["tasks"] = Value::Array(catalog.tasks);
+            grid["cells"] = Value::Array(cells);
+            Ok(grid)
         })
     }
 }

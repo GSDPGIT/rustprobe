@@ -891,12 +891,7 @@ impl SessionUpdates<'_> {
 
     async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
         let node_id = self.node_id;
-        let result = run_blocking(|| {
-            self.app
-                .db
-                .ping_tasks_for(node_id)
-                .map(|tasks| json!({"method": "ping.tasks", "params": tasks}).to_string())
-        });
+        let result = run_blocking(|| self.app.db.ping_task_frame(node_id));
         let retrying = std::mem::replace(&mut self.retry_tasks, result.is_err());
         match result {
             Ok(frame) => {
@@ -1123,7 +1118,7 @@ mod tests {
     }
 
     fn recorded_pings(app: &App, id: i64) -> Vec<(i64, i64)> {
-        let (points, _) = app.db.ping_records(id, Span::minutes(0, 60)).unwrap();
+        let points = app.db.node_history(id, Span::minutes(0, 60), Some("ping")).unwrap().ping;
         let mut rows = Vec::with_capacity(points.len());
         for point in points {
             let value = serde_json::to_value(point).unwrap();

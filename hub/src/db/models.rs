@@ -120,6 +120,12 @@ macro_rules! column {
 // Expand the column list once for every fixed query. No SELECT formatting
 // on a list refresh, and no second column order to maintain in a lookup.
 macro_rules! projections {
+    ($model:ident, $columns:expr, $table:ident, { returning $op:ident: $update:literal, $($queries:tt)* }) => {
+        impl $model {
+            pub(super) const $op: &'static str = concat!($update, " RETURNING ", $columns);
+        }
+        projections!($model, $columns, $table, { $($queries)* });
+    };
     ($model:ident, $columns:expr, $table:ident, { $($key:ident $([$extra:literal])?: $tail:literal,)+ }) => {
         impl $model {
             $(pub(super) const $key: &'static str =
@@ -501,13 +507,23 @@ read_model! {
 
 read_model! {
     preset PingTask from ping_task (row) {
-        LIST: "ORDER BY sort, id",
+        LIST[", (SELECT json_group_array(node_id) FROM (
+                     SELECT node_id FROM ping_node WHERE task_id = ping_task.id ORDER BY node_id
+                 )) AS members"]: "ORDER BY sort, id",
     } {
         #[serde(default)] id: i64,
         name: String,
         target: String,
         #[serde(default)] interval: i64,
-        #[serde(default)] nodes: Vec<i64> as _ => Vec::new(),
+        #[serde(default)] nodes: Vec<i64> as _ => {
+            let index = row.0.as_ref().column_index("members")?;
+            let links: String = row.0.get(index)?;
+            serde_json::from_str(&links).map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            ))?
+        },
         #[serde(default)] auto_join: bool,
         #[serde(default = "defaults::protocol")] kind: String; defaults::protocol,
         #[serde(default)] expect_code: i64,
@@ -754,6 +770,10 @@ pub struct DomainWatchCheckResult {
 
 read_model! {
     exposed PushCheckRow with name from push_check (row, keyring: &Keyring, reveal: bool) {
+        returning EXPIRE: "UPDATE push_check SET down_since = ?1, last_status = 'down'
+            WHERE down_since = 0 AND (last_push_at > 0 OR created_at > 0)
+            AND ?1 - iif(last_push_at > 0, last_push_at, created_at)
+                > max(15, interval_secs) + max(5, grace_secs)",
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
         PUBLIC [", (?1 OR EXISTS(SELECT 1 FROM node n WHERE n.id = push_check.node_id AND n.public != 0)) AS linked"]:

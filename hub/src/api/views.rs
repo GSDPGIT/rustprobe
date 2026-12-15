@@ -781,34 +781,10 @@ pub struct Window {
 }
 
 impl Window {
-    fn history(&self, db: &db::Db, node: i64, now: i64) -> anyhow::Result<History> {
+    fn history(&self, db: &db::Db, node: i64, now: i64) -> anyhow::Result<db::NodeHistory> {
         let hours = self.hours.unwrap_or(6).clamp(1, db.retention_days() * 24);
-        let span = db::Span::chart(now, hours, self.points);
-        let mut output = History { step: span.step, loss: json!({}), ..History::default() };
-        let series = self.series.as_deref();
-        let with_probes = matches!(series, None | Some("ping"));
-        if with_probes {
-            (output.probes, output.probe_meta) = db.ping_labels(node).unwrap_or_default();
-        }
-        if matches!(series, None | Some("metrics")) {
-            output.metrics = db.metrics(node, span)?;
-        }
-        if with_probes {
-            (output.ping, output.loss) = db.ping_records(node, span)?;
-        }
-        Ok(output)
+        db.node_history(node, db::Span::chart(now, hours, self.points), self.series.as_deref())
     }
-}
-
-// Serialize directly in the existing wire order without an intermediate JSON map.
-#[derive(Serialize, Default)]
-struct History {
-    loss: Value,
-    metrics: Vec<Value>,
-    ping: Vec<db::ProbePoint>,
-    probe_meta: serde_json::Map<String, Value>,
-    probes: serde_json::Map<String, Value>,
-    step: i64,
 }
 
 type NodeChart = (Path<i64>, Query<Window>);
@@ -903,7 +879,7 @@ impl HistoryRead {
             }
             Self::Focus(limit) => {
                 let (full, ids) = probe_scope()?;
-                reply::json(db.focus_probes(full, limit, ids.as_ref()))
+                reply::field("probes", db.focus_probes(full, limit, ids.as_ref()))
             }
         };
         Ok(response)

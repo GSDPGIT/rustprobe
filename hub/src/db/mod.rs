@@ -46,7 +46,7 @@ macro_rules! sealed_resource {
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 pub(crate) use integrations::Heartbeat;
-pub(crate) use probes::ProbePoint;
+pub(crate) use probes::NodeHistory;
 
 // Shared storage vocabulary for domain queries. Keep individual models and
 // domain-specific operations explicit in the owning module.

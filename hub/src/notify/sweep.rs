@@ -405,27 +405,24 @@ pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<No
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
-    let checks = app.db.push_checks(false).unwrap_or_default();
-    let push_on = app.db.read_settings(AlertPolicy::notify_push);
-    for m in checks.iter().filter(|check| check.down_since <= 0) {
-        let Some(silent) = m.overdue_for(now) else { continue };
-        let flipped = app.db.set_push_check_down(m.id, m.last_push_at, now, "down").unwrap_or(false);
-        if flipped && m.notify && push_on {
-            emit(
-                app,
-                "push",
-                &m.name,
-                &m.group_name,
-                format!("🔴 被动心跳超时：{}", m.name),
-                format!(
-                    "监控项「{}」已超过 {} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
-                    m.name,
-                    silent,
-                    m.interval_secs,
-                    m.grace_secs
-                ),
-            );
-        }
+    let expired = app.db.expire_checks(now).unwrap_or_default();
+    if expired.is_empty() || !app.db.read_settings(AlertPolicy::notify_push) {
+        return;
+    }
+    for alert in expired.iter().filter(|item| item.notify) {
+        let baseline = if alert.last_push_at > 0 { alert.last_push_at } else { alert.created_at };
+        let name = &alert.name;
+        emit(
+            app,
+            "push",
+            name,
+            &alert.group_name,
+            format!("🔴 被动心跳超时：{name}"),
+            format!(
+                "监控项「{name}」已超过 {} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
+                now.saturating_sub(baseline), alert.interval_secs, alert.grace_secs
+            ),
+        );
     }
 }
 

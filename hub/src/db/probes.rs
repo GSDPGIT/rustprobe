@@ -2,7 +2,6 @@
 
 use super::sql::*;
 use std::collections::{HashMap, HashSet};
-
 use serde_json::Map;
 
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
@@ -103,6 +102,17 @@ impl Lane {
     }
 }
 
+// The chart always includes the same six keys, even for one selected series.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct NodeHistory {
+    loss: Map<String, Value>,
+    metrics: Vec<Value>,
+    pub ping: Vec<ProbePoint>,
+    probe_meta: Map<String, Value>,
+    probes: Map<String, Value>,
+    step: i64,
+}
+
 // Traffic from the hourly and detail cursors may share a bucket. Keep the
 // accumulator across scans, then release the snapshot before finalizing it.
 struct History {
@@ -114,14 +124,35 @@ struct History {
 }
 
 impl History {
-    fn read(view: &Connection, node: i64, span: Span) -> Result<Self> {
-        let order = "SELECT t.id FROM ping_task t JOIN ping_node pn ON pn.task_id=t.id
-                     WHERE pn.node_id=?1 ORDER BY t.sort,t.id";
+    fn read(view: &Connection, node: i64, span: Span, out: &mut NodeHistory) -> Result<Self> {
+        // Labels and lane order must describe the very same assignments.
+        // Keep independent failure domains for names and metadata.
+        let order = "SELECT t.id, t.name, t.kind, t.chain, t.interval, t.card_pin
+                     FROM ping_node n JOIN ping_task t ON t.id = n.task_id
+                     WHERE n.node_id = ?1 ORDER BY t.sort, t.id";
         let mut indexes = HashMap::new();
+        let (mut names, mut meta) = (Some(Map::new()), Some(Map::new()));
         visit_rows(view, order, [node], |row| {
-            indexes.insert(row.get(0)?, indexes.len());
+            let id: i64 = row.get(0)?;
+            indexes.insert(id, indexes.len());
+            let key = id.to_string();
+            names = names.take().and_then(|mut map| {
+                map.insert(key.clone(), Value::String(row.get(1).ok()?));
+                Some(map)
+            });
+            meta = meta.take().and_then(|mut map| {
+                map.insert(key, json!({
+                    "kind": row.get::<_, String>(2).ok()?,
+                    "chain": row.get::<_, String>(3).ok()?,
+                    "interval": row.get::<_, i64>(4).ok()?,
+                    "card_pin": row.get::<_, i64>(5).ok()? != 0,
+                }));
+                Some(map)
+            });
             Ok(())
         })?;
+        out.probes = names.unwrap_or_default();
+        out.probe_meta = meta.unwrap_or_default();
         let count = indexes.len();
         let mut chart = Self {
             indexes,
@@ -179,15 +210,16 @@ impl History {
         }
     }
 
-    fn finish(mut self) -> (Vec<ProbePoint>, Value) {
+    fn finish(mut self, out: &mut NodeHistory) {
         self.flush();
-        let loss = self.indexes.into_iter().filter_map(|(id, index)| {
+        for (id, index) in self.indexes {
             let lane = &self.lanes[index];
-            (lane.missed > 0).then(|| (id.to_string(), json!(100.0 * lane.missed as f64 / lane.samples as f64)))
-        });
-        let mut points = Vec::with_capacity(self.output.iter().map(Vec::len).sum());
-        points.extend(self.output.into_iter().flatten());
-        (points, Value::Object(loss.collect()))
+            if lane.missed != 0 {
+                out.loss.insert(id.to_string(), Value::from(100.0 * lane.missed as f64 / lane.samples as f64));
+            }
+        }
+        out.ping.reserve_exact(self.output.iter().map(Vec::len).sum());
+        out.ping.extend(self.output.into_iter().flatten());
     }
 }
 
@@ -203,21 +235,25 @@ const DEFAULT_LOSS_WINDOW: i64 = 180;
 // Counts serve both consumers. The node/time key bounds the outer scan;
 // join the assigned tasks inside it so a dense node is still scanned once.
 // No-sample tasks contribute to neither alerting nor diagnosis.
-const PROBE_WINDOWS: &str = "
-    SELECT t.name, t.kind = 'icmp', count(*), count(*) FILTER (WHERE r.latency < 0)
-    FROM ping_record r
-    CROSS JOIN ping_task t ON t.id = r.task_id
-    WHERE r.node_id = ?1 AND r.ts >= ?2
-      AND r.task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)
-      AND r.ts >= max(-9223372036854775808, ?3 - min(?5, max(?4, 3 * t.interval)))
-    GROUP BY r.task_id ORDER BY r.task_id";
-
-struct ProbeWindow {
-    name: String,
-    icmp: bool,
-    samples: i64,
-    losses: i64,
+macro_rules! probe_scan {
+    ($fields:literal, $result:literal) => {
+        concat!("WITH windows AS (SELECT ", $fields, ",
+            count(*) AS samples, count(*) FILTER (WHERE r.latency < 0) AS lost
+            FROM ping_record r CROSS JOIN ping_task t ON t.id = r.task_id
+            WHERE r.node_id = ?1 AND r.ts >= ?2
+              AND r.task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)
+              AND r.ts >= max(-9223372036854775808, ?3 - min(?5, max(?4, 3 * t.interval)))
+            GROUP BY r.task_id) ", $result)
+    };
 }
+
+const WORST_LOSS: &str = probe_scan!("t.name, r.task_id",
+    "SELECT name, 100.0 * lost / samples AS pct FROM windows ORDER BY pct DESC, task_id LIMIT 1");
+
+const DIAGNOSIS: &str = probe_scan!("t.kind = 'icmp' AS icmp",
+    "SELECT count(*), sum(samples = lost), sum(icmp AND samples > lost),
+            sum(NOT icmp), sum(NOT icmp AND samples = lost)
+     FROM windows WHERE samples >= 2 HAVING count(*) > 0");
 
 const TASK_REMOVED: &str = "有监控已被删除，刷新后重试";
 
@@ -275,18 +311,7 @@ impl Db {
     }
 
     pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
-        let conn = self.conn();
-        let mut tasks = read_rows(&conn, PingTask::LIST, [], PingTask::decode)?;
-        if tasks.is_empty() { return Ok(tasks); }
-        let mut members: HashMap<_, _> = tasks.iter_mut().map(|t| (t.id, &mut t.nodes)).collect();
-        let sql = "SELECT task_id, node_id FROM ping_node ORDER BY task_id, node_id";
-        visit_rows(&conn, sql, [], |link| {
-            let id: i64 = link.get(0)?;
-            let node = link.get(1)?;
-            if let Some(ids) = members.get_mut(&id) { ids.push(node); }
-            Ok(())
-        })?;
-        Ok(tasks)
+        read_rows(&self.conn(), PingTask::LIST, [], PingTask::decode)
     }
 
     pub fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
@@ -348,17 +373,15 @@ impl Db {
         Ok(())
     }
 
-    // Reuse the index seek for the whole batch and stop after the first excess link.
-    fn node_quota(conn: &Connection) -> Result<impl FnMut(i64) -> Result<()> + '_> {
-        let mut over = conn.prepare_cached(
-            "SELECT name FROM node WHERE id = ?1 AND EXISTS (
-                SELECT 1 FROM ping_node WHERE node_id = ?1 LIMIT 1 OFFSET ?2
-             )",
-        )?;
-        Ok(move |id| {
-            let name = over.query_row([id, Self::MAX_PROBES_PER_NODE], |r| r.get(0)).optional()?;
-            Self::ensure_room(name)
-        })
+    // Check the union before writing the Cartesian product. Repeated IDs and
+    // existing links consume only one slot. Report the first offending node.
+    fn verify_links(conn: &Connection, nodes: &str, additions: &str) -> Result<()> {
+        let sql = "SELECT n.name FROM json_each(?1) picked JOIN node n ON n.id = picked.value
+                   WHERE EXISTS (
+                       SELECT task_id FROM ping_node WHERE node_id = n.id
+                       UNION SELECT value FROM json_each(?2) LIMIT 1 OFFSET ?3
+                   ) ORDER BY picked.key LIMIT 1";
+        Self::ensure_room(read_optional(conn, sql, (nodes, additions, Self::MAX_PROBES_PER_NODE), |r| r.get(0))?)
     }
 
     pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
@@ -367,7 +390,7 @@ impl Db {
                 return Ok(false);
             }
             Assignment::Node(node).reconcile(tx, base, tasks)?;
-            Self::node_quota(tx)?(node)?;
+            Self::verify_links(tx, &serde_json::to_string(&[node])?, "[]")?;
             Ok(true)
         })
     }
@@ -388,18 +411,10 @@ impl Db {
             if missing("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM ping_task)", &tasks)? {
                 refuse!("{TASK_REMOVED}");
             }
-            // Keep the first offending node deterministic and cap intermediate
-            // writes at a single node's assignment set, even for large batches.
-            let mut link = tx.prepare_cached(
-                "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT value, ?2 FROM json_each(?1)"
-            )?;
-            let mut verify = Self::node_quota(tx)?;
-            let mut affected = 0;
-            for &node in node_ids {
-                affected += link.execute((&tasks, node))?;
-                verify(node)?;
-            }
-            Ok(affected)
+            Self::verify_links(tx, &nodes, &tasks)?;
+            let sql = "INSERT OR IGNORE INTO ping_node (task_id, node_id)
+                       SELECT t.value, n.value FROM json_each(?1) n CROSS JOIN json_each(?2) t";
+            Ok(tx.prepare_cached(sql)?.execute((&nodes, &tasks))?)
         })
     }
 
@@ -419,20 +434,16 @@ impl Db {
         apply_sql(&self.conn(), "DELETE FROM ping_record WHERE task_id = ?1", [id])
     }
 
-    pub fn ping_tasks_for(&self, node_id: i64) -> Result<Vec<Value>> {
-        let sql = "SELECT t.id, t.target, t.interval, t.kind, t.expect_code, t.expect_keyword
-                   FROM ping_task t JOIN ping_node n ON n.task_id = t.id
-                   WHERE n.node_id = ?1 ORDER BY t.id";
-        read_rows(&self.conn(), sql, [node_id], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "target": row.get::<_, String>(1)?,
-                "interval": row.get::<_, i64>(2)?,
-                "kind": row.get::<_, String>(3)?,
-                "expect_code": row.get::<_, i64>(4)?,
-                "expect_keyword": row.get::<_, String>(5)?,
-            }))
-        })
+    // Encode only the six dispatch fields, in assignment order. No intermediate
+    // per-task JSON maps or second string encoding in the WebSocket sender.
+    pub(crate) fn ping_task_frame(&self, node: i64) -> Result<String> {
+        let sql = "SELECT json_object('method', 'ping.tasks', 'params', json_group_array(json_object(
+                     'expect_code', expect_code, 'expect_keyword', expect_keyword, 'id', id,
+                     'interval', interval, 'kind', kind, 'target', target)))
+                   FROM (SELECT t.id, t.target, t.interval, t.kind, t.expect_code, t.expect_keyword
+                         FROM ping_node n JOIN ping_task t ON t.id = n.task_id
+                         WHERE n.node_id = ?1 ORDER BY n.task_id)";
+        scalar(&self.conn(), sql, [node])
     }
 
     pub(crate) fn update_ping_task_meta(
@@ -492,35 +503,7 @@ impl Db {
         Ok(written != 0)
     }
 
-    // Read both maps from one snapshot. A malformed metadata field should
-    // not hide valid names (or vice versa), as with the two legacy queries.
-    pub fn ping_labels(&self, node: i64) -> Result<(Map<String, Value>, Map<String, Value>)> {
-        let sql = "SELECT id, name, kind, chain, interval, card_pin FROM ping_task
-                   WHERE id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)";
-        let mut names = Some(Map::new());
-        let mut meta = Some(Map::new());
-        visit_rows(&self.reader(), sql, [node], |row| {
-            let key = row.get::<_, i64>(0)?.to_string();
-            let details = || -> rusqlite::Result<Value> {
-                Ok(json!({
-                    "kind": row.get::<_, String>(2)?,
-                    "chain": row.get::<_, String>(3)?,
-                    "interval": row.get::<_, i64>(4)?,
-                    "card_pin": row.get::<_, i64>(5)? != 0,
-                }))
-            };
-            let append = |mut map: Map<String, Value>, id, value: rusqlite::Result<Value>| {
-                map.insert(id, value.ok()?);
-                Some(map)
-            };
-            names = names.take().and_then(|map| append(map, key.clone(), row.get(1).map(Value::String)));
-            meta = meta.take().and_then(|map| append(map, key, details()));
-            Ok(())
-        })?;
-        Ok((names.unwrap_or_default(), meta.unwrap_or_default()))
-    }
-
-    pub fn focus_probes(&self, full: bool, limit: usize, only_nodes: Option<&HashSet<i64>>) -> Result<Value> {
+    pub fn focus_probes(&self, full: bool, limit: usize, only_nodes: Option<&HashSet<i64>>) -> Result<Map<String, Value>> {
         #[derive(serde::Serialize)]
         struct Bar {
             ts: i64,
@@ -573,7 +556,7 @@ impl Db {
                 Ok(())
             })
         })?;
-        Ok(Value::Object(Map::from_iter([("probes".to_owned(), Value::Object(probes))])))
+        Ok(probes)
     }
 
     pub fn insert_pings(
@@ -587,33 +570,32 @@ impl Db {
         // partial write, without discarding other agents' buffered reports.
         let packet = batch.conn.savepoint()?;
         {
-            let mut assigned = packet.prepare_cached(
-                "SELECT t.chain FROM ping_task t JOIN ping_node pn ON pn.task_id = t.id
-                 WHERE t.id = ?1 AND pn.node_id = ?2",
-            )?;
+            // The JSON array carries only IDs. Preserve source order (including
+            // repeats) for alert transitions; timestamps and values stay typed.
+            let task_ids: Vec<_> = results.iter().map(|r| r.0).collect();
+            let assigned = "SELECT item.key, t.chain FROM json_each(?1) item
+                            JOIN ping_node n ON n.task_id = item.value AND n.node_id = ?2
+                            JOIN ping_task t ON t.id = n.task_id ORDER BY item.key";
             let mut insert = packet.prepare_cached(
                 "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for &(task_id, ts, latency) in results {
-                let chain: Option<String> = assigned
-                    .query_row(params![task_id, node_id], |r| r.get(0))
-                    .optional()?;
-                let Some(chain) = chain else { continue };
-                let relay = chain.trim().strip_prefix("push:").and_then(|s| s.trim().parse().ok());
-                let Some(id) = relay else {
-                    insert.execute(params![node_id, task_id, ts, latency])?;
-                    continue;
-                };
-                let Some(row) = self.push_check_in(&packet, id, false)? else {
-                    continue;
-                };
-                let ok = latency >= 0;
-                let message = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
-                let sample = super::Heartbeat::new(ts, ok, ok.then_some(latency), message);
-                if let Some(check) = sample.persist(&packet, row)?.transition() {
-                    changes.push(check);
+            visit_rows(&packet, assigned, (serde_json::to_string(&task_ids)?, node_id), |row| {
+                let (task, ts, latency) = results[row.get::<_, usize>(0)?];
+                let chain = row.get_ref(1)?.as_str()?.trim();
+                let relay = chain.strip_prefix("push:").and_then(|s| s.trim().parse().ok());
+                match relay {
+                    None => { insert.execute([node_id, task, ts, latency])?; }
+                    Some(id) => {
+                        if let Some(check) = self.push_check_in(&packet, id, false)? {
+                            let ok = latency >= 0;
+                            let msg = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
+                            let sample = super::Heartbeat::new(ts, ok, ok.then_some(latency), msg);
+                            changes.extend(sample.persist(&packet, check)?.transition());
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         packet.commit()?;
         if !changes.is_empty() {
@@ -622,35 +604,46 @@ impl Db {
         Ok(changes)
     }
 
-    pub(crate) fn ping_records(&self, node_id: i64, span: Span) -> Result<(Vec<ProbePoint>, Value)> {
-        self.snapshot(|tx| History::read(tx, node_id, span)).map(History::finish)
+    pub(crate) fn node_history(&self, node: i64, span: Span, series: Option<&str>) -> Result<NodeHistory> {
+        let mut out = NodeHistory { step: span.step, ..NodeHistory::default() };
+        if matches!(series, None | Some("metrics")) {
+            out.metrics = self.metrics(node, span)?;
+        }
+        if matches!(series, None | Some("ping")) {
+            let chart = self.snapshot(|tx| History::read(tx, node, span, &mut out))?;
+            chart.finish(&mut out);
+        }
+        Ok(out)
     }
 
-    fn visit_probe_windows(
+    // Each projection returns at most one row per node. No allocation per
+    // task on the diagnostic path, and only the winning name on the alert path.
+    fn probe_windows<T>(
         &self,
         selection: Option<&[i64]>,
         now: i64,
         minimum: i64,
-        mut visit: impl FnMut(i64, ProbeWindow),
-    ) -> Result<()> {
+        sql: &str,
+        decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<HashMap<i64, T>> {
         self.snapshot(|snapshot| {
-            let mut query = snapshot.prepare_cached(PROBE_WINDOWS)?;
+            let mut query = snapshot.prepare_cached(sql)?;
             let low = minimum.clamp(60, 1_800);
             let high = low.max(900);
             let since = now.saturating_sub(high);
-            let mut scan = |node| walk(&mut query, [node, since, now, low, high], |row| {
-                visit(node, ProbeWindow {
-                    name: row.get(0)?,
-                    icmp: row.get(1)?,
-                    samples: row.get(2)?,
-                    losses: row.get(3)?,
-                });
+            let mut output = HashMap::new();
+            let mut scan = |node| -> Result<()> {
+                let args = [node, since, now, low, high];
+                if let Some(summary) = query.query_row(args, &decode).optional()? {
+                    output.insert(node, summary);
+                }
                 Ok(())
-            });
+            };
             match selection {
-                Some(ids) => ids.iter().copied().try_for_each(scan),
-                None => visit_rows(snapshot, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?)),
+                Some(ids) => ids.iter().copied().try_for_each(scan)?,
+                None => visit_rows(snapshot, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?))?,
             }
+            Ok(output)
         })
     }
 
@@ -664,35 +657,21 @@ impl Db {
         now: i64,
         min_window_secs: i64,
     ) -> Result<HashMap<i64, (String, f64)>> {
-        let mut worst = HashMap::new();
-        self.visit_probe_windows(Some(node_ids), now, min_window_secs, |node, task| {
-            let pct = 100.0 * task.losses as f64 / task.samples as f64;
-            if worst.get(&node).is_none_or(|(_, cur)| pct > *cur) {
-                worst.insert(node, (task.name, pct));
-            }
-        })?;
-        Ok(worst)
+        self.probe_windows(Some(node_ids), now, min_window_secs, WORST_LOSS, |winner| {
+            Ok((winner.get(0)?, winner.get(1)?))
+        })
     }
 
     pub fn probe_diag_summary(&self, now: i64) -> Result<HashMap<i64, ProbeDiagSummary>> {
-        let mut output = HashMap::<_, ProbeDiagSummary>::new();
-        self.visit_probe_windows(None, now, DEFAULT_LOSS_WINDOW, |node, task| {
-            // Unlike the loss alert, diagnosis requires at least two samples.
-            if task.samples < 2 {
-                return;
-            }
-            let dead = task.samples == task.losses;
-            let diag = output.entry(node).or_default();
-            diag.total += 1;
-            diag.dead += u32::from(dead);
-            if task.icmp {
-                diag.icmp_ok += u32::from(!dead);
-            } else {
-                diag.tcp_http_total += 1;
-                diag.tcp_http_dead += u32::from(dead);
-            }
-        })?;
-        Ok(output)
+        self.probe_windows(None, now, DEFAULT_LOSS_WINDOW, DIAGNOSIS, |row| {
+            Ok(ProbeDiagSummary {
+                total: row.get(0)?,
+                dead: row.get(1)?,
+                icmp_ok: row.get(2)?,
+                tcp_http_total: row.get(3)?,
+                tcp_http_dead: row.get(4)?,
+            })
+        })
     }
 }
 
@@ -766,8 +745,16 @@ mod tests {
                 let extra = db.save_ping_task(&spare).unwrap();
                 assert_eq!(db.batch_bind_ping_tasks(&[src], &[quick], true).unwrap(), 0);
                 assert!(db.batch_bind_ping_tasks(&[other, src], &[extra, slow], true).is_err());
-                assert_eq!(db.ping_tasks_for(other).unwrap().len(), 1);
-                assert_eq!(db.ping_tasks_for(src).unwrap().len(), 64);
+                let dispatch = |node| {
+                    let frame: Value = serde_json::from_str(&db.ping_task_frame(node).unwrap()).unwrap();
+                    assert_eq!(frame["method"], "ping.tasks");
+                    frame
+                };
+                let one = dispatch(other);
+                assert_eq!(one["params"].as_array().unwrap().len(), 1);
+                assert_eq!(one["params"][0]["id"], extra);
+                assert_eq!(dispatch(src)["params"].as_array().unwrap().len(), 64);
+                assert_eq!(dispatch(-1)["params"], json!([]));
             }
             let now = 1_770_000_000;
             assert!(db.probe_diag_summary(now).unwrap().is_empty());

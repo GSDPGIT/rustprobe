@@ -170,4 +170,10 @@ for role in operator viewer; do
 		die "${role} /api/nodes group isolation failed"
 done
 
+# Linux peak resident memory for the two live processes, not the build runner.
+if [ -r "/proc/$HUB_PID/status" ] && [ -r "/proc/$AGENT_PID/status" ]; then
+	awk '/^VmHWM:/ { print "e2e peak hub KiB:", $2 }' "/proc/$HUB_PID/status"
+	awk '/^VmHWM:/ { print "e2e peak agent KiB:", $2 }' "/proc/$AGENT_PID/status"
+fi
+
 printf 'e2e: %s with agent %s: ok\n' "$("$HUB_BIN" --help | head -1)" "$(printf '%s' "$PUB_JSON" | jq -r '.nodes[0].agent_version')"

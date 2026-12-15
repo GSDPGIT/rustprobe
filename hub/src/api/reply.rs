@@ -33,5 +33,5 @@ pub(crate) fn field<T: Serialize, E: Into<anyhow::Error>>(
     name: &'static str,
     result: Result<T, E>,
 ) -> Response {
-    result.map_or_else(fail, |value| Json(json!({ (name): value })).into_response())
+    result.map_or_else(fail, |value| Json(std::collections::BTreeMap::from([(name, value)])).into_response())
 }

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use serde::ser::SerializeMap;
 use serde_json::value::RawValue;
 
@@ -16,11 +16,11 @@ use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
         gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
-        with_visible_nodes, write_snapshot, FleetRows, NodeView, Presence, SNAPSHOT_TTL_MS,
+        with_visible_nodes, write_snapshot, NodeView, Presence, SNAPSHOT_TTL_MS,
     },
 };
 use crate::auth::current_session;
-use crate::db::{self, IncidentRow, SessionMeta};
+use crate::db::{self, SessionMeta};
 
 pub const SOCKET_BUFFER: usize = 4 * 1024;
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -347,60 +347,32 @@ pub(crate) struct DeltaSnapshot {
     admin: bool,
     inc_hash: u64,
     incidents_raw: Option<Box<RawValue>>,
-    snapshot_json: String,
+    snapshot_json: OnceLock<Utf8Bytes>,
     nodes: Vec<DeltaNodeEntry>,
 }
 
-fn compile_delta_snapshot(
-    views: FleetRows<'_>,
-    incidents: &[IncidentRow],
-    inc_hash: u64,
-    incidents_raw: Option<Box<RawValue>>,
-    now_ms: i64,
-    now_ts: i64,
-    admin: bool,
-) -> Arc<DeltaSnapshot> {
-    #[derive(Serialize)]
-    struct SnapshotEnvelope<'a> {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        admin: bool,
-        nodes: &'a [&'a RawValue],
-        incidents: &'a [IncidentRow],
-    }
-
-    // Encode each node once. The first snapshot and subsequent full upserts
-    // refer to exactly the same bytes. Never publish a partial fleet.
-    let Ok(entries) = views.iter().map(|view| DeltaNodeEntry::from_view(&view))
-        .collect::<serde_json::Result<Vec<_>>>() else {
-        return Arc::default();
-    };
-    let nodes: Vec<_> = entries.iter().map(|e| e.node_raw.as_ref()).collect();
-    let body = SnapshotEnvelope { kind: "snapshot", admin, nodes: &nodes, incidents };
-    let snapshot_json = serde_json::to_string(&body).unwrap_or_default();
-    let index = entries.iter().map(|e| (e.presence.id, e.hashes)).collect();
-    Arc::new(DeltaSnapshot {
-        hashes: Arc::new(index),
-        at_ms: now_ms,
-        ts: now_ts,
-        admin,
-        inc_hash,
-        incidents_raw,
-        snapshot_json,
-        nodes: entries,
-    })
-}
-
-fn hash_incidents(incidents: &[IncidentRow]) -> (u64, Option<Box<RawValue>>) {
-    let raw = serde_json::value::to_raw_value(incidents).ok();
-    let mut digest = Fnv64::default();
-    if let Some(json) = &raw {
-        let _ = digest.write_all(json.get().as_bytes());
-    }
-    (digest.0, raw)
-}
-
 impl DeltaSnapshot {
+    // Active subscribers only need changes. Share a full frame if a reader joins.
+    fn initial(&self, incidents: &RawValue) -> Utf8Bytes {
+        #[derive(Serialize)]
+        struct Initial<'a> {
+            r#type: &'static str,
+            admin: bool,
+            nodes: Vec<&'a RawValue>,
+            incidents: &'a RawValue,
+        }
+
+        self.snapshot_json.get_or_init(|| {
+            let body = Initial {
+                r#type: "snapshot",
+                admin: self.admin,
+                nodes: self.nodes.iter().map(|entry| entry.node_raw.as_ref()).collect(),
+                incidents,
+            };
+            serde_json::to_string(&body).unwrap_or_default().into()
+        }).clone()
+    }
+
     fn fresh(&self, now: i64) -> bool {
         (0..SNAPSHOT_TTL_MS).contains(&now.saturating_sub(self.at_ms))
     }
@@ -441,21 +413,38 @@ impl DeltaSlot<'_> {
         let admin = matches!(self, Self::Global(true));
         let ts = Utc::now().timestamp();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
-        let (hash, raw) = hash_incidents(&incidents);
+        let Ok(raw) = serde_json::value::to_raw_value(&incidents) else {
+            return Arc::default();
+        };
         let scope = match self {
             Self::Global(_) => None,
             Self::Scoped { meta, .. } => Some(*meta),
         };
-        let result = with_visible_nodes(app, admin, scope, |rows| {
-            compile_delta_snapshot(rows, &incidents, hash, raw, now, ts, admin)
+        let batch = with_visible_nodes(app, admin, scope, |rows| {
+            rows.iter().map(|view| DeltaNodeEntry::from_view(&view))
+                .collect::<serde_json::Result<Vec<_>>>()
         });
-        result.unwrap_or_default()
+        let Ok(Ok(nodes)) = batch else {
+            return Arc::default();
+        };
+        // Finish indexing outside the live state read lock.
+        let index = nodes.iter().map(|entry| (entry.presence.id, entry.hashes)).collect();
+        Arc::new(DeltaSnapshot {
+            hashes: Arc::new(index),
+            at_ms: now,
+            ts,
+            admin,
+            inc_hash: fingerprint(&raw),
+            incidents_raw: Some(raw),
+            snapshot_json: OnceLock::new(),
+            nodes,
+        })
     }
 
     // Check the generation under the same write lock used to publish.
     fn publish(&self, app: &App, generation: u64, snapshot: &Arc<DeltaSnapshot>) -> bool {
         let current = || app.views.generation() == generation;
-        let valid = !snapshot.snapshot_json.is_empty();
+        let valid = snapshot.incidents_raw.is_some();
         match self {
             Self::Global(full) => {
                 let mut cache = write_snapshot(app);
@@ -504,13 +493,13 @@ impl DeltaSlot<'_> {
     }
 }
 
-fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
-    if snap.snapshot_json.is_empty() {
-        return String::new();
-    }
+fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Bytes {
+    let Some(incidents) = snap.incidents_raw.as_deref() else {
+        return String::new().into();
+    };
     let changed = std::mem::replace(&mut state.incidents_hash, snap.inc_hash) != snap.inc_hash;
     let Some(previous) = state.previous.replace(snap.hashes.clone()) else {
-        return snap.snapshot_json.clone();
+        return snap.initial(incidents);
     };
 
     #[derive(Serialize)]
@@ -539,12 +528,13 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> String {
         ts: snap.ts,
         upserts,
         removed,
-        incidents: if changed { snap.incidents_raw.as_deref() } else { None },
+        incidents: changed.then_some(incidents),
     })
     .unwrap_or_default()
+    .into()
 }
 
-pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) -> String {
+pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) -> Utf8Bytes {
     let snap = DeltaSlot::Global(full).get(app);
     diff_delta_snapshot(&snap, state)
 }
@@ -579,7 +569,7 @@ impl StreamCursor {
         Some(if gzip {
             Message::Binary(gzip_bytes(text.as_bytes()).unwrap_or_default())
         } else {
-            Message::Text(text.into())
+            Message::Text(text)
         })
     }
 }
@@ -596,6 +586,16 @@ fn switching_audience_starts_a_fresh_filtered_snapshot() -> anyhow::Result<()> {
         };
         app.db.create_node(&node, group)?;
     }
+    let frame = DeltaSlot::Global(false).get(&app);
+    let mut reader = DeltaState::default();
+    let first = diff_delta_snapshot(&frame, &mut reader);
+    assert!(frame.snapshot_json.get().is_some());
+    let tick = DeltaSlot::Global(false).rebuild(&app, Utc::now().timestamp_millis());
+    let changes = diff_delta_snapshot(&tick, &mut reader);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(changes.as_str())?["type"], "delta");
+    assert!(tick.snapshot_json.get().is_none());
+    assert_eq!(first.as_str(), diff_delta_snapshot(&frame, &mut DeltaState::default()).as_str());
+
     let viewer = |group: &str| Audience::Scoped(SessionMeta {
         expires_at: i64::MAX,
         user_id: 1,
