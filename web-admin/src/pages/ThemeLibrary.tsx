@@ -20,7 +20,7 @@ const installNotes = [
 
 const listThemes = async () => (await api<{ themes: ThemeItem[] }>("/themes")).themes
 
-export function Themes() {
+export default function Themes() {
   const { rows: items, refresh: loadList, replace: setItems } = useCollection(listThemes)
   const [job, withJob] = usePendingAction("")
   const [removing, setRemoving] = useState<ThemeItem | null>(null)

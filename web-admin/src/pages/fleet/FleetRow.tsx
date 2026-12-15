@@ -177,11 +177,10 @@ export const fleetSymbols = (
     <defs>{Object.entries(symbols).map(([id, Icon]) => <Icon key={id} id={`fleet-${id}`} />)}</defs>
   </svg>
 )
-function glyph(id: keyof typeof symbols, className?: string) {
-  return <svg aria-hidden="true" className={className} width="24" height="24" viewBox="0 0 24 24">
+const glyph = (id: keyof typeof symbols, className?: string) =>
+  <svg aria-hidden="true" className={className} width="24" height="24" viewBox="0 0 24 24">
     <use href={`#fleet-${id}`} />
   </svg>
-}
 
 // A viewport jump can expose dozens of addresses. Keep a native copy
 // button until the first hint request, then let Radix handle dismissal.

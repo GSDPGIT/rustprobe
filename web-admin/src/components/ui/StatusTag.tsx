@@ -22,6 +22,5 @@ export const badgeProps = (variant: BadgeProps["variant"] = "default", className
   className: cn(baseStyle, variant && variantStyles[variant], className),
 })
 
-export function Badge({ className, variant, ...rest }: BadgeProps) {
-  return <span {...badgeProps(variant, className)} {...rest} />
-}
+export const Badge = ({ className, variant, ...rest }: BadgeProps) =>
+  <span {...badgeProps(variant, className)} {...rest} />

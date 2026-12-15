@@ -2,7 +2,7 @@ import { Flow } from "./layout"
 import type { ComponentProps, ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
-import { iconRules, cn } from "@/lib/mergeClasses"
+import { iconRules, zoomMotion, cn } from "@/lib/mergeClasses"
 
 const OVERLAY_CLS = [
   "fixed inset-0 z-50 bg-black/50",
@@ -14,8 +14,7 @@ const CONTENT_CLS = [
   "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] sm:max-w-lg",
   "max-h-[calc(100dvh-2rem)] overflow-y-auto translate-x-[-50%] translate-y-[-50%]",
   "gap-4 rounded-lg border bg-background p-6 shadow-lg duration-200 outline-none",
-  "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95",
-  "data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95",
+  ...zoomMotion,
 ]
 
 const CLOSE_BTN_CLS = [

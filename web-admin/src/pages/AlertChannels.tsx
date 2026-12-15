@@ -2,7 +2,7 @@ import { Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
 import { Badge, Button, Card, Input, Switch, SettingsPanel } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { Disclosure, SegmentField, AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { Disclosure, SegmentField, foldSection, Field, MultilineField, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
@@ -89,7 +89,7 @@ function NodeNotifyMatrix({ nodes, refresh }: ReturnType<typeof useStaticNodes>)
   )
 }
 
-export function Notify() {
+export default function Notify() {
   const { s, get, text, secret, set, save, toggle } = useSettings()
   const fleet = useStaticNodes()
   const allGroups = useMemo(() => groupsOf(fleet.nodes), [fleet.nodes])
@@ -213,11 +213,12 @@ export function Notify() {
             <Columns gap={3} className="pt-1">
               {MAIN_TOGGLES.map(switchField)}
             </Columns>
-            <AdvancedFold variant="inline" title="安全审计、域名看门狗与宿主机深采事件开关" summary="控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒">
-              <Columns gap={3}>
+            {foldSection({
+              variant: "inline", title: "安全审计、域名看门狗与宿主机深采事件开关",
+              summary: "控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒",
+            }, <Columns gap={3}>
                 {EXTRA_TOGGLES.map(switchField)}
-              </Columns>
-            </AdvancedFold>
+              </Columns>)}
             <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>
           </SettingsPanel>
 
@@ -241,7 +242,7 @@ export function Notify() {
                   placeholder="-1001234567890"
                 />
               </Columns>
-              <Field label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`}><textarea rows={3} className={TEXTAREA} value={get("notify_telegram_text")} onChange={(e) => set("notify_telegram_text", e.target.value)} /></Field>
+              <MultilineField label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`} rows={3} {...text("notify_telegram_text")} />
               <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />
               <Flow align="stretch">
                 <Button size="sm" onClick={() => save({ notify_telegram_chat: get("notify_telegram_chat"), notify_telegram_text: get("notify_telegram_text"), ...secretPatch("notify_telegram_token") })}>保存默认 Telegram</Button>
@@ -253,8 +254,8 @@ export function Notify() {
                 label="URL"
                 {...secret("notify_webhook_url", "https://…")}
               />
-              <Field label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`}><textarea rows={2} className={TEXTAREA} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} value={get("notify_webhook_headers")} onChange={(e) => set("notify_webhook_headers", e.target.value)} /></Field>
-              <Field label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`}><textarea rows={4} className={TEXTAREA} value={get("notify_webhook_body")} onChange={(e) => set("notify_webhook_body", e.target.value)} /></Field>
+              <MultilineField label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`} rows={2} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} {...text("notify_webhook_headers")} />
+              <MultilineField label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`} rows={4} {...text("notify_webhook_body")} />
               <PreviewBox tpl={get("notify_webhook_body")} site={get("site_name") || "RustProbe"} isJson />
               <Flow align="stretch">
                 <Button size="sm" onClick={() => save({ notify_webhook_body: get("notify_webhook_body"), ...secretPatch("notify_webhook_url", "notify_webhook_headers") })}>保存默认 Webhook</Button>

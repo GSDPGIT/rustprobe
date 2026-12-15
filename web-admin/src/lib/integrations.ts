@@ -44,16 +44,14 @@ function unwrapList<T>(raw: unknown, ...keys: string[]): T[] {
 export const listReader = <T>(path: string, ...keys: string[]) =>
   async () => unwrapList<T>(await api<unknown>(path), ...keys)
 
-function crudApi<T, C, U = C>(base: string, ...listKeys: string[]) {
-  return {
+const crudApi = <T, C, U = C>(base: string, ...listKeys: string[]) => ({
     list: listReader<T>(base, ...listKeys),
     create: (body: C) => api<T>(base, jsonInit("POST", body)),
     update: (id: number, body: U) => api<T | void>(`${base}/${id}`, jsonInit("PUT", body)),
     remove: async (id: number): Promise<void> => {
       await api(`${base}/${id}`, { method: "DELETE" })
     },
-  }
-}
+  })
 
 export const fetchLatencyMatrix = (hours = 24) => api<LatencyMatrixResponse>(`/latency-matrix?hours=${hours}`)
 

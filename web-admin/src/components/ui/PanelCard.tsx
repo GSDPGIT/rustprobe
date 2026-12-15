@@ -16,9 +16,8 @@ const variants = {
 
 type CardProps = ComponentProps<"div"> & { variant?: keyof typeof variants }
 
-export function Card({ variant = "default", className, ...rest }: CardProps) {
-  return <div data-slot="card" className={cn(CARD_BASE, variants[variant], className)} {...rest} />
-}
+export const Card = ({ variant = "default", className, ...rest }: CardProps) =>
+  <div data-slot="card" className={cn(CARD_BASE, variants[variant], className)} {...rest} />
 
 type SettingsProps = {
   title: string

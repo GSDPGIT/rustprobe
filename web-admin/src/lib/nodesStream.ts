@@ -132,9 +132,7 @@ function subscribe(cb: () => void) {
 
 export const refreshNodes = () => stream?.refresh()
 
-function useFrame<T extends object>(read: () => T) {
-  return { ...useSyncExternalStore(subscribe, read), refresh: refreshNodes }
-}
+const useFrame = <T extends object>(read: () => T) => ({ ...useSyncExternalStore(subscribe, read), refresh: refreshNodes })
 export const useNodes = () => useFrame(() => snapshot)
 export const useNodesStatus = () => useFrame(() => status)
 export const useStaticNodes = () => {

@@ -12,14 +12,14 @@ const loadSettings = () => import("@/pages/SitePreferences")
 const Update = lazy(() => loadSettings().then(m => ({ default: m.Update })))
 
 // The fleet is the landing route. Load editors and infrequent tools only on demand.
-const Data = lazy(() => import("@/pages/DataPortability").then(m => ({ default: m.Data })))
-const Guide = lazy(() => import("@/pages/Guide").then(m => ({ default: m.Guide })))
-const Notify = lazy(() => import("@/pages/AlertChannels").then(m => ({ default: m.Notify })))
-const Ping = lazy(() => import("@/pages/ProbeSchedule").then(m => ({ default: m.Ping })))
-const Security = lazy(() => import("@/pages/AccessPolicy").then(m => ({ default: m.Security })))
+const Data = lazy(() => import("@/pages/DataPortability"))
+const Guide = lazy(() => import("@/pages/Guide"))
+const Notify = lazy(() => import("@/pages/AlertChannels"))
+const Ping = lazy(() => import("@/pages/ProbeSchedule"))
+const Security = lazy(() => import("@/pages/AccessPolicy"))
 const SettingsTab = lazy(() => loadSettings().then(m => ({ default: m.SettingsTab })))
-const StatusPages = lazy(() => import("@/pages/StatusPages").then(m => ({ default: m.StatusPages })))
-const Themes = lazy(() => import("@/pages/ThemeLibrary").then(m => ({ default: m.Themes })))
+const StatusPages = lazy(() => import("@/pages/StatusPages"))
+const Themes = lazy(() => import("@/pages/ThemeLibrary"))
 
 type FrameProps = { path: string; go: (to: string) => void; role?: UserRole; site: string; refusal: string; totpEnabled: boolean; reloadMe: () => void }
 type Page = FrameProps & { role: UserRole; versions: Versions | null; reload: () => void }

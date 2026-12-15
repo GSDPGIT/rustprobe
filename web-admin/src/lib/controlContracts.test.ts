@@ -1,21 +1,7 @@
-/// <reference types="node" />
-import assert from "node:assert/strict"
+import { strictEqual as eq, deepStrictEqual as deq, ok } from "node:assert"
+import assert, { withFetch } from "./contractHarness.ts"
 import { readFileSync } from "node:fs"
-import {
-  api, ApiError, badIfaceName, batchNodes, behind, buildSanitizedThemePreset, buildScriptableWidget,
-  byName, changes, checkDomainWatch, checkNodeRbl, CHUNK, computeAdminNodeHealth, configFields,
-  configForm, configOverrides, configSections, configValues, createDdnsRule, createDomainWatch,
-  createPushCheck, createUser, currentIface, deleteDdnsRule, deleteDomainWatch, deletePushCheck,
-  deleteStatusSubscriber, deleteUser, exportGitops, fetchFxRates, fetchLatencyMatrix, fits, gbOf, getVapidPublicKey, GIB,
-  groupsOf, ifaceChoice, ifaceSpec, importGitops, inGroup, isDomesticOrHkNode, keepOrder,
-  LEGACY_SKIN_MAP, listDdnsRules, listDomainWatches, listPushChecks, listStatusSubscribers,
-  listUsers, login, loopbackOrigin, moveIdToRank, normalizeGroupsCsv, normalizePingSeries,
-  outdatedAgents, parseThemePresetImport, provisioningSite, provisionRefusal, pushCheckCurl,
-  pushCheckE2EScript, scriptableEndpoint, shortAddress, staticNodeKey, subscribeWebPush,
-  summarizeLatencyHealth, syncDdnsRule, testWebPush, trafficCorrection, triggerRemoteBackup,
-  updateDdnsRule, updateDomainWatch, updatePushCheck, updateUser, upload,
-  statusPages, incidents, saveIncident, saveStatusPage,
-} from "./controlClient.ts"
+import * as client from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
 import { assignment, withArrivals } from "./fleetHelpers.ts"
 import { editNode, prepareNode, switchMeter } from "./nodeDraft.ts"
@@ -24,9 +10,6 @@ import { encodeQr, qrSvgPath } from "./qr.ts"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection } from "./siteOptions.ts"
 import { fromBase64Url, toBase64Url } from "./webauthn.ts"
 
-const eq: typeof assert.equal = assert.equal
-const deq: typeof assert.deepEqual = assert.deepEqual
-const ok: typeof assert.ok = assert.ok
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
@@ -63,56 +46,59 @@ for (const [arr, id, rank, want] of [
   [[10, 20, 30], 99, 1, null],
   [[10, 20, 30], 20, Number.NaN, null],
   [[], 10, 1, null],
-] as const) deq(moveIdToRank([...arr], id, rank), want ? [...want] : null)
+] as const) deq(client.moveIdToRank([...arr], id, rank), want ? [...want] : null)
 
-deq(changes({ public: true, price: 5 }, { price: 20 }), { price: 20 })
-deq(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3" }), { month_tx: "3" })
-deq(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
+deq(client.changes({ public: true, price: 5 }, { price: 20 }), { price: 20 })
+deq(client.changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3" }), { month_tx: "3" })
+deq(client.changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
 
 // Provisioning site & loopback origin validation
-eq(provisioningSite("https://rustprobe.example.com:8443/"), "https://rustprobe.example.com:8443")
+eq(client.provisioningSite("https://rustprobe.example.com:8443/"), "https://rustprobe.example.com:8443")
 for (const badSite of [
   "http://rustprobe.example.com", "https://127.0.0.1", "https://[::1]", "https://2130706433",
   "https://0x7f000001", "https://localhost", "https://user@rustprobe.example.com", "https://rustprobe.example.com/path",
-]) eq(provisioningSite(badSite), "", badSite)
+]) eq(client.provisioningSite(badSite), "", badSite)
 
 for (const [origin, expected] of [
   ["http://127.0.0.1:9911", true], ["http://localhost:9911", true], ["http://[::1]:9911", true], ["https://127.0.0.1", true],
   ["https://rustprobe.example.com", false], ["http://127.0.0.1.example.com", false], ["ftp://127.0.0.1", false], ["nonsense", false],
-] as const) eq(loopbackOrigin(origin), expected, origin)
+] as const) eq(client.loopbackOrigin(origin), expected, origin)
 
+const securePanel = "https://rustprobe.example.com"
+const secureHub = "https://hub.example.com"
+const localPanel = "http://127.0.0.1:9911"
 for (const [origin, site, clue] of [
-  ["https://rustprobe.example.com", "", ""],
-  ["https://rustprobe.example.com", "https://hub.example.com", ""],
-  ["http://127.0.0.1:9911", "https://hub.example.com", ""],
-  ["http://127.0.0.1:9911", "", "加 --site"],
-  ["http://127.0.0.1:9911", "http://127.0.0.1:28080", "不是 https 域名"],
-  ["https://rustprobe.example.com", "https://198.51.100.1", "不是 https 域名"],
-  ["http://198.51.100.1:28080", "https://hub.example.com", "请通过 HTTPS 域名"],
+  [securePanel, "", ""],
+  [securePanel, secureHub, ""],
+  [localPanel, secureHub, ""],
+  [localPanel, "", "加 --site"],
+  [localPanel, "http://127.0.0.1:28080", "不是 https 域名"],
+  [securePanel, "https://198.51.100.1", "不是 https 域名"],
+  ["http://198.51.100.1:28080", secureHub, "请通过 HTTPS 域名"],
 ]) {
-  const msg = provisionRefusal(origin, site)
+  const msg = client.provisionRefusal(origin, site)
   ok(clue ? msg.includes(clue) : msg === "", `${origin} ${site}: ${msg}`)
 }
 
 // Version comparison & traffic/address formatting
 const sampleFleet = [{ agent_version: "1.1.0" }, { agent_version: "1.0.9" }, { agent_version: "" }, { agent_version: "1.1.1" }]
-deq(outdatedAgents(sampleFleet, "1.1.0"), [{ agent_version: "1.0.9" }])
-deq(outdatedAgents(sampleFleet, ""), [])
-deq(outdatedAgents([{ agent_version: "1.2" }], "1.2.0"), [])
-deq(outdatedAgents([{ agent_version: "1.2.0-dev" }], "1.2.0"), [{ agent_version: "1.2.0-dev" }])
-eq(behind("1.2.0", "1.10.0"), true)
-eq(behind("1.3.0", "1.2.0"), false)
-eq(behind("1.2.0", ""), false)
+deq(client.outdatedAgents(sampleFleet, "1.1.0"), [{ agent_version: "1.0.9" }])
+deq(client.outdatedAgents(sampleFleet, ""), [])
+deq(client.outdatedAgents([{ agent_version: "1.2" }], "1.2.0"), [])
+deq(client.outdatedAgents([{ agent_version: "1.2.0-dev" }], "1.2.0"), [{ agent_version: "1.2.0-dev" }])
+eq(client.behind("1.2.0", "1.10.0"), true)
+eq(client.behind("1.3.0", "1.2.0"), false)
+eq(client.behind("1.2.0", ""), false)
 
 const baseCounters = { total_rx: "1.5", total_tx: "2", month_rx: "0.25", month_tx: "1" }
-deq(trafficCorrection(baseCounters, { ...baseCounters, total_rx: "" }, GIB), {})
-deq(trafficCorrection(baseCounters, { ...baseCounters, total_rx: "   " }, GIB), {})
-deq(trafficCorrection(baseCounters, { ...baseCounters, total_rx: "0" }, GIB), { total_rx: 0 })
-deq(trafficCorrection(baseCounters, { ...baseCounters, total_tx: "3" }, GIB), { total_tx: 3 * GIB })
-deq(trafficCorrection(baseCounters, baseCounters, GIB), {})
-eq(gbOf(1000), 1e9)
-eq(gbOf(1024), GIB)
-deq(trafficCorrection(baseCounters, { ...baseCounters, total_tx: "3" }, gbOf(1000)), { total_tx: 3e9 })
+deq(client.trafficCorrection(baseCounters, { ...baseCounters, total_rx: "" }, client.GIB), {})
+deq(client.trafficCorrection(baseCounters, { ...baseCounters, total_rx: "   " }, client.GIB), {})
+deq(client.trafficCorrection(baseCounters, { ...baseCounters, total_rx: "0" }, client.GIB), { total_rx: 0 })
+deq(client.trafficCorrection(baseCounters, { ...baseCounters, total_tx: "3" }, client.GIB), { total_tx: 3 * client.GIB })
+deq(client.trafficCorrection(baseCounters, baseCounters, client.GIB), {})
+eq(client.gbOf(1000), 1e9)
+eq(client.gbOf(1024), client.GIB)
+deq(client.trafficCorrection(baseCounters, { ...baseCounters, total_tx: "3" }, client.gbOf(1000)), { total_tx: 3e9 })
 eq(bytes(1e12, undefined, 1000), "1.00 TB")
 eq(bytes(1e12), "931 GB")
 
@@ -122,7 +108,7 @@ for (const [ip, want] of [
   ["2a0e:1d80:ffff:ffff::1234", "2a0e:1d80…ffff::1234"],
   ["2001:db8:1054:84::a4", "2001:db8:1054:84::a4"],
   ["203.0.113.84", "203.0.113.84"],
-] as const) eq(shortAddress(ip), want)
+] as const) eq(client.shortAddress(ip), want)
 
 // Interface specs, groups, theme config schema & ordering
 for (const [choice, want] of [
@@ -130,26 +116,26 @@ for (const [choice, want] of [
   [{ only: "", skip: "vxlan100, nebula1" }, "-vxlan100,-nebula1"],
   [{ only: "enp1s0", skip: "enp5s0" }, "enp1s0,-enp5s0"],
   [{ only: "", skip: "" }, ""],
-] as const) eq(ifaceSpec(choice), want)
+] as const) eq(client.ifaceSpec(choice), want)
 
 for (const invalidIf of ["eth0 eth1", "eth*", "-eth0", "eth0;reboot", "eth0'"]) {
-  eq(ifaceSpec({ only: invalidIf, skip: "" }), null, invalidIf)
-  eq(ifaceSpec({ only: "", skip: invalidIf }), null, invalidIf)
+  eq(client.ifaceSpec({ only: invalidIf, skip: "" }), null, invalidIf)
+  eq(client.ifaceSpec({ only: "", skip: invalidIf }), null, invalidIf)
 }
-deq(badIfaceName({ only: "eth0", skip: "vxlan100, eth*" }), { list: "skip", name: "eth*" })
-eq(badIfaceName({ only: "eth0", skip: "vxlan100" }), undefined)
-deq(ifaceChoice("eth1,-vxlan100,pppoe-wan"), { only: "eth1,pppoe-wan", skip: "vxlan100" })
-eq(ifaceSpec(ifaceChoice("enp1s0,-enp5s0")), "enp1s0,-enp5s0")
-eq(currentIface({ metrics: null }), undefined)
-eq(currentIface({ metrics: {} as never }), "")
-eq(currentIface({ metrics: { iface: "eth1,-eth0" } as never }), "eth1,-eth0")
+deq(client.badIfaceName({ only: "eth0", skip: "vxlan100, eth*" }), { list: "skip", name: "eth*" })
+eq(client.badIfaceName({ only: "eth0", skip: "vxlan100" }), undefined)
+deq(client.ifaceChoice("eth1,-vxlan100,pppoe-wan"), { only: "eth1,pppoe-wan", skip: "vxlan100" })
+eq(client.ifaceSpec(client.ifaceChoice("enp1s0,-enp5s0")), "enp1s0,-enp5s0")
+eq(client.currentIface({ metrics: null }), undefined)
+eq(client.currentIface({ metrics: {} as never }), "")
+eq(client.currentIface({ metrics: { iface: "eth1,-eth0" } as never }), "eth1,-eth0")
 
 const groupRows = [{ group: "东京" }, { group: "" }, { group: "none" }, { group: "东京" }, {}]
-deq(groupsOf(groupRows), ["东京", "none"])
-eq(inGroup(groupRows, "all").length, 5)
-eq(inGroup(groupRows, "none").length, 2)
-deq(inGroup(groupRows, "=none"), [{ group: "none" }])
-eq(inGroup(groupRows, "=东京").length, 2)
+deq(client.groupsOf(groupRows), ["东京", "none"])
+eq(client.inGroup(groupRows, "all").length, 5)
+eq(client.inGroup(groupRows, "none").length, 2)
+deq(client.inGroup(groupRows, "=none"), [{ group: "none" }])
+eq(client.inGroup(groupRows, "=东京").length, 2)
 
 const rawEntries = [
   { type: "title", label: "外观" }, { key: "notice", type: "text", default: "" },
@@ -163,18 +149,18 @@ const rawEntries = [
   { key: "labelled", type: "select", default: "a", options: [{ value: "a", label: { zh: "甲" } }] },
   "not a field", { type: "title" }, { type: "title", label: "空" }, { type: "title", label: "末尾" },
 ]
-deq(configForm(rawEntries).map((f) => (f.type === "title" ? `# ${f.label}` : f.key)), ["# 外观", "notice", "layout", "refresh", "dark"])
-const parsedFields = configFields(rawEntries)
+deq(client.configForm(rawEntries).map((f) => (f.type === "title" ? `# ${f.label}` : f.key)), ["# 外观", "notice", "layout", "refresh", "dark"])
+const parsedFields = client.configFields(rawEntries)
 deq(parsedFields.map((f) => f.key), ["notice", "layout", "refresh", "dark"])
-deq(configFields({ notice: "x" }), [])
+deq(client.configFields({ notice: "x" }), [])
 const prevCfg = { layout: "cards", refresh: 10, legacy: 1 }
-const mergedVals = configValues(parsedFields, prevCfg)
+const mergedVals = client.configValues(parsedFields, prevCfg)
 deq(mergedVals, { notice: "", layout: "grid", refresh: 10, dark: false })
-eq(fits(parsedFields[2], 61), false)
-deq(configOverrides(parsedFields, prevCfg, { ...mergedVals, refresh: 5, dark: true }), { legacy: 1, dark: true })
-deq(configOverrides(parsedFields, {}, Object.fromEntries(parsedFields.map((f) => [f.key, f.default]))), {})
+eq(client.fits(parsedFields[2], 61), false)
+deq(client.configOverrides(parsedFields, prevCfg, { ...mergedVals, refresh: 5, dark: true }), { legacy: 1, dark: true })
+deq(client.configOverrides(parsedFields, {}, Object.fromEntries(parsedFields.map((f) => [f.key, f.default]))), {})
 deq(
-  configSections(configForm([{ key: "a", type: "string", default: "" }, { type: "title", label: "空" }, { type: "title", label: "外观" }, { key: "b", type: "boolean", default: true }]))
+  client.configSections(client.configForm([{ key: "a", type: "string", default: "" }, { type: "title", label: "空" }, { type: "title", label: "外观" }, { key: "b", type: "boolean", default: true }]))
     .map((s) => [s.label, s.fields.map((f) => f.key)]),
   [["通用", ["a"]], ["外观", ["b"]]],
 )
@@ -189,7 +175,7 @@ const sortCases: [Array<{ id: number; name: string; group?: string }>, string[] 
   [[{ id: 2, name: "备用机" }, { id: 1, name: "备用机" }], [1, 2], "id"],
 ]
 for (const [list, expected, field] of sortCases) {
-  for (const variant of [list, [...list].reverse()]) deq(byName(variant).map((x) => x[field]), expected)
+  for (const variant of [list, [...list].reverse()]) deq(client.byName(variant).map((x) => x[field]), expected)
 }
 
 for (const [held, hubIds, expected] of [
@@ -198,27 +184,27 @@ for (const [held, hubIds, expected] of [
   [[3, 4, 1, 2], [1, 2, 9, 8, 3, 4], [3, 4, 1, 2, 9, 8]],
   [[3, 1, 2], [2, 3], [3, 2]],
   [[], [2, 1], [2, 1]],
-] as const) deq(keepOrder([...held], hubIds.map((id) => ({ id }))).map((r) => r.id), [...expected])
+] as const) deq(client.keepOrder([...held], hubIds.map((id) => ({ id }))).map((r) => r.id), [...expected])
 
 // Chunked upload abort boundaries
-{
+await withFetch(async mock => {
   const seenSignals: (AbortSignal | null | undefined)[] = []
-  globalThis.fetch = async (_: RequestInfo | URL, init?: RequestInit) => { seenSignals.push(init?.signal); return jsonRes({}) }
+  mock(async (_, init) => { seenSignals.push(init?.signal); return jsonRes({}) })
   const ctrl = new AbortController()
-  await upload("/db/restore", new File([new Uint8Array(2 * CHUNK + 1)], "b.db"), undefined, ctrl.signal)
+  await client.upload("/db/restore", new File([new Uint8Array(2 * client.CHUNK + 1)], "b.db"), undefined, ctrl.signal)
   deq(seenSignals, [ctrl.signal, ctrl.signal, undefined])
   seenSignals.length = 0
-  await upload("/db/restore", new File([new Uint8Array(CHUNK)], "b.db"), undefined, ctrl.signal)
+  await client.upload("/db/restore", new File([new Uint8Array(client.CHUNK)], "b.db"), undefined, ctrl.signal)
   deq(seenSignals, [undefined])
-}
+})
 
 // Batch API & stream staticNodeKey
-{
+await withFetch(async mock => {
   const reqs: { url: string; method?: string; body: unknown }[] = []
-  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  mock(async (input, init) => {
     reqs.push({ url: String(input), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : null })
     return jsonRes({})
-  }
+  })
   const payloads = [
     { ids: [1, 2], action: "set_public" as const, public: false },
     { ids: [3], action: "set_group" as const, group: "亚太主力" },
@@ -227,7 +213,7 @@ for (const [held, hubIds, expected] of [
     { ids: [4], action: "delete" as const },
     { ids: [1, 5], action: "set_mute" as const, mute_until: 1800000000 },
   ]
-  for (const p of payloads) await batchNodes(p)
+  for (const p of payloads) await client.batchNodes(p)
   deq(reqs, payloads.map((body) => ({ url: "/api/nodes/batch", method: "POST", body })))
 
   const refNode = {
@@ -235,11 +221,11 @@ for (const [held, hubIds, expected] of [
     ip: "198.51.100.2", ipv4: "198.51.100.2", ipv6: "", ipv4_pin: "", ipv6_pin: "", notify: true,
     mute_until: 0, watch_targets: "systemd:nginx", probe_extra: 0,
   }
-  eq(staticNodeKey({ ...refNode }), staticNodeKey({ ...refNode }))
+  eq(client.staticNodeKey({ ...refNode }), client.staticNodeKey({ ...refNode }))
   for (const delta of [{ notify: false }, { online: false }, { group: "美西" }, { mute_until: 1800000000 }, { watch_targets: "systemd:nginx,port:443" }, { probe_extra: 3 }]) {
-    assert.notEqual(staticNodeKey(refNode), staticNodeKey({ ...refNode, ...delta }))
+    assert.notEqual(client.staticNodeKey(refNode), client.staticNodeKey({ ...refNode, ...delta }))
   }
-}
+})
 
 // Counter edits survive unit switches without rewriting untouched live counters.
 {
@@ -249,7 +235,7 @@ for (const [held, hubIds, expected] of [
     swap_total: 0, disk_total: 0, agent_version: "", country: "JP", price: 2, currency: "USD",
     billing_cycle: "yearly", expires_at: "2027-01-31", expires_in: 48, traffic_limit: 0,
     traffic_base: 1024, traffic_mode: "sum", traffic_reset_day: 1, month_start: "", month_used: 0,
-    total_rx: GIB, total_tx: GIB, month_rx: GIB, month_tx: GIB, watch_targets: ["a", "b"],
+    total_rx: client.GIB, total_tx: client.GIB, month_rx: client.GIB, month_tx: client.GIB, watch_targets: ["a", "b"],
   }
   const form = editNode(source)
   const next = switchMeter(source, {
@@ -346,11 +332,11 @@ for (const [k, l] of [["monthly", "月付"], ["yearly", "年付"], ["once", "买
   ok(live.breakdownText.includes("US$6.99") && live.breakdownText.includes("¥176.20") && live.breakdownText.includes("1台买断不计月费"))
   eq(live.rateHint, "实时汇率 1 USD ≈ ¥6.69")
 
-  for (const c of ["CN", "cn", " HK ", "MO"]) eq(isDomesticOrHkNode({ country: c }), true, c)
-  for (const c of ["US", "JP", "SG", "TW", "KR", ""]) eq(isDomesticOrHkNode({ country: c }), false, c)
-  eq(isDomesticOrHkNode({ country: "US", country_pin: "HK" }), true)
-  eq(isDomesticOrHkNode({ country: "CN", country_pin: "JP" }), false)
-  eq(isDomesticOrHkNode({ country: "CN", country_pin: "   " }), true)
+  for (const c of ["CN", "cn", " HK ", "MO"]) eq(client.isDomesticOrHkNode({ country: c }), true, c)
+  for (const c of ["US", "JP", "SG", "TW", "KR", ""]) eq(client.isDomesticOrHkNode({ country: c }), false, c)
+  eq(client.isDomesticOrHkNode({ country: "US", country_pin: "HK" }), true)
+  eq(client.isDomesticOrHkNode({ country: "CN", country_pin: "JP" }), false)
+  eq(client.isDomesticOrHkNode({ country: "CN", country_pin: "   " }), true)
 }
 
 // Alert threshold normalization
@@ -394,46 +380,46 @@ for (const [k, l] of [["monthly", "月付"], ["yearly", "年付"], ["once", "买
     { key: "probe_placeholder_title", type: "string", default: "OpenAI 响应" }, { key: "probe_placeholder_label", type: "string", default: "关闭" },
     { key: "notice", type: "text", default: "" }, { key: "custom_css", type: "text", default: "" },
   ]
-  const secs = configSections(configForm(schema))
+  const secs = client.configSections(client.configForm(schema))
   deq(secs.map((s) => s.label), ["视觉与布局", "外观与自定义"])
-  const flds = configFields(schema)
+  const flds = client.configFields(schema)
   eq(flds.length, 10)
-  deq(configValues(flds, { default_view: "matrix", target_currency: "USD", custom_css: ".card{}" }), {
+  deq(client.configValues(flds, { default_view: "matrix", target_currency: "USD", custom_css: ".card{}" }), {
     show_summary: true, default_view: "matrix", show_billing: true, target_currency: "USD", probe_strip_bars: 24,
     wallpaper_url: "", probe_placeholder_title: "OpenAI 响应", probe_placeholder_label: "关闭", notice: "", custom_css: ".card{}",
   })
 
   const realTheme = JSON.parse(readFileSync(new URL("../../../web-theme/theme.json", import.meta.url), "utf8")) as { config: unknown[] }
-  const realForm = configForm(realTheme.config)
+  const realForm = client.configForm(realTheme.config)
   eq(realForm.length, realTheme.config.length)
-  const realSecs = configSections(realForm)
+  const realSecs = client.configSections(realForm)
   deq(realSecs.map((s) => s.label), ["布局主题与配色", "探测微条与假卡片", "悬浮浮窗内容", "背景与自定义样式"])
-  const realFlds = configFields(realTheme.config)
+  const realFlds = client.configFields(realTheme.config)
   eq(realFlds.length, 33)
   for (const layout of ["s701", "s702", "s703", "s704", "s705"]) {
-    eq(configValues(realFlds, { layout }).layout, layout)
+    eq(client.configValues(realFlds, { layout }).layout, layout)
   }
   eq(realSecs.reduce((acc, s) => acc + s.fields.length, 0), 33)
 
-  for (const [legacy, exp] of Object.entries(LEGACY_SKIN_MAP)) {
-    const mig = configValues(realFlds, { skin: legacy })
+  for (const [legacy, exp] of Object.entries(client.LEGACY_SKIN_MAP)) {
+    const mig = client.configValues(realFlds, { skin: legacy })
     eq(mig.layout, "s317"); eq(mig.palette, exp.palette)
   }
-  const explicit = configValues(realFlds, { skin: "cyber", layout: "s516" })
+  const explicit = client.configValues(realFlds, { skin: "cyber", layout: "s516" })
   eq(explicit.layout, "s516"); eq(explicit.palette, "p1")
   const defs = Object.fromEntries(realFlds.map((f) => [f.key, f.default]))
-  deq(configOverrides(realFlds, { skin: "cyber" }, defs), {})
-  deq(configOverrides(realFlds, { skin: "cyber" }, { ...defs, palette: "p2" }), { palette: "p2" })
+  deq(client.configOverrides(realFlds, { skin: "cyber" }, defs), {})
+  deq(client.configOverrides(realFlds, { skin: "cyber" }, { ...defs, palette: "p2" }), { palette: "p2" })
 }
 
 await import("./agentCommands.test.ts")
 await import("./ed25519.test.ts")
 
 // HTTP 428 TOTP challenge, Base64URL & QR encoding
-{
-  globalThis.fetch = async () => jsonRes({ totp_required: true, error: "请输入两步验证动态口令" }, 428)
-  await assert.rejects(() => api("/auth/login", { method: "POST", body: JSON.stringify({ password: "secret" }) }), (e: unknown) => {
-    ok(e instanceof ApiError && e.status === 428 && e.message === "请输入两步验证动态口令" && e.data?.totp_required === true)
+await withFetch(async mock => {
+  mock(async () => jsonRes({ totp_required: true, error: "请输入两步验证动态口令" }, 428))
+  await assert.rejects(() => client.api("/auth/login", { method: "POST", body: JSON.stringify({ password: "secret" }) }), (e: unknown) => {
+    ok(e instanceof client.ApiError && e.status === 428 && e.message === "请输入两步验证动态口令" && e.data?.totp_required === true)
     return true
   })
   for (const buf of [new Uint8Array([251, 255, 254, 62, 63, 0, 1]), new Uint8Array([1, 2]), new Uint8Array([9, 8, 7]), new Uint8Array(32).map((_, i) => (i * 37) & 0xff)]) {
@@ -449,24 +435,24 @@ await import("./ed25519.test.ts")
   ok(otpQr.length >= 33 && (otpQr.length - 17) % 4 === 0)
   const svg = qrSvgPath(otpQr, 2)
   eq(svg.size, otpQr.length + 4); ok(svg.d.startsWith("M"))
-}
+})
 
 // RBAC, push checks, DDNS, GitOps, WebPush, health scoring & theme presets
-{
-  eq(normalizeGroupsCsv([" 香港 ", "东京", "香港", ""]), "香港,东京")
-  eq(normalizeGroupsCsv(" 亚太 , 美西 , 亚太 "), "亚太,美西")
-  eq(pushCheckCurl("https://probe.example.com/", { token: "abc123" }), 'curl -fsS "https://probe.example.com/api/push/abc123?status=ok"')
-  eq(pushCheckCurl("https://probe.example.com", { push_url: "/api/push/tok99?status=ok" }), 'curl -fsS "https://probe.example.com/api/push/tok99?status=ok"')
-  eq(scriptableEndpoint("https://probe.example.com/"), "https://probe.example.com/api/v1/scriptable.js")
+await withFetch(async mock => {
+  eq(client.normalizeGroupsCsv([" 香港 ", "东京", "香港", ""]), "香港,东京")
+  eq(client.normalizeGroupsCsv(" 亚太 , 美西 , 亚太 "), "亚太,美西")
+  eq(client.pushCheckCurl("https://probe.example.com/", { token: "abc123" }), 'curl -fsS "https://probe.example.com/api/push/abc123?status=ok"')
+  eq(client.pushCheckCurl("https://probe.example.com", { push_url: "/api/push/tok99?status=ok" }), 'curl -fsS "https://probe.example.com/api/push/tok99?status=ok"')
+  eq(client.scriptableEndpoint("https://probe.example.com/"), "https://probe.example.com/api/v1/scriptable.js")
 
-  const widget = buildScriptableWidget("https://probe.example.com/", "rustprobe_secret", "My Fleet")
+  const widget = client.buildScriptableWidget("https://probe.example.com/", "rustprobe_secret", "My Fleet")
   for (const frag of ['const HUB_URL = "https://probe.example.com";', 'const API_KEY = "rustprobe_secret";', 'const SITE_TITLE = "My Fleet";', "/api/v1/widget", "data.summary?.online", "data.summary?.total", "data.site_name || SITE_TITLE", "typeof n.metrics.cpu === 'number'"]) {
     ok(widget.includes(frag))
   }
   ok(!widget.includes("v5.0"))
 
   deq(
-    normalizePingSeries({
+    client.normalizePingSeries({
       ping: [{ ts: 200, task_id: 2, latency: 42.5, loss: 0 }, { ts: 100, task_id: 1, latency: 18.2, loss: 0 }, { ts: 200, task_id: 1, latency: null, loss: 100 }, { ts: 100, task_id: 2, latency: 40.0, loss: 0 }, { ts: 150, task_id: 9, latency: 12.0 }],
       probes: { "1": "上海电信", "2": "北京联通" },
     }),
@@ -476,11 +462,11 @@ await import("./ed25519.test.ts")
       { id: 9, task_id: 9, name: "探测 9", points: [{ ts: 150, latency: 12.0, loss: undefined }] },
     ],
   )
-  deq(normalizePingSeries({ pings: [{ id: 3, name: "Fallback", points: [{ ts: 10, latency: 5 }] }] }), [{ id: 3, name: "Fallback", points: [{ ts: 10, latency: 5 }] }])
-  deq(normalizePingSeries({ ping: [] }), [])
+  deq(client.normalizePingSeries({ pings: [{ id: 3, name: "Fallback", points: [{ ts: 10, latency: 5 }] }] }), [{ id: 3, name: "Fallback", points: [{ ts: 10, latency: 5 }] }])
+  deq(client.normalizePingSeries({ ping: [] }), [])
 
   const calls: { url: string; method: string; body: unknown }[] = []
-  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  mock(async (input, init) => {
     const url = String(input)
     const method = init?.method ?? "GET"
     calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null })
@@ -497,56 +483,56 @@ await import("./ed25519.test.ts")
     if (url === "/api/webpush/vapid-public-key") return jsonRes({ public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFg" })
     if (url === "/api/db/backup-remote") return jsonRes({ ok: true, bytes: 4096, target: "s3" })
     return jsonRes({ ok: true, id: 1 })
-  }
+  })
 
-  await login("owner-pass")
-  await login("sub-pass", "ops-asia", "123456")
+  await client.login("owner-pass")
+  await client.login("sub-pass", "ops-asia", "123456")
   deq(calls[0], { url: "/api/auth/login", method: "POST", body: { password: "owner-pass" } })
   deq(calls[1], { url: "/api/auth/login", method: "POST", body: { password: "sub-pass", username: "ops-asia", totp_code: "123456" } })
 
-  eq((await listUsers())[0].role, "operator")
-  await createUser({ username: "viewer1", password: "password123", role: "viewer", allowed_groups: "亚太,欧美" })
-  await updateUser(2, { role: "admin", allowed_groups: "" })
-  await deleteUser(2)
+  eq((await client.listUsers())[0].role, "operator")
+  await client.createUser({ username: "viewer1", password: "password123", role: "viewer", allowed_groups: "亚太,欧美" })
+  await client.updateUser(2, { role: "admin", allowed_groups: "" })
+  await client.deleteUser(2)
 
-  eq((await listDomainWatches())[0].domain, "example.com")
-  await createDomainWatch({ name: "主站", domain: "example.com", port: 443, expect_dns: "203.0.113.1", interval_secs: 3600, alert_days: 14 })
-  await updateDomainWatch(10, { name: "主站", domain: "example.com", port: 443, expect_dns: "", interval_secs: 1800, alert_days: 7 })
-  await checkDomainWatch(10)
-  await deleteDomainWatch(10)
+  eq((await client.listDomainWatches())[0].domain, "example.com")
+  await client.createDomainWatch({ name: "主站", domain: "example.com", port: 443, expect_dns: "203.0.113.1", interval_secs: 3600, alert_days: 14 })
+  await client.updateDomainWatch(10, { name: "主站", domain: "example.com", port: 443, expect_dns: "", interval_secs: 1800, alert_days: 7 })
+  await client.checkDomainWatch(10)
+  await client.deleteDomainWatch(10)
 
-  eq((await listPushChecks())[0].name, "Cron")
-  await createPushCheck({ name: "Backup", interval_secs: 3600, grace_secs: 120, public: true, node_id: 5, chain: "家中 Debian → 品川 HTTPS → WireGuard → 落地服务", alert_after: 3 })
+  eq((await client.listPushChecks())[0].name, "Cron")
+  await client.createPushCheck({ name: "Backup", interval_secs: 3600, grace_secs: 120, public: true, node_id: 5, chain: "家中 Debian → 品川 HTTPS → WireGuard → 落地服务", alert_after: 3 })
   const pmUpdate = { name: "Backup-v2", interval_secs: 60, grace_secs: 30, public: true, node_id: null, chain: "OVH → PROWEE → ATT5 → OpenAI API", alert_after: 5 }
-  await updatePushCheck(7, pmUpdate)
-  await deletePushCheck(7)
+  await client.updatePushCheck(7, pmUpdate)
+  await client.deletePushCheck(7)
   deq(calls.find((c) => c.url === "/api/push-checks/7" && c.method === "PUT")?.body, pmUpdate)
 
-  const e2eDef = pushCheckE2EScript("https://probe.example.com/", "tok_e2e_1")
+  const e2eDef = client.pushCheckE2EScript("https://probe.example.com/", "tok_e2e_1")
   for (const s of ["PUSH_URL='https://probe.example.com/api/push/tok_e2e_1'", "TARGET='https://www.google.com/generate_204'", "LC_ALL=C", "time_total", "?status=ok&ping=${MS}", "?status=fail&ping=${MS:-0}&msg=${MSG}"]) ok(e2eDef.includes(s))
-  const e2eAlt = pushCheckE2EScript("https://probe.example.com", "/api/push/tok_e2e_2?status=ok", "https://api.openai.com/v1/models")
+  const e2eAlt = client.pushCheckE2EScript("https://probe.example.com", "/api/push/tok_e2e_2?status=ok", "https://api.openai.com/v1/models")
   ok(e2eAlt.includes("PUSH_URL='https://probe.example.com/api/push/tok_e2e_2'") && e2eAlt.includes("TARGET='https://api.openai.com/v1/models'"))
 
-  const n5Rules = await listDdnsRules(5)
+  const n5Rules = await client.listDdnsRules(5)
   eq(n5Rules.length, 1); eq(n5Rules[0].record_name, "hk.example.com")
-  await createDdnsRule({ node_id: 5, provider: "cloudflare", zone_id: "z1", record_name: "hk.example.com", token: "sec", ip_mode: "ipv4", enabled: true })
-  await updateDdnsRule(1, { ip_mode: "both", enabled: false }); await syncDdnsRule(1); await deleteDdnsRule(1)
+  await client.createDdnsRule({ node_id: 5, provider: "cloudflare", zone_id: "z1", record_name: "hk.example.com", token: "sec", ip_mode: "ipv4", enabled: true })
+  await client.updateDdnsRule(1, { ip_mode: "both", enabled: false }); await client.syncDdnsRule(1); await client.deleteDdnsRule(1)
 
-  deq((await checkNodeRbl(5)).rbl_hits, ["zen.spamhaus.org"])
-  eq((await listStatusSubscribers())[0].page_slug, "vip"); await deleteStatusSubscriber(3)
+  deq((await client.checkNodeRbl(5)).rbl_hits, ["zen.spamhaus.org"])
+  eq((await client.listStatusSubscribers())[0].page_slug, "vip"); await client.deleteStatusSubscriber(3)
 
-  const yml = await exportGitops("yaml")
-  ok(yml.startsWith("ping_tasks:")); eq((await importGitops("yaml", yml)).applied?.ping_tasks, 1)
+  const yml = await client.exportGitops("yaml")
+  ok(yml.startsWith("ping_tasks:")); eq((await client.importGitops("yaml", yml)).applied?.ping_tasks, 1)
 
-  ok((await getVapidPublicKey()).public_key.startsWith("BEl62"))
-  await subscribeWebPush({ endpoint: "https://fcm.googleapis.com/fcm/send/1", keys: { p256dh: "k1", auth: "a1" } })
-  await testWebPush()
-  deq(await triggerRemoteBackup(), { ok: true, bytes: 4096, target: "s3" })
+  ok((await client.getVapidPublicKey()).public_key.startsWith("BEl62"))
+  await client.subscribeWebPush({ endpoint: "https://fcm.googleapis.com/fcm/send/1", keys: { p256dh: "k1", auth: "a1" } })
+  await client.testWebPush()
+  deq(await client.triggerRemoteBackup(), { ok: true, bytes: 4096, target: "s3" })
 
-  globalThis.fetch = async () => jsonRes({ base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" })
-  deq(await fetchFxRates(), { base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" })
-  globalThis.fetch = async () => new Response("error", { status: 503 })
-  eq(await fetchFxRates(), null)
+  mock(async () => jsonRes({ base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" }))
+  deq(await client.fetchFxRates(), { base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" })
+  mock(async () => new Response("error", { status: 503 }))
+  eq(await client.fetchFxRates(), null)
 
   const mat = {
     hours: 24,
@@ -557,12 +543,12 @@ await import("./ed25519.test.ts")
     ],
   }
   const matrixUrls: string[] = []
-  globalThis.fetch = async (input: RequestInfo | URL) => {
+  mock(async (input: RequestInfo | URL) => {
     matrixUrls.push(String(input))
     return jsonRes(mat)
-  }
-  deq(await fetchLatencyMatrix(), mat)
-  await fetchLatencyMatrix(6)
+  })
+  deq(await client.fetchLatencyMatrix(), mat)
+  await client.fetchLatencyMatrix(6)
   deq(matrixUrls, ["/api/latency-matrix?hours=24", "/api/latency-matrix?hours=6"])
 
   const writes: { url: string; method: string; body: Record<string, unknown> }[] = []
@@ -571,14 +557,14 @@ await import("./ed25519.test.ts")
     writes.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body)) })
     return new Response(null, { status: 204 })
   }
-  globalThis.fetch = captureStatusWrite
-  const page = (await statusPages.list())[0]
+  mock(captureStatusWrite)
+  const page = (await client.statusPages.list())[0]
   const fields = {
     slug: "vip", title: "Renamed", subtitle: "", logo_url: "", custom_domain: "",
     show_hardware: false, show_matrix: true, node_ids: [5, 9],
   }
-  await saveStatusPage(page, fields)
-  await saveStatusPage({}, { ...fields, node_ids: [] })
+  await client.saveStatusPage(page, fields)
+  await client.saveStatusPage({}, { ...fields, node_ids: [] })
   deq(writes[0], {
     url: "/api/admin/status-pages/7", method: "PUT",
     body: { ...fields, groups: "one,two", nodes: [5, 9] },
@@ -589,43 +575,43 @@ await import("./ed25519.test.ts")
     id: 42, page_slug: "vip", severity: "warning", status: "investigating",
     node_ids: [5], title: "Incident", body: "Observing", created_at: 12,
   } as const
-  globalThis.fetch = async () => jsonRes({ incidents: [incident] })
-  const event = (await incidents.list())[0]
-  globalThis.fetch = captureStatusWrite
-  await saveIncident(event, { ...event, status: "resolved" })
+  mock(async () => jsonRes({ incidents: [incident] }))
+  const event = (await client.incidents.list())[0]
+  mock(captureStatusWrite)
+  await client.saveIncident(event, { ...event, status: "resolved" })
   eq(writes[2].url, "/api/admin/incidents/42")
   eq(writes[2].body.status, "resolved")
   deq(writes[2].body.node_ids, [5])
   ok(!("created_at" in writes[2].body))
 
-  eq(computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
-  ok(computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)
-  const hSum = summarizeLatencyHealth([{ id: 10, name: "HK-Good" } as never, { id: 20, name: "US-Degraded" } as never], mat)
+  eq(client.computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
+  ok(client.computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)
+  const hSum = client.summarizeLatencyHealth([{ id: 10, name: "HK-Good" } as never, { id: 20, name: "US-Degraded" } as never], mat)
   eq(hSum.lowestScore[0].node.id, 20); eq(hSum.topJitter[0].node.id, 20); eq(hSum.topLoss[0].node.id, 20)
 
-  const pFields = configFields([
+  const pFields = client.configFields([
     { key: "layout", type: "select", default: "s317", options: [{ value: "s317" }, { value: "s309" }] },
     { key: "wallpaper_url", type: "string", default: "" },
     { key: "wallpaper_blur", type: "number", default: 16, min: 0, max: 40 },
     { key: "custom_css", type: "text", default: "" },
     { key: "show_billing", type: "boolean", default: true },
   ])
-  const preset = buildSanitizedThemePreset("default", pFields, { layout: "s309", wallpaper_url: "https://cdn.example.com/bg.webp", wallpaper_blur: 12, custom_css: ".surface { border-radius: 14px; }", show_billing: false, api_token: "must-not-export" })
+  const preset = client.buildSanitizedThemePreset("default", pFields, { layout: "s309", wallpaper_url: "https://cdn.example.com/bg.webp", wallpaper_blur: 12, custom_css: ".surface { border-radius: 14px; }", show_billing: false, api_token: "must-not-export" })
   const cfgObj = preset.theme_config as Record<string, unknown>
   eq(cfgObj.api_token, undefined); eq(cfgObj.layout, "s309")
 
-  const baseVals = configValues(pFields, {})
-  const okImp = parseThemePresetImport(JSON.stringify({ ...preset, theme_config: { ...cfgObj, secret: "drop" } }), pFields, baseVals)
+  const baseVals = client.configValues(pFields, {})
+  const okImp = client.parseThemePresetImport(JSON.stringify({ ...preset, theme_config: { ...cfgObj, secret: "drop" } }), pFields, baseVals)
   ok(okImp.ok && okImp.values.layout === "s309" && okImp.values.show_billing === false)
   if (okImp.ok) deq(okImp.ignoredKeys, ["secret"])
 
   for (const bad of [{ wallpaper_url: "javascript:alert(1)" }, { wallpaper_url: "https://good.example@evil.example/bg.jpg" }, { custom_css: "</style><script>alert(1)</script>" }, { custom_css: "@import url('https://evil.example/x.css');" }]) {
-    eq(parseThemePresetImport(JSON.stringify(bad), pFields, baseVals).ok, false)
+    eq(client.parseThemePresetImport(JSON.stringify(bad), pFields, baseVals).ok, false)
   }
-  eq((buildSanitizedThemePreset("default", pFields, { wallpaper_blur: "   " }).theme_config as Record<string, unknown>).wallpaper_blur, 16)
-  const sparse = parseThemePresetImport(JSON.stringify({ theme_config: { layout: "s309" } }), pFields, { ...baseVals, show_billing: false })
+  eq((client.buildSanitizedThemePreset("default", pFields, { wallpaper_blur: "   " }).theme_config as Record<string, unknown>).wallpaper_blur, 16)
+  const sparse = client.parseThemePresetImport(JSON.stringify({ theme_config: { layout: "s309" } }), pFields, { ...baseVals, show_billing: false })
   ok(sparse.ok && sparse.fullReset === true && sparse.values.show_billing === true)
-}
+})
 
 await import("./path-probes.test.ts")
 await import("./rollout.test.ts")

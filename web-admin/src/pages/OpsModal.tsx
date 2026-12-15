@@ -6,7 +6,7 @@ import { Badge, Button, Input } from "@/components/ui"
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
-import { ChoiceField, LiteralField, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, MultilineField, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
@@ -281,9 +281,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
             )
           })}
         </SettingsList>
-        <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
-          <textarea rows={5} className={TEXTAREA} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onChange={(e) => setBatchText(e.target.value)} />
-        </Field>
+        <MultilineField label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。" rows={5} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onValue={setBatchText} />
       </Stack>
       <DialogFooter className="border-t pt-3">
         <Button type="button" variant="ghost" disabled={executing} onClick={onClose}>关闭</Button>

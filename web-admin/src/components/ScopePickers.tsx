@@ -251,11 +251,10 @@ export function ProbePicker({ tasks, ...selection }: Selection<PingTask> & { tas
 
 const visualLen = (s: string) => [...s].reduce((sum, ch) => sum + (ch > "\u2e7f" ? 1 : 0.55), 0)
 
-export function nameText(name: string) {
-  return name.replace(/ (?=[·|/｜—–-] )/g, "\u00a0").split(/( )/).map((chunk, i) => {
+export const nameText = (name: string) =>
+  name.replace(/ (?=[·|/｜—–-] )/g, "\u00a0").split(/( )/).map((chunk, i) => {
     if (chunk.length <= 8 && !/[.-]/.test(chunk)) return chunk
     const parts = chunk.split(".").flatMap((seg, j) => (j ? [".", <wbr key={j} />, seg] : [seg]))
     if (visualLen(chunk) > 8) return <span key={i} className="wrap-anywhere [word-break:normal]">{parts}</span>
     return chunk.includes("-") ? <span key={i} className="whitespace-nowrap">{chunk}</span> : parts
   })
-}

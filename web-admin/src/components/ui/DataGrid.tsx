@@ -41,9 +41,8 @@ export const cellProps = (className?: string, checkbox = false) => ({
   className: cn("p-2 align-middle whitespace-nowrap", checkbox && CELL_CHECKBOX_CLS, className),
 })
 
-export function TableCell({ className, ...rest }: ComponentProps<"td">) {
-  return <td {...cellProps(className, true)} {...rest} />
-}
+export const TableCell = ({ className, ...rest }: ComponentProps<"td">) =>
+  <td {...cellProps(className, true)} {...rest} />
 
 // One descriptor determines header order, cell styling and the empty span.
 // Cell classes are resolved once, not for every node on every refresh.

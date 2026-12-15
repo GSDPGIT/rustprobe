@@ -3,7 +3,7 @@ import { Badge, Button, Card } from "@/components/ui"
 import { showFailure } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { Upload } from "lucide-react"
-import { useFileChoice, AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
+import { useFileChoice, foldSection, Field, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
 import { browserClock, hubZoneName, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
@@ -139,9 +139,10 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
       </Card>
       <OpsPubkeyCard pubkey={str("ops_pubkey")} onChangePubkey={(v) => set("ops_pubkey", v)} onSavePubkey={(hex) => save({ ops_pubkey: hex }, hex ? "零信任运维公钥已保存" : "已清除零信任运维公钥")} />
       <ReadonlyApiKeysCard site={siteBase} onKeyIssued={setIssuedKey} />
-      <AdvancedFold title="公网 IP 黑名单自动巡检 (RBL)" summary="由 Hub 低频自动校验各公开节点 IPv4 是否被主流反垃圾邮件与反欺诈黑名单收录" badge={<Badge variant={s.rbl_enable === "on" ? "secondary" : "outline"} className="font-normal">{s.rbl_enable === "on" ? "已开启" : "未开启"}</Badge>}>
-        <SwitchRow label="启用全站节点 IP 定期 RBL 信誉巡检 (rbl_enable)" hint="开启后定期对公网节点执行 DNSBL 查询，命中黑名单时在节点详情展示并触发 RBL 告警通知" checked={s.rbl_enable === "on"} onChange={(v) => { const flag = v ? "on" : "off"; set("rbl_enable", flag); void save({ rbl_enable: flag }, v ? "已开启全局 RBL 自动巡检" : "已关闭全局 RBL 自动巡检") }} />
-      </AdvancedFold>
+      {foldSection({
+        title: "公网 IP 黑名单自动巡检 (RBL)", summary: "由 Hub 低频自动校验各公开节点 IPv4 是否被主流反垃圾邮件与反欺诈黑名单收录",
+        badge: <Badge variant={s.rbl_enable === "on" ? "secondary" : "outline"} className="font-normal">{s.rbl_enable === "on" ? "已开启" : "未开启"}</Badge>,
+      }, <SwitchRow label="启用全站节点 IP 定期 RBL 信誉巡检 (rbl_enable)" hint="开启后定期对公网节点执行 DNSBL 查询，命中黑名单时在节点详情展示并触发 RBL 告警通知" checked={s.rbl_enable === "on"} onChange={(v) => { const flag = v ? "on" : "off"; set("rbl_enable", flag); void save({ rbl_enable: flag }, v ? "已开启全局 RBL 自动巡检" : "已关闭全局 RBL 自动巡检") }} />)}
       <ScriptableWidgetFold key={issuedKey || "default"} site={siteBase} initialKey={issuedKey} />
     </Stack>
   )

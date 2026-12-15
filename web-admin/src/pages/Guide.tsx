@@ -51,7 +51,7 @@ function CalloutBlock({ tone, title, text }: { tone: "tip" | "warning" | "info";
   )
 }
 
-export function Guide({ site, role, go }: { site: string; role: UserRole; go: (to: string) => void }) {
+export default function Guide({ site, role, go }: { site: string; role: UserRole; go: (to: string) => void }) {
   const isAdmin = role === "admin"
   const [query, setQuery] = useState(""), [activeId, setActiveId] = useState<string>(hashSectionId)
   useEffect(() => onWindow("hashchange", () => setActiveId(hashSectionId())), [])

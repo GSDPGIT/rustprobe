@@ -15,7 +15,7 @@ const RedirectUriLine = ({ lead, url, toastText }: { lead: string; url: string; 
   </p>
 )
 
-export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEnabled: boolean; reloadMe: () => void }) {
+export default function Security({ site, totpEnabled, reloadMe }: { site: string; totpEnabled: boolean; reloadMe: () => void }) {
   const { s, get, text, secret, save } = useSettings()
   const sessions = useSessions()
   const [pwd, setPwd] = useState("")

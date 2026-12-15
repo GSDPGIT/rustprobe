@@ -265,14 +265,13 @@ const staticColumns = [
   "mute_until", "watch_targets", "probe_extra",
 ] as const
 
-export function staticNodeKey(node: Pick<Node, (typeof staticColumns)[number]>): string {
-  return staticColumns.map((field) => {
+export const staticNodeKey = (node: Pick<Node, (typeof staticColumns)[number]>): string =>
+  staticColumns.map((field) => {
     if (field === "public" || field === "online") return Number(node[field])
     if (field === "notify") return Number(Boolean(node.notify))
     if (field === "mute_until" || field === "probe_extra") return node[field] ?? 0
     return node[field]
   }).join("\u001f")
-}
 
 export function normalizePingSeries(
   res: Pick<NodeMetricsResponse, "ping" | "probes" | "pings">,

@@ -1,5 +1,4 @@
-/// <reference types="node" />
-import assert from "node:assert/strict"
+import assert from "./contractHarness.ts"
 import { generateKeyPairSync, sign } from "node:crypto"
 import { normalizePubkeyHex, type OpsPayload, verifyOpsEnvelope } from "./ed25519.ts"
 

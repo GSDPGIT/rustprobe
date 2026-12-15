@@ -15,9 +15,8 @@ export function fromBase64Url(b64url: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
-export function passkeySupported(): boolean {
-  return typeof window !== "undefined" && typeof window.PublicKeyCredential !== "undefined" && !!navigator.credentials
-}
+export const passkeySupported = (): boolean =>
+  typeof window !== "undefined" && typeof window.PublicKeyCredential !== "undefined" && !!navigator.credentials
 
 export function defaultPasskeyName(): string {
   if (typeof navigator === "undefined") return "通行密钥"
@@ -36,34 +35,45 @@ type PasskeyLoginStart = {
   allow_credentials?: string[]
 }
 
-export async function loginWithPasskey(): Promise<void> {
-  if (!passkeySupported()) throw new Error("当前浏览器或非 HTTPS 环境不支持 WebAuthn Passkey")
-  const start = await api<PasskeyLoginStart>("/auth/passkey/login/start", { method: "POST", body: "{}" })
-  const allowCredentials = (start.allow_credentials ?? []).map((id) => ({
-    type: "public-key" as const,
-    id: fromBase64Url(id),
-  }))
+const descriptors = (ids: string[]) =>
+  ids.map(id => ({ type: "public-key" as const, id: fromBase64Url(id) }))
 
+function begin<T>(operation: "login" | "register") {
+  if (!passkeySupported()) throw new Error("当前浏览器或非 HTTPS 环境不支持 WebAuthn Passkey")
+  return api<T>(`/auth/passkey/${operation}/start`, { method: "POST", body: "{}" })
+}
+
+async function promptDevice(mode: "login" | "register", request: () => Promise<Credential | null>) {
+  const register = mode === "register"
   let cred: Credential | null
   try {
-    cred = await navigator.credentials.get({
-      publicKey: {
-        challenge: fromBase64Url(start.challenge),
-        rpId: start.rp_id,
-        ...(allowCredentials.length ? { allowCredentials } : {}),
-        userVerification: "required",
-        timeout: 60_000,
-      },
-    })
-  } catch (e) {
-    if ((e as DOMException)?.name === "NotAllowedError") {
-      throw new Error("已取消 Passkey 验证或未找到匹配的通行密钥")
+    cred = await request()
+  } catch (error) {
+    const kind = (error as DOMException)?.name
+    if (register && kind === "InvalidStateError") throw new Error("此设备上已经注册过该 Passkey")
+    if (kind === "NotAllowedError") {
+      throw new Error(register ? "已取消 Passkey 绑定操作" : "已取消 Passkey 验证或未找到匹配的通行密钥")
     }
-    throw new Error((e as Error).message || "调用系统 Passkey 失败")
+    throw new Error((error as Error).message || (register ? "创建 Passkey 失败" : "调用系统 Passkey 失败"))
   }
   if (!cred || !(cred instanceof PublicKeyCredential)) {
-    throw new Error("未获取到有效的 Passkey 凭证")
+    throw new Error(register ? "未生成有效的 Passkey 凭证" : "未获取到有效的 Passkey 凭证")
   }
+  return cred
+}
+
+export async function loginWithPasskey(): Promise<void> {
+  const start = await begin<PasskeyLoginStart>("login")
+  const allowCredentials = descriptors(start.allow_credentials ?? [])
+  const cred = await promptDevice("login", () => navigator.credentials.get({
+    publicKey: {
+      challenge: fromBase64Url(start.challenge),
+      rpId: start.rp_id,
+      ...(allowCredentials.length ? { allowCredentials } : {}),
+      userVerification: "required",
+      timeout: 60_000,
+    },
+  }))
   const resp = cred.response as AuthenticatorAssertionResponse
   await api("/auth/passkey/login/finish", {
     method: "POST",
@@ -87,52 +97,33 @@ type PasskeyRegisterStart = {
 }
 
 export async function registerDevicePasskey(name: string): Promise<void> {
-  if (!passkeySupported()) throw new Error("当前浏览器或非 HTTPS 环境不支持 WebAuthn Passkey")
-  const start = await api<PasskeyRegisterStart>("/auth/passkey/register/start", { method: "POST", body: "{}" })
-  const excludeCredentials = (start.exclude_credentials ?? []).map((id) => ({
-    type: "public-key" as const,
-    id: fromBase64Url(id),
-  }))
-
-  let cred: Credential | null
-  try {
-    cred = await navigator.credentials.create({
-      publicKey: {
-        challenge: fromBase64Url(start.challenge),
-        rp: {
-          id: start.rp_id,
-          name: start.rp_name || document.title.replace(/\s*·\s*后台$/, "") || "RustProbe",
-        },
-        user: {
-          id: fromBase64Url(start.user_id),
-          name: start.user_name || "admin",
-          displayName: "Administrator",
-        },
-        pubKeyCredParams: [
-          { type: "public-key", alg: -7 }, // ES256 (P-256)
-          { type: "public-key", alg: -8 }, // EdDSA (Ed25519)
-        ],
-        ...(excludeCredentials.length ? { excludeCredentials } : {}),
-        authenticatorSelection: {
-          residentKey: "preferred",
-          userVerification: "required",
-        },
-        attestation: "none",
-        timeout: 60_000,
+  const start = await begin<PasskeyRegisterStart>("register")
+  const excludeCredentials = descriptors(start.exclude_credentials ?? [])
+  const cred = await promptDevice("register", () => navigator.credentials.create({
+    publicKey: {
+      challenge: fromBase64Url(start.challenge),
+      rp: {
+        id: start.rp_id,
+        name: start.rp_name || document.title.replace(/\s*·\s*后台$/, "") || "RustProbe",
       },
-    })
-  } catch (e) {
-    if ((e as DOMException)?.name === "InvalidStateError") {
-      throw new Error("此设备上已经注册过该 Passkey")
-    }
-    if ((e as DOMException)?.name === "NotAllowedError") {
-      throw new Error("已取消 Passkey 绑定操作")
-    }
-    throw new Error((e as Error).message || "创建 Passkey 失败")
-  }
-  if (!cred || !(cred instanceof PublicKeyCredential)) {
-    throw new Error("未生成有效的 Passkey 凭证")
-  }
+      user: {
+        id: fromBase64Url(start.user_id),
+        name: start.user_name || "admin",
+        displayName: "Administrator",
+      },
+      pubKeyCredParams: [
+        { type: "public-key", alg: -7 }, // ES256 (P-256)
+        { type: "public-key", alg: -8 }, // EdDSA (Ed25519)
+      ],
+      ...(excludeCredentials.length ? { excludeCredentials } : {}),
+      authenticatorSelection: {
+        residentKey: "preferred",
+        userVerification: "required",
+      },
+      attestation: "none",
+      timeout: 60_000,
+    },
+  }))
   const resp = cred.response as AuthenticatorAttestationResponse
   const spki = resp.getPublicKey?.() ?? null
   const alg = resp.getPublicKeyAlgorithm?.()

@@ -55,15 +55,13 @@ export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, wid
   </ActionMenu>
 )
 
-function muteTrigger(muted: boolean) {
-  return {
+const muteTrigger = (muted: boolean) => ({
     ...buttonProps({ variant: "ghost", size: "icon", className: muted ? "text-cyan-600 dark:text-cyan-400" : "" }),
     type: "button" as const,
     title: muted ? "维护静默中（点击调整或取消）" : "设置计划维护静默窗口",
     "aria-label": "设置计划维护静默窗口",
     children: <Wrench />,
-  }
-}
+  })
 
 const mute = muteTrigger(false)
 const unmute = muteTrigger(true)

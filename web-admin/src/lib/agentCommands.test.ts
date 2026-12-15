@@ -1,5 +1,4 @@
-/// <reference types="node" />
-import assert from "node:assert/strict"
+import assert from "./contractHarness.ts"
 import { installCommand, registerCommand, uninstallCommand, upgradeCommand } from "./agentCommands.ts"
 
 const PUB = "8f3a19c204b1e7d08f3a19c204b1e7d08f3a19c204b1e7d08f3a19c204b1e7d0"

@@ -10,6 +10,5 @@ const INPUT_BASE = [
   focusRing,
 ]
 
-export function Input({ className, type, ...rest }: ComponentProps<"input">) {
-  return <input type={type} data-slot="input" className={cn(INPUT_BASE, className)} {...rest} />
-}
+export const Input = ({ className, type, ...rest }: ComponentProps<"input">) =>
+  <input type={type} data-slot="input" className={cn(INPUT_BASE, className)} {...rest} />

@@ -4,22 +4,21 @@ import { showFailure } from "./useDialogSave.ts"
 // Settings, account and editor collections use the same latest-request
 // policy. An optimistic edit also invalidates outdated in-flight reads.
 export function useResource<T>(load: () => Promise<T>, enabled = true, settled?: () => void) {
-  const [{ data, error, resolved }, publish] = useState<{
-    data: T | null; error: Error | null; resolved?: typeof load
-  }>({ data: null, error: null })
+  type Snapshot = { data: T | null; error: Error | null; resolved?: typeof load }
+  const [{ data, error, resolved }, publish] = useState<Snapshot>({ data: null, error: null })
   const revision = useRef(0)
   const invalidate = useCallback(() => { revision.current++ }, [])
   const refresh = useCallback(() => {
     const request = ++revision.current
-    return load().then(next => {
+    const finish = (next: React.SetStateAction<Snapshot>) => {
       if (request !== revision.current) return
-      publish({ data: next, error: null, resolved: load })
+      publish(next)
       settled?.()
-    }, (err: Error) => {
-      if (request !== revision.current) return
-      publish(previous => ({ ...previous, error: err, resolved: load }))
-      settled?.()
-    })
+    }
+    return load().then(
+      data => finish({ data, error: null, resolved: load }),
+      (error: Error) => finish(previous => ({ ...previous, error, resolved: load })),
+    )
   }, [load, settled])
 
   useEffect(() => {
@@ -39,11 +38,15 @@ export function useResource<T>(load: () => Promise<T>, enabled = true, settled?:
   return { data, error, refresh, replace, pending: enabled && resolved !== load }
 }
 
-export function useCollection<T>(load: () => Promise<T[]>, quiet = false, options?: { enabled?: boolean; settled?: () => void }) {
-  const { data, error, refresh, replace } = useResource(load, options?.enabled, options?.settled)
+export function useLoadFailure(error: Error | null, quiet: boolean) {
   useEffect(() => {
     if (error && !quiet) showFailure(error)
   }, [error, quiet])
+}
+
+export function useCollection<T>(load: () => Promise<T[]>, quiet = false, options?: { enabled?: boolean; settled?: () => void }) {
+  const { data, error, refresh, replace } = useResource(load, options?.enabled, options?.settled)
+  useLoadFailure(error, quiet)
   const items = useMemo(() => data ?? [], [data])
   return { rows: error ? items : data, items, refresh, replace }
 }

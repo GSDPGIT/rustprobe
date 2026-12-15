@@ -15,9 +15,8 @@ function counterSnapshot(node: Node, base: number): CounterValues {
   ) as CounterValues
 }
 
-function targets(node: Node) {
-  return Array.isArray(node.watch_targets) ? node.watch_targets.join(", ") : node.watch_targets ?? ""
-}
+const targets = (node: Node) =>
+  Array.isArray(node.watch_targets) ? node.watch_targets.join(", ") : node.watch_targets ?? ""
 
 // The same allowlist drives initial values and the update payload. Derived
 // fields (units, dates, numeric limits and the protocol bitset) stay explicit.
@@ -64,9 +63,8 @@ export function switchMeter(node: Node, form: NodeDraft, next: number): NodeDraf
   return { ...form, traffic_base: next, baseline, counters }
 }
 
-export function renewalMonths(form: NodeDraft) {
-  return Number(form.unitQty) * (form.unitKind === "years" ? 12 : 1)
-}
+export const renewalMonths = (form: NodeDraft) =>
+  Number(form.unitQty) * (form.unitKind === "years" ? 12 : 1)
 
 type NodeSave =
   | { tab: "basic" | "traffic"; error: string }

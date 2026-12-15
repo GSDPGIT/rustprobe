@@ -6,7 +6,7 @@ import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Label, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import type { BatchForm } from "./BatchActions"
-import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, Field, OptionRow, Segments, DialogFormShell, EditorForm, TextField } from "@/components/FieldKit"
+import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, Field, OptionRow, Segments, editorDialog, EditorForm, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
@@ -78,13 +78,14 @@ function useHubZoneMeta() {
 
 const ExampleLine = ({ list }: { list: string[] }) => <p>例如：{list.map((s, i) => <span key={s}>{i > 0 && "、"}<span className="whitespace-nowrap">{s}</span></span>)}</p>
 
-function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
+function GroupField({ label, hint, nodes, value, onChange }: { label: string; hint: string; nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
   const groups = useMemo(() => Array.from(groupCounts(nodes), ([value, count]) => ({
     value, note: `${count} 台`,
   })), [nodes])
-  return !groups.length
+  const control = !groups.length
     ? <Input maxLength={13} value={value} onChange={(e) => onChange(e.target.value)} placeholder="未分组" />
     : <SuggestInput options={() => groups} empty="未分组" label="分组" value={value} onChange={onChange} maxLength={13} fresh={(s) => `新分组「${s}」，保存后生效`} />
+  return <Field label={label} hint={hint}>{control}</Field>
 }
 
 // A preselected batch and a picker use the same empty-group and save rules.
@@ -103,10 +104,11 @@ function useGroupEdit(ids: number[], done: () => void, focus?: (group: string) =
 
 export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { nodes: Node[] }) {
   const { input, label, busy, submit } = useGroupEdit(ids, onDone)
-  return (
-    <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} save={[busy, submit]} submitLabel={label}>
-      <Field label="目标分组" hint="公开页可见，最多 13 字"><GroupInput nodes={nodes} {...input} /></Field>
-    </DialogFormShell>
+  return editorDialog({
+    title: "批量修改分组", description: `已选中 ${ids.length} 台节点，留空保存表示移出分组。`, onClose, save: [busy, submit],
+    submitLabel: label,
+  },
+    <GroupField label="目标分组" hint="公开页可见，最多 13 字" nodes={nodes} {...input} />
   )
 }
 
@@ -116,12 +118,14 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
     const first = nodes.find(n => chosen.has(n.id) && n.group !== group)
     onSaved(first?.id ?? ids[0], group)
   })
-  return (
-    <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" width="2xl" manual onClose={onClose} save={[busy, submit]} submitDisabled={!ids.length} submitContent={<><span className="truncate">{label}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
-      <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组"><GroupInput nodes={nodes} {...input} /></Field>
+  return editorDialog({
+    title: "设置分组", description: "勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。", width: "2xl", manual: true,
+    onClose, save: [busy, submit], submitDisabled: !ids.length,
+    submitContent: <><span className="truncate">{label}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>,
+  }, <>
+      <GroupField label="分组名" hint="公开页可见，最多 13 字；留空为移出分组" nodes={nodes} {...input} />
       <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
-    </DialogFormShell>
-  )
+    </>)
 }
 
 export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
@@ -132,10 +136,10 @@ export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved:
     ({ id }) => onSaved(id),
   ) : "请填写节点名称")
 
-  return (
-    <DialogFormShell title="添加节点" onClose={onClose} save={formSave} submitLabel="添加">
-      <TextField {...input} autoFocus placeholder="香港 · 甲商家" />
-    </DialogFormShell>
+  return editorDialog({
+    title: "添加节点", onClose, save: formSave, submitLabel: "添加",
+  },
+    <TextField {...input} autoFocus placeholder="香港 · 甲商家" />
   )
 }
 
@@ -188,7 +192,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
       <Stack>
         <Columns>
           <TextField label="名称" maxLength={64} {...field("name")} />
-          <Field label="分组" hint="公开页可见，留空为未分组"><GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => setField("group", v)} /></Field>
+          <GroupField label="分组" hint="公开页可见，留空为未分组" nodes={nodes} value={form.group ?? ""} onChange={(v) => setField("group", v)} />
           <TextField label="公开备注" {...field("public_remark")} placeholder="公开页可见，最多 100 字" />
           <TextField label="私有备注" {...field("remark")} placeholder="仅管理员可见" />
         </Columns>

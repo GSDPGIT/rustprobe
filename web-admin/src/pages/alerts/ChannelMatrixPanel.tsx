@@ -3,9 +3,9 @@ import { Badge, Button, Card, Input, Switch } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
-import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
-import { useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
+import { type RowEditor, useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
   label: string; badgeCls: string; targetLbl: string; targetPh: string; targetHint: string
@@ -47,8 +47,7 @@ function filterPills(all: string, choices: readonly [string, string][], selected
   </>
 }
 
-function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial: Partial<NotifyChannel>; knownGroups: string[]; onClose: () => void; onSaved: () => void }) {
-  const editing = typeof initial.id === "number"
+function ChannelEditorDialog({ initial, editing, knownGroups, onClose, onSaved }: RowEditor<NotifyChannel> & { knownGroups: string[] }) {
   const name = useTextField("通道名称", initial.name, 48)
   const [kind, setKind] = useState<NotifyChannelKind>(initial.kind ?? "feishu")
   const [target, setTarget] = useState(initial.target ?? ""), [secret, setSecret] = useState(""), [dropSecret, setDropSecret] = useState(false)
@@ -82,9 +81,11 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
       if (target.value) setDropSecret(false)
     },
   }
-  return (
-    <DialogFormShell title={editing ? "编辑通知通道" : "添加命名通知通道"} description="支持按节点分组与告警类别精准分流，例如将「亚太主力」的硬件/离线告警推至运维飞书群，账单提醒推至个人 Bark。"
-      width="2xl" scroll manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel="保存通道">
+  return editorDialog({
+    title: editing ? "编辑通知通道" : "添加命名通知通道",
+    description: "支持按节点分组与告警类别精准分流，例如将「亚太主力」的硬件/离线告警推至运维飞书群，账单提醒推至个人 Bark。", width: "2xl", scroll: true,
+    manual: true, onClose, save: formSave, savingLabel: "保存中…", submitLabel: "保存通道",
+  }, <>
       <Columns>
         <TextField {...name.input}
           hint="便于识别用途，例如：运维主力飞书群"
@@ -125,8 +126,7 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
         </Flow>
       </Field>
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" checked={enabled} onChange={setEnabled} />
-    </DialogFormShell>
-  )
+    </>)
 }
 
 const readChannels = listReader<NotifyChannel>("/notify-channels", "channels")

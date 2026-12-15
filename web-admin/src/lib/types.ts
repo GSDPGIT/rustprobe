@@ -10,7 +10,6 @@ export type IncidentStatus = "investigating" | "identified" | "watching" | "sche
 export type DdnsProvider = "cloudflare" | "dnspod" | "aliyun" | "webhook"
 export type DdnsIpMode = "ipv4" | "ipv6" | "both"
 export type GitopsFormat = "yaml" | "json"
-export type BatchAction = "delete" | "set_public" | "set_group" | "set_notify" | "set_billing" | "set_mute" | "bind_ping_tasks" | "unbind_ping_tasks" | "reprobe"
 
 export interface DiskMount { mount: string; fs: string; total: number; used: number }
 export interface ContainerInfo { name: string; image?: string; state: string; status?: string; cpu?: number; mem?: number }
@@ -109,7 +108,6 @@ export interface PasskeyItem { id: number; name: string; created_at: number; las
 export interface OpsProcess { pid: number; name: string; cpu: number; mem: number }
 export interface OpsPort { proto: string; local: string; pid: number; name: string }
 export interface OpsExecResponse { req_id?: string; ok: boolean; status?: "not_dispatched" | "unknown" | "finished" | "rejected"; error: string; data?: { processes?: OpsProcess[]; ports?: OpsPort[]; message?: string } }
-export interface OpsBatchItemResult { node_id: number; ok: boolean; error?: string; data?: { message?: string } }
 
 export interface StatusPageItem { id: number; slug: string; title: string; subtitle: string; logo_url: string; custom_domain?: string; groups?: string; node_ids?: number[]; nodes?: number[]; show_hardware: boolean; show_matrix: boolean; created_at?: number }
 export interface StatusSubscriber { id: number; page_slug: string; kind: string; target_mask: string; created_at: number }

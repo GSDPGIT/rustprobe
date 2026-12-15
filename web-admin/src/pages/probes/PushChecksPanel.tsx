@@ -4,7 +4,7 @@ import { Badge, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
-import { ChoiceField, AdvancedFold, Command, ConfirmDialog, copy, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { ChoiceField, foldSection, Command, ConfirmDialog, copy, OptionRow, Segments, editorDialog, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
 import { useConfirmDelete, useDraft, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
@@ -95,9 +95,12 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
     )
   })
 
-  return (
-    <DialogFormShell title={editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控"} description="生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。"
-      width="lg" scroll manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel={editing ? "保存修改" : "创建并生成打卡地址"}>
+  return editorDialog({
+    title: editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控",
+    description: "生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。", width: "lg", scroll: true,
+    manual: true, onClose, save: formSave, savingLabel: "保存中…",
+    submitLabel: editing ? "保存修改" : "创建并生成打卡地址",
+  }, <>
       <TextField {...name.input}
         autoFocus={!editing}
         placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron"
@@ -144,8 +147,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
       <TextField {...chain.input}
         placeholder="家中 Debian → 品川 HTTPS → WireGuard → 落地服务"
       />
-    </DialogFormShell>
-  )
+    </>)
 }
 
 export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: Node[]; isAdmin: boolean }) {
@@ -167,87 +169,88 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
   )
 
   const downTotal = rows.filter((m) => m.last_status === "down" || m.last_status === "fail").length
-  return (
-    <AdvancedFold title="被动心跳看门狗 · 端到端链路监控 (Push Check / E2E)" summary="反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警" onOpen={refresh}
-      badge={<Flow gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Flow>}>
-      <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
-        <Flow gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Flow>
-        <Tracks gap={2.5} className="md:grid-cols-2">
-          <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
-            <div className="font-medium text-foreground">① 添加首页顶部「关键链路监控」</div>
-            <p className="text-muted-foreground">点击右上角「新建心跳看门狗」→ 开启<strong>公开展示到首页</strong> → 展示位置选<strong>常驻顶部关键链路栏</strong>（不绑节点）。复制生成的 Webhook 地址，在软路由/本机用 Cron 每分钟执行：</p>
-            <code className="block overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-[11px] text-foreground">curl -fsS &quot;{origin}/api/push/&lt;TOKEN&gt;?status=ok&amp;ping=85&amp;msg=OK&quot;</code>
-            <p className="text-[11px] text-muted-foreground">进阶去重：将第 1 条设为<strong>顶部动态主出口</strong>并在请求附加 <code>&amp;title=家庭→当前出口(PO0-HK)</code>，其余出口设为<strong>顶部备用出口</strong>并填相同标签 <code>PO0-HK</code>，切换出口时顶栏自动去重不重复显示。</p>
-          </Stack>
-          <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
-            <div className="font-medium text-foreground">② 添加「节点卡片专属监控」（不占顶部栏）</div>
-            <p className="text-muted-foreground">新建看门狗 → 开启<strong>公开展示到首页</strong> → 展示位置选<strong>仅显示在关联节点卡片</strong> → 在「关联节点」选择目标 VPS（如 <code>PO0-HK</code>）。</p>
-            <p className="text-muted-foreground"><strong>免脚本节点互测玩法（如中转机 → 落地机）</strong>：建好卡片监控后记住左侧编号（如 <code>#12</code>），回到上方「新建探测任务」选择 ICMP/TCP、目标填落地机 IP、勾选来源中转机、在「链路路径」填 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">push:12</code>，主控端会自动把实测延迟同步到目标卡片且不污染三网矩阵。</p>
-          </Stack>
-        </Tracks>
-      </div>
-
-      <Flow wrap split>
-        <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
-        <Flow>
-          <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
-          {isAdmin && <Button size="sm" onClick={() => setDraft({})}><Plus className="size-4" /> 新建心跳看门狗</Button>}
-        </Flow>
-      </Flow>
-
-      {freshIssued && (
-        <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
-          <div className="font-medium text-emerald-700 dark:text-emerald-300">「{freshIssued.name}」专属上报凭证已生成，可直接复制一行 curl 或端到端探测脚本：</div>
-          <SnippetPanel origin={origin} check={freshIssued} />
+  return foldSection({
+    title: "被动心跳看门狗 · 端到端链路监控 (Push Check / E2E)",
+    summary: "反向心跳探活与家庭→中转→落地 E2E 链路拨测：脚本定时上报延迟与状态，支持公开状态灯、节点 60 格 E2E 细柱与连续失败防抖告警", onOpen: refresh,
+    badge: <Flow gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Flow>,
+  }, <>
+    <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
+      <Flow gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Flow>
+      <Tracks gap={2.5} className="md:grid-cols-2">
+        <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
+          <div className="font-medium text-foreground">① 添加首页顶部「关键链路监控」</div>
+          <p className="text-muted-foreground">点击右上角「新建心跳看门狗」→ 开启<strong>公开展示到首页</strong> → 展示位置选<strong>常驻顶部关键链路栏</strong>（不绑节点）。复制生成的 Webhook 地址，在软路由/本机用 Cron 每分钟执行：</p>
+          <code className="block overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-[11px] text-foreground">curl -fsS &quot;{origin}/api/push/&lt;TOKEN&gt;?status=ok&amp;ping=85&amp;msg=OK&quot;</code>
+          <p className="text-[11px] text-muted-foreground">进阶去重：将第 1 条设为<strong>顶部动态主出口</strong>并在请求附加 <code>&amp;title=家庭→当前出口(PO0-HK)</code>，其余出口设为<strong>顶部备用出口</strong>并填相同标签 <code>PO0-HK</code>，切换出口时顶栏自动去重不重复显示。</p>
         </Stack>
-      )}
+        <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
+          <div className="font-medium text-foreground">② 添加「节点卡片专属监控」（不占顶部栏）</div>
+          <p className="text-muted-foreground">新建看门狗 → 开启<strong>公开展示到首页</strong> → 展示位置选<strong>仅显示在关联节点卡片</strong> → 在「关联节点」选择目标 VPS（如 <code>PO0-HK</code>）。</p>
+          <p className="text-muted-foreground"><strong>免脚本节点互测玩法（如中转机 → 落地机）</strong>：建好卡片监控后记住左侧编号（如 <code>#12</code>），回到上方「新建探测任务」选择 ICMP/TCP、目标填落地机 IP、勾选来源中转机、在「链路路径」填 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">push:12</code>，主控端会自动把实测延迟同步到目标卡片且不污染三网矩阵。</p>
+        </Stack>
+      </Tracks>
+    </div>
 
-      {rows.length > 0 ? (
-        <SettingsList>
-          {rows.map((raw) => {
-            const cached = issuedCache[raw.id], item: PushCheck = { ...cached, ...raw, token: raw.token || cached?.token, push_url: raw.push_url || cached?.push_url }
-            const ok = item.last_status === "ok" || item.last_status === "up", down = item.last_status === "down" || item.last_status === "fail"
-            const linked = item.node_id != null ? nodeMap.get(item.node_id) : undefined, open = openSnippetId === item.id
-            const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
-            return (
-              <Stack key={item.id} space={2.5} className="py-3 text-xs">
-                <Flow wrap split gap={3}>
-                  <Stack space={1} className="min-w-0 flex-1">
-                    <Flow wrap gap={1.5}>
-                      <span className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">#{item.id}</span>
-                      <span className="text-sm font-medium">{item.name}</span>
-                      <StatusPill tone={ok ? "ok" : down ? "crit" : "neutral"} className="px-2 py-0.5 text-xs">{ok ? "正常在线" : down ? "超时/失败" : "等待首次打卡"}</StatusPill>
-                      {placeTag && <Badge variant="outline" className={`font-normal ${placeTag.cls}`}>{placeTag.label}</Badge>}
-                      {item.node_id != null && <Badge variant="secondary" className="font-normal">已绑节点: {linked ? linked.name : `#${item.node_id}`}</Badge>}
-                      <Badge variant="outline" className="tnum font-normal text-muted-foreground">失败阈值 {typeof item.alert_after === "number" && item.alert_after > 0 ? item.alert_after : 3} 次</Badge>
-                      {typeof item.fail_streak === "number" && item.fail_streak > 0 && <StatusPill tone="warn" className="tnum px-2 py-0.5 text-xs">连败 {item.fail_streak} 次</StatusPill>}
-                      <span className="tnum text-muted-foreground">周期 {item.interval_secs}s（宽限 +{item.grace_secs}s）</span>
-                    </Flow>
-                    {item.chain && <div className="truncate text-xs text-muted-foreground" title={item.chain}>链路: {item.chain}</div>}
-                    <Flow wrap className="tnum text-muted-foreground">
-                      <span>{item.last_push_at > 0 ? `最近打卡 ${new Date(item.last_push_at * 1000).toLocaleString("zh-CN")}` : "尚未收到打卡请求"}</span>
-                      {typeof item.last_ping_ms === "number" && <span>· 耗时 {item.last_ping_ms} ms</span>}
-                      {item.last_msg && <span>· 备注: {item.last_msg}</span>}
-                    </Flow>
-                  </Stack>
-                  {isAdmin && (
-                    <Flow fixed gap={1}>
-                      {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushCheckCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
-                      <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
-                      <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
-                      <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
-                    </Flow>
-                  )}
-                </Flow>
-                {isAdmin && open && <SnippetPanel origin={origin} check={item} defaultMode="e2e" />}
-              </Stack>
-            )
-          })}
-        </SettingsList>
-      ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建被动心跳看门狗。点击「新建心跳看门狗」可获取一行式 curl 打卡命令与家庭→中转→落地 E2E 探测脚本。</div>}
+    <Flow wrap split>
+      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
+      <Flow>
+        <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
+        {isAdmin && <Button size="sm" onClick={() => setDraft({})}><Plus className="size-4" /> 新建心跳看门狗</Button>}
+      </Flow>
+    </Flow>
 
-      {isAdmin && draft && <PushCheckFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}
-      {isAdmin && toDelete && <ConfirmDialog title={`删除心跳看门狗「${toDelete.name}」？`} description="删除后对应的 /api/push/<token> 地址将立即失效。" confirmLabel="确认删除" {...deletion} />}
-    </AdvancedFold>
-  )
+    {freshIssued && (
+      <Stack space={2.5} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 text-xs">
+        <div className="font-medium text-emerald-700 dark:text-emerald-300">「{freshIssued.name}」专属上报凭证已生成，可直接复制一行 curl 或端到端探测脚本：</div>
+        <SnippetPanel origin={origin} check={freshIssued} />
+      </Stack>
+    )}
+
+    {rows.length > 0 ? (
+      <SettingsList>
+        {rows.map((raw) => {
+          const cached = issuedCache[raw.id], item: PushCheck = { ...cached, ...raw, token: raw.token || cached?.token, push_url: raw.push_url || cached?.push_url }
+          const ok = item.last_status === "ok" || item.last_status === "up", down = item.last_status === "down" || item.last_status === "fail"
+          const linked = item.node_id != null ? nodeMap.get(item.node_id) : undefined, open = openSnippetId === item.id
+          const placeTag = item.public ? placeBadge(item.group_name, item.node_id) : null
+          return (
+            <Stack key={item.id} space={2.5} className="py-3 text-xs">
+              <Flow wrap split gap={3}>
+                <Stack space={1} className="min-w-0 flex-1">
+                  <Flow wrap gap={1.5}>
+                    <span className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">#{item.id}</span>
+                    <span className="text-sm font-medium">{item.name}</span>
+                    <StatusPill tone={ok ? "ok" : down ? "crit" : "neutral"} className="px-2 py-0.5 text-xs">{ok ? "正常在线" : down ? "超时/失败" : "等待首次打卡"}</StatusPill>
+                    {placeTag && <Badge variant="outline" className={`font-normal ${placeTag.cls}`}>{placeTag.label}</Badge>}
+                    {item.node_id != null && <Badge variant="secondary" className="font-normal">已绑节点: {linked ? linked.name : `#${item.node_id}`}</Badge>}
+                    <Badge variant="outline" className="tnum font-normal text-muted-foreground">失败阈值 {typeof item.alert_after === "number" && item.alert_after > 0 ? item.alert_after : 3} 次</Badge>
+                    {typeof item.fail_streak === "number" && item.fail_streak > 0 && <StatusPill tone="warn" className="tnum px-2 py-0.5 text-xs">连败 {item.fail_streak} 次</StatusPill>}
+                    <span className="tnum text-muted-foreground">周期 {item.interval_secs}s（宽限 +{item.grace_secs}s）</span>
+                  </Flow>
+                  {item.chain && <div className="truncate text-xs text-muted-foreground" title={item.chain}>链路: {item.chain}</div>}
+                  <Flow wrap className="tnum text-muted-foreground">
+                    <span>{item.last_push_at > 0 ? `最近打卡 ${new Date(item.last_push_at * 1000).toLocaleString("zh-CN")}` : "尚未收到打卡请求"}</span>
+                    {typeof item.last_ping_ms === "number" && <span>· 耗时 {item.last_ping_ms} ms</span>}
+                    {item.last_msg && <span>· 备注: {item.last_msg}</span>}
+                  </Flow>
+                </Stack>
+                {isAdmin && (
+                  <Flow fixed gap={1}>
+                    {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushCheckCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
+                    <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
+                    <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
+                    <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+                  </Flow>
+                )}
+              </Flow>
+              {isAdmin && open && <SnippetPanel origin={origin} check={item} defaultMode="e2e" />}
+            </Stack>
+          )
+        })}
+      </SettingsList>
+    ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建被动心跳看门狗。点击「新建心跳看门狗」可获取一行式 curl 打卡命令与家庭→中转→落地 E2E 探测脚本。</div>}
+
+    {isAdmin && draft && <PushCheckFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}
+    {isAdmin && toDelete && <ConfirmDialog title={`删除心跳看门狗「${toDelete.name}」？`} description="删除后对应的 /api/push/<token> 地址将立即失效。" confirmLabel="确认删除" {...deletion} />}
+  </>)
 }

@@ -1,5 +1,4 @@
-/// <reference types="node" />
-import assert from "node:assert/strict"
+import assert, { withFetch } from "./contractHarness.ts"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeMeasurement, type PathProbeNode } from "./controlClient.ts"
 import { addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, measurementError, movePathNode, pathProbePlan } from "./path-probes.ts"
 
@@ -36,10 +35,9 @@ assert.equal(formatProbeSpeed({ ...download, error: "incomplete" }), "—")
 assert.match(measurementError("peer_auth") ?? "", /身份校验失败/)
 assert.match(measurementError("exit_failed") ?? "", /出口阶段/)
 
-const originalFetch = globalThis.fetch
 const signal = new AbortController().signal
-try {
-  globalThis.fetch = async (input, init) => {
+await withFetch(async mock => {
+  mock(async (input, init) => {
     assert.equal(String(input), "/api/path-probes")
     assert.equal(init?.signal, signal)
     if (init.method === "POST") {
@@ -48,12 +46,10 @@ try {
       return Response.json(download)
     }
     return Response.json({ nodes })
-  }
+  })
   assert.deepEqual(await listPathProbeNodes(signal), nodes)
   assert.deepEqual(await runPathProbe(downloadRequest, signal), download)
-} finally {
-  globalThis.fetch = originalFetch
-}
+})
 
 const startTimes: number[] = []
 const started: number[][] = []

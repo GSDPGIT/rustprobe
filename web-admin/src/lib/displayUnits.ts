@@ -50,9 +50,8 @@ export function zoneOffset(zone: string): string | undefined {
   return part?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
 }
 
-export function clockTime(sec: number): string {
-  return `${pad(sec / 3600)}:${pad((sec % 3600) / 60)}:${pad(sec % 60)}`
-}
+export const clockTime = (sec: number): string =>
+  `${pad(sec / 3600)}:${pad((sec % 3600) / 60)}:${pad(sec % 60)}`
 
 export function clockSeconds(raw: string): number {
   const [h = 0, m = 0, s = 0] = raw.split(":").map(Number)

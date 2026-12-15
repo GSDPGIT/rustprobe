@@ -4,11 +4,11 @@ import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { BellRing, Clock, Trash2 } from "lucide-react"
-import { ChoiceField, LiteralField, CatalogField, AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, CatalogField, foldSection, ConfirmDialog, MultilineField, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
-import { useConfirmDelete, useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
+import { type RowEditor, useConfirmDelete, useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { EmptyBox, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
 const GLOBAL_KEY = "__all__", SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/, RESERVED = new Set(["api", "admin"])
@@ -24,8 +24,7 @@ export const STATUS_INFO: Record<IncidentStatus, { label: string; tone: StatusTo
 export const extractPageNodeIds = (item: Partial<StatusPageItem>): number[] =>
   Array.isArray(item.node_ids) ? item.node_ids : Array.isArray(item.nodes) ? item.nodes : []
 
-export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial: Partial<StatusPageItem>; nodes: Node[]; onClose: () => void; onSaved: () => void }) {
-  const editing = typeof initial.id === "number"
+export function StatusPageModal({ initial, editing, nodes, onClose, onSaved }: RowEditor<StatusPageItem> & { nodes: Node[] }) {
   const [slug, setSlug] = useState(initial.slug ?? "")
   const cleanSlug = slug.trim().toLowerCase()
   const title = useTextField("状态页标题", initial.title, 64)
@@ -48,10 +47,12 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
     return commit(() => saveStatusPage(initial, payload), message, onSaved)
   })
 
-  return (
-    <DialogFormShell title={editing ? "编辑分身状态页" : "新建分身状态页"} description={<>为不同客户群、业务线或公开状态展示创建独立访问路径 <code>/s/&lt;slug&gt;</code> 与专属 RSS 订阅源。</>}
-      submitLabel="保存状态页" manual descriptionClass="" savingLabel="保存中…"
-      width="2xl" scroll onClose={onClose} save={formSave}>
+  return editorDialog({
+    title: editing ? "编辑分身状态页" : "新建分身状态页",
+    description: <>为不同客户群、业务线或公开状态展示创建独立访问路径 <code>/s/&lt;slug&gt;</code> 与专属 RSS 订阅源。</>,
+    submitLabel: "保存状态页", manual: true, descriptionClass: "", savingLabel: "保存中…", width: "2xl",
+    scroll: true, onClose, save: formSave,
+  }, <>
       <Columns>
         <LiteralField
           label="路径标识 (slug)"
@@ -84,12 +85,10 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
         <OptionRow title="隐藏账单与硬件配置（纯客户视图）" hint="开启后在接口层彻底剥离价格、到期日、CPU 型号、系统内核、磁盘分区与容器明细" checked={!showHardware} onChange={(hide) => setShowHardware(!hide)} />
         <OptionRow title="展示三网与服务拨测矩阵" hint="在该分身状态页展示关联节点的延迟与丢包矩阵" checked={showMatrix} onChange={setShowMatrix} />
       </Columns>
-    </DialogFormShell>
-  )
+    </>)
 }
 
-export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: Partial<IncidentItem>; pages: StatusPageItem[]; onClose: () => void; onSaved: () => void }) {
-  const editing = typeof initial.id === "number"
+export function IncidentModal({ initial, editing, pages, onClose, onSaved }: RowEditor<IncidentItem> & { pages: StatusPageItem[] }) {
   const { draft, set, replace, field } = useDraft(() => ({
     scope: initial.page_slug || GLOBAL_KEY,
     title: initial.title ?? "",
@@ -112,10 +111,12 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
     return commit(() => saveIncident(initial, payload), editing ? "公告时间轴已更新" : "公告已发布", onSaved)
   })
 
-  return (
-    <DialogFormShell title={editing ? "更新故障与维护公告" : "发布故障与维护公告"} description="公告将实时同步到对应的公开状态页横幅与时间轴，并写入状态页的 RSS 2.0 订阅源。"
-      submitLabel={editing ? "保存进展" : "立即发布"} manual descriptionClass="" savingLabel="保存中…"
-      width="xl" scroll onClose={onClose} save={formSave}>
+  return editorDialog({
+    title: editing ? "更新故障与维护公告" : "发布故障与维护公告",
+    description: "公告将实时同步到对应的公开状态页横幅与时间轴，并写入状态页的 RSS 2.0 订阅源。", submitLabel: editing ? "保存进展" : "立即发布",
+    manual: true, descriptionClass: "", savingLabel: "保存中…", width: "xl", scroll: true, onClose,
+    save: formSave,
+  }, <>
       <TextField label="标题" maxLength={100} {...field("title")}
         autoFocus={!editing}
         placeholder="例如：香港核心机房上游国际海缆计划割接"
@@ -128,12 +129,9 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
         <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={value => set("severity", value)} />
         <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={value => set("status", value)} />
       </Columns>
-      <Field label="时间轴进展记录" hint="建议每行一条带时间点的处理记录，清晰呈现排查与恢复过程"
-        action={<button type="button" onClick={insertStamp} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><Clock className="size-3" /> 插入当前时间</button>}>
-        <textarea rows={5} className={`${TEXTAREA} text-xs`} placeholder="[12-01 21:00] 监控发现部分跨境链路延迟升高，正在切换备用路由…" value={body} onChange={(e) => set("body", e.target.value)} />
-      </Field>
-    </DialogFormShell>
-  )
+      <MultilineField label="时间轴进展记录" hint="建议每行一条带时间点的处理记录，清晰呈现排查与恢复过程"
+        action={<button type="button" onClick={insertStamp} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><Clock className="size-3" /> 插入当前时间</button>} rows={5} className={`${TEXTAREA} text-xs`} placeholder="[12-01 21:00] 监控发现部分跨境链路延迟升高，正在切换备用路由…" value={body} onValue={(text) => set("body", text)} />
+    </>)
 }
 
 export function StatusSubscribersFold() {
@@ -145,28 +143,29 @@ export function StatusSubscribersFold() {
     refresh,
   )
 
-  return (
-    <AdvancedFold title="访客故障订阅列表" summary="查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）"
-      badge={<Badge variant={items.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{items.length} 个活跃订阅</Badge>} onOpen={refresh}>
-      {items.length > 0 ? (
-        <SettingsList>
-          {items.map((sub) => (
-            <Flow wrap split key={sub.id} gap={3} className="py-2.5 text-xs">
-              <Stack space={0.5} className="min-w-0">
-                <Flow wrap>
-                  <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
-                  <Badge variant="secondary" className="font-mono text-[10px] font-normal">{sub.page_slug ? `/s/${sub.page_slug}` : "全局状态页"}</Badge>
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
-                  <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
-                </Flow>
-                <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
-              </Stack>
-              <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
-            </Flow>
-          ))}
-        </SettingsList>
-      ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
-      {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" {...deletion} />}
-    </AdvancedFold>
-  )
+  return foldSection({
+    title: "访客故障订阅列表", summary: "查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）",
+    badge: <Badge variant={items.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{items.length} 个活跃订阅</Badge>,
+    onOpen: refresh,
+  }, <>
+    {items.length > 0 ? (
+      <SettingsList>
+        {items.map((sub) => (
+          <Flow wrap split key={sub.id} gap={3} className="py-2.5 text-xs">
+            <Stack space={0.5} className="min-w-0">
+              <Flow wrap>
+                <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
+                <Badge variant="secondary" className="font-mono text-[10px] font-normal">{sub.page_slug ? `/s/${sub.page_slug}` : "全局状态页"}</Badge>
+                <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
+                <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
+              </Flow>
+              <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
+            </Stack>
+            <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
+          </Flow>
+        ))}
+      </SettingsList>
+    ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
+    {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" {...deletion} />}
+  </>)
 }

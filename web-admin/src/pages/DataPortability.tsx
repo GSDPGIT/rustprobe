@@ -4,7 +4,7 @@ import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSav
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
-import { useFileChoice, SegmentField, AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { useFileChoice, SegmentField, foldSection, ConfirmDialog, copy, MultilineField, Segments, TextField } from "@/components/FieldKit"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
 import { useSettings } from "@/lib/siteOptions"
@@ -34,8 +34,11 @@ const DEST_FIELDS: Record<Dest, readonly FieldDef[]> = {
   ],
 }
 
-const PLAIN_KEYS = ["backup_s3_endpoint", "backup_s3_region", "backup_s3_bucket", "backup_s3_prefix", "backup_s3_access_key", "backup_webdav_url", "backup_webdav_user", "backup_telegram_chat_id"] as const
-const SECRET_KEYS = ["backup_s3_secret_key", "backup_webdav_password", "backup_telegram_token", "backup_passphrase"] as const
+// Save every configured destination in display order. Secret fields
+// remain opt-in: an empty editor must keep the server's existing value.
+const destinationFields = Object.values(DEST_FIELDS).flat()
+const PLAIN_KEYS = destinationFields.filter(field => !field.secret).map(field => field.key)
+const SECRET_KEYS = destinationFields.filter(field => field.secret).map(field => field.key).concat("backup_passphrase")
 const TABLE_ROWS = [["metric", "历史明细"], ["metric_hour", "历史小时汇总"], ["ping_record", "延迟记录"], ["ping_hour", "延迟小时汇总"]] as const
 const SCHED_BADGE: Record<Sched, string> = { off: "手动 / 未启用", daily: "每日自动", weekly: "每周自动" }
 
@@ -44,8 +47,10 @@ function OffsiteBackupSection() {
   const [busy, perform] = useDialogSave()
   const hasSec = (k: string) => Boolean(s?.[`${k}_set`])
   const secHint = (k: string) => (hasSec(k) ? "已设置，留空保持不变" : "未设置，加密存储于 Hub")
-  const sched: Sched = get("backup_schedule") === "daily" ? "daily" : get("backup_schedule") === "weekly" ? "weekly" : "off"
-  const dest: Dest = get("backup_target") === "webdav" ? "webdav" : get("backup_target") === "telegram" ? "telegram" : "s3"
+  const schedule = get("backup_schedule")
+  const target = get("backup_target")
+  const sched: Sched = schedule === "daily" || schedule === "weekly" ? schedule : "off"
+  const dest: Dest = target === "webdav" || target === "telegram" ? target : "s3"
 
   const lastAt = Number(s?.backup_last_at ?? 0)
   const lastOk = Number(s?.backup_last_success_at ?? 0)
@@ -67,58 +72,61 @@ function OffsiteBackupSection() {
     toast.success(info ? `异地加密备份上传完成（${info}）` : "异地加密备份上传完成")
   }, { onSettled: reload })
 
-  return (
-    <AdvancedFold title="定时加密异地灾备 (S3 / Cloudflare R2 / WebDAV / Telegram)" summary="自动执行 VACUUM INTO 热快照 → Gzip 压缩 → ChaCha20-Poly1305 加密并上传至远端对象存储或私密频道" badge={<Badge variant={sched !== "off" ? "secondary" : "outline"} className="font-normal">{SCHED_BADGE[sched]}</Badge>} onOpen={reload}>
-      <Columns columns={3} className="items-end">
-        <SegmentField label="自动备份计划" groupLabel="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} />
-        <TextField
-          label="执行整点（0–23 时）"
-          type="number"
-          min={0}
-          max={23}
-          className="tnum"
-          {...text("backup_hour", "3")}
-          placeholder="3"
-        />
-        <SegmentField label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} />
-      </Columns>
-      <Columns className="rounded-xl border bg-muted/20 p-4">
-        {DEST_FIELDS[dest].map((f) => (
-          <TextField
-            key={f.key}
-            label={f.label}
-            hint={f.secret ? secHint(f.key) : f.hint}
-            fieldClassName={f.wide ? "sm:col-span-2" : ""}
-            type={f.secret ? "password" : "text"}
-            autoComplete={f.secret ? "off" : undefined}
-            spellCheck={f.secret ? undefined : false}
-            placeholder={f.secret && hasSec(f.key) ? "••••••••" : (f.ph ?? "")}
-            {...text(f.key)}
-          />
-        ))}
-      </Columns>
+  return foldSection({
+    title: "定时加密异地灾备 (S3 / Cloudflare R2 / WebDAV / Telegram)",
+    summary: "自动执行 VACUUM INTO 热快照 → Gzip 压缩 → ChaCha20-Poly1305 加密并上传至远端对象存储或私密频道",
+    badge: <Badge variant={sched !== "off" ? "secondary" : "outline"} className="font-normal">{SCHED_BADGE[sched]}</Badge>,
+    onOpen: reload,
+  }, <>
+    <Columns columns={3} className="items-end">
+      <SegmentField label="自动备份计划" groupLabel="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} />
       <TextField
-        label="异地灾备恢复口令（至少 16 个字符）"
-        hint={`${secHint("backup_passphrase")}；异地备份需要此口令。请在独立密码管理器中保管，恢复时需要此口令`}
-        type="password"
-        autoComplete="new-password"
-        placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"}
-        {...text("backup_passphrase")}
+        label="执行整点（0–23 时）"
+        type="number"
+        min={0}
+        max={23}
+        className="tnum"
+        {...text("backup_hour", "3")}
+        placeholder="3"
       />
-      {(lastAt > 0 || lastMsg || lastOk > 0) && (
-        <div className="tnum rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
-          最近异地灾备状态：{lastAt > 0 && <span className="ml-1 text-foreground">{formatTs(lastAt)}</span>}{lastMsg && <span className="ml-2">· {lastMsg}</span>}
-          {lastOk > 0 && <div className="mt-1">上次成功备份 {formatTs(lastOk)}</div>}
-          {get("backup_last_filename") && <div className="mt-1 break-all">{get("backup_last_target").toUpperCase()} 归档 <code>{get("backup_last_filename")}</code></div>}
-          {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}
-        </div>
-      )}
-      <Flow wrap>
-        <Button size="sm" onClick={saveAll}>保存灾备设置</Button>
-        <Button size="sm" variant="secondary" disabled={busy} onClick={runNow}><CloudUpload className="size-4" />{busy ? "正在加密并上传…" : "立即加密上传备份"}</Button>
-      </Flow>
-    </AdvancedFold>
-  )
+      <SegmentField label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} />
+    </Columns>
+    <Columns className="rounded-xl border bg-muted/20 p-4">
+      {DEST_FIELDS[dest].map((f) => (
+        <TextField
+          key={f.key}
+          label={f.label}
+          hint={f.secret ? secHint(f.key) : f.hint}
+          fieldClassName={f.wide ? "sm:col-span-2" : ""}
+          type={f.secret ? "password" : "text"}
+          autoComplete={f.secret ? "off" : undefined}
+          spellCheck={f.secret ? undefined : false}
+          placeholder={f.secret && hasSec(f.key) ? "••••••••" : (f.ph ?? "")}
+          {...text(f.key)}
+        />
+      ))}
+    </Columns>
+    <TextField
+      label="异地灾备恢复口令（至少 16 个字符）"
+      hint={`${secHint("backup_passphrase")}；异地备份需要此口令。请在独立密码管理器中保管，恢复时需要此口令`}
+      type="password"
+      autoComplete="new-password"
+      placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"}
+      {...text("backup_passphrase")}
+    />
+    {(lastAt > 0 || lastMsg || lastOk > 0) && (
+      <div className="tnum rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+        最近异地灾备状态：{lastAt > 0 && <span className="ml-1 text-foreground">{formatTs(lastAt)}</span>}{lastMsg && <span className="ml-2">· {lastMsg}</span>}
+        {lastOk > 0 && <div className="mt-1">上次成功备份 {formatTs(lastOk)}</div>}
+        {get("backup_last_filename") && <div className="mt-1 break-all">{get("backup_last_target").toUpperCase()} 归档 <code>{get("backup_last_filename")}</code></div>}
+        {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}
+      </div>
+    )}
+    <Flow wrap>
+      <Button size="sm" onClick={saveAll}>保存灾备设置</Button>
+      <Button size="sm" variant="secondary" disabled={busy} onClick={runNow}><CloudUpload className="size-4" />{busy ? "正在加密并上传…" : "立即加密上传备份"}</Button>
+    </Flow>
+  </>)
 }
 
 function GitopsSection() {
@@ -146,40 +154,40 @@ function GitopsSection() {
     })
   }
 
-  return (
-    <AdvancedFold title="声明式配置 GitOps (YAML / JSON 导入导出)" summary="将外观主题配置、拨测任务、域名巡检、心跳看门狗、分身状态页与节点分组元数据脱敏导出（零密钥），支持一键幂等同步" badge={<Badge variant="outline" className="font-mono text-[10px] font-normal">YAML / JSON</Badge>}>
-      <Flow wrap split>
-        <Flow wrap>
-          {(["yaml", "json"] as const).map((f) => (
-            <Button key={f} size="sm" variant="outline" disabled={Boolean(expFmt)} onClick={() => void doExport(f)}><Download className="size-3.5" />{expFmt === f ? "导出中…" : `下载 ${f.toUpperCase()} 配置`}</Button>
-          ))}
-          <Button size="sm" variant="ghost" disabled={Boolean(expFmt)} onClick={() => void doExport(fmt, true)}><FileCode2 className="size-3.5" /> 读取当前配置至编辑框</Button>
-        </Flow>
-        <Flow>
-          <Button size="xs" variant="outline" onClick={manifest.open}><Upload className="size-3" /> 从文件载入</Button>
-          {manifest.input(f => f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) }))}
-        </Flow>
+  return foldSection({
+    title: "声明式配置 GitOps (YAML / JSON 导入导出)",
+    summary: "将外观主题配置、拨测任务、域名巡检、心跳看门狗、分身状态页与节点分组元数据脱敏导出（零密钥），支持一键幂等同步",
+    badge: <Badge variant="outline" className="font-mono text-[10px] font-normal">YAML / JSON</Badge>,
+  }, <>
+    <Flow wrap split>
+      <Flow wrap>
+        {(["yaml", "json"] as const).map((f) => (
+          <Button key={f} size="sm" variant="outline" disabled={Boolean(expFmt)} onClick={() => void doExport(f)}><Download className="size-3.5" />{expFmt === f ? "导出中…" : `下载 ${f.toUpperCase()} 配置`}</Button>
+        ))}
+        <Button size="sm" variant="ghost" disabled={Boolean(expFmt)} onClick={() => void doExport(fmt, true)}><FileCode2 className="size-3.5" /> 读取当前配置至编辑框</Button>
       </Flow>
-      <Field label="声明式配置内容（幂等 Upsert，不会清空历史监控数据）" action={
-        <Flow>
-          <Segments label="GitOps 配置格式" value={fmt} onPick={setFmt} options={[{ key: "yaml", label: "YAML" }, { key: "json", label: "JSON" }]} />
-          {text.trim() && <Button size="xs" variant="ghost" onClick={() => copy(text, "已复制配置内容")}><Copy className="size-3" /> 复制</Button>}
-        </Flow>
-      }>
-        <textarea rows={8} spellCheck={false} className={TEXTAREA} placeholder={"# 粘贴导出的 YAML 或 JSON 声明式配置，例如：\nping_tasks:\n  - name: 上海电信\n    kind: tcp\n    target: 203.0.113.1:443\n    interval: 60"} value={text} onChange={(e) => { const v = e.target.value; setText(v); if (v.trimStart().startsWith("{")) setFmt("json") }} />
-      </Field>
-      {stats && (
-        <Flow wrap className="tnum rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-          <span>上次同步结果：</span>
-          {Object.entries(stats).map(([k, v]) => <Badge key={k} variant="secondary" className="font-mono text-[10px] font-normal">{k}: {v}</Badge>)}
-        </Flow>
-      )}
-      <div><Button size="sm" disabled={busy || !text.trim()} onClick={doApply}><Play className="size-3.5" />{busy ? "校验并同步中…" : "导入并幂等应用 (GitOps Apply)"}</Button></div>
-    </AdvancedFold>
-  )
+      <Flow>
+        <Button size="xs" variant="outline" onClick={manifest.open}><Upload className="size-3" /> 从文件载入</Button>
+        {manifest.input(f => f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) }))}
+      </Flow>
+    </Flow>
+    <MultilineField label="声明式配置内容（幂等 Upsert，不会清空历史监控数据）" action={
+      <Flow>
+        <Segments label="GitOps 配置格式" value={fmt} onPick={setFmt} options={[{ key: "yaml", label: "YAML" }, { key: "json", label: "JSON" }]} />
+        {text.trim() && <Button size="xs" variant="ghost" onClick={() => copy(text, "已复制配置内容")}><Copy className="size-3" /> 复制</Button>}
+      </Flow>
+    } rows={8} spellCheck={false} placeholder={"# 粘贴导出的 YAML 或 JSON 声明式配置，例如：\nping_tasks:\n  - name: 上海电信\n    kind: tcp\n    target: 203.0.113.1:443\n    interval: 60"} value={text} onValue={(v) => { setText(v); if (v.trimStart().startsWith("{")) setFmt("json") }} />
+    {stats && (
+      <Flow wrap className="tnum rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+        <span>上次同步结果：</span>
+        {Object.entries(stats).map(([k, v]) => <Badge key={k} variant="secondary" className="font-mono text-[10px] font-normal">{k}: {v}</Badge>)}
+      </Flow>
+    )}
+    <div><Button size="sm" disabled={busy || !text.trim()} onClick={doApply}><Play className="size-3.5" />{busy ? "校验并同步中…" : "导入并幂等应用 (GitOps Apply)"}</Button></div>
+  </>)
 }
 
-export function Data() {
+export default function Data() {
   const [info, setInfo] = useState<DbInfo | null>(null)
   const [op, setOp] = useState<"" | "vacuum" | "restore">("")
   const [confirmVac, setConfirmVac] = useState(false)

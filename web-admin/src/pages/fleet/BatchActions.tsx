@@ -3,7 +3,7 @@ import { SelectItem } from "@/components/ui/ChoiceMenu"
 import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
-import { ChoiceField, LiteralField, Segments, DialogFormShell } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, Segments, editorDialog } from "@/components/FieldKit"
 import { batchNodes, fetchPingTasks } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
 import { useSelection } from "@/lib/useAssignment"
@@ -26,9 +26,11 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
       `已批量更新 ${ids.length} 台节点的计费周期与币种`,
     )
   })
-  return (
-    <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} save={formSave} submitLabel={`应用到 ${ids.length} 台`}>
-      <Columns>
+  return editorDialog({
+    title: "批量修改计费周期与币种", description: `统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`, onClose, save: formSave,
+    submitLabel: `应用到 ${ids.length} 台`,
+  },
+    <Columns>
         <ChoiceField label="计费周期" value={cycle} onValueChange={setCycle}>
           {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
         </ChoiceField>
@@ -39,7 +41,6 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
           placeholder="CNY"
         />
       </Columns>
-    </DialogFormShell>
   )
 }
 
@@ -57,10 +58,12 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
     )
   })
 
-  return (
-    <DialogFormShell title="批量绑定 / 解绑探测任务" description={`为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`}
-      width="lg" locked={busy} onClose={onClose} save={[busy, submit]} submitDisabled={picked.size === 0}
-      submitLabel={busy ? "处理中…" : mode === "bind_ping_tasks" ? `绑定 ${picked.size} 项到 ${ids.length} 台` : `解绑 ${picked.size} 项（${ids.length} 台）`}>
+  return editorDialog({
+    title: "批量绑定 / 解绑探测任务",
+    description: `为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`, width: "lg",
+    locked: busy, onClose, save: [busy, submit], submitDisabled: picked.size === 0,
+    submitLabel: busy ? "处理中…" : mode === "bind_ping_tasks" ? `绑定 ${picked.size} 项到 ${ids.length} 台` : `解绑 ${picked.size} 项（${ids.length} 台）`,
+  }, <>
       <Flow wrap split>
         <Segments label="绑定模式" value={mode} onPick={setMode} options={[{ key: "bind_ping_tasks", label: "批量追加绑定" }, { key: "unbind_ping_tasks", label: "批量解除绑定" }]} />
         {tasks && tasks.length > 0 && (
@@ -87,6 +90,5 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
             )
           })}
       </Stack>
-    </DialogFormShell>
-  )
+    </>)
 }

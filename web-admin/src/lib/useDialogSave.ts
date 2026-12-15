@@ -128,9 +128,13 @@ export function useFormSave(close: () => void, prepare: (commit: Commit) => stri
 
 // The draft lives exactly as long as its dialog; cancellation must not
 // re-fetch the collection. Callers can override the success handler.
-export function useRowEditor<T>(onSaved: () => void) {
+export type RowEditor<T> = {
+  initial: Partial<T>; editing: boolean; onSaved: () => void; onClose: () => void
+}
+
+export function useRowEditor<T extends { id: number }>(onSaved: () => void) {
   const [initial, open] = useState<Partial<T> | null>(null)
-  const dialog = initial && { initial, onSaved, onClose: () => open(null) }
+  const dialog = initial && { initial, editing: typeof initial.id === "number", onSaved, onClose: () => open(null) }
   return [dialog, open] as const
 }
 

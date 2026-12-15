@@ -4,7 +4,7 @@ import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
-import { LiteralField, AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
+import { LiteralField, foldSection, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
 import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem, listReader } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
@@ -150,9 +150,11 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
 export function ScriptableWidgetFold({ site, initialKey }: { site: string; initialKey: string }) {
   const origin = site.replace(/\/$/, ""), [token, setToken] = useState(initialKey)
   const script = buildScriptableWidget(origin, token), templateUrl = scriptableEndpoint(origin)
-  return (
-    <AdvancedFold title="iOS 桌面小组件 (Scriptable 脚本一键复制)" summary="在 iPhone / iPad 的 Scriptable App 中粘贴此脚本，即可将舰队在线率与实时负载添加到桌面小组件" badge={<Badge variant="outline" className="font-normal">iOS / iPadOS</Badge>}>
-      <Stack space={3}>
+  return foldSection({
+    title: "iOS 桌面小组件 (Scriptable 脚本一键复制)",
+    summary: "在 iPhone / iPad 的 Scriptable App 中粘贴此脚本，即可将舰队在线率与实时负载添加到桌面小组件",
+    badge: <Badge variant="outline" className="font-normal">iOS / iPadOS</Badge>,
+  }, <Stack space={3}>
         <LiteralField
           label="填入小组件密钥 (rustprobe_...)"
           hint="在上方签发仅勾选 widget 的令牌。脚本会在本机嵌入站点地址和密钥。"
@@ -171,7 +173,5 @@ export function ScriptableWidgetFold({ site, initialKey }: { site: string; initi
           </Flow>
         </Flow>
         <Command className="max-h-60">{script}</Command>
-      </Stack>
-    </AdvancedFold>
-  )
+      </Stack>)
 }

@@ -66,6 +66,16 @@ function fieldBody({ action, className, ...caption }: FieldOptions, control: Rea
 
 export const Field = ({ children, ...options }: React.PropsWithChildren<FieldOptions>) => fieldBody(options, children)
 
+type MultilineProps = Pick<TextFieldProps, "action" | "onValue" | "className" | "placeholder" | "spellCheck">
+  & Caption & { value: string; rows: number }
+
+export const MultilineField = ({
+  value, onValue, rows, placeholder, spellCheck, className = TEXTAREA, ...caption
+}: MultilineProps) => fieldBody(
+  caption,
+  <textarea {...{ rows, placeholder, spellCheck, className, value }} onChange={e => onValue(e.target.value)} />,
+)
+
 export const SegmentField = <K extends string>({
   groupLabel, options, value, onPick, ...caption
 }: FieldOptions & SegmentProps<K> & { groupLabel?: string }) => fieldBody(
@@ -95,9 +105,8 @@ const literalStyles = {
   lower: "font-mono text-xs lowercase",
   upper: "uppercase",
 }
-export function LiteralField({ styleKey = "plain", ...props }: TextFieldProps & { styleKey?: keyof typeof literalStyles }) {
-  return <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
-}
+export const LiteralField = ({ styleKey = "plain", ...props }: TextFieldProps & { styleKey?: keyof typeof literalStyles }) =>
+  <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
 
 type ChoiceFieldProps = Omit<ComponentProps<typeof Choice>, "label"> & Caption & { triggerLabel?: string }
 
@@ -165,27 +174,28 @@ function actions({ onClose, locked, inset, tools, primary }: Actions) {
   </DialogFooter>
 }
 
-export function EditorForm({ onClose, locked, inset, tools, primary, children, ...form }: Actions & Omit<ComponentProps<"form">, keyof Actions>) {
-  return <form {...form}>
+export const EditorForm = ({ onClose, locked, inset, tools, primary, children, ...form }: Actions & Omit<ComponentProps<"form">, keyof Actions>) =>
+  <form {...form}>
     {children}
     {actions({ onClose, locked, inset, tools, primary })}
   </form>
-}
 
 // Pass the submit lock and handler together, including for edits where
 // closing the dialog and committing the batch have different callbacks.
-type EditorProps = Dismiss & React.PropsWithChildren<{
+type EditorProps = Dismiss & {
   title: ReactNode; description?: ReactNode; descriptionClass?: string
   width?: "md" | "lg" | "xl" | "2xl"; scroll?: boolean; manual?: boolean
   save: ReturnType<typeof import("@/lib/useDialogSave").useFormSave>
   savingLabel?: string; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode
-}>
+}
 const dialogWidths = { md: "sm:max-w-md", lg: "sm:max-w-lg", xl: "sm:max-w-xl", "2xl": "sm:max-w-2xl" }
 
-export const DialogFormShell = ({
+// Keep the modal's editor policy separate from its page-specific controls.
+// This renderer owns no state: hooks stay in the individual editors.
+export function editorDialog({
   width = "md", scroll, manual, descriptionClass = "tnum leading-relaxed", save: [pending, submit],
-  savingLabel, submitLabel, submitDisabled, submitContent, children, ...modal
-}: EditorProps) => {
+  savingLabel, submitLabel, submitDisabled, submitContent, ...modal
+}: EditorProps, controls: ReactNode) {
   const size = dialogWidths[width]
   const primary = <Button type="submit" disabled={pending || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>
     {pending && savingLabel ? savingLabel : submitContent ?? submitLabel}
@@ -193,7 +203,7 @@ export const DialogFormShell = ({
   return <Modal {...modal} preventAutoFocus={manual} descriptionClass={descriptionClass}
     className={scroll ? `max-h-[calc(100dvh-2rem)] overflow-y-auto ${size}` : size}>
     <EditorForm noValidate={manual} className="space-y-4" onSubmit={submit}
-      onClose={modal.onClose} locked={modal.locked} primary={primary}>{children}</EditorForm>
+      onClose={modal.onClose} locked={modal.locked} primary={primary}>{controls}</EditorForm>
   </Modal>
 }
 
@@ -225,7 +235,14 @@ export const Disclosure = ({ defaultOpen, onOpen, muted, selectable, heading, ch
   </details>
 )
 
-export function AdvancedFold({ title, summary, badge, defaultOpen = false, variant = "card", onOpen, className = "", children }: { title: ReactNode; summary?: ReactNode; badge?: ReactNode; defaultOpen?: boolean; variant?: "card" | "inline"; onOpen?: () => void; className?: string; children: ReactNode }) {
+type FoldSection = {
+  title: ReactNode; summary?: ReactNode; badge?: ReactNode
+  defaultOpen?: boolean; variant?: "card" | "inline"; onOpen?: () => void; className?: string
+}
+
+export function foldSection({
+  title, summary, badge, defaultOpen = false, variant = "card", onOpen, className = ""
+}: FoldSection, content: ReactNode) {
   const inner = (
     <Disclosure {...{ defaultOpen, onOpen }} heading={<>
         <FlexItem grow>
@@ -237,7 +254,7 @@ export function AdvancedFold({ title, summary, badge, defaultOpen = false, varia
         </FlexItem>
         {badge && <div className="shrink-0">{badge}</div>}
     </>}>
-      <Stack className="mt-4 border-t pt-4">{children}</Stack>
+      <Stack className="mt-4 border-t pt-4">{content}</Stack>
     </Disclosure>
   )
   return variant === "inline" ? <div className={`rounded-xl border bg-muted/25 px-4 py-3 ${className}`}>{inner}</div> : <Card className={`p-5 ${className}`}>{inner}</Card>

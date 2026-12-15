@@ -14,9 +14,8 @@ export type PathProbeOutcome =
   | { kind: "failed"; message: string }
   | { kind: "result"; measurement: PathProbeMeasurement }
 
-export function nodeLabel(node: PathProbeNode) {
-  return node.name || node.alias
-}
+export const nodeLabel = (node: PathProbeNode) =>
+  node.name || node.alias
 
 export function targetLabel(id: string) {
   if (id === "google") return "Google DNS (8.8.8.8)"
@@ -24,9 +23,8 @@ export function targetLabel(id: string) {
   return `自定义 · ${id}`
 }
 
-export function addPathNode(route: number[], id: number) {
-  return route.length < MAX_PATH_NODES && !route.includes(id) ? [...route, id] : route
-}
+export const addPathNode = (route: number[], id: number) =>
+  route.length < MAX_PATH_NODES && !route.includes(id) ? [...route, id] : route
 
 export function movePathNode(route: number[], index: number, direction: -1 | 1) {
   const nextIndex = index + direction
@@ -64,9 +62,8 @@ const FAILURE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["bad_request", "节点拒绝了测速请求"],
 ])
 
-export function measurementError(error: string | null) {
-  return error ? FAILURE_MESSAGES.get(error) ?? "节点返回了未知错误" : null
-}
+export const measurementError = (error: string | null) =>
+  error ? FAILURE_MESSAGES.get(error) ?? "节点返回了未知错误" : null
 
 function requestFailure(error: unknown) {
   if (error instanceof ApiError) {
@@ -83,11 +80,10 @@ function requestFailure(error: unknown) {
   return "测速请求失败，请重试"
 }
 
-export function formatProbeRtt(microseconds: number | null) {
-  return microseconds != null && Number.isFinite(microseconds) && microseconds >= 0
+export const formatProbeRtt = (microseconds: number | null) =>
+  microseconds != null && Number.isFinite(microseconds) && microseconds >= 0
     ? `${(microseconds / 1000).toFixed(2)} ms`
     : "—"
-}
 
 export function formatProbeSpeed(measurement: PathProbeMeasurement) {
   const { bytes, elapsed_us, error } = measurement

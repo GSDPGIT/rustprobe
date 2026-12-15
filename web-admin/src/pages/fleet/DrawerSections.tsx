@@ -36,10 +36,12 @@ const MetricGrid = ({ gap = 2, children, ...header }: GridProps) => (
 )
 
 function sampleGrid<T>(items: T[] | undefined, icon: typeof Gauge, title: string,
-  render: (sample: T, index: number) => React.ReactNode, options?: { gap?: 2.5; right?: React.ReactNode }) {
+  render: (sample: T, index: number) => React.ReactNode, options?: { gap?: 2.5; right?: React.ReactNode; hideCount?: boolean }) {
   if (!items?.length) return null
   const Icon = icon
-  return <MetricGrid icon={<Icon className="size-3.5" />} title={`${title} (${items.length})`} {...options}>
+  const { hideCount, ...header } = options ?? {}
+  const caption = hideCount ? title : `${title} (${items.length})`
+  return <MetricGrid icon={<Icon className="size-3.5" />} title={caption} {...header}>
     {items.map(render)}
   </MetricGrid>
 }
@@ -51,21 +53,16 @@ const statusCount = (label: string, up: number, total: number) => (
 const occupied = (used: number, capacity: number) => capacity > 0 ? Math.min(100, (used / capacity) * 100) : 0
 
 export function ServicesSection({ services }: { services?: ServiceStatus[] }) {
-  if (!services?.length) return null
-  return (
-    <MetricGrid icon={<CheckCircle2 className="size-3.5" />} title="关键服务 / 进程 / 端口守护"
-        right={statusCount("正常", services.filter((s) => s.ok).length, services.length)}>
-      {services.map((svc) => (
-        <InfoCard key={svc.target} className="flex items-center justify-between gap-2 py-2">
-          <FlexItem>
-            <Flow gap={1.5}><StatusPill className="px-1 uppercase">{svc.kind}</StatusPill><code className="truncate font-mono font-medium">{svc.name}</code></Flow>
-            {svc.detail && <div className="truncate text-[11px] text-muted-foreground">{svc.detail}</div>}
-          </FlexItem>
-          <StatusPill tone={svc.ok ? "ok" : "crit"} className="shrink-0">{svc.ok ? "正常" : "异常"}</StatusPill>
-        </InfoCard>
-      ))}
-    </MetricGrid>
-  )
+  const right = services?.length ? statusCount("正常", services.filter(s => s.ok).length, services.length) : null
+  return sampleGrid(services, CheckCircle2, "关键服务 / 进程 / 端口守护", svc => (
+    <InfoCard key={svc.target} className="flex items-center justify-between gap-2 py-2">
+      <FlexItem>
+        <Flow gap={1.5}><StatusPill className="px-1 uppercase">{svc.kind}</StatusPill><code className="truncate font-mono font-medium">{svc.name}</code></Flow>
+        {svc.detail && <div className="truncate text-[11px] text-muted-foreground">{svc.detail}</div>}
+      </FlexItem>
+      <StatusPill tone={svc.ok ? "ok" : "crit"} className="shrink-0">{svc.ok ? "正常" : "异常"}</StatusPill>
+    </InfoCard>
+  ), { right, hideCount: true })
 }
 
 export function SecurityPostureSection({ netDiag, rblHits, sshFailed, sshStatus }: { netDiag?: string; rblHits?: string[]; sshFailed?: number | null; sshStatus?: "file" | "journal" | "unavailable" }) {
@@ -162,24 +159,21 @@ const GpuMeter = ({ label, percent }: { label: string; percent: number }) => (
 )
 
 export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
-  return sampleGrid(gpus, Gauge, "GPU 算力与显存状态", (gpu, idx) => {
-    const vramPct = occupied(gpu.mem_used, gpu.mem_total)
-    return (
-      <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
-        <Flow split>
-          <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
-          <Flow fixed className="tnum text-[11px] text-muted-foreground">
-            {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
-            {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
-          </Flow>
+  return sampleGrid(gpus, Gauge, "GPU 算力与显存状态", (gpu, idx) => (
+    <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
+      <Flow split>
+        <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
+        <Flow fixed className="tnum text-[11px] text-muted-foreground">
+          {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
+          {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
         </Flow>
-        <GpuMeter label="核心利用率" percent={gpu.util} />
-        {gpu.mem_total > 0 && (
-          <GpuMeter label={`显存 ${bytes(gpu.mem_used)} / ${bytes(gpu.mem_total)}`} percent={vramPct} />
-        )}
-      </InfoCard>
-    )
-  }, { gap: 2.5 })
+      </Flow>
+      <GpuMeter label="核心利用率" percent={gpu.util} />
+      {gpu.mem_total > 0 && (
+        <GpuMeter label={`显存 ${bytes(gpu.mem_used)} / ${bytes(gpu.mem_total)}`} percent={occupied(gpu.mem_used, gpu.mem_total)} />
+      )}
+    </InfoCard>
+  ), { gap: 2.5 })
 }
 
 export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[]; totalUsed: number; totalSize: number }) {

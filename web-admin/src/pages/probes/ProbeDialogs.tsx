@@ -3,7 +3,7 @@ import { Badge, Button } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
-import { SegmentField, OptionRow, DialogFormShell, TextField } from "@/components/FieldKit"
+import { SegmentField, OptionRow, editorDialog, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
@@ -77,9 +77,11 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
     )
   })
 
-  return (
-    <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} width="2xl" scroll manual onClose={onClose} save={formSave} submitLabel="保存">
-      <Stack space={5}>
+  return editorDialog({
+    title: task.id ? "编辑探测任务" : "添加探测任务", width: "2xl", scroll: true, manual: true, onClose,
+    save: formSave, submitLabel: "保存",
+  },
+    <Stack space={5}>
         <SegmentField label="探测协议" groupLabel="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} />
         <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
           {field("name", {
@@ -174,7 +176,6 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
           <OptionRow title="置顶到首页卡片" hint="开启后，在对应节点首页卡片底部直接展示该任务的近期响应微柱（如 OpenAI 响应、三网主线路）" checked={draft.card_pin} onChange={(card_pin) => update({ card_pin })} />
         </SettingsSection>
       </Stack>
-    </DialogFormShell>
   )
 }
 
@@ -189,13 +190,14 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
     () => onSaved(),
   ))
 
-  return (
-    <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} width="xl" manual onClose={onClose} save={formSave} submitLabel="保存">
-      <section className="min-w-0 space-y-3">
+  return editorDialog({
+    title: `「${nameText(node.name)}」的探测任务`, width: "xl", manual: true, onClose, save: formSave,
+    submitLabel: "保存",
+  },
+    <section className="min-w-0 space-y-3">
         <Flow split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {ids.length} / {tasks.length}</span></Flow>
         <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />
       </section>
-    </DialogFormShell>
   )
 }
 

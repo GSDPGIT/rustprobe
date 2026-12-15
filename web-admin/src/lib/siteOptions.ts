@@ -2,16 +2,14 @@ import { showFailure } from "./useDialogSave.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { useResource } from "./useCollection.ts"
+import { useResource, useLoadFailure } from "./useCollection.ts"
 import { api } from "./controlClient.ts"
 
 type SettingValue = string | boolean | number | string[]
 export type Settings = Record<string, SettingValue>
 
-function threshold<K extends string>(key: K, label: string, max: number, caption: string,
-  hint: string, fallback = 0, min = 0) {
-  return { key, label, caption, hint, min, max, fallback: String(fallback) }
-}
+const threshold = <K extends string>(key: K, label: string, max: number, caption: string,
+  hint: string, fallback = 0, min = 0) => ({ key, label, caption, hint, min, max, fallback: String(fallback) })
 
 export const NOTIFY_BASE_RULES = [
   threshold("notify_grace", "离线宽限期", 30, "离线宽限期（分钟）",
@@ -41,7 +39,6 @@ export const NOTIFY_RESOURCE_RULES = [
 
 export type ThresholdRule = (typeof NOTIFY_BASE_RULES | typeof NOTIFY_RESOURCE_RULES)[number]
 export type ThresholdKey = ThresholdRule["key"]
-export type NotifySettingKey = ThresholdKey | "notify_login" | "notify_container" | "notify_smart"
   | "notify_service" | "notify_oom" | "notify_ssh" | "notify_rbl" | "notify_domain" | "notify_push" | "notify_homelab"
 
 type CheckedPatch = { ok: true; patch: Record<string, string>; error?: undefined }
@@ -80,9 +77,8 @@ export function notificationSelection(
   return { chosen, enabled, onIds, offIds }
 }
 
-function zoneList(value?: SettingValue) {
-  return Array.isArray(value) ? value : []
-}
+const zoneList = (value?: SettingValue) =>
+  Array.isArray(value) ? value : []
 
 export const zonesOf = (s: Settings | null) => zoneList(s?.timezones)
 export const unresolvedOf = (s: Settings | null) => zoneList(s?.timezones_unresolved)
@@ -99,7 +95,7 @@ export const writeSettings = (patch: Record<string, string>) =>
 
 export function useSettings(quiet = false, enabled = true) {
   const { data, replace: setData, refresh: reload, error } = useResource(loadSettings, enabled)
-  useEffect(() => { if (error && !quiet) showFailure(error) }, [error, quiet])
+  useLoadFailure(error, quiet)
 
   const set = (key: string, val: string) => setData((prev) => ({ ...(prev ?? {}), [key]: val }))
 
@@ -147,9 +143,7 @@ export function useSettings(quiet = false, enabled = true) {
 // settings read. No request or key is cached outside this mounted page.
 const seconds = () => Math.floor(Date.now() / 1000)
 
-function registrationWindow(cfg: Settings) {
-  return { key: String(cfg.register_key ?? ""), until: seconds() + Number(cfg.register_left ?? 0) }
-}
+const registrationWindow = (cfg: Settings) => ({ key: String(cfg.register_key ?? ""), until: seconds() + Number(cfg.register_left ?? 0) })
 
 async function loadFleetSettings() {
   const settings = await loadSettings()

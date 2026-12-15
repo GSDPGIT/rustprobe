@@ -1,5 +1,4 @@
-/// <reference types="node" />
-import assert from "node:assert/strict"
+import assert from "./contractHarness.ts"
 import { filterGuideSections, GUIDE_SECTIONS, renderGuideCode } from "./guideData.ts"
 
 // 1. Every section has unique id and maps to a valid docs/guide/*.md file.

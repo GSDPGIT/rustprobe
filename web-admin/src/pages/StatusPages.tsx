@@ -9,7 +9,7 @@ import { useRowEditor, savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"
 
-export function StatusPages({ site }: { site: string }) {
+export default function StatusPages({ site }: { site: string }) {
   const { nodes } = useStaticNodes()
   const [tab, setTab] = useState<"pages" | "incidents">("pages")
   const { rows: pages, refresh: reloadPages } = useCollection(statusPages.list)

@@ -28,7 +28,7 @@ const scoreTone = (s: number, solid = false) =>
     : s >= 45 ? (solid ? "bg-amber-500" : "bg-amber-500/15 text-amber-700 dark:text-amber-300")
     : (solid ? "bg-destructive" : "bg-destructive/15 text-destructive")
 
-export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", onTabChange }: { nodes: Node[]; site?: string; role?: UserRole; initialTab?: "probe" | "path"; onTabChange?: (next: "probe" | "path") => void }) {
+export default function Ping({ nodes, site = "", role = "admin", initialTab = "probe", onTabChange }: { nodes: Node[]; site?: string; role?: UserRole; initialTab?: "probe" | "path"; onTabChange?: (next: "probe" | "path") => void }) {
   const isAdmin = role === "admin"
   const [tabSel, setTabSel] = useState<{ src: "probe" | "path"; val: "probe" | "path" } | null>(null)
   const tab: "probe" | "path" = !isAdmin ? "probe" : tabSel?.src === initialTab ? tabSel.val : initialTab
