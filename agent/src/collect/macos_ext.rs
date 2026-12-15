@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::refresh::{device_poll, run_cmd_bounded, DeviceFeed, GPU_CADENCE};
-use super::hw_parsers::{parse_smartctl_json, MAX_GPUS};
+use super::hw_parsers::{gpu_sample, parse_smartctl_json, MAX_GPUS};
 use super::{round2_f64, GpuInfo, SmartInfo};
 
 const SMARTCTL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -61,7 +61,7 @@ extern "C" {
 }
 
 pub(super) fn collect_in_background() -> DeviceFeed {
-    let poll = device_poll(|_, due| (query_iokit_gpus(), due.then(query_macos_smart)));
+    let poll = device_poll(|_, due| (Some(query_iokit_gpus()), due.then(query_macos_smart)));
     DeviceFeed::start("macos-hw", GPU_CADENCE, poll)
 }
 
@@ -156,8 +156,7 @@ fn extract_iokit_gpu(props: CFDictionaryRef) -> Option<GpuInfo> {
     let util_raw = dict_get_i64(perf, c"Device Utilization %")
         .or_else(|| dict_get_i64(perf, c"Renderer Utilization %"))
         .or_else(|| dict_get_i64(perf, c"GPU Activity(%)"))
-        .unwrap_or(0)
-        .clamp(0, 100);
+        .unwrap_or(0);
 
     let mem_used = dict_get_i64(perf, c"In use system memory")
         .or_else(|| dict_get_i64(perf, c"vramUsedBytes"))
@@ -174,14 +173,7 @@ fn extract_iokit_gpu(props: CFDictionaryRef) -> Option<GpuInfo> {
         .filter(|&c| (1..=150).contains(&c))
         .map(|c| round2_f64(c as f64));
 
-    Some(GpuInfo {
-        name,
-        util: f64::from(util_raw as u32),
-        mem_used,
-        mem_total,
-        temp,
-        power_w: None,
-    })
+    Some(gpu_sample(name, util_raw as f64, mem_used, mem_total, (temp, None)))
 }
 
 fn query_macos_smart() -> Vec<SmartInfo> {

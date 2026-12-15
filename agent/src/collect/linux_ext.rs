@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::hw_parsers::{
-    decode_http_json_body, devices, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
+    children, decode_http_json_body, devices, gpu_sample, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
     parse_nvidia_proc_info, parse_nvidia_smi_csv, parse_smartctl_json, scan_drm_gpus_in,
     scan_nvme_sysfs_in, MAX_GPUS, MAX_SMART_DISKS,
 };
 use super::linux::{read_into, read_small_str, read_trim};
 use super::refresh::{run_cmd_bounded, Background, Refresh};
-use super::{round2_f64, ContainerInfo, GpuInfo, SmartInfo};
+use super::{round2_f64, shared, ContainerInfo, GpuInfo, Samples, SmartInfo};
 
 const CONTAINER_TTL: Duration = Duration::from_secs(10);
 const GPU_TTL: Duration = Duration::from_secs(5);
@@ -35,9 +35,9 @@ const SOCKET_CANDIDATES: &[&str] = &[
 pub(super) struct ExtSnapshot {
     pub containers_running: Option<u64>,
     pub containers_total: Option<u64>,
-    pub containers: Vec<ContainerInfo>,
-    pub gpus: Vec<GpuInfo>,
-    pub smart: Vec<SmartInfo>,
+    pub containers: Samples<ContainerInfo>,
+    pub gpus: Samples<GpuInfo>,
+    pub smart: Samples<SmartInfo>,
 }
 
 pub(super) fn collect_in_background(host_cores: u32) -> Background<ExtSnapshot> {
@@ -55,9 +55,14 @@ struct LinuxExtSampler {
     snapshot: ExtSnapshot,
     containers: Refresh,
     smart: Refresh,
-    prev_cgroup_cpu: HashMap<String, (u64, Instant)>,
-    cgroup_dir_cache: HashMap<String, PathBuf>,
+    groups: HashMap<String, Cgroup>,
     buf: String,
+}
+
+struct Cgroup {
+    dir: Option<PathBuf>,
+    cpu: Option<(u64, Instant)>,
+    seen: Instant,
 }
 
 impl LinuxExtSampler {
@@ -65,39 +70,30 @@ impl LinuxExtSampler {
         if self.containers.due(now, CONTAINER_TTL) {
             self.refresh_containers(now);
         }
-        self.snapshot.gpus = collect_linux_gpus();
+        let gpus = shared(collect_linux_gpus());
         if self.smart.due(now, SMART_TTL) {
-            self.snapshot.smart = collect_linux_smart();
+            self.snapshot.smart = shared(collect_linux_smart());
         }
-        self.snapshot.clone()
+        ExtSnapshot { gpus, ..self.snapshot.clone() }
     }
 
     fn refresh_containers(&mut self, now: Instant) {
         let response = query_container_socket();
         if response.is_none() {
-            self.prev_cgroup_cpu.clear();
+            self.groups.clear();
         }
-        let listing = response.as_deref()
-            .and_then(decode_http_json_body)
-            .as_deref()
-            .and_then(parse_containers_json);
+        let listing = response.and_then(|buf| parse_containers_json(&decode_http_json_body(&buf)?));
         let Some((running, total, raw_list)) = listing else {
             self.snapshot.containers_running = None;
             self.snapshot.containers_total = None;
-            self.snapshot.containers.clear();
+            self.snapshot.containers = None;
             return;
         };
 
-        let mut active_ids = Vec::with_capacity(raw_list.len());
-        let mut out = std::mem::take(&mut self.snapshot.containers);
-        out.clear();
-        out.reserve(raw_list.len());
-
+        let mut out = Vec::with_capacity(raw_list.len());
         for raw in raw_list {
             let (cpu, mem) = if raw.state == "running" && !raw.id.is_empty() {
-                let metrics = self.read_container_cgroup_metrics(&raw.id, now);
-                active_ids.push(raw.id);
-                metrics
+                self.read_container_cgroup_metrics(&raw.id, now)
             } else {
                 (0.0, 0)
             };
@@ -111,42 +107,33 @@ impl LinuxExtSampler {
             });
         }
 
-        if self.prev_cgroup_cpu.len() > active_ids.len() {
-            self.prev_cgroup_cpu.retain(|id, _| active_ids.iter().any(|a| a == id));
-        }
-        if self.cgroup_dir_cache.len() > 128 {
-            self.cgroup_dir_cache.clear();
-        }
-
+        // One entry per active ID, bounded by the parsed container limit.
+        self.groups.retain(|_, group| group.seen == now);
         self.snapshot.containers_running = Some(running);
         self.snapshot.containers_total = Some(total);
-        self.snapshot.containers = out;
+        self.snapshot.containers = shared(out);
     }
 
     fn read_container_cgroup_metrics(&mut self, id: &str, now: Instant) -> (f64, u64) {
-        // Only cache positive lookups. Failed probes must retry next time.
-        let cache = &mut self.cgroup_dir_cache;
-        let dir = match cache.get(id).filter(|dir| dir.exists()) {
-            Some(path) => path,
-            None => {
-                let Some(path) = find_container_cgroup_dir(id) else {
-                    cache.remove(id);
-                    return (0.0, 0);
-                };
-                cache.entry(id.to_owned()).insert_entry(path).into_mut()
-            }
+        let group = match self.groups.get_mut(id) {
+            Some(group) => group,
+            None => self.groups.entry(id.to_owned()).or_insert(Cgroup { dir: None, cpu: None, seen: now }),
         };
+        group.seen = now;
+        if group.dir.as_ref().is_none_or(|dir| !dir.exists()) {
+            group.dir = find_container_cgroup_dir(id);
+        }
+        let Some(dir) = &group.dir else { return (0.0, 0) };
 
         let mut small = [0u8; 64];
         // Memory: cgroup v2 `memory.current` minus reclaimable file cache, or v1 `memory.usage_in_bytes`.
-        let mem = if let Some(cur_str) = read_small_str(dir.join("memory.current"), &mut small) {
-            let cur = cur_str.trim().parse::<u64>().unwrap_or(0);
+        let mut bytes = |key| read_small_str(dir.join(key), &mut small)
+            .map(|text| text.trim().parse::<u64>().unwrap_or(0));
+        let mem = if let Some(cur) = bytes("memory.current") {
             let reclaim = read_into(dir.join("memory.stat"), &mut self.buf).map_or(0, parse_cgroup_mem_stat);
             cur.saturating_sub(reclaim)
-        } else if let Some(v1_str) = read_small_str(dir.join("memory.usage_in_bytes"), &mut small) {
-            v1_str.trim().parse::<u64>().unwrap_or(0)
         } else {
-            0
+            bytes("memory.usage_in_bytes").unwrap_or(0)
         };
 
         // CPU%: delta `usage_usec` over wall-clock elapsed microseconds.
@@ -155,12 +142,7 @@ impl LinuxExtSampler {
             .and_then(parse_cgroup_cpu_usec);
 
         let cpu = usec_now.and_then(|current| {
-            let sample = (current, now);
-            let Some(slot) = self.prev_cgroup_cpu.get_mut(id) else {
-                self.prev_cgroup_cpu.insert(id.to_owned(), sample);
-                return None;
-            };
-            let (before, at) = std::mem::replace(slot, sample);
+            let (before, at) = group.cpu.replace((current, now))?;
             let wall = now.saturating_duration_since(at).as_micros();
             (wall != 0).then(|| {
                 let percent = current.saturating_sub(before) as f64 / wall as f64 * 100.0;
@@ -201,35 +183,30 @@ fn find_container_cgroup_dir(id: &str) -> Option<PathBuf> {
         return None;
     }
     let cg_root = Path::new("/sys/fs/cgroup");
-    let direct = [
-        cg_root.join(format!("system.slice/docker-{id}.scope")),
-        cg_root.join(format!("docker/{id}")),
-        cg_root.join(format!("machine.slice/libpod-{id}.scope")),
-        cg_root.join(format!("libpod_parent/libpod-{id}")),
-        cg_root.join(format!("memory/docker/{id}")),
+    // Most Docker hosts resolve the first candidate. Defer path construction
+    // for the other layouts until the preceding lookup actually missed.
+    let paths = [
+        ("system.slice/docker-", ".scope"),
+        ("docker/", ""),
+        ("machine.slice/libpod-", ".scope"),
+        ("libpod_parent/libpod-", ""),
+        ("memory/docker/", ""),
     ];
-    for p in direct {
-        if p.exists() {
-            return Some(p);
+    for (prefix, suffix) in paths {
+        let path = cg_root.join(format!("{prefix}{id}{suffix}"));
+        if path.exists() {
+            return Some(path);
         }
     }
 
     // Rootless Podman / custom systemd slices place scopes under `user.slice/user-*.slice/...`.
     let targets = [format!("docker-{id}.scope"), format!("libpod-{id}.scope")];
-    let entries = fs::read_dir(cg_root).ok()?;
-    for e1 in entries.flatten() {
-        let p1 = e1.path();
-        if !e1.file_name().as_encoded_bytes().ends_with(b".slice") {
-            continue;
-        }
-        for t in &targets {
-            let cand = p1.join(t);
-            if cand.exists() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    children(cg_root)
+        .filter(|entry| entry.file_name().as_encoded_bytes().ends_with(b".slice"))
+        .find_map(|entry| {
+            let dir = entry.path();
+            targets.iter().map(|target| dir.join(target)).find(|path| path.exists())
+        })
 }
 
 // ---- NVIDIA Dynamic NVML (`dlopen`) + DRM GPU Discovery ----
@@ -239,40 +216,23 @@ fn collect_nvidia_gpus() -> Vec<GpuInfo> {
         return Vec::new();
     }
     static DRIVER: OnceLock<Option<Nvml>> = OnceLock::new();
-    if let Some(driver) = DRIVER.get_or_init(Nvml::try_load) {
-        let readings = driver.query_gpus();
-        if !readings.is_empty() {
-            return readings;
-        }
+    if let Some(list) = DRIVER.get_or_init(Nvml::try_load).as_ref().and_then(Nvml::query_gpus) {
+        return list;
     }
     // Static musl falls back to bounded CLI sampling, then procfs.
-    if let Some(stdout) = run_cmd_bounded("nvidia-smi", &SMI_FIELDS, Duration::from_secs(1)) {
-        if let Ok(text) = std::str::from_utf8(&stdout) {
-            let parsed = parse_nvidia_smi_csv(text);
-            if !parsed.is_empty() {
-                return parsed;
-            }
-        }
-    }
-
-    let mut fallback = Vec::new();
-    if let Ok(entries) = fs::read_dir("/proc/driver/nvidia/gpus") {
-        for e in entries.flatten().take(MAX_GPUS) {
-            if let Ok(info) = fs::read_to_string(e.path().join("information")) {
-                if let Some(model) = parse_nvidia_proc_info(&info) {
-                    fallback.push(GpuInfo {
-                        name: model,
-                        util: 0.0,
-                        mem_used: 0,
-                        mem_total: 0,
-                        temp: None,
-                        power_w: None,
-                    });
-                }
-            }
-        }
-    }
-    fallback
+    let output = run_cmd_bounded("nvidia-smi", &SMI_FIELDS, Duration::from_secs(1));
+    let list = output.as_deref().and_then(|data| std::str::from_utf8(data).ok())
+        .map(parse_nvidia_smi_csv).filter(|items| !items.is_empty());
+    list.unwrap_or_else(|| {
+        children(Path::new("/proc/driver/nvidia/gpus"))
+            .take(MAX_GPUS)
+            .filter_map(|device| {
+                let info = fs::read_to_string(device.path().join("information")).ok()?;
+                let name = parse_nvidia_proc_info(&info)?;
+                Some(gpu_sample(name, 0.0, 0, 0, (None, None)))
+            })
+            .collect()
+    })
 }
 
 fn collect_linux_gpus() -> Vec<GpuInfo> {
@@ -296,7 +256,7 @@ fn collect_linux_smart() -> Vec<SmartInfo> {
                 break;
             }
             let args = ["-j", "-A", "-H", "-n", "standby", &format!("/dev/{dev}")];
-            let result = run_cmd_bounded(&bin, &args, Duration::from_secs(2))
+            let result = run_cmd_bounded(bin, &args, Duration::from_secs(2))
                 .and_then(|out| parse_smartctl_json(&dev, &out));
             match (slot, result) {
                 (Some(row), Some(sample)) => {
@@ -314,13 +274,9 @@ fn collect_linux_smart() -> Vec<SmartInfo> {
     baseline
 }
 
-fn find_smartctl() -> Option<String> {
-    for candidate in ["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/local/sbin/smartctl"] {
-        if Path::new(candidate).exists() {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
+fn find_smartctl() -> Option<&'static str> {
+    ["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/local/sbin/smartctl"]
+        .into_iter().find(|path| Path::new(path).exists())
 }
 
 fn candidate_smart_block_devices() -> Vec<String> {

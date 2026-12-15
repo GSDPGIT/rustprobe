@@ -87,6 +87,9 @@ macro_rules! field_value {
     (slice, $s:ident, $b:expr, $c:expr, $v:expr) => {
         if $v.is_empty() { None } else { $s.project($b, $c, $v.as_slice()) }
     };
+    (shared, $s:ident, $b:expr, $c:expr, $v:expr) => {
+        $s.opt_ref($b, $c, $v.as_ref()).map(|items| items.as_ref())
+    };
     (reference, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.opt_ref($b, $c, $v.as_ref()) };
     (rounded, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, collect::round2($v)) };
     (load, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, $v.map(collect::round2)) };
@@ -117,6 +120,7 @@ macro_rules! snapshot_field {
     (rounded, $v:expr) => { Some(collect::round2($v)) };
     (optional_round, $v:expr) => { $v.map(collect::round2) };
     (load, $v:expr) => { Some($v.map(collect::round2)) };
+    (shared, $v:expr) => { $v.as_deref() };
     (slice, $v:expr) => { (!$v.is_empty()).then_some($v.as_slice()) };
     (copy, $v:expr) => { Some($v) };
     (text, $v:expr) => { Some($v.as_str()) };
@@ -219,9 +223,9 @@ define_sticky_codec! {
     (24, temp, f64, f64, optional_round),
     (25, containers_running, u64, u64, optional),
     (26, containers_total, u64, u64, optional),
-    (27, containers, Vec<ContainerInfo>, &'a [ContainerInfo], slice),
-    (28, gpus, Vec<GpuInfo>, &'a [GpuInfo], slice),
-    (29, smart, Vec<SmartInfo>, &'a [SmartInfo], slice),
+    (27, containers, collect::Samples<ContainerInfo>, &'a [ContainerInfo], shared),
+    (28, gpus, collect::Samples<GpuInfo>, &'a [GpuInfo], shared),
+    (29, smart, collect::Samples<SmartInfo>, &'a [SmartInfo], shared),
     (30, oom_kills, u64, u64, optional),
     (31, routes, Vec<RouteInfo>, &'a [RouteInfo], slice),
     (32, services, Vec<ServiceStatus>, &'a [ServiceStatus], slice),

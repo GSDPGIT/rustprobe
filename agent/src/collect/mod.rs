@@ -38,6 +38,15 @@ use unix::Driver;
 
 pub use network::{is_public, Ifaces};
 pub use crate::sticky::Metrics;
+
+// An absent device list allocates nothing; published samples are immutable.
+pub(crate) type Samples<T> = Option<Arc<[T]>>;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn shared<T>(items: Vec<T>) -> Samples<T> {
+    (!items.is_empty()).then(|| items.into())
+}
+
 pub use schema::{
     round2, round2_f64, ContainerInfo, DiskMount, Facts, GpuInfo, PveInfo, RouteInfo,
     ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
@@ -365,30 +374,32 @@ mod tests {
 
         base.containers_running = Some(1);
         base.containers_total = Some(2);
-        base.containers.push(ContainerInfo {
+        base.containers = super::shared(vec![ContainerInfo {
             name: "nginx".into(),
             image: "nginx:alpine".into(),
             state: "running".into(),
             status: "Up 2 hours".into(),
             cpu: 1.256,
             mem: 1_048_576,
-        });
-        base.gpus.push(GpuInfo {
+        }]);
+        base.gpus = super::shared(vec![GpuInfo {
             name: "AMD Instinct".into(),
             util: 78.544,
             mem_used: 1024,
             mem_total: 4096,
             temp: Some(64.129),
             power_w: None,
-        });
-        base.smart.push(SmartInfo {
+        }]);
+        base.smart = super::shared(vec![SmartInfo {
             device: "nvme0n1".into(),
             model: "Samsung 990 PRO".into(),
             health: "ok".into(),
             temp: Some(41.0),
             wear_pct: Some(3),
             power_hours: None,
-        });
+        }]);
+        let copy = base.clone();
+        assert!(Arc::ptr_eq(copy.gpus.as_ref().unwrap(), base.gpus.as_ref().unwrap()));
         let rich = serde_json::to_value(&base).unwrap().to_string();
         for expected in [r#""containers_running":1"#, r#""cpu":1.26"#, r#""util":78.54"#, r#""temp":64.13"#] {
             assert!(rich.contains(expected), "{rich}");

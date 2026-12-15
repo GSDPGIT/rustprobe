@@ -44,25 +44,23 @@ struct WinExtCollector {
     nvml: Option<Nvml>,
     smi_available: Option<bool>,
     gpu_refresh: Refresh,
-    cached_gpus: Vec<GpuInfo>,
 }
 
 impl WinExtCollector {
-    async fn sample(&mut self, now: Instant, due: bool) -> (Vec<GpuInfo>, Option<Vec<SmartInfo>>) {
+    async fn sample(&mut self, now: Instant, due: bool) -> (Option<Vec<GpuInfo>>, Option<Vec<SmartInfo>>) {
         let gpu_interval = if self.nvml.is_some() { GPU_CADENCE } else { SMI_CADENCE };
-        if self.gpu_refresh.due(now, gpu_interval) {
-            self.cached_gpus = self.collect_gpus().await;
-        }
+        let video = if self.gpu_refresh.due(now, gpu_interval) {
+            Some(self.collect_gpus().await)
+        } else {
+            None
+        };
         let disks = if due { Some(collect_windows_smart().await) } else { None };
-        (self.cached_gpus.clone(), disks)
+        (video, disks)
     }
 
     async fn collect_gpus(&mut self) -> Vec<GpuInfo> {
-        if let Some(nvml) = &self.nvml {
-            let list = nvml.query_gpus();
-            if !list.is_empty() {
-                return list;
-            }
+        if let Some(list) = self.nvml.as_ref().and_then(Nvml::query_gpus) {
+            return list;
         }
         if self.smi_available == Some(false) {
             return Vec::new();

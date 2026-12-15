@@ -212,7 +212,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
     )
 }
 
-fn gpu_sample(
+pub(super) fn gpu_sample(
     name: String,
     usage: f64,
     used: u64,

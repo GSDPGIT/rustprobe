@@ -21,33 +21,40 @@ impl Refresh {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-use super::{GpuInfo, SmartInfo};
+use super::{shared, GpuInfo, Samples, SmartInfo};
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) const GPU_CADENCE: Duration = Duration::from_secs(3);
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) type DeviceFeed = Background<(Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>)>;
+type Devices = (Samples<GpuInfo>, Samples<SmartInfo>, Option<f32>);
 
-// Native handles and runtimes stay on the worker. Both drivers publish GPU
-// data every poll and re-use the last disk sample for ten minutes.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type DeviceFeed = Background<Devices>;
+
+// None means the driver skipped this poll; Some(empty) clears a device list.
+// Both the background slot and outgoing metrics borrow the same sample storage.
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn device_poll(
-    mut read: impl FnMut(Instant, bool) -> (Vec<GpuInfo>, Option<Vec<SmartInfo>>),
-) -> impl FnMut(Instant) -> (Vec<GpuInfo>, Vec<SmartInfo>, Option<f32>) {
+    mut read: impl FnMut(Instant, bool) -> (Option<Vec<GpuInfo>>, Option<Vec<SmartInfo>>),
+) -> impl FnMut(Instant) -> Devices {
     let mut refresh = Refresh::default();
-    let mut disks = Vec::new();
+    let mut sensors = Devices::default();
     move |now| {
-        let (gpus, next) = read(now, refresh.due(now, Duration::from_secs(600)));
-        if let Some(list) = next {
-            disks = list;
+        let (video, storage) = read(now, refresh.due(now, Duration::from_secs(600)));
+        if video.is_some() || storage.is_some() {
+            let (gpus, disks, hottest) = &mut sensors;
+            if let Some(list) = video {
+                *gpus = shared(list);
+            }
+            if let Some(list) = storage {
+                *disks = shared(list);
+            }
+            let gpu = gpus.iter().flat_map(|list| list.iter().filter_map(|g| g.temp));
+            let disk = disks.iter().flat_map(|list| list.iter().filter_map(|s| s.temp));
+            *hottest = gpu.chain(disk).reduce(f64::max).map(|t| t as f32);
         }
-        let temp = gpus.iter()
-            .filter_map(|g| g.temp)
-            .chain(disks.iter().filter_map(|s| s.temp))
-            .reduce(f64::max)
-            .map(|t| t as f32);
-        (gpus, disks.clone(), temp)
+        sensors.clone()
     }
 }
 
@@ -158,9 +165,12 @@ fn device_cache_expires_at_ten_minutes_and_accepts_an_empty_refresh() {
             );
             sample.filter(|_| at == start).into_iter().collect()
         });
-        (Vec::new(), disks)
+        (None, disks)
     });
-    assert_eq!(poll(start).2, Some(41.0));
-    assert_eq!(poll(start + Duration::from_secs(599)).2, Some(41.0));
+    let first = poll(start);
+    let cached = poll(start + Duration::from_secs(599));
+    assert_eq!(first.2, Some(41.0));
+    assert_eq!(cached.2, Some(41.0));
+    assert!(Arc::ptr_eq(&first.1.unwrap(), &cached.1.unwrap()));
     assert_eq!(poll(start + Duration::from_secs(600)).2, None);
 }

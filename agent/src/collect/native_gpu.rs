@@ -1,5 +1,5 @@
 //! The driver ABI and sampling loop are shared; library lifetime belongs to the caller.
-use super::{hw_parsers::MAX_GPUS, round2_f64, GpuInfo};
+use super::{hw_parsers::{gpu_sample, MAX_GPUS}, round2_f64, GpuInfo};
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::ptr;
 
@@ -138,12 +138,13 @@ impl Nvml {
         }
     }
 
-    pub(super) fn query_gpus(&self) -> Vec<GpuInfo> {
+    pub(super) fn query_gpus(&self) -> Option<Vec<GpuInfo>> {
         let mut count = 0;
         if unsafe { (self.count)(&mut count) } != 0 {
-            return Vec::new();
+            return None;
         }
-        (0..count.min(MAX_GPUS as c_uint)).filter_map(|idx| self.sample(idx)).collect()
+        let list: Vec<_> = (0..count.min(MAX_GPUS as c_uint)).filter_map(|idx| self.sample(idx)).collect();
+        (!list.is_empty()).then_some(list)
     }
 
     fn sample(&self, index: c_uint) -> Option<GpuInfo> {
@@ -176,13 +177,6 @@ impl Nvml {
             let mut mw = 0;
             (unsafe { read(handle, &mut mw) } == 0 && mw > 0).then(|| round2_f64(f64::from(mw) / 1000.0))
         });
-        Some(GpuInfo {
-            name,
-            util: f64::from(load.gpu.min(100)),
-            mem_used: ram.used.min(ram.total),
-            mem_total: ram.total,
-            temp,
-            power_w,
-        })
+        Some(gpu_sample(name, f64::from(load.gpu), ram.used, ram.total, (temp, power_w)))
     }
 }
