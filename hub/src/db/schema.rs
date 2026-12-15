@@ -725,9 +725,9 @@ scenarios! {
         heartbeat_rename_preserves_tokens_samples_and_deleted_ids {
             let file = dir.0.join("pre-v26.db");
             let path = file.to_str().expect("fixture path");
+            let input = PushCheckInput { name: "daily".into(), ..PushCheckInput::default() };
             let (id, later, token) = {
                 let db = Db::open(path)?;
-                let input = PushCheckInput { name: "daily".into(), ..PushCheckInput::default() };
                 let (id, token) = db.create_push_check(&input)?;
                 let later = db.create_push_check(&input)?.0;
                 assert!(db.delete_push_check(later)?);
