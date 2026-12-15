@@ -6,9 +6,7 @@ use std::{borrow::Cow, fs, path::{Path, PathBuf}};
 use crate::transport::Deserialize;
 use super::{round2_f64, GpuInfo, SmartInfo};
 
-pub(super) const MAX_CONTAINERS: usize = 32;
-pub(super) const MAX_GPUS: usize = 8;
-pub(super) const MAX_SMART_DISKS: usize = 16;
+pub(super) use wire_codec::telemetry::{MAX_CONTAINERS, MAX_GPUS, MAX_SMART as MAX_SMART_DISKS};
 
 // Keep the value optional: a malformed "file" resets the cgroup fallback,
 // whereas other counters retain the most recent valid value.
@@ -42,23 +40,21 @@ pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "PascalCase")]
 pub(super) struct RawContainer {
     pub(super) id: String,
+    #[serde(rename = "Names", deserialize_with = "container_name")]
     pub(super) name: String,
     pub(super) image: String,
     pub(super) state: String,
     pub(super) status: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "PascalCase")]
-struct DockerContainerRow {
-    id: String,
-    names: Vec<String>,
-    image: String,
-    state: String,
-    status: String,
+fn container_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let names = Vec::<String>::deserialize(d)?;
+    let mut cleaned = names.iter().map(|s| s.trim().trim_start_matches('/'));
+    Ok(cleaned.find(|s| !s.is_empty()).unwrap_or_default().to_owned())
 }
 
 /// Extracts and decodes an HTTP/1.1 `200` JSON body (handling both `Content-Length`
@@ -104,35 +100,45 @@ fn decode_chunked(mut rest: &[u8]) -> Vec<u8> {
     data
 }
 
-/// Parses `/containers/json?all=1` into `(running_count, total_count, sorted_top_32)`.
-pub(super) fn parse_containers_json(json_bytes: &[u8]) -> Option<(u64, u64, Vec<RawContainer>)> {
-    let rows: Vec<DockerContainerRow> = serde_json::from_slice(json_bytes).ok()?;
-    let total = rows.len() as u64;
-    let mut running = 0u64;
-    let mut parsed: Vec<_> = rows
-        .into_iter()
-        .filter_map(|row| {
-            let state = row.state.trim().to_ascii_lowercase();
-            running += u64::from(state == "running");
-            let name = row
-                .names
-                .iter()
-                .map(|name| name.trim().trim_start_matches('/'))
-                .find(|name| !name.is_empty())
-                .map_or_else(|| row.id.chars().take(12).collect(), str::to_owned);
-            (!name.is_empty()).then(|| RawContainer {
-                id: row.id,
-                name,
-                image: row.image,
-                state: if state.is_empty() { "unknown".into() } else { state },
-                status: row.status,
-            })
-        })
-        .collect();
+type Inventory = (u64, u64, Vec<RawContainer>);
+struct DockerInventory;
 
-    parsed.sort_by(|a, b| a.name.cmp(&b.name));
-    parsed.truncate(MAX_CONTAINERS);
-    Some((running, total, parsed))
+impl<'de> serde::de::Visitor<'de> for DockerInventory {
+    type Value = Inventory;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of containers")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Inventory, A::Error> {
+        let mut visible = Vec::new();
+        let (mut running, mut total) = (0, 0);
+        while let Some(mut row) = rows.next_element::<RawContainer>()? {
+            total += 1;
+            let state = row.state.trim();
+            running += u64::from(state.eq_ignore_ascii_case("running"));
+            if row.name.is_empty() {
+                row.name = row.id.chars().take(12).collect();
+            }
+            if !row.name.is_empty() {
+                let before = |other: &RawContainer| other.name <= row.name;
+                if let Some(index) = super::prefix_slot(&mut visible, MAX_CONTAINERS, before) {
+                    row.state = if state.is_empty() { "unknown".into() } else { state.to_ascii_lowercase() };
+                    visible.insert(index, row);
+                }
+            }
+        }
+        Ok((running, total, visible))
+    }
+}
+
+// Keep validating and counting after the display limit. A bad tail or
+// trailing JSON must invalidate the sample, not publish a partial result.
+pub(super) fn parse_containers_json(bytes: &[u8]) -> Option<Inventory> {
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    let inventory = serde::Deserializer::deserialize_seq(&mut input, DockerInventory).ok()?;
+    input.end().ok()?;
+    Some(inventory)
 }
 
 pub(super) fn children(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
@@ -429,7 +435,27 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
 mod tests {
     use super::*;
 
-    use crate::scratch::TempDir;
+    #[test]
+    fn streamed_inventory_keeps_stable_prefix_and_checks_the_tail() {
+        use serde_json::json;
+
+        let mut rows: Vec<_> = (0..40).rev().map(|i| {
+            json!({"Id": i.to_string(), "Names": ["/same"], "State": " RUNNING "})
+        }).collect();
+        rows.push(json!({"Id": "abcdefghijklm", "Names": [" /", ""]}));
+        rows.push(json!({"State": "running"}));
+        let parse = |rows: &[_]| parse_containers_json(&serde_json::to_vec(rows).unwrap());
+        let (running, total, visible) = parse(&rows).unwrap();
+        assert_eq!((running, total, visible.len()), (41, 42, 32));
+        assert_eq!(visible[0].name, "abcdefghijkl");
+        assert_eq!(visible[0].state, "unknown");
+        assert_eq!(visible[1].id, "39");
+        assert_eq!(visible[31].id, "9");
+
+        rows.push(json!({"Names": [5]}));
+        assert!(parse(&rows).is_none());
+        assert!(parse_containers_json(b"[] trailing").is_none());
+    }
 
     #[test]
     fn docker_http_chunked_and_containers_json_parse_sort_and_count() {
@@ -476,60 +502,43 @@ mod tests {
         assert_eq!(parse_cgroup_mem_stat("file 18446744073709551615\nslab_reclaimable 1"), u64::MAX);
     }
 
-    #[test]
-    fn drm_sysfs_and_nvidia_parsers_extract_gpu_utilization_vram_temp_and_power() {
-        let tmp = TempDir::new("drm");
-        // Valid AMD card0 with VRAM + hwmon temp & power.
-        let c0 = tmp.0.join("card0").join("device");
-        let h0 = c0.join("hwmon").join("hwmon2");
-        fs::create_dir_all(&h0).unwrap();
-        fs::write(c0.join("vendor"), "0x1002\n").unwrap();
-        fs::write(c0.join("product_name"), "AMD Radeon PRO W7900\n").unwrap();
-        fs::write(c0.join("gpu_busy_percent"), "67\n").unwrap();
-        fs::write(c0.join("mem_info_vram_used"), "8589934592\n").unwrap();
-        fs::write(c0.join("mem_info_vram_total"), "48318382080\n").unwrap();
-        fs::write(h0.join("temp1_input"), "58500\n").unwrap();
-        fs::write(h0.join("power1_average"), "215400000\n").unwrap();
-
-        // Connector dir `card0-DP-1` and headless `card1` (`virtio_gpu` vendor `0x1af4`) must be ignored.
+    storage_case!(drm_sysfs_and_nvidia_parsers_extract_gpu_utilization_vram_temp_and_power, "drm", |tmp| {
+        for (file, value) in [
+            ("vendor", "0x1002"), ("product_name", "AMD Radeon PRO W7900"),
+            ("gpu_busy_percent", "67"), ("mem_info_vram_used", "8589934592"),
+            ("mem_info_vram_total", "48318382080"),
+            ("hwmon/hwmon2/temp1_input", "58500"), ("hwmon/hwmon2/power1_average", "215400000"),
+        ] {
+            tmp.write(&format!("card0/device/{file}"), format!("{value}\n"));
+        }
         fs::create_dir_all(tmp.0.join("card0-DP-1")).unwrap();
-        let c1 = tmp.0.join("card1").join("device");
-        fs::create_dir_all(&c1).unwrap();
-        fs::write(c1.join("vendor"), "0x1af4\n").unwrap();
+        tmp.write("card1/device/vendor", "0x1af4\n");
 
-        let drm_gpus = scan_drm_gpus_in(&tmp.0);
-        assert_eq!(drm_gpus.len(), 1);
-        assert_eq!(drm_gpus[0].name, "AMD Radeon PRO W7900");
-        assert_eq!(drm_gpus[0].util, 67.0);
-        assert_eq!(drm_gpus[0].mem_used, 8_589_934_592);
-        assert_eq!(drm_gpus[0].mem_total, 48_318_382_080);
-        assert_eq!(drm_gpus[0].temp, Some(58.5));
-        assert_eq!(drm_gpus[0].power_w, Some(215.4));
-
-        // NVIDIA procfs & nvidia-smi CSV fallback parsers.
         let proc_info = "Model: \t\t NVIDIA RTX 4090\nIRQ:   \t\t 142\n";
         assert_eq!(parse_nvidia_proc_info(proc_info).as_deref(), Some("NVIDIA RTX 4090"));
-
         let csv = "NVIDIA RTX 4090, 78.5, 16384, 24576, 64, 315.25\n";
-        let smi_gpus = parse_nvidia_smi_csv(csv);
-        assert_eq!(smi_gpus.len(), 1);
-        assert_eq!(smi_gpus[0].name, "NVIDIA RTX 4090");
-        assert_eq!(smi_gpus[0].util, 78.5);
-        assert_eq!(smi_gpus[0].mem_used, 16384 * 1024 * 1024);
-        assert_eq!(smi_gpus[0].mem_total, 24576 * 1024 * 1024);
-        assert_eq!(smi_gpus[0].temp, Some(64.0));
-        assert_eq!(smi_gpus[0].power_w, Some(315.25));
-    }
+        let amd = ("AMD Radeon PRO W7900", 67.0, 8_589_934_592u64, 48_318_382_080u64, 58.5, 215.4);
+        let nvidia = ("NVIDIA RTX 4090", 78.5, 16384 * 1024 * 1024, 24576 * 1024 * 1024, 64.0, 315.25);
+        for (rows, (name, usage, used, total, temp, power)) in [
+            (scan_drm_gpus_in(&tmp.0), amd),
+            (parse_nvidia_smi_csv(csv), nvidia),
+        ] {
+            assert_eq!(rows.len(), 1, "{name}");
+            let gpu = &rows[0];
+            assert_eq!(gpu.name, name);
+            assert_eq!(gpu.util, usage);
+            assert_eq!(gpu.mem_used, used);
+            assert_eq!(gpu.mem_total, total);
+            assert_eq!(gpu.temp, Some(temp));
+            assert_eq!(gpu.power_w, Some(power));
+        }
+    });
 
-    #[test]
-    fn nvme_sysfs_and_smartctl_json_parsers_evaluate_health_wear_and_hours() {
-        let tmp = TempDir::new("nvme");
-        let nv0 = tmp.0.join("nvme0");
-        fs::create_dir_all(nv0.join("nvme0n1")).unwrap();
-        fs::create_dir_all(nv0.join("hwmon1")).unwrap();
-        fs::write(nv0.join("model"), "Samsung SSD 990 PRO 2TB                 \n").unwrap();
-        fs::write(nv0.join("state"), "live\n").unwrap();
-        fs::write(nv0.join("hwmon1").join("temp1_input"), "41000\n").unwrap();
+    storage_case!(nvme_sysfs_and_smartctl_json_parsers_evaluate_health_wear_and_hours, "nvme", |tmp| {
+        fs::create_dir_all(tmp.0.join("nvme0/nvme0n1")).unwrap();
+        tmp.write("nvme0/model", "Samsung SSD 990 PRO 2TB                 \n");
+        tmp.write("nvme0/state", "live\n");
+        tmp.write("nvme0/hwmon1/temp1_input", "41000\n");
 
         let sysfs_list = scan_nvme_sysfs_in(&tmp.0);
         assert_eq!(sysfs_list.len(), 1);
@@ -581,5 +590,5 @@ mod tests {
         }"#;
         assert_eq!(parse_smartctl_json("sdb", crit_json).unwrap().health, "crit");
         const { assert!(MAX_CONTAINERS == 32 && MAX_GPUS == 8 && MAX_SMART_DISKS == 16) };
-    }
+    });
 }

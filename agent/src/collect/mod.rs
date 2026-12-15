@@ -59,6 +59,16 @@ use network::skip_iface;
 
 pub use schema::{Capacities, PingResult};
 
+// Reserve a place in a bounded, stable sorted prefix. An equal key goes
+// after its peers, as it would in a stable sort followed by truncation.
+fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool) -> Option<usize> {
+    let rank = rows.partition_point(precedes);
+    (rank < limit).then(|| {
+        rows.truncate(limit - 1);
+        rank
+    })
+}
+
 // Every eligible mount contributes to the totals. Keep the same stable
 // lexical prefix as sort + truncate, without retaining the entire table.
 #[derive(Clone, Default)]
@@ -72,7 +82,7 @@ struct DiskInventory {
 impl DiskInventory {
     // Small filesystems are included only in the totals.
     const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
-    const MAX_DISK_MOUNTS: usize = 16;
+    const MAX_DISK_MOUNTS: usize = wire_codec::telemetry::MAX_DISKS;
 
     fn record(
         &mut self,
@@ -82,13 +92,13 @@ impl DiskInventory {
     ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
-        if !self.totals_only && total > Self::MIN_DISK_MOUNT_BYTES {
-            let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
-            if index < Self::MAX_DISK_MOUNTS {
-                self.visible.truncate(Self::MAX_DISK_MOUNTS - 1);
-                let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
-                self.visible.insert(index, disk);
-            }
+        if self.totals_only || total <= Self::MIN_DISK_MOUNT_BYTES {
+            return;
+        }
+        let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
+        if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
+            let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
+            self.visible.insert(index, disk);
         }
     }
 }

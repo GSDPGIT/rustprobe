@@ -707,7 +707,6 @@ mod unix {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::scratch::TempDir;
 
     fn wire(value: &impl Serialize, expected: &str) {
         assert_eq!(serde_json::to_string(value).unwrap(), expected, "wire keys must stay in strict ASCII order");
@@ -787,18 +786,13 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
         assert_eq!(tracker.journal_cursor.as_deref(), Some("s=second;i=2;b=boot1"));
     }
 
-    #[test]
-    fn pve_vmlist_parser_counts_running_and_stopped_lxc_and_qemu_guests() {
-        let tmp = TempDir::new("pve");
+    storage_case!(pve_vmlist_parser_counts_running_and_stopped_lxc_and_qemu_guests, "pve", |tmp| {
         let root = &tmp.0;
-        fs::create_dir_all(root.join("run/qemu-server")).unwrap();
-        fs::write(root.join("run/qemu-server/100.pid"), "4321\n").unwrap();
+        tmp.write("run/qemu-server/100.pid", "4321\n");
 
-        fs::create_dir_all(root.join("sys/fs/cgroup/lxc/200")).unwrap();
-        fs::write(root.join("sys/fs/cgroup/lxc/200/cgroup.procs"), "8765\n").unwrap();
+        tmp.write("sys/fs/cgroup/lxc/200/cgroup.procs", "8765\n");
         // LXC 201 has empty `cgroup.procs` -> stopped.
-        fs::create_dir_all(root.join("sys/fs/cgroup/lxc/201")).unwrap();
-        fs::write(root.join("sys/fs/cgroup/lxc/201/cgroup.procs"), "\n").unwrap();
+        tmp.write("sys/fs/cgroup/lxc/201/cgroup.procs", "\n");
 
         let vmlist = r#"{
             "version": 1,
@@ -817,16 +811,14 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
         fs::create_dir_all(root.join("proc")).unwrap();
         let guests = GuestActivity::at(root);
         assert!(!guests.qemu("100"), "stale PID file");
-        fs::create_dir_all(root.join("var/run/qemu-server")).unwrap();
-        fs::write(root.join("var/run/qemu-server/100.pid"), "222").unwrap();
+        tmp.write("var/run/qemu-server/100.pid", "222");
         fs::create_dir_all(root.join("proc/222")).unwrap();
         assert!(guests.qemu("100"), "live secondary PID file");
-        fs::create_dir_all(root.join("proc/vz")).unwrap();
-        fs::write(root.join("proc/vz/veinfo"), " 201 7 0").unwrap();
+        tmp.write("proc/vz/veinfo", " 201 7 0");
         assert!(guests.lxc("201"), "empty cgroup with active OpenVZ fallback");
 
         wire(&info, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#);
-    }
+    });
 
     #[test]
     fn ups_readings_prefer_valid_direct_power_and_preserve_fractional_load() {
@@ -893,8 +885,7 @@ END APC  : 2026-12-02 02:00:00 +0000
         verify(&apc_info, 99, 20, 120, 2130, "ONLINE");
     }
 
-    #[test]
-    fn zfs_zpool_list_and_kstat_directory_parsers_sort_and_format_alphabetically() {
+    storage_case!(zfs_zpool_list_and_kstat_directory_parsers_sort_and_format_alphabetically, "zfs-kstat", |tmp| {
         let zpool_out = "\
 tank\t4398046511104\t1099511627776\tONLINE\n\
 backup\t2199023255552\t549755813888\tDEGRADED\n";
@@ -908,11 +899,9 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
 
         wire(&pools[1], r#"{"alloc":1099511627776,"health":"ONLINE","name":"tank","size":4398046511104}"#);
 
-        let tmp = TempDir::new("zfs-kstat");
         let kstat = &tmp.0;
-        fs::write(kstat.join("arcstats"), "header\n").unwrap();
-        fs::create_dir_all(kstat.join("rpool")).unwrap();
-        fs::write(kstat.join("rpool/state"), "ONLINE\n").unwrap();
+        tmp.write("arcstats", "header\n");
+        tmp.write("rpool/state", "ONLINE\n");
         let mut usage = ZfsUsage::default();
         usage.record("rpool/data", "/data", |_| Some((250, 750)));
         assert_eq!(usage.capacity("absent"), (0, 0));
@@ -921,11 +910,9 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
             kstat_pools,
             vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }]
         );
-    }
+    });
 
-    #[test]
-    fn ssh_event_remains_durable_until_matching_acknowledgment() {
-        let dir = TempDir::new("ssh-events");
+    storage_case!(ssh_event_remains_durable_until_matching_acknowledgment, "ssh-events", |dir| {
         let shared = new_shared_homelab(Some(&dir.0));
         {
             let mut g = shared.lock().unwrap();
@@ -940,5 +927,5 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
         assert_eq!(pending_ssh_event(&restarted).unwrap().id, "fixture");
         acknowledge_ssh_event(&restarted, "fixture");
         assert!(pending_ssh_event(&new_shared_homelab(Some(&dir.0))).is_none());
-    }
+    });
 }

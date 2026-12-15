@@ -450,7 +450,6 @@ fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) 
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use super::*;
     use crate::frontend::fixture::{app_at, manifest, Package};
@@ -593,28 +592,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn external_theme_fallback_and_symlink_escape_rejection() {
-        let tmp = crate::TempDir::new("ext-fallback");
+    storage_case!(external_theme_fallback_and_symlink_escape_rejection, "ext-fallback", |tmp| {
         let base = tmp.0.join("themes");
-        let write_rel = |rel: &str, data: &[u8]| {
-            let p = tmp.0.join(rel);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, data).unwrap();
-        };
         let mk_manifest = |short: &str| manifest(short, short, "1");
-        write_rel("themes/sample/theme.json", &mk_manifest("sample"));
-        write_rel(
+        tmp.write("themes/sample/theme.json", mk_manifest("sample"));
+        tmp.write(
             "themes/sample/dist/index.html",
             br#"<html>sample<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
         );
-        write_rel("themes/sample/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
-        write_rel("themes/sample/dist/apple-touch-icon.png", b"sample icon");
-        write_rel("themes/broken/theme.json", &mk_manifest("broken"));
-        write_rel("outside/escape/theme.json", &mk_manifest("escape"));
-        write_rel("outside/escape/dist/index.html", b"<html>escape</html>");
-        write_rel("themes/inner/theme.json", &mk_manifest("inner"));
-        write_rel("outside/dist/index.html", b"<html>inner</html>");
+        tmp.write("themes/sample/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
+        tmp.write("themes/sample/dist/apple-touch-icon.png", b"sample icon");
+        tmp.write("themes/broken/theme.json", mk_manifest("broken"));
+        tmp.write("outside/escape/theme.json", mk_manifest("escape"));
+        tmp.write("outside/escape/dist/index.html", b"<html>escape</html>");
+        tmp.write("themes/inner/theme.json", mk_manifest("inner"));
+        tmp.write("outside/dist/index.html", b"<html>inner</html>");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
@@ -647,5 +639,5 @@ mod tests {
             assert_eq!(fetch("/").1, builtin_html);
             assert!(themes(&shared).unwrap()[0].selected);
         }
-    }
+    });
 }

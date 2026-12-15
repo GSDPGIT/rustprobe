@@ -177,9 +177,7 @@ mod tests {
         assert_eq!(k1.open("enc:v1:broken"), "");
     }
 
-    #[test]
-    fn key_file_is_persisted_beside_database_and_reused_across_reopens() {
-        let dir = crate::TempDir::new("keyring");
+    storage_case!(key_file_is_persisted_beside_database_and_reused_across_reopens, "keyring", |dir| {
         let db_path = dir.0.join("rustprobe.db").to_string_lossy().into_owned();
         let k1 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
         let ct = k1.seal("persisted-secret").unwrap();
@@ -187,5 +185,5 @@ mod tests {
 
         let k2 = Keyring::load_or_create(&db_path, || Ok(())).unwrap();
         assert_eq!(k2.open(&ct), "persisted-secret");
-    }
+    });
 }

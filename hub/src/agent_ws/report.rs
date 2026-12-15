@@ -5,9 +5,15 @@ use crate::api::endpoint::{Deserialize, Serialize, Value};
 use anyhow::{ensure, Result};
 use serde_json::Number;
 use crate::tsdb::MetricSample;
+pub(super) use wire_codec::telemetry::{MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_SMART};
 pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
 pub(super) const IFACE_MAX_BYTES: usize = 1024;
+pub(super) const MAX_ROUTES: usize = 16;
+pub const MAX_SERVICES: usize = 32;
+pub(super) const MAX_UNLOCKS: usize = 16;
+pub(super) const MAX_PVE_GUESTS: usize = 64;
+pub(super) const MAX_ZFS_POOLS: usize = 16;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpsIdentity {
@@ -189,11 +195,9 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Limited<T,
 // Centralize list limits, text widths and empty/null handling. Guests
 // always yield a Vec; ZFS alone also accepts an explicit JSON null.
 macro_rules! report_lists {
-    ($($decode:ident: $kind:ident, $vis:vis $cap:ident = $limit:literal, $mode:ident,
+    ($($decode:ident: $kind:ident, $cap:ident, $mode:ident,
         { $($field:ident: $width:literal),+ } $(, |$row:ident| $adjust:expr)? ;)+) => {
         $(
-            $vis const $cap: usize = $limit;
-
             fn $decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<report_lists!(@out $mode $kind), D::Error> {
                 let Limited(mut rows) = report_lists!(@read $mode d $kind $cap);
                 for row in &mut rows {
@@ -220,17 +224,17 @@ macro_rules! report_lists {
 }
 
 report_lists! {
-    de_disks: DiskMount, pub(super) MAX_DISKS = 16, explicit, { mount: 256, fs: 64 };
-    de_containers: ContainerInfo, pub(super) MAX_CONTAINERS = 32, explicit,
+    de_disks: DiskMount, MAX_DISKS, explicit, { mount: 256, fs: 64 };
+    de_containers: ContainerInfo, MAX_CONTAINERS, explicit,
         { name: 128, image: 256, state: 32, status: 128 };
-    de_gpus: GpuInfo, pub(super) MAX_GPUS = 8, explicit,
+    de_gpus: GpuInfo, MAX_GPUS, explicit,
         { name: 128 }, |gpu| gpu.util = gpu.util.clamp(0.0, 100.0);
-    de_smart: SmartInfo, pub(super) MAX_SMART = 16, explicit, { device: 64, model: 128, health: 16 };
-    de_routes: RouteInfo, pub(super) MAX_ROUTES = 16, optional, { carrier: 16, detail: 128, line: 64 };
-    de_services: ServiceStatus, pub MAX_SERVICES = 32, optional, { detail: 128, kind: 16, name: 64, target: 128 };
-    de_unlocks: UnlockInfo, pub(super) MAX_UNLOCKS = 16, optional, { region: 16, service: 32, status: 16 };
-    de_guests: PveGuest, pub(super) MAX_PVE_GUESTS = 64, required, { kind: 16, name: 64, status: 24 };
-    de_zfs: ZfsPool, pub(super) MAX_ZFS_POOLS = 16, nullable,
+    de_smart: SmartInfo, MAX_SMART, explicit, { device: 64, model: 128, health: 16 };
+    de_routes: RouteInfo, MAX_ROUTES, optional, { carrier: 16, detail: 128, line: 64 };
+    de_services: ServiceStatus, MAX_SERVICES, optional, { detail: 128, kind: 16, name: 64, target: 128 };
+    de_unlocks: UnlockInfo, MAX_UNLOCKS, optional, { region: 16, service: 32, status: 16 };
+    de_guests: PveGuest, MAX_PVE_GUESTS, required, { kind: 16, name: 64, status: 24 };
+    de_zfs: ZfsPool, MAX_ZFS_POOLS, nullable,
         { name: 64, health: 24 }, |pool| pool.frag_pct = pool.frag_pct.min(100);
 }
 

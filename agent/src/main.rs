@@ -2,6 +2,7 @@
 //! Linux, Windows, macOS, and FreeBSD and streams signed/CBOR updates to the Hub.
 
 #[cfg(test)]
+#[macro_use]
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
 

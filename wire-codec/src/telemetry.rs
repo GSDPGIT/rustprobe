@@ -1,5 +1,11 @@
 //! Telemetry records with identical fields and serialization order at both endpoints.
 
+// Collection and validation must agree on the retained inventory sizes.
+pub const MAX_CONTAINERS: usize = 32;
+pub const MAX_DISKS: usize = 16;
+pub const MAX_GPUS: usize = 8;
+pub const MAX_SMART: usize = 16;
+
 // One policy for all sparse inspector records. The declaration order
 // below is also the serialization order used by the existing clients.
 macro_rules! records {

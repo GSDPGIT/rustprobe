@@ -46,24 +46,13 @@ fn selected_links<'a, 's>(
 }
 
 pub(super) struct Driver {
-    memory: MemorySource,
+    in_container: bool,
     sensors: TemperatureSources,
     scratch: String,
     iface_skip_cache: LinkCache,
     disk_io: CounterWindow,
     phys_disk_cache: HashMap<String, ((), bool)>,
     ext: Background<ExtSnapshot>,
-}
-
-enum MemorySource { Host, Cgroup }
-
-impl MemorySource {
-    fn group(&self) -> Option<std::path::PathBuf> {
-        match self {
-            Self::Host => None,
-            Self::Cgroup => locate_cgroup_dir(),
-        }
-    }
 }
 
 impl Driver {
@@ -75,22 +64,19 @@ impl Driver {
             read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_string());
         let mounts_slice = read_into("/proc/self/mounts", &mut scratch).unwrap_or_default();
         let container_kind = detect_container(Path::new("/"), mounts_slice);
-        let memory = if container_kind.is_some() { MemorySource::Cgroup } else { MemorySource::Host };
+        let in_container = container_kind.is_some();
         let virt_label = resolve_virtualization(container_kind, &kernel_release);
 
         let (cpu_model, raw_cores) = read_cpu_model_and_cores(&mut scratch);
-        let mut cpu_cores = raw_cores;
-        if let Some(cg_dir) = memory.group() {
-            if let Some(limit) = read_into(cg_dir.join("cpu.max"), &mut scratch) {
-                cpu_cores = parse_cgroup_cpu_quota(limit, cpu_cores);
-            }
-        }
+        let cpu_cores = in_container.then(locate_cgroup_dir).flatten()
+            .and_then(|dir| read_into(dir.join("cpu.max"), &mut scratch))
+            .map_or(raw_cores, |limit| parse_cgroup_cpu_quota(limit, raw_cores));
         let sensors = TemperatureSources::scan(Path::new(SYS_THERMAL), Path::new(SYS_HWMON));
         scratch.clear();
 
         let identity = Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores);
         let driver = Self {
-            memory,
+            in_container,
             sensors,
             scratch,
             iface_skip_cache: HashMap::new(),
@@ -108,22 +94,20 @@ impl Driver {
 
     pub(super) fn capacity_sample(&mut self, inventory: DiskInventory) -> Storage {
         let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
-        let arc = match self.memory {
-            MemorySource::Cgroup => 0,
-            MemorySource::Host => read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch)
-                .map_or(0, parse_zfs_arc_shrinkable),
-        };
-        let host = mem.usage(arc);
-        let (total, used, cache) = match self.memory.group() {
-            Some(dir) => {
+        let (total, used, cache) = if self.in_container {
+            let host = mem.usage(0);
+            locate_cgroup_dir().map_or(host, |dir| {
                 let mut max = [0; 64];
                 let mut cur = [0; 64];
                 let limit = read_small_str(dir.join("memory.max"), &mut max).unwrap_or_default();
                 let current = read_small_str(dir.join("memory.current"), &mut cur).unwrap_or_default();
                 let stat = read_into(dir.join("memory.stat"), &mut self.scratch).unwrap_or_default();
                 apply_cgroup_memory(host, limit, current, stat)
-            }
-            None => host,
+            })
+        } else {
+            let arc = read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch)
+                .map_or(0, parse_zfs_arc_shrinkable);
+            mem.usage(arc)
         };
         let disks = read_into("/proc/self/mounts", &mut self.scratch)
             .map(|mounts| scan_disks(mounts, Path::new(SYS_BTRFS), inventory))
@@ -269,9 +253,7 @@ mod tests {
         assert_eq!(super::super::CpuSample::advance(&mut baseline, Some(b)), (busy, iow, stl));
     }
 
-    #[test]
-    fn physical_disks_and_temp_sensors_filter_correctly() -> std::io::Result<()> {
-        let dir = TempDir::new("blk-temp");
+    storage_case!(physical_disks_and_temp_sensors_filter_correctly, "blk-temp", |dir| {
         let blk = dir.0.join("block");
         // Each row models both sysfs topology and the associated diskstats entry.
         let mut sample = String::new();
@@ -302,30 +284,21 @@ mod tests {
         let hwmon = dir.0.join("hwmon");
         let sample = || TemperatureSources::scan(&thermal, &hwmon).peak().map(round2);
         for (index, kind, value) in [(0, "acpitz", "35000"), (1, "x86_pkg_temp", "250000")] {
-            let zone = thermal.join(format!("thermal_zone{index}"));
-            fs::create_dir_all(&zone)?;
-            fs::write(zone.join("type"), format!("{kind}\n"))?;
-            fs::write(zone.join("temp"), format!("{value}\n"))?;
+            dir.write(&format!("thermal/thermal_zone{index}/type"), format!("{kind}\n"));
+            dir.write(&format!("thermal/thermal_zone{index}/temp"), format!("{value}\n"));
         }
         assert_eq!(sample(), Some(35.0));
 
-        let chip = hwmon.join("hwmon0");
-        fs::create_dir_all(&chip)?;
-        fs::write(chip.join("name"), "k10temp\n")?;
+        dir.write("hwmon/hwmon0/name", "k10temp\n");
         for (i, milli) in [58250, 64750, -50000].into_iter().enumerate() {
-            fs::write(chip.join(format!("temp{}_input", i + 1)), format!("{milli}\n"))?;
+            dir.write(&format!("hwmon/hwmon0/temp{}_input", i + 1), format!("{milli}\n"));
         }
         assert_eq!(sample(), Some(64.75));
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn mounts_dedup_btrfs_zfs_shadowed_and_overlay() {
-        let dir = TempDir::new("btrfs");
-        let devs = dir.0.join("1111-2222/devices");
-        fs::create_dir_all(&devs).unwrap();
-        fs::write(devs.join("sdb1"), "").unwrap();
-        fs::write(devs.join("sdc1"), "").unwrap();
+    storage_case!(mounts_dedup_btrfs_zfs_shadowed_and_overlay, "btrfs", |dir| {
+        dir.write("1111-2222/devices/sdb1", "");
+        dir.write("1111-2222/devices/sdc1", "");
 
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
         let mut table = String::new();
@@ -379,10 +352,9 @@ mod tests {
             let table = format!("{dev} / {kind} rw 0 0\ntmpfs /etc/hosts tmpfs rw 0 0\n");
             assert_eq!(list_real_mountpoints(&table), vec!["/"]);
         }
-    }
+    });
 
-    #[test]
-    fn sockets_arm_cpus_containers_and_ifaces_behave_as_specified() {
+    storage_case!(sockets_arm_cpus_containers_and_ifaces_behave_as_specified, "virt", |root| {
         let v4 = "TCP: inuse 78 orphan 1 tw 7\nUDP: inuse 2\nUDPLITE: inuse 3\n";
         let v6 = "TCP6: inuse 5\nUDP6: inuse 4\nUDPLITE6: inuse 1\n";
         assert_eq!(parse_sockstat(v4, Some(v6)), Some((83, 10)));
@@ -408,15 +380,12 @@ mod tests {
             assert_eq!(decode_arm_cpu(&cpuinfo).as_deref(), model);
         }
 
-        let root = TempDir::new("virt");
-        fs::create_dir_all(root.0.join("run/systemd")).unwrap();
-        fs::write(root.0.join("run/systemd/container"), "lxc\n").unwrap();
+        root.write("run/systemd/container", "lxc\n");
         assert_eq!(detect_container(&root.0, "").as_deref(), Some("lxc"));
         assert_eq!(resolve_virtualization(None, "6.6.87.2-microsoft-standard-WSL2"), "wsl");
 
         let sys = TempDir::new("net");
-        fs::create_dir_all(sys.0.join("tun_p")).unwrap();
-        fs::write(sys.0.join("tun_p/tun_flags"), "0x1001\n").unwrap();
+        sys.write("tun_p/tun_flags", "0x1001\n");
         assert!(!is_reportable_addr(&sys.0, "tun_p", "203.0.113.8".parse().unwrap()));
         fs::create_dir_all(sys.0.join("vmbr0/brif/eno1")).unwrap();
         fs::create_dir_all(sys.0.join("eno1/device")).unwrap();
@@ -449,13 +418,12 @@ mod tests {
         }
 
         let mut cache = LinkCache::default();
-        fs::create_dir_all(sys.0.join("vx100")).unwrap();
-        fs::write(sys.0.join("vx100/ifindex"), "13\n").unwrap();
-        fs::write(sys.0.join("vx100/type"), "1\n").unwrap();
-        fs::write(sys.0.join("vx100/uevent"), "DEVTYPE=vxlan\n").unwrap();
+        sys.write("vx100/ifindex", "13\n");
+        sys.write("vx100/type", "1\n");
+        sys.write("vx100/uevent", "DEVTYPE=vxlan\n");
         assert!(is_counted_elsewhere_cached(&sys.0, "vx100", &mut cache));
         assert!(is_counted_elsewhere_cached(&sys.0, "vx100", &mut cache));
-    }
+    });
 
     #[test]
     fn host_crosscheck_with_free_df_and_virt() {

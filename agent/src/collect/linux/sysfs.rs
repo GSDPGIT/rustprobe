@@ -87,9 +87,7 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
             }
             _ => continue,
         };
-        if let Some(bytes) = kibibytes(tail) {
-            *slot = bytes;
-        }
+        *slot = kibibytes(tail).unwrap_or(*slot);
     }
     let file = buffers.saturating_add(cached);
     let fallback = free.saturating_add(file);
@@ -108,16 +106,14 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
 
 pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
     let (mut cur_size, mut min_floor) = (0u64, 0u64);
-    for row in content.lines() {
-        let mut cols = row.split_ascii_whitespace();
-        let target = match cols.next() {
+    for line in content.lines() {
+        let mut cols = line.split_ascii_whitespace();
+        let slot = match cols.next() {
             Some("size") => &mut cur_size,
             Some("c_min") => &mut min_floor,
             _ => continue,
         };
-        if let Some(bytes) = cols.nth(1).and_then(|value| value.parse::<u64>().ok()) {
-            *target = bytes;
-        }
+        *slot = cols.nth(1).and_then(|n| n.parse().ok()).unwrap_or(*slot);
     }
     cur_size.saturating_sub(min_floor)
 }
@@ -228,13 +224,20 @@ pub(super) fn parse_transient_v6(table: &str) -> Vec<Ipv6Addr> {
         .collect()
 }
 
+// Select the two counters by zero-based column, without allocating or
+// treating a missing column as a zero during a partial proc read.
+fn counters<'a>(
+    name: &'a str, mut cols: std::str::SplitAsciiWhitespace<'_>, first: usize, second: usize,
+) -> Option<(&'a str, u64, u64)> {
+    let a = cols.nth(first)?.parse().ok()?;
+    let b = cols.nth(second - first - 1)?.parse().ok()?;
+    Some((name, a, b))
+}
+
 pub(super) fn iter_net_dev(table: &str) -> impl Iterator<Item = (&str, u64, u64)> {
-    table.lines().skip(2).filter_map(|row| {
-        let (iface, counters) = row.split_once(':')?;
-        let mut cols = counters.split_ascii_whitespace();
-        let rx = cols.next()?.parse::<u64>().ok()?;
-        let tx = cols.nth(7)?.parse::<u64>().ok()?;
-        Some((iface.trim(), rx, tx))
+    table.lines().skip(2).filter_map(|line| {
+        let (interface, data) = line.split_once(':')?;
+        counters(interface.trim(), data.split_ascii_whitespace(), 0, 8)
     })
 }
 
@@ -294,12 +297,9 @@ pub(super) fn is_counted_elsewhere(sys_net: &Path, iface: &str) -> bool {
 }
 
 pub(super) fn iter_diskstats(content: &str) -> impl Iterator<Item = (&str, u64, u64)> {
-    content.lines().filter_map(|row| {
-        let mut cols = row.split_ascii_whitespace();
-        let name = cols.nth(2)?;
-        let rd_sectors = cols.nth(2)?.parse::<u64>().ok()?;
-        let wr_sectors = cols.nth(3)?.parse::<u64>().ok()?;
-        Some((name, rd_sectors, wr_sectors))
+    content.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        counters(fields.nth(2)?, fields, 2, 6)
     })
 }
 
@@ -409,46 +409,26 @@ pub(super) fn read_socket_totals() -> (u32, u32) {
     )
 }
 
-pub(super) fn count_socket_table(mut src: impl Read, skip_time_wait: bool) -> std::io::Result<u32> {
-    let mut chunk = [0u8; READ_BUF_CAP];
-    let mut head = [0u8; 128];
-    let mut head_len = 0usize;
-    let mut on_header = true;
+pub(super) fn count_socket_table(src: impl Read, skip_time_wait: bool) -> std::io::Result<u32> {
+    use std::io::{BufRead, BufReader};
+    let mut table = BufReader::with_capacity(READ_BUF_CAP, src);
+    table.skip_until(b'\n')?;
     let mut total = 0u32;
-
-    let tally = |total: &mut u32, line: &[u8]| {
-        let mut cols = line.split(u8::is_ascii_whitespace).filter(|c| !c.is_empty());
-        if cols.next().is_some() && (!skip_time_wait || cols.nth(2) != Some(b"06")) {
-            *total = total.saturating_add(1);
-        }
-    };
-
+    let mut head = Vec::with_capacity(128);
+    // Only the first four fields matter. Never buffer a full oversized row.
     loop {
-        let n = match src.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        for seg in chunk[..n].split_inclusive(|&b| b == b'\n') {
-            if !on_header {
-                let take = seg.len().min(head.len() - head_len);
-                head[head_len..head_len + take].copy_from_slice(&seg[..take]);
-                head_len += take;
-            }
-            if seg.ends_with(b"\n") {
-                if !on_header {
-                    tally(&mut total, &head[..head_len]);
-                }
-                head_len = 0;
-                on_header = false;
-            }
+        head.clear();
+        if table.by_ref().take(128).read_until(b'\n', &mut head)? == 0 {
+            return Ok(total);
+        }
+        if !head.ends_with(b"\n") {
+            table.skip_until(b'\n')?;
+        }
+        let mut fields = head.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
+        if fields.next().is_some() && (!skip_time_wait || fields.nth(2) != Some(b"06")) {
+            total = total.saturating_add(1);
         }
     }
-    if !on_header && head_len > 0 {
-        tally(&mut total, &head[..head_len]);
-    }
-    Ok(total)
 }
 
 pub(super) fn count_running_procs() -> u32 {
@@ -465,21 +445,17 @@ pub(super) fn count_running_procs() -> u32 {
 }
 
 pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {
-    if read_into("/proc/cpuinfo", buf).is_none() {
-        return ("unknown".to_string(), 1);
-    }
+    let Some(info) = read_into("/proc/cpuinfo", buf) else { return ("unknown".into(), 1) };
     let mut model = None;
     let mut cores = 0u32;
-    for row in buf.lines() {
+    for row in info.lines() {
         cores += u32::from(row.starts_with("processor"));
-        if model.is_none() {
-            let Some((key, value)) = row.split_once(':') else { continue };
-            if matches!(key.trim(), "model name" | "Model" | "cpu model") {
-                model = Some(value.trim().to_owned());
-            }
-        }
+        model = model.or_else(|| {
+            let (key, value) = row.split_once(':')?;
+            matches!(key.trim(), "model name" | "Model" | "cpu model").then(|| value.trim().to_owned())
+        });
     }
-    let name = model.or_else(|| decode_arm_cpu(buf)).unwrap_or_else(|| "unknown".to_owned());
+    let name = model.or_else(|| decode_arm_cpu(info)).unwrap_or_else(|| "unknown".to_owned());
     (name, cores.max(1))
 }
 
