@@ -3,7 +3,7 @@ import { Badge, Button, Card, Input, Switch } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
-import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
 import { type RowEditor, useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
@@ -102,14 +102,17 @@ function ChannelEditorDialog({ initial, editing, knownGroups, onClose, onSaved }
         placeholder={spec.targetPh}
       />
       {spec.secretKind !== "none" && (
-        <Field label={spec.secretLbl || "密钥"} hint={editing && initial.secret_set ? (dropSecret ? "保存后将清除已存密钥" : "已设置，留空保持不变") : spec.secretHint}
-          action={editing && initial.secret_set && !spec.secretReq ? <button type="button" onClick={() => setDropSecret((v) => !v)} className="text-xs text-muted-foreground hover:text-foreground hover:underline">{dropSecret ? "取消清除" : "清除已存密钥"}</button> : undefined}>
-          {spec.secretKind === "multiline"
+        fieldBody({
+          label: spec.secretLbl || "密钥",
+          hint: editing && initial.secret_set ? (dropSecret ? "保存后将清除已存密钥" : "已设置，留空保持不变") : spec.secretHint,
+          action: editing && initial.secret_set && !spec.secretReq ? <button type="button" onClick={() => setDropSecret((v) => !v)} className="text-xs text-muted-foreground hover:text-foreground hover:underline">{dropSecret ? "取消清除" : "清除已存密钥"}</button> : undefined,
+        },
+          spec.secretKind === "multiline"
             ? <textarea rows={2} className={TEXTAREA} {...secretControl} />
-            : <Input type="password" autoComplete="off" {...secretControl} />}
-        </Field>
+            : <Input type="password" autoComplete="off" {...secretControl} />
+        )
       )}
-      <Field label="绑定节点分组" hint={groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警`}>
+      {fieldBody({ label: "绑定节点分组", hint: groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警` },
         <Stack space={2} className="rounded-xl border bg-muted/20 p-3">
           <Flow wrap align="stretch" gap={1.5}>
             {filterPills("全站所有节点", groupPool.map(group => [group, group]), groups, setGroups)}
@@ -119,12 +122,15 @@ function ChannelEditorDialog({ initial, editing, knownGroups, onClose, onSaved }
             <Button type="button" size="xs" variant="outline" disabled={!extraGroup.trim()} onClick={addGroup}>添加分组</Button>
           </Flow>
         </Stack>
-      </Field>
-      <Field label="订阅事件类别" hint={events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`}>
+      )}
+      {fieldBody({
+        label: "订阅事件类别",
+        hint: events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`,
+      },
         <Flow wrap align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
           {filterPills("全部事件", EVENTS, events, setEvents, true)}
         </Flow>
-      </Field>
+      )}
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" checked={enabled} onChange={setEnabled} />
     </>)
 }

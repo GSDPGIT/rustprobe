@@ -549,37 +549,21 @@ export function renderGuideCode(template: string, site: string): string {
 export function filterGuideSections(query: string): GuideSection[] {
   const q = query.trim().toLowerCase()
   if (!q) return GUIDE_SECTIONS
-  return GUIDE_SECTIONS.filter((s) => {
-    if (
-      s.title.toLowerCase().includes(q)
-      || s.shortTitle.toLowerCase().includes(q)
-      || s.summary.toLowerCase().includes(q)
-      || s.keywords.some((k) => k.toLowerCase().includes(q))
-    ) {
-      return true
+  const match = (text?: string) => text?.toLowerCase().includes(q)
+  function inBlock(block: GuideBlock): boolean | undefined {
+    switch (block.type) {
+      case "heading": return match(block.title) || match(block.subtitle)
+      case "paragraph": return match(block.text)
+      case "callout": return match(block.title) || match(block.text)
+      case "steps": return block.items.some(item => match(item.title) || match(item.detail))
+      case "table": return block.headers.some(match) || block.rows.some(row => row.some(match))
+      case "code": return match(block.title) || match(block.code)
+      case "shortcuts":
+        return block.items.some(item => match(item.feature) || match(item.location) || match(item.keySetting))
     }
-    return s.blocks.some((b) => {
-      switch (b.type) {
-        case "heading":
-          return b.title.toLowerCase().includes(q) || (b.subtitle?.toLowerCase().includes(q) ?? false)
-        case "paragraph":
-          return b.text.toLowerCase().includes(q)
-        case "callout":
-          return b.title.toLowerCase().includes(q) || b.text.toLowerCase().includes(q)
-        case "steps":
-          return b.items.some((i) => i.title.toLowerCase().includes(q) || i.detail.toLowerCase().includes(q))
-        case "table":
-          return b.headers.some((h) => h.toLowerCase().includes(q)) || b.rows.some((r) => r.some((c) => c.toLowerCase().includes(q)))
-        case "code":
-          return (b.title?.toLowerCase().includes(q) ?? false) || b.code.toLowerCase().includes(q)
-        case "shortcuts":
-          return b.items.some(
-            (i) =>
-              i.feature.toLowerCase().includes(q)
-              || i.location.toLowerCase().includes(q)
-              || i.keySetting.toLowerCase().includes(q),
-          )
-      }
-    })
-  })
+  }
+  return GUIDE_SECTIONS.filter(section =>
+    match(section.title) || match(section.shortTitle) || match(section.summary)
+    || section.keywords.some(match) || section.blocks.some(inBlock),
+  )
 }

@@ -24,13 +24,19 @@ const readLogs = listReader<AlertLogItem>("/notify-logs", "logs")
 export function AlertLogsPanel() {
   const { rows, refresh, replace: setRows } = useCollection(readLogs)
   const [scope, setScope] = useState<"all" | "failed" | "ok">("all")
-  const [loading, setLoading] = useState(false)
+  const [loading, reload] = useDialogSave()
   const [retryingId, retry] = usePendingAction<number | null>(null)
   const [confirmPurge, setConfirmPurge] = useState(false)
   const [purging, purge] = useDialogSave()
 
-  const all = rows ?? [], okCount = all.filter((i) => DELIVERED.has(i.status)).length
-  const visible = all.filter((i) => scope === "all" || (scope === "ok" ? DELIVERED.has(i.status) : !DELIVERED.has(i.status)))
+  const all = rows ?? []
+  const visible: AlertLogItem[] = scope === "all" ? all : []
+  let okCount = 0
+  for (const row of all) {
+    const ok = DELIVERED.has(row.status)
+    if (ok) okCount++
+    if (scope !== "all" && ok === (scope === "ok")) visible.push(row)
+  }
 
   const retryEntry = (id: number) => retry(id, async () => {
     await api(`/notify-logs/${id}/retry`, { method: "POST", body: "{}" })
@@ -48,7 +54,7 @@ export function AlertLogsPanel() {
       <Flow wrap split>
         <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
         <Flow>
-          <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh().finally(() => setLoading(false)) }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
+          <Button size="sm" variant="outline" disabled={loading} onClick={() => reload(refresh)}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
           <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
         </Flow>
       </Flow>

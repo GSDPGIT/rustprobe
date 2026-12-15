@@ -2,7 +2,7 @@ import { Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
 import { Badge, Button, Card, Input, Switch, SettingsPanel } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { Disclosure, SegmentField, foldSection, Field, MultilineField, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { Disclosure, SegmentField, foldSection, fieldBody, MultilineField, OptionRow, Segments, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
@@ -192,7 +192,7 @@ export default function Notify() {
             <Columns className="lg:grid-cols-3">
               {fields(NOTIFY_RESOURCE_RULES, true)}
             </Columns>
-            <Field label="全局告警生效节点分组（留空表示全部节点分组）" hint="逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）">
+            {fieldBody({ label: "全局告警生效节点分组（留空表示全部节点分组）", hint: "逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）" },
               <Stack space={2}>
                 <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
                 {allGroups.length > 0 && (
@@ -209,7 +209,7 @@ export default function Notify() {
                   </Flow>
                 )}
               </Stack>
-            </Field>
+            )}
             <Columns gap={3} className="pt-1">
               {MAIN_TOGGLES.map(switchField)}
             </Columns>

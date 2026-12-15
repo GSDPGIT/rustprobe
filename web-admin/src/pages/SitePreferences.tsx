@@ -3,7 +3,7 @@ import { Badge, Button, Card } from "@/components/ui"
 import { showFailure } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { Upload } from "lucide-react"
-import { useFileChoice, foldSection, Field, SwitchRow, TextField } from "@/components/FieldKit"
+import { useFileChoice, foldSection, fieldBody, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
 import { browserClock, hubZoneName, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
@@ -103,7 +103,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
       <Card variant="panel">
         <Columns>
           {general.map(({ key, ...input }) => <TextField key={key} {...input} {...text(key)} />)}
-          <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
+          {fieldBody({ label: "站点图标", hint: "标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留" },
             <Flow>
               {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
               <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
@@ -111,17 +111,19 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
               {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
               {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}
             </Flow>
-          </Field>
-          <Field label="时区" hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}>
-            <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
-            {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
-            {hubOffset !== browser.offset && (
-              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
-                <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browser.offset)}</span>
-                {matchedZone && s.timezone !== matchedZone && <Button size="xs" variant="outline" onClick={() => set("timezone", matchedZone)}>改用 {matchedZone}</Button>}
-              </p>
-            )}
-          </Field>
+          )}
+          {fieldBody({ label: "时区", hint: `今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}` },
+            <>
+              <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
+              {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
+              {hubOffset !== browser.offset && (
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
+                  <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browser.offset)}</span>
+                  {matchedZone && s.timezone !== matchedZone && <Button size="xs" variant="outline" onClick={() => set("timezone", matchedZone)}>改用 {matchedZone}</Button>}
+                </p>
+              )}
+          </>
+          )}
           <TextField {...proxy} />
         </Columns>
         <Stack>

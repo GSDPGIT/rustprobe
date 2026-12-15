@@ -2,7 +2,7 @@ import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Badge, Button, Input } from "@/components/ui"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
-import { SegmentField, LiteralField, foldSection, ConfirmDialog, Field, editorDialog, TextField } from "@/components/FieldKit"
+import { SegmentField, LiteralField, foldSection, ConfirmDialog, fieldBody, editorDialog, TextField } from "@/components/FieldKit"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { type RowEditor, useDraft, useFormSave, useRowEditor, useConfirmDelete } from "@/lib/useDialogSave"
 
@@ -64,18 +64,20 @@ function UserEditorDialog({ initial, editing, knownGroups, onClose, onSaved }: R
       </Columns>
       <SegmentField label="角色权限 (Role)" hint={roleInfo.desc} groupLabel="子账号角色" value={role} onPick={value => set("role", value)} options={ROLES} />
       {role !== "admin" && (
-        <Field label="允许访问的节点分组 (allowed_groups)" hint="逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）">
-          <Input {...input("groupText")} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
-          {knownGroups.length > 0 && (
-            <Flow wrap gap={1.5} className="pt-1">
-              <span className="text-[11px] text-muted-foreground">点选现有分组：</span>
-              {knownGroups.map((g) => (
-                <button key={g} type="button" onClick={() => toggleGroup(g)}
-                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${picked.includes(g) ? "border-primary bg-primary text-primary-foreground font-medium" : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"}`}>{g}</button>
-              ))}
-            </Flow>
-          )}
-        </Field>
+        fieldBody({ label: "允许访问的节点分组 (allowed_groups)", hint: "逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）" },
+          <>
+            <Input {...input("groupText")} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
+            {knownGroups.length > 0 && (
+              <Flow wrap gap={1.5} className="pt-1">
+                <span className="text-[11px] text-muted-foreground">点选现有分组：</span>
+                {knownGroups.map((g) => (
+                  <button key={g} type="button" onClick={() => toggleGroup(g)}
+                    className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${picked.includes(g) ? "border-primary bg-primary text-primary-foreground font-medium" : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"}`}>{g}</button>
+                ))}
+              </Flow>
+            )}
+        </>
+        )
       )}
     </>)
 }

@@ -1,31 +1,5 @@
 import { api, failure, send } from "./http.ts"
-import type {
-  BatchNodesRequest,
-  BatchNodesResponse,
-  DdnsRule,
-  DdnsRulePayload,
-  DomainWatch,
-  DomainWatchPayload,
-  FxRates,
-  GitopsFormat,
-  GitopsImportResult,
-  IncidentItem,
-  LatencyMatrixResponse,
-  PanelUser,
-  PanelUserPayload,
-  PathProbeMeasurement,
-  PathProbeNode,
-  PathProbeRequest,
-  PingTask,
-  PushCheck,
-  PushCheckPayload,
-  PushCheckUpdatePayload,
-  RemoteBackupResult,
-  ReprobeNodeResponse,
-  StatusPageItem,
-  StatusSubscriber,
-  UserRole,
-} from "./types.ts"
+import type * as Contract from "./types.ts"
 
 export const jsonInit = (method: string, body?: unknown): RequestInit => ({
   method,
@@ -53,35 +27,35 @@ const crudApi = <T, C, U = C>(base: string, ...listKeys: string[]) => ({
     },
   })
 
-export const fetchLatencyMatrix = (hours = 24) => api<LatencyMatrixResponse>(`/latency-matrix?hours=${hours}`)
+export const fetchLatencyMatrix = (hours = 24) => api<Contract.LatencyMatrixResponse>(`/latency-matrix?hours=${hours}`)
 
-type PageFields = Pick<StatusPageItem, "slug" | "title" | "subtitle" | "logo_url" | "custom_domain" | "show_matrix" | "show_hardware"> & {
+type PageFields = Pick<Contract.StatusPageItem, "slug" | "title" | "subtitle" | "logo_url" | "custom_domain" | "show_matrix" | "show_hardware"> & {
   node_ids: number[]
 }
-type Announcement = Pick<IncidentItem, "page_slug" | "title" | "severity" | "status" | "body">
+type Announcement = Pick<Contract.IncidentItem, "page_slug" | "title" | "severity" | "status" | "body">
 
-export const statusPages = crudApi<StatusPageItem, PageFields & Pick<StatusPageItem, "groups" | "nodes">>(
+export const statusPages = crudApi<Contract.StatusPageItem, PageFields & Pick<Contract.StatusPageItem, "groups" | "nodes">>(
   "/admin/status-pages", "pages", "status_pages",
 )
-export const incidents = crudApi<IncidentItem, Announcement & Pick<IncidentItem, "node_ids">>(
+export const incidents = crudApi<Contract.IncidentItem, Announcement & Pick<Contract.IncidentItem, "node_ids">>(
   "/admin/incidents", "incidents",
 )
 
 // Both endpoints replace the record. Retain targeting not exposed by the form.
-export async function saveStatusPage({ id, groups }: Partial<StatusPageItem>, fields: PageFields) {
+export async function saveStatusPage({ id, groups }: Partial<Contract.StatusPageItem>, fields: PageFields) {
   const payload = { ...fields, groups, nodes: fields.node_ids }
   if (id === undefined) await statusPages.create(payload)
   else await statusPages.update(id, payload)
 }
 
-export async function saveIncident({ id, node_ids }: Partial<IncidentItem>, fields: Announcement) {
+export async function saveIncident({ id, node_ids }: Partial<Contract.IncidentItem>, fields: Announcement) {
   const { page_slug, title, severity, status, body } = fields
   const payload = { page_slug, title, severity, status, body, node_ids }
   if (id === undefined) await incidents.create(payload)
   else await incidents.update(id, payload)
 }
 
-export async function fetchFxRates(): Promise<FxRates | null> {
+export async function fetchFxRates(): Promise<Contract.FxRates | null> {
   try {
     const payload = await api<Record<string, unknown>>("/rates")
     const rawMap = payload?.rates
@@ -95,7 +69,7 @@ export async function fetchFxRates(): Promise<FxRates | null> {
     if (!Object.keys(parsed).length) return null
     parsed.USD ??= 1
     const src = payload.source
-    const source: FxRates["source"] = src === "live" || src === "cache" || src === "fallback" ? src : "live"
+    const source: Contract.FxRates["source"] = src === "live" || src === "cache" || src === "fallback" ? src : "live"
     return { base: "USD", rates: parsed, source }
   } catch {
     return null
@@ -103,13 +77,13 @@ export async function fetchFxRates(): Promise<FxRates | null> {
 }
 
 export const listPathProbeNodes = (signal?: AbortSignal) =>
-  api<{ nodes: PathProbeNode[] }>("/path-probes", { signal }).then((r) => r.nodes)
-export const runPathProbe = (body: PathProbeRequest, signal?: AbortSignal) =>
-  api<PathProbeMeasurement>("/path-probes", { method: "POST", body: JSON.stringify(body), signal })
+  api<{ nodes: Contract.PathProbeNode[] }>("/path-probes", { signal }).then((r) => r.nodes)
+export const runPathProbe = (body: Contract.PathProbeRequest, signal?: AbortSignal) =>
+  api<Contract.PathProbeMeasurement>("/path-probes", { method: "POST", body: JSON.stringify(body), signal })
 
-export const fetchPingTasks = async () => unwrapList<PingTask>(await api("/ping-tasks"), "tasks")
-export const batchNodes = (body: BatchNodesRequest) => api<BatchNodesResponse>("/nodes/batch", jsonInit("POST", body))
-export const reprobeNode = (id: number) => api<ReprobeNodeResponse>(`/nodes/${id}/reprobe`, jsonInit("POST"))
+export const fetchPingTasks = listReader<Contract.PingTask>("/ping-tasks", "tasks")
+export const batchNodes = (body: Contract.BatchNodesRequest) => api<Contract.BatchNodesResponse>("/nodes/batch", jsonInit("POST", body))
+export const reprobeNode = (id: number) => api<Contract.ReprobeNodeResponse>(`/nodes/${id}/reprobe`, jsonInit("POST"))
 
 export async function login(password: string, username?: string, totpCode?: string): Promise<void> {
   const payload: Record<string, string> = { password }
@@ -120,28 +94,28 @@ export async function login(password: string, username?: string, totpCode?: stri
   await api("/auth/login", jsonInit("POST", payload))
 }
 
-const usersClient = crudApi<PanelUser, { username: string; password: string; role: UserRole; allowed_groups: string }, PanelUserPayload>("/users", "users")
+const usersClient = crudApi<Contract.PanelUser, { username: string; password: string; role: Contract.UserRole; allowed_groups: string }, Contract.PanelUserPayload>("/users", "users")
 export const listUsers = usersClient.list
 export const createUser = usersClient.create
-export const updateUser = async (id: number, body: PanelUserPayload): Promise<void> => {
+export const updateUser = async (id: number, body: Contract.PanelUserPayload): Promise<void> => {
   await usersClient.update(id, body)
 }
 export const deleteUser = usersClient.remove
 
-const watchesClient = crudApi<DomainWatch, DomainWatchPayload>("/domain-watches", "watches", "domain_watches")
+const watchesClient = crudApi<Contract.DomainWatch, Contract.DomainWatchPayload>("/domain-watches", "watches", "domain_watches")
 export const listDomainWatches = watchesClient.list
 export const createDomainWatch = watchesClient.create
 export const updateDomainWatch = watchesClient.update
 export const deleteDomainWatch = watchesClient.remove
-export const checkDomainWatch = (id: number) => api<DomainWatch | { ok?: boolean }>(`/domain-watches/${id}/check`, jsonInit("POST"))
+export const checkDomainWatch = (id: number) => api<Contract.DomainWatch | { ok?: boolean }>(`/domain-watches/${id}/check`, jsonInit("POST"))
 
-const pushClient = crudApi<PushCheck, PushCheckPayload, PushCheckUpdatePayload>("/push-checks", "checks", "push_checks")
+const pushClient = crudApi<Contract.PushCheck, Contract.PushCheckPayload, Contract.PushCheckUpdatePayload>("/push-checks", "checks", "push_checks")
 export const listPushChecks = pushClient.list
 export const createPushCheck = pushClient.create
 export const updatePushCheck = pushClient.update
 export const deletePushCheck = pushClient.remove
 
-export function pushCheckCurl(site: string, check: Pick<PushCheck, "token" | "push_url" | "url">): string {
+export function pushCheckCurl(site: string, check: Pick<Contract.PushCheck, "token" | "push_url" | "url">): string {
   const origin = site.replace(/\/$/, "")
   const raw =
     check.push_url?.trim() ||
@@ -189,7 +163,7 @@ export function pushCheckE2EScript(origin: string, token: string, targetUrl = "h
   ].join("\n")
 }
 
-const ddnsClient = crudApi<DdnsRule, DdnsRulePayload, Partial<DdnsRulePayload>>("/ddns-rules", "rules", "ddns_rules")
+const ddnsClient = crudApi<Contract.DdnsRule, Contract.DdnsRulePayload, Partial<Contract.DdnsRulePayload>>("/ddns-rules", "rules", "ddns_rules")
 export const listDdnsRules = async (nodeId?: number) => {
   const all = await ddnsClient.list()
   return nodeId !== undefined ? all.filter((r) => r.node_id === nodeId) : all
@@ -203,11 +177,11 @@ export const syncDdnsRule = (id: number) =>
 export const checkNodeRbl = (id: number) =>
   api<{ ok?: boolean; rbl_hits?: string[]; hits?: string[]; checked_at?: number }>(`/nodes/${id}/rbl-check`, jsonInit("POST"))
 
-const subsClient = crudApi<StatusSubscriber, never>("/admin/status-subscribers", "subscribers", "status_subscribers")
+const subsClient = crudApi<Contract.StatusSubscriber, never>("/admin/status-subscribers", "subscribers", "status_subscribers")
 export const listStatusSubscribers = subsClient.list
 export const deleteStatusSubscriber = subsClient.remove
 
-export async function exportGitops(format: GitopsFormat): Promise<string> {
+export async function exportGitops(format: Contract.GitopsFormat): Promise<string> {
   const res = await send(`/api/admin/gitops/export?format=${encodeURIComponent(format)}`)
   if (!res.ok) throw await failure(res)
   const raw = await res.text()
@@ -220,8 +194,8 @@ export async function exportGitops(format: GitopsFormat): Promise<string> {
   return raw
 }
 
-export const importGitops = (format: GitopsFormat, content: string) =>
-  api<GitopsImportResult>("/admin/gitops/import", jsonInit("POST", { format, content }))
+export const importGitops = (format: Contract.GitopsFormat, content: string) =>
+  api<Contract.GitopsImportResult>("/admin/gitops/import", jsonInit("POST", { format, content }))
 
 export async function getVapidPublicKey(): Promise<{ public_key: string }> {
   const r = await api<{ public_key?: string; vapid_public_key?: string; key?: string }>("/webpush/vapid-public-key")
@@ -286,4 +260,4 @@ export function buildScriptableWidget(site: string, apiKey = "rustprobe_YOUR_WID
   ].join("\n")
 }
 
-export const triggerRemoteBackup = () => api<RemoteBackupResult>("/db/backup-remote", jsonInit("POST"))
+export const triggerRemoteBackup = () => api<Contract.RemoteBackupResult>("/db/backup-remote", jsonInit("POST"))

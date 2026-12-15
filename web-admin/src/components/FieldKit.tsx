@@ -55,16 +55,14 @@ const hintFor = ({ hint }: Caption) => hint && (
 
 // Share the label, action slot, control and hint across all field kinds.
 // A composed field renders its control directly without a second component.
-function fieldBody({ action, className, ...caption }: FieldOptions, control: ReactNode) {
+export function fieldBody({ action, className, ...caption }: FieldOptions, control: ReactNode, key?: string) {
   const heading = <Flow gap={1.5}><Label className="text-sm font-medium">{caption.label}</Label>{helpFor(caption)}</Flow>
-  return <Stack space={2} className={className}>
+  return <Stack key={key} space={2} className={className}>
     {action ? <Flow split gap={0}>{heading}{action}</Flow> : heading}
     {control}
     {hintFor(caption)}
   </Stack>
 }
-
-export const Field = ({ children, ...options }: React.PropsWithChildren<FieldOptions>) => fieldBody(options, children)
 
 type MultilineProps = Pick<TextFieldProps, "action" | "onValue" | "className" | "placeholder" | "spellCheck">
   & Caption & { value: string; rows: number }

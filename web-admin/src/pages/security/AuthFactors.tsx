@@ -4,7 +4,7 @@ import { Badge, Button, Card, Input, SettingsPanel } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
-import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
+import { ConfirmDialog, copy, fieldBody, TextField } from "@/components/FieldKit"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
@@ -163,13 +163,13 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
                 </Flow>
               </Stack>
               <form onSubmit={verifyEnroll} className="space-y-2.5 pt-1">
-                <Field label="2. 输入 App 显示的 6 位动态验证码完成绑定">
+                {fieldBody({ label: "2. 输入 App 显示的 6 位动态验证码完成绑定" },
                   <Flow wrap>
                     <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" className="tnum w-36 bg-background tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
                     <Button type="submit" size="sm" disabled={busy || otp.length !== 6}>{busy ? "验证中…" : "验证并启用"}</Button>
                     <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEnroll(null)}>取消</Button>
                   </Flow>
-                </Field>
+                )}
               </form>
             </Stack>
           </Flow>

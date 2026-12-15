@@ -1,14 +1,6 @@
 import { matrixReport } from "../../../web-shared/latency.ts"
 export { computeNodeHealth as computeAdminNodeHealth } from "../../../web-shared/latency.ts"
-import type {
-  AdminLatencyHealthSummary,
-  IfaceChoice,
-  LatencyMatrixResponse,
-  Node,
-  NodeMetricsResponse,
-  PingSeries,
-  PingSeriesPoint,
-} from "./types.ts"
+import type * as Contract from "./types.ts"
 
 export const GIB = 1024 ** 3
 export const gbOf = (base: number): number => (base === 1000 ? 1000 : 1024) ** 3
@@ -32,7 +24,7 @@ function compareLabel(a = "", b = "") {
   return scriptOrder || compareName(a, b) || (a < b ? -1 : 1)
 }
 
-type NamedRow = Pick<Node, "id" | "name" | "group">
+type NamedRow = Pick<Contract.Node, "id" | "name" | "group">
 
 function compareRows(a: NamedRow, b: NamedRow) {
   if (Boolean(a.group) !== Boolean(b.group)) return a.group ? -1 : 1
@@ -80,13 +72,13 @@ export function moveIdToRank(ids: number[], id: number, targetRank: number): num
   return reordered
 }
 
-export function inGroup<T extends Pick<Node, "group">>(nodes: T[], filter: string): T[] {
+export function inGroup<T extends Pick<Contract.Node, "group">>(nodes: T[], filter: string): T[] {
   if (filter === "all") return nodes
   const target = filter === "none" ? "" : filter.slice(1)
   return nodes.filter((node) => (node.group ?? "") === target)
 }
 
-export function isDomesticOrHkNode(node: Pick<Node, "country" | "country_pin">): boolean {
+export function isDomesticOrHkNode(node: Pick<Contract.Node, "country" | "country_pin">): boolean {
   const picked = node.country_pin?.trim() || node.country || ""
   return GREATER_CHINA.has(picked.trim().toUpperCase())
 }
@@ -230,9 +222,9 @@ export function outdatedAgents<T extends { agent_version: string }>(nodes: T[], 
 }
 
 const splitIfaces = (csv: string) => csv.split(",").map(s => s.trim()).filter(Boolean)
-type InterfaceIssue = { list: keyof IfaceChoice; name: string }
+type InterfaceIssue = { list: keyof Contract.IfaceChoice; name: string }
 
-export function compileIfaces(choice: IfaceChoice): { error?: InterfaceIssue; spec: string | null } {
+export function compileIfaces(choice: Contract.IfaceChoice): { error?: InterfaceIssue; spec: string | null } {
   const only = splitIfaces(choice.only)
   const skip = splitIfaces(choice.skip)
   const invalid = (part: string) => !VALID_IFACE.test(part)
@@ -243,10 +235,10 @@ export function compileIfaces(choice: IfaceChoice): { error?: InterfaceIssue; sp
   return { spec: only.concat(skip.map(name => `-${name}`)).join(",") }
 }
 
-export const badIfaceName = (choice: IfaceChoice) => compileIfaces(choice).error
-export const ifaceSpec = (choice: IfaceChoice) => compileIfaces(choice).spec
+export const badIfaceName = (choice: Contract.IfaceChoice) => compileIfaces(choice).error
+export const ifaceSpec = (choice: Contract.IfaceChoice) => compileIfaces(choice).spec
 
-export const ifaceChoice = (spec: string): IfaceChoice => {
+export const ifaceChoice = (spec: string): Contract.IfaceChoice => {
   const lists = { only: [] as string[], skip: [] as string[] }
   for (const name of splitIfaces(spec)) {
     if (name.startsWith("-")) lists.skip.push(name.slice(1))
@@ -255,7 +247,7 @@ export const ifaceChoice = (spec: string): IfaceChoice => {
   return { only: lists.only.join(","), skip: lists.skip.join(",") }
 }
 
-export const currentIface = ({ metrics }: Pick<Node, "metrics">) => metrics ? metrics.iface ?? "" : undefined
+export const currentIface = ({ metrics }: Pick<Contract.Node, "metrics">) => metrics ? metrics.iface ?? "" : undefined
 
 // Keep the stream signature and its input type on one field list. join()
 // treats missing optional text as empty, and stringifies watch arrays as CSV.
@@ -265,7 +257,7 @@ const staticColumns = [
   "mute_until", "watch_targets", "probe_extra",
 ] as const
 
-export const staticNodeKey = (node: Pick<Node, (typeof staticColumns)[number]>): string =>
+export const staticNodeKey = (node: Pick<Contract.Node, (typeof staticColumns)[number]>): string =>
   staticColumns.map((field) => {
     if (field === "public" || field === "online") return Number(node[field])
     if (field === "notify") return Number(Boolean(node.notify))
@@ -274,11 +266,11 @@ export const staticNodeKey = (node: Pick<Node, (typeof staticColumns)[number]>):
   }).join("\u001f")
 
 export function normalizePingSeries(
-  res: Pick<NodeMetricsResponse, "ping" | "probes" | "pings">,
-): PingSeries[] {
+  res: Pick<Contract.NodeMetricsResponse, "ping" | "probes" | "pings">,
+): Contract.PingSeries[] {
   if (!Array.isArray(res.ping) || !res.ping.length) return Array.isArray(res.pings) ? res.pings : []
 
-  const series = new Map<number, PingSeries & { points: PingSeriesPoint[] }>()
+  const series = new Map<number, Contract.PingSeries & { points: Contract.PingSeriesPoint[] }>()
   for (const { task_id: id, ts, latency, loss } of res.ping) {
     let group = series.get(id)
     if (!group) {
@@ -293,9 +285,9 @@ export function normalizePingSeries(
 }
 
 export function summarizeLatencyHealth(
-  nodes: readonly Node[],
-  matrix: LatencyMatrixResponse | null,
-): AdminLatencyHealthSummary {
+  nodes: readonly Contract.Node[],
+  matrix: Contract.LatencyMatrixResponse | null,
+): Contract.AdminLatencyHealthSummary {
   if (!matrix || matrix.tasks.length === 0 || nodes.length === 0) {
     return { fleetAvgScore: null, items: [], lowestScore: [], topJitter: [], topLoss: [] }
   }

@@ -5,7 +5,7 @@ import { Button, Input } from "@/components/ui"
 import { useState } from "react"
 import { savedNotice, showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
-import { EditorForm, useFileChoice, Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
+import { EditorForm, useFileChoice, fieldBody, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -110,7 +110,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
     ) : f.type === "number" ? (
       <Input type="number" required step={typeof f.step === "number" && f.step > 0 ? f.step : "any"} min={f.min} max={f.max} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
     ) : <Input spellCheck={f.key === "wallpaper_url" ? false : undefined} value={String(draft[f.key] ?? "")} onChange={(e) => patch(f.key, e.target.value)} />
-    return <Field key={f.key} label={titleOf(f)} hint={f.help} className={wide && f.type === "text" ? "sm:col-span-2" : ""}>{control}</Field>
+    return fieldBody({ label: titleOf(f), hint: f.help, className: wide && f.type === "text" ? "sm:col-span-2" : "" }, control, f.key)
   }
 
   return (
