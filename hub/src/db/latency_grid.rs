@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::telemetry::rolled_watermark;
 use super::probes::{detail_start, LAST_SAMPLE};
-use super::{models::HistoryTier, MAX_RETENTION_DAYS};
+use super::{Span, MAX_RETENTION_DAYS};
 
 #[derive(Default)]
 struct Distribution {
@@ -183,7 +183,7 @@ impl Db {
     pub(crate) fn latency_matrix(&self, duration: i64, audience: ProbeScope, at: i64) -> Result<Value> {
         let hours = duration.clamp(1, MAX_RETENTION_DAYS * 24);
         let start = at.saturating_sub(hours * 3600);
-        let hourly = HistoryTier::for_hours(hours) == HistoryTier::Rollup;
+        let hourly = Span::needs_rollup(hours);
         let scope = audience.selection().map(serde_json::to_string).transpose()?;
         self.snapshot(|snapshot| {
             let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);

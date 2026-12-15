@@ -698,7 +698,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
 
 scenarios! {
     shared {
-        use crate::db::Db;
+        use crate::db::{schema_version, PushCheckInput};
 
         fn legacy(file: &std::path::Path) -> Result<Connection> {
             let connection = Connection::open(file)?;
@@ -724,27 +724,29 @@ scenarios! {
     @check(dir = crate::scratch::TempDir::new("push-upgrade")) {
         heartbeat_rename_preserves_tokens_samples_and_deleted_ids {
             let file = dir.0.join("pre-v26.db");
-            let path = file.to_str().unwrap();
-            let db = Db::open(path)?;
-            let input = super::super::PushCheckInput { name: "daily".into(), ..Default::default() };
-            let (id, token) = db.create_push_check(&input)?;
-            let later = db.create_push_check(&input)?.0;
-            assert!(db.delete_push_check(later)?);
-            drop(db);
-
-            let conn = Connection::open(path)?;
-            conn.execute("INSERT INTO push_sample (check_id, ts, ok) VALUES (?1, 123, 1)", [id])?;
-            conn.execute_batch(
-                "DROP INDEX idx_push_check_token;
-             ALTER TABLE push_check RENAME TO push_watch;
-             ALTER TABLE push_sample RENAME COLUMN check_id TO watch_id;
-             UPDATE setting SET key='push_watch_id_issued' WHERE key='push_check_id_issued';
-             PRAGMA user_version = 25;"
-            )?;
-            let rejected = prepare_credentials(&conn, 25, |_| -> Result<()> { anyhow::bail!("wrong key") });
-            assert!(rejected.is_err());
-            assert!(columns_of(&conn, "push_sample")?.contains("watch_id"));
-            drop(conn);
+            let path = file.to_str().expect("fixture path");
+            let (id, later, token) = {
+                let db = Db::open(path)?;
+                let input = PushCheckInput { name: "daily".into(), ..PushCheckInput::default() };
+                let (id, token) = db.create_push_check(&input)?;
+                let later = db.create_push_check(&input)?.0;
+                assert!(db.delete_push_check(later)?);
+                (id, later, token)
+            };
+            {
+                let conn = Connection::open(path)?;
+                conn.execute("INSERT INTO push_sample (check_id, ts, ok) VALUES (?1, 123, 1)", [id])?;
+                conn.execute_batch(
+                    "DROP INDEX idx_push_check_token;
+                 ALTER TABLE push_check RENAME TO push_watch;
+                 ALTER TABLE push_sample RENAME COLUMN check_id TO watch_id;
+                 UPDATE setting SET key='push_watch_id_issued' WHERE key='push_check_id_issued';
+                 PRAGMA user_version = 25;"
+                )?;
+                let rejected = prepare_credentials(&conn, 25, |_| -> Result<()> { anyhow::bail!("wrong key") });
+                assert!(rejected.is_err());
+                assert!(columns_of(&conn, "push_sample")?.contains("watch_id"));
+            }
 
             let db = Db::open(path)?;
             assert_eq!(db.push_check(id, true)?.unwrap().token, token);
@@ -767,8 +769,8 @@ scenarios! {
              BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
             )?;
             let snapshot = |conn: &Connection| -> Result<_> {
-                let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-                let token: String = conn.query_row("SELECT token FROM node WHERE name='legacy'", [], |r| r.get(0))?;
+                let version = schema_version(conn)?;
+                let token: String = scalar(conn, "SELECT token FROM node WHERE name='legacy'", [])?;
                 Ok((version, columns_of(conn, "node")?, token))
             };
             let original = snapshot(&db)?;
@@ -793,7 +795,7 @@ scenarios! {
 
             let upgraded_conn = upgraded.conn();
             let fresh_conn = fresh.conn();
-            let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let ver = schema_version(&upgraded_conn)?;
             assert_eq!(ver, SCHEMA_VERSION);
 
             for table in managed_tables() {
@@ -816,20 +818,16 @@ scenarios! {
     @check(dir = crate::scratch::TempDir::new("ping-rekey")) {
         ping_record_rekey_allows_index_seek_without_temp_sorter {
             let path = dir.0.join("legacy.db");
-            let conn = legacy(&path)?;
-            conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
-            drop(conn);
+            legacy(&path)?.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
 
             let db = Db::open(path.to_str().expect("fixture path"))?;
             let connection = db.conn();
-            let plan: Vec<String> = connection
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS))?
-                .query_map(params![1i64, 0i64, 60i64], |r| r.get::<_, String>(3))?
-                .collect::<Result<_, _>>()?;
+            let explain = format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS);
+            let plan: Vec<String> = read_rows(&connection, &explain, [1i64, 0, 60], |row| row.get(3))?;
             let joined = plan.join(" | ");
             assert!(!joined.contains("USE TEMP B-TREE"), "query plan should avoid temp sort: {joined}");
-            let latency: i64 = connection
-                .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))?;
+            let query = "SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000";
+            let latency: i64 = scalar(&connection, query, [])?;
             assert_eq!(latency, 15);
         }
     }

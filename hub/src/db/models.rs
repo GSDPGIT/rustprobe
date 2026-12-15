@@ -47,45 +47,34 @@ impl FleetTotals {
     }
 }
 
-/// The history layer is chosen from the requested range before downsampling.
-/// A minute query can still emit buckets an hour or more wide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HistoryTier {
-    Detail,
-    Rollup,
-}
-
-impl HistoryTier {
-    pub(super) fn for_hours(hours: i64) -> Self {
-        if hours > super::DETAIL_DAYS * 24 { Self::Rollup } else { Self::Detail }
-    }
-}
-
+/// History storage is selected before downsampling: a short query may
+/// still have buckets wider than one hour.
 #[derive(Clone, Copy, Debug)]
-pub struct Span {
+pub(crate) struct Span {
     pub(super) since: i64,
     pub(super) step: i64,
-    pub(super) tier: HistoryTier,
+    pub(super) hourly: bool,
 }
 
 impl Span {
+    pub(super) fn needs_rollup(hours: i64) -> bool {
+        hours > super::DETAIL_DAYS * 24
+    }
+
     pub(crate) fn chart(now: i64, hours: i64, points: Option<i64>) -> Self {
         let budget = points.unwrap_or(1_440).clamp(60, 1_440);
-        let tier = HistoryTier::for_hours(hours);
-        let resolution = match tier {
-            HistoryTier::Detail => 60,
-            HistoryTier::Rollup => 3_600,
-        };
+        let hourly = Self::needs_rollup(hours);
+        let resolution = if hourly { 3_600 } else { 60 };
         let seconds = hours * 3_600;
         let buckets = seconds / resolution;
         let step = resolution * ((buckets - 1) / budget + 1);
         let since = (now - seconds).div_euclid(step) * step;
-        Self { since, step, tier }
+        Self { since, step, hourly }
     }
 
     #[cfg(test)]
-    pub fn minutes(since: i64, step: i64) -> Self {
-        Self { since, step, tier: HistoryTier::Detail }
+    pub(crate) fn minutes(since: i64, step: i64) -> Self {
+        Self { since, step, hourly: false }
     }
 }
 

@@ -25,48 +25,36 @@ input_models! {
     }
 }
 
-fn escape_svg(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars().filter(|c| !c.is_control()) {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
+fn badge_text(text: &str) -> (String, u32) {
+    let mut width = 0.0_f64;
+    let escaped = reply::markup(text, "&#39;", |c| {
+        if c.is_control() {
+            return false;
         }
-    }
-    out
-}
-
-fn measure_svg_px(text: &str) -> u32 {
-    let width: f64 = text
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if c.is_ascii() { 6.7 } else { 12.2 })
-        .sum();
-    width.ceil() as u32
+        width += if c.is_ascii() { 6.7 } else { 12.2 };
+        true
+    });
+    (escaped, width.ceil() as u32)
 }
 
 fn compact_rate(bps: f64) -> String {
-    let v = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
-    if v >= 1_073_741_824.0 {
-        format!("{:.1}G/s", v / 1_073_741_824.0)
-    } else if v >= 1_048_576.0 {
-        format!("{:.1}M/s", v / 1_048_576.0)
-    } else if v >= 1_024.0 {
-        format!("{:.0}K/s", v / 1_024.0)
-    } else {
-        format!("{:.0}B/s", v)
+    let rate = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    for (scale, unit, digits) in [(1_073_741_824.0, "G", 1), (1_048_576.0, "M", 1), (1_024.0, "K", 0)] {
+        if rate >= scale {
+            let scaled = rate / scale;
+            return format!("{scaled:.digits$}{unit}/s");
+        }
     }
+    format!("{rate:.0}B/s")
 }
 
 fn build_badge_svg(raw_label: &str, status_text: &str, dot_hex: &str, is_light: bool) -> String {
     let clipped: String = raw_label.trim().chars().take(36).collect();
     let label = if clipped.is_empty() { "RustProbe" } else { clipped.as_str() };
-    let left_w = measure_svg_px(label).saturating_add(24).max(56);
-    let right_w = measure_svg_px(status_text).saturating_add(34).max(80);
+    let (lbl_esc, label_width) = badge_text(label);
+    let (st_esc, status_width) = badge_text(status_text);
+    let left_w = label_width.saturating_add(24).max(56);
+    let right_w = status_width.saturating_add(34).max(80);
     let total_w = left_w + right_w;
 
     let (grad_a, grad_b, right_bg, stroke, fg_main, fg_sub) = if is_light {
@@ -75,8 +63,6 @@ fn build_badge_svg(raw_label: &str, status_text: &str, dot_hex: &str, is_light: 
         ("#0f172a", "#1e293b", "#111827", "#334155", "#f8fafc", "#cbd5e1")
     };
 
-    let lbl_esc = escape_svg(label);
-    let st_esc = escape_svg(status_text);
     let dot_cx = left_w + 13;
     let st_x = left_w + 23;
     let rect_w = total_w - 1;
@@ -705,4 +691,18 @@ pub async fn exec_batch_ops(
         results.push(result);
     }
     Ok(Json(json!({ "results": results })))
+}
+
+scenarios! {
+    @check {
+        badge_width_precedes_escaping_and_rate_units_obey_binary_thresholds {
+            let (text, width) = badge_text("中\n<&'\"\t>");
+            assert_eq!(text, "中&lt;&amp;&#39;&quot;&gt;");
+            assert_eq!(width, 46);
+            for (input, label) in [(f64::NAN, "0B/s"), (1023.0, "1023B/s"), (1024.0, "1K/s"),
+                                   (1_048_576.0, "1.0M/s"), (1_073_741_824.0, "1.0G/s")] {
+                assert_eq!(compact_rate(input), label);
+            }
+        }
+    }
 }

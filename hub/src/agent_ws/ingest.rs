@@ -399,7 +399,7 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     });
     if let Some((agent, seen)) = last {
         let capacity = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
-        if let Err(err) = app.db.touch_seen(node_id, seen, capacity) {
+        if let Err(err) = app.db.record_report(node_id, seen, capacity, None) {
             warn!("node {node_id}: recording when it was last seen failed: {err:#}");
         }
     }
@@ -688,13 +688,14 @@ impl Inbound<'_> {
             return Ok(());
         }
         run_blocking(|| {
+            let source = db::ProbeOrigin { node: node_id, task: task_id };
             if has_meta {
-                if let Err(err) = app.db.update_ping_task_meta(node_id, task_id, meta) {
+                if let Err(err) = app.db.update_ping_task_meta(&source, meta) {
                     state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
                 }
             }
             let Some(ok) = chain else { return Ok(()) };
-            if app.db.apply_chain_alert(node_id, task_id, ok, now)? {
+            if app.db.apply_chain_alert(&source, ok, now)? {
                 if let Some(node) = app.db.alert_node(node_id)? {
                     crate::notify::emit(
                         app, "cert", &node.name, &node.group,
@@ -851,11 +852,7 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
         (None, None) => Ok(()),
         (work, event) => run_blocking(|| {
             if let Some(HistoryWrite { row, capacity }) = work {
-                let writer = app.db.batched()?;
-                if let Some(sample) = row {
-                    writer.insert_metric(node_id, &sample)?;
-                }
-                writer.touch_seen(node_id, now, capacity)?;
+                app.db.record_report(node_id, now, capacity, row.as_ref())?;
             }
             if let Some(ip) = event {
                 notify_root_login(app, node_id, &ip, now);

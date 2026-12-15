@@ -1,6 +1,8 @@
 //! Theme catalog listing, safe tar.gz installation with size/entry budgets,
 //! preview lookup, and deletion.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashSet,
     fs::{self, DirEntry},
@@ -280,10 +282,7 @@ fn compress_asset(path: &Path) -> Option<()> {
     let output = path.with_file_name(format!("{name}.gz"));
     fs::write(&output, gzip).ok()?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
-    }
+    fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
     Some(())
 }
 
@@ -443,7 +442,6 @@ scenarios! {
             assert_eq!(publish(sample(b"v1")).short, "sample");
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
                 let mode = fs::metadata(base.join("sample/dist/index.html")).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o644);
             }

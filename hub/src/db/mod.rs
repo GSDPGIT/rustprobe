@@ -76,7 +76,7 @@ macro_rules! projections_api {
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 pub(crate) use integrations::Heartbeat;
-pub(crate) use probes::NodeHistory;
+pub(crate) use probes::{NodeHistory, ProbeOrigin};
 pub(crate) use latency_grid::ProbeScope;
 
 // Shared storage vocabulary for domain queries. Keep individual models and
@@ -105,12 +105,12 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::{MuteResult, Sequence};
-pub(crate) use models::{defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, StatusPageRow, TaskSelection, Transfer};
+pub(crate) use models::{defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, Span, StatusPageRow, TaskSelection, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
     NotifyChannelRow, PanelUserInput, PasskeyRecord, PingTask, ProbeDiagSummary, PushCheckInput,
-    PushCheckRow, Registration, SessionMeta, Span, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
+    PushCheckRow, Registration, SessionMeta, StatusPageInput, Traffic, TrafficPatch, WebPushSubRow,
 };
 
 /// Maximum duration agent report writes stay buffered in the open batch transaction.
@@ -372,7 +372,7 @@ impl ReportJournal {
     }
 }
 
-pub(crate) struct Batch<'a> {
+struct Batch<'a> {
     writer: MutexGuard<'a, Connection>,
     pending: Option<&'a ReportJournal>,
 }
@@ -381,13 +381,6 @@ impl Batch<'_> {
     // Consume the rollback guard before trying to publish an alert.
     fn commit(mut self) -> Result<()> {
         self.pending.take().expect("active report batch").commit(&self.writer)
-    }
-}
-
-impl std::ops::Deref for Batch<'_> {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        &self.writer
     }
 }
 
@@ -640,10 +633,6 @@ impl Db {
 
     pub(crate) fn auth_reader(&self) -> MutexGuard<'_, Connection> {
         self.pool.as_ref().map_or_else(|| self.conn(), |pool| lock(&pool.login))
-    }
-
-    pub(crate) fn batched(&self) -> Result<Batch<'_>> {
-        self.reports.begin()
     }
 
     pub(crate) fn commit_batch(&self) {

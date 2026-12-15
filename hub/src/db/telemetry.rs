@@ -4,7 +4,7 @@ use super::sql::*;
 
 use chrono::{DateTime, NaiveTime};
 
-use super::models::{HistoryTier, NodeSla, Span};
+use super::models::{NodeSla, Span};
 use super::schema::{put_setting, setting};
 use super::probes::{ProbeSample, ProbeTally};
 use super::{halted, let_waiters_in, DETAIL_DAYS, LATE, ROLLED};
@@ -92,19 +92,19 @@ macro_rules! metric_layout {
         );
 
         impl super::Batch<'_> {
-            pub(crate) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
+            pub(super) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
                 const INSERT: &str = concat!(
                     "INSERT OR REPLACE INTO metric (node_id, ts", $(", ", stringify!($field),)+
                     ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
                 );
-                apply_sql(self, INSERT, params![node_id, sample.ts, $(sample.$field,)+])
+                apply_sql(&self.writer, INSERT, params![node_id, sample.ts, $(sample.$field,)+])
             }
         }
 
         #[cfg(test)]
         impl Db {
             pub(crate) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
-                self.batched()?.insert_metric(node_id, sample)
+                self.reports.begin()?.insert_metric(node_id, sample)
             }
         }
 
@@ -319,7 +319,7 @@ fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
 impl Db {
     pub(crate) fn metrics(&self, node_id: i64, span: Span) -> Result<Vec<Value>> {
         self.snapshot(|conn| {
-            if span.tier == HistoryTier::Rollup {
+            if span.hourly {
                 let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
                 let args = [node_id, span.since, span.step, mark, super::DETAIL_SECONDS];
                 return read_rows(conn, HOURLY_CHART, args, map_chart_row);
@@ -673,17 +673,14 @@ scenarios! {
             let base = now.timestamp() - 600;
             db.execute_for_test(&format!("UPDATE node SET created_at = {base}"));
             for i in 0..5 {
-                db.insert_metric(node, &MetricSample {
+                let point = MetricSample {
                     ts: base + i * 60,
                     cpu: 5.0,
-                    ..Default::default()
-                }).unwrap();
+                    ..MetricSample::default()
+                };
+                db.insert_metric(node, &point).unwrap();
                 if i < 2 {
-                    db.insert_metric(outage, &MetricSample {
-                        ts: base + i * 60,
-                        cpu: 5.0,
-                        ..Default::default()
-                    }).unwrap();
+                    db.insert_metric(outage, &point).unwrap();
                 }
             }
             db.record_hub_stop(base + 300).unwrap();
@@ -697,6 +694,16 @@ scenarios! {
     }
 
     @check {
+        history_storage_depends_on_range_not_rendered_step {
+            let detail_hours = DETAIL_DAYS * 24;
+            let detail = Span::chart(0, detail_hours, Some(60));
+            assert!(detail.step >= 3_600 && !detail.hourly);
+            let longer = Span::chart(0, detail_hours + 1, None);
+            assert!(longer.hourly);
+            assert_eq!(longer.step, 3_600);
+            assert_eq!(longer.since, -(detail_hours + 1) * 3_600);
+        }
+
         hub_restart_window_exempts_brief_upgrade_downtime_from_sla {
             let windows = vec![(5, 9), (0, 2), (2, 5), (2, 3), (9, 9), (12, 11), (11, 12)];
             assert_eq!(merge_intervals(windows), [(0, 9), (11, 12)]);

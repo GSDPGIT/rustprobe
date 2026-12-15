@@ -56,3 +56,20 @@ pub(crate) fn field<T: Serialize, E: Into<anyhow::Error>>(
 ) -> Response {
     result.map_or_else(fail, |value| Json(std::collections::BTreeMap::from([(name, value)])).into_response())
 }
+
+// RSS permits tabs and line breaks. Badges need one printable line;
+// their width is measured on the original characters, never on entities.
+pub(super) fn markup(input: &str, apostrophe: &str, mut include: impl FnMut(char) -> bool) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars().filter(|&c| include(c)) {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(apostrophe),
+            other => out.push(other),
+        }
+    }
+    out
+}

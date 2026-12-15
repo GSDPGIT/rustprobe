@@ -924,7 +924,7 @@ scenarios! {
             let id = app.db.create_node(&seed, name).unwrap();
             let flags = NodePatch { notify: Some(notify), ..NodePatch::default() };
             app.db.update_node(id, &flags).unwrap();
-            app.db.touch_seen(id, seen, [None; 3]).unwrap();
+            app.db.record_report(id, seen, [None; 3], None).unwrap();
             id
         }
 
@@ -1151,7 +1151,8 @@ scenarios! {
 
             let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
             let task = app.db.save_ping_task(&https)?;
-            app.db.update_ping_task_meta(id, task, [Some(200), Some(5), None])?;
+            let origin = crate::db::ProbeOrigin { node: id, task };
+            app.db.update_ping_task_meta(&origin, [Some(200), Some(5), None])?;
 
             let mut observe = samples(&app, id, now);
             let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {

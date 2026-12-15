@@ -4,10 +4,17 @@ use super::sql::*;
 use super::{ProbeScope, TaskSelection};
 use serde_json::Map;
 
-use super::models::{CertificateCheck, HistoryTier, PingTask, ProbeDiagSummary, Span};
+use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
 use super::telemetry::{history_nodes, rolled_watermark};
 use super::{let_waiters_in, DETAIL_SECONDS, PING_HOURS, PING_ROWS};
+
+// SQL for metadata and alerts binds the same keys in opposite orders.
+// Keep the pair named from receipt through both writes.
+pub(crate) struct ProbeOrigin {
+    pub node: i64,
+    pub task: i64,
+}
 
 #[derive(Default)]
 pub(super) struct ProbeSample {
@@ -161,9 +168,9 @@ impl History {
             output: (0..=count).map(|_| Vec::new()).collect(),
             time: None,
         };
-        let Span { since, step, tier } = span;
+        let Span { since, step, hourly } = span;
         let mut start = since;
-        if tier == HistoryTier::Rollup {
+        if hourly {
             let mark = rolled_watermark(view)?.unwrap_or(i64::MIN);
             let latest = scalar(view, LAST_SAMPLE, [node])?;
             start = detail_start(since, mark, latest);
@@ -433,20 +440,15 @@ impl Db {
         scalar(&self.conn(), sql, [node])
     }
 
-    pub(crate) fn update_ping_task_meta(
-        &self,
-        node_id: i64,
-        task_id: i64,
-        [status, days, jitter]: [Option<i64>; 3],
-    ) -> Result<()> {
+    pub(crate) fn update_ping_task_meta(&self, source: &ProbeOrigin, [status, days, jitter]: [Option<i64>; 3]) -> Result<()> {
         let sql = "UPDATE ping_task SET
                    last_status = COALESCE(?3, last_status),
                    last_cert_days = COALESCE(?4, last_cert_days),
                    last_jitter = COALESCE(?5, last_jitter)
                    WHERE id = ?1 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?1 AND node_id = ?2)";
-        let values = (task_id, node_id, status, days, jitter);
-        let batch = self.batched()?;
-        apply_sql(&batch, sql, values)
+        let values = (source.task, source.node, status, days, jitter);
+        let batch = self.reports.begin()?;
+        apply_sql(&batch.writer, sql, values)
     }
 
     pub(crate) fn record_ssh_event(&self, node_id: i64, id: &str, addr: &str, now: i64) -> Result<bool> {
@@ -464,17 +466,13 @@ impl Db {
         )
     }
 
-    pub(crate) fn apply_chain_alert(&self, node_id: i64, task_id: i64, chain_ok: bool, now: i64) -> Result<bool> {
-        let key = task_id.to_string();
+    pub(crate) fn apply_chain_alert(&self, source: &ProbeOrigin, chain_ok: bool, now: i64) -> Result<bool> {
+        let key = source.task.to_string();
         let conn = self.conn();
         if chain_ok {
-            apply_sql(
-                &conn,
-                "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'tls_chain' AND event_key = ?2
-                 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?3 AND node_id = ?1)",
-                params![node_id, key, task_id],
-            )?;
-            return Ok(false);
+            let clear = "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'tls_chain' AND event_key = ?2
+                         AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?3 AND node_id = ?1)";
+            return apply_sql(&conn, clear, (source.node, key, source.task)).map(|()| false);
         }
         apply_changed(&conn,
             "INSERT INTO agent_event (node_id, kind, event_key, received_at)
@@ -484,7 +482,7 @@ impl Db {
              WHERE a.node_id = ?1 AND t.id = ?3 AND t.kind = 'http' AND node.mute_until <= ?4
              ON CONFLICT (node_id, kind, event_key) DO UPDATE SET received_at = excluded.received_at
              WHERE agent_event.received_at <= excluded.received_at - 86400",
-            params![node_id, key, task_id, now],
+            (source.node, key, source.task, now),
         )
     }
 
@@ -549,7 +547,7 @@ impl Db {
         node_id: i64,
         results: &[(i64, i64, i64)],
     ) -> Result<Vec<super::PushCheckRow>> {
-        let mut batch = self.batched()?;
+        let mut batch = self.reports.begin()?;
         let mut changes = Vec::new();
         // Roll back this packet (including any pending transitions) on a
         // partial write, without discarding other agents' buffered reports.
@@ -827,8 +825,8 @@ scenarios! {
              CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
             );
             let generation = db.rollback_gen();
-            let batch = db.batched().unwrap();
-            batch.execute("INSERT INTO child VALUES (1)", []).unwrap();
+            let batch = db.reports.begin().unwrap();
+            batch.writer.execute("INSERT INTO child VALUES (1)", []).unwrap();
             assert!(batch.commit().is_err());
             assert!(db.batch_lost());
             assert!(!db.batch_lost());

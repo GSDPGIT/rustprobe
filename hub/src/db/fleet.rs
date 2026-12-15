@@ -230,15 +230,6 @@ fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option
     Ok(None)
 }
 
-impl super::Batch<'_> {
-    pub(crate) fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
-        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
-                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
-                   WHERE id = ?1";
-        apply_sql(self, sql, (id, ts, memory, swap, disk))
-    }
-}
-
 pub(crate) enum MuteResult {
     Updated,
     NotFound,
@@ -473,8 +464,20 @@ impl Db {
         Ok(Registration::Created)
     }
 
-    pub(crate) fn touch_seen(&self, id: i64, ts: i64, capacities: [Option<i64>; 3]) -> Result<()> {
-        self.batched()?.touch_seen(id, ts, capacities)
+    // A minute sample and its heartbeat share the writer. Release it
+    // before returning control to the notification path.
+    pub(crate) fn record_report(
+        &self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3],
+        minute: Option<&crate::tsdb::MetricSample>,
+    ) -> Result<()> {
+        let batch = self.reports.begin()?;
+        if let Some(sample) = minute {
+            batch.insert_metric(id, sample)?;
+        }
+        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
+                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
+                   WHERE id = ?1";
+        apply_sql(&batch.writer, sql, (id, ts, memory, swap, disk))
     }
 
     #[cfg(test)]
@@ -663,8 +666,8 @@ impl Db {
 
     pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<Traffic> {
         let at_utc = sample.arrival;
-        let conn = self.batched()?;
-        let st = load_or_heal_traffic_state(&conn, node_id)?;
+        let batch = self.reports.begin()?;
+        let st = load_or_heal_traffic_state(&batch.writer, node_id)?;
         let hub = Zone::hub(st.hub_tz.as_deref());
         let schedule = &st.schedule;
         let billing_zone = Zone::billing(&schedule.zone, &hub);
@@ -687,7 +690,7 @@ impl Db {
         let sql = "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4,
                    total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
                    day_rx = ?10, day_tx = ?11, day_start = ?12 WHERE node_id = ?1";
-        conn.prepare_cached(sql)?.execute((
+        apply_sql(&batch.writer, sql, (
             node_id, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
             totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
@@ -836,7 +839,7 @@ scenarios! {
             assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
 
             // Unseen reboot after last_seen books counters since boot.
-            db.touch_seen(id, t0.timestamp() + 120, [None; 3]).unwrap();
+            db.record_report(id, t0.timestamp() + 120, [None; 3], None).unwrap();
             let rebooted = db
                 .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
                 .unwrap();
