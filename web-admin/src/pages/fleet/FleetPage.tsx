@@ -15,7 +15,7 @@ import { useSelection } from "@/lib/useAssignment"
 import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
-import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetRows, fleetWindow, widthAnchors, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetRows, fleetWindow, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
@@ -44,12 +44,12 @@ const BatchOpsUpgradeModal = opsPanel(m => m.BatchOpsUpgradeModal)
 const OpsModal = opsPanel(m => m.OpsModal)
 const batchPanel = panelGroup(() => import("@/pages/fleet/BatchActions"))
 const BatchBillingModal = batchPanel(m => m.BatchBillingModal)
-const BatchGroupModal = batchPanel(m => m.BatchGroupModal)
 const BatchPingBindModal = batchPanel(m => m.BatchPingBindModal)
 const detailPanel = panelGroup(() => import("@/pages/fleet/FleetDetailDrawer"))
 const FleetDetailDrawer = detailPanel(m => m.FleetDetailDrawer)
 const editorPanel = panelGroup(() => import("@/pages/fleet/FleetDialogs"))
 const CreateNode = editorPanel(m => m.CreateNode)
+const BatchGroupModal = editorPanel(m => m.BatchGroupModal)
 const GroupDialog = editorPanel(m => m.GroupDialog)
 const NodeForm = editorPanel(m => m.NodeForm)
 
@@ -122,25 +122,21 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const [fullTable, setFullTable] = useState(false)
   const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
-  // Capture readiness before the table commit. Querying fonts.ready while
-  // the newly inserted rows are dirty can force a synchronous layout.
-  const [fonts] = useState(() => document.fonts.ready)
-  const [fontsReady, setFontsReady] = useState(false)
-  useEffect(() => { void fonts.then(() => setFontsReady(true)) }, [fonts])
+  // With system fonts, resolve the wide cells before inserting the rows.
+  // A custom font still needs the browser's original layout-ready promise.
+  const [pendingFonts, setPendingFonts] = useState(() => document.fonts.size ? document.fonts.ready : null)
+  useEffect(() => { void pendingFonts?.then(() => setPendingFonts(null)) }, [pendingFonts])
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
   const viewport = large ? innerHeight : 0
-  const slots = useMemo(() => large ? fleetWindow(visible, viewport) : null, [large, visible, viewport])
-  const anchors = useMemo(() => slots && fontsReady ? widthAnchors(visible, slots.eager) : null, [slots, fontsReady, visible])
+  const slots = useMemo(() => large ? fleetWindow(visible, viewport, !pendingFonts) : null,
+    [large, visible, viewport, pendingFonts])
   // The normal view is already in rank order. Only filtered rows or
   // pending selections need a reverse lookup in the complete list.
   const needRanks = visible !== drag.order || rawPicked.size !== 0
-  const rankMap = useMemo(() => {
-    if (!needRanks) return null
-    const ranks = new Map<number, number>()
-    drag.ids.forEach((id, i) => ranks.set(id, i + 1))
-    return ranks
-  }, [drag.ids, needRanks])
+  const rankMap = useMemo(() => needRanks
+    ? drag.ids.reduce((ranks, id, i) => ranks.set(id, i + 1), new Map<number, number>())
+    : null, [drag.ids, needRanks])
   const chosenIds = useMemo(() => [...rawPicked].filter(id => rankMap?.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
   const selection = selectionState(visible, rawPicked)
@@ -263,8 +259,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     })
   }
 
-  const picked = useMemo(() => rawPicked.size ? nodes.filter(n => rawPicked.has(n.id)) : [], [nodes, rawPicked])
-  const names = picked.slice(0, 4).map(n => n.name).join("、")
+  const needDetails = batchDlg === "delete" || batchDlg === "ops-upgrade"
+  const picked = useMemo(() => needDetails ? nodes.filter(n => rawPicked.has(n.id)) : [], [nodes, rawPicked, needDetails])
+  const names = batchDlg === "delete" ? picked.slice(0, 4).map(n => n.name).join("、") : ""
   const pickedNames = picked.length > 4 ? `${names} 等 ${picked.length} 台` : names
 
   // Modal and request state changes do not invalidate the entire slot list.
@@ -276,10 +273,10 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }), [totalCount, thresholds, filtering, refusal, role, handlers])
   const tableRows = useMemo(() => visible.map((node, index) => (
     <FleetRow key={node.id} node={node} rank={rankMap?.get(node.id) ?? index + 1}
-      observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
+      observe={slots && !fullTable ? slots(node.id, index) : null}
       selected={rawPicked.has(node.id)} dragged={activeId === node.id || undefined} appearance={appearance}
     />
-  )), [visible, rankMap, slots, fullTable, anchors, rawPicked, activeId, appearance])
+  )), [visible, rankMap, slots, fullTable, rawPicked, activeId, appearance])
 
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 

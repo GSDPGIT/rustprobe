@@ -19,32 +19,36 @@ function targets(node: Node) {
   return Array.isArray(node.watch_targets) ? node.watch_targets.join(", ") : node.watch_targets ?? ""
 }
 
+// The same allowlist drives initial values and the update payload. Derived
+// fields (units, dates, numeric limits and the protocol bitset) stay explicit.
+const plain = ["public", "remark", "traffic_base", "traffic_mode", "currency"] as const
+const trimmed = ["public_remark", "group", "ipv4_pin", "ipv6_pin", "billing_timezone"] as const
+type Direct = Pick<Node, typeof plain[number] | typeof trimmed[number]>
+
+function directFields(source: Direct, saving = false): Direct {
+  const values = Object.fromEntries(plain.map(key => [key, source[key]])) as Direct
+  for (const key of trimmed) values[key] = saving ? source[key]?.trim() ?? "" : source[key]
+  return values
+}
+
 // Keep live telemetry and hardware reports out of the editable snapshot.
 export function editNode(node: Node) {
   const months = cycleMonths(node.billing_cycle)
   const baseline = counterSnapshot(node, node.traffic_base)
   return {
     name: node.name,
-    public: node.public,
-    public_remark: node.public_remark,
-    remark: node.remark,
-    group: node.group,
+    ...directFields(node),
     notify: node.notify,
     mute_until: node.mute_until,
-    ipv4_pin: node.ipv4_pin,
-    ipv6_pin: node.ipv6_pin,
+    probe_extra: node.probe_extra ?? 0,
     country_pin: node.country_pin,
     watchStr: targets(node),
     baseline,
     counters: baseline,
-    traffic_base: node.traffic_base,
-    traffic_mode: node.traffic_mode,
     limitStr: String(node.traffic_limit / gbOf(node.traffic_base) || ""),
     dayStr: String(node.traffic_reset_day),
     timeStr: clockTime(node.traffic_reset_time ?? 0),
-    billing_timezone: node.billing_timezone,
     priceStr: node.price > 0 ? String(node.price) : "",
-    currency: node.currency,
     expires_at: node.expires_at,
     unitKind: months === 0 ? "once" : months % 12 ? "months" : "years",
     unitQty: String(months % 12 ? months : months / 12 || 1),
@@ -68,7 +72,7 @@ type NodeSave =
   | { tab: "basic" | "traffic"; error: string }
   | { patch: Partial<Node>; correction: Record<string, number> }
 
-export function prepareNode(node: Node, form: NodeDraft, probeExtra: number): NodeSave {
+export function prepareNode(node: Node, form: NodeDraft): NodeSave {
   const name = form.name.trim()
   if (!name) return { tab: "basic", error: "请填写节点名称" }
   const day = Number(form.dayStr)
@@ -79,29 +83,20 @@ export function prepareNode(node: Node, form: NodeDraft, probeExtra: number): No
   const unit = gbOf(form.traffic_base)
   const patch = changes(node, {
     name,
-    public: form.public,
-    remark: form.remark,
-    public_remark: form.public_remark?.trim() ?? "",
-    group: form.group?.trim() ?? "",
-    traffic_mode: form.traffic_mode,
+    ...directFields(form, true),
     traffic_limit: Math.round(Number(form.limitStr) * unit),
-    traffic_base: form.traffic_base,
     traffic_reset_day: day,
     traffic_reset_time: clockSeconds(form.timeStr),
-    billing_timezone: form.billing_timezone?.trim() ?? "",
     price: Math.max(0, Number(form.priceStr) || 0),
-    currency: form.currency,
     billing_cycle: cycleMonths(cycle) === cycleMonths(node.billing_cycle) ? node.billing_cycle : cycle,
     expires_at: form.expires_at || null,
     notify: Boolean(form.notify),
     mute_until: form.mute_until ?? 0,
-    ipv4_pin: form.ipv4_pin?.trim() ?? "",
-    ipv6_pin: form.ipv6_pin?.trim() ?? "",
     country_pin: form.country_pin?.trim().toUpperCase() ?? "",
   })
   const watches = watchList(form.watchStr).join(",")
   if (watches !== watchList(targets(node)).join(",")) patch.watch_targets = watches
-  if (probeExtra !== (node.probe_extra ?? 0)) patch.probe_extra = probeExtra
+  if (form.probe_extra !== (node.probe_extra ?? 0)) patch.probe_extra = form.probe_extra
 
   const correction = trafficCorrection(form.baseline, form.counters, unit)
   const amounts = [patch.traffic_limit, ...Object.values(correction)]

@@ -30,8 +30,8 @@ const IP_MODES: { key: DdnsIpMode; label: string }[] = [{ key: "ipv4", label: "I
 interface DdnsDraft { id?: number; provider: DdnsProvider; zone_id: string; record_name: string; token: string; ip_mode: DdnsIpMode; enabled: boolean }
 const BLANK_DDNS: DdnsDraft = { provider: "cloudflare", zone_id: "", record_name: "", token: "", ip_mode: "ipv4", enabled: true }
 
-export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, onRblChanged }: {
-  node: Node; probeExtra: number; setProbeExtra: React.Dispatch<React.SetStateAction<number>>; onRblChanged: () => void
+export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, onRblChanged }: {
+  node: Node; probeExtra: number; onProbeChange: (bit: number, enabled: boolean) => void; onRblChanged: () => void
 }) {
   const [rblHits, setRblHits] = useState<string[]>(() => node.rbl_hits ?? []), [rblChecked, setRblChecked] = useState(() => (node.rbl_checked_at ?? 0) > 0)
   const [rblBusy, checkRbl] = useDialogSave()
@@ -87,7 +87,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
         <div className="grid gap-2">
           {EXTRA_FLAGS.map(({ bit, title, hint }) => (
             <label key={bit} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background/80 px-3 py-2.5 text-sm transition-colors hover:bg-background">
-              <input type="checkbox" checked={(probeExtra & bit) !== 0} onChange={(e) => setProbeExtra((m) => (e.target.checked ? m | bit : m & ~bit))} className="mt-0.5 size-4 shrink-0 rounded accent-primary" />
+              <input type="checkbox" checked={(probeExtra & bit) !== 0} onChange={(e) => onProbeChange(bit, e.target.checked)} className="mt-0.5 size-4 shrink-0 rounded accent-primary" />
               <span className="min-w-0 flex-1"><span className="block text-xs font-medium">{title}</span><span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">{hint}</span></span>
             </label>
           ))}

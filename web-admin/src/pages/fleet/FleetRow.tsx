@@ -57,11 +57,12 @@ type FleetRowModel = ReturnType<typeof buildRowModel>
 
 const SOURCE_NOTE: Record<Source, string> = { manual: "手动填写", interface: "网卡地址", exit: "hub 看到的出口，不在节点网卡上（NAT 或代理）", connection: "hub 看到的连接地址" }
 
-export function highestDiskUsage(n: Node): number {
-  const m = n.metrics
-  if (!m) return 0
-  const root = m.disk_total > 0 ? (m.disk_used / m.disk_total) * 100 : 0
-  return Math.min(100, (m.disks ?? []).reduce((hi, d) => (d.total > 0 ? Math.max(hi, (d.used / d.total) * 100) : hi), root))
+const usage = (used: number, total: number) => total > 0 ? (used / total) * 100 : 0
+
+function highestDiskUsage(m: NonNullable<Node["metrics"]>) {
+  const root = usage(m.disk_used, m.disk_total)
+  if (root >= 100 || !m.disks?.length) return Math.min(100, root)
+  return Math.min(100, m.disks.reduce((peak, d) => d.total > 0 ? Math.max(peak, usage(d.used, d.total)) : peak, root))
 }
 
 export const quotaToneClass = (n: Node, warnAt: number) =>
@@ -73,8 +74,7 @@ const liveMetrics = (n: Node) => n.online ? n.metrics : undefined
 export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThresholds): boolean {
   const m = liveMetrics(n)
   if (!m) return false
-  const mem = m.mem_total > 0 ? (m.mem_used / m.mem_total) * 100 : 0
-  return m.cpu >= (cpuWarn || 90) || mem >= (memWarn || 90) || highestDiskUsage(n) >= (diskWarn || 90)
+  return m.cpu >= (cpuWarn || 90) || usage(m.mem_used, m.mem_total) >= (memWarn || 90) || highestDiskUsage(m) >= (diskWarn || 90)
 }
 
 const statuses = {
@@ -145,8 +145,8 @@ function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetVi
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
     mutedFor: muteLeft > 0 ? uptime(muteLeft) : "",
     offlineFor: !n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 ? uptime(n.last_seen_ago) : "",
-    live: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: m && memCap > 0 ? Math.round((m.mem_used / memCap) * 100) : 0,
-    diskPct: m ? Math.round(highestDiskUsage(n)) : 0, tempText: temp > 0 ? `${temp}°C` : "",
+    live: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: m ? Math.round(usage(m.mem_used, memCap)) : 0,
+    diskPct: m ? Math.round(highestDiskUsage(m)) : 0, tempText: temp > 0 ? `${temp}°C` : "",
     tempTone: temp >= 85 ? "text-over font-medium" : temp >= 72 ? "text-near" : "", stealWarn: (m?.cpu_steal ?? 0) >= 15,
     gpuTag: gpus.length ? `GPU ${Math.round(gpus.reduce((max, g) => Math.max(max, g.util), -Infinity))}%` : "",
     containerTag: cTotal > 0 ? `${cRun}/${cTotal}` : "", containerWarn: cTotal > 0 && cRun < cTotal, warnings,
@@ -248,7 +248,7 @@ function rowEqual(a: FleetRowModel, b: FleetRowModel) {
 
 // Keep representative wide cells mounted so auto-layout does not reflow
 // when an unusually long address or a name scrolls into view.
-export function widthAnchors(rows: Node[], eager: number) {
+function widthAnchors(rows: Node[]) {
   const anchors = new Set<number>()
   const ctx = document.createElement("canvas").getContext("2d")
   if (!ctx) return null
@@ -277,8 +277,7 @@ export function widthAnchors(rows: Node[], eager: number) {
       for (const entry of n.addresses ?? []) measure(shortAddress(entry.address), n)
     }
   })
-  for (let i = 0; i < eager && anchors.size; i++) anchors.delete(rows[i].id)
-  return anchors.size ? anchors : null
+  return anchors
 }
 
 // One observer per table keeps a jump in one synchronous commit. A table
@@ -353,14 +352,15 @@ const rowHeight = (n: Node) => (n.metrics || (n.addresses?.length ?? 0) > 1) ? 8
 
 // Keep one screen for table auto-layout. Count the same reserved pixels
 // as the offscreen slots, rather than treating every metrics row as compact.
-export function fleetWindow(nodes: Node[], height: number) {
+export function fleetWindow(nodes: Node[], height: number, measure: boolean) {
   let budget = Math.max(15 * compactHeight, height)
   let eager = 0
   while (budget > 0 && eager < 24 && eager < nodes.length) {
     budget -= rowHeight(nodes[eager++])
   }
   const observe = nodes.some(n => rowHeight(n) !== compactHeight) ? variableSlots : compactSlots
-  return { eager, observe }
+  const anchors = measure ? widthAnchors(nodes) : null
+  return (id: number, index: number) => index < eager || anchors?.has(id) ? null : observe
 }
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.

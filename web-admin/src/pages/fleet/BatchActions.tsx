@@ -1,31 +1,16 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
-import { ChoiceField, LiteralField, Field, Segments, DialogFormShell } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, Segments, DialogFormShell } from "@/components/FieldKit"
 import { Flow, Badge, Button, Columns, SelectItem, Stack } from "@/components/ui"
-import { batchNodes, fetchPingTasks, type Node } from "@/lib/controlClient"
+import { batchNodes, fetchPingTasks } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
 import { useSelection } from "@/lib/useAssignment"
 import { useFormSave, useTextField } from "@/lib/useDialogSave"
-import { GroupInput } from "@/pages/fleet/FleetDialogs"
 
-type BatchForm = {
+export type BatchForm = {
   ids: number[]
   onClose: () => void
   onDone: () => void
-}
-
-export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { nodes: Node[] }) {
-  const [group, setGroup] = useState("")
-  const clean = group.trim()
-  const [busy, submit] = useFormSave(onDone, (commit) => commit(
-    () => batchNodes({ ids, action: "set_group", group: clean }),
-    clean ? `已将 ${ids.length} 台节点设为分组「${clean}」` : `已将 ${ids.length} 台节点移出分组`,
-  ))
-  return (
-    <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={clean ? `设为「${clean}」` : "移出分组"}>
-      <Field label="目标分组" hint="公开页可见，最多 13 字"><GroupInput nodes={nodes} value={group} onChange={setGroup} /></Field>
-    </DialogFormShell>
-  )
 }
 
 export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {

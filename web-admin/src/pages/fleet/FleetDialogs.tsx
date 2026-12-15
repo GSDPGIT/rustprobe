@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react"
+import type { BatchForm } from "./BatchActions"
 import { ChoiceField, Field, OptionRow, Segments, DialogFormShell, FormActions, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
@@ -52,7 +53,7 @@ function useHubZoneMeta() {
 
 const ExampleLine = ({ list }: { list: string[] }) => <p>例如：{list.map((s, i) => <span key={s}>{i > 0 && "、"}<span className="whitespace-nowrap">{s}</span></span>)}</p>
 
-export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
+function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "group">[]; value: string; onChange: (value: string) => void }) {
   const groups = useMemo(() => Array.from(groupCounts(nodes), ([value, count]) => ({
     value, note: `${count} 台`,
   })), [nodes])
@@ -61,19 +62,38 @@ export function GroupInput({ nodes, value, onChange }: { nodes: Pick<Node, "grou
     : <SuggestInput options={() => groups} empty="未分组" label="分组" value={value} onChange={onChange} maxLength={13} fresh={(s) => `新分组「${s}」，保存后生效`} />
 }
 
-export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
-  const [name, setName] = useState("")
-  const { chosen, ids, toggle } = useAssignment(nodes, () => [])
-  const clean = name.trim()
-  const [busy, submit] = useFormSave(onClose, (commit) => commit(
-    () => batchNodes({ ids, action: "set_group", group: clean }),
-    clean ? `已把 ${ids.length} 台设为「${clean}」` : `已把 ${ids.length} 台移出分组`,
-    () => onSaved(nodes.find((n) => chosen.has(n.id) && n.group !== clean)?.id ?? ids[0], clean),
+// A preselected batch and a picker use the same empty-group and save rules.
+function useGroupEdit(ids: number[], done: () => void, focus?: (group: string) => void) {
+  const [value, onChange] = useState("")
+  const group = value.trim()
+  const label = group ? `设为「${group}」` : "移出分组"
+  const change = group ? `设为分组「${group}」` : label
+  const [busy, submit] = useFormSave(done, commit => commit(
+    () => batchNodes({ ids, action: "set_group", group }),
+    focus ? `已把 ${ids.length} 台${label}` : `已将 ${ids.length} 台节点${change}`,
+    () => focus?.(group),
   ))
+  return { input: { value, onChange }, label, busy, submit }
+}
 
+export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { nodes: Node[] }) {
+  const { input, label, busy, submit } = useGroupEdit(ids, onDone)
   return (
-    <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" maxWidth="sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitDisabled={busy || !ids.length} submitContent={<><span className="truncate">{clean ? `设为「${clean}」` : "移出分组"}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
-      <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组"><GroupInput nodes={nodes} value={name} onChange={setName} /></Field>
+    <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={label}>
+      <Field label="目标分组" hint="公开页可见，最多 13 字"><GroupInput nodes={nodes} {...input} /></Field>
+    </DialogFormShell>
+  )
+}
+
+export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
+  const { chosen, ids, toggle } = useAssignment(nodes, () => [])
+  const { input, label, busy, submit } = useGroupEdit(ids, onClose, group => {
+    const first = nodes.find(n => chosen.has(n.id) && n.group !== group)
+    onSaved(first?.id ?? ids[0], group)
+  })
+  return (
+    <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" maxWidth="sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitDisabled={busy || !ids.length} submitContent={<><span className="truncate">{label}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
+      <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组"><GroupInput nodes={nodes} {...input} /></Field>
       <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
     </DialogFormShell>
   )
@@ -98,7 +118,6 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const [tab, setTab] = useState<TabKey>("basic")
   const { draft: form, set: setField, field, input, replace: setForm } = useDraft(() => editNode(node))
   const { counters, watchStr, unitKind } = form
-  const [probeExtra, setProbeExtra] = useState(node.probe_extra ?? 0)
   const [bumpCount, setBumpCount] = useState(0)
 
   const hubZone = useHubZoneMeta()
@@ -115,7 +134,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
   const changeBase = (next: number) => setForm((current) => switchMeter(node, current, next))
 
   const [busy, submit] = useFormSave(onClose, (commit) => {
-    const plan = prepareNode(node, form, probeExtra)
+    const plan = prepareNode(node, form)
     if ("error" in plan) {
       setTab(plan.tab)
       return plan.error
@@ -196,7 +215,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                   ))}
                 </Flow>
               </Field>
-              <NodeAdvancedSecurityAndDdns node={node} probeExtra={probeExtra} setProbeExtra={setProbeExtra} onRblChanged={() => onSaved()} />
+              <NodeAdvancedSecurityAndDdns node={node} probeExtra={form.probe_extra}
+                onProbeChange={(bit, enabled) => setForm(prev => ({
+                  ...prev, probe_extra: enabled ? prev.probe_extra | bit : prev.probe_extra & ~bit,
+                }))} onRblChanged={() => onSaved()} />
             </Stack>
           )}
           {tab === "traffic" && (

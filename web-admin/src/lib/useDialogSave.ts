@@ -85,9 +85,9 @@ type Commit = <T>(
   onError?: () => void,
 ) => Promise<void>
 
-// Validation runs before the busy state. A successful write must notify,
-// dismiss and only then refresh the caller's selection.
-export function useFormSave(close: () => void, prepare: (commit: Commit) => string | Promise<void>) {
+// Edit and delete confirmations share a lock and the same success order:
+// notify, dismiss, then refresh. Failed writes leave the dialog intact.
+function useCommit(close: () => void) {
   const [busy, save] = useDialogSave()
   // Two submit events can arrive before React commits the disabled button.
   // Lock only a validated write; each mounted editor has its own lock.
@@ -101,6 +101,11 @@ export function useFormSave(close: () => void, prepare: (commit: Commit) => stri
       saved?.(result)
     }, { onError, onSettled: () => { writing.current = false } })
   }
+  return { busy, writing, commit }
+}
+
+export function useFormSave(close: () => void, prepare: (commit: Commit) => string | Promise<void>) {
+  const { busy, writing, commit } = useCommit(close)
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
     if (writing.current) return
@@ -119,16 +124,13 @@ export function useConfirmDelete<T extends { id: number }>(
   afterRemove?: (target: T) => void,
 ) {
   const [target, setTarget] = useState<T | null>(null)
-  const [busy, save] = useDialogSave()
+  const { busy, writing, commit } = useCommit(() => {
+    if (target) afterRemove?.(target)
+    setTarget(null)
+  })
   const confirm = () => {
-    if (!target) return
-    return save(async () => {
-      await remove(target.id)
-      toast.success(message(target))
-      afterRemove?.(target)
-      setTarget(null)
-      refresh()
-    })
+    if (!target || writing.current) return
+    return commit(() => remove(target.id), () => message(target), refresh)
   }
   return [target, setTarget, busy, confirm] as const
 }

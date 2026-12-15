@@ -257,13 +257,18 @@ for (const [held, hubIds, expected] of [
   }, 1000)
   eq(next.counters.total_tx, "1.074")
   eq(next.counters.total_rx, "")
-  const result = prepareNode(source, next, 0)
+  const result = prepareNode(source, next)
   ok("patch" in result)
   deq(result.correction, { month_tx: 1250000000 })
   eq(result.patch.expires_at, null)
   eq(result.patch.watch_targets, undefined)
   eq(result.patch.billing_cycle, undefined)
-  ok("error" in prepareNode(source, { ...next, limitStr: "1e20" }, 0))
+  ok("error" in prepareNode(source, { ...next, limitStr: "1e20" }))
+  const guarded = prepareNode(source, { ...next, probe_extra: 9, group: " west ", remark: " raw " })
+  ok("patch" in guarded)
+  eq(guarded.patch.probe_extra, 9)
+  eq(guarded.patch.group, "west")
+  eq(guarded.patch.remark, " raw ")
 }
 
 // A disappearing node stays in the edit baseline. A newly arrived one follows
