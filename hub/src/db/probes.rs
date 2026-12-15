@@ -580,7 +580,7 @@ impl Db {
                 "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency) VALUES (?1, ?2, ?3, ?4)",
             )?;
             visit_rows(&packet, assigned, (serde_json::to_string(&task_ids)?, node_id), |row| {
-                let (task, ts, latency) = results[row.get::<_, usize>(0)?];
+                let (task, ts, latency) = results[usize::try_from(row.get::<_, i64>(0)?)?];
                 let chain = row.get_ref(1)?.as_str()?.trim();
                 let relay = chain.strip_prefix("push:").and_then(|s| s.trim().parse().ok());
                 match relay {
