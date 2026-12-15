@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Field, OptionRow, Segments, DialogFormShell, FormActions, TextField } from "@/components/FieldKit"
+import { ChoiceField, Field, OptionRow, Segments, DialogFormShell, FormActions, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import {
@@ -18,7 +18,7 @@ import { useAssignment } from "@/lib/useAssignment"
 import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
 } from "@/lib/nodeDraft"
-import { useFormSave, useTextField } from "@/lib/useDialogSave"
+import { useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { MUTE_WINDOWS } from "./fleetUi"
@@ -96,7 +96,7 @@ export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved:
 
 export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes: Node[]; onClose: () => void; onSaved: (group?: string) => void }) {
   const [tab, setTab] = useState<TabKey>("basic")
-  const [form, setForm] = useState(() => editNode(node))
+  const { draft: form, set: setField, field, input, replace: setForm } = useDraft(() => editNode(node))
   const { counters, watchStr, unitKind } = form
   const [probeExtra, setProbeExtra] = useState(node.probe_extra ?? 0)
   const [bumpCount, setBumpCount] = useState(0)
@@ -106,16 +106,6 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
 
   const periodMo = renewalMonths(form)
   const canRenew = unitKind !== "once" && Number.isInteger(periodMo) && periodMo > 0 && Boolean(form.expires_at)
-  const setField = <K extends keyof typeof form>(k: K, v: typeof form[K]) => setForm((p) => ({ ...p, [k]: v }))
-  const field = (key: "name" | "public_remark" | "remark" | "ipv4_pin" | "ipv6_pin" | "watchStr" |
-    "limitStr" | "dayStr" | "timeStr" | "priceStr" | "currency" | "unitQty" | "expires_at") => ({
-    value: form[key] ?? "",
-    onValue: (value: string) => setField(key, value),
-  })
-  const input = (key: Parameters<typeof field>[0]) => {
-    const { value, onValue } = field(key)
-    return { value, onChange: (event: React.ChangeEvent<HTMLInputElement>) => onValue(event.target.value) }
-  }
   const addWatch = (example: string) => {
     const list = watchList(watchStr)
     if (!list.includes(example)) setField("watchStr", [...list, example].join(", "))
@@ -213,11 +203,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
             <Stack space={6}>
               <Tiles gap={4}>
                 <TextField label="每月额度 (GB)" type="number" {...field("limitStr")} placeholder="不限" />
-                <Field label="计算方式">
-                  <Choice value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
-                    {TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
-                  </Choice>
-                </Field>
+                <ChoiceField label="计算方式" value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
+                  {TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
+                </ChoiceField>
                 <Field label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2">
                   <Segments label="商家计量" options={[{ key: "1024", label: "1 GB = 1024 MB" }, { key: "1000", label: "1 GB = 1000 MB" }]} value={form.traffic_base === 1000 ? "1000" : "1024"} onPick={(v) => changeBase(Number(v))} />
                 </Field>

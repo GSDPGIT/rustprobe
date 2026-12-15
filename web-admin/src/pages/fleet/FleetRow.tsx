@@ -77,14 +77,44 @@ export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThr
   return m.cpu >= (cpuWarn || 90) || mem >= (memWarn || 90) || highestDiskUsage(n) >= (diskWarn || 90)
 }
 
-export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (node: Node, t: FleetThresholds) => boolean }[] = [
-  { key: "offline", label: "离线", match: (n) => !n.online },
-  { key: "muted", label: "维护中", match: (n, t) => (n.mute_until ?? 0) > t.nowSec },
-  { key: "load", label: "高负载", match: isNodeHighLoad },
-  { key: "traffic", label: "流量预警", match: (n, t) => quotaToneClass(n, t.warnAt) !== "" },
-  { key: "expiring", label: "即将到期", match: (n, t) => n.expires_in !== null && n.expires_in <= t.expiryDays },
-  { key: "private", label: "不公开", match: (n) => !n.public },
-]
+const statuses = {
+  offline: (n: Node) => !n.online,
+  muted: (n: Node, t: FleetThresholds) => (n.mute_until ?? 0) > t.nowSec,
+  load: isNodeHighLoad,
+  traffic: (n: Node, t: FleetThresholds) => Boolean(quotaToneClass(n, t.warnAt)),
+  expiring: (n: Node, t: FleetThresholds) => n.expires_in !== null && n.expires_in <= t.expiryDays,
+  private: (n: Node) => !n.public,
+}
+const labels = { offline: "离线", muted: "维护中", load: "高负载", traffic: "流量预警", expiring: "即将到期", private: "不公开" }
+export const ATTENTION_FILTERS = (Object.keys(statuses) as (keyof typeof statuses)[]).map(key => ({
+  key, label: labels[key], match: statuses[key],
+}))
+
+// Summary and unfiltered chips share the same pass, including the disk scan.
+export function summarizeFleet(nodes: Node[], t: FleetThresholds) {
+  const stats = {
+    offline: 0, private: 0, muted: 0, expiring: 0, load: 0, traffic: 0,
+    rxRate: 0, txRate: 0, monthRx: 0, monthTx: 0, alerts: 0, expiryDays: t.expiryDays,
+  }
+  for (const node of nodes) {
+    const muted = statuses.muted(node, t)
+    const load = statuses.load(node, t)
+    const over = statuses.traffic(node, t)
+    if (!muted && (!node.online || over || load)) stats.alerts++
+    if (statuses.offline(node)) stats.offline++
+    if (statuses.private(node)) stats.private++
+    if (statuses.expiring(node, t)) stats.expiring++
+    if (muted) stats.muted++
+    if (load) stats.load++
+    if (over) stats.traffic++
+    const sample = liveMetrics(node)
+    stats.rxRate += sample?.net_rx ?? 0
+    stats.txRate += sample?.net_tx ?? 0
+    stats.monthRx += node.month_rx
+    stats.monthTx += node.month_tx
+  }
+  return stats
+}
 
 function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetView) {
   const { thresholds: t, totalCount, filtering, refused, role, handlers } = view
@@ -256,9 +286,10 @@ export function widthAnchors(rows: Node[], eager: number) {
 // Compact slots reserve their full height. A small positive lead keeps
 // incremental scrolling smooth without mounting two extra rows on jumps.
 function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver> {
-  const pendingRows = new Map<Element, Parameters<ReturnType<typeof slotObserver>>[1]>()
+  type Visit = Parameters<ReturnType<typeof slotObserver>>[1]
+  const pendingRows = new Map<Element, Visit>()
   const observe = slotObserver(top, flushSync, bottom, pendingRows)
-  const visibleRows = new Set<Element>()
+  const visibleRows = new Map<Element, Visit>()
   let previousY = 0
   function revealJump() {
     const y = scrollY
@@ -266,11 +297,11 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
     previousY = y
     const height = innerHeight
     if (distance < height) return
-    const first = pendingRows.keys().next().value
-    const rows = first?.closest("tbody")?.rows
+    const rows = pendingRows.keys().next().value?.closest("tbody")?.rows
     if (!rows) return
     const start = -top, end = height + bottom
-    let lo = 0, hi = rows.length
+    const count = rows.length
+    let lo = 0, hi = count
     // Find the destination once. Read each mounted height before changing
     // the table, and leave focus/menu protection to the slot itself.
     while (lo < hi) {
@@ -279,11 +310,11 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       else hi = mid
     }
     flushSync(() => {
-      for (const row of visibleRows) {
+      for (const [row, visit] of visibleRows) {
         const box = row.getBoundingClientRect()
-        if (box.bottom < start || box.top > end) pendingRows.get(row)?.(false, box.height)
+        if (box.bottom < start || box.top > end) visit(false, box.height)
       }
-      for (let i = lo; i < rows.length; i++) {
+      for (let i = lo; i < count; i++) {
         const row = rows[i]
         if (row.getBoundingClientRect().top > end) break
         if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
@@ -296,11 +327,11 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       previousY = scrollY
       addEventListener("scroll", revealJump, { passive: true })
     }
-    const update: typeof visit = (active, height) => {
+    const update: Visit = (active, height) => {
       // Re-observation after print, search or a change of row type may
       // start with cells already mounted even for an offscreen row.
       if (active ? visibleRows.has(row) : !visibleRows.has(row) && !row.firstElementChild) return
-      if (active) visibleRows.add(row)
+      if (active) visibleRows.set(row, update)
       else visibleRows.delete(row)
       visit(active, height)
     }
@@ -389,15 +420,21 @@ const cells = {
 }
 
 // Preserve the separate unit text run: joining it changes glyph placement.
-function reading(title: string, label: string, pct: number, warn = 80, crit = 92, star = false) {
-  return (
-    <span title={title}>
-      <span className="text-muted-foreground">{label}</span>
+function metricReading(title: string, label: string, warn = 80, crit = 92) {
+  const prefix = <span className="text-muted-foreground">{label}</span>
+  const star = <span className="ml-0.5 text-near">*</span>
+  return (pct: number, note?: string) => (
+    <span title={note || title}>
+      {prefix}
       <span className={levelTextClass(pct, warn, crit, true)}>{pct}%</span>
-      {star && <span className="ml-0.5 text-near">*</span>}
+      {note && star}
     </span>
   )
 }
+
+const cpu = metricReading("CPU 使用率", "C ", 75, 90)
+const memory = metricReading("内存使用率", "M ")
+const disk = metricReading("磁盘最高使用率", "D ")
 
 // Resolve static badge and cell styles once, outside the row mount path.
 const maintenance = badgeProps("outline", "border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300")
@@ -454,9 +491,9 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         {row.live ? (
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
-              {reading(row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率", "C ", row.cpuPct, 75, 90, row.stealWarn)}
-              {reading("内存使用率", "M ", row.memPct)}
-              {reading("磁盘最高使用率", "D ", row.diskPct)}
+              {cpu(row.cpuPct, row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : undefined)}
+              {memory(row.memPct)}
+              {disk(row.diskPct)}
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">

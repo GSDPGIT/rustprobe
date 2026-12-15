@@ -4,7 +4,7 @@ import { toast } from "sonner"
 import { AdvancedFold } from "@/components/FieldKit"
 import { Flow, Badge, Button } from "@/components/ui"
 import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { fromBase64Url } from "@/lib/webauthn"
 
 export function WebPushFold() {
@@ -24,15 +24,15 @@ export function WebPushFold() {
   useEffect(() => { syncStatus() }, [syncStatus])
 
   function enablePush() {
-    if (!supported) return void toast.error("当前浏览器或非 HTTPS 环境不支持 Web Push 原生推送")
+    if (!supported) return void showFailure("当前浏览器或非 HTTPS 环境不支持 Web Push 原生推送")
     return changeSubscription(async () => {
-      if ((await Notification.requestPermission()) !== "granted") return void toast.error("未授予系统通知权限，请在浏览器地址栏允许通知后重试")
+      if ((await Notification.requestPermission()) !== "granted") return void showFailure("未授予系统通知权限，请在浏览器地址栏允许通知后重试")
       await navigator.serviceWorker.register("/sw.js")
       const reg = await navigator.serviceWorker.ready, { public_key } = await getVapidPublicKey()
-      if (!public_key) return void toast.error("Hub 未返回有效的 VAPID 公钥")
+      if (!public_key) return void showFailure("Hub 未返回有效的 VAPID 公钥")
       const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(public_key) }))
       const { p256dh = "", auth = "" } = sub.toJSON().keys ?? {}
-      if (!p256dh || !auth) return void toast.error("浏览器生成的推送密钥不完整")
+      if (!p256dh || !auth) return void showFailure("浏览器生成的推送密钥不完整")
       await subscribeWebPush({ scope: "admin", endpoint: sub.endpoint, keys: { p256dh, auth } })
       setActive(true); toast.success("已开启此设备的浏览器原生 Web Push 锁屏推送")
     }, { fallback: "订阅 Web Push 失败" })

@@ -166,16 +166,12 @@ export function normalizeGroupsCsv(raw: string | string[] | undefined): string {
   return [...new Set(tokens.map((item) => item.trim()).filter(Boolean))].join(",")
 }
 
-export function trafficCorrection(
-  pristine: Record<string, string>,
-  typed: Record<string, string>,
-  gb: number,
-): Record<string, number> {
+type MeterFields = Record<string, string>
+export function trafficCorrection(pristine: MeterFields, typed: MeterFields, gb: number) {
   const patch: Record<string, number> = {}
-  for (const [field, value] of Object.entries(changes(pristine, typed))) {
-    if (value !== undefined && String(value).trim() !== "") {
-      patch[field] = Math.round(Number(value) * gb)
-    }
+  for (const [field, value] of Object.entries(typed)) {
+    if (value === pristine[field] || value === undefined || !String(value).trim()) continue
+    patch[field] = Math.round(Number(value) * gb)
   }
   return patch
 }

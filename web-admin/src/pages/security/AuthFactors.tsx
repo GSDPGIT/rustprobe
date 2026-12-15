@@ -15,7 +15,7 @@ import {
   Tiles,
 } from "@/components/ui"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
-import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
+import { showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
 import { defaultPasskeyName, passkeySupported, registerDevicePasskey } from "@/lib/webauthn"
 
@@ -136,7 +136,7 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
     e.preventDefault()
     if (!enroll) return
     const digits = otp.trim().replace(/\s+/g, "")
-    if (!/^\d{6}$/.test(digits)) return void toast.error("请输入验证器 App 生成的 6 位数字验证码")
+    if (!/^\d{6}$/.test(digits)) return void showFailure("请输入验证器 App 生成的 6 位数字验证码")
     return save(async () => {
       const res = await api<{ recovery_codes: string[] }>("/auth/totp/enable", { method: "POST", body: JSON.stringify({ secret: enroll.secret, code: digits }) })
       setEnroll(null); setOtp(""); setBackupCodes(res.recovery_codes ?? []); toast.success("两步验证 (TOTP 2FA) 已启用"); onChanged()

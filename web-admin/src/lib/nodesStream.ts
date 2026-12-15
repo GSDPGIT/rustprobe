@@ -1,3 +1,4 @@
+import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useRef, useSyncExternalStore } from "react"
 import { api, ApiError } from "./http.ts"
 import { staticNodeKey } from "./fleetHelpers.ts"
@@ -20,8 +21,7 @@ function staticSnapshot(nodes: Node[] | null) {
   return projection ??= { sig: list.map(staticNodeKey).join("\n"), nodes: list }
 }
 const subscribers = new Set<() => void>()
-let teardownStream: (() => void) | null = null
-let triggerReload: (() => void) | null = null
+let stream: ReturnType<typeof whileVisible> | undefined
 
 function publish(update: Partial<StreamState>) {
   const next: StreamState = { ...snapshot, ...update }
@@ -35,117 +35,101 @@ function publish(update: Partial<StreamState>) {
   for (const fn of subscribers) fn()
 }
 
-function bootStream() {
-  const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`
-  const ctrl = {
-    ws: null as WebSocket | null,
-    poll: null as ReturnType<typeof setInterval> | null,
-    retry: null as ReturnType<typeof setTimeout> | null,
-    watchdog: null as ReturnType<typeof setTimeout> | null,
-    gen: 0,
-  }
+type SnapshotFrame = Pick<StreamState, "admin" | "nodes">
+const publishFrame = ({ nodes, admin }: SnapshotFrame) => publish({ nodes, admin, error: null })
 
-  const clearPoll = () => {
-    if (!ctrl.poll) return
-    clearInterval(ctrl.poll)
-    ctrl.poll = null
-  }
+function connect() {
+  let socket: WebSocket | undefined
+  let poll: ReturnType<typeof setInterval> | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let watchdog: ReturnType<typeof setTimeout> | undefined
+  let revision = 0
+  let loading = false
 
-  const pullHttp = () => {
-    const token = ctrl.gen
-    return api<{ nodes: Node[]; admin: boolean }>("/nodes")
-      .then((res) => {
-        if (token === ctrl.gen) publish({ nodes: res.nodes, admin: res.admin, error: null })
-      })
-      .catch((err: Error) => {
-        if (token !== ctrl.gen) return
-        publish({
-          error: err.message,
-          ...(err instanceof ApiError && err.status === 401 ? { admin: false } : {}),
-        })
-      })
-  }
-
-  const dial = () => {
-    let sock: WebSocket
+  // A delayed bootstrap response must never replace a newer live frame.
+  async function pull() {
+    if (loading) return
+    loading = true
+    const ticket = revision
     try {
-      sock = new WebSocket(wsUrl)
+      const data = await api<SnapshotFrame>("/nodes")
+      if (ticket === revision) publishFrame(data)
+    } catch (reason) {
+      if (ticket !== revision) return
+      const error = (reason as Error).message
+      publish(reason instanceof ApiError && reason.status === 401 ? { error, admin: false } : { error })
+    } finally {
+      loading = false
+    }
+  }
+
+  function arm() {
+    clearTimeout(watchdog)
+    watchdog = setTimeout(() => {
+      publish({ error: "实时数据中断，正在重新连接" })
+      stream?.refresh()
+    }, 10_000)
+  }
+
+  function fallback() {
+    clearTimeout(watchdog)
+    poll ??= setInterval(pull, 5000)
+    retry = setTimeout(dial, 5000)
+  }
+
+  function dial() {
+    try {
+      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`)
     } catch {
-      ctrl.poll ??= setInterval(pullHttp, 5000)
+      poll ??= setInterval(pull, 5000)
       return
     }
-    ctrl.ws = sock
-
-    const kickWatchdog = () => {
-      if (ctrl.watchdog) clearTimeout(ctrl.watchdog)
-      ctrl.watchdog = setTimeout(() => {
-        publish({ error: "实时数据中断，正在重新连接" })
-        reconnect()
-      }, 10_000)
-    }
-    kickWatchdog()
-
-    sock.onmessage = (ev) => {
+    const current = socket
+    arm()
+    current.onmessage = event => {
       try {
-        const frame = JSON.parse(ev.data) as { nodes: Node[]; admin: boolean }
-        kickWatchdog()
-        publish({ nodes: frame.nodes, admin: frame.admin, error: null })
-        clearPoll()
-      } catch (e) {
-        console.warn("live frame dropped:", e)
+        const frame: SnapshotFrame = JSON.parse(event.data)
+        if (!Array.isArray(frame?.nodes)) return
+        revision++
+        clearInterval(poll)
+        poll = undefined
+        arm()
+        publishFrame(frame)
+      } catch (error) {
+        console.warn("live frame dropped:", error)
       }
     }
-    sock.onerror = () => sock.close()
-    sock.onclose = () => {
-      if (ctrl.watchdog) clearTimeout(ctrl.watchdog)
-      ctrl.poll ??= setInterval(pullHttp, 5000)
-      ctrl.retry = setTimeout(dial, 5000)
+    current.onerror = () => current.close()
+    current.onclose = fallback
+  }
+
+  void pull()
+  dial()
+  return () => {
+    revision++
+    if (socket) {
+      socket.onmessage = socket.onclose = socket.onerror = null
+      socket.close()
     }
-  }
-
-  const halt = () => {
-    ctrl.gen += 1
-    if (ctrl.ws) {
-      ctrl.ws.onclose = null
-      ctrl.ws.close()
-      ctrl.ws = null
-    }
-    clearPoll()
-    if (ctrl.retry) clearTimeout(ctrl.retry)
-    if (ctrl.watchdog) clearTimeout(ctrl.watchdog)
-    ctrl.retry = null
-    ctrl.watchdog = null
-  }
-
-  const reconnect = () => {
-    halt()
-    pullHttp()
-    dial()
-  }
-
-  const onVis = () => (document.hidden ? halt() : reconnect())
-  document.addEventListener("visibilitychange", onVis)
-  reconnect()
-
-  triggerReload = reconnect
-  teardownStream = () => {
-    document.removeEventListener("visibilitychange", onVis)
-    halt()
-    triggerReload = null
-    teardownStream = null
+    clearInterval(poll)
+    clearTimeout(retry)
+    clearTimeout(watchdog)
   }
 }
 
 function subscribe(cb: () => void) {
   subscribers.add(cb)
-  if (subscribers.size === 1 && !teardownStream) bootStream()
+  stream ??= whileVisible(connect)
   return () => {
     subscribers.delete(cb)
-    if (subscribers.size === 0 && teardownStream) teardownStream()
+    if (!subscribers.size) {
+      stream?.dispose()
+      stream = undefined
+    }
   }
 }
 
-export const refreshNodes = () => triggerReload?.()
+export const refreshNodes = () => stream?.refresh()
 
 export function useNodes() {
   const snap = useSyncExternalStore(subscribe, () => snapshot)

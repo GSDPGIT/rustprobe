@@ -1,13 +1,12 @@
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
-import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { ChoiceField, AdvancedFold, Command, ConfirmDialog, copy, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import {
   Flow,
   Badge,
   Button,
-  Choice,
   Input,
   SelectItem,
   Stack,
@@ -124,14 +123,12 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         {...threshold.input}
       />
       <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" checked={visiblePublic} onChange={setVisiblePublic} />
-      <Field label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重">
-        <Choice label="展示位置与模式" value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
-          <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
-          <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
-          <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
-          <SelectItem value="exit">顶部备用出口（主出口切到同标签时自动隐身）</SelectItem>
-        </Choice>
-      </Field>
+      <ChoiceField label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重" triggerLabel="展示位置与模式" value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
+        <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
+        <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
+        <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
+        <SelectItem value="exit">顶部备用出口（主出口切到同标签时自动隐身）</SelectItem>
+      </ChoiceField>
       {placement === "exit" && <TextField
         label="备用出口匹配标签"
         hint="需与动态主出口标题括号内文字一致，例如 PO0-HK、KFC-JP、PO0-US、DMIT-MALIBU"
@@ -140,16 +137,14 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         onValue={setExitTag}
         placeholder="例如：PO0-HK 或 DMIT-MALIBU"
       />}
-      <Field label="关联节点（可选）" hint="绑定到特定节点后，微柱与 E2E 详情曲线将呈现在该节点卡片上">
-        <Choice
-          label="关联节点"
-          value={boundNodeId === null ? "none" : String(boundNodeId)}
-          onValueChange={(v) => setBoundNodeId(v === "none" ? null : Number(v))}
-        >
-          <SelectItem value="none">不关联节点（仅顶部全局状态灯）</SelectItem>
-          {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
-        </Choice>
-      </Field>
+      <ChoiceField label="关联节点（可选）" hint="绑定到特定节点后，微柱与 E2E 详情曲线将呈现在该节点卡片上"
+        triggerLabel="关联节点"
+        value={boundNodeId === null ? "none" : String(boundNodeId)}
+        onValueChange={(v) => setBoundNodeId(v === "none" ? null : Number(v))}
+      >
+        <SelectItem value="none">不关联节点（仅顶部全局状态灯）</SelectItem>
+        {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
+      </ChoiceField>
       <TextField {...chain.input}
         placeholder="家中 Debian → 品川 HTTPS → WireGuard → 落地服务"
       />

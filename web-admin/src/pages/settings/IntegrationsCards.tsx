@@ -1,4 +1,4 @@
-import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
@@ -17,7 +17,7 @@ export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey
   const [saving, setSaving] = useState(false)
   async function saveKey() {
     let hex = ""
-    try { hex = normalizePubkeyHex(pubkey) } catch (err) { return void toast.error((err as Error).message) }
+    try { hex = normalizePubkeyHex(pubkey) } catch (err) { return void showFailure(err) }
     setSaving(true)
     try { onChangePubkey(hex); await onSavePubkey(hex) } finally { setSaving(false) }
   }
@@ -57,9 +57,9 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
 
   async function issueKey(ev: React.FormEvent) {
     ev.preventDefault()
-    if (!label.trim()) return void toast.error("请填写密钥用途名称，例如 Grafana")
+    if (!label.trim()) return void showFailure("请填写密钥用途名称，例如 Grafana")
     const picked = (["metrics", "read", "widget"] as const).filter((k) => scopes[k]).join(",")
-    if (!picked) return void toast.error("请至少勾选一项访问权限")
+    if (!picked) return void showFailure("请至少勾选一项访问权限")
     return issue(async () => {
       const created = await api<{ id: number; name: string; prefix: string; scopes: string; key: string }>("/api-keys", { method: "POST", body: JSON.stringify({ name: label.trim(), scopes: picked }) })
       setIssued({ name: created.name, key: created.key, scopes: created.scopes })

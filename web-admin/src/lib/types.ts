@@ -87,21 +87,24 @@ export interface AdminLatencyHealthSummary {
   topLoss: { node: Node; health: AdminNodeHealth }[]
 }
 
-export type BatchNodesRequest =
-  | { ids: number[]; action: "delete" }
-  | { ids: number[]; action: "set_public"; public: boolean }
-  | { ids: number[]; action: "set_group"; group: string }
-  | { ids: number[]; action: "set_notify"; notify: boolean }
-  | { ids: number[]; action: "set_billing"; billing_cycle: string; currency: string }
-  | { ids: number[]; action: "set_mute"; mute_until: number }
-  | { ids: number[]; action: "bind_ping_tasks"; task_ids: number[] }
-  | { ids: number[]; action: "unbind_ping_tasks"; task_ids: number[] }
-  | { ids: number[]; action: "reprobe" }
+type NodeChange =
+  | { action: "delete" | "reprobe" }
+  | { action: "set_public"; public: boolean }
+  | { action: "set_group"; group: string }
+  | { action: "set_notify"; notify: boolean }
+  | { action: "set_billing"; billing_cycle: string; currency: string }
+  | { action: "set_mute"; mute_until: number }
+  | { action: "bind_ping_tasks" | "unbind_ping_tasks"; task_ids: number[] }
+
+export type BatchNodesRequest = { ids: number[] } & NodeChange
 
 export interface BatchNodesResponse { ok?: boolean; affected?: number; rir_updated?: number; agent_notified?: number }
 export interface ReprobeNodeResponse { ok: boolean; ip_rir_country: string; agent_notified: boolean }
 export interface NotifyChannel { id: number; name: string; kind: NotifyChannelKind; target: string; secret_set: boolean; groups: string; events: string; enabled: boolean }
-export interface NotifyChannelPayload { name: string; kind: NotifyChannelKind; target: string; secret?: string; clear_secret?: boolean; groups: string; events: string; enabled: boolean }
+export type NotifyChannelPayload = Omit<NotifyChannel, "id" | "secret_set"> & {
+  secret?: string
+  clear_secret?: boolean
+}
 export interface PasskeyItem { id: number; name: string; created_at: number; last_used?: number | null }
 export interface OpsProcess { pid: number; name: string; cpu: number; mem: number }
 export interface OpsPort { proto: string; local: string; pid: number; name: string }

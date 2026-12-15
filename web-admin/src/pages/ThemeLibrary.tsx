@@ -1,3 +1,4 @@
+import { showFailure } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -26,13 +27,13 @@ export function Themes() {
   const archiveInput = useRef<HTMLInputElement>(null)
 
   const loadList = useCallback(() => {
-    api<{ themes: ThemeItem[] }>("/themes").then((r) => setItems(r.themes)).catch((e: Error) => { toast.error(e.message); setItems((cur) => cur ?? []) })
+    api<{ themes: ThemeItem[] }>("/themes").then((r) => setItems(r.themes)).catch((e: Error) => { showFailure(e); setItems((cur) => cur ?? []) })
   }, [])
   useEffect(() => { loadList() }, [loadList])
 
   const withJob = async (tag: string, fn: () => Promise<void>) => {
     setJob(tag)
-    try { await fn() } catch (e) { toast.error((e as Error).message) } finally { setJob("") }
+    try { await fn() } catch (e) { showFailure(e) } finally { setJob("") }
   }
 
   const pickTheme = async (short: string) => {
@@ -40,7 +41,7 @@ export function Themes() {
       await api("/settings", { method: "PUT", body: JSON.stringify({ theme: short }) })
       setItems((cur) => cur?.map((it) => ({ ...it, selected: it.short === short })) ?? cur)
       toast.success("主题已切换")
-    } catch (e) { toast.error((e as Error).message) }
+    } catch (e) { showFailure(e) }
   }
 
   const installFrom = (tag: "upload" | "github", task: () => Promise<{ theme: ThemeItem }>) =>
@@ -59,7 +60,7 @@ export function Themes() {
     })
 
   const loadSettings = async (it: ThemeItem) => {
-    try { setEditing({ theme: it, saved: await api<Record<string, unknown>>(`/themes/${it.short}/config`) }) } catch (e) { toast.error((e as Error).message) }
+    try { setEditing({ theme: it, saved: await api<Record<string, unknown>>(`/themes/${it.short}/config`) }) } catch (e) { showFailure(e) }
   }
 
   const deleteTheme = (it: ThemeItem) =>

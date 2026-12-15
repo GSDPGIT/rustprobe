@@ -1,3 +1,5 @@
+import { showFailure } from "./useDialogSave.ts"
+import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { useResource } from "./useCollection.ts"
@@ -86,7 +88,6 @@ export const zonesOf = (s: Settings | null) => zoneList(s?.timezones)
 export const unresolvedOf = (s: Settings | null) => zoneList(s?.timezones_unresolved)
 
 const loadSettings = () => api<Settings>("/settings")
-const reportFailure = (err: Error) => toast.error(err.message)
 
 const DERIVED_KEYS = [
   "your_address", "timezone_offset", "backup_last_at", "backup_last_success_at",
@@ -95,7 +96,7 @@ const DERIVED_KEYS = [
 
 export function useSettings(quiet = false, enabled = true) {
   const { data, replace: setData, refresh: reload, error } = useResource(loadSettings, enabled)
-  useEffect(() => { if (error && !quiet) reportFailure(error) }, [error, quiet])
+  useEffect(() => { if (error && !quiet) showFailure(error) }, [error, quiet])
 
   const set = (key: string, val: string) => setData((prev) => ({ ...(prev ?? {}), [key]: val }))
 
@@ -110,7 +111,7 @@ export function useSettings(quiet = false, enabled = true) {
       const updated = Object.fromEntries(keys.map(k => [k, latest[k]]))
       setData(current => ({ ...current, ...updated }))
     } catch (failure) {
-      reportFailure(failure as Error)
+      showFailure(failure)
     }
     return persisted
   }
@@ -165,21 +166,12 @@ export function useFleetSettings(enabled: boolean) {
   const running = left > 0
   useEffect(() => {
     if (!running) return
-    let timer: ReturnType<typeof setInterval> | undefined
-    const tick = () => setNow(seconds())
-    const update = () => {
-      clearInterval(timer)
-      if (document.visibilityState === "visible") {
-        tick()
-        timer = setInterval(tick, 1000)
-      }
-    }
-    update()
-    document.addEventListener("visibilitychange", update)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", update)
-    }
+    return whileVisible(() => {
+      const tick = () => setNow(seconds())
+      tick()
+      const timer = setInterval(tick, 1000)
+      return () => clearInterval(timer)
+    }).dispose
   }, [running])
 
   async function change(method: "POST" | "DELETE") {
@@ -188,7 +180,7 @@ export function useFleetSettings(enabled: boolean) {
       revision.current++
       accept(method === "POST" ? data : {})
       if (method === "DELETE") toast.success("注册窗口已关闭")
-    } catch (failure) { reportFailure(failure as Error) }
+    } catch (failure) { showFailure(failure) }
   }
   const registration = { key: enabled ? registrationWindow.key : "", left, sync, open: () => change("POST"), close: () => change("DELETE") }
   return { settings: enabled ? settings : null, registration }

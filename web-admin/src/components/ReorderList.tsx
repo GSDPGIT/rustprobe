@@ -1,3 +1,4 @@
+import { showFailure } from "@/lib/useDialogSave"
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
@@ -43,7 +44,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       () => true,
       (err: Error) => {
         setDraftOrder([])
-        toast.error(err.message)
+        showFailure(err)
         return false
       },
     ).finally(() => { reload() })
@@ -190,22 +191,15 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   }
 }
 
-export function DragHandle({
-  name,
-  disabled,
-  title = "拖动排序",
-  ...rest
-}: ComponentProps<"button"> & { name: string }) {
-  return (
-    <button
-      type="button"
-      aria-disabled={disabled}
-      title={title}
-      aria-label={`拖动 ${name} 排序`}
-      className="cursor-grab touch-none rounded p-1 text-muted-foreground select-none hover:bg-muted hover:text-foreground active:cursor-grabbing aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent pointer-coarse:p-2"
-      {...rest}
-    >
-      <GripVertical className="size-4" />
-    </button>
-  )
+// All row handles use the same icon and touch target, including on remount.
+const grip = {
+  type: "button" as const,
+  className: "cursor-grab touch-none rounded p-1 text-muted-foreground select-none hover:bg-muted hover:text-foreground active:cursor-grabbing aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent pointer-coarse:p-2",
+  children: <GripVertical className="size-4" />,
+}
+
+type GripProps = ComponentProps<"button"> & { name: string }
+export function DragHandle({ name, disabled, title = "拖动排序", ...attrs }: GripProps) {
+  const label = `拖动 ${name} 排序`
+  return <button {...grip} aria-disabled={disabled} aria-label={label} title={title} {...attrs} />
 }

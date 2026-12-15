@@ -1,13 +1,12 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { BellRing, Clock, Trash2 } from "lucide-react"
-import { LiteralField, CatalogField, AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, CatalogField, AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import {
   Flow,
   Badge,
   Button,
-  Choice,
   Columns,
   SelectItem,
   Stack,
@@ -123,12 +122,10 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
         placeholder="例如：香港核心机房上游国际海缆计划割接"
       />
       <Columns columns={3}>
-        <Field label="展示范围">
-          <Choice value={scope} onValueChange={setScope}>
-            <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
-            {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
-          </Choice>
-        </Field>
+        <ChoiceField label="展示范围" value={scope} onValueChange={setScope}>
+          <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
+          {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
+        </ChoiceField>
         <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={setSeverity} />
         <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={setStatus} />
       </Columns>

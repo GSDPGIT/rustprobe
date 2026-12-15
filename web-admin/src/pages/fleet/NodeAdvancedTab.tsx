@@ -10,7 +10,7 @@ import {
   Stack,
 } from "@/components/ui"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
-import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
+import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
 
 const EXTRA_FLAGS = [
@@ -54,8 +54,8 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, setProbeExtra, o
   function saveDdns() {
     if (!draft) return
     const record = draft.record_name.trim()
-    if (!record) return void toast.error("请填写需要绑定的完整域名记录，如 hk1.example.com")
-    if (!draft.id && !draft.token.trim()) return void toast.error(`请填写 ${DDNS_META[draft.provider].tokenLbl}`)
+    if (!record) return void showFailure("请填写需要绑定的完整域名记录，如 hk1.example.com")
+    if (!draft.id && !draft.token.trim()) return void showFailure(`请填写 ${DDNS_META[draft.provider].tokenLbl}`)
     return saveRule(async () => {
       const body = { node_id: node.id, provider: draft.provider, zone_id: draft.zone_id.trim(), record_name: record, ip_mode: draft.ip_mode, enabled: draft.enabled, ...(draft.token.trim() ? { token: draft.token.trim() } : {}) }
       if (draft.id) { await updateDdnsRule(draft.id, body); toast.success(`DDNS 规则「${record}」已更新`) }

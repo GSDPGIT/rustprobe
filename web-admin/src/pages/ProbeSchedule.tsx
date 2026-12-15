@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
 import {
@@ -15,7 +14,7 @@ import {
   TableRow,
 } from "@/components/ui"
 import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type LatencyMatrixResponse, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
-import { useConfirmDelete } from "@/lib/useDialogSave"
+import { showFailure, useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
 import { CertDaysBadge, JitterBadge, PingByNode, PingForm, ProbeTable, StatusBadge } from "./probes/ProbeDialogs"
 import { PushChecksFold } from "./probes/PushChecksPanel"
@@ -51,11 +50,11 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
       .catch((err: Error) => {
         if (rev !== revRef.current) return
         setMatrix(null)
-        toast.error(`延迟排行加载失败：${err.message}`)
+        showFailure(`延迟排行加载失败：${err.message}`)
       })
     return fetchPingTasks()
       .then((items) => rev === revRef.current && setTasks(items))
-      .catch((e: Error) => { if (rev === revRef.current) { toast.error(e.message); setTasks((p) => p ?? []) } })
+      .catch((e: Error) => { if (rev === revRef.current) { showFailure(e); setTasks((p) => p ?? []) } })
       .finally(() => { if (rev === revRef.current) setSpinning(false) })
   }, [])
 

@@ -1,6 +1,7 @@
+import { useResource } from "@/lib/useCollection"
 import { flushSync } from "react-dom"
 import { watchFullDocument } from "../../../../web-shared/viewport"
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
 import { buttonProps } from "@/components/ui/ActionButton"
@@ -9,26 +10,48 @@ import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Flow, Button, Card, DataGrid, TableHead } from "@/components/ui"
-import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
-import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
-import { ATTENTION_FILTERS, FleetRow, FleetPolicy, fleetRows, fleetWindow, widthAnchors, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetRows, fleetWindow, widthAnchors, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
-const InstallDialog = lazy(() => import("@/pages/AgentSetup").then(m => ({ default: m.InstallDialog })))
-const RegisterDialog = lazy(() => import("@/pages/AgentSetup").then(m => ({ default: m.RegisterDialog })))
-const BatchOpsUpgradeModal = lazy(() => import("@/pages/OpsModal").then(m => ({ default: m.BatchOpsUpgradeModal })))
-const OpsModal = lazy(() => import("@/pages/OpsModal").then(m => ({ default: m.OpsModal })))
-const BatchBillingModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchBillingModal })))
-const BatchGroupModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchGroupModal })))
-const BatchPingBindModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchPingBindModal })))
-const FleetDetailDrawer = lazy(() => import("@/pages/fleet/FleetDetailDrawer").then(m => ({ default: m.FleetDetailDrawer })))
-const CreateNode = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.CreateNode })))
-const GroupDialog = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.GroupDialog })))
-const NodeForm = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.NodeForm })))
+// Only mount the requested group. An unresolved chunk need not replace the
+// surrounding table with a Suspense fallback, or delay an already ready form.
+function panelGroup<T extends object>(load: () => Promise<T>) {
+  let ready: T | undefined
+  const open = async () => ready ??= await load()
+  return function panel<P extends object>(resolve: (module: T) => React.ComponentType<P>) {
+    return function Deferred(props: P) {
+      const { data, error } = useResource(open, !ready)
+      if (error) throw error
+      const bundle = data ?? ready
+      if (!bundle) return null
+      const Content = resolve(bundle)
+      return <Content {...props} />
+    }
+  }
+}
+
+const setupPanel = panelGroup(() => import("@/pages/AgentSetup"))
+const InstallDialog = setupPanel(m => m.InstallDialog)
+const RegisterDialog = setupPanel(m => m.RegisterDialog)
+const opsPanel = panelGroup(() => import("@/pages/OpsModal"))
+const BatchOpsUpgradeModal = opsPanel(m => m.BatchOpsUpgradeModal)
+const OpsModal = opsPanel(m => m.OpsModal)
+const batchPanel = panelGroup(() => import("@/pages/fleet/BatchActions"))
+const BatchBillingModal = batchPanel(m => m.BatchBillingModal)
+const BatchGroupModal = batchPanel(m => m.BatchGroupModal)
+const BatchPingBindModal = batchPanel(m => m.BatchPingBindModal)
+const detailPanel = panelGroup(() => import("@/pages/fleet/FleetDetailDrawer"))
+const FleetDetailDrawer = detailPanel(m => m.FleetDetailDrawer)
+const editorPanel = panelGroup(() => import("@/pages/fleet/FleetDialogs"))
+const CreateNode = editorPanel(m => m.CreateNode)
+const GroupDialog = editorPanel(m => m.GroupDialog)
+const NodeForm = editorPanel(m => m.NodeForm)
 
 const batchMute = {
   ...buttonProps({ size: "xs", variant: "outline" }),
@@ -72,35 +95,30 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [batchRunning, applyBatch] = useDialogSave()
 
   const [badgeKey, setBadgeKey] = useState("all")
-  const [fx, setFx] = useState<FxRates | null>(null)
-
-  useEffect(() => {
-    let active = true
-    void fetchFxRates().then((r) => active && r && setFx(r))
-    return () => { active = false }
-  }, [])
+  const { data: fx } = useResource(fetchFxRates)
 
   const scrollPendingRef = useRef<{ id: number; group?: string } | null>(null)
   const drag = useDragOrder(nodes, "nodes", refresh)
 
   const scope = useNodeScope(nodes, drag.order)
   const { visible: byGroup, groups, query, group, setQuery, setGroup } = scope
+  const stats = useMemo(() => summarizeFleet(nodes, thresholds), [nodes, thresholds])
   const curBucket = ATTENTION_FILTERS.find((f) => f.key === badgeKey)
   const { visible, chipList, showChips } = useMemo(() => {
     const visible = curBucket ? byGroup.filter((n) => curBucket.match(n, thresholds)) : byGroup
     const chipList = ATTENTION_FILTERS.flatMap((bucket) => {
       const selected = bucket === curBucket
-      const count = selected ? visible.length : byGroup.reduce((sum, n) => sum + Number(bucket.match(n, thresholds)), 0)
+      const count = byGroup.length === nodes.length ? stats[bucket.key]
+        : selected ? visible.length : byGroup.reduce((sum, n) => sum + Number(bucket.match(n, thresholds)), 0)
       if (!selected && !count) return []
       return [{
         key: bucket.key,
         label: <>{bucket.label} <span className={`tnum ml-0.5 text-xs font-normal ${selected ? "text-muted-foreground" : ""}`}>{count}</span></>,
       }]
     })
-    const showChips = badgeKey !== "all" || chipList.length > 0 ||
-      (byGroup.length < nodes.length && ATTENTION_FILTERS.some((f) => nodes.some((n) => f.match(n, thresholds))))
+    const showChips = badgeKey !== "all" || ATTENTION_FILTERS.some(({ key }) => stats[key] > 0)
     return { visible, chipList, showChips }
-  }, [badgeKey, curBucket, byGroup, nodes, thresholds])
+  }, [badgeKey, curBucket, byGroup, nodes.length, stats, thresholds])
 
   const [fullTable, setFullTable] = useState(false)
   const [fontsReady, setFontsReady] = useState(false)
@@ -165,7 +183,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       } else await put()
       toast.success(notice)
       refresh()
-    } catch (e) { toast.error((e as Error).message) }
+    } catch (e) { showFailure(e) }
   }
 
   const context = { drag, filtering, blockDrag, nodes, visIds, updateNode, pick }
@@ -261,7 +279,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   return (
     <div className={`space-y-4 ${chosenIds.length > 0 ? "pb-20" : ""}`}>
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
-      <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} thresholds={thresholds} />
+      <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} stats={stats} />
 
       <Flow wrap className="justify-end">
         <div className={`mr-auto flex w-full gap-2 sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>

@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react"
-import { toast } from "sonner"
-import { LiteralField, Field, Segments, DialogFormShell } from "@/components/FieldKit"
-import { Flow, Badge, Button, Choice, Columns, SelectItem, Stack } from "@/components/ui"
+import { ChoiceField, LiteralField, Field, Segments, DialogFormShell } from "@/components/FieldKit"
+import { Flow, Badge, Button, Columns, SelectItem, Stack } from "@/components/ui"
 import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
 import { useSelection } from "@/lib/useAssignment"
-import { useFormSave, useTextField } from "@/lib/useDialogSave"
+import { showFailure, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
 
 type BatchForm = {
@@ -42,11 +41,9 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
   return (
     <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={`应用到 ${ids.length} 台`}>
       <Columns>
-        <Field label="计费周期">
-          <Choice value={cycle} onValueChange={setCycle}>
-            {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
-          </Choice>
-        </Field>
+        <ChoiceField label="计费周期" value={cycle} onValueChange={setCycle}>
+          {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
+        </ChoiceField>
         <LiteralField
           {...currency.input}
           hint="如 CNY、USD、EUR、HKD、JPY"
@@ -67,7 +64,7 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
     let alive = true
     fetchPingTasks()
       .then((items) => { if (alive) setTasks(items) })
-      .catch((err: Error) => { if (alive) { toast.error(err.message); setTasks([]) } })
+      .catch((err: Error) => { if (alive) { showFailure(err); setTasks([]) } })
     return () => { alive = false }
   }, [])
 

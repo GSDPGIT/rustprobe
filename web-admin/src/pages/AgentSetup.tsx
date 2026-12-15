@@ -1,3 +1,4 @@
+import { showFailure } from "@/lib/useDialogSave"
 import { type ReactNode, useEffect, useState } from "react"
 import { Copy } from "lucide-react"
 import { toast } from "sonner"
@@ -169,7 +170,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
       const r = await api<{ token: string }>(`/nodes/${node.id}/token`, { method: "POST" })
       setTok(r.token); setErr(""); setAskRot(false); toast.success("凭证已换发，需用新命令重装"); onRotated()
     } catch (e) {
-      toast.error((e as Error).message)
+      showFailure(e)
       api<{ token: string }>(`/nodes/${node.id}/token`).then((r) => setTok(r.token)).catch(() => {})
     } finally { setBusy(false) }
   }

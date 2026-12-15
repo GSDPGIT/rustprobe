@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
-import { LiteralField, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { ChoiceField, LiteralField, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import {
   FlexItem,
   Flow,
   Badge,
   Button,
-  Choice,
   DialogFooter,
   Input,
   Modal,
@@ -161,15 +160,13 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
               </Stack>
             )}
             <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
-              <Field label="服务类型">
-                <Choice
-                  triggerClass="w-full bg-background"
-                  value={svcKind}
-                  onValueChange={(v) => setSvcKind(v as ServiceKind)}
-                >
-                  <SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem>
-                </Choice>
-              </Field>
+              <ChoiceField label="服务类型"
+                triggerClass="w-full bg-background"
+                value={svcKind}
+                onValueChange={(v) => setSvcKind(v as ServiceKind)}
+              >
+                <SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem>
+              </ChoiceField>
               <LiteralField
                 label="容器或服务名称"
                 hint={svcKind === "docker" ? "例如 nginx-proxy（发送 docker:nginx-proxy）" : svcKind === "systemd" ? "例如 nginx 或 xray（发送 systemd:nginx）" : "例如 Spooler（发送 win_svc:Spooler）"}

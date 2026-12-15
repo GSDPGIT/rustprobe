@@ -14,7 +14,7 @@ import {
   Switch,
 } from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection, useSettings, type ThresholdRule } from "@/lib/siteOptions"
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
 import { MultiChannelMatrix, splitCsvList } from "./alerts/ChannelMatrixPanel"
@@ -128,7 +128,7 @@ export function Notify() {
   const saveDigest = () => {
     const raw = get("digest_hour", "9").trim()
     const hr = raw === "" ? 9 : Number(raw)
-    if (!Number.isInteger(hr) || hr < 0 || hr > 23) return void toast.error("推送整点时刻需填写 0–23 之间的整数")
+    if (!Number.isInteger(hr) || hr < 0 || hr > 23) return void showFailure("推送整点时刻需填写 0–23 之间的整数")
     save({ digest_schedule: digestSched, digest_hour: String(hr) }, "舰队管家简报配置已保存")
   }
 
@@ -145,13 +145,13 @@ export function Notify() {
 
   const saveBase = () => {
     const res = normalizeNotifyPatch(NOTIFY_BASE_RULES, (k) => get(k))
-    if (!res.ok) return void toast.error(res.error)
+    if (!res.ok) return void showFailure(res.error)
     save({ ...res.patch, notify_login: s.notify_login === "off" ? "off" : "on" }, "基础提醒规则已保存")
   }
 
   const saveMetrics = () => {
     const res = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (key, fallback) => s[key] === undefined ? fallback : get(key))
-    if (!res.ok) return void toast.error(res.error)
+    if (!res.ok) return void showFailure(res.error)
     const flags = Object.fromEntries([...MAIN_TOGGLES, ...EXTRA_TOGGLES].map(
       ([key, , , defaultOn]) => [key, flag(key, defaultOn) ? "on" : "off"],
     ))

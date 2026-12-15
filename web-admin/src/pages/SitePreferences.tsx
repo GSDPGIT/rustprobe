@@ -1,6 +1,6 @@
+import { showFailure } from "@/lib/useDialogSave"
 import { useRef, useState } from "react"
 import { Upload } from "lucide-react"
-import { toast } from "sonner"
 import { LiteralField, AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
 import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
@@ -94,7 +94,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
               {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
               <input ref={iconInput} type="file" accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico" className="hidden" onChange={(e) => {
                 const picked = e.target.files?.[0]; e.target.value = ""
-                if (picked) void buildIconPair(picked).then((p) => applyIcons(p, "站点图标已更新"), (err: Error) => toast.error(err.message))
+                if (picked) void buildIconPair(picked).then((p) => applyIcons(p, "站点图标已更新"), error => showFailure(error))
               }} />
             </Flow>
           </Field>

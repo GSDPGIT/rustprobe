@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { toast } from "sonner"
+import { showFailure } from "./useDialogSave.ts"
 
 // Settings, account and editor collections use the same latest-request
 // policy. An optimistic edit also invalidates outdated in-flight reads.
@@ -34,7 +34,7 @@ export function useResource<T>(load: () => Promise<T>, enabled = true) {
 export function useCollection<T>(load: () => Promise<T[]>, quiet = false) {
   const { data, error, refresh, replace } = useResource(load)
   useEffect(() => {
-    if (error && !quiet) toast.error(error.message)
+    if (error && !quiet) showFailure(error)
   }, [error, quiet])
   const items = useMemo(() => data ?? [], [data])
   return { rows: error ? items : data, items, refresh, replace }

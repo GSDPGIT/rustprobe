@@ -1,6 +1,6 @@
 import { memo } from "react"
 import { displayNames } from "@/lib/displayUnits"
-import { Badge } from "@/components/ui/StatusTag"
+import { badgeProps } from "@/components/ui/StatusTag"
 
 declare const __FLAG_CATALOG__: { path: string; codes: string[] }
 const { path, codes } = __FLAG_CATALOG__
@@ -26,20 +26,17 @@ export function matchIso(needle: string) {
 type FlagProps = { code: string; className?: string }
 type BadgeProps = { code: string; pinned?: boolean; compact?: boolean }
 
-export const CountryFlag = memo(function CountryFlag({ code, className = "h-3 w-4.5" }: FlagProps) {
-  const iso = normalize(code)
+const flagAttrs = { alt: "", "aria-hidden": true, loading: "lazy", decoding: "async" } as const
+const frame = "inline-block shrink-0 rounded-[2px] object-cover ring-1 ring-black/10 dark:ring-white/15"
+function flag(iso: string, size: string) {
   if (!flags.has(iso)) return null
-  return (
-    <img
-      src={`${path}${iso}.svg`}
-      alt=""
-      aria-hidden
-      loading="lazy"
-      decoding="async"
-      className={`inline-block shrink-0 rounded-[2px] object-cover ring-1 ring-black/10 dark:ring-white/15 ${className}`}
-    />
-  )
-})
+  return <img {...flagAttrs} src={`${path}${iso}.svg`} className={`${frame} ${size}`} />
+}
+
+export const CountryFlag = memo(({ code, className = "h-3 w-4.5" }: FlagProps) => flag(normalize(code), className))
+
+const plain = { className: "tnum inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground" }
+const outlined = badgeProps("outline", "tnum gap-1.5 px-1.5 py-0.5 align-middle font-normal text-muted-foreground")
 
 export const CountryBadge = memo(function CountryBadge({ code, compact, pinned }: BadgeProps) {
   const iso = normalize(code)
@@ -47,17 +44,7 @@ export const CountryBadge = memo(function CountryBadge({ code, compact, pinned }
   const label = regionName(iso)
   const tip = pinned ? `${label}（手动指定）` : label
 
-  const content = (
-    <>
-      <CountryFlag code={iso} className={compact ? "h-2.5 w-[15px]" : "h-3 w-[18px]"} />
-      <span>{iso}</span>
-    </>
-  )
-  return compact ? (
-    <span title={tip} className="tnum inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">{content}</span>
-  ) : (
-    <Badge variant="outline" title={tip} className="tnum gap-1.5 px-1.5 py-0.5 align-middle font-normal text-muted-foreground">
-      {content}
-    </Badge>
-  )
+  const image = flag(iso, compact ? "h-2.5 w-[15px]" : "h-3 w-[18px]")
+  const attrs = compact ? plain : outlined
+  return <span {...attrs} title={tip}>{image}<span>{iso}</span></span>
 })

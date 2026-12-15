@@ -5,7 +5,7 @@ import { copy } from "@/components/FieldKit"
 import { Flow, Card, Tiles } from "@/components/ui"
 import type { FxRates, Node } from "@/lib/controlClient"
 import { bytes, estimateMonthlySpend, monthlyCharges, rate } from "@/lib/displayUnits"
-import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
+import type { summarizeFleet } from "@/pages/fleet/FleetRow"
 
 function SummaryCard({ label, action, title, children }: {
   label: string
@@ -24,48 +24,17 @@ function SummaryCard({ label, action, title, children }: {
   )
 }
 
-export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
+export function FleetSummaryBar({ nodes, site, fxRates, stats }: {
   nodes: Node[]
   site: string
   fxRates: FxRates | null
-  thresholds: FleetThresholds
+  stats: ReturnType<typeof summarizeFleet>
 }) {
   const charges = useMemo(() => monthlyCharges(nodes), [nodes])
   const spend = useMemo(
     () => estimateMonthlySpend(charges, "CNY", fxRates?.rates, fxRates?.source),
     [charges, fxRates],
   )
-  const stats = useMemo(() => {
-    const sum = {
-      online: 0,
-      pub: 0,
-      muted: 0,
-      rxRate: 0,
-      txRate: 0,
-      monthRx: 0,
-      monthTx: 0,
-      alerts: 0,
-      expiring: 0,
-    }
-    const { nowSec, warnAt, expiryDays } = thresholds
-    for (const node of nodes) {
-      if (node.online) {
-        sum.online++
-        sum.rxRate += node.metrics?.net_rx ?? 0
-        sum.txRate += node.metrics?.net_tx ?? 0
-      }
-      if (node.public) sum.pub++
-      sum.monthRx += node.month_rx
-      sum.monthTx += node.month_tx
-      if (node.expires_in !== null && node.expires_in <= expiryDays) sum.expiring++
-      if ((node.mute_until ?? 0) > nowSec) sum.muted++
-      else if (!node.online || quotaToneClass(node, warnAt) || isNodeHighLoad(node, thresholds)) {
-        sum.alerts++
-      }
-    }
-    return sum
-  }, [nodes, thresholds])
-
   const badgeMarkdown = `![Fleet Status](${site.replace(/\/$/, "")}/api/badge/summary.svg)`
   const hasIssue = stats.alerts > 0 || stats.expiring > 0
 
@@ -82,10 +51,10 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
         </button>
       }>
         <div className="tnum text-lg font-semibold tracking-tight">
-          {stats.online} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span>
+          {nodes.length - stats.offline} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span>
         </div>
         <div className="tnum text-xs text-muted-foreground">
-          公开 {stats.pub} · 私有 {nodes.length - stats.pub}
+          公开 {nodes.length - stats.private} · 私有 {stats.private}
           {stats.muted > 0 && <span className="text-cyan-600 dark:text-cyan-400"> · 维护 {stats.muted}</span>}
         </div>
       </SummaryCard>
@@ -106,7 +75,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
           <span className={stats.expiring > 0 ? "text-near" : ""}>{stats.expiring} 到期</span>
         </Flow>
         <div className="tnum text-xs text-muted-foreground">
-          {hasIssue ? `${thresholds.expiryDays} 天内到期自动汇总提醒` : "全站节点负载与账单正常"}
+          {hasIssue ? `${stats.expiryDays} 天内到期自动汇总提醒` : "全站节点负载与账单正常"}
         </div>
       </SummaryCard>
       <SummaryCard label="月度总支出估算" title={spend.rateHint} action={<Wallet className="size-3.5 opacity-70" />}>

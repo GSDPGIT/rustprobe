@@ -100,7 +100,11 @@ export function configSections(form: (ConfigField | ConfigTitle)[]): { label: st
   return groups
 }
 
-export function configValues(fields: ConfigField[], saved: Record<string, unknown>): Record<string, unknown> {
+type Values = Record<string, unknown>
+const record = (value: unknown): value is Values =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value)
+
+export function configValues(fields: ConfigField[], saved: Values): Values {
   const resolved: Record<string, unknown> = {}
   for (const field of fields) {
     resolved[field.key] = fits(field, saved[field.key]) ? saved[field.key] : field.default
@@ -123,19 +127,16 @@ export function configValues(fields: ConfigField[], saved: Record<string, unknow
   return resolved
 }
 
-export function configOverrides(
-  fields: ConfigField[],
-  saved: Record<string, unknown>,
-  values: Record<string, unknown>,
-): Record<string, unknown> {
+export function configOverrides(fields: ConfigField[], saved: Values, values: Values): Values {
   const result = { ...saved }
-  for (const field of fields) {
-    if (values[field.key] === field.default) delete result[field.key]
-    else result[field.key] = values[field.key]
+  let hasLayout = false, hasSkin = false
+  for (const { key, default: initial } of fields) {
+    hasLayout ||= key === "layout"
+    hasSkin ||= key === "skin"
+    if (values[key] === initial) delete result[key]
+    else result[key] = values[key]
   }
-  if (fields.some((f) => f.key === "layout") && !fields.some((f) => f.key === "skin")) {
-    delete result.skin
-  }
+  if (hasLayout && !hasSkin) delete result.skin
   return result
 }
 
@@ -203,16 +204,10 @@ export function parseThemePresetImport(
   } catch {
     return { ok: false, error: "JSON 格式解析失败，请检查文件内容" }
   }
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
-    return { ok: false, error: "配置内容必须为 JSON 对象" }
-  }
-
-  const root = doc as Record<string, unknown>
-  const wrapped =
-    root.theme_config !== null &&
-    typeof root.theme_config === "object" &&
-    !Array.isArray(root.theme_config)
-  const payload = wrapped ? (root.theme_config as Record<string, unknown>) : root
+  if (!record(doc)) return { ok: false, error: "配置内容必须为 JSON 对象" }
+  const nested = doc.theme_config
+  const wrapped = record(nested)
+  const payload = wrapped ? nested : doc
 
   const fieldMap = new Map(fields.map((f) => [f.key, f]))
   const nextValues: Record<string, unknown> = wrapped
@@ -229,32 +224,22 @@ export function parseThemePresetImport(
       if (!META_KEYS.has(key)) ignoredKeys.push(key)
       continue
     }
-    const label = field.label || key
-    if (field.type === "boolean") {
-      if (typeof val !== "boolean") return { ok: false, error: `字段「${label}」需要布尔值` }
-      nextValues[key] = val
-    } else if (field.type === "number") {
-      const num = parseStrictNumber(val)
-      if (!fits(field, num)) return { ok: false, error: `字段「${label}」数值超出有效范围` }
-      nextValues[key] = num
-    } else if (field.type === "select") {
-      if (typeof val !== "string" || !field.options?.some((opt) => opt.value === val)) {
-        return { ok: false, error: `字段「${label}」包含不支持的选项值` }
-      }
-      nextValues[key] = val
-    } else {
-      if (typeof val !== "string") return { ok: false, error: `字段「${label}」需要字符串` }
+    let value = field.type === "number" ? parseStrictNumber(val) : val
+    if (!fits(field, value) || (field.type === "select" && typeof value !== "string")) {
+      const problem = field.type === "number" ? "数值超出有效范围"
+        : field.type === "boolean" ? "需要布尔值"
+        : field.type === "select" ? "包含不支持的选项值" : "需要字符串"
+      return { ok: false, error: `字段「${field.label || key}」${problem}` }
+    }
+    if (typeof value === "string" && field.type !== "select") {
       if (key === "wallpaper_url") {
-        if (!isSafeWallpaperUrl(val)) {
-          return { ok: false, error: "壁纸 URL 不合法，仅允许 https:// 或站内相对路径" }
-        }
-        nextValues[key] = val.trim()
-      } else if (key === "custom_css" && isUnsafeCustomCss(val)) {
+        if (!isSafeWallpaperUrl(value)) return { ok: false, error: "壁纸 URL 不合法，仅允许 https:// 或站内相对路径" }
+        value = value.trim()
+      } else if (key === "custom_css" && isUnsafeCustomCss(value)) {
         return { ok: false, error: "自定义 CSS 超出 16 KiB 上限或包含禁用规则" }
-      } else {
-        nextValues[key] = val
       }
     }
+    nextValues[key] = value
     appliedCount++
   }
 

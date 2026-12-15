@@ -49,3 +49,23 @@ export function watchFullDocument(render: (full: boolean) => void) {
     window.removeEventListener("afterprint", after)
   }
 }
+
+// Install one clock or transport for the current foreground interval.
+// Changing visibility or unmounting always disposes the previous instance.
+export function whileVisible(start: () => () => void) {
+  let stop: (() => void) | undefined
+  function refresh() {
+    stop?.()
+    stop = document.visibilityState === "visible" ? start() : undefined
+  }
+  document.addEventListener("visibilitychange", refresh)
+  refresh()
+  return {
+    refresh,
+    dispose() {
+      document.removeEventListener("visibilitychange", refresh)
+      stop?.()
+      stop = undefined
+    },
+  }
+}

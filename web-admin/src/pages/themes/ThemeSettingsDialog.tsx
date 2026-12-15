@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { useFormSave } from "@/lib/useDialogSave"
+import { showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
@@ -47,15 +47,14 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
   const fields = entries.filter((item): item is ConfigField => item.type !== "title")
   const sections = configSections(entries), wide = fields.length > 6, tabbed = wide && sections.length > 1
   const [sectionIdx, setSectionIdx] = useState(0)
-  const [draft, setDraft] = useState(() => normalizeDefaults(fields, configValues(fields, saved)))
+  const { draft, set: patch, replace: setDraft } = useDraft(() => normalizeDefaults(fields, configValues(fields, saved)))
   const [baseline, setBaseline] = useState(saved)
   const importRef = useRef<HTMLInputElement>(null)
 
-  const patch = (key: string, val: unknown) => setDraft((prev) => ({ ...prev, [key]: val }))
   const titleOf = (f: ConfigField) => f.label || f.key
   const valueOf = (f: ConfigField) => (f.type !== "number" ? draft[f.key] : draft[f.key] === "" ? NaN : Number(draft[f.key]))
   const dirty = (f: ConfigField) => valueOf(f) !== f.default
-  const hasLayout = fields.some((f) => f.key === "layout"), hasSkin = fields.some((f) => f.key === "skin")
+
   const palettes = theme.short === "default" ? swatchLookup(typeof draft.layout === "string" && draft.layout in SWATCHES ? draft.layout : "bento") : null
 
   function handleExport() {
@@ -63,14 +62,14 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
     toast.success("已导出脱敏主题外观 JSON（不含任何密钥）")
   }
   function handleImport(file: File) {
-    if (file.size > 64 * 1024) return void toast.error("配置文件体积超过 64 KiB 上限")
+    if (file.size > 64 * 1024) return void showFailure("配置文件体积超过 64 KiB 上限")
     file.text().then((raw) => {
       const parsed = parseThemePresetImport(raw, fields, draft)
-      if (!parsed.ok) return void toast.error(parsed.error)
+      if (!parsed.ok) return void showFailure(parsed.error)
       setDraft(normalizeDefaults(fields, parsed.values))
       if (parsed.fullReset) setBaseline({})
       toast.success(`已载入 ${parsed.appliedCount} 项外观配置${parsed.ignoredKeys.length > 0 ? `（已自动忽略 ${parsed.ignoredKeys.length} 个未声明字段）` : ""}，点击「保存」生效`)
-    }).catch(() => toast.error("读取配置文件失败"))
+    }).catch(() => showFailure("读取配置文件失败"))
   }
 
   const [saving, handleSave] = useFormSave(onClose, commit => {
@@ -87,7 +86,6 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
         return [f.key, v]
       }))
       const diff = configOverrides(fields, baseline, cleaned)
-      if (hasLayout && !hasSkin) delete diff.skin
       await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(diff) })
     }, "主题设置已保存，公开页刷新后生效")
   })

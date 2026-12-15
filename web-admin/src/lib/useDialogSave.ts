@@ -1,6 +1,13 @@
 import { useState } from "react"
 import { toast } from "sonner"
 
+// File readers, rejected network calls and form validators can all fail.
+// Do not depend on every rejection being an Error with a nonempty message.
+export function showFailure(reason: unknown, fallback = "操作失败") {
+  const text = reason && typeof reason === "object" && "message" in reason ? reason.message : reason
+  return toast.error(typeof text === "string" && text ? text : fallback)
+}
+
 type Action = () => Promise<void>
 type SaveOptions = {
   onError?: () => void
@@ -17,8 +24,7 @@ export function usePendingAction<T>(idle: T) {
       await action()
     } catch (err) {
       onError?.()
-      const message = (err as Error).message
-      toast.error(!message && fallback ? fallback : message)
+      showFailure(err, fallback)
     } finally {
       onSettled?.()
       setPending(idle)
@@ -32,6 +38,29 @@ export function useDialogSave() {
   const [busy, run] = usePendingAction(false)
   const save = (action: Action, options?: SaveOptions) => run(true, action, options)
   return [busy, save] as const
+}
+
+// Derive editable keys from the draft. A free-text control must not
+// accept a numeric field or a restricted enum such as a protocol kind.
+type TextKey<T> = {
+  [K in keyof T]-?: string extends T[K] ? T[K] extends string | null | undefined ? K : never : never
+}[keyof T]
+
+export function useDraft<T extends object>(initial: () => T) {
+  const [draft, replace] = useState(initial)
+  const update = (patch: Partial<T>) => replace(current => ({ ...current, ...patch }))
+  const set = <K extends keyof T>(key: K, value: T[K]) =>
+    replace(current => Object.is(current[key], value) ? current : { ...current, [key]: value })
+  function field(key: TextKey<T>) {
+    const value = String(draft[key] ?? "")
+    const onValue = (next: string) => set(key, next as T[typeof key])
+    return { value, onValue }
+  }
+  function input(key: TextKey<T>) {
+    const { value, onValue } = field(key)
+    return { value, onChange: (ev: React.ChangeEvent<HTMLInputElement>) => onValue(ev.target.value) }
+  }
+  return { draft, update, replace, set, field, input }
 }
 
 // Keep raw editing text intact while exposing a trimmed payload for validation.
@@ -69,7 +98,7 @@ export function useFormSave(close: () => void, prepare: (commit: Commit) => stri
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
     const outcome = prepare(commit)
-    if (typeof outcome === "string") return void toast.error(outcome)
+    if (typeof outcome === "string") return void showFailure(outcome)
     return outcome
   }
   return [busy, submit] as const

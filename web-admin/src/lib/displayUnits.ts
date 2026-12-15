@@ -34,13 +34,8 @@ export function hubZoneName(zone: string, available: string[]): string {
   return (resolved && available.find((cand) => canonicalZone(cand) === resolved)) || zone
 }
 
-export function zoneNames(): string[] {
-  try {
-    return Intl.supportedValuesOf("timeZone")
-  } catch {
-    return []
-  }
-}
+const browserZones = cachedIntl(() => Intl.supportedValuesOf("timeZone"))
+export const zoneNames = (): string[] => browserZones("timeZone")?.slice() ?? []
 
 const offsetFormat = cachedIntl((timeZone) =>
   new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" }),
@@ -97,11 +92,9 @@ const FALLBACK_CNY: Record<string, number> = {
   TWD: 0.225, SGD: 5.4, CAD: 5.2, AUD: 4.7, KRW: 0.0052, CHF: 8.1, RUB: 0.075, MYR: 1.62,
 }
 
-export interface MonthlySpendSummary {
+export type MonthlySpendSummary = ReturnType<typeof monthlyCharges>["counts"] & {
   totalText: string
   breakdownText: string
-  recurringCount: number
-  onceCount: number
   rateHint?: string
 }
 

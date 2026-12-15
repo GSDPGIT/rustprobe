@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import { LiteralField, AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
-import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
   { key: "admin", label: "Admin", desc: "全权管理员：拥有面板完整管理、安全设置与节点增删权限", cls: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300" },
@@ -26,10 +26,10 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
   function submit(e: React.FormEvent) {
     e.preventDefault()
     const clean = username.trim()
-    if (!clean) return void toast.error("请填写子账号用户名")
-    if (clean.toLowerCase() === "admin") return void toast.error("admin 为主控保留标识，请使用其它子账号用户名")
-    if (!editing && password.length < 10) return void toast.error("子账号初始密码至少需要 10 位")
-    if (editing && password !== "" && password.length < 10) return void toast.error("新密码至少需要 10 位（留空则保持不变）")
+    if (!clean) return void showFailure("请填写子账号用户名")
+    if (clean.toLowerCase() === "admin") return void showFailure("admin 为主控保留标识，请使用其它子账号用户名")
+    if (!editing && password.length < 10) return void showFailure("子账号初始密码至少需要 10 位")
+    if (editing && password !== "" && password.length < 10) return void showFailure("新密码至少需要 10 位（留空则保持不变）")
     const allowed_groups = role === "admin" ? "" : normalizeGroupsCsv(groupText)
     return save(async () => {
       if (editing) { await updateUser(initial.id!, { username: clean, role, allowed_groups, ...(password ? { password } : {}) }); toast.success(`子账号「${clean}」已更新`) }

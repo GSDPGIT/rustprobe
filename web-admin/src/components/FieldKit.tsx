@@ -125,6 +125,16 @@ export function LiteralField({ styleKey = "plain", ...props }: TextFieldProps & 
   return <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
 }
 
+type ChoiceFieldProps = Omit<ComponentProps<typeof Choice>, "label"> & Pick<Caption, "label" | "hint"> & {
+  triggerLabel?: string
+}
+
+export const ChoiceField = ({ label, hint, triggerLabel, ...choice }: ChoiceFieldProps) => (
+  <Field label={label} hint={hint}>
+    <Choice {...choice} label={triggerLabel} />
+  </Field>
+)
+
 type Catalog<K extends string> = {
   catalog: Record<K, { label: string }>
   value: K

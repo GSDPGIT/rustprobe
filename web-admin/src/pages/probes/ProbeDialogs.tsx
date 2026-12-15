@@ -17,7 +17,7 @@ import {
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
-import { useFormSave } from "@/lib/useDialogSave"
+import { useDraft, useFormSave } from "@/lib/useDialogSave"
 
 export interface HttpProbePreset { label: string; name: string; url: string; expectCode: number; chain: string }
 
@@ -63,18 +63,17 @@ export const StatusBadge = ({ code, expectCode = 0 }: { code: number; expectCode
 }
 
 export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<PingTask>; nodes: Node[]; onClose: () => void; onSaved: () => void }) {
-  const [draft, setDraft] = useState(() => editProbe(task))
+  const { draft, update, field: bind } = useDraft(() => editProbe(task))
   const { kind } = draft
   const selection = useAssignment(nodes, () => task.nodes ?? [], Boolean(task.auto_join))
   const { ids: selectedIds, chosen } = selection
   const { domesticIds, overseasIds, unknownCount } = useMemo(() => regionChoices(nodes), [nodes])
   const samePick = (ids: number[]) => ids.length === selectedIds.length && ids.every((id) => chosen.has(id))
-  const update = (fields: Partial<typeof draft>) => setDraft((current) => ({ ...current, ...fields }))
 
   const field = (
     key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain",
     props: Omit<React.ComponentProps<typeof TextField>, "value" | "onValue">,
-  ) => <TextField {...props} value={draft[key]} onValue={(value) => update({ [key]: value })} />
+  ) => <TextField {...props} {...bind(key)} />
 
   const [busy, handleSave] = useFormSave(onClose, (commit) => {
     const result = prepareProbe(draft, selection)

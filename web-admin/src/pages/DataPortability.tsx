@@ -1,4 +1,4 @@
-import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
+import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -61,7 +61,7 @@ function OffsiteBackupSection() {
   const saveAll = async () => {
     const raw = get("backup_hour", "3").trim()
     const hr = raw === "" ? 3 : Number(raw)
-    if (!Number.isInteger(hr) || hr < 0 || hr > 23) { toast.error("自动备份整点时刻需填写 0–23 之间的整数"); return false }
+    if (!Number.isInteger(hr) || hr < 0 || hr > 23) { showFailure("自动备份整点时刻需填写 0–23 之间的整数"); return false }
     const patch: Record<string, string> = { backup_schedule: sched, backup_hour: String(hr), backup_target: dest }
     for (const k of PLAIN_KEYS) patch[k] = get(k).trim()
     for (const k of SECRET_KEYS) if (typeof s?.[k] === "string" && s[k] !== "") patch[k] = String(s[k])
@@ -144,7 +144,7 @@ function GitopsSection() {
 
   const doApply = async () => {
     const clean = text.trim()
-    if (!clean) return void toast.error("请粘贴或选择需要导入的 YAML / JSON 声明式配置内容")
+    if (!clean) return void showFailure("请粘贴或选择需要导入的 YAML / JSON 声明式配置内容")
     return perform(async () => {
       const r = await importGitops(fmt, clean)
       setStats(r.applied ?? null)
@@ -199,19 +199,19 @@ export function Data() {
   const ctrlRef = useRef<AbortController | null>(null)
   const pickRef = useRef<HTMLInputElement>(null)
 
-  const load = useCallback(() => { api<DbInfo>("/db").then(setInfo).catch((e: Error) => toast.error(e.message)) }, [])
+  const load = useCallback(() => { api<DbInfo>("/db").then(setInfo).catch(error => showFailure(error)) }, [])
   useEffect(() => { load() }, [load])
 
   const doVacuum = async () => {
     setOp("vacuum")
     try { const r = await api<{ pruned: number; freed: number }>("/db/vacuum", { method: "POST" }); toast.success(`已清理 ${r.pruned} 行，回收 ${bytes(r.freed)}`); load() }
-    catch (e) { toast.error((e as Error).message) } finally { setOp(""); setConfirmVac(false) }
+    catch (e) { showFailure(e) } finally { setOp(""); setConfirmVac(false) }
   }
 
   const doRestore = async (f: File) => {
     setOp("restore"); setSentBytes(0); ctrlRef.current = new AbortController()
     try { await upload("/db/restore", f, setSentBytes, ctrlRef.current.signal); toast.success("已恢复，请使用备份中的账号重新登录"); setTimeout(() => location.reload(), 800) }
-    catch (e) { if ((e as Error).name === "AbortError") toast.info("已取消，数据库没有改动"); else toast.error((e as Error).message); setOp("") }
+    catch (e) { if ((e as Error).name === "AbortError") toast.info("已取消，数据库没有改动"); else showFailure(e); setOp("") }
     setPendingDb(null)
   }
 
