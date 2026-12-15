@@ -12,7 +12,6 @@ use axum::body::Bytes;
 use chrono::DateTime;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use tokio::sync::{mpsc, Semaphore};
-use tracing::{debug, warn};
 
 use super::channels::{
     build_target, legacy_targets, parse_custom_headers, read_nonempty, AlertPolicy,

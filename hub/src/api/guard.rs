@@ -1,7 +1,6 @@
 //! Request guards, RBAC extractors, origin enforcement, and response builders.
 
 use super::endpoint::*;
-use std::net::IpAddr;
 
 use axum::{
     extract::{rejection::JsonRejection, FromRequestParts, Request},
@@ -9,7 +8,6 @@ use axum::{
     middleware::Next,
 };
 use base64::{engine::general_purpose, Engine};
-use tracing::{debug, info, warn};
 
 use crate::{auth::session_user, db::SessionMeta};
 
@@ -49,6 +47,11 @@ impl SessionMeta {
 // Every extractor loads exactly one current session. Only the projection
 // differs: an administrator gets the shared app, other callers keep metadata.
 macro_rules! session_guard {
+    (user $name:ident, $($policy:tt)+) => {
+        #[derive(Debug, Clone)]
+        pub struct $name(pub SessionMeta);
+        session_guard!($name, $($policy)+);
+    };
     ($name:ident, |$state:ident, $meta:ident| $project:expr) => {
         impl FromRequestParts<Shared> for $name {
             type Rejection = Response;
@@ -63,20 +66,16 @@ macro_rules! session_guard {
 }
 
 pub struct Admin(pub Shared);
-#[derive(Debug, Clone)]
-pub struct OperatorUser(pub SessionMeta);
-#[derive(Debug, Clone)]
-pub struct ViewerUser(pub SessionMeta);
 
 session_guard!(Admin, |app, meta| match meta.role.as_str() {
     "admin" => Ok(Admin(app.clone())),
     _ => Err(answer(StatusCode::FORBIDDEN, "当前账号权限不足（需要管理员权限）")),
 });
-session_guard!(OperatorUser, |app, meta| match meta.role.as_str() {
+session_guard!(user OperatorUser, |app, meta| match meta.role.as_str() {
     "admin" | "operator" => Ok(OperatorUser(meta)),
     _ => Err(answer(StatusCode::FORBIDDEN, "只读账号无权执行此操作")),
 });
-session_guard!(ViewerUser, |app, meta| Ok(ViewerUser(meta)));
+session_guard!(user ViewerUser, |app, meta| Ok(ViewerUser(meta)));
 
 impl ViewerUser {
     pub fn from_headers(app: &App, headers: &HeaderMap) -> Option<Self> {

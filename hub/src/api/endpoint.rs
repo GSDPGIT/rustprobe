@@ -1,9 +1,10 @@
 //! Shared wire types for Hub handlers. Keep the extractor order identical:
 //! request context first, route parameters next, and the body last.
-//! Neither tuple grants a role. Privileged routes still require their guard.
+//! No tuple here grants a role. Privileged routes still require their guard.
 pub(crate) use axum::{
+    body::{Body, Bytes},
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -11,8 +12,10 @@ pub(crate) use axum::{
     Json,
 };
 pub(crate) use chrono::Utc;
-pub(crate) use serde::{Deserialize, Serialize};
-pub(crate) use serde_json::{json, Value};
+pub(crate) use serde::{ser::SerializeMap, Deserialize, Serialize};
+pub(crate) use serde_json::{json, value::RawValue, Value};
+pub(crate) use std::{net::IpAddr, time::Duration};
+pub(crate) use tracing::{debug, info, warn};
 
 pub(crate) use crate::{App, Shared};
 
@@ -38,7 +41,7 @@ pub(crate) fn bounded_socket(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
 pub(crate) struct WindowBudget(Option<(std::time::Instant, u32)>);
 
 impl WindowBudget {
-    pub(crate) fn admit(&mut self, at: std::time::Instant, period: std::time::Duration, limit: u32) -> bool {
+    pub(crate) fn admit(&mut self, at: std::time::Instant, period: Duration, limit: u32) -> bool {
         let window = self.0.get_or_insert((at, 0));
         if at.saturating_duration_since(window.0) >= period {
             *window = (at, 0);

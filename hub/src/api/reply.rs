@@ -1,13 +1,6 @@
 //! Successful mutation and collection responses. Keep legacy unwrapped
 //! arrays distinct from the named envelopes consumed by the admin panel.
-use axum::{
-    response::{IntoResponse, Response},
-    Json,
-};
-use serde::Serialize;
-use serde_json::json;
-
-use super::endpoint::ApiResult;
+use super::endpoint::*;
 use super::guard::{answer, bad, fail, BodyResult};
 
 // Some editors promise a localized parse error; others expose Axum's
@@ -19,7 +12,7 @@ pub(crate) fn input<T>(body: BodyResult<T>, message: &'static str) -> ApiResult<
 pub(crate) fn validated<T>(
     body: BodyResult<T>, validate: impl FnOnce(T) -> ApiResult<T>,
 ) -> ApiResult<T> {
-    let Json(input) = body.map_err(|error| answer(axum::http::StatusCode::BAD_REQUEST, error.body_text()))?;
+    let Json(input) = body.map_err(|error| answer(StatusCode::BAD_REQUEST, error.body_text()))?;
     validate(input)
 }
 
@@ -46,7 +39,7 @@ pub(crate) fn record(id: i64) -> Response {
 }
 
 pub(crate) fn empty(result: anyhow::Result<()>) -> Response {
-    result.map_or_else(fail, |()| axum::http::StatusCode::NO_CONTENT.into_response())
+    result.map_or_else(fail, |()| StatusCode::NO_CONTENT.into_response())
 }
 
 pub(crate) fn acknowledge(result: anyhow::Result<()>) -> Response {

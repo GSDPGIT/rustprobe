@@ -3,7 +3,6 @@
 //! blobs in SQLite.
 
 use anyhow::{anyhow, bail, Result};
-use sha2::{Digest, Sha256};
 
 const CHUNK_MAGIC: &[u8; 5] = b"RPTS2";
 const CHECKSUM_LEN: usize = 16;
@@ -378,7 +377,7 @@ pub fn encode_chunk(samples: &[MetricSample]) -> Result<Vec<u8>> {
 }
 
 fn append_checksum(mut data: Vec<u8>) -> Vec<u8> {
-    let digest = Sha256::digest(&data);
+    let digest = crate::crypto::sha256_bytes(&data);
     data.extend_from_slice(&digest[..CHECKSUM_LEN]);
     data
 }
@@ -394,7 +393,7 @@ pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
                 bail!("TSDB checksum missing");
             };
             let (data, checksum) = blob.split_at(offset);
-            if Sha256::digest(data)[..CHECKSUM_LEN] != *checksum {
+            if crate::crypto::sha256_bytes(data)[..CHECKSUM_LEN] != *checksum {
                 bail!("TSDB chunk checksum mismatch");
             }
             data

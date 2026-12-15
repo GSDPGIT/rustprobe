@@ -2,7 +2,6 @@
 
 use super::flow::*;
 use axum::response::Redirect;
-use tracing::{info, warn};
 
 use super::session::{
     failure_cookie, format_cookie, issue_sso_session, percent_encode, random_token, read_cookie, sso_epoch,
@@ -18,12 +17,13 @@ const OIDC_MAX_BODY: usize = 64 * 1024;
 const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const OIDC_MAX_PENDING: usize = 1024;
 
-#[derive(Deserialize, Default)]
-pub(crate) struct Callback {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
+input_models! { @local
+    pub(crate) Callback + Default {
+        code: Option<String>,
+        state: Option<String>,
+        error: Option<String>,
+        error_description: Option<String>,
+    }
 }
 
 // Provider documents are decoded only. Validation still belongs to each provider.
@@ -164,7 +164,7 @@ pub fn keep_listed(pairs: &str, allow_csv: &str) -> String {
     let allowed = allowed_logins(allow_csv);
     let entries = binding_entries(pairs)
         .filter_map(|(name, _, raw)| allowed.iter().any(|login| login == name).then_some(raw));
-    entries.collect::<Vec<_>>().join(",")
+    crate::format_csv(entries)
 }
 
 const GH_ID: &str = "github_client_id";

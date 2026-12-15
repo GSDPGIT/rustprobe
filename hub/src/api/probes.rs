@@ -1,7 +1,6 @@
 //! Ping / HTTP / ICMP probe task management and per-node assignment handlers.
 
 use crate::api::endpoint::*;
-use std::net::IpAddr;
 
 use super::reply;
 use super::guard::{bad, no_such_node, Admin, ViewerUser};

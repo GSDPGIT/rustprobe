@@ -4,14 +4,10 @@ use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
     io::Write,
-    net::IpAddr,
     sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use axum::body::Bytes;
-use axum::extract::ws::Utf8Bytes;
 use chrono::DateTime;
-use serde_json::value::RawValue;
 
 use super::{
     guard::{accepts, answer, can_read_node, fail, with_public_cors, ViewerUser, HISTORY_GATE},
@@ -154,7 +150,6 @@ macro_rules! metric_projection {
 
         impl Serialize for MetricPart<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use serde::ser::SerializeMap;
                 let Self(view, part) = *self;
                 let mut out = serializer.serialize_map(None)?;
                 $(metric_projection!(@write view, out, part, $kind: $($key),+);)+
@@ -275,7 +270,7 @@ impl<'a> NodeView<'a> {
     // Metadata and complete rows must agree on key order. For a metadata
     // fingerprint, absent admin fields are null and empty sparse fields stay
     // present. Live values are transmitted separately in the delta stream.
-    pub(super) fn write_fields<M: serde::ser::SerializeMap>(
+    pub(super) fn write_fields<M: SerializeMap>(
         &self,
         out: &mut M,
         metadata: bool,
@@ -382,7 +377,7 @@ impl Serialize for NodeView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         self.write_fields(&mut map, false)?;
-        serde::ser::SerializeMap::end(map)
+        map.end()
     }
 }
 
@@ -631,10 +626,8 @@ pub(crate) fn invalidate_snapshot(app: &App) {
 }
 
 pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
-    let mut parts: Vec<_> = meta.groups().map(str::to_ascii_lowercase).collect();
-    parts.sort_unstable();
-    parts.dedup();
-    parts.join(",")
+    let groups = meta.groups().map(str::to_ascii_lowercase);
+    db::sorted_selection(groups.collect()).join(",")
 }
 
 pub(crate) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
@@ -980,7 +973,7 @@ async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
     }
     const MAX_BODY: usize = 64 * 1024;
     let endpoint = "https://open.er-api.com/v6/latest/USD";
-    let request = app.http.get(endpoint).timeout(std::time::Duration::from_secs(4));
+    let request = app.http.get(endpoint).timeout(Duration::from_secs(4));
     let resp = request.send().await.ok()?;
     let advertised = resp.content_length().unwrap_or_default();
     (resp.status().is_success() && advertised <= MAX_BODY as u64).then_some(())?;

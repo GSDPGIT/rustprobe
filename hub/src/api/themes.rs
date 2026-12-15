@@ -1,10 +1,8 @@
 //! Theme package management, GitHub release updater, theme config store, and version check.
 
 use crate::api::endpoint::*;
-use std::time::Duration;
 
 use anyhow::Context;
-use axum::body::Body;
 
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};

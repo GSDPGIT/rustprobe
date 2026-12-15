@@ -86,6 +86,8 @@ mod sql {
     pub(super) use chrono::Utc;
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
     pub(super) use serde_json::{json, Value};
+    pub(super) use std::collections::{BTreeMap, HashMap, HashSet};
+    pub(super) use tracing::{info, warn};
 
     pub(super) use super::{verified_lookup, apply_changed, apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
 }
@@ -229,19 +231,9 @@ pub(crate) fn let_waiters_in() {
     std::thread::sleep(Duration::from_millis(1));
 }
 
-fn chmod_owner_only(path: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
 fn restrict_db_files(path: &str) {
     for suffix in ["", "-wal", "-shm"] {
-        chmod_owner_only(&format!("{path}{suffix}"));
+        crate::crypto::restrict_owner_file(&format!("{path}{suffix}"));
     }
 }
 

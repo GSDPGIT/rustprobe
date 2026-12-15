@@ -1,7 +1,6 @@
 //! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, and blockage diagnosis.
 
 use super::sql::*;
-use std::collections::HashMap;
 use super::{ProbeScope, TaskSelection};
 use serde_json::Map;
 

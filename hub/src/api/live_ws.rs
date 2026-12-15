@@ -5,12 +5,7 @@ use std::{
     collections::HashMap,
     io::Write,
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock},
-    time::Duration,
 };
-
-use axum::extract::ws::Utf8Bytes;
-use serde::ser::SerializeMap;
-use serde_json::value::RawValue;
 
 use super::{
     guard::{answer, is_foreign_origin, with_public_cors},

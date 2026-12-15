@@ -14,7 +14,6 @@ use anyhow::{ensure, Result};
 use chrono::DateTime;
 use serde_json::{value::RawValue, Number};
 use tokio::sync::{mpsc, mpsc::Sender};
-use tracing::{debug, info, warn};
 
 use super::{
     geo::{pick_lookup_ip, public, schedule_locate},

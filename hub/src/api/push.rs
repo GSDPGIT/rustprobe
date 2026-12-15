@@ -18,14 +18,14 @@ impl PushCheckInput {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct PushPingQuery {
-    status: String,
-    ping: Option<i64>,
-    msg: String,
-    node: String,
-    title: String,
+input_models! { @local
+    pub PushPingQuery + Default => (default) {
+        status: String,
+        ping: Option<i64>,
+        msg: String,
+        node: String,
+        title: String,
+    }
 }
 
 use super::views::{HistoryHours, HistoryRead};

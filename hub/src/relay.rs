@@ -12,9 +12,7 @@ use axum::http::HeaderName;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_core::Stream;
 use ring::signature;
-use sha2::{Digest, Sha256};
 use tokio::{sync::{oneshot, Semaphore, SemaphorePermit}, time};
-use tracing::warn;
 
 use crate::{api, egress};
 
@@ -181,7 +179,7 @@ fn manifest_entry(bytes: &[u8]) -> Option<&str> {
 fn verify_manifest(key: &[u8], binary: &[u8], manifest: &[u8], sig: &[u8], asset: &str) -> bool {
     verify_ed25519(key, manifest, sig)
         && manifest_entry(manifest).is_some_and(|entry| {
-            let digest = hex::encode(Sha256::digest(binary));
+            let digest = hex::encode(crate::crypto::sha256_bytes(binary));
             entry == format!("{digest}  {asset}")
         })
 }
@@ -321,7 +319,7 @@ scenarios! {
             assert!(!matches_arch_header(&elf, "aarch64"));
 
             let asset = asset_for_arch("x86_64").unwrap();
-            let digest = hex::encode(Sha256::digest(&elf));
+            let digest = hex::encode(crate::crypto::sha256_bytes(&elf));
             let manifest = format!("v5.9.0\n{digest}  {asset}\n");
             let msig = kp.sign(manifest.as_bytes());
             assert!(verify_manifest(pubk, &elf, manifest.as_bytes(), msig.as_ref(), asset));

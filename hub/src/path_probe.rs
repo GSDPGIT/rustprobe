@@ -28,18 +28,27 @@ fn identifier(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    id: String,
-    download: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Capability {
-    alias: String,
-    targets: Vec<Target>,
+input_models! { @local
+    Target + Debug + Serialize => (deny_unknown_fields) {
+        id: String,
+        download: bool,
+    }
+    pub(crate) Capability + Debug => (deny_unknown_fields) {
+        alias: String,
+        targets: Vec<Target>,
+    }
+    pub RunRequest + Debug => (deny_unknown_fields) {
+        nodes: Vec<i64>,
+        target: String,
+        mode: Mode,
+    }
+    pub(crate) Measurement + Debug + Serialize => (deny_unknown_fields) {
+        end_to_end_us: Option<u64>,
+        exit_rtt_us: Option<u64>,
+        bytes: Option<u64>,
+        elapsed_us: Option<u64>,
+        error: Option<ProbeError>,
+    }
 }
 
 impl Capability {
@@ -95,14 +104,6 @@ enum Mode {
     Download,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunRequest {
-    nodes: Vec<i64>,
-    target: String,
-    mode: Mode,
-}
-
 impl RunRequest {
     fn valid(&self) -> bool {
         let mut ids = HashSet::new();
@@ -123,16 +124,6 @@ enum ProbeError {
     Incomplete,
     Timeout,
     BadRequest,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Measurement {
-    end_to_end_us: Option<u64>,
-    exit_rtt_us: Option<u64>,
-    bytes: Option<u64>,
-    elapsed_us: Option<u64>,
-    error: Option<ProbeError>,
 }
 
 impl Measurement {

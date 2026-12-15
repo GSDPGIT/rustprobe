@@ -1,10 +1,8 @@
 //! Metric ingestion, Gorilla TSDB chunking & compaction, hourly rollups, retention pruning, and 30-day SLA math.
 
 use super::sql::*;
-use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveTime};
-use tracing::warn;
 
 use super::models::{HistoryTier, NodeSla, Span};
 use super::schema::{put_setting, setting};

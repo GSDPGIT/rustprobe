@@ -1,9 +1,7 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
 use crate::api::endpoint::*;
-use std::{net::IpAddr, sync::Arc, time::Duration};
-
-use tracing::warn;
+use std::sync::Arc;
 
 use super::{
     guard::{answer, bad, check_provisioning, fail, no_such_node, Admin, OperatorUser},
@@ -246,14 +244,36 @@ fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyho
     })
 }
 
-#[test]
-fn enrolled_nodes_follow_name_only_request_defaults() -> anyhow::Result<()> {
-    let input = "测试节点";
-    let decoded: Node = serde_json::from_value(json!({ "name": input }))?;
-    let direct = Node::enrol(input.to_owned());
-    assert_eq!(serde_json::to_value(&direct)?, serde_json::to_value(decoded)?);
-    Ok(())
-}
+scenarios!(@group check {
+    enrolled_nodes_follow_name_only_request_defaults {
+        let input = "测试节点";
+        let decoded: Node = serde_json::from_value(json!({ "name": input }))?;
+        let direct = Node::enrol(input.to_owned());
+        assert_eq!(serde_json::to_value(&direct)?, serde_json::to_value(decoded)?);
+    }
+    batch_payloads_keep_distinct_field_rules {
+        let parse = serde_json::from_value::<Selection<Edit>>;
+        assert!(parse(json!({"ids":[3], "patch":{"price":5}})).is_err());
+        let legacy = parse(json!({"ids":[3,1,3], "patch":{"notify":false}}))?;
+        let (ids, edit) = Selection::read(Ok(Json(legacy)), "bad").expect("valid patch");
+        assert_eq!(ids, [1, 3]);
+        assert_eq!(edit.patch.notify, Some(false));
+
+        let action = serde_json::from_value::<Selection<BatchFields>>;
+        assert!(action(json!({"ids":[3]})).is_err());
+        let empty = action(json!({"ids":[], "action":"delete"}))?;
+        assert!(Selection::read(Ok(Json(empty)), "bad").is_err());
+        let command = action(json!({"ids":[3], "action":"set_mute", "mute_until":0}))?.command;
+        assert_eq!(command.mute_until, Some(0));
+        assert!(command.task_ids.is_empty());
+    }
+    batch_actions_only_apply_requested_columns {
+        let fields = || BatchFields { notify: Some(false), price: Some(0.0), ..Default::default() };
+        assert!(fields().patch("set_public").is_err());
+        assert!(fields().patch("set_notify").unwrap() == NodePatch { notify: Some(false), ..Default::default() });
+        assert!(fields().patch("set_billing").unwrap() == NodePatch { price: Some(0.0), ..Default::default() });
+    }
+});
 
 pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> ApiResult<Json<Value>> {
     provision(&app, &headers)?;
@@ -379,17 +399,18 @@ impl<T> Selection<T> {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BatchPatch {
-    group: Option<String>,
-    notify: Option<bool>,
-}
-
-#[derive(Deserialize)]
-pub struct Edit {
-    #[serde(default)]
-    patch: BatchPatch,
+input_models! { @local
+    BatchPatch + Default => (deny_unknown_fields) {
+        group: Option<String>,
+        notify: Option<bool>,
+    }
+    pub Edit {
+        #[serde(default)]
+        patch: BatchPatch,
+    }
+    pub Order {
+        pub(crate) ids: Vec<i64>,
+    }
 }
 
 pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<Edit>>) -> Response {
@@ -452,33 +473,6 @@ batch_edits! {
         traffic_reset_day: u32,
         traffic_base: u32,
     }
-}
-
-#[test]
-fn batch_payloads_keep_distinct_field_rules() -> serde_json::Result<()> {
-    let parse = serde_json::from_value::<Selection<Edit>>;
-    assert!(parse(json!({"ids":[3], "patch":{"price":5}})).is_err());
-    let legacy = parse(json!({"ids":[3,1,3], "patch":{"notify":false}}))?;
-    let (ids, edit) = Selection::read(Ok(Json(legacy)), "bad").expect("valid patch");
-    assert_eq!(ids, [1, 3]);
-    assert_eq!(edit.patch.notify, Some(false));
-
-    let action = serde_json::from_value::<Selection<BatchFields>>;
-    assert!(action(json!({"ids":[3]})).is_err());
-    let empty = action(json!({"ids":[], "action":"delete"}))?;
-    assert!(Selection::read(Ok(Json(empty)), "bad").is_err());
-    let command = action(json!({"ids":[3], "action":"set_mute", "mute_until":0}))?.command;
-    assert_eq!(command.mute_until, Some(0));
-    assert!(command.task_ids.is_empty());
-    Ok(())
-}
-
-#[test]
-fn batch_actions_only_apply_requested_columns() {
-    let fields = || BatchFields { notify: Some(false), price: Some(0.0), ..Default::default() };
-    assert!(fields().patch("set_public").is_err());
-    assert!(fields().patch("set_notify").unwrap() == NodePatch { notify: Some(false), ..Default::default() });
-    assert!(fields().patch("set_billing").unwrap() == NodePatch { price: Some(0.0), ..Default::default() });
 }
 
 async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
@@ -564,11 +558,6 @@ pub async fn batch_nodes_as(
         "reprobe" => batch_reprobe_nodes(app, ids).await,
         _ => save_patch(&app, &ids, fields.patch(&action).map_err(bad)?, PatchReply::Affected),
     })
-}
-
-#[derive(Deserialize)]
-pub struct Order {
-    pub(crate) ids: Vec<i64>,
 }
 
 pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {

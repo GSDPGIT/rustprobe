@@ -1,10 +1,9 @@
 //! SQLite DDL, incremental schema migrations (v1..v26), credential encryption audit, and monotonic ID issuance.
 
 use super::sql::*;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::hash_map::Entry;
 
 pub(super) use crate::auth::sha256 as sha256_hex;
-use tracing::info;
 
 use crate::crypto::{Keyring, ENC_PREFIX};
 

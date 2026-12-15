@@ -1,10 +1,9 @@
 //! Storage statistics, online `VACUUM INTO` export, compaction, validation, and atomic restore.
 
 use super::sql::*;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use anyhow::Context;
-use tracing::{info, warn};
 
 use super::schema::{
     check_encrypted_credentials, columns_of, TABLE_COLUMNS, issued, managed_tables, migrate, preserve_ids, ID_TABLES,

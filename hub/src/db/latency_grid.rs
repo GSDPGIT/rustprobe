@@ -1,11 +1,9 @@
 //! Build both latency views from the same SQLite snapshot and the same cell statistics.
 
 use super::sql::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::models::{weighted_median, weighted_percentile};
 use super::telemetry::rolled_watermark;
 use super::probes::{detail_start, LAST_SAMPLE};
 use super::{models::HistoryTier, MAX_RETENTION_DAYS};
@@ -69,11 +67,33 @@ impl Distribution {
         }
     }
 
+    // One cumulative scan for all three ranks. An incomplete rollup can
+    // have a positive count but no median: use the last available value
+    // for any rank beyond the observed weight, as in the individual scans.
+    fn quantiles(&mut self) -> Option<(f64, f64)> {
+        let count = self.success;
+        (count > 0 && !self.ranks.is_empty()).then_some(())?;
+        self.ranks.sort_unstable_by_key(|point| point.0);
+        let lower = count.div_ceil(2);
+        let upper = count / 2 + 1;
+        let tail = count.saturating_mul(95).div_ceil(100);
+        let (mut lo, mut hi, mut p95) = (0, 0, 0);
+        let mut seen = 0_u64;
+        for &(value, weight) in &self.ranks {
+            if seen < lower { lo = value; }
+            if seen < upper { hi = value; }
+            if seen < tail { p95 = value; }
+            seen = seen.saturating_add(weight);
+            if seen >= upper.max(tail) { break; }
+        }
+        Some((((lo + hi) as f64 * 50.0).round() / 100.0, p95 as f64))
+    }
+
     fn finish(mut self, fallback: Option<i64>) -> Option<Statistics> {
         let samples = self.success + self.missing;
         (samples != 0).then_some(())?;
-        self.ranks.sort_unstable_by_key(|point| point.0);
-        let measured = self.success > 0 && !self.ranks.is_empty();
+        let (median_ms, p95_ms) = self.quantiles().unzip();
+        let measured = median_ms.is_some();
         let jitter = self
             .variation
             .saturating_add(self.transitions / 2)
@@ -85,8 +105,8 @@ impl Distribution {
             latest: self.latest,
             loss_pct: (self.missing as f64 * 10_000.0 / samples as f64).round() / 100.0,
             avg: measured.then(|| (self.elapsed as f64 * 10.0 / self.success as f64).round() / 10.0),
-            median_ms: measured.then(|| weighted_median(&self.ranks, self.success)),
-            p95_ms: measured.then(|| weighted_percentile(&self.ranks, self.success, 95)),
+            median_ms,
+            p95_ms,
             jitter: jitter.filter(|_| measured),
         })
     }
@@ -243,31 +263,46 @@ mod coverage {
     use super::*;
     use crate::db::{Node, PingTask};
 
-    #[test]
-    fn aggregate_peak_and_timeout_do_not_distort_raw_jitter() {
-        let mut cell = Distribution::default();
-        cell.hour(3, 1, Some(10), Some(40));
-        cell.sample(16);
-        cell.sample(-1);
-        cell.sample(24);
-        let result = cell.finish(Some(99)).unwrap();
-        assert_eq!((result.samples, result.latest, result.jitter), (7, Some(24), Some(8)));
-        assert_eq!((result.avg, result.median_ms, result.p95_ms), (Some(20.0), Some(16.0), Some(40.0)));
-        assert_eq!(result.loss_pct, 28.57);
-    }
-
-    #[test]
-    fn empty_and_lost_windows_have_distinct_wire_values() {
-        assert!(Distribution::default().finish(Some(5)).is_none());
-        let mut cell = Distribution::default();
-        cell.sample(-1);
-        let lost = cell.finish(Some(5)).unwrap();
-        assert_eq!((lost.loss_pct, lost.jitter, lost.median_ms), (100.0, None, None));
-        let mut rollup = Distribution::default();
-        rollup.hour(1, 0, Some(13), Some(99));
-        let only = rollup.finish(Some(5)).unwrap();
-        assert_eq!((only.latest, only.p95_ms, only.jitter), (Some(13), Some(13.0), Some(5)));
-    }
+    scenarios!(@group check {
+        weighted_quantiles_follow_rank_boundaries {
+            for (counts, expected) in [
+                ([1, 0, 1], (15.0, 20.0)),
+                ([1, 1, 1], (12.0, 20.0)),
+                ([1, 19, 0], (12.0, 12.0)),
+                ([1, 18, 0], (12.0, 20.0)),
+            ] {
+                let mut cell = Distribution::default();
+                for (count, ms) in counts.into_iter().zip([20, 12, 10]) {
+                    cell.hour(count, 0, Some(ms), None);
+                }
+                assert_eq!(cell.quantiles(), Some(expected), "{counts:?}");
+                cell.hour(100, 0, None, None);
+                assert_eq!(cell.quantiles(), Some((20.0, 20.0)));
+            }
+        }
+        aggregate_peak_and_timeout_do_not_distort_raw_jitter {
+            let mut cell = Distribution::default();
+            cell.hour(3, 1, Some(10), Some(40));
+            cell.sample(16);
+            cell.sample(-1);
+            cell.sample(24);
+            let result = cell.finish(Some(99)).unwrap();
+            assert_eq!((result.samples, result.latest, result.jitter), (7, Some(24), Some(8)));
+            assert_eq!((result.avg, result.median_ms, result.p95_ms), (Some(20.0), Some(16.0), Some(40.0)));
+            assert_eq!(result.loss_pct, 28.57);
+        }
+        empty_and_lost_windows_have_distinct_wire_values {
+            assert!(Distribution::default().finish(Some(5)).is_none());
+            let mut cell = Distribution::default();
+            cell.sample(-1);
+            let lost = cell.finish(Some(5)).unwrap();
+            assert_eq!((lost.loss_pct, lost.jitter, lost.median_ms), (100.0, None, None));
+            let mut rollup = Distribution::default();
+            rollup.hour(1, 0, Some(13), Some(99));
+            let only = rollup.finish(Some(5)).unwrap();
+            assert_eq!((only.latest, only.p95_ms, only.jitter), (Some(13), Some(13.0), Some(5)));
+        }
+    });
 
     storage_case!(both_views_obey_scope_and_preserve_the_loss_alias, |db| {
         let node = db.create_node(&Node { public: false, ..Node::default() }, "private-grid")?;

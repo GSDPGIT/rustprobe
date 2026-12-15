@@ -24,10 +24,20 @@ macro_rules! require {
     };
 }
 
-// Input-only records: no Debug or Serialize on credential-bearing data.
+// Decode-only by default: never derive Debug or Serialize on credentials.
 // Missing fields stay errors unless explicitly optional/defaulted. Keep
 // field-specific aliases together with the decoder they belong to.
 macro_rules! input_models {
+    // Extractor types can be public without exporting every field.
+    (@local $($vis:vis $name:ident $(+ $extra:ident)* $(=> ($($policy:tt)*))? {
+        $($members:tt)*
+    })+) => {
+        $(
+            #[derive(serde::Deserialize $(, $extra)*)]
+            $(#[serde($($policy)*)])?
+            $vis struct $name { $($members)* }
+        )+
+    };
     ($($vis:vis $record:ident $(+ $extra:ident)* {
         $($field:ident: $value:ty $(=> ($($policy:tt)*))?,)+
     })+) => {
@@ -92,11 +102,27 @@ pub(crate) type Shared = Arc<App>;
 // Unquoted configuration lists preserve order and duplicates. Callers
 // decide whether to validate, normalize case or deduplicate individual items.
 fn csv_items(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(',').map(str::trim).filter(|item| !item.is_empty())
+    nonempty_items(raw.split(','))
+}
+
+fn nonempty_items<'a>(items: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    items.map(str::trim).filter(|item| !item.is_empty())
+}
+
+fn format_csv(items: impl Iterator<Item = impl fmt::Display>) -> String {
+    use fmt::Write;
+    let mut csv = String::new();
+    for (index, value) in items.enumerate() {
+        if index > 0 {
+            csv.push(',');
+        }
+        write!(csv, "{value}").expect("writing into String");
+    }
+    csv
 }
 
 fn normalized_groups(raw: &str) -> String {
-    csv_items(raw).collect::<Vec<_>>().join(",")
+    format_csv(csv_items(raw))
 }
 
 // Parse each policy independently: forwarded addresses and DDNS have

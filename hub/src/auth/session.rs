@@ -16,7 +16,6 @@ use argon2::{
     Argon2,
 };
 use ring::hmac;
-use tracing::warn;
 
 use super::totp::{consume_recovery_code, decode_base32, verify_totp_step, TOTP_LAST_STEP, TOTP_SECRET};
 use crate::api::{answer, fail, json_answer};

@@ -3,11 +3,9 @@
 use crate::api::endpoint::*;
 use std::io::Write;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Context;
-use axum::body::Body;
-use tracing::info;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use super::guard::{answer, bad, fail, Admin};

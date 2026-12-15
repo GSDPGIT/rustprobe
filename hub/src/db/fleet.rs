@@ -1,10 +1,8 @@
 //! Fleet inventory CRUD, anonymous registration window, host facts/GeoIP updates, and traffic billing counters.
 
 use super::sql::*;
-use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime};
-use tracing::{info, warn};
 
 use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, Transfer};
 use super::schema::{next_id, put_setting, setting, sha256_hex};

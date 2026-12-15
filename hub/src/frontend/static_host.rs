@@ -4,7 +4,6 @@ use std::{borrow::Cow, io::Read};
 
 use axum::{body::Bytes, http::{HeaderValue, Uri}, response::Redirect};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use sha2::{Digest, Sha256};
 
 use super::theme_pkg::{external_theme_dist, ThemeDir};
 use crate::api::{accepts, answer, endpoint::*};
@@ -439,7 +438,7 @@ fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) 
         return ([content, immutable], body).into_response();
     }
 
-    let digest = Sha256::digest(&body);
+    let digest = crate::crypto::sha256_bytes(&body);
     let etag = format!("\"{}\"", hex::encode(&digest[..16]));
     let headers = [content, (header::CACHE_CONTROL, "no-cache"), (header::ETAG, etag.as_str())];
     match known {

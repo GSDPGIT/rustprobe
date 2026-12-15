@@ -40,7 +40,7 @@ impl Keyring {
         if let Ok(env_secret) = std::env::var("RUSTPROBE_SECRET_KEY") {
             let trimmed = env_secret.trim();
             if !trimmed.is_empty() {
-                let raw: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+                let raw: [u8; 32] = sha256_bytes(trimmed);
                 return Self::from_bytes(raw);
             }
         }
@@ -100,10 +100,15 @@ pub(crate) fn decode_key_text(text: &str) -> [u8; 32] {
             return arr;
         }
     }
-    Sha256::digest(trimmed.as_bytes()).into()
+    sha256_bytes(trimmed)
 }
 
-fn restrict_key_file(path: &str) {
+pub(crate) fn sha256_bytes(input: impl AsRef<[u8]>) -> [u8; 32] {
+    Sha256::digest(input).into()
+}
+
+// Apply the same owner-only policy to the key, database and WAL sidecars.
+pub(crate) fn restrict_owner_file(path: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -116,7 +121,7 @@ fn restrict_key_file(path: &str) {
 fn load_or_write_key_file(path: &str, ensure_new_key_safe: impl FnOnce() -> Result<()>) -> Result<[u8; 32]> {
     match fs::read_to_string(path) {
         Ok(existing) if !existing.trim().is_empty() => {
-            restrict_key_file(path);
+            restrict_owner_file(path);
             return Ok(decode_key_text(&existing));
         }
         Ok(_) => {}
@@ -136,17 +141,17 @@ fn load_or_write_key_file(path: &str, ensure_new_key_safe: impl FnOnce() -> Resu
         Ok(mut file) => {
             file.write_all(hex_text.as_bytes())?;
             file.sync_all()?;
-            restrict_key_file(path);
+            restrict_owner_file(path);
             Ok(generated)
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             let content = fs::read_to_string(path)?;
             if content.trim().is_empty() {
                 fs::write(path, hex_text.as_bytes())?;
-                restrict_key_file(path);
+                restrict_owner_file(path);
                 Ok(generated)
             } else {
-                restrict_key_file(path);
+                restrict_owner_file(path);
                 Ok(decode_key_text(&content))
             }
         }

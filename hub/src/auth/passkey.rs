@@ -3,7 +3,6 @@
 
 use super::{PasskeyRegisterFinishBody, PasskeyLoginFinishBody};
 use super::flow::*;
-use tracing::warn;
 
 use super::session::{evict_oldest, issue_cookie, SignIn};
 use crate::api::{reply, answer, fail, Admin};

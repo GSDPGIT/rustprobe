@@ -1,7 +1,6 @@
 //! Dynamic SVG badges, scoped API keys, Prometheus export, fleet/widget APIs, and signed remote ops.
 
 use crate::api::endpoint::*;
-use std::time::Duration;
 
 use base64::Engine;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -463,41 +462,35 @@ pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
 
 // ---- Zero-Trust Ed25519 Signed Remote Ops ----
 
-#[derive(Deserialize)]
-pub struct OpsRequest {
-    payload_b64: String,
-    sig_b64: String,
-    pubkey_b64: String,
-}
-
-#[derive(Deserialize, Clone)]
-pub struct BatchOpsItem {
-    node_id: i64,
-    payload_b64: String,
-    sig_b64: String,
-    pubkey_b64: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct BatchOpsRequest {
-    items: Vec<BatchOpsItem>,
-    node_ids: Vec<i64>,
-    payload_b64: String,
-    sig_b64: String,
-    pubkey_b64: String,
-}
-
-#[derive(Deserialize)]
-struct OpsPayload {
-    v: u8,
-    req_id: String,
-    node: String,
-    deployment: String,
-    action: String,
-    #[serde(default)]
-    target: String,
-    exp: i64,
+input_models! { @local
+    pub OpsRequest {
+        payload_b64: String,
+        sig_b64: String,
+        pubkey_b64: String,
+    }
+    pub BatchOpsItem + Clone {
+        node_id: i64,
+        payload_b64: String,
+        sig_b64: String,
+        pubkey_b64: String,
+    }
+    pub BatchOpsRequest + Default => (default) {
+        items: Vec<BatchOpsItem>,
+        node_ids: Vec<i64>,
+        payload_b64: String,
+        sig_b64: String,
+        pubkey_b64: String,
+    }
+    OpsPayload {
+        v: u8,
+        req_id: String,
+        node: String,
+        deployment: String,
+        action: String,
+        #[serde(default)]
+        target: String,
+        exp: i64,
+    }
 }
 
 struct VerifiedOps {

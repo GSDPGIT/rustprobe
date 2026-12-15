@@ -707,8 +707,10 @@ pub(crate) fn deser_string_or_csv<'de, D: serde::Deserializer<'de>>(d: D) -> Res
     match Value::deserialize(d)? {
         Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s),
-        Value::Array(items) => Ok(items.iter().filter_map(Value::as_str)
-            .map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")),
+        Value::Array(items) => {
+            let strings = crate::nonempty_items(items.iter().filter_map(Value::as_str));
+            Ok(crate::format_csv(strings))
+        }
         _ => Err(serde::de::Error::custom("expected string or array of strings")),
     }
 }
@@ -732,7 +734,7 @@ pub(crate) fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
     Ok(Some(sorted_selection(ids)))
 }
 
-pub(crate) fn sorted_selection(mut ids: Vec<i64>) -> Vec<i64> {
+pub(crate) fn sorted_selection<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -1026,15 +1028,7 @@ pub(super) fn parse_id_csv(raw: &str) -> Vec<i64> {
 }
 
 pub(super) fn format_id_csv(ids: &[i64]) -> String {
-    use std::fmt::Write;
-    let mut csv = String::new();
-    for id in distinct_ids(ids.iter().copied()) {
-        if !csv.is_empty() {
-            csv.push(',');
-        }
-        write!(csv, "{id}").expect("writing into String");
-    }
-    csv
+    crate::format_csv(distinct_ids(ids.iter().copied()))
 }
 
 pub(super) fn mask_subscriber_target(target: &str) -> String {
@@ -1096,32 +1090,4 @@ impl PushStats {
         }
         stats
     }
-}
-
-fn select_weighted_rank(sorted: &[(i64, u64)], target_rank: u64) -> i64 {
-    let mut acc = 0u64;
-    for &(value, weight) in sorted {
-        acc = acc.saturating_add(weight);
-        if acc >= target_rank {
-            return value;
-        }
-    }
-    sorted.last().map_or(0, |&(v, _)| v)
-}
-
-pub(super) fn weighted_median(sorted: &[(i64, u64)], total_weight: u64) -> f64 {
-    if total_weight == 0 || sorted.is_empty() {
-        return 0.0;
-    }
-    let lo = select_weighted_rank(sorted, total_weight.div_ceil(2));
-    let hi = select_weighted_rank(sorted, total_weight / 2 + 1);
-    ((lo + hi) as f64 * 50.0).round() / 100.0
-}
-
-pub(super) fn weighted_percentile(sorted: &[(i64, u64)], total_weight: u64, pct: u64) -> f64 {
-    if total_weight == 0 || sorted.is_empty() {
-        return 0.0;
-    }
-    let rank = total_weight.saturating_mul(pct).div_ceil(100).max(1);
-    select_weighted_rank(sorted, rank) as f64
 }
