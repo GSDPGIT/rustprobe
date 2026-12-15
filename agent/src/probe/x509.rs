@@ -98,13 +98,16 @@ pub(super) fn parse_asn1_utc(tag: u8, raw: &[u8]) -> Option<i64> {
         (TAG_UTC_TIME, n) => 1900 + n,
         (_, n) => n,
     };
-    matches!(fields.len(), 8 | 10).then_some(())?;
-    let mut pairs = fields.chunks_exact(2);
-    let month = usize::try_from(decimal(pairs.next()?)?).ok()?;
-    let day = decimal(pairs.next()?)?;
-    let hours = decimal(pairs.next()?)?;
-    let minutes = decimal(pairs.next()?)?;
-    let seconds = decimal(pairs.next().unwrap_or(b"00"))?;
+    let (pairs, remainder) = fields.as_chunks::<2>();
+    let [month, day, hour, minute, tail @ ..] = pairs else { return None };
+    let seconds = match (remainder, tail) {
+        ([], []) => 0,
+        ([], [pair]) => decimal(pair)?,
+        _ => return None,
+    };
+    let month = usize::try_from(decimal(month)?).ok()?;
+    let day = decimal(day)?;
+    let (hours, minutes) = (decimal(hour)?, decimal(minute)?);
     (hours < 24 && minutes < 60 && seconds <= 60).then_some(())?;
 
     // Cumulative month ends also validate day-of-month. ASN.1 years
