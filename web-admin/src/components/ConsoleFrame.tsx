@@ -1,7 +1,7 @@
 import { FlexItem, Flow } from "@/components/ui"
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
-import { behind, outdatedAgents, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
+import { behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
 import { Data } from "@/pages/DataPortability"
 import { Guide } from "@/pages/Guide"
 import { FleetPage } from "@/pages/fleet/FleetPage"
@@ -26,18 +26,18 @@ const MENU = [
   ["/admin/guide", "使用指南", BookOpen, false],
 ] as const
 
-const SHARED_ROUTES = new Set(["/admin/nodes", "/admin/ping", "/admin/guide"])
+const SHARED_ROUTES = new Set<string>(MENU.filter(([, , , restricted]) => !restricted).map(([path]) => path))
 
-const UpdateIndicator = ({ info }: { info: Versions | null }) => {
-  const { nodes } = useStaticNodes()
-  const show = Boolean(info?.notice) && (behind(info!.hub, info!.hub_latest) || outdatedAgents(nodes, info!.agent_latest).length > 0)
+function UpdateIndicator({ info }: { info: Versions }) {
+  const { nodes } = useNodes()
+  const show = behind(info.hub, info.hub_latest) || nodes?.some(n => behind(n.agent_version, info.agent_latest))
   return show ? <span className="ml-1 size-1.5 shrink-0 rounded-full bg-foreground md:ml-auto" title="有新版本" /> : null
 }
 
-const LiveFleetView = (p: { site: string; refusal: string; role: UserRole }) => {
+const LiveFleetView = memo(function LiveFleetView(p: { site: string; refusal: string; role: UserRole }) {
   const { nodes, refresh } = useNodes()
   return <FleetPage nodes={nodes ?? []} refresh={refresh} site={p.site} refusal={p.refusal} role={p.role} />
-}
+})
 
 const ProbeView = (p: { site: string; role: UserRole; initialTab: "probe" | "path"; onTabChange?: (next: "probe" | "path") => void }) => (
   <Ping nodes={useStaticNodes().nodes} site={p.site} role={p.role} initialTab={p.initialTab} onTabChange={p.onTabChange} />
@@ -87,7 +87,7 @@ export function Admin(props: { path: string; go: (to: string) => void; role?: Us
           const on = path === to || (to === "/admin/ping" && path === "/admin/path-probes")
           return (
             <button key={to} onClick={() => go(to)} aria-current={on ? "page" : undefined} className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${on ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-              <Icon className="size-4" />{label}{to === "/admin/update" && <UpdateIndicator info={versions} />}
+              <Icon className="size-4" />{label}{to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}
             </button>
           )
         })}

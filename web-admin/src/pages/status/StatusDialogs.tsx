@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { BellRing, Clock, Trash2 } from "lucide-react"
 import { AdvancedFold, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
@@ -152,9 +153,7 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
 }
 
 export function StatusSubscribersFold() {
-  const [items, setItems] = useState<StatusSubscriber[]>([])
-  const refresh = useCallback(() => { listStatusSubscribers().then(setItems).catch(() => {}) }, [])
-  useEffect(() => { refresh() }, [refresh])
+  const { items, refresh } = useCollection(listStatusSubscribers, true)
 
   const [pending, setPending, removing, doRemove] = useConfirmDelete<StatusSubscriber>(
     deleteStatusSubscriber,

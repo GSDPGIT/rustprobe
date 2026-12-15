@@ -10,6 +10,15 @@ interface StreamState {
 }
 
 let snapshot: StreamState = { nodes: null, admin: null, error: null }
+let status = { ready: false, admin: snapshot.admin, error: snapshot.error }
+let projection: { sig: string; nodes: Node[] } | undefined
+
+// Compute the static key once per immutable frame, and only if a static
+// consumer is mounted. A newly opened editor always sees the latest frame.
+function staticSnapshot(nodes: Node[] | null) {
+  const list = nodes ?? []
+  return projection ??= { sig: list.map(staticNodeKey).join("\n"), nodes: list }
+}
 const subscribers = new Set<() => void>()
 let teardownStream: (() => void) | null = null
 let triggerReload: (() => void) | null = null
@@ -17,6 +26,11 @@ let triggerReload: (() => void) | null = null
 function publish(update: Partial<StreamState>) {
   const next: StreamState = { ...snapshot, ...update }
   if (next.nodes === snapshot.nodes && next.admin === snapshot.admin && next.error === snapshot.error) return
+  if (next.nodes !== snapshot.nodes) projection = undefined
+  const ready = next.nodes !== null
+  if (ready !== status.ready || next.error !== status.error || next.admin !== status.admin) {
+    status = { ready, admin: next.admin, error: next.error }
+  }
   snapshot = next
   for (const fn of subscribers) fn()
 }
@@ -139,27 +153,16 @@ export function useNodes() {
 }
 
 export function useNodesStatus() {
-  const memoRef = useRef<{ ready: boolean; admin: boolean | null; error: string | null } | null>(null)
-  const status = useSyncExternalStore(subscribe, () => {
-    const ready = snapshot.nodes !== null
-    const prev = memoRef.current
-    if (prev && prev.ready === ready && prev.admin === snapshot.admin && prev.error === snapshot.error) return prev
-    memoRef.current = { ready, admin: snapshot.admin, error: snapshot.error }
-    return memoRef.current
-  })
-  return { ...status, refresh: refreshNodes }
+  const state = useSyncExternalStore(subscribe, () => status)
+  return { ...state, refresh: refreshNodes }
 }
 
 export function useStaticNodes() {
-  const memoRef = useRef<{ sig: string; nodes: Node[] }>({ sig: "", nodes: [] })
+  const prev = useRef<{ sig: string; nodes: Node[] } | null>(null)
   const nodes = useSyncExternalStore(subscribe, () => {
-    const list = snapshot.nodes ?? []
-    const sig = list.map(staticNodeKey).join("\n")
-    if (sig === memoRef.current.sig && (list.length > 0 || memoRef.current.nodes.length === 0)) {
-      return memoRef.current.nodes
-    }
-    memoRef.current = { sig, nodes: list }
-    return list
+    const next = staticSnapshot(snapshot.nodes)
+    if (prev.current?.sig !== next.sig) prev.current = next
+    return prev.current.nodes
   })
   return { nodes, refresh: refreshNodes }
 }

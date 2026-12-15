@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
@@ -69,10 +70,9 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
 }
 
 export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
-  const [rows, setRows] = useState<DomainWatch[]>([]), [draft, setDraft] = useState<Partial<DomainWatch> | null>(null)
+  const { items: rows, refresh } = useCollection(listDomainWatches, true)
+  const [draft, setDraft] = useState<Partial<DomainWatch> | null>(null)
   const [probingId, runProbe] = usePendingAction<number | null>(null)
-  const refresh = useCallback(() => { listDomainWatches().then(setRows).catch(() => {}) }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   const probe = (item: DomainWatch) => runProbe(item.id, async () => {
     await checkDomainWatch(item.id)

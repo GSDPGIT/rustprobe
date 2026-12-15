@@ -37,11 +37,14 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const canOp = isAdmin || role === "operator"
   const cfg = useSettings(true, isAdmin).s
   const nowSec = Math.floor(Date.now() / 1000)
+  const warnAt = Number(cfg?.notify_traffic) || 80
+  const expiryDays = Number(cfg?.notify_expiry) || 7
+  const cpuWarn = Number(cfg?.notify_cpu) || 90
+  const memWarn = Number(cfg?.notify_mem) || 90
+  const diskWarn = Number(cfg?.notify_disk) || 90
   const thresholds = useMemo<FleetThresholds>(() => ({
-    warnAt: Number(cfg?.notify_traffic) || 80, expiryDays: Number(cfg?.notify_expiry) || 7,
-    cpuWarn: Number(cfg?.notify_cpu) || 90, memWarn: Number(cfg?.notify_mem) || 90, diskWarn: Number(cfg?.notify_disk) || 90,
-    nowSec,
-  }), [cfg, nowSec])
+    warnAt, expiryDays, cpuWarn, memWarn, diskWarn, nowSec,
+  }), [warnAt, expiryDays, cpuWarn, memWarn, diskWarn, nowSec])
 
   const [addOpen, setAddOpen] = useState(false)
   const [editNode, setEditNode] = useState<Node | null>(null)
@@ -231,6 +234,22 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const names = picked.slice(0, 4).map(n => n.name).join("、")
   const pickedNames = picked.length > 4 ? `${names} 等 ${picked.length} 台` : names
 
+  // Modal and request state changes do not invalidate the entire slot list.
+  const { rowClass, activeId } = drag
+  const totalCount = drag.ids.length
+  const tableRows = useMemo(() => visible.map((node, index) => (
+    <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
+      observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
+      selected={rawPicked.has(node.id)} totalCount={totalCount}
+      rowClass={rowClass} dragged={activeId === node.id || undefined}
+      thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
+      role={role} handlers={handlers}
+    />
+  )), [
+    visible, rankMap, slots, fullTable, anchors, rawPicked, totalCount, rowClass,
+    activeId, thresholds, filtering, refusal, role, handlers,
+  ])
+
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 
   return (
@@ -282,15 +301,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
           </>
         }>
-          {visible.map((node, index) => (
-            <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-              observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
-              selected={rawPicked.has(node.id)} totalCount={drag.ids.length}
-              rowClass={drag.rowClass} dragged={drag.activeId === node.id || undefined}
-              thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
-              role={role} handlers={handlers}
-            />
-          ))}
+          {tableRows}
         </DataGrid>
         {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
       </Card>

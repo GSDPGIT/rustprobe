@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
@@ -21,18 +22,12 @@ const INIT_INCIDENT: Partial<IncidentItem> = { page_slug: "", title: "", severit
 export function StatusPages({ site }: { site: string }) {
   const { nodes } = useStaticNodes()
   const [tab, setTab] = useState<"pages" | "incidents">("pages")
-  const [pages, setPages] = useState<StatusPageItem[] | null>(null), [incidents, setIncidents] = useState<IncidentItem[] | null>(null)
+  const { rows: pages, refresh: reloadPages } = useCollection(statusPages.list)
+  const { rows: incidents, refresh: reloadIncidents } = useCollection(incidentApi.list)
+  const refresh = () => { void reloadPages(); void reloadIncidents() }
   const [pageDraft, setPageDraft] = useState<Partial<StatusPageItem> | null>(null), [pageToDelete, setPageToDelete] = useState<StatusPageItem | null>(null)
   const [incidentDraft, setIncidentDraft] = useState<Partial<IncidentItem> | null>(null), [incidentToDelete, setIncidentToDelete] = useState<IncidentItem | null>(null)
   const [busy, save] = useDialogSave()
-
-  const refresh = useCallback(() => {
-    statusPages.list().then(setPages)
-      .catch((e: Error) => { toast.error(e.message); setPages((p) => p ?? []) })
-    incidentApi.list().then(setIncidents)
-      .catch((e: Error) => { toast.error(e.message); setIncidents((p) => p ?? []) })
-  }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   const runAction = (fn: () => Promise<void>, okMsg: string) => save(async () => {
     await fn()

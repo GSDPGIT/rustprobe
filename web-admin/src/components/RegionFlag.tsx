@@ -2,27 +2,19 @@ import { memo } from "react"
 import { displayNames } from "@/lib/displayUnits"
 import { Badge } from "@/components/ui/StatusTag"
 
-const FLAG_MODULES = import.meta.glob<string>("../../node_modules/country-flag-icons/3x2/*.svg", {
-  eager: true,
-  import: "default",
-  query: "?url",
-})
+declare const __FLAG_CATALOG__: { path: string; codes: string[] }
+const { path, codes } = __FLAG_CATALOG__
+const flags = new Set(codes)
 
 const region = displayNames("region")
 const normalize = (code: string) => code.trim().toUpperCase()
 const preferred = "CN HK TW MO JP SG KR US DE GB NL FR CA AU RU".split(" ")
-const flags = new Map<string, string>()
-for (const [file, url] of Object.entries(FLAG_MODULES)) {
-  const iso = file.match(/\/([A-Z]{2})\.svg$/i)?.[1]
-  if (iso) flags.set(normalize(iso), url)
-}
-
 export function regionName(code: string): string {
   const iso = normalize(code)
   return /^[A-Z]{2}$/.test(iso) ? region(iso) || iso : iso
 }
 
-const ordered = [...new Set([...preferred.filter(code => flags.has(code)), ...[...flags.keys()].sort()])]
+const ordered = [...new Set([...preferred.filter(code => flags.has(code)), ...codes])]
 let index: { code: string; key: string; label: string }[] | undefined
 
 export function matchIso(needle: string) {
@@ -35,11 +27,11 @@ type FlagProps = { code: string; className?: string }
 type BadgeProps = { code: string; pinned?: boolean; compact?: boolean }
 
 export const CountryFlag = memo(function CountryFlag({ code, className = "h-3 w-4.5" }: FlagProps) {
-  const src = flags.get(normalize(code))
-  if (!src) return null
+  const iso = normalize(code)
+  if (!flags.has(iso)) return null
   return (
     <img
-      src={src}
+      src={`${path}${iso}.svg`}
       alt=""
       aria-hidden
       loading="lazy"

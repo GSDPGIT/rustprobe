@@ -41,9 +41,12 @@ function unwrapList<T>(raw: unknown, ...keys: string[]): T[] {
   return []
 }
 
+export const listReader = <T>(path: string, ...keys: string[]) =>
+  async () => unwrapList<T>(await api<unknown>(path), ...keys)
+
 function crudApi<T, C, U = C>(base: string, ...listKeys: string[]) {
   return {
-    list: async (): Promise<T[]> => unwrapList<T>(await api<unknown>(base), ...listKeys),
+    list: listReader<T>(base, ...listKeys),
     create: (body: C) => api<T>(base, jsonInit("POST", body)),
     update: (id: number, body: U) => api<T | void>(`${base}/${id}`, jsonInit("PUT", body)),
     remove: async (id: number): Promise<void> => {

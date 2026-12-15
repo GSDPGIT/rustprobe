@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
 import { FlexItem, Flow, Badge, Button, Card, Stack } from "@/components/ui"
-import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem } from "@/lib/controlClient"
+import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem, listReader } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
 const SCOPE_OPTS = [["metrics", "Prometheus", "metrics"], ["read", "舰队 OpenAPI", "read"], ["widget", "小组件", "widget"]] as const
+
+const readKeys = listReader<ApiKeyItem>("/api-keys", "keys")
 
 export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey: string; onChangePubkey: (v: string) => void; onSavePubkey: (hex: string) => Promise<boolean> }) {
   const [saving, setSaving] = useState(false)
@@ -41,15 +44,11 @@ export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey
 }
 
 export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKeyIssued?: (key: string) => void }) {
-  const [keys, setKeys] = useState<ApiKeyItem[] | null>(null), [label, setLabel] = useState("")
+  const { rows: keys, refresh } = useCollection(readKeys, true)
+  const [label, setLabel] = useState("")
   const [scopes, setScopes] = useState({ metrics: true, read: true, widget: false }), [busy, setBusy] = useState(false)
   const [issued, setIssued] = useState<{ name: string; key: string; scopes: string } | null>(null)
   const [pendingDelete, setPendingDelete] = useState<ApiKeyItem | null>(null), [revoking, setRevoking] = useState(false)
-
-  const refresh = useCallback(() => {
-    void api<{ keys?: ApiKeyItem[] } | ApiKeyItem[]>("/api-keys").then((r) => setKeys(Array.isArray(r) ? r : (r.keys ?? []))).catch(() => setKeys((p) => p ?? []))
-  }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   async function issueKey(ev: React.FormEvent) {
     ev.preventDefault()

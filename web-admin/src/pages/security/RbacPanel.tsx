@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
 import { AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
@@ -81,9 +82,8 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
 
 export function RbacUsersFold() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
-  const [accounts, setAccounts] = useState<PanelUser[]>([]), [draft, setDraft] = useState<Partial<PanelUser> | null>(null)
-  const refresh = useCallback(() => { listUsers().then(setAccounts).catch(() => {}) }, [])
-  useEffect(() => { refresh() }, [refresh])
+  const { items: accounts, refresh } = useCollection(listUsers, true)
+  const [draft, setDraft] = useState<Partial<PanelUser> | null>(null)
 
   const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PanelUser>(
     deleteUser,

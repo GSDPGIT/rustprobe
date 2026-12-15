@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
@@ -13,24 +14,21 @@ import {
   TableHead,
   TableRow,
 } from "@/components/ui"
-import { api, type AlertLogItem } from "@/lib/controlClient"
+import { api, type AlertLogItem, listReader } from "@/lib/controlClient"
 import { useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 
 const DELIVERED = new Set(["ok", "sent", "success"])
 
+const readLogs = listReader<AlertLogItem>("/notify-logs", "logs")
+
 export function AlertLogsPanel() {
-  const [rows, setRows] = useState<AlertLogItem[] | null>(null), [scope, setScope] = useState<"all" | "failed" | "ok">("all")
+  const { rows, refresh, replace: setRows } = useCollection(readLogs)
+  const [scope, setScope] = useState<"all" | "failed" | "ok">("all")
   const [loading, setLoading] = useState(false)
   const [retryingId, retry] = usePendingAction<number | null>(null)
   const [confirmPurge, setConfirmPurge] = useState(false)
   const [purging, purge] = useDialogSave()
-
-  const refresh = useCallback(() => api<{ logs?: AlertLogItem[] } | AlertLogItem[]>("/notify-logs")
-    .then((res) => setRows(Array.isArray(res) ? res : (res.logs ?? [])))
-    .catch((err: Error) => { toast.error(err.message); setRows((p) => p ?? []) })
-    .finally(() => setLoading(false)), [])
-  useEffect(() => { void refresh() }, [refresh])
 
   const all = rows ?? [], okCount = all.filter((i) => DELIVERED.has(i.status)).length
   const visible = all.filter((i) => scope === "all" || (scope === "ok" ? DELIVERED.has(i.status) : !DELIVERED.has(i.status)))
@@ -52,7 +50,7 @@ export function AlertLogsPanel() {
       <Flow wrap split>
         <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
         <Flow>
-          <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh() }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
+          <Button size="sm" variant="outline" disabled={loading} onClick={() => { setLoading(true); void refresh().finally(() => setLoading(false)) }}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
           <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
         </Flow>
       </Flow>

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
 import { AdvancedFold, Command, ConfirmDialog, copy, Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
@@ -159,12 +160,11 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
 
 export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: Node[]; isAdmin: boolean }) {
   const origin = (site || location.origin).replace(/\/$/, "")
-  const [rows, setRows] = useState<PushCheck[]>([]), [draft, setDraft] = useState<Partial<PushCheck> | null>(null)
+  const { items: rows, refresh } = useCollection(listPushChecks, true)
+  const [draft, setDraft] = useState<Partial<PushCheck> | null>(null)
   const [freshIssued, setFreshIssued] = useState<PushCheck | null>(null), [issuedCache, setIssuedCache] = useState<Record<number, PushCheck>>({})
   const [openSnippetId, setOpenSnippetId] = useState<number | null>(null)
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
-  const refresh = useCallback(() => { listPushChecks().then(setRows).catch(() => {}) }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PushCheck>(
     deletePushCheck,

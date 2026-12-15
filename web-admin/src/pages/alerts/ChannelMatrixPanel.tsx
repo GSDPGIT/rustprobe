@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
@@ -15,7 +16,7 @@ import {
   Stack,
   Switch,
 } from "@/components/ui"
-import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload } from "@/lib/controlClient"
+import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
 import { useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
@@ -126,17 +127,15 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
   )
 }
 
+const readChannels = listReader<NotifyChannel>("/notify-channels", "channels")
+
 export function MultiChannelMatrix() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
-  const [channels, setChannels] = useState<NotifyChannel[] | null>(null), [draft, setDraft] = useState<Partial<NotifyChannel> | null>(null)
+  const { rows: channels, refresh, replace: setChannels } = useCollection(readChannels)
+  const [draft, setDraft] = useState<Partial<NotifyChannel> | null>(null)
   const [toDelete, setToDelete] = useState<NotifyChannel | null>(null)
   const [testingId, runTest] = usePendingAction<number | null>(null)
   const [busyId, mutateChannel] = usePendingAction<number | null>(null)
-
-  const refresh = useCallback(() => {
-    api<{ channels: NotifyChannel[] }>("/notify-channels").then((r) => setChannels(Array.isArray(r.channels) ? r.channels : [])).catch((err: Error) => { toast.error(err.message); setChannels((p) => p ?? []) })
-  }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   const toggleChannel = (ch: NotifyChannel, enabled: boolean) => mutateChannel(ch.id, async () => {
     await api(`/notify-channels/${ch.id}`, { method: "PUT", body: JSON.stringify({ name: ch.name, kind: ch.kind, target: ch.target, groups: ch.groups, events: ch.events, enabled }) })

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
@@ -16,19 +17,18 @@ import {
   Stack,
   Tiles,
 } from "@/components/ui"
-import { api, type PasskeyItem } from "@/lib/controlClient"
+import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
 import { useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
 import { defaultPasskeyName, passkeySupported, registerDevicePasskey } from "@/lib/webauthn"
 
 export interface SessionRecord { id: string; current: boolean; created_at: number }
 
+const readSessions = listReader<SessionRecord>("/sessions", "sessions")
+const readPasskeys = listReader<PasskeyItem>("/auth/passkeys", "passkeys")
+
 export function useSessions() {
-  const [items, setItems] = useState<SessionRecord[] | null>(null)
-  const refresh = useCallback(() => api<SessionRecord[] | { sessions?: SessionRecord[] }>("/sessions")
-    .then((res) => setItems(Array.isArray(res) ? res : Array.isArray(res?.sessions) ? res.sessions : []))
-    .catch((err: Error) => { toast.error(err.message); setItems((prev) => prev ?? []) }), [])
-  useEffect(() => { void refresh() }, [refresh])
+  const { rows: items, refresh } = useCollection(readSessions)
   return { rows: items, load: refresh }
 }
 
@@ -70,10 +70,9 @@ function QrMatrix({ payload }: { payload: string }) {
 }
 
 export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
-  const [keys, setKeys] = useState<PasskeyItem[]>([]), [label, setLabel] = useState(defaultPasskeyName)
+  const { items: keys, refresh } = useCollection(readPasskeys, true)
+  const [label, setLabel] = useState(defaultPasskeyName)
   const [registering, register] = useDialogSave()
-  const refresh = useCallback(() => { api<{ passkeys: PasskeyItem[] }>("/auth/passkeys").then((r) => setKeys(Array.isArray(r.passkeys) ? r.passkeys : [])).catch(() => {}) }, [])
-  useEffect(() => { refresh() }, [refresh])
 
   function bindDevice(e: React.FormEvent) {
     e.preventDefault()
