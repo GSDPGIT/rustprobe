@@ -32,18 +32,12 @@ pub(crate) fn zone_missing_or(fallback: &'static str) -> &'static str {
     }
 }
 
-fn check_numeric_bounds(reset_day: Option<u32>, price: Option<f64>, cap: Option<i64>) -> Option<&'static str> {
-    if reset_day.is_some_and(|d| !(1..=31).contains(&d)) {
-        return Some("流量重置日要在 1 到 31 之间");
-    }
-    if price.is_some_and(|p| !p.is_finite() || p < 0.0) || cap.is_some_and(|v| v < 0) {
-        return Some("价格和流量上限不能是负数");
-    }
-    None
-}
-
-fn check_traffic_base(base: Option<u32>) -> Option<&'static str> {
-    base.filter(|v| !matches!(v, 1000 | 1024)).map(|_| "流量计量只能是 1000 或 1024")
+fn check_limits(day: Option<u32>, price: Option<f64>, cap: Option<i64>, base: Option<u32>) -> Option<&'static str> {
+    let bad_day = day.is_some_and(|d| !(1..=31).contains(&d));
+    let negative = price.is_some_and(|p| !p.is_finite() || p < 0.0) || cap.is_some_and(|limit| limit < 0);
+    bad_day.then_some("流量重置日要在 1 到 31 之间")
+        .or(negative.then_some("价格和流量上限不能是负数"))
+        .or(base.filter(|b| !matches!(b, 1000 | 1024)).map(|_| "流量计量只能是 1000 或 1024"))
 }
 
 fn trim(text: &mut String) {
@@ -163,8 +157,7 @@ pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
     if patch.mute_until.is_some_and(|ts| ts < 0) {
         return Some("维护截止时间不能是负数");
     }
-    check_numeric_bounds(patch.traffic_reset_day, patch.price, patch.traffic_limit)
-        .or_else(|| check_traffic_base(patch.traffic_base))
+    check_limits(patch.traffic_reset_day, patch.price, patch.traffic_limit, patch.traffic_base)
         .or_else(|| clean_billing(patch.currency.as_mut(), patch.billing_cycle.as_mut()))
         .or_else(|| clean_reset_schedule(patch.traffic_reset_time, patch.billing_timezone.as_mut()))
         .or_else(|| clean_manual_pins(patch))
@@ -173,8 +166,7 @@ pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
 
 pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
     let hub = app.db.get("timezone").map(|name| (name, None));
-    let nodes = app.db.nodes().unwrap_or_default().into_iter()
-        .map(|n| (n.billing_timezone, Some(n.name)));
+    let nodes = app.db.billing_zones().unwrap_or_default();
     let mut known = std::collections::HashMap::new();
     hub.into_iter().chain(nodes).filter(|(name, _)| {
         *known.entry(name.clone()).or_insert_with(|| Zone::parse(name).is_none())
@@ -193,8 +185,9 @@ pub async fn create_node(
         return bad("节点数据格式不对");
     };
     if let Some(msg) = clean_name(&mut node.name)
-        .or_else(|| check_numeric_bounds(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
-        .or_else(|| check_traffic_base(Some(node.traffic_base)))
+        .or_else(|| check_limits(
+            Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit), Some(node.traffic_base),
+        ))
         .or_else(|| clean_group(&mut node.group))
         .or_else(|| clean_billing(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         .or_else(|| clean_reset_schedule(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
@@ -345,10 +338,10 @@ fn operator_mute(
     }
 }
 
-fn normalize_selection(ids: &mut Vec<i64>) -> bool {
+fn selection(mut ids: Vec<i64>) -> Option<Vec<i64>> {
     ids.sort_unstable();
     ids.dedup();
-    !ids.is_empty()
+    (!ids.is_empty()).then_some(ids)
 }
 
 enum PatchReply {
@@ -413,18 +406,11 @@ pub async fn update_nodes(
     Admin(app): Admin,
     body: super::BodyResult<NodeBatch>,
 ) -> Response {
-    let Ok(Json(NodeBatch { mut ids, patch })) = body else {
-        return bad("批量修改只支持分组和通知");
-    };
-    if !normalize_selection(&mut ids) {
-        return bad("没有选中节点");
-    }
-    let changes = NodePatch {
-        group: patch.group,
-        notify: patch.notify,
-        ..Default::default()
-    };
-    save_patch(&app, &ids, changes, PatchReply::Updated)
+    let Ok(Json(batch)) = body else { return bad("批量修改只支持分组和通知") };
+    let Some(ids) = selection(batch.ids) else { return bad("没有选中节点") };
+    let BatchPatch { group, notify } = batch.patch;
+    let patch = NodePatch { group, notify, ..Default::default() };
+    save_patch(&app, &ids, patch, PatchReply::Updated)
 }
 
 // Each action lists exactly the columns it may update. Keep the wire types
@@ -566,31 +552,28 @@ pub async fn batch_nodes_as(
     State(app): State<Shared>,
     body: super::BodyResult<BatchActionRequest>,
 ) -> Response {
-    let Ok(Json(mut req)) = body else {
+    let Ok(Json(BatchActionRequest { ids, action, f: fields })) = body else {
         return bad("批量操作请求格式不对");
     };
-    if !normalize_selection(&mut req.ids) {
-        return bad("没有选中节点");
-    }
+    let Some(ids) = selection(ids) else { return bad("没有选中节点") };
     if actor.0.role != "admin" {
-        if req.action != "set_mute" {
+        if action != "set_mute" {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态");
         }
-        return operator_mute(&app, &actor, &req.ids, req.f.mute_until, PatchReply::Affected);
+        return operator_mute(&app, &actor, &ids, fields.mute_until, PatchReply::Affected);
     }
 
-    match req.action.as_str() {
-        "delete" => batch_delete_nodes(app, req.ids).await,
+    match action.as_str() {
+        "delete" => batch_delete_nodes(app, ids).await,
         "bind_ping_tasks" | "unbind_ping_tasks" => {
-            let bind = req.action == "bind_ping_tasks";
-            if req.ids.len() > 256 {
+            let bind = action == "bind_ping_tasks";
+            if ids.len() > 256 {
                 return bad("单次批量绑定最多选择 256 台节点");
             }
-            let mut task_ids = req.f.task_ids;
-            if !normalize_selection(&mut task_ids) || task_ids.len() > 256 {
+            let Some(task_ids) = selection(fields.task_ids).filter(|tasks| tasks.len() <= 256) else {
                 return bad("请选择 1 到 256 个探测任务");
-            }
-            let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&req.ids, &task_ids, bind)).await;
+            };
+            let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await;
             match changes {
                 Ok(affected) => {
                     agent_ws::push_ping_tasks(&app, None);
@@ -599,9 +582,9 @@ pub async fn batch_nodes_as(
                 Err(err) => fail(err),
             }
         }
-        "reprobe" => batch_reprobe_nodes(app, req.ids).await,
-        _ => match req.f.patch(&req.action) {
-            Ok(patch) => save_patch(&app, &req.ids, patch, PatchReply::Affected),
+        "reprobe" => batch_reprobe_nodes(app, ids).await,
+        _ => match fields.patch(&action) {
+            Ok(patch) => save_patch(&app, &ids, patch, PatchReply::Affected),
             Err(message) => bad(message),
         },
     }

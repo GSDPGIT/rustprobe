@@ -215,18 +215,54 @@ fn restrict_db_files(path: &str) {
     }
 }
 
+const BUSY_LIMIT: Duration = Duration::from_secs(5);
+
 pub(crate) fn open_read_only(file: &str) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch(
-        "PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 67108864;
-         PRAGMA cache_size = -4096;",
-    )?;
-    Ok(conn)
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let reader = Connection::open_with_flags(file, flags)?;
+    reader.busy_timeout(BUSY_LIMIT)?;
+    reader.execute_batch("PRAGMA temp_store = MEMORY;
+                          PRAGMA mmap_size = 67108864;
+                          PRAGMA cache_size = -4096;")?;
+    Ok(reader)
+}
+
+// A memory database has just the writer. For files the reader handles and
+// WAL always travel together, including the independent login connection.
+struct ReadPool {
+    slots: Box<[Mutex<Connection>]>,
+    login: Mutex<Connection>,
+    cursor: AtomicUsize,
+    wal: String,
+}
+
+impl ReadPool {
+    fn open(writer: &Connection) -> Result<Option<Self>> {
+        let file = main_file(writer);
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let connect = || open_read_only(&file).map(Mutex::new);
+        let slots = (0..READER_POOL_SIZE).map(|_| connect()).collect::<Result<_>>()?;
+        Ok(Some(Self {
+            slots,
+            login: connect()?,
+            cursor: AtomicUsize::default(),
+            wal: format!("{file}-wal"),
+        }))
+    }
+
+    fn database(&self) -> &str {
+        self.wal.strip_suffix("-wal").expect("WAL path")
+    }
+
+    fn checkout(&self) -> MutexGuard<'_, Connection> {
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let (before, after) = self.slots.split_at(start);
+        after.iter().chain(before)
+            .find_map(|slot| slot.try_lock().ok())
+            .unwrap_or_else(|| lock(&after[0]))
+    }
 }
 
 pub(crate) fn main_file(conn: &Connection) -> String {
@@ -299,13 +335,9 @@ pub(crate) struct PasswordChange<'a> {
 
 /// Main database handle.
 ///
-/// Field declaration order is significant: `readers` and `auth_reader` MUST precede `conn`
-/// so all read-only handles drop before the writer closes and folds the WAL cleanly.
+/// Drop all readers before closing the writer and folding its WAL.
 pub struct Db {
-    readers: Vec<Mutex<Connection>>,
-    auth_reader: Option<Mutex<Connection>>,
-    next_reader: AtomicUsize,
-    wal_path: String,
+    pool: Option<ReadPool>,
     conn: Mutex<Connection>,
     keyring: Keyring,
     settings: RwLock<HashMap<String, String>>,
@@ -384,19 +416,17 @@ impl Db {
             schema::put_setting(&conn, &format!("{table}_id_issued"), &mark.to_string())?;
         }
 
-        let file = main_file(&conn);
-        let (readers, wal_path, auth_reader) = if file.is_empty() {
-            (Vec::new(), String::new(), None)
-        } else {
-            let pool = (0..READER_POOL_SIZE).map(|_| open_read_only(&file).map(Mutex::new)).collect::<Result<Vec<_>>>()?;
-            (pool, format!("{file}-wal"), Some(Mutex::new(open_read_only(&file)?)))
-        };
-        let caches = load_caches(&conn, &keyring)?;
+        let pool = ReadPool::open(&conn)?;
+        let CachedState { settings, has_passkeys } = load_caches(&conn, &keyring)?;
         Ok(Self {
-            readers, auth_reader, next_reader: AtomicUsize::new(0), wal_path,
-            conn: Mutex::new(conn), keyring, settings: RwLock::new(caches.settings),
-            has_passkeys: AtomicBool::new(caches.has_passkeys), lost: AtomicBool::new(false),
-            rollback_gen: AtomicU64::new(0), failing: Recurring::new("committing the reports' writes"),
+            pool,
+            conn: conn.into(),
+            keyring,
+            settings: settings.into(),
+            has_passkeys: has_passkeys.into(),
+            lost: AtomicBool::default(),
+            rollback_gen: AtomicU64::default(),
+            failing: Recurring::new("committing the reports' writes"),
         })
     }
 
@@ -410,10 +440,7 @@ impl Db {
     /// SQLite has accepted the same transaction that allocated the ID.
     fn commit_issued(&self, tx: rusqlite::Transaction<'_>, table: &str, id: i64) -> Result<i64> {
         tx.commit()?;
-        self.settings
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(format!("{table}_id_issued"), id.to_string());
+        self.settings_mut().insert(format!("{table}_id_issued"), id.to_string());
         Ok(id)
     }
 
@@ -481,10 +508,7 @@ impl Db {
     }
 
     pub(crate) fn auth_reader(&self) -> MutexGuard<'_, Connection> {
-        match &self.auth_reader {
-            Some(reader) => lock(reader),
-            None => self.conn(),
-        }
+        self.pool.as_ref().map_or_else(|| self.conn(), |pool| lock(&pool.login))
     }
 
     pub(crate) fn batched(&self) -> Result<Batch<'_>> {
@@ -511,18 +535,14 @@ impl Db {
     }
 
     fn try_commit(&self, conn: &Connection) -> Result<()> {
-        match conn.execute_batch("COMMIT") {
-            Ok(()) => {
-                self.failing.succeeded();
-                Ok(())
-            }
-            Err(err) => {
-                self.failing.failed(err.sqlite_error_code(), &err);
-                let _ = conn.execute_batch("ROLLBACK");
-                self.note_rollback();
-                Err(err.into())
-            }
+        if let Err(error) = conn.execute_batch("COMMIT") {
+            self.failing.failed(error.sqlite_error_code(), &error);
+            let _ = conn.execute_batch("ROLLBACK");
+            self.note_rollback();
+            return Err(error.into());
         }
+        self.failing.succeeded();
+        Ok(())
     }
 
     pub fn batch_lost(&self) -> bool {
@@ -534,45 +554,45 @@ impl Db {
     }
 
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
-        let count = self.readers.len();
-        if count == 0 {
-            return self.conn();
-        }
-        if let Ok(pending) = self.conn.try_lock() {
-            self.settle(&pending);
-        }
-        const CHECKPOINT_AT: i64 = 4 << 20;
-        if !self.wal_path.is_empty() && file_bytes(&self.wal_path) > CHECKPOINT_AT {
-            if let Some(first) = self.checkpoint_readers() {
+        let Some(pool) = &self.pool else { return self.conn() };
+        self.flush_if_idle();
+        if file_bytes(&pool.wal) > 4 << 20 {
+            if let Some(first) = self.checkpoint_readers(pool) {
                 return first;
             }
         }
-        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % count;
-        let (before, after) = self.readers.split_at(start);
-        after.iter().chain(before)
-            .find_map(|slot| slot.try_lock().ok())
-            .unwrap_or_else(|| lock(&after[0]))
+        pool.checkout()
     }
 
-    fn checkpoint_readers(&self) -> Option<MutexGuard<'_, Connection>> {
+    fn flush_if_idle(&self) {
+        if let Ok(writer) = self.conn.try_lock() {
+            self.settle(&writer);
+        }
+    }
+
+    fn checkpoint_readers<'a>(&self, pool: &'a ReadPool) -> Option<MutexGuard<'a, Connection>> {
         // Never wait for a reader while holding the writer. Use the first
         // reader for the caller and only park the others during the checkpoint.
         drop(self.conn.try_lock().ok()?);
-        let (head, rest) = self.readers.split_first()?;
+        let (head, rest) = pool.slots.split_first()?;
         let first = lock(head);
         let _parked: Vec<_> = rest.iter().map(lock).collect();
         if let Ok(writer) = self.conn.try_lock() {
             self.settle(&writer);
             let _ = writer.busy_timeout(Duration::ZERO);
             let _ = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-            let _ = writer.busy_timeout(Duration::from_secs(5));
+            let _ = writer.busy_timeout(BUSY_LIMIT);
         }
         Some(first)
     }
 
+    fn settings_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, String>> {
+        self.settings.write().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub(crate) fn reload_caches(&self, conn: &Connection) -> Result<()> {
         let caches = load_caches(conn, &self.keyring)?;
-        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = caches.settings;
+        *self.settings_mut() = caches.settings;
         self.has_passkeys.store(caches.has_passkeys, Ordering::Relaxed);
         Ok(())
     }
@@ -603,16 +623,16 @@ impl Db {
         project(&settings)
     }
 
+    pub(crate) fn enabled_by_default(&self, key: &str) -> bool {
+        self.read_settings(|settings| !matches!(settings.get(key), Some(value) if value == "off"))
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         self.read_settings(|values| values.get(key).cloned())
     }
 
     pub fn hub_zone(&self) -> Zone {
         Zone::hub(self.get("timezone").as_deref())
-    }
-
-    pub fn lookup(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.get(key))
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
@@ -631,7 +651,7 @@ impl Db {
         let mut updates = Vec::new();
         let value = save(&tx, &mut updates)?;
         tx.commit()?;
-        self.settings.write().unwrap_or_else(|e| e.into_inner()).extend(updates);
+        self.settings_mut().extend(updates);
         Ok(value)
     }
 
@@ -751,8 +771,8 @@ impl Db {
 
     #[cfg(test)]
     pub fn execute_for_test(&self, sql: &str) {
-        let conn = self.conn();
-        conn.execute_batch(sql).unwrap();
-        let _ = self.reload_caches(&conn);
+        let writer = self.conn();
+        writer.execute_batch(sql).expect("execute fixture SQL");
+        let _ = self.reload_caches(&writer);
     }
 }

@@ -16,7 +16,7 @@ use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
         gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
-        with_visible_nodes, write_snapshot, FleetRows, NodeView, SNAPSHOT_GEN, SNAPSHOT_TTL_MS,
+        with_visible_nodes, write_snapshot, FleetRows, NodeView, SNAPSHOT_TTL_MS,
     },
 };
 use crate::agent_ws;
@@ -452,21 +452,20 @@ impl DeltaSlot<'_> {
         match self {
             Self::Global(full) => fresh(&read_snapshot(app)[usize::from(*full)]),
             Self::Scoped { key, .. } => {
-                let by_scope = app.scoped_frames.read().unwrap_or_else(|e| e.into_inner());
+                let by_scope = app.views.scoped.read().unwrap_or_else(|e| e.into_inner());
                 by_scope.get(key).and_then(fresh)
             }
         }
     }
 
-    fn build_lock(&self) -> &'static Mutex<()> {
-        static GLOBAL: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
-        static SHARDS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+    fn build_lock<'a>(&self, app: &'a App) -> &'a Mutex<()> {
         match self {
-            Self::Global(full) => &GLOBAL[usize::from(*full)],
+            Self::Global(full) => &app.views.delta_builders[usize::from(*full)],
             Self::Scoped { key, .. } => {
+                let shards = &app.views.scoped_builders;
                 let mut hash = Fnv64::default();
                 let _ = hash.write_all(key.as_bytes());
-                &SHARDS[hash.0 as usize % SHARDS.len()]
+                &shards[hash.0 as usize % shards.len()]
             }
         }
     }
@@ -488,7 +487,7 @@ impl DeltaSlot<'_> {
 
     // Check the generation under the same write lock used to publish.
     fn publish(&self, app: &App, generation: u64, snapshot: &Arc<DeltaSnapshot>) -> bool {
-        let current = || SNAPSHOT_GEN.load(Ordering::Acquire) == generation;
+        let current = || app.views.generation() == generation;
         let valid = !snapshot.snapshot_json.is_empty();
         match self {
             Self::Global(full) => {
@@ -501,21 +500,17 @@ impl DeltaSlot<'_> {
                 }
             }
             Self::Scoped { key, .. } => {
-                let mut cache = app.scoped_frames.write().unwrap_or_else(|e| e.into_inner());
+                let mut cache = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
                 if !current() {
                     return false;
                 }
-                if !valid {
-                    return true;
-                }
-                if cache.len() >= 64 && !cache.contains_key(key) {
+                if valid {
                     let at = snapshot.at_ms;
-                    cache.retain(|_, f| f.fresh(at) || f.delta.as_ref().is_some_and(|d| d.fresh(at)));
-                    if cache.len() >= 64 {
-                        cache.clear();
-                    }
+                    let slot = super::Frame::scoped_slot(&mut cache, key.clone(), |f| {
+                        f.fresh(at) || f.delta.as_ref().is_some_and(|d| d.fresh(at))
+                    });
+                    slot.delta = Some(snapshot.clone());
                 }
-                cache.entry(key.clone()).or_default().delta = Some(snapshot.clone());
             }
         }
         true
@@ -525,9 +520,9 @@ impl DeltaSlot<'_> {
         if let Some(hit) = self.cached(app, Utc::now().timestamp_millis()) {
             return hit;
         }
-        let _guard = crate::db::lock(self.build_lock());
+        let _guard = crate::db::lock(self.build_lock(app));
         let build = || {
-            let generation = SNAPSHOT_GEN.load(Ordering::Acquire);
+            let generation = app.views.generation();
             let at = Utc::now().timestamp_millis();
             if let Some(hit) = self.cached(app, at) {
                 return (true, hit);

@@ -396,7 +396,7 @@ impl Db {
         let value = timestamp.to_string();
         put_setting(&tx, ROLLED, &value)?;
         tx.commit()?;
-        let mut cache = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.settings_mut();
         cache.insert(ROLLED.to_owned(), value);
         Ok(())
     }

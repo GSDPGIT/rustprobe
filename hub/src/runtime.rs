@@ -29,7 +29,21 @@ const TARGET_NOFILE: u64 = 65_536;
 const TCP_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
-const CYCLE_LABELS: [(&str, u32); 6] = [
+pub(crate) fn public_client() -> reqwest::Client {
+    crate::egress::https_builder(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let history = attempt.previous();
+            let destination = attempt.url();
+            match relay::allow_redirect(history.last().unwrap_or(destination), destination, history.len()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
+            }
+        }))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+const CYCLES: [(&str, u32); 6] = [
     ("monthly", 1),
     ("quarterly", 3),
     ("semiannual", 6),
@@ -37,24 +51,15 @@ const CYCLE_LABELS: [(&str, u32); 6] = [
     ("biennial", 24),
     ("triennial", 36),
 ];
-const MAX_CYCLE_MONTHS: u32 = 1_200;
 
 pub fn cycle_months(label: &str) -> Option<u32> {
-    if let Some(&(_, months)) = CYCLE_LABELS.iter().find(|(k, _)| *k == label) {
-        return Some(months);
-    }
-    label
-        .strip_suffix('m')?
-        .parse::<u32>()
-        .ok()
-        .filter(|m| (1..=MAX_CYCLE_MONTHS).contains(m))
+    CYCLES.into_iter().find_map(|(name, n)| (label == name).then_some(n))
+        .or_else(|| label.strip_suffix('m')?.parse().ok().filter(|n| (1..=1_200).contains(n)))
 }
 
 pub fn cycle_name(months: u32) -> String {
-    CYCLE_LABELS
-        .iter()
-        .find(|(_, m)| *m == months)
-        .map_or_else(|| format!("{months}m"), |(k, _)| (*k).to_owned())
+    CYCLES.into_iter().find_map(|(name, n)| (months == n).then(|| name.to_owned()))
+        .unwrap_or_else(|| format!("{months}m"))
 }
 
 fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDate> {
@@ -70,7 +75,7 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let hub_zone = app.db.hub_zone();
     let now = Utc::now();
     let connected: HashSet<_> = app.agents().keys().copied().collect();
-    let nodes = app.db.nodes()?;
+    let nodes = app.db.watch_nodes()?;
     let mut updates = Vec::new();
     for node in nodes.iter().filter(|node| connected.contains(&node.id)) {
         let Some((exp, today)) = node.expiry_dates(now, &hub_zone) else { continue };
@@ -93,8 +98,10 @@ pub(crate) async fn commit_batches(app: Shared) {
     let mut ticker = tokio::time::interval(db::BATCH);
     loop {
         ticker.tick().await;
-        let hub = app.clone();
-        let _ = tokio::task::spawn_blocking(move || hub.db.commit_batch()).await;
+        let _ = app.db_task(|db| {
+            db.commit_batch();
+            Ok(())
+        }).await;
     }
 }
 
@@ -106,7 +113,7 @@ fn maintain_history(db: &Db) -> Result<usize> {
         Ok(_) => {}
         Err(err) => warn!("folding history failed: {err:#}"),
     }
-    if db.get("tsdb_compact").as_deref() != Some("off") {
+    if db.enabled_by_default("tsdb_compact") {
         if let Err(err) = db.compact_chunks(now, 7_200) {
             warn!("compacting gorilla metric chunks failed: {err:#}");
         }
@@ -133,9 +140,7 @@ pub(crate) async fn housekeeping(app: Shared) {
 
         let hour = Utc::now().timestamp().div_euclid(3_600);
         if last_folded_hour.replace(hour) != Some(hour) {
-            let owner = app.clone();
-            let work = tokio::task::spawn_blocking(move || maintain_history(&owner.db)).await;
-            if let Err(err) = work.map_err(anyhow::Error::from).and_then(|result| result) {
+            if let Err(err) = app.db_task(maintain_history).await {
                 warn!("maintaining history failed: {err:#}");
             }
             netdiag::sweep_rbl(&app).await;
@@ -144,15 +149,15 @@ pub(crate) async fn housekeeping(app: Shared) {
     }
 }
 
+pub(crate) fn directives(headers: &HeaderMap, key: header::HeaderName) -> impl Iterator<Item = &str> {
+    headers.get_all(key).iter().filter_map(|s| s.to_str().ok()).flat_map(|s| s.split(','))
+}
+
 pub(crate) fn compressible() -> impl Predicate {
     DefaultPredicate::new()
         .and(NotForContentType::const_new("application/octet-stream"))
         .and(|status: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
-            let block_transform = headers
-                .get_all(header::CACHE_CONTROL)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','))
+            let block_transform = directives(headers, header::CACHE_CONTROL)
                 .any(|dir| dir.trim().eq_ignore_ascii_case("no-transform"));
             status != StatusCode::SWITCHING_PROTOCOLS && !block_transform
         })
@@ -425,15 +430,41 @@ pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
 }
 
 pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
-    if !site.is_empty() {
-        return site.to_owned();
+    match (site, listen.ip().is_unspecified()) {
+        ("", true) => {
+            let ip = detect_outbound_ip().unwrap_or_else(|| listen.ip());
+            format!("http://{}", SocketAddr::new(ip, listen.port()))
+        }
+        ("", false) => format!("http://{listen}"),
+        _ => site.to_owned(),
     }
-    let ip = if listen.ip().is_unspecified() {
-        detect_outbound_ip().unwrap_or_else(|| listen.ip())
+}
+
+pub(crate) fn warn_exposure(listen: SocketAddr, advertised: &str) {
+    let plain_http = is_plain_http_exposed(advertised);
+    if !plain_http && listen.ip().is_loopback() {
+        return;
+    }
+    let port = listen.port();
+    let bind_hint = if running_in_container() {
+        format!(
+            "publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when \
+             the proxy shares the container's network; under host networking, --listen 127.0.0.1:{port} instead"
+        )
     } else {
-        listen.ip()
+        format!("--listen 127.0.0.1:{port}")
     };
-    format!("http://{}", SocketAddr::new(ip, listen.port()))
+    if plain_http {
+        warn!(
+            "this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. \
+             Put it behind a TLS reverse proxy and close this port: {bind_hint}"
+        );
+    } else {
+        warn!(
+            "listening on {} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}",
+            listen
+        );
+    }
 }
 
 fn authority_is_loopback(authority: &str) -> bool {
@@ -467,7 +498,7 @@ pub(crate) fn rotate_emergency_password(db: &Db) -> Result<String> {
 }
 
 pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
-    if app.db.get("admin_password_hash").is_some() {
+    if app.db.read_settings(|s| s.contains_key("admin_password_hash")) {
         return Ok(());
     }
     let secret = rotate_emergency_password(&app.db)?;
@@ -482,7 +513,6 @@ pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use axum::http::Uri;
@@ -495,12 +525,15 @@ mod tests {
     use crate::TempDir;
 
     fn mk_app(site: &str) -> App {
-        App::new_for_site(
-            Db::memory(),
-            site.to_owned(),
-            PathBuf::from("themes"),
-            tokio::sync::mpsc::channel(1).0,
-        )
+        let mut app = App::for_test(Db::memory());
+        app.site = site.to_owned();
+        app
+    }
+
+    fn json_request(method: &str, uri: &str, site: &str) -> axum::http::request::Builder {
+        axum::http::Request::builder().method(method).uri(uri)
+            .header("sec-fetch-site", site)
+            .header(header::CONTENT_TYPE, "application/json")
     }
 
     #[tokio::test(start_paused = true)]
@@ -509,12 +542,8 @@ mod tests {
         let path = dir.0.join("hub.db").to_string_lossy().into_owned();
         let app = Arc::new(App::for_test(Db::open(&path).unwrap()));
         let nid = app.db.seed_node("n1", false, "tok");
-        let count_rows = || {
-            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap()
-                .query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0))
-                .unwrap()
-        };
+        let observer = db::open_read_only(&path).unwrap();
+        let count_rows = || observer.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
         tokio::spawn(commit_batches(app.clone()));
         tokio::time::sleep(db::BATCH / 2).await;
         let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
@@ -533,12 +562,8 @@ mod tests {
         app.db.create_user_session(&staff, i64::MAX, 3, "test", "operator", "").unwrap();
         app.db.create_session(&manager, i64::MAX).unwrap();
         let request = |method: &str, path: &str, session: &str, body: &'static str| {
-            let req = axum::http::Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::CONTENT_TYPE, "application/json")
+            let req = json_request(method, path, "same-origin")
                 .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
-                .header("sec-fetch-site", "same-origin")
                 .body(axum::body::Body::from(body))
                 .unwrap();
             routes.clone().oneshot(req)
@@ -578,12 +603,8 @@ mod tests {
     async fn router_applies_body_limits_csrf_and_compression_correctly() {
         let routes = router(Arc::new(App::for_test(Db::memory())));
         let make_req = |method: &str, uri: &str, len: usize, site: &str| {
-            axum::http::Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
+            json_request(method, uri, site)
                 .header(header::CONTENT_LENGTH, len)
-                .header("sec-fetch-site", site)
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
                 .body(axum::body::Body::from(vec![b' '; len]))
                 .unwrap()
@@ -668,13 +689,15 @@ mod tests {
         assert!(!is_plain_http_exposed("https://hub.example.com"));
 
         let app = mk_app("");
-        init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
-        let hash = app.db.get("admin_password_hash").unwrap();
-        assert!(hash.starts_with("$argon2"));
-        init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
-        assert_eq!(app.db.get("admin_password_hash").unwrap(), hash);
+        let initialize = || init_first_run_password(&app, "http://127.0.0.1:28080").unwrap();
+        let stored = || app.db.get("admin_password_hash").expect("initialized password");
+        initialize();
+        let original = stored();
+        assert!(original.starts_with("$argon2"));
+        initialize();
+        assert_eq!(stored(), original);
         rotate_emergency_password(&app.db).unwrap();
-        assert_ne!(app.db.get("admin_password_hash").unwrap(), hash);
+        assert_ne!(stored(), original);
     }
 
     #[tokio::test]

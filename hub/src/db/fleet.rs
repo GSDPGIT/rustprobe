@@ -320,6 +320,11 @@ impl Db {
         self.inventory(Node::ORDERED, [])
     }
 
+    pub(crate) fn billing_zones(&self) -> Result<Vec<(String, Option<String>)>> {
+        let sql = "SELECT billing_timezone, name FROM node ORDER BY sort, id";
+        read_rows(&self.conn(), sql, [], |row| Ok((row.get(0)?, Some(row.get(1)?))))
+    }
+
     // Alerts include private nodes but do not use credentials or addresses.
     pub(crate) fn watch_nodes(&self) -> Result<Vec<Node>> {
         self.inventory(Node::WATCH, [])

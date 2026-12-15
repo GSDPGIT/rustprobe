@@ -53,8 +53,8 @@ pub struct Releases { pub read_at: i64, pub hub: String, pub agent: String }
 pub struct App {
     pub db: Db, pub ddns_peers: Mutex<HashMap<i64, ddns::ObservedPeer>>,
     pub agents: RwLock<HashMap<i64, Agent>>, pub readings: Mutex<HashMap<i64, agent_ws::Reading>>,
-    pub snapshot: RwLock<[api::Frame; 2]>, pub scoped_frames: RwLock<HashMap<String, api::Frame>>,
-    pub sla_cache: api::SlaCache, pub live_tick: tokio::sync::watch::Sender<u64>,
+    pub views: api::ViewCache,
+    pub live_tick: tokio::sync::watch::Sender<u64>,
     pub live_running: AtomicBool, pub throttle: auth::Throttle, pub challenges: auth::Challenges,
     pub totp_step_lock: Mutex<()>,
     pub ops_waiters: Mutex<HashMap<(i64, u64, String), tokio::sync::oneshot::Sender<agent_ws::OpsReply>>>,
@@ -86,29 +86,15 @@ impl App {
     }
 
     pub(crate) fn new_for_site(db: Db, site: String, themes: PathBuf, notes: tokio::sync::mpsc::Sender<notify::Note>) -> Self {
-        let (live_tick, _) = tokio::sync::watch::channel(0_u64);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .https_only(true)
-            .dns_resolver(Arc::new(egress::PublicDns))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let prev = attempt.previous().last().unwrap_or_else(|| attempt.url());
-                match relay::allow_redirect(prev, attempt.url(), attempt.previous().len()) {
-                    Ok(()) => attempt.follow(),
-                    Err(reason) => attempt.error(reason),
-                }
-            }))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
+        let (live_tick, _) = tokio::sync::watch::channel(0);
         Self {
             db, ddns_peers: Mutex::default(), agents: RwLock::default(), readings: Mutex::default(),
-            snapshot: RwLock::default(), scoped_frames: RwLock::default(), sla_cache: api::SlaCache::default(),
+            views: api::ViewCache::default(),
             live_tick, live_running: AtomicBool::new(false), throttle: auth::Throttle::default(),
             challenges: auth::Challenges::default(), totp_step_lock: Mutex::default(),
             ops_waiters: Mutex::default(), path_probes: Arc::default(),
             registrations: auth::Throttle::default(), proxy_ip_secret: auth::proxy_ip_secret_from_env(),
-            http, site, themes, notes, releases: Mutex::default(), fx_rates: Mutex::default(),
+            http: runtime::public_client(), site, themes, notes, releases: Mutex::default(), fx_rates: Mutex::default(),
             fx_fetch_lock: tokio::sync::Mutex::new(()),
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
@@ -128,7 +114,7 @@ impl App {
     }
 
     pub fn public_page(&self) -> bool {
-        self.db.get("public_page").as_deref() != Some("off")
+        self.db.enabled_by_default("public_page")
     }
 
     pub fn bust_snapshot(&self) {
@@ -274,40 +260,21 @@ async fn boot(opts: CliOpts) -> Result<()> {
     let (notes_tx, notes_rx) = tokio::sync::mpsc::channel(notify::QUEUE);
     let app = Arc::new(App::new_for_site(
         Db::open(&opts.database)?,
-        opts.site.clone(),
+        opts.site,
         opts.themes,
         notes_tx,
     ));
-    let advertised = runtime::advertised_url(&opts.site, opts.listen);
+    let advertised = runtime::advertised_url(&app.site, opts.listen);
     runtime::init_first_run_password(&app, &advertised)?;
     if let Err(err) = app.db.record_hub_restart(Utc::now().timestamp()) {
         warn!("recording hub restart window failed: {err:#}");
     }
 
-    let port = opts.listen.port();
-    let bind_hint = if runtime::running_in_container() {
-        format!(
-            "publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when \
-             the proxy shares the container's network; under host networking, --listen 127.0.0.1:{port} instead"
-        )
-    } else {
-        format!("--listen 127.0.0.1:{port}")
-    };
-    if runtime::is_plain_http_exposed(&advertised) {
-        warn!(
-            "this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. \
-             Put it behind a TLS reverse proxy and close this port: {bind_hint}"
-        );
-    } else if !opts.listen.ip().is_loopback() {
-        warn!(
-            "listening on {} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}",
-            opts.listen
-        );
-    }
-    if !opts.site.is_empty() && api::https_domain(&opts.site).is_none() {
+    runtime::warn_exposure(opts.listen, &advertised);
+    if !app.site.is_empty() && api::https_domain(&app.site).is_none() {
         warn!(
             "--site {} is not an https domain entry, so adding and installing nodes will be refused",
-            opts.site
+            app.site
         );
     }
 
@@ -346,20 +313,7 @@ async fn boot(opts: CliOpts) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) struct TempDir(pub PathBuf);
-
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
 #[cfg(test)]
-impl TempDir {
-    pub fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rustprobe-{prefix}-{:016x}", rand::random::<u64>()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(crate) use scratch::TempDir;

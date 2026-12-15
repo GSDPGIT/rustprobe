@@ -262,11 +262,7 @@ pub async fn plain_errors(response: Response) -> Response {
 }
 
 pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
-    headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .filter_map(|val| val.to_str().ok())
-        .flat_map(|line| line.split(','))
+    crate::runtime::directives(headers, header::ACCEPT_ENCODING)
         .any(|token| {
             let mut segs = token.split(';').map(str::trim);
             let name = segs.next().unwrap_or_default();

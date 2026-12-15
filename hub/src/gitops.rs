@@ -663,7 +663,7 @@ pub fn build_export_config(app: &Shared) -> Result<GitOpsConfig> {
     let active_theme = active_theme_name(&app.db);
     let theme_config = app
         .db
-        .lookup(&format!("theme_config:{active_theme}"))?
+        .get(&format!("theme_config:{active_theme}"))
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
         .and_then(|map| sanitize_theme_config(&map, false).ok())
         .filter(|clean| !clean.is_empty());
@@ -1111,7 +1111,7 @@ mod tests {
         let res = apply_gitops_config(&app, valid_cfg)?;
         assert_eq!(res.get("theme_config"), Some(&Value::Number(1.into())));
         let stored: Map<String, Value> =
-            serde_json::from_str(&app.db.lookup("theme_config:default")?.expect("saved theme settings"))?;
+            serde_json::from_str(&app.db.get("theme_config:default").expect("saved theme settings"))?;
         assert_eq!(stored.get("layout"), Some(&Value::String("s309".into())));
         assert!(stored.get("secret_token").is_none());
         Ok(())

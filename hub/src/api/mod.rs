@@ -53,7 +53,7 @@ pub use themes::{
 };
 pub use uploads::{db_backup, db_restore, db_stats, db_vacuum, MAX_CHUNK, MAX_RESTORE};
 pub(crate) use views::{gzip_bytes, invalidate_snapshot, report_contract};
-pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, SlaCache};
+pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, ViewCache};
 pub use crate::{App, Shared};
 
 #[cfg(test)]

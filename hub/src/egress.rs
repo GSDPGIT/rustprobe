@@ -47,16 +47,17 @@ pub(crate) fn public_https_url(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
+pub(crate) fn https_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    Client::builder().timeout(timeout).https_only(true).dns_resolver(Arc::new(PublicDns))
+}
+
 fn client(cell: &'static OnceLock<Result<Client, reqwest::Error>>, timeout: Duration) -> anyhow::Result<&'static Client> {
     cell
         .get_or_init(|| {
-            Client::builder()
+            https_builder(timeout)
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(timeout)
-                .https_only(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(Arc::new(PublicDns))
                 .build()
         })
         .as_ref()

@@ -22,12 +22,24 @@ use crate::db::{self, Node, SessionMeta, Traffic};
 use crate::calendar_zone::Zone;
 
 pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
-pub(crate) static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
-
+// Cache entries and the generation used to publish them belong to one
+// running Hub. An invalidation never forces a rebuild in another instance.
 #[derive(Default)]
-pub struct SlaCache {
+pub struct ViewCache {
+    generation: AtomicU64,
+    frames: RwLock<[Frame; 2]>,
+    pub(super) scoped: RwLock<HashMap<String, Frame>>,
+    builders: [Mutex<()>; 2],
+    pub(super) delta_builders: [Mutex<()>; 2],
+    pub(super) scoped_builders: [Mutex<()>; 16],
     availability: Summary<db::NodeSla>,
     diagnostics: Summary<db::ProbeDiagSummary>,
+}
+
+impl ViewCache {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +63,21 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn scoped_slot(
+        map: &mut HashMap<String, Frame>,
+        key: String,
+        keep: impl Fn(&Frame) -> bool,
+    ) -> &mut Frame {
+        const CAPACITY: usize = 64;
+        if map.len() >= CAPACITY && !map.contains_key(&key) {
+            map.retain(|_, entry| keep(entry));
+            if map.len() >= CAPACITY {
+                map.clear();
+            }
+        }
+        map.entry(key).or_default()
+    }
+
     pub(super) fn fresh(&self, now_ms: i64) -> bool {
         (0..SNAPSHOT_TTL_MS).contains(&now_ms.saturating_sub(self.at))
     }
@@ -497,13 +524,13 @@ impl<T> Summary<T> {
 }
 
 pub(crate) fn cached_sla(app: &App, now: DateTime<Utc>, hub_zone: &Zone) -> Arc<HashMap<i64, db::NodeSla>> {
-    app.sla_cache.availability.get(now.timestamp(), 60, || {
+    app.views.availability.get(now.timestamp(), 60, || {
         app.db.sla_summary(now, hub_zone).unwrap_or_default()
     })
 }
 
 fn cached_diag(app: &App, now: i64) -> Arc<HashMap<i64, db::ProbeDiagSummary>> {
-    app.sla_cache.diagnostics.get(now, 15, || app.db.probe_diag_summary(now).unwrap_or_default())
+    app.views.diagnostics.get(now, 15, || app.db.probe_diag_summary(now).unwrap_or_default())
 }
 
 // Project one row at a time. The borrowed snapshot cannot outlive its
@@ -553,24 +580,24 @@ pub(super) fn with_visible_nodes<T>(
 }
 
 pub(crate) fn read_snapshot(app: &App) -> RwLockReadGuard<'_, [Frame; 2]> {
-    db::acquire(app.snapshot.try_read(), || app.snapshot.read())
+    db::acquire(app.views.frames.try_read(), || app.views.frames.read())
 }
 
 pub(crate) fn write_snapshot(app: &App) -> RwLockWriteGuard<'_, [Frame; 2]> {
-    db::acquire(app.snapshot.try_write(), || app.snapshot.write())
+    db::acquire(app.views.frames.try_write(), || app.views.frames.write())
 }
 
 pub(crate) fn invalidate_snapshot(app: &App) {
-    SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut scoped) = app.scoped_frames.write() {
+    app.views.generation.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut scoped) = app.views.scoped.write() {
         scoped.clear();
     }
     for slot in write_snapshot(app).iter_mut() {
         slot.at = 0;
         slot.delta = None;
     }
-    app.sla_cache.availability.expire();
-    app.sla_cache.diagnostics.expire();
+    app.views.availability.expire();
+    app.views.diagnostics.expire();
 }
 
 pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
@@ -608,20 +635,14 @@ pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) ->
     let now_ms = Utc::now().timestamp_millis();
 
     {
-        let map = app.scoped_frames.read().unwrap_or_else(|e| e.into_inner());
+        let map = app.views.scoped.read().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = map.get(&cache_key).filter(|f| f.ready(now_ms, want_gzip)) {
             return hit.clone();
         }
     }
 
-    let mut map = app.scoped_frames.write().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 64 && !map.contains_key(&cache_key) {
-        map.retain(|_, f| f.fresh(now_ms));
-        if map.len() >= 64 {
-            map.clear();
-        }
-    }
-    let slot = map.entry(cache_key).or_default();
+    let mut map = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
+    let slot = Frame::scoped_slot(&mut map, cache_key, |frame| frame.fresh(now_ms));
     if !slot.ready(now_ms, want_gzip) {
         let mut next = slot.render(now_ms, want_gzip, || encode_snapshot(app, false, Some(meta)));
         if slot.ready(now_ms, false) {
@@ -633,7 +654,6 @@ pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) ->
 }
 
 fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl FnOnce(&Frame) -> T) -> T {
-    static BUILD_LOCKS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
     let idx = usize::from(full);
     {
         let slot = &read_snapshot(app)[idx];
@@ -641,10 +661,10 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
             return project(slot);
         }
     }
-    let _writer = db::lock(&BUILD_LOCKS[idx]);
+    let _writer = db::lock(&app.views.builders[idx]);
     let mut retry = true;
     loop {
-        let generation = SNAPSHOT_GEN.load(Ordering::Acquire);
+        let generation = app.views.generation();
         let at = Utc::now().timestamp_millis();
         let frame = read_snapshot(app)[idx].clone();
         if frame.ready(at, want_gzip) {
@@ -655,7 +675,7 @@ fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl F
         let mut next = frame.render(at, want_gzip, || encode_snapshot(app, full, None));
         {
             let mut slots = write_snapshot(app);
-            if SNAPSHOT_GEN.load(Ordering::Acquire) == generation {
+            if app.views.generation() == generation {
                 next.delta = slots[idx].delta.take();
                 slots[idx] = next;
                 return project(&slots[idx]);

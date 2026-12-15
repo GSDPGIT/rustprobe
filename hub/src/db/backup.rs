@@ -20,13 +20,10 @@ impl Db {
     /// Returns file size, WAL size, free page bytes, oldest sample timestamp, and per-table row counts.
     pub fn stats(&self) -> Result<Value> {
         let retention = self.retention_days();
-        if let Ok(writer) = self.conn.try_lock() {
-            self.settle(&writer);
-        }
+        self.flush_if_idle();
         let (dedicated, writer_guard);
-        let conn: &Connection = if !self.readers.is_empty() {
-            let db_path = self.wal_path.strip_suffix("-wal").unwrap_or(&self.wal_path);
-            dedicated = open_read_only(db_path)?;
+        let conn: &Connection = if let Some(pool) = &self.pool {
+            dedicated = open_read_only(pool.database())?;
             &dedicated
         } else {
             writer_guard = self.conn();
