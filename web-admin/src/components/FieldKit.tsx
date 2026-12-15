@@ -134,6 +134,17 @@ export function OptionRow({ title, hint, toggle = false, below, children }: { ti
   )
 }
 
+export function FormActions({ onClose, locked, inset, children }: {
+  onClose: () => void; locked?: boolean; inset?: boolean; children: ReactNode
+}) {
+  return (
+    <DialogFooter className={inset ? "border-t px-6 py-4" : "border-t pt-4"}>
+      <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+      {children}
+    </DialogFooter>
+  )
+}
+
 export const DialogFormShell = ({
   title, description, maxWidth = "sm:max-w-md", locked = false, noValidate = false, preventAutoFocus = false,
   descriptionClass = "tnum leading-relaxed", saving = false,
@@ -147,10 +158,9 @@ export const DialogFormShell = ({
     <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className={descriptionClass}>{description}</DialogDescription>}</DialogHeader>
     <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
       {children}
-      <DialogFooter className="border-t pt-4">
-        <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+      <FormActions onClose={onClose} locked={locked}>
         <Button type="submit" disabled={saving || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{saving ? "保存中…" : submitContent ?? submitLabel}</Button>
-      </DialogFooter>
+      </FormActions>
     </form>
   </Modal>
 )
@@ -160,10 +170,9 @@ export function ConfirmDialog({ title, description, confirmLabel, busy = false, 
     <Modal onClose={onClose} locked={locked} className="sm:max-w-md">
       <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription className="leading-relaxed">{description}</DialogDescription></DialogHeader>
       {children}
-      <DialogFooter className="border-t pt-4">
-        <Button variant="ghost" onClick={onClose} disabled={locked}>取消</Button>
+      <FormActions onClose={onClose} locked={locked}>
         <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
-      </DialogFooter>
+      </FormActions>
     </Modal>
   )
 }

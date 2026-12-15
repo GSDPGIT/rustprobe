@@ -2,14 +2,11 @@ import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { Flow, Badge, Button, Choice, Columns, SelectItem, Stack } from "@/components/ui"
-import { batchNodes, changeSelection, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
+import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
+import { billingOptions } from "@/lib/displayUnits"
+import { useSelection } from "@/lib/useAssignment"
 import { useFormSave, useTextField } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
-
-const CYCLES: readonly [string, string][] = [
-  ["monthly", "月付 (monthly)"], ["quarterly", "季付 (quarterly)"], ["semiannual", "半年付 (semiannual)"],
-  ["yearly", "年付 (yearly)"], ["biennial", "两年付 (biennial)"], ["triennial", "三年付 (triennial)"], ["once", "一次性买断 (once)"],
-]
 
 type BatchForm = {
   ids: number[]
@@ -47,7 +44,7 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
       <Columns>
         <Field label="计费周期">
           <Choice value={cycle} onValueChange={setCycle}>
-            {CYCLES.map(([val, lbl]) => <SelectItem key={val} value={val}>{lbl}</SelectItem>)}
+            {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
           </Choice>
         </Field>
         <TextField
@@ -64,7 +61,7 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
 
 export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
   const [tasks, setTasks] = useState<PingTask[] | null>(null)
-  const [picked, setPicked] = useState<Set<number>>(new Set())
+  const { chosen: picked, toggle, replace } = useSelection()
   const [mode, setMode] = useState<"bind_ping_tasks" | "unbind_ping_tasks">("bind_ping_tasks")
 
   useEffect(() => {
@@ -92,8 +89,8 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
         <Segments label="绑定模式" value={mode} onPick={setMode} options={[{ key: "bind_ping_tasks", label: "批量追加绑定" }, { key: "unbind_ping_tasks", label: "批量解除绑定" }]} />
         {tasks && tasks.length > 0 && (
           <Flow gap={1.5} className="text-xs">
-            <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set(tasks.map((t) => t.id)))}>全选</Button>
-            <Button type="button" size="xs" variant="ghost" onClick={() => setPicked(new Set())}>清空</Button>
+            <Button type="button" size="xs" variant="ghost" onClick={() => replace(tasks.map(t => t.id))}>全选</Button>
+            <Button type="button" size="xs" variant="ghost" onClick={() => replace()}>清空</Button>
           </Flow>
         )}
       </Flow>
@@ -105,7 +102,7 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
             return (
               <label key={t.id} className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${on ? "border-primary/40 bg-primary/8" : "border-transparent hover:bg-muted/50"}`}>
                 <span className="flex min-w-0 items-center gap-2">
-                  <input type="checkbox" checked={on} onChange={e => { const checked = e.currentTarget.checked; setPicked(prev => changeSelection(prev, [t], checked)) }} className="size-3.5 accent-primary" />
+                  <input type="checkbox" checked={on} onChange={e => toggle([t], e.currentTarget.checked)} className="size-3.5 accent-primary" />
                   <span className="truncate font-medium text-foreground">{t.name}</span>
                   <Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge>
                 </span>

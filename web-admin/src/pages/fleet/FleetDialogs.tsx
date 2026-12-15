@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react"
-import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { Field, OptionRow, Segments, DialogFormShell, FormActions, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import {
@@ -7,7 +7,6 @@ import {
   Button,
   Choice,
   Columns,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
@@ -273,10 +272,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
             </Tiles>
           )}
         </div>
-        <DialogFooter className="border-t px-6 py-4">
-          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+        <FormActions onClose={onClose} inset>
           <Button type="submit" disabled={busy}>保存</Button>
-        </DialogFooter>
+        </FormActions>
       </form>
     </Modal>
   )

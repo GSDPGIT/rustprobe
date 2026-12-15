@@ -4,7 +4,7 @@ import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 import { copy } from "@/components/FieldKit"
 import { Flow, Card, Tiles } from "@/components/ui"
 import type { FxRates, Node } from "@/lib/controlClient"
-import { bytes, estimateMonthlySpend, rate } from "@/lib/displayUnits"
+import { bytes, estimateMonthlySpend, monthlyCharges, rate } from "@/lib/displayUnits"
 import { type FleetThresholds, isNodeHighLoad, quotaToneClass } from "@/pages/fleet/FleetRow"
 
 function SummaryCard({ label, action, title, children }: {
@@ -30,9 +30,10 @@ export function FleetSummaryBar({ nodes, site, fxRates, thresholds }: {
   fxRates: FxRates | null
   thresholds: FleetThresholds
 }) {
+  const charges = useMemo(() => monthlyCharges(nodes), [nodes])
   const spend = useMemo(
-    () => estimateMonthlySpend(nodes, "CNY", fxRates?.rates, fxRates?.source),
-    [nodes, fxRates],
+    () => estimateMonthlySpend(charges, "CNY", fxRates?.rates, fxRates?.source),
+    [charges, fxRates],
   )
   const stats = useMemo(() => {
     const sum = {

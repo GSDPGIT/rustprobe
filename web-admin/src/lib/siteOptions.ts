@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 import { api } from "./controlClient.ts"
 
@@ -121,21 +121,15 @@ const DERIVED_KEYS = [
 export function useSettings(quiet = false, enabled = true) {
   const [data, setData] = useState<Settings | null>(null)
 
-  const reload = () =>
-    api<Settings>("/settings")
-      .then(setData)
-      .catch((err: Error) => {
-        if (!quiet) toast.error(err.message)
-      })
+  const reload = useCallback(() => api<Settings>("/settings")
+    .then(setData)
+    .catch((err: Error) => {
+      if (!quiet) toast.error(err.message)
+    }), [quiet])
 
   useEffect(() => {
-    if (!enabled) return
-    void api<Settings>("/settings")
-      .then(setData)
-      .catch((err: Error) => {
-        if (!quiet) toast.error(err.message)
-      })
-  }, [quiet, enabled])
+    if (enabled) void reload()
+  }, [reload, enabled])
 
   const set = (key: string, val: string) => setData((prev) => ({ ...(prev ?? {}), [key]: val }))
 

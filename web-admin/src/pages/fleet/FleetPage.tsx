@@ -9,7 +9,8 @@ import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Flow, Button, Card, DataGrid, TableHead } from "@/components/ui"
-import { api, batchNodes, byName, changeSelection, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type FxRates, type Node, type UserRole } from "@/lib/controlClient"
+import { useSelection } from "@/lib/useAssignment"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useSettings } from "@/lib/siteOptions"
@@ -58,7 +59,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [unPlat, setUnPlat] = useState<CommandPlatform>("unix")
 
   const regWin = useRegisterWindow(isAdmin)
-  const [rawPicked, setRawPicked] = useState(() => new Set<number>())
+  const { chosen: rawPicked, toggle: pick, replace: unpick } = useSelection()
   const lastClickRef = useRef<number | null>(null)
   const [batchDlg, setBatchDlg] = useState<BatchModal>(null)
   const [batchRunning, applyBatch] = useDialogSave()
@@ -110,12 +111,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }, [drag.ids])
   const chosenIds = useMemo(() => [...rawPicked].filter((id) => rankMap.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
-  const visHit = rawPicked.size && visIds.reduce((count, id) => count + Number(rawPicked.has(id)), 0)
-  const allOn = visIds.length > 0 && visHit === visIds.length
-  const halfOn = visHit > 0 && !allOn
-
+  const selection = selectionState(visible, rawPicked)
   const masterCheck = useRef<HTMLInputElement>(null)
-  useEffect(() => { if (masterCheck.current) masterCheck.current.indeterminate = halfOn }, [halfOn])
+  useEffect(() => { if (masterCheck.current) masterCheck.current.indeterminate = selection === "partial" }, [selection])
   useEffect(() => {
     const tgt = scrollPendingRef.current
     if (!tgt) return
@@ -163,8 +161,6 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     } catch (e) { toast.error((e as Error).message) }
   }
 
-  const pick = (ids: number[], on: boolean) =>
-    setRawPicked((prev) => changeSelection(prev, ids, on))
   const context = { drag, filtering, blockDrag, nodes, visIds, updateNode, pick }
   const ctxRef = useRef(context)
   useLayoutEffect(() => { ctxRef.current = context })
@@ -226,7 +222,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     return applyBatch(async () => {
       await batchNodes(req)
       toast.success(msg)
-      if (req.action === "delete") setRawPicked(new Set())
+      if (req.action === "delete") unpick()
       finishBatch()
     })
   }
@@ -265,7 +261,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
           <>
             {canOp && (
               <TableHead className="w-9 pr-0" style={colW(0)}>
-                <input ref={masterCheck} type="checkbox" checked={allOn} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
+                <input ref={masterCheck} type="checkbox" checked={selection === "all"} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
                   pick(visIds, e.target.checked)
                 }} />
               </TableHead>
@@ -302,7 +298,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       {canOp && chosenIds.length > 0 && (
         <Flow wrap role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
           <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
-          <Button size="xs" variant="ghost" onClick={() => setRawPicked(new Set())} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
+          <Button size="xs" variant="ghost" onClick={() => unpick()} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
           <span className="mx-0.5 h-4 w-px bg-border" />
           {isAdmin && (
             <>

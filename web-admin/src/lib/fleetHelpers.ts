@@ -99,6 +99,15 @@ export function isDomesticOrHkNode(node: Pick<Node, "country" | "country_pin">):
   return GREATER_CHINA.has(picked.trim().toUpperCase())
 }
 
+export function selectionState(rows: readonly { id: number }[], chosen: Set<number>) {
+  if (!chosen.size || !rows.length) return "none"
+  const first = chosen.has(rows[0].id)
+  for (let i = 1; i < rows.length; i++) {
+    if (chosen.has(rows[i].id) !== first) return "partial"
+  }
+  return first ? "all" : "none"
+}
+
 // Preserve insertion order for status pages, including temporarily absent
 // IDs. A redundant selection need not invalidate the whole picker.
 export function changeSelection(current: Set<number>, rows: readonly (number | { id: number })[], on: boolean) {

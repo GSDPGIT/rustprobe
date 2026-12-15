@@ -12,7 +12,8 @@ import {
   Stack,
   Switch,
 } from "@/components/ui"
-import { changeSelection, deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
+import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
+import { useSelection } from "@/lib/useAssignment"
 import { useConfirmDelete, useTextField, useFormSave } from "@/lib/useDialogSave"
 import { EmptyBox, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
@@ -36,12 +37,8 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   const subtitle = useTextField("副标题说明（可选）", initial.subtitle, 120)
   const logoUrl = useTextField("自定义 Logo URL（可选）", initial.logo_url, 256)
   const domain = useTextField("自定义绑定域名 CNAME（可选）", initial.custom_domain, 190)
-  const [pickedSet, setPickedSet] = useState<Set<number>>(() => new Set(extractPageNodeIds(initial)))
+  const { chosen, toggle } = useSelection(() => extractPageNodeIds(initial))
   const [showHardware, setShowHardware] = useState(initial.show_hardware ?? false), [showMatrix, setShowMatrix] = useState(initial.show_matrix ?? true)
-  const selectedIds = [...pickedSet]
-
-  const toggleNodes = (batch: Node[], on: boolean) =>
-    setPickedSet((prev) => changeSelection(prev, batch, on))
 
   const [saving, handleSubmit] = useFormSave(onClose, commit => {
     const cleanSlug = slug.trim().toLowerCase()
@@ -51,7 +48,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
     const payload = {
       slug: cleanSlug, title: title.text, subtitle: subtitle.text, logo_url: logoUrl.text,
       custom_domain: domain.text.toLowerCase().replace(/^https?:\/\//i, "").replace(/\/.*$/, ""),
-      node_ids: selectedIds, show_hardware: showHardware, show_matrix: showMatrix,
+      node_ids: [...chosen], show_hardware: showHardware, show_matrix: showMatrix,
     }
     const message = editing ? `分身状态页「${payload.title}」已保存` : `分身状态页 /s/${cleanSlug} 已创建`
     return commit(() => saveStatusPage(initial, payload), message, onSaved)
@@ -88,8 +85,8 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
         />
       </Columns>
       <section className="space-y-2.5">
-        <Flow split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length} 台</span></Flow>
-        <NodePicker nodes={nodes} chosen={pickedSet} onPick={toggleNodes} />
+        <Flow split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {chosen.size} / {nodes.length} 台</span></Flow>
+        <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
       </section>
       <Columns gap={3}>

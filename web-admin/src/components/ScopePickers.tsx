@@ -1,5 +1,6 @@
-import { memo, useId, useMemo, useRef, useState, type ReactNode } from "react"
-import { Check, ChevronDown, Search } from "lucide-react"
+import { memo, useId, useMemo, useState, type ReactNode } from "react"
+import { Check, Search } from "lucide-react"
+import { PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import {
   Flow,
@@ -8,13 +9,10 @@ import {
   Button,
   Choice,
   Input,
-  Popover,
-  PopoverAnchor,
-  PopoverContent,
   SelectItem,
   Stack,
 } from "@/components/ui"
-import { groupsOf, inGroup, type Node, type PingTask } from "@/lib/controlClient"
+import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/controlClient"
 
 function useSearchText() {
   const [query, setQuery] = useState("")
@@ -88,13 +86,13 @@ function CheckBoxMatrix<T extends { id: number }>(p: Selection<T> & {
   children: (item: T) => ReactNode
 }) {
   const [minH, setMinH] = useState(0)
-  const hitCount = p.visible.reduce((n, item) => n + Number(p.chosen.has(item.id)), 0)
+  const selection = selectionState(p.visible, p.chosen)
   return (
     <div className="rounded-lg border">
       <Flow wrap gap={1} className="border-b p-2">
         {p.toolbar}
-        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === p.visible.length} onClick={() => p.onPick(p.visible, true)}>全选</Button>
-        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || hitCount === 0} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
+        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || !p.visible.length || selection === "all"} onClick={() => p.onPick(p.visible, true)}>全选</Button>
+        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || selection === "none"} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
       </Flow>
       <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${p.listClass}`}>
         {p.visible.map((it) => (
@@ -160,36 +158,32 @@ function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selec
 
 export function CountryPicker({ value, auto, onChange }: { value: string; auto?: string; onChange: (value: string) => void }) {
   const boxId = useId()
-  const ref = useRef<HTMLInputElement>(null)
-  const [open, setOpen] = useState(false)
-  const [typing, setTyping] = useState(false)
+  const [mode, setMode] = useState<"closed" | "all" | "search" | "paused">("closed")
+  const close = () => setMode("closed")
   const upper = value.trim().toUpperCase()
   const flag = upper || (auto ?? "").trim().toUpperCase()
-  const needle = typing ? value.trim().toLowerCase() : ""
+  // Closing with the arrow retains the typed matches for blur completion.
+  const filtering = mode === "search" || mode === "paused"
+  const needle = filtering ? value.trim().toLowerCase() : ""
   const hits = matchIso(needle)
-  const pick = (v: string) => { onChange(v); setTyping(false); setOpen(false) }
+  const pick = (v: string) => { onChange(v); close() }
 
   return (
-    <Popover open={open} onOpenChange={(v) => { setOpen(v); if (!v) setTyping(false) }}>
-      <PopoverAnchor asChild>
-        <div className="relative">
-          {flag && <span className={`pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 ${upper ? "" : "opacity-55"}`}><CountryFlag code={flag} className="h-3 w-[18px]" /></span>}
-          <Input
-            ref={ref} role="combobox" aria-expanded={open} aria-controls={boxId} value={value} maxLength={12} spellCheck={false}
-            placeholder={`自动：${auto || "无"}`} className={`${flag ? "pl-8" : ""} pr-8 uppercase placeholder:normal-case`}
-            onChange={(e) => { const s = e.target.value; onChange(/^[a-zA-Z]{0,2}$/.test(s) ? s.toUpperCase() : s); setTyping(true); setOpen(true) }}
-            onClick={() => setOpen(true)}
-            onBlur={() => { if (value && !/^[A-Za-z]{2}$/.test(value.trim())) onChange(hits[0] ?? ""); else if (value) onChange(value.trim().toUpperCase()) }}
-          />
-          <button type="button" tabIndex={-1} aria-label="选择国家或地区" className="absolute inset-y-0 right-0 flex w-8 items-center justify-center text-muted-foreground" onMouseDown={(e) => { e.preventDefault(); if (open) return setOpen(false); ref.current?.focus(); setTyping(false); setOpen(true) }}>
-            <ChevronDown className={`size-4 opacity-50 transition-transform ${open ? "rotate-180" : ""}`} />
-          </button>
-        </div>
-      </PopoverAnchor>
-      <PopoverContent align="end" className="w-56 p-1" onOpenAutoFocus={(e) => e.preventDefault()} onCloseAutoFocus={(e) => e.preventDefault()} onInteractOutside={(e) => ref.current?.parentElement?.contains(e.target as Element) && e.preventDefault()} onMouseDown={(e) => e.preventDefault()}>
-        <IsoMenuList id={boxId} ariaLabel="国家/地区" codes={hits} selected={upper} showAuto={!needle} autoOn={upper === ""} autoCode={auto} autoLabel={`自动识别（${auto || "无"}）`} emptyHint="未找到匹配的地区，可直接输入两字母代码" onSelect={pick} />
-      </PopoverContent>
-    </Popover>
+    <PickerField compact shown={mode === "all" || mode === "search"} label="国家或地区"
+      open={() => setMode("all")} close={close} collapse={() => setMode(filtering ? "paused" : "closed")}
+      leading={flag && <span className={`pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 ${upper ? "" : "opacity-55"}`}><CountryFlag code={flag} className="h-3 w-[18px]" /></span>}
+      aria-controls={boxId} value={value} maxLength={12}
+      placeholder={`自动：${auto || "无"}`} className={`${flag ? "pl-8" : ""} pr-8 uppercase placeholder:normal-case`}
+      onChange={e => {
+        const s = e.target.value
+        onChange(/^[a-zA-Z]{0,2}$/.test(s) ? s.toUpperCase() : s)
+        setMode("search")
+      }}
+      onClick={() => setMode(filtering ? "search" : "all")}
+      onBlur={() => { if (value) onChange(/^[A-Za-z]{2}$/.test(value.trim()) ? upper : hits[0] ?? "") }}
+    >
+      <IsoMenuList id={boxId} ariaLabel="国家/地区" codes={hits} selected={upper} showAuto={!needle} autoOn={upper === ""} autoCode={auto} autoLabel={`自动识别（${auto || "无"}）`} emptyHint="未找到匹配的地区，可直接输入两字母代码" onSelect={pick} />
+    </PickerField>
   )
 }
 

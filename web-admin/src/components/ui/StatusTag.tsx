@@ -14,17 +14,16 @@ const variantStyles = {
   outline: "border-border text-foreground",
 }
 
-export function Badge({
-  className,
-  variant = "default",
-  ...rest
-}: ComponentProps<"span"> & { variant?: keyof typeof variantStyles | null }) {
-  return (
-    <span
-      data-slot="badge"
-      data-variant={variant}
-      className={cn(baseStyle, variant && variantStyles[variant], className)}
-      {...rest}
-    />
-  )
+type BadgeProps = ComponentProps<"span"> & { variant?: keyof typeof variantStyles | null }
+
+export function badgeProps(variant: BadgeProps["variant"] = "default", className?: string) {
+  return {
+    "data-slot": "badge",
+    "data-variant": variant,
+    className: cn(baseStyle, variant && variantStyles[variant], className),
+  }
+}
+
+export function Badge({ className, variant, ...rest }: BadgeProps) {
+  return <span {...badgeProps(variant, className)} {...rest} />
 }

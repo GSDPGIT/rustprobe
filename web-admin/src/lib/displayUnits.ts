@@ -72,19 +72,24 @@ const CYCLE_META: Record<string, { months: number; label: string }> = {
   once: { months: 0, label: "买断" },
 }
 
-export function cycleMonths(cycle: string): number {
-  const hit = CYCLE_META[cycle]
-  if (hit) return hit.months
+export const billingOptions = Object.entries(CYCLE_META).map(([key, { label, months }]) => {
+  const title = months === 0 ? "一次性买断" : label.endsWith("付") ? label : label + "付"
+  return { key, title: `${title} (${key})` }
+})
+
+function customMonths(cycle: string) {
   const custom = Number(/^(\d+)m$/.exec(cycle)?.[1])
   return custom > 0 ? custom : NaN
 }
 
+export const cycleMonths = (cycle: string) => CYCLE_META[cycle]?.months ?? customMonths(cycle)
+
 export function cycleLabel(cycle: string): string {
-  const hit = CYCLE_META[cycle]
-  if (hit) return hit.label
-  const m = cycleMonths(cycle)
-  if (!Number.isFinite(m) || m <= 0) return ""
-  return m % 12 === 0 ? `${m / 12}年` : `${m}月`
+  const preset = CYCLE_META[cycle]
+  if (preset) return preset.label
+  const months = customMonths(cycle)
+  if (!Number.isFinite(months)) return ""
+  return months % 12 ? `${months}月` : `${months / 12}年`
 }
 
 const FALLBACK_CNY: Record<string, number> = {
@@ -105,30 +110,34 @@ const normCode = (raw: string | undefined, fallback: string) => {
   return c === "RMB" ? "CNY" : c
 }
 
+type Bill = { price: number; currency: string; billing_cycle: string }
+
+// Only node changes require a new ledger. Exchange-rate updates operate on
+// the distinct currencies without re-reading individual bills.
+export function monthlyCharges(bills: Bill[]) {
+  const totals = new Map<string, number>()
+  const counts = { recurringCount: 0, onceCount: 0 }
+  for (const { price, currency, billing_cycle } of bills) {
+    if (!(price > 0)) continue
+    const period = cycleMonths(billing_cycle)
+    if (period === 0) counts.onceCount++
+    else if (Number.isFinite(period) && period > 0) {
+      const code = normCode(currency, "USD")
+      totals.set(code, (totals.get(code) ?? 0) + price / period)
+      counts.recurringCount++
+    }
+  }
+  return { totals, counts }
+}
+
 export function estimateMonthlySpend(
-  nodes: { price: number; currency: string; billing_cycle: string }[],
+  input: Bill[] | ReturnType<typeof monthlyCharges>,
   targetCurrency = "CNY",
   usdRates?: Record<string, number> | null,
   rateSource?: "live" | "cache" | "fallback",
 ): MonthlySpendSummary {
-  const totals = new Map<string, number>()
-  let recurringCount = 0
-  let onceCount = 0
-
-  for (const n of nodes) {
-    if (!(n.price > 0)) continue
-    const months = cycleMonths(n.billing_cycle)
-    if (months === 0) {
-      onceCount += 1
-      continue
-    }
-    if (!Number.isFinite(months) || months < 0) continue
-    const code = normCode(n.currency, "USD")
-    totals.set(code, (totals.get(code) ?? 0) + n.price / months)
-    recurringCount += 1
-  }
-
-  const counts = { recurringCount, onceCount }
+  const { totals, counts } = Array.isArray(input) ? monthlyCharges(input) : input
+  const { recurringCount, onceCount } = counts
   const oneTime = onceCount ? `${onceCount}台买断不计月费` : ""
   if (totals.size <= 1) {
     const first = totals.entries().next().value

@@ -8,14 +8,8 @@ import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
-import {
-  Flow,
-  Badge,
-  Stack,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui"
+import { badgeProps } from "@/components/ui/StatusTag"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui"
 import { type Node, shortAddress, type Source, type UserRole } from "@/lib/controlClient"
 import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/displayUnits"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
@@ -128,6 +122,8 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
 
 // A viewport jump can expose dozens of addresses. Keep a native copy
 // button until the first hint request, then let Radix handle dismissal.
+const copyIcon = <Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+
 function AddressAction({ address, source }: Addresses[number]) {
   const [hint, setHint] = useState<"keyboard" | "pointer" | "closed">()
   const button = {
@@ -135,7 +131,7 @@ function AddressAction({ address, source }: Addresses[number]) {
     "aria-label": `复制 ${address}`,
     onClick: () => copy(address, `已复制 ${address}`),
     className: "tnum group inline-flex items-center gap-1 text-sm hover:text-foreground",
-    children: <>{shortAddress(address)}<Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" /></>,
+    children: <>{shortAddress(address)}{copyIcon}</>,
   }
   if (!hint) {
     return <button {...button} data-slot="tooltip-trigger" data-state="closed"
@@ -328,9 +324,11 @@ function reading(title: string, label: string, pct: number, warn = 80, crit = 92
   )
 }
 
-const onlineBadge = <Badge variant="default" className="font-normal">在线</Badge>
-const offlineBadge = <Badge variant="secondary" className="font-normal">离线</Badge>
-const privateBadge = <Badge variant="outline" className="font-normal">不公开</Badge>
+// Resolve static badge and cell styles once, outside the row mount path.
+const maintenance = badgeProps("outline", "border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300")
+const onlineBadge = <span {...badgeProps("default", "font-normal")}>在线</span>
+const offlineBadge = <span {...badgeProps("secondary", "font-normal")}>离线</span>
+const privateBadge = <span {...badgeProps("outline", "font-normal")}>不公开</span>
 
 const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
   const isAdmin = row.role === "admin"
@@ -349,10 +347,10 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
       )}
       {isAdmin && (
         <td {...cells.order}>
-          <Flow gap={1}>
+          <div className="flex items-center gap-1">
             <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
-          </Flow>
+          </div>
         </td>
       )}
       <td {...cells.name}>
@@ -362,39 +360,39 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
             {isAdmin ? <QuickFlagPicker code={row.country} pinned={row.countryPinned} auto={row.countryAuto} onPick={(pin) => row.handlers.pinCountry(row.id, pin)} /> : row.country && <CountryBadge code={row.country} pinned={row.countryPinned} />}
           </div>
           {(row.group || row.notifyOn) && (
-            <Flow gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
+            <div className="flex items-center gap-1.5 mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}
               {row.notifyOn && <span title="已开启离线与资源告警" className="inline-flex items-center"><Bell className="size-3 opacity-70" /></span>}
-            </Flow>
+            </div>
           )}
         </div>
       </td>
       <td {...cells.plain}><IpColumn items={row.addresses} /></td>
       <td {...cells.plain}>
-        <Flow column gap={1} className="w-fit min-w-14">
-          {row.mutedFor ? <Badge variant="outline" title={`计划维护中，剩余 ${row.mutedFor}`} className="border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300">维护中</Badge> : row.online ? onlineBadge : offlineBadge}
+        <div className="flex flex-col items-center gap-1 w-fit min-w-14">
+          {row.mutedFor ? <span {...maintenance} title={`计划维护中，剩余 ${row.mutedFor}`}>维护中</span> : row.online ? onlineBadge : offlineBadge}
           {!row.isPublic && privateBadge}
-          {(row.mutedFor || row.offlineFor) && <Flow align="stretch" gap={0} className="w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></Flow>}
-        </Flow>
+          {(row.mutedFor || row.offlineFor) && <div className="flex w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></div>}
+        </div>
       </td>
       <td {...cells.metrics}>
         {row.live ? (
-          <Stack space={1}>
-            <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
               {reading(row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率", "C ", row.cpuPct, 75, 90, row.stealWarn)}
               {reading("内存使用率", "M ", row.memPct)}
               {reading("磁盘最高使用率", "D ", row.diskPct)}
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
-            </Flow>
-            <Flow wrap gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
               <span>↑ {row.txRate}</span><span>↓ {row.rxRate}</span>
               {row.gpuTag && <span className="rounded bg-violet-500/10 px-1 text-[10px] text-violet-700 dark:text-violet-300">{row.gpuTag}</span>}
               {row.containerTag && <span className={`rounded px-1 text-[10px] ${row.containerWarn ? "bg-near/15 font-medium text-near" : "bg-muted text-muted-foreground"}`} title="运行中容器 / 总容器数">🐳 {row.containerTag}</span>}
               {warnings}
-            </Flow>
-          </Stack>
+            </div>
+          </div>
         ) : warnings.length ? (
-          <Flow wrap gap={1}>{warnings}</Flow>
+          <div className="flex flex-wrap items-center gap-1">{warnings}</div>
         ) : missingValue}
       </td>
       <td {...cells.traffic}><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></td>

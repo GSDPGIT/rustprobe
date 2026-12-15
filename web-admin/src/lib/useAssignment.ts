@@ -1,6 +1,16 @@
 import { useCallback, useMemo, useState } from "react"
 import { assignment, changeSelection, matchingIds, withArrivals } from "./fleetHelpers.ts"
 
+// Manual selection retains off-page ids and insertion order. Assignment
+// additionally tracks arrivals and the original set for diff-based saves.
+export function useSelection(initial?: () => number[]) {
+  const [chosen, setChosen] = useState(() => new Set(initial?.()))
+  const toggle = useCallback((rows: Parameters<typeof changeSelection>[1], on: boolean) => {
+    setChosen(prev => changeSelection(prev, rows, on))
+  }, [])
+  return { chosen, toggle, replace: (ids?: number[]) => setChosen(new Set(ids)) }
+}
+
 export function useAssignment<T extends { id: number }>(
   rows: T[],
   initial: () => number[],
