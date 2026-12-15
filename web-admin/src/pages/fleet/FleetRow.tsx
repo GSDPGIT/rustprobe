@@ -171,7 +171,7 @@ function AddressAction({ address, source }: Addresses[number]) {
 
 const missingValue = <span className="text-sm text-muted-foreground">—</span>
 const IpColumn = memo(({ items }: { items: Addresses }) => items.length ? (
-  <div className="grid w-fit gap-y-0.5">
+  <div className="flex w-fit flex-col gap-y-0.5">
     {items.map(item => <AddressAction key={item.address} {...item} />)}
   </div>
 ) : missingValue, (a, b) => sameAddresses(a.items, b.items))
@@ -256,10 +256,8 @@ export function widthAnchors(rows: Node[]) {
 // Compact slots reserve their full height. A small positive lead keeps
 // incremental scrolling smooth without mounting two extra rows on jumps.
 function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver> {
-  const observe = slotObserver(top, flushSync, bottom)
-  // Measure the destination on scroll before the observer runs. The height
-  // of the row above it may differ from the estimate when metrics wrap.
-  const pendingRows = new Map<Element, Parameters<typeof observe>[1]>()
+  const pendingRows = new Map<Element, Parameters<ReturnType<typeof slotObserver>>[1]>()
+  const observe = slotObserver(top, flushSync, bottom, pendingRows)
   const visibleRows = new Set<Element>()
   let previousY = 0
   function revealJump() {
@@ -271,20 +269,23 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
     const first = pendingRows.keys().next().value
     const rows = first?.closest("tbody")?.rows
     if (!rows) return
+    const start = -top, end = height + bottom
     let lo = 0, hi = rows.length
+    // Find the destination once. Read each mounted height before changing
+    // the table, and leave focus/menu protection to the slot itself.
     while (lo < hi) {
       const mid = (lo + hi) >>> 1
-      if (rows[mid].getBoundingClientRect().bottom < -top) lo = mid + 1
+      if (rows[mid].getBoundingClientRect().bottom < start) lo = mid + 1
       else hi = mid
     }
     flushSync(() => {
       for (const row of visibleRows) {
         const box = row.getBoundingClientRect()
-        if (box.bottom < -top || box.top > height + bottom) pendingRows.get(row)?.(false, box.height)
+        if (box.bottom < start || box.top > end) pendingRows.get(row)?.(false, box.height)
       }
       for (let i = lo; i < rows.length; i++) {
         const row = rows[i]
-        if (row.getBoundingClientRect().top > height + bottom) break
+        if (row.getBoundingClientRect().top > end) break
         if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
       }
     })
@@ -303,12 +304,10 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       else visibleRows.delete(row)
       visit(active, height)
     }
-    pendingRows.set(row, update)
     const stop = observe(row, update)
     return () => {
       stop()
       visibleRows.delete(row)
-      pendingRows.delete(row)
       if (!pendingRows.size) removeEventListener("scroll", revealJump)
     }
   }

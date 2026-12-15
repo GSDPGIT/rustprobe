@@ -1,8 +1,12 @@
 // Keep a small positive lead for incremental scrolling. A full extra row
 // on both edges can mean two more rows of charts on a jump.
 type Listener = (visible: boolean, height: number) => void
-export function slotObserver(top: number, batch: (apply: () => void) => void = apply => apply(), bottom = top) {
-  const targets = new Map<Element, Listener>()
+export function slotObserver(
+  top: number,
+  batch: (apply: () => void) => void = apply => apply(),
+  bottom = top,
+  targets = new Map<Element, Listener>(),
+) {
   let observer: IntersectionObserver | undefined
 
   return (element: Element, visit: Listener) => {
