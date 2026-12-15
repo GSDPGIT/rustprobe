@@ -124,15 +124,18 @@ async fn refresh_deep<T, F: std::future::Future<Output = Vec<T>>>(
     read: impl Fn() -> F,
     field: fn(&mut InspectorSnapshot) -> &mut Vec<T>,
 ) {
-    periodic(delay, DEEP_PROBE_INTERVAL, async || {
+    // The TLS reader borrows its configuration for the whole worker.
+    // Await that reader directly rather than lending it to a nested future.
+    let mut timer = crate::session::cadence(delay, DEEP_PROBE_INTERVAL);
+    loop {
+        timer.tick().await;
         let fresh = read().await;
         if !fresh.is_empty() {
             if let Ok(mut snapshot) = state.lock() {
                 *field(&mut snapshot) = fresh;
             }
         }
-    })
-    .await;
+    }
 }
 
 // ---- 1. Service / Process / Port Health Watcher ----

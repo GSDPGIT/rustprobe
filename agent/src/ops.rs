@@ -866,12 +866,12 @@ async fn inspect_top_and_ports() -> (Vec<OpsProcess>, Vec<OpsPort>) {
 }
 
 fn top_by_memory(mut rows: Vec<OpsProcess>) -> Vec<OpsProcess> {
+    #[cfg(target_os = "linux")]
     rows.sort_by(|a, b| {
-        let by_mem = b.mem.cmp(&a.mem);
-        #[cfg(target_os = "linux")]
-        let by_mem = by_mem.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
-        by_mem
+        b.mem.cmp(&a.mem).then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
     });
+    #[cfg(not(target_os = "linux"))]
+    rows.sort_by_key(|row| std::cmp::Reverse(row.mem));
     rows.truncate(15);
     rows
 }
