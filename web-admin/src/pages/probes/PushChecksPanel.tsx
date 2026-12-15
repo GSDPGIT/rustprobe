@@ -13,7 +13,7 @@ import {
   Tiles,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
-import { useConfirmDelete, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
+import { useConfirmDelete, useDraft, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
 
@@ -68,14 +68,17 @@ function SnippetPanel({ origin, check, defaultMode = "curl" }: { origin: string;
 }
 
 function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Partial<PushCheck>; nodes: Node[]; onClose: () => void; onSaved: (created?: PushCheck) => void }) {
-  const editing = typeof initial.id === "number", initPlace = parsePlace(initial.group_name)
+  const editing = typeof initial.id === "number"
   const name = useTextField("任务名称", initial.name, 64)
   const period = useIntegerField(initial.interval_secs ?? 60, 15, 604800, "期望打卡周期需填 15–604800 秒之间的整数")
   const grace = useIntegerField(initial.grace_secs ?? 60, 5, 86400, "超时宽限期需填 5–86400 秒之间的整数")
   const threshold = useIntegerField(initial.alert_after ?? 3, 1, 20, "连续失败告警阈值需填 1–20 之间的整数")
-  const [visiblePublic, setVisiblePublic] = useState(editing ? Boolean(initial.public) : true)
-  const [placement, setPlacement] = useState<PlaceKind>(initPlace.mode), [exitTag, setExitTag] = useState(initPlace.exitTag)
-  const [boundNodeId, setBoundNodeId] = useState<number | null>(initial.node_id ?? null)
+  const { draft, set, field } = useDraft(() => ({
+    ...parsePlace(initial.group_name),
+    visible: editing ? Boolean(initial.public) : true,
+    nodeId: initial.node_id ?? null,
+  }))
+  const { mode: placement, exitTag, nodeId: boundNodeId } = draft
   const chain = useTextField("多跳链路路径（可选）", initial.chain, 200)
   const [busy, submit] = useFormSave(onClose, (commit) => {
     const cleanName = name.text
@@ -86,7 +89,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
     if (placement === "exit" && !exitTag.trim()) return "「顶栏备用出口」模式请填写出口匹配标签（如 PO0-HK 或 DMIT-MALIBU）"
 
     const groupName = formatPlace(placement, exitTag), cleanChain = chain.text
-    const payload = { name: cleanName, group_name: groupName, interval_secs: period.number, grace_secs: grace.number, public: visiblePublic, node_id: boundNodeId, chain: cleanChain, alert_after: threshold.number }
+    const payload = { name: cleanName, group_name: groupName, interval_secs: period.number, grace_secs: grace.number, public: draft.visible, node_id: boundNodeId, chain: cleanChain, alert_after: threshold.number }
     if (editing) {
       const fields = initial.notify === undefined ? payload : { ...payload, notify: initial.notify }
       return commit(() => updatePushCheck(initial.id!, fields), `心跳监控「${cleanName}」已更新`, () => onSaved())
@@ -122,8 +125,8 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"
         {...threshold.input}
       />
-      <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" checked={visiblePublic} onChange={setVisiblePublic} />
-      <ChoiceField label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重" triggerLabel="展示位置与模式" value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
+      <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" checked={draft.visible} onChange={value => set("visible", value)} />
+      <ChoiceField label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重" triggerLabel="展示位置与模式" value={placement} onValueChange={(v) => set("mode", v as PlaceKind)}>
         <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
         <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
         <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
@@ -133,14 +136,13 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         label="备用出口匹配标签"
         hint="需与动态主出口标题括号内文字一致，例如 PO0-HK、KFC-JP、PO0-US、DMIT-MALIBU"
         maxLength={48}
-        value={exitTag}
-        onValue={setExitTag}
+        {...field("exitTag")}
         placeholder="例如：PO0-HK 或 DMIT-MALIBU"
       />}
       <ChoiceField label="关联节点（可选）" hint="绑定到特定节点后，微柱与 E2E 详情曲线将呈现在该节点卡片上"
         triggerLabel="关联节点"
         value={boundNodeId === null ? "none" : String(boundNodeId)}
-        onValueChange={(v) => setBoundNodeId(v === "none" ? null : Number(v))}
+        onValueChange={(v) => set("nodeId", v === "none" ? null : Number(v))}
       >
         <SelectItem value="none">不关联节点（仅顶部全局状态灯）</SelectItem>
         {nodes.map((n) => <SelectItem key={n.id} value={String(n.id)}><span className="flex items-center gap-1.5">{n.country && <CountryBadge code={n.country} compact />}<span>{n.name}</span></span></SelectItem>)}
@@ -195,7 +197,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><HeartPulse className="size-3.5 shrink-0" /><span>上报参数：<code>?status=ok|fail&amp;ping=85&amp;msg=摘要&amp;title=动态标题&amp;node=节点名|none</code></span></span>
         <Flow>
           <Button size="xs" variant="outline" onClick={refresh}><RefreshCw className="size-3" /> 刷新打卡状态</Button>
-          {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", interval_secs: 60, grace_secs: 60, alert_after: 3, public: false, node_id: null, chain: "" })}><Plus className="size-4" /> 新建心跳看门狗</Button>}
+          {isAdmin && <Button size="sm" onClick={() => setDraft({})}><Plus className="size-4" /> 新建心跳看门狗</Button>}
         </Flow>
       </Flow>
 

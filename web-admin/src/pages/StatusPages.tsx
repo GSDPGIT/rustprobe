@@ -16,9 +16,6 @@ import { useDialogSave } from "@/lib/useDialogSave"
 import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"
 
-const INIT_PAGE: Partial<StatusPageItem> = { slug: "", title: "", subtitle: "", logo_url: "", node_ids: [], show_hardware: false, show_matrix: true }
-const INIT_INCIDENT: Partial<IncidentItem> = { page_slug: "", title: "", severity: "warning", status: "investigating", body: "" }
-
 export function StatusPages({ site }: { site: string }) {
   const { nodes } = useStaticNodes()
   const [tab, setTab] = useState<"pages" | "incidents">("pages")
@@ -43,8 +40,8 @@ export function StatusPages({ site }: { site: string }) {
           { key: "pages", label: <>分身状态页 {pages && <span className="tnum ml-0.5 text-xs opacity-70">{pages.length}</span>}</> },
           { key: "incidents", label: <>故障与维护时间轴 {ongoingCount > 0 && <span className="tnum ml-1 rounded-full bg-near/20 px-1.5 py-0 text-[11px] text-near">{ongoingCount} 进行中</span>}</> },
         ]} />
-        {tab === "pages" ? <Button onClick={() => setPageDraft(INIT_PAGE)}><Plus /> 新建分身状态页</Button>
-          : <Button onClick={() => setIncidentDraft(INIT_INCIDENT)}><Megaphone /> 发布故障 / 维护公告</Button>}
+        {tab === "pages" ? <Button onClick={() => setPageDraft({})}><Plus /> 新建分身状态页</Button>
+          : <Button onClick={() => setIncidentDraft({})}><Megaphone /> 发布故障 / 维护公告</Button>}
       </Flow>
 
       {tab === "pages" && (

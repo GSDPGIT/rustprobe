@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { ChoiceField, LiteralField, Field, Segments, DialogFormShell } from "@/components/FieldKit"
 import { Flow, Badge, Button, Columns, SelectItem, Stack } from "@/components/ui"
-import { batchNodes, fetchPingTasks, type Node, type PingTask } from "@/lib/controlClient"
+import { batchNodes, fetchPingTasks, type Node } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
 import { useSelection } from "@/lib/useAssignment"
-import { showFailure, useFormSave, useTextField } from "@/lib/useDialogSave"
+import { useFormSave, useTextField } from "@/lib/useDialogSave"
 import { GroupInput } from "@/pages/fleet/FleetDialogs"
 
 type BatchForm = {
@@ -56,17 +57,9 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
 }
 
 export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
-  const [tasks, setTasks] = useState<PingTask[] | null>(null)
+  const { rows: tasks } = useCollection(fetchPingTasks)
   const { chosen: picked, toggle, replace } = useSelection()
   const [mode, setMode] = useState<"bind_ping_tasks" | "unbind_ping_tasks">("bind_ping_tasks")
-
-  useEffect(() => {
-    let alive = true
-    fetchPingTasks()
-      .then((items) => { if (alive) setTasks(items) })
-      .catch((err: Error) => { if (alive) { showFailure(err); setTasks([]) } })
-    return () => { alive = false }
-  }, [])
 
   const [busy, submit] = useFormSave(onDone, (commit) => {
     const taskIds = [...picked]

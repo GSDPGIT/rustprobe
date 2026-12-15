@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { toast } from "sonner"
 
 // File readers, rejected network calls and form validators can all fail.
@@ -89,14 +89,21 @@ type Commit = <T>(
 // dismiss and only then refresh the caller's selection.
 export function useFormSave(close: () => void, prepare: (commit: Commit) => string | Promise<void>) {
   const [busy, save] = useDialogSave()
-  const commit: Commit = (write, notice, saved, onError) => save(async () => {
-    const result = await write()
-    toast.success(typeof notice === "string" ? notice : notice(result))
-    close()
-    saved?.(result)
-  }, { onError })
+  // Two submit events can arrive before React commits the disabled button.
+  // Lock only a validated write; each mounted editor has its own lock.
+  const writing = useRef(false)
+  const commit: Commit = (write, notice, saved, onError) => {
+    writing.current = true
+    return save(async () => {
+      const result = await write()
+      toast.success(typeof notice === "string" ? notice : notice(result))
+      close()
+      saved?.(result)
+    }, { onError, onSettled: () => { writing.current = false } })
+  }
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
+    if (writing.current) return
     const outcome = prepare(commit)
     if (typeof outcome === "string") return void showFailure(outcome)
     return outcome

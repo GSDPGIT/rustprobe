@@ -13,7 +13,7 @@ import {
   } from "@/components/ui"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
-import { useConfirmDelete, useTextField, useFormSave } from "@/lib/useDialogSave"
+import { useConfirmDelete, useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { EmptyBox, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
 const GLOBAL_KEY = "__all__", SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/, RESERVED = new Set(["api", "admin"])
@@ -32,6 +32,7 @@ export const extractPageNodeIds = (item: Partial<StatusPageItem>): number[] =>
 export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial: Partial<StatusPageItem>; nodes: Node[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
   const [slug, setSlug] = useState(initial.slug ?? "")
+  const cleanSlug = slug.trim().toLowerCase()
   const title = useTextField("状态页标题", initial.title, 64)
   const subtitle = useTextField("副标题说明（可选）", initial.subtitle, 120)
   const logoUrl = useTextField("自定义 Logo URL（可选）", initial.logo_url, 256)
@@ -40,7 +41,6 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   const [showHardware, setShowHardware] = useState(initial.show_hardware ?? false), [showMatrix, setShowMatrix] = useState(initial.show_matrix ?? true)
 
   const [saving, handleSubmit] = useFormSave(onClose, commit => {
-    const cleanSlug = slug.trim().toLowerCase()
     if (!SLUG_RE.test(cleanSlug)) return "路径标识 (slug) 需以小写字母或数字开头，仅含小写字母、数字和连字符"
     if (RESERVED.has(cleanSlug)) return "路径标识 (slug) 不能使用保留字 api 或 admin"
     if (!title.text) return "请填写状态页标题"
@@ -60,7 +60,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
       <Columns>
         <LiteralField
           label="路径标识 (slug)"
-          hint={`公开访问地址：/s/${slug.trim().toLowerCase() || "example"}`}
+          hint={`公开访问地址：/s/${cleanSlug || "example"}`}
           autoFocus={!editing}
           maxLength={48}
           styleKey="lower"
@@ -95,21 +95,25 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
 
 export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: Partial<IncidentItem>; pages: StatusPageItem[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
-  const [scope, setScope] = useState(initial.page_slug || GLOBAL_KEY)
-  const title = useTextField("标题", initial.title, 100)
-  const [severity, setSeverity] = useState<IncidentSeverity>(initial.severity ?? "warning")
-  const [status, setStatus] = useState<IncidentStatus>((initial.status as string | undefined) === "maintenance" ? "scheduled" : initial.status ?? "investigating")
-  const [body, setBody] = useState(initial.body ?? "")
+  const { draft, set, replace, field } = useDraft(() => ({
+    scope: initial.page_slug || GLOBAL_KEY,
+    title: initial.title ?? "",
+    severity: initial.severity ?? "warning",
+    status: (initial.status as string | undefined) === "maintenance" ? "scheduled" as const : initial.status ?? "investigating",
+    body: initial.body ?? "",
+  }))
+  const { scope, status, severity, body } = draft
 
   const insertStamp = () => {
     const dt = new Date(), p = (n: number) => String(n).padStart(2, "0")
     const stamp = `[${p(dt.getMonth() + 1)}-${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())}] `
-    setBody((prev) => (prev.trim() ? `${prev.trimEnd()}\n${stamp}` : stamp))
+    replace(prev => ({ ...prev, body: prev.body.trim() ? `${prev.body.trimEnd()}\n${stamp}` : stamp }))
   }
 
   const [saving, handleSubmit] = useFormSave(onClose, commit => {
-    if (!title.text) return "请填写故障或维护公告标题"
-    const payload = { page_slug: scope === GLOBAL_KEY ? "" : scope, title: title.text, severity, status, body: body.trim() }
+    const title = draft.title.trim()
+    if (!title) return "请填写故障或维护公告标题"
+    const payload = { page_slug: scope === GLOBAL_KEY ? "" : scope, title, severity, status, body: body.trim() }
     return commit(() => saveIncident(initial, payload), editing ? "公告时间轴已更新" : "公告已发布", onSaved)
   })
 
@@ -117,21 +121,21 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
     <DialogFormShell title={editing ? "更新故障与维护公告" : "发布故障与维护公告"} description="公告将实时同步到对应的公开状态页横幅与时间轴，并写入状态页的 RSS 2.0 订阅源。"
       submitLabel={editing ? "保存进展" : "立即发布"} noValidate preventAutoFocus descriptionClass="" saving={saving}
       maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl" onClose={onClose} onSubmit={handleSubmit}>
-      <TextField {...title.input}
+      <TextField label="标题" maxLength={100} {...field("title")}
         autoFocus={!editing}
         placeholder="例如：香港核心机房上游国际海缆计划割接"
       />
       <Columns columns={3}>
-        <ChoiceField label="展示范围" value={scope} onValueChange={setScope}>
+        <ChoiceField label="展示范围" value={scope} onValueChange={value => set("scope", value)}>
           <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
           {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
         </ChoiceField>
-        <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={setSeverity} />
-        <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={setStatus} />
+        <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={value => set("severity", value)} />
+        <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={value => set("status", value)} />
       </Columns>
       <Field label="时间轴进展记录" hint="建议每行一条带时间点的处理记录，清晰呈现排查与恢复过程"
         action={<button type="button" onClick={insertStamp} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><Clock className="size-3" /> 插入当前时间</button>}>
-        <textarea rows={5} className={`${TEXTAREA} text-xs`} placeholder="[12-01 21:00] 监控发现部分跨境链路延迟升高，正在切换备用路由…" value={body} onChange={(e) => setBody(e.target.value)} />
+        <textarea rows={5} className={`${TEXTAREA} text-xs`} placeholder="[12-01 21:00] 监控发现部分跨境链路延迟升高，正在切换备用路由…" value={body} onChange={(e) => set("body", e.target.value)} />
       </Field>
     </DialogFormShell>
   )

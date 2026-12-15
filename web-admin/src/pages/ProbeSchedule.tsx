@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
@@ -13,7 +13,8 @@ import {
   TableCell,
   TableRow,
 } from "@/components/ui"
-import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type LatencyMatrixResponse, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
+import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
+import { useCollection, useResource } from "@/lib/useCollection"
 import { showFailure, useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
 import { CertDaysBadge, JitterBadge, PingByNode, PingForm, ProbeTable, StatusBadge } from "./probes/ProbeDialogs"
@@ -32,33 +33,26 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
   const [tabSel, setTabSel] = useState<{ src: "probe" | "path"; val: "probe" | "path" } | null>(null)
   const tab: "probe" | "path" = !isAdmin ? "probe" : tabSel?.src === initialTab ? tabSel.val : initialTab
 
-  const [tasks, setTasks] = useState<PingTask[] | null>(null)
-  const [matrix, setMatrix] = useState<LatencyMatrixResponse | null>(null)
   const [spinning, setSpinning] = useState(false)
+  const finish = useCallback(() => setSpinning(false), [])
+  const { rows: tasks, refresh: loadTasks } = useCollection(fetchPingTasks, false, { enabled: false, settled: finish })
+  const { data, error: matrixError, refresh: loadMatrix } = useResource(fetchLatencyMatrix, false)
+  const matrix = matrixError ? null : data
   const [editing, setEditing] = useState<Partial<PingTask> | null>(null)
   const [mode, setMode] = useState<"task" | "node">("task")
-  const revRef = useRef(0)
 
   const pickTab = (next: "probe" | "path") => { setTabSel({ src: initialTab, val: next }); onTabChange?.(next) }
 
+  // Both requests start together. Only the task list owns the refresh
+  // indicator; a slow or failed ranking never blocks the editor.
   const reload = useCallback(() => {
-    const rev = ++revRef.current
-    void fetchLatencyMatrix(24)
-      .then((result) => {
-        if (rev === revRef.current) setMatrix(result)
-      })
-      .catch((err: Error) => {
-        if (rev !== revRef.current) return
-        setMatrix(null)
-        showFailure(`延迟排行加载失败：${err.message}`)
-      })
-    return fetchPingTasks()
-      .then((items) => rev === revRef.current && setTasks(items))
-      .catch((e: Error) => { if (rev === revRef.current) { showFailure(e); setTasks((p) => p ?? []) } })
-      .finally(() => { if (rev === revRef.current) setSpinning(false) })
-  }, [])
-
-  useEffect(() => { void reload(); const r = revRef; return () => { r.current++ } }, [nodes.length, reload])
+    void loadMatrix()
+    return loadTasks()
+  }, [loadMatrix, loadTasks])
+  useEffect(() => { void reload() }, [nodes.length, reload])
+  useEffect(() => {
+    if (matrixError) showFailure(`延迟排行加载失败：${matrixError.message}`)
+  }, [matrixError])
 
   const health = useMemo(() => summarizeLatencyHealth(nodes, matrix), [nodes, matrix])
   const drag = useDragOrder(tasks ?? [], "ping-tasks", reload)

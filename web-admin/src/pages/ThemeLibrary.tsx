@@ -1,5 +1,6 @@
-import { showFailure } from "@/lib/useDialogSave"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { showFailure, usePendingAction } from "@/lib/useDialogSave"
+import { useRef, useState } from "react"
+import { useCollection } from "@/lib/useCollection"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, Help } from "@/components/FieldKit"
@@ -17,24 +18,16 @@ import {
 import { api, configFields, upload } from "@/lib/controlClient"
 import { type ThemeItem, ThemeSettingsDialog } from "@/pages/themes/ThemeSettingsDialog"
 
+const listThemes = async () => (await api<{ themes: ThemeItem[] }>("/themes")).themes
+
 export function Themes() {
-  const [items, setItems] = useState<ThemeItem[] | null>(null)
-  const [job, setJob] = useState("")
+  const { rows: items, refresh: loadList, replace: setItems } = useCollection(listThemes)
+  const [job, withJob] = usePendingAction("")
   const [removing, setRemoving] = useState<ThemeItem | null>(null)
   const [zoomed, setZoomed] = useState<ThemeItem | null>(null)
   const [editing, setEditing] = useState<{ theme: ThemeItem; saved: Record<string, unknown> } | null>(null)
   const [repoUrl, setRepoUrl] = useState("")
   const archiveInput = useRef<HTMLInputElement>(null)
-
-  const loadList = useCallback(() => {
-    api<{ themes: ThemeItem[] }>("/themes").then((r) => setItems(r.themes)).catch((e: Error) => { showFailure(e); setItems((cur) => cur ?? []) })
-  }, [])
-  useEffect(() => { loadList() }, [loadList])
-
-  const withJob = async (tag: string, fn: () => Promise<void>) => {
-    setJob(tag)
-    try { await fn() } catch (e) { showFailure(e) } finally { setJob("") }
-  }
 
   const pickTheme = async (short: string) => {
     try {

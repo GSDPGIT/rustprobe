@@ -89,7 +89,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
       badge={<Flow gap={1.5}>{warnCnt > 0 && <StatusPill tone="crit" className="tnum text-xs">{warnCnt} 项预警</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个域名</Badge></Flow>}>
       <Flow wrap split>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><GlobeLock className="size-3.5 shrink-0" /><span>防止因忘记续费域名、缺少中间证书导致移动端报错或上游 DNS 污染劫持。</span></span>
-        {isAdmin && <Button size="sm" onClick={() => setDraft({ name: "", domain: "", port: 443, expect_dns: "", interval_secs: 3600, alert_days: 14 })}><Plus className="size-4" /> 添加域名监控</Button>}
+        {isAdmin && <Button size="sm" onClick={() => setDraft({})}><Plus className="size-4" /> 添加域名监控</Button>}
       </Flow>
       {rows.length > 0 ? (
         <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
