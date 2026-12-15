@@ -45,9 +45,6 @@ pub type Shared = Arc<App>;
 const DEFAULT_LISTEN: &str = "127.0.0.1:28080";
 
 #[derive(Default, Clone)]
-pub struct FxRatesCache { pub fetched_at: i64, pub next_retry_at: i64, pub source: String, pub rates: HashMap<String, f64> }
-
-#[derive(Default, Clone)]
 pub struct Releases { pub read_at: i64, pub hub: String, pub agent: String }
 
 // Live readings and their owners have the same lifetime, but independent
@@ -80,9 +77,23 @@ impl Fleet {
 
 #[derive(Default)]
 struct RemoteCache {
-    versions: Mutex<Releases>,
-    rates: Mutex<FxRatesCache>,
-    refreshing: tokio::sync::Mutex<()>,
+    versions: RemoteValue<Releases>,
+    rates: RemoteValue<api::RateBook>,
+}
+
+// One independent async lock per upstream. A cancelled loader releases
+// its slot without publishing a partially built value.
+#[derive(Default)]
+struct RemoteValue<T>(tokio::sync::Mutex<T>);
+
+impl<T: Clone> RemoteValue<T> {
+    async fn current(&self, fresh: fn(&T, i64) -> bool, load: impl std::future::Future<Output = T>) -> T {
+        let mut slot = self.0.lock().await;
+        if !fresh(&slot, chrono::Utc::now().timestamp()) {
+            *slot = load.await;
+        }
+        slot.clone()
+    }
 }
 
 pub struct App {

@@ -26,8 +26,22 @@ pub struct Span {
     pub hourly: bool,
 }
 
-#[cfg(test)]
 impl Span {
+    /// Align the sample window to an integral number of retention buckets.
+    pub(crate) fn chart(now: i64, hours: i64, points: Option<i64>) -> Self {
+        let budget = points.unwrap_or(1_440).clamp(60, 1_440);
+        let seconds = hours * 3_600;
+        let resolution = match hours > super::DETAIL_DAYS * 24 {
+            true => 3_600,
+            false => 60,
+        };
+        let buckets = seconds / resolution;
+        let step = resolution * ((buckets - 1) / budget + 1);
+        let since = (now - seconds).div_euclid(step) * step;
+        Self { since, step, hourly: resolution == 3_600 }
+    }
+
+    #[cfg(test)]
     pub fn minutes(since: i64, step: i64) -> Self {
         Self { since, step, hourly: false }
     }

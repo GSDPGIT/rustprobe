@@ -1060,7 +1060,7 @@ mod tests {
             r#"{"t":"{{title}}","m":"{{message}}","n":"{{node}}","s":"{{site}}","x":"{{other}}"}"#,
             &sample,
             r#"hub "1""#,
-            Zone::System,
+            Zone::default(),
             true,
         );
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(parsed["m"], "l1\nl2");
         assert_eq!(parsed["n"], r#"a"b\c"#);
         assert_eq!(parsed["x"], "{{other}}");
-        let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::System, false);
+        let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::default(), false);
         assert_eq!(mixed, "{{other{{message}}test {{");
 
         assert_eq!(setting_error("notify_webhook_body", DEFAULT_BODY), None);

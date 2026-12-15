@@ -53,21 +53,15 @@ pub use themes::{
 };
 pub use uploads::{db_backup, db_restore, db_stats, db_vacuum, MAX_CHUNK, MAX_RESTORE};
 pub(crate) use views::{gzip_bytes, invalidate_snapshot, report_contract};
-pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, ViewCache};
+pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, RateBook, ViewCache};
 pub use crate::{App, Shared};
 
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::Arc;
 
-    use axum::body::Body;
-    use axum::extract::{ConnectInfo, Path, Query, State};
-    use axum::http::{header, HeaderMap, Method, StatusCode};
-    use axum::Json;
-    use chrono::Utc;
-    use serde_json::{json, Value};
-
+    use axum::{body::{to_bytes, Body}, http::Method};
+    use super::endpoint::*;
     use super::guard::{
         check_provisioning, is_cross_site_mutation, is_foreign_origin, origin_matches_host,
         OperatorUser,
@@ -81,66 +75,77 @@ mod tests {
     use super::*;
     use crate::db::{Db, Node, NodePatch, PingTask, StatusPageInput};
 
-    fn test_app() -> Arc<App> {
-        Arc::new(App::for_test(Db::memory()))
+    fn test_app() -> Shared {
+        Shared::new(App::for_test(Db::memory()))
+    }
+
+    async fn response_json(response: Response, limit: usize) -> anyhow::Result<Value> {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), limit).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    fn grouped(app: &App, name: &str, group: &str, public: bool, key: &str) -> anyhow::Result<i64> {
+        let node = Node { name: name.into(), group: group.into(), public, ..Node::default() };
+        app.db.create_node(&node, key)
+    }
+
+    async fn save_page(app: &Shared, id: Option<i64>, body: Value) -> anyhow::Result<crate::db::StatusPageRow> {
+        let input = Json(serde_json::from_value(body)?);
+        let saved = admin_save_status_page(Admin(app.clone()), id.map(Path), Ok(input)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        Ok(app.db.status_page_by_slug("demo")?.expect("saved demo page"))
+    }
+
+    async fn page_count(app: &Shared) -> anyhow::Result<usize> {
+        let page = public_status_page(State(app.clone()), Path("demo".into())).await;
+        let data = response_json(page, 65536).await?;
+        Ok(data["nodes"].as_array().expect("page nodes").len())
     }
 
     #[tokio::test]
-    async fn regression_page_metadata_keeps_scope_until_explicit_clear() {
+    async fn regression_page_metadata_keeps_scope_until_explicit_clear() -> anyhow::Result<()> {
         let app = test_app();
         for (name, group, public) in [("A", "one", true), ("B", "two", true), ("C", "one", false)] {
-            app.db.create_node(&Node { name: name.into(), group: group.into(), public, ..Default::default() },
-                &format!("fixture-{name}")).unwrap();
+            grouped(&app, name, group, public, &format!("fixture-{name}"))?;
         }
-        let input: StatusPageBody = serde_json::from_value(json!({
+        let page = save_page(&app, None, json!({
             "slug": "demo", "title": "Before", "groups": "one", "node_ids": []
-        })).unwrap();
-        let res = admin_save_status_page(Admin(app.clone()), None, Ok(Json(input))).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let page = app.db.status_page_by_slug("demo").unwrap().unwrap();
-        let count = |app: Shared| async move {
-            let res = public_status_page(State(app), Path("demo".into())).await;
-            let data: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
-            data["nodes"].as_array().unwrap().len()
-        };
-        let before = count(app.clone()).await;
-        let body: StatusPageBody = serde_json::from_value(json!({
+        })).await?;
+        let before = page_count(&app).await?;
+        let updated = save_page(&app, Some(page.id), json!({
             "slug": "demo", "title": "After", "subtitle": "", "logo_url": "", "custom_domain": "",
             "node_ids": [], "nodes": [], "show_hardware": false, "show_matrix": true
-        })).unwrap();
-        let save = admin_save_status_page(Admin(app.clone()), Some(Path(page.id)), Ok(Json(body))).await;
-        assert_eq!(save.status(), StatusCode::OK);
-        let after = count(app.clone()).await;
-        let updated = app.db.status_page_by_slug("demo").unwrap().unwrap();
+        })).await?;
+        let after = page_count(&app).await?;
         assert_eq!((before, after), (1, 1));
         assert_eq!(updated.groups, "one");
-        let clear = serde_json::from_value(json!({
+        save_page(&app, Some(page.id), json!({
             "slug": "demo", "title": "All public", "groups": [], "node_ids": []
-        })).unwrap();
-        let save = admin_save_status_page(Admin(app.clone()), Some(Path(page.id)), Ok(Json(clear))).await;
-        assert_eq!(save.status(), StatusCode::OK);
-        assert_eq!(count(app).await, 2);
+        })).await?;
+        assert_eq!(page_count(&app).await?, 2);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn incident_node_scope_distinguishes_omission_and_clear() {
+    async fn incident_node_scope_distinguishes_omission_and_clear() -> anyhow::Result<()> {
         let app = test_app();
-        let input = serde_json::from_value(json!({
-            "title": "Investigate", "node_ids": [3, 7]
-        })).unwrap();
-        let res = admin_save_incident(Admin(app.clone()), None, Ok(Json(input))).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let id = app.db.incidents().unwrap()[0].id;
+        let mut id = None;
         for (payload, expected) in [
+            (json!({"title":"Investigate", "node_ids":[3, 7]}), vec![3, 7]),
             (json!({"title":"Edited"}), vec![3, 7]),
             (json!({"title":"Retargeted", "node_ids":[5]}), vec![5]),
             (json!({"title":"Cleared", "node_ids":[]}), vec![]),
         ] {
-            let body = serde_json::from_value(payload).unwrap();
-            let res = admin_save_incident(Admin(app.clone()), Some(Path(id)), Ok(Json(body))).await;
-            assert_eq!(res.status(), StatusCode::OK);
-            assert_eq!(app.db.incidents().unwrap()[0].node_ids, expected);
+            let body = Json(serde_json::from_value(payload)?);
+            let res = admin_save_incident(Admin(app.clone()), id.map(Path), Ok(body)).await;
+            assert_eq!(res.status(), StatusCode::OK, "incident {id:?}");
+            let incidents = app.db.incidents()?;
+            assert_eq!(incidents.len(), 1);
+            assert_eq!(incidents[0].node_ids, expected);
+            id = Some(incidents[0].id);
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -211,16 +216,16 @@ mod tests {
         assert_eq!(app.db.node(east).unwrap().unwrap().mute_until, 0);
         let saved = apply(vec![east, east]).await;
         assert_eq!(saved.status(), StatusCode::OK);
-        let response = axum::body::to_bytes(saved.into_body(), 1024).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&response).unwrap()["affected"], 1);
+        let response = response_json(saved, 1024).await.expect("batch update response");
+        assert_eq!(response["affected"], 1);
         assert_eq!(app.db.node(east).unwrap().unwrap().mute_until, 500);
         assert_eq!(app.db.node(west).unwrap().unwrap().mute_until, 0);
     }
 
-    fn site_app(site: &str) -> Arc<App> {
+    fn site_app(site: &str) -> Shared {
         let mut app = App::for_test(Db::memory());
         app.site = site.to_owned();
-        Arc::new(app)
+        Shared::new(app)
     }
 
     fn same_origin_hdrs() -> HeaderMap {
@@ -362,11 +367,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_subscriptions_dedup_and_badges_escape_xml() {
+    async fn status_subscriptions_dedup_and_badges_escape_xml() -> anyhow::Result<()> {
         let app = test_app();
-        app.db
-            .create_status_page(&StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..Default::default() })
-            .unwrap();
+        let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..StatusPageInput::default() };
+        app.db.create_status_page(&page)?;
         let peer = ConnectInfo(SocketAddr::from(([198, 51, 100, 77], 40000)));
         let call = |target: &str| {
             subscribe_status_page(
@@ -375,11 +379,9 @@ mod tests {
                 Ok(Json(StatusSubscribeBody { kind: "webhook".into(), target: target.into() })),
             )
         };
-        let r1 = call("https://hooks.example.com/a").await;
-        assert_eq!(r1.status(), StatusCode::OK);
-        let b1: Value = serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), usize::MAX).await.unwrap()).unwrap();
-        let r2 = call("https://hooks.example.com/a").await;
-        let b2: Value = serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let subscribe = || call("https://hooks.example.com/a");
+        let b1 = response_json(subscribe().await, usize::MAX).await?;
+        let b2 = response_json(subscribe().await, usize::MAX).await?;
         assert_eq!(b1["id"], b2["id"]);
 
         let svg_resp = badge_summary(
@@ -388,11 +390,12 @@ mod tests {
         )
         .await;
         assert_eq!(svg_resp.status(), StatusCode::OK);
-        let svg_text = String::from_utf8(axum::body::to_bytes(svg_resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        let bytes = to_bytes(svg_resp.into_body(), usize::MAX).await?;
+        let svg_text = std::str::from_utf8(&bytes)?;
         assert!(!svg_text.contains("<script>"));
         assert!(svg_text.contains("&lt;script&gt;"));
 
-        let nid = app.db.create_node(&Node { name: "tokyo".into(), group: "jp".into(), public: true, ..Default::default() }, "tok-jp").unwrap();
+        let nid = grouped(&app, "tokyo", "jp", true, "tok-jp")?;
         let op = OperatorUser(crate::db::SessionMeta {
             expires_at: i64::MAX,
             user_id: 2,
@@ -408,5 +411,6 @@ mod tests {
         )
         .await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        Ok(())
     }
 }

@@ -60,31 +60,23 @@ impl GhRelease {
     }
 }
 
-pub async fn versions(Admin(app): Admin) -> Json<Value> {
-    let cached = crate::db::lock(&app.cache.versions).clone();
-    let now_ts = Utc::now().timestamp();
-    let current = if is_release_fresh(&cached, now_ts) {
-        cached
-    } else {
-        let fetch = async |slug: &str| {
-            query_latest_release(&app, slug).await.ok().map(|release| release.version().to_owned())
-        };
-        let (hub_repo, agent_repo) = (crate::hub_repo(), crate::agent_repo());
-        let (hub_ver, agent_ver) = if hub_repo == agent_repo {
-            let latest = fetch(&hub_repo).await;
-            (latest.clone(), latest)
-        } else {
-            tokio::join!(fetch(&hub_repo), fetch(&agent_repo))
-        };
-        let refreshed = crate::Releases {
-            read_at: Utc::now().timestamp(),
-            hub: hub_ver.unwrap_or_default(),
-            agent: agent_ver.unwrap_or_default(),
-        };
-        *crate::db::lock(&app.cache.versions) = refreshed.clone();
-        refreshed
+async fn fetch_versions(app: &App) -> crate::Releases {
+    let fetch = async |slug: &str| {
+        query_latest_release(app, slug).await.ok().map(|release| release.version().to_owned()).unwrap_or_default()
     };
+    let (hub, agent) = (crate::hub_repo(), crate::agent_repo());
+    let (hub, agent) = match hub == agent {
+        true => {
+            let common = fetch(&hub).await;
+            (common.clone(), common)
+        }
+        false => tokio::join!(fetch(&hub), fetch(&agent)),
+    };
+    crate::Releases { read_at: Utc::now().timestamp(), hub, agent }
+}
 
+pub async fn versions(Admin(app): Admin) -> Json<Value> {
+    let current = app.cache.versions.current(is_release_fresh, fetch_versions(&app)).await;
     Json(json!({
         "hub": env!("CARGO_PKG_VERSION"),
         "hub_latest": current.hub,
@@ -106,11 +98,7 @@ pub(crate) fn parse_github_repo(url: &str) -> Option<(&str, &str)> {
     let (owner, tail) = url.strip_prefix("https://github.com/")?.split_once('/')?;
     let raw_repo = tail.split(['/', '?', '#']).next()?;
     let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
-    if is_safe_segment(owner) && is_safe_segment(repo) {
-        Some((owner, repo))
-    } else {
-        None
-    }
+    (is_safe_segment(owner) && is_safe_segment(repo)).then_some((owner, repo))
 }
 
 async fn resolve_theme_release(app: &App, owner: &str, repo: &str) -> anyhow::Result<GhRelease> {

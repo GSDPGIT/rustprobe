@@ -129,7 +129,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
 
     with_public_cors(Json(PublicStatus {
         domain_watches,
-        fleet_sla_30d: fleet.sla,
+        fleet_sla_30d: fleet.sla(),
         incidents,
         matrix,
         nodes: fleet.nodes,

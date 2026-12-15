@@ -12,7 +12,7 @@ use super::guard::{
     json_answer, no_such_node, with_public_cors, Admin,
 };
 use crate::db::deser_string_or_csv;
-use super::views::{cached_sla, export_fleet, with_visible_nodes};
+use super::views::{cached_sla, export_fleet, with_visible_nodes, FleetTotals};
 use crate::agent_ws;
 use crate::auth::authed;
 use crate::db::{self, Traffic};
@@ -101,154 +101,95 @@ fn wrap_svg(svg: String) -> Response {
     ))
 }
 
-pub async fn badge_summary(State(app): State<Shared>, Query(query): Query<BadgeQuery>) -> Response {
-    if !app.public_page() {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "请求的内容不存在"));
-    }
-    let is_light = query.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("light"));
-    let fallback_name = app
-        .db
-        .get("site_name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "RustProbe".to_owned());
-    let label = query
-        .label
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&fallback_name);
-
-    let rendered = with_visible_nodes(&app, false, None, |views| {
-        let mut total = 0_usize;
-        let mut online = 0_usize;
-        let mut sla_acc = 0.0_f64;
-        let mut sla_n = 0_usize;
-        let mut rx_bps = 0.0_f64;
-        let mut tx_bps = 0.0_f64;
-
-        for view in views.iter() {
-            total += 1;
-            online += usize::from(view.online);
-            if let Some(pct) = view.sla_30d {
-                sla_acc += pct;
-                sla_n += 1;
-            }
-            if let Some(mv) = &view.metrics {
-                let rate = |key| mv.report.figure(key).and_then(serde_json::Number::as_f64).unwrap_or_default();
-                rx_bps += rate("net_rx");
-                tx_bps += rate("net_tx");
-            }
-        }
-
-        let sla_label = if sla_n > 0 {
-            format!("SLA {:.2}%", sla_acc / sla_n as f64)
-        } else {
-            "SLA --".to_owned()
-        };
-        let status = format!(
-            "在线 {online}/{total} · {sla_label} · ↓{} ↑{}",
-            compact_rate(rx_bps),
-            compact_rate(tx_bps),
-        );
-        let dot = if total == 0 {
-            "#94a3b8"
-        } else if online == total {
-            "#10b981"
-        } else if online > 0 {
-            "#f59e0b"
-        } else {
-            "#ef4444"
-        };
-        build_badge_svg(label, &status, dot, is_light)
-    });
-
-    match rendered {
-        Ok(svg) => wrap_svg(svg),
-        Err(err) => with_public_cors(fail(err)),
+impl BadgeQuery {
+    fn render(&self, fallback: &str, status: &str, color: &str) -> Response {
+        let light = self.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("light"));
+        let label = self.label.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
+        wrap_svg(build_badge_svg(label, status, color, light))
     }
 }
 
-pub async fn badge_node(
-    State(app): State<Shared>,
-    Path(tail): Path<String>,
-    Query(query): Query<BadgeQuery>,
-) -> Response {
+fn missing_badge() -> Response {
+    with_public_cors(answer(StatusCode::NOT_FOUND, "请求的内容不存在"))
+}
+
+pub async fn badge_summary(State(app): State<Shared>, Query(query): Query<BadgeQuery>) -> Response {
     if !app.public_page() {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "请求的内容不存在"));
+        return missing_badge();
     }
-    let Some(id) = tail.strip_suffix(".svg").and_then(|s| s.parse::<i64>().ok()) else {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "请求的内容不存在"));
-    };
-    let node = match app.db.node(id) {
-        Ok(Some(row)) if row.public => row,
-        Ok(_) => return with_public_cors(answer(StatusCode::NOT_FOUND, "请求的内容不存在")),
+    let site = app.db.get("site_name").filter(|s| !s.trim().is_empty());
+    let summary = with_visible_nodes(&app, false, None, |views| {
+        let mut counts = FleetTotals::default();
+        let (mut rx, mut tx) = (0.0, 0.0);
+        for view in views.iter() {
+            counts.include(&view);
+            if let Some(metrics) = view.metrics {
+                rx += metrics.report.net_rx().and_then(|n| n.as_f64()).unwrap_or_default();
+                tx += metrics.report.net_tx().and_then(|n| n.as_f64()).unwrap_or_default();
+            }
+        }
+        (counts, rx, tx)
+    });
+    let (counts, rx, tx) = match summary {
+        Ok(stats) => stats,
         Err(err) => return with_public_cors(fail(err)),
     };
+    let sla = counts.mean().map_or_else(|| "SLA --".into(), |v| format!("SLA {v:.2}%"));
+    let status = format!("在线 {}/{} · {sla} · ↓{} ↑{}", counts.online, counts.total, compact_rate(rx), compact_rate(tx));
+    let color = match (counts.total, counts.online) {
+        (0, _) => "#94a3b8",
+        (_, 0) => "#ef4444",
+        (n, up) if n == up => "#10b981",
+        _ => "#f59e0b",
+    };
+    query.render(site.as_deref().unwrap_or("RustProbe"), &status, color)
+}
 
-    let is_light = query.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("light"));
+type NodeBadge = (Path<String>, Query<BadgeQuery>);
+
+pub async fn badge_node(State(app): State<Shared>, (Path(tail), Query(query)): NodeBadge) -> Response {
+    let id = tail.strip_suffix(".svg").and_then(|s| s.parse::<i64>().ok());
+    let Some(id) = id.filter(|_| app.public_page()) else { return missing_badge() };
+    let node = match app.db.node(id) {
+        Ok(Some(row)) if row.public => row,
+        Ok(_) => return missing_badge(),
+        Err(err) => return with_public_cors(fail(err)),
+    };
     let now = Utc::now();
-    let hub_zone = app.db.hub_zone();
-    let sla_val = cached_sla(&app, now, &hub_zone).get(&id).and_then(|s| s.0);
+    let sla = cached_sla(&app, now, &app.db.hub_zone()).get(&id).and_then(|s| s.0);
     let cc = node.region();
-    let default_lbl = if cc.is_empty() {
-        node.name.clone()
-    } else {
-        format!("[{cc}] {}", node.name)
+    let fallback = match cc.is_empty() {
+        true => node.name,
+        false => format!("[{cc}] {}", node.name),
     };
-    let label = query
-        .label
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&default_lbl);
-
-    let (online, cpu, mem) = {
-        let agents = app.agents();
-        match agents.get(&id) {
-            Some(agent) => {
-                let cpu_pct = agent
-                    .metrics
-                    .as_deref()
-                    .and_then(|r| r.figure("cpu"))
-                    .and_then(serde_json::Number::as_f64);
-                let mem_pct = agent.metrics.as_deref().and_then(|r| {
-                    let used = r.figure("mem_used")?.as_f64()?;
-                    let total = r
-                        .figure("mem_total")
-                        .and_then(serde_json::Number::as_f64)
-                        .or(if node.mem_total > 0 { Some(node.mem_total as f64) } else { None })?;
-                    if total > 0.0 { Some(used * 100.0 / total) } else { None }
-                });
-                (true, cpu_pct, mem_pct)
-            }
-            None => (false, None, None),
-        }
+    // Hold only a shared reading while formatting this badge.
+    let (online, report) = {
+        let registry = app.agents();
+        let entry = registry.get(&id);
+        (entry.is_some(), entry.and_then(|a| a.metrics.clone()))
     };
-
     let muted = node.mute_until > now.timestamp();
-    let sla_tail = sla_val.map(|v| format!(" · SLA {v:.1}%")).unwrap_or_default();
-    let (dot, status) = if muted {
-        let mut txt = "维护中".to_owned();
-        if online {
-            if let Some(c) = cpu {
-                txt.push_str(&format!(" · CPU {c:.0}%"));
+    let (color, title) = match (muted, online) {
+        (true, _) => ("#06b6d4", "维护中"),
+        (_, true) => ("#10b981", "在线"),
+        _ => ("#ef4444", "离线"),
+    };
+    let mut status = title.to_owned();
+    if let Some(reading) = report {
+        if let Some(cpu) = reading.cpu().and_then(|n| n.as_f64()) {
+            status.push_str(&format!(" · CPU {cpu:.0}%"));
+        }
+        if !muted {
+            let capacity = reading.mem_total().and_then(|n| n.as_f64()).unwrap_or(node.mem_total as f64);
+            if let Some(used) = reading.mem_used().and_then(|n| n.as_f64()).filter(|_| capacity > 0.0) {
+                status.push_str(&format!(" · 内存 {:.0}%", used * 100.0 / capacity));
             }
         }
-        txt.push_str(&sla_tail);
-        ("#06b6d4", txt)
-    } else if online {
-        let mut txt = "在线".to_owned();
-        if let Some(c) = cpu {
-            txt.push_str(&format!(" · CPU {c:.0}%"));
-        }
-        if let Some(m) = mem {
-            txt.push_str(&format!(" · 内存 {m:.0}%"));
-        }
-        txt.push_str(&sla_tail);
-        ("#10b981", txt)
-    } else {
-        ("#ef4444", format!("离线{sla_tail}"))
-    };
-
-    wrap_svg(build_badge_svg(label, &status, dot, is_light))
+    }
+    if let Some(value) = sla {
+        status.push_str(&format!(" · SLA {value:.1}%"));
+    }
+    query.render(&fallback, &status, color)
 }
 
 // ---- Scoped API Keys, Prometheus, Fleet & Widget APIs ----
@@ -468,9 +409,9 @@ pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
     let fleet = export_fleet(&app, now, &nodes, true);
     let summary = json!({
         "total": nodes.len(),
-        "online": fleet.online,
-        "offline": nodes.len() - fleet.online,
-        "fleet_sla_30d": fleet.sla,
+        "online": fleet.totals.online,
+        "offline": nodes.len() - fleet.totals.online,
+        "fleet_sla_30d": fleet.sla(),
     });
     with_public_cors((
         [(header::CACHE_CONTROL, "no-store")],

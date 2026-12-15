@@ -16,10 +16,9 @@ use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
         gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
-        with_visible_nodes, write_snapshot, FleetRows, NodeView, SNAPSHOT_TTL_MS,
+        with_visible_nodes, write_snapshot, FleetRows, NodeView, Presence, SNAPSHOT_TTL_MS,
     },
 };
-use crate::agent_ws;
 use crate::auth::current_session;
 use crate::db::{self, IncidentRow, SessionMeta};
 
@@ -237,55 +236,13 @@ impl Write for Fnv64 {
     }
 }
 
-// These are the only metrics sent without a complete node replacement.
-struct FastMetrics<'a>(&'a agent_ws::Report);
-
-impl Serialize for FastMetrics<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        macro_rules! send_numbers {
-            ($($field:ident),+) => {
-                $(if let Some(number) = self.0.$field() {
-                    map.serialize_entry(stringify!($field), number)?;
-                })+
-            };
-        }
-        send_numbers!(cpu, disk_used, mem_used, net_rx, net_tx, procs, swap_used, tcp, temp, udp, uptime);
-        map.end()
-    }
-}
-
-struct SlowMetrics<'a>(&'a super::views::MetricsView<'a>);
-
-impl Serialize for SlowMetrics<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut out = serializer.serialize_map(None)?;
-        let mv = self.0;
-        let r = mv.report;
-        out.serialize_entry("iface", &if mv.full { r.iface() } else { None })?;
-        macro_rules! send_fields {
-            ($($field:ident),+) => {
-                $(out.serialize_entry(stringify!($field), &r.$field())?;)+
-            };
-        }
-        send_fields!(
-            load, disks, containers, containers_running, containers_total, cpu_iowait,
-            cpu_steal, disk_read, disk_write, gpus, mem_cached, oom_kills, pve,
-            routes, services, smart, ssh_failed
-        );
-        out.serialize_entry("ssh_status", &if mv.full { r.ssh_status() } else { None })?;
-        send_fields!(unlocks, ups, zfs);
-        out.end()
-    }
-}
-
 struct Metadata<'a>(&'a NodeView<'a>);
 
 impl Serialize for Metadata<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         self.0.write_fields(&mut map, true)?;
-        map.serialize_entry("slow_metrics", &self.0.metrics.as_ref().map(SlowMetrics))?;
+        map.serialize_entry("slow_metrics", &self.0.metrics.as_ref().map(|metrics| metrics.metadata()))?;
         map.end()
     }
 }
@@ -306,25 +263,35 @@ pub(crate) struct DeltaState {
     incidents_hash: u64,
 }
 
-// One projection feeds the per-frame fingerprint and every subscriber.
-// Age is wire-only: it advances even without an incoming measurement.
-#[derive(Serialize)]
-struct Meters {
-    mute_until: i64,
-    day_rx: i64,
-    day_tx: i64,
-    month_rx: i64,
-    month_tx: i64,
-    month_used: i64,
-    total_rx: i64,
-    total_tx: i64,
+// One ordered counter list feeds both the changing fingerprint and the
+// flattened upsert. Do not send the complete billing record in a delta.
+macro_rules! meter_projection {
+    ($($counter:ident),+; $($total:ident),+) => {
+        #[derive(Serialize)]
+        struct Meters {
+            mute_until: i64,
+            $($counter: i64,)+
+            month_used: i64,
+            $($total: i64,)+
+        }
+
+        impl Meters {
+            fn from_view(view: &NodeView<'_>) -> Self {
+                Self {
+                    mute_until: view.mute_until(),
+                    $($counter: view.traffic.$counter,)+
+                    month_used: view.month_used,
+                    $($total: view.traffic.$total,)+
+                }
+            }
+        }
+    };
 }
 
+meter_projection!(day_rx, day_tx, month_rx, month_tx; total_rx, total_tx);
+
 struct DeltaNodeEntry {
-    id: i64,
-    online: bool,
-    last_seen: i64,
-    last_seen_ago: Option<i64>,
+    presence: Presence,
     meters: Meters,
     fast: Option<Box<RawValue>>,
     node_raw: Box<RawValue>,
@@ -333,10 +300,8 @@ struct DeltaNodeEntry {
 
 #[derive(Serialize)]
 struct Upsert<'a> {
-    id: i64,
-    online: bool,
-    last_seen: i64,
-    last_seen_ago: Option<i64>,
+    #[serde(flatten)]
+    presence: Presence,
     #[serde(flatten)]
     meters: &'a Meters,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,26 +312,14 @@ struct Upsert<'a> {
 
 impl DeltaNodeEntry {
     fn from_view(view: &NodeView<'_>) -> serde_json::Result<Self> {
-        let usage = view.traffic;
-        let meters = Meters {
-            mute_until: view.mute_until(),
-            day_rx: usage.day_rx,
-            day_tx: usage.day_tx,
-            month_rx: usage.month_rx,
-            month_tx: usage.month_tx,
-            month_used: view.month_used,
-            total_rx: usage.total_rx,
-            total_tx: usage.total_tx,
-        };
+        let presence = view.presence;
+        let meters = Meters::from_view(view);
         let fast = view.metrics.as_ref()
-            .map(|m| serde_json::value::to_raw_value(&FastMetrics(m.report)))
+            .map(|m| serde_json::value::to_raw_value(&m.changes()))
             .transpose()?;
-        let changing = fingerprint(&(view.online, view.last_seen, &meters, &fast));
+        let changing = fingerprint(&(presence.online, presence.last_seen, &meters, &fast));
         Ok(Self {
-            id: view.id(),
-            online: view.online,
-            last_seen: view.last_seen,
-            last_seen_ago: view.last_seen_ago,
+            presence,
             meters,
             fast,
             node_raw: serde_json::value::to_raw_value(view)?,
@@ -375,13 +328,10 @@ impl DeltaNodeEntry {
     }
 
     fn change(&self, previous: &NodeHashes) -> Option<Upsert<'_>> {
-        let prior = previous.get(&self.id);
+        let prior = previous.get(&self.presence.id);
         let full = prior.is_none_or(|p| p.0 != self.hashes.0);
         (prior != Some(&self.hashes)).then(|| Upsert {
-            id: self.id,
-            online: self.online,
-            last_seen: self.last_seen,
-            last_seen_ago: self.last_seen_ago,
+            presence: self.presence,
             meters: &self.meters,
             fast: self.fast.as_deref(),
             node: full.then_some(self.node_raw.as_ref()),
@@ -428,7 +378,7 @@ fn compile_delta_snapshot(
     let nodes: Vec<_> = entries.iter().map(|e| e.node_raw.as_ref()).collect();
     let body = SnapshotEnvelope { kind: "snapshot", admin, nodes: &nodes, incidents };
     let snapshot_json = serde_json::to_string(&body).unwrap_or_default();
-    let index = entries.iter().map(|e| (e.id, e.hashes)).collect();
+    let index = entries.iter().map(|e| (e.presence.id, e.hashes)).collect();
     Arc::new(DeltaSnapshot {
         hashes: Arc::new(index),
         at_ms: now_ms,

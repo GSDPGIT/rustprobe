@@ -1,37 +1,29 @@
 //! Host zoneinfo resolution for hub local time and per-node billing calendars.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
-
-use chrono::{
-    DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike,
-    Utc,
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
 };
+use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 
-#[derive(Clone, Debug)]
-pub enum Zone {
-    System,
-    Named(Arc<Named>),
-}
+// An absent rule set follows the host, not a fixed copy of its current offset.
+#[derive(Clone, Default, Debug)]
+pub struct Zone(Option<Arc<Rules>>);
 
 #[derive(Debug)]
-pub struct Named {
-    pub name: String,
-    tz_rules: tz::TimeZone,
+struct Rules {
+    key: Arc<str>,
+    data: tz::TimeZone,
 }
 
 impl PartialEq for Zone {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::System, Self::System) => true,
-            (Self::Named(lhs), Self::Named(rhs)) => lhs.name == rhs.name,
-            _ => false,
-        }
+        self.name() == other.name()
     }
 }
 
-static ZONE_CACHE: LazyLock<Mutex<HashMap<String, Arc<Named>>>> = LazyLock::new(Default::default);
+static ZONE_CACHE: LazyLock<Mutex<HashMap<Arc<str>, Arc<Rules>>>> = LazyLock::new(Default::default);
 
 fn tzdata_root() -> PathBuf {
     std::env::var_os("TZDIR")
@@ -40,16 +32,8 @@ fn tzdata_root() -> PathBuf {
 }
 
 fn is_valid_iana_name(candidate: &str) -> bool {
-    if candidate.len() > 64 {
-        return false;
-    }
-    candidate.split('/').all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'+' | b'-'))
+    candidate.len() <= 64 && candidate.split('/').all(|part| {
+        !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"_+-".contains(&ch))
     })
 }
 
@@ -75,25 +59,24 @@ fn read_zone_file(name: &str) -> Option<Vec<u8>> {
 }
 
 impl Zone {
+    fn name(&self) -> Option<&str> {
+        self.0.as_ref().map(|rules| rules.key.as_ref())
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.is_empty() {
-            return Some(Self::System);
+            return Some(Self::default());
         }
-        if !is_valid_iana_name(raw) {
-            return None;
+        if let Some(hit) = crate::db::lock(&ZONE_CACHE).get(raw) {
+            return Some(Self(Some(Arc::clone(hit))));
         }
-        let mut cache = ZONE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(raw) {
-            return Some(Self::Named(Arc::clone(hit)));
-        }
-        let payload = read_zone_file(raw)?;
-        let tz_rules = tz::TimeZone::from_tz_data(&payload).ok()?;
-        let entry = Arc::new(Named {
-            name: raw.to_owned(),
-            tz_rules,
-        });
-        cache.insert(raw.to_owned(), Arc::clone(&entry));
-        Some(Self::Named(entry))
+        is_valid_iana_name(raw).then_some(())?;
+        // File I/O and tz parsing should never block unrelated cache hits.
+        let data = tz::TimeZone::from_tz_data(&read_zone_file(raw)?).ok()?;
+        let key = Arc::<str>::from(raw);
+        let mut cache = crate::db::lock(&ZONE_CACHE);
+        let rules = cache.entry(key.clone()).or_insert_with(|| Arc::new(Rules { key, data }));
+        Some(Self(Some(rules.clone())))
     }
 
     pub fn missing_database() -> bool {
@@ -101,7 +84,7 @@ impl Zone {
     }
 
     pub fn hub(configured: Option<&str>) -> Self {
-        configured.and_then(Self::parse).unwrap_or(Self::System)
+        configured.and_then(Self::parse).unwrap_or_default()
     }
 
     pub fn billing(node_tz: &str, fallback: &Self) -> Self {
@@ -112,18 +95,9 @@ impl Zone {
     }
 
     pub fn offset(&self, utc: DateTime<Utc>) -> FixedOffset {
-        match self {
-            Self::System => utc.with_timezone(&Local).offset().fix(),
-            Self::Named(named) => {
-                let secs = named
-                    .tz_rules
-                    .find_local_time_type(utc.timestamp())
-                    .map_or(0, |info| info.ut_offset());
-                FixedOffset::east_opt(secs).unwrap_or_else(|| {
-                    FixedOffset::east_opt(0).expect("UTC+0 offset is always valid")
-                })
-            }
-        }
+        let Some(rules) = self.0.as_ref() else { return *utc.with_timezone(&Local).offset() };
+        let seconds = rules.data.find_local_time_type(utc.timestamp()).map_or(0, |info| info.ut_offset());
+        FixedOffset::east_opt(seconds).unwrap_or(chrono::Offset::fix(&Utc))
     }
 
     pub fn local(&self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
@@ -135,49 +109,41 @@ impl Zone {
     }
 
     fn resolve_exact(&self, wall: NaiveDateTime) -> Option<DateTime<Utc>> {
-        match self {
-            Self::System => Local
-                .from_local_datetime(&wall)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc)),
-            Self::Named(_) => {
-                let pivot = wall.and_utc();
-                let mut candidates: Vec<i32> = [-1i64, 0, 1]
-                    .into_iter()
-                    .map(|shift| self.offset(pivot + Duration::days(shift)).local_minus_utc())
-                    .collect();
-                candidates.sort_unstable_by(|a, b| b.cmp(a));
-                candidates.dedup();
-                candidates
-                    .into_iter()
-                    .map(|off| pivot - Duration::seconds(i64::from(off)))
-                    .find(|&ts| self.offset(ts).local_minus_utc() == (pivot - ts).num_seconds() as i32)
+        if self.0.is_none() {
+            return Local.from_local_datetime(&wall).earliest().map(|dt| dt.with_timezone(&Utc));
+        }
+        // The largest matching offset gives the earlier instant during a
+        // fold. Use a stack array: a skipped hour may require 60 attempts.
+        let pivot = wall.and_utc();
+        let mut offsets = [-1, 0, 1].map(|d| self.offset(pivot + Duration::days(d)).local_minus_utc());
+        offsets.sort_unstable();
+        for i in (0..offsets.len()).rev() {
+            let offset = offsets[i];
+            if offsets.get(i + 1) != Some(&offset) {
+                let instant = pivot - Duration::seconds(i64::from(offset));
+                if self.offset(instant).local_minus_utc() == offset {
+                    return Some(instant);
+                }
             }
         }
+        None
     }
 
     pub fn instant(&self, wall: NaiveDateTime) -> DateTime<Utc> {
-        if let Some(hit) = self.resolve_exact(wall) {
-            return hit;
-        }
-        let base_min = wall.with_second(0).unwrap_or(wall);
-        (1..=1440)
-            .find_map(|mins| self.resolve_exact(base_min + Duration::minutes(mins)))
-            .unwrap_or_else(|| wall.and_utc())
+        let minute = wall.with_second(0).unwrap_or(wall);
+        let forward = (1..=1440).map(|n| minute + Duration::minutes(n));
+        std::iter::once(wall).chain(forward).find_map(|time| self.resolve_exact(time)).unwrap_or(wall.and_utc())
     }
 
     pub fn names() -> Vec<String> {
         let root = tzdata_root();
-        let tab = std::fs::read_to_string(root.join("zone1970.tab"))
-            .or_else(|_| std::fs::read_to_string(root.join("zone.tab")))
-            .unwrap_or_default();
-        let mut list: Vec<String> = tab
-            .lines()
-            .filter(|ln| !ln.starts_with('#'))
-            .filter_map(|ln| ln.split('\t').nth(2))
-            .filter(|z| is_valid_iana_name(z))
-            .map(str::to_owned)
-            .collect();
+        let mut list = Vec::new();
+        let table = ["zone1970.tab", "zone.tab"].into_iter().find_map(|file| std::fs::read_to_string(root.join(file)).ok());
+        if let Some(text) = table {
+            let rows = text.lines().filter(|line| !line.starts_with('#'));
+            let names = rows.filter_map(|line| line.split('\t').nth(2));
+            list.extend(names.filter(|key| is_valid_iana_name(key)).map(String::from));
+        }
         list.sort_unstable();
         list.dedup();
         if root.join("UTC").is_file() {
@@ -187,38 +153,24 @@ impl Zone {
     }
 
     pub fn describe(&self) -> String {
-        let off = utc_offset(self.offset(Utc::now()).local_minus_utc());
-        match self {
-            Self::Named(named) => format!("{} ({off})", named.name),
-            Self::System => {
-                let sys = Self::system_name();
-                if sys.is_empty() {
-                    format!("the system zone ({off})")
-                } else {
-                    format!("the system zone, {sys} ({off})")
-                }
-            }
-        }
+        let label = self.name().map(String::from).unwrap_or_else(|| match Self::system_name() {
+            sys if sys.is_empty() => "the system zone".to_owned(),
+            sys => format!("the system zone, {sys}"),
+        });
+        let offset = utc_offset(self.offset(Utc::now()).local_minus_utc());
+        format!("{label} ({offset})")
     }
 
     pub fn system_name() -> String {
-        if let Ok(env_tz) = std::env::var("TZ") {
-            let trimmed = env_tz.trim_start_matches(':');
-            if !trimmed.is_empty() {
-                return trimmed
-                    .rsplit_once("zoneinfo/")
-                    .map_or(trimmed, |(_, z)| z)
-                    .to_owned();
-            }
+        let env = std::env::var("TZ").ok();
+        if let Some(value) = env.as_deref().map(|s| s.trim_start_matches(':')).filter(|s| !s.is_empty()) {
+            return value.rsplit("zoneinfo/").next().unwrap_or(value).to_owned();
         }
-        if let Ok(link) = std::fs::read_link("/etc/localtime") {
-            if let Some((_, z)) = link.to_str().and_then(|s| s.rsplit_once("zoneinfo/")) {
-                return z.to_owned();
-            }
+        let link = std::fs::read_link("/etc/localtime").ok();
+        match link.as_ref().and_then(|path| path.to_str()?.rsplit_once("zoneinfo/")) {
+            Some((_, zone)) => zone.to_owned(),
+            None => std::fs::read_to_string("/etc/timezone").map_or_else(|_| String::new(), |s| s.trim().to_owned()),
         }
-        std::fs::read_to_string("/etc/timezone")
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
     }
 }
 
@@ -238,8 +190,11 @@ mod tests {
 
     #[test]
     fn parse_validation_and_zone_catalog() {
-        assert_eq!(Zone::parse(""), Some(Zone::System));
-        assert!(matches!(Zone::parse("Asia/Shanghai"), Some(Zone::Named(z)) if z.name == "Asia/Shanghai"));
+        assert_eq!(Zone::parse(""), Some(Zone::default()));
+        let cn = Zone::parse("Asia/Shanghai").unwrap();
+        assert_eq!(cn.name(), Some("Asia/Shanghai"));
+        let again = Zone::parse("Asia/Shanghai").unwrap();
+        assert!(Arc::ptr_eq(cn.0.as_ref().unwrap(), again.0.as_ref().unwrap()));
         for invalid in [
             "asia/shanghai",
             "UTC+8",
@@ -255,7 +210,7 @@ mod tests {
         let pacific = Zone::parse("America/Los_Angeles").unwrap();
         assert_eq!(Zone::billing("", &pacific), pacific);
         assert_eq!(Zone::billing("Invalid/Zone", &pacific), pacific);
-        assert_eq!(Zone::hub(Some("Invalid/Zone")), Zone::System);
+        assert_eq!(Zone::hub(Some("Invalid/Zone")), Zone::default());
 
         let catalog = Zone::names();
         assert_eq!(catalog.first().map(String::as_str), Some("UTC"));

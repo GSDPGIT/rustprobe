@@ -190,7 +190,7 @@ fn valid_body(template: &str) -> bool {
         time: 0,
         ..Note::test("line\nline".into())
     };
-    let rendered = render_template(template, &probe, r#"s"i\te"#, Zone::System, true);
+    let rendered = render_template(template, &probe, r#"s"i\te"#, Zone::default(), true);
     serde_json::from_str::<Value>(&rendered).is_ok()
 }
 
