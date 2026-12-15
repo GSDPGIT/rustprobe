@@ -35,11 +35,6 @@ struct InboundRpc {
 }
 
 #[derive(Deserialize)]
-struct TaskEnvelope {
-    tasks: Vec<PingTask>,
-}
-
-#[derive(Deserialize)]
 struct HubCapabilities {
     #[serde(default)]
     sticky: Vec<String>,
@@ -94,12 +89,11 @@ pub(crate) fn cadence(delay: Duration, period: Duration) -> tokio::time::Interva
     timer
 }
 
-pub fn decode_task_list(params: serde_json::Value) -> Option<Vec<PingTask>> {
-    if params.is_array() {
-        serde_json::from_value::<Vec<PingTask>>(params).ok()
-    } else {
-        serde_json::from_value::<TaskEnvelope>(params).ok().map(|env| env.tasks)
+pub fn decode_task_list(mut params: serde_json::Value) -> Option<Vec<PingTask>> {
+    if params.is_object() {
+        params = params.get_mut("tasks")?.take();
     }
+    serde_json::from_value(params).ok()
 }
 
 pub async fn send_bounded(
@@ -379,7 +373,14 @@ async fn run_single_session(
     let mut active_node_cfg: Option<inspect::NodeConfig> = None;
     let mut sticky = StickyEncoder::default();
     let mut report_scratch = Vec::with_capacity(512);
-    let tls_cfg = shared_tls_config();
+    let mut runner = ProbeRunnerCtx {
+        tx: out_tx,
+        reply_method: "ping",
+        allow_private: svc.allow_private_ping,
+        use_cbor,
+        tls_cfg: shared_tls_config(),
+    };
+    let tls_cfg = &runner.tls_cfg;
 
     if let Err(err) = svc.sample(Collector::collect).await {
         eprintln!("initial metrics baseline collection failed: {err}");
@@ -485,16 +486,9 @@ async fn run_single_session(
                 let Some(rpc) = rpc else { continue };
                 match rpc.method.as_str() {
                     "tasks" | "ping.tasks" => {
-                        let reply = if rpc.method == "tasks" { "ping" } else { "ping.result" };
                         if let Some(tasks) = decode_task_list(rpc.params) {
-                            let ctx = ProbeRunnerCtx {
-                                tx: out_tx.clone(),
-                                reply_method: reply,
-                                allow_private: svc.allow_private_ping,
-                                use_cbor,
-                                tls_cfg: Arc::clone(&tls_cfg),
-                            };
-                            sync_ping_workers(&mut ping_workers, tasks, &ctx);
+                            runner.reply_method = if rpc.method == "tasks" { "ping" } else { "ping.result" };
+                            sync_ping_workers(&mut ping_workers, tasks, &runner);
                         }
                     }
                     "capabilities" => {
@@ -510,7 +504,7 @@ async fn run_single_session(
                                 let hl_changed = active_node_cfg.as_ref().is_none_or(|prev| {
                                     (prev.enable_ssh_audit, prev.enable_homelab) != (ssh_on, hl_on)
                                 });
-                                inspect::respawn_inspector(&mut inspect_workers, &cfg, &inspect_state, &tls_cfg, false);
+                                inspect::respawn_inspector(&mut inspect_workers, &cfg, &inspect_state, tls_cfg, false);
                                 active_node_cfg = Some(cfg);
                                 if hl_changed {
                                     homelab::respawn_homelab(&mut homelab_workers, ssh_on, hl_on, svc.homelab_state);
@@ -539,7 +533,7 @@ async fn run_single_session(
                             while path_jobs.try_join_next().is_some() {}
                             if path_jobs.is_empty() {
                                 let node = Arc::clone(node);
-                                let tx = out_tx.clone();
+                                let tx = runner.tx.clone();
                                 path_jobs.spawn(async move {
                                     let result = node.measure(&cmd).await;
                                     let report = path_probe::Report { id: cmd.id, result };
@@ -557,7 +551,7 @@ async fn run_single_session(
                     "reprobe" => {
                         if let Some(cfg) = &active_node_cfg {
                             if cfg.enable_route_check || cfg.enable_unlock_check {
-                                inspect::respawn_inspector(&mut inspect_workers, cfg, &inspect_state, &tls_cfg, true);
+                                inspect::respawn_inspector(&mut inspect_workers, cfg, &inspect_state, tls_cfg, true);
                             }
                         }
                     }
@@ -565,13 +559,13 @@ async fn run_single_session(
                         if let Ok(params) = serde_json::from_value::<ops::OpsExecParams>(rpc.params) {
                             if let Ok(permit) = Arc::clone(svc.ops_gate).try_acquire_owned() {
                                 let verifier = Arc::clone(svc.ops_verifier);
-                                let tx = out_tx.clone();
+                                let tx = runner.tx.clone();
                                 let upg = ops::UpgradeContext {
                                     host: host.clone(),
                                     port,
                                     is_tls,
                                     base_path: base_path.clone(),
-                                    tls_cfg: Arc::clone(&tls_cfg),
+                                    tls_cfg: Arc::clone(tls_cfg),
                                 };
                                 let restart = restart_tx.clone();
                                 tokio::spawn(async move {
@@ -620,16 +614,17 @@ async fn run_echo_probe(ws_url: String, token: String, host: String, port: u16, 
     }
 }
 
+async fn hub_endpoints(host: &str, port: u16, family_v6: Option<bool>) -> Result<Vec<SocketAddr>> {
+    let wanted = |addr: &SocketAddr| family_v6.is_none_or(|v6| addr.is_ipv6() == v6);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(std::iter::once(SocketAddr::new(ip, port)).filter(wanted).collect());
+    }
+    let resolved = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {host}"))?;
+    Ok(resolved.filter(wanted).collect())
+}
+
 async fn probe_echo_once(ws_url: &str, token: &str, host: &str, port: u16, v6: bool) -> Result<EchoOutcome> {
-    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip.is_ipv6() == v6 { vec![SocketAddr::new(ip, port)] } else { Vec::new() }
-    } else {
-        tokio::net::lookup_host((host, port))
-            .await
-            .with_context(|| format!("resolve {host}"))?
-            .filter(|sa| sa.is_ipv6() == v6)
-            .collect()
-    };
+    let addrs = hub_endpoints(host, port, Some(v6)).await?;
     if addrs.is_empty() {
         return Ok(EchoOutcome::Done);
     }
@@ -651,11 +646,7 @@ async fn probe_echo_once(ws_url: &str, token: &str, host: &str, port: u16, v6: b
 }
 
 pub async fn dial_hub(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
-    let mut addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {host}"))?.collect()
-    };
+    let mut addrs = hub_endpoints(host, port, None).await?;
     if prefer_v4 {
         addrs.sort_by_key(|sa| !sa.is_ipv4());
     }
@@ -663,25 +654,21 @@ pub async fn dial_hub(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStrea
 }
 
 pub async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream> {
-    let mut errors = Vec::new();
-    for (idx, addr) in addrs.iter().enumerate() {
-        let fut = TcpStream::connect(addr);
-        let res = if idx + 1 < addrs.len() {
-            tokio::time::timeout(DIAL_FALLBACK, fut)
-                .await
-                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-        } else {
-            fut.await
-        };
-        match res {
+    use std::fmt::Write;
+
+    let Some((last, candidates)) = addrs.split_last() else { bail!("no address") };
+    let mut errors = String::new();
+    for addr in candidates {
+        let attempt = tokio::time::timeout(DIAL_FALLBACK, TcpStream::connect(addr)).await;
+        match attempt.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
             Ok(stream) => return Ok(stream),
-            Err(err) => errors.push(format!("{addr}: {err}")),
+            Err(err) => {
+                let _ = write!(errors, "{addr}: {err}; ");
+            }
         }
     }
-    if errors.is_empty() {
-        bail!("no address");
-    }
-    bail!("{}", errors.join("; "))
+    // The enclosing handshake, not the per-address fallback, bounds the last attempt.
+    TcpStream::connect(last).await.map_err(|err| anyhow!("{errors}{last}: {err}"))
 }
 
 // A worker belongs to one session. Removing it or dropping the session
@@ -710,11 +697,11 @@ pub fn sync_ping_workers(
     }
     // Preserve an exact running match even if another entry repeats its ID.
     // For a new ID the first definition wins, in the original request order.
-    for job in &desired {
-        if let Some(worker) = active.get_mut(&job.id) {
-            worker.matched |= worker.method == ctx.reply_method && worker.job.as_ref() == job;
-        }
-    }
+    desired.retain(|job| {
+        let Some(worker) = active.get_mut(&job.id) else { return true };
+        worker.matched |= worker.method == ctx.reply_method && worker.job.as_ref() == job;
+        !worker.matched
+    });
     active.retain(|_, worker| std::mem::take(&mut worker.matched));
     for job in desired {
         active.entry(job.id).or_insert_with(|| ctx.launch(job));

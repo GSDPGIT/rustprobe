@@ -874,25 +874,8 @@ fn unix_statvfs_used_avail(mount: &str) -> Option<(u64, u64)> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::scratch::TempDir;
     use tokio::net::TcpListener;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("rustprobe-homelab-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins() {

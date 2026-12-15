@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::collect_in_background;
 use super::{
-    cpu_percent, lends_address, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    cpu_percent, lends_address, link_local, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -102,11 +102,7 @@ impl Collector {
         raw_link_counters(&self.host.ifaces).into_iter().map(|(name, _, _)| name).collect()
     }
 
-    pub fn capacities(&self) -> Capacities {
-        self.storage().capacities()
-    }
-
-    fn storage(&self) -> Storage {
+    pub(super) fn capacity_sample(&self) -> Storage {
         #[cfg(target_os = "macos")]
         let memory = read_memory(self.mach_host, self.page_size);
         #[cfg(target_os = "freebsd")]
@@ -125,7 +121,7 @@ impl Collector {
         let ticks = read_cpu_ticks();
         frame.cpu = cpu_percent(&mut self.host.cpu, ticks);
         frame.load = read_loadavg();
-        frame.set_storage(self.storage());
+        frame.set_storage(self.capacity_sample());
         let rows = self.monotonic_link_counters();
         frame.set_links(self.host.links(Some(&rows), now));
         (frame.tcp, frame.udp) = bsd_socket_counts();

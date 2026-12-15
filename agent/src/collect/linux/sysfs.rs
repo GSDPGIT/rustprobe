@@ -47,14 +47,10 @@ pub(in crate::collect) struct CpuCounters {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MemSnapshot {
     total: u64,
-    free: u64,
-    available: Option<u64>,
-    buffers: u64,
-    cached: u64,
-    sreclaimable: u64,
-    shmem: u64,
-    swap_total: u64,
-    swap_free: u64,
+    available: u64,
+    arc_credit: u64,
+    page_cache: u64,
+    pub(super) swap: (u64, u64),
 }
 
 pub(super) fn read_loadavg() -> [f32; 3] {
@@ -78,31 +74,42 @@ fn kibibytes(tail: &str) -> Option<u64> {
 }
 
 pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
-    let mut snap = MemSnapshot::default();
-    for row in content.lines() {
-        let Some((label, tail)) = row.split_once(':') else { continue };
-        let field = match label {
-            "MemTotal" => &mut snap.total,
-            "MemFree" => &mut snap.free,
-            "Buffers" => &mut snap.buffers,
-            "Cached" => &mut snap.cached,
-            "SReclaimable" => &mut snap.sreclaimable,
-            "Shmem" => &mut snap.shmem,
-            "SwapTotal" => &mut snap.swap_total,
-            "SwapFree" => &mut snap.swap_free,
+    let [mut total, mut free, mut buffers, mut cached] = [0u64; 4];
+    let [mut slab, mut shared, mut swap, mut swap_free] = [0u64; 4];
+    let mut estimate = None;
+    for (key, tail) in content.lines().filter_map(|row| row.split_once(':')) {
+        let slot = match key {
+            "MemTotal" => &mut total,
+            "MemFree" => &mut free,
+            "Buffers" => &mut buffers,
+            "Cached" => &mut cached,
+            "SReclaimable" => &mut slab,
+            "Shmem" => &mut shared,
+            "SwapTotal" => &mut swap,
+            "SwapFree" => &mut swap_free,
             "MemAvailable" => {
-                if let Some(bytes) = kibibytes(tail) {
-                    snap.available = Some(bytes);
-                }
+                estimate = kibibytes(tail).or(estimate);
                 continue;
             }
             _ => continue,
         };
         if let Some(bytes) = kibibytes(tail) {
-            *field = bytes;
+            *slot = bytes;
         }
     }
-    snap
+    let file = buffers.saturating_add(cached);
+    let fallback = free.saturating_add(file);
+    let candidate = estimate.unwrap_or(fallback);
+    let available = if candidate > total { free } else { candidate };
+    // Fallback and free never exceed this pool. Only a valid kernel estimate
+    // can contribute a credit that offsets an already-counted part of ARC.
+    MemSnapshot {
+        total,
+        available,
+        arc_credit: available.saturating_sub(fallback.saturating_add(slab)),
+        page_cache: file.saturating_add(slab).saturating_sub(shared),
+        swap: (swap, swap.saturating_sub(swap_free)),
+    }
 }
 
 pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
@@ -123,28 +130,10 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
 
 impl MemSnapshot {
     pub(super) fn usage(&self, arc: u64) -> (u64, u64, u64) {
-        let fallback = self.free.saturating_add(self.buffers).saturating_add(self.cached);
-        // Only a valid kernel estimate can already include reclaimable ARC.
-        let (available, credit) = match self.available {
-            Some(bytes) if bytes <= self.total => {
-                let pool = fallback.saturating_add(self.sreclaimable);
-                (bytes, bytes.saturating_sub(pool))
-            }
-            Some(_) => (self.free, 0),
-            None if fallback > self.total => (self.free, 0),
-            None => (fallback, 0),
-        };
-        let used = self.total.saturating_sub(available).saturating_sub(arc.saturating_sub(credit));
-        let page_cache = self.buffers
-            .saturating_add(self.cached)
-            .saturating_add(self.sreclaimable)
-            .saturating_sub(self.shmem);
-        let cached = page_cache.saturating_add(arc).min(self.total - used);
+        let held = self.total.saturating_sub(self.available);
+        let used = held.saturating_sub(arc.saturating_sub(self.arc_credit));
+        let cached = self.page_cache.saturating_add(arc).min(self.total - used);
         (self.total, used, cached)
-    }
-
-    pub(super) fn swap(&self) -> (u64, u64) {
-        (self.swap_total, self.swap_total.saturating_sub(self.swap_free))
     }
 }
 
@@ -539,16 +528,19 @@ pub(super) fn read_cpu_model_and_cores(buf: &mut String) -> (String, u32) {
     if read_into("/proc/cpuinfo", buf).is_none() {
         return ("unknown".to_string(), 1);
     }
-    let model = buf
-        .lines()
-        .find_map(|row| {
-            let (k, v) = row.split_once(':')?;
-            matches!(k.trim(), "model name" | "Model" | "cpu model").then(|| v.trim().to_string())
-        })
-        .or_else(|| decode_arm_cpu(buf))
-        .unwrap_or_else(|| "unknown".to_string());
-    let cores = buf.lines().filter(|row| row.starts_with("processor")).count().max(1) as u32;
-    (model, cores)
+    let mut model = None;
+    let mut cores = 0u32;
+    for row in buf.lines() {
+        cores += u32::from(row.starts_with("processor"));
+        if model.is_none() {
+            let Some((key, value)) = row.split_once(':') else { continue };
+            if matches!(key.trim(), "model name" | "Model" | "cpu model") {
+                model = Some(value.trim().to_owned());
+            }
+        }
+    }
+    let name = model.or_else(|| decode_arm_cpu(buf)).unwrap_or_else(|| "unknown".to_owned());
+    (name, cores.max(1))
 }
 
 pub(super) fn read_os_pretty_name() -> String {

@@ -27,8 +27,8 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
-    cpu_percent, link_local, Addresses, Capacities, CpuSample, DiskInventory, DiskMount, Facts, Host,
-    Ifaces, Metrics,
+    cpu_percent, link_local, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    Ifaces, Metrics, Storage,
 };
 
 /// Win32 `DRIVE_FIXED` constant (`winbase.h`).
@@ -74,18 +74,15 @@ impl Collector {
         query_net_interfaces(&self.host.ifaces).unwrap_or_default().into_iter().map(|(name, _, _)| name).collect()
     }
 
-    pub fn capacities(&self) -> Capacities {
-        let (mem_total, _, _, swap_total, _, _) = memory_and_procs();
-        let disk_total = self.disk_capacity().unwrap_or_default();
-        Capacities { mem_total, swap_total, disk_total }
-    }
-
-    fn disk_capacity(&self) -> Option<u64> {
-        self.drives.inspect(|snapshot| snapshot.as_ref().map(|drives| drives.0))
+    // A hello only needs an aggregate; avoid cloning cached mount rows.
+    pub(super) fn capacity_sample(&self) -> Storage {
+        let mut sample = memory_and_procs().0;
+        sample.disks.0 = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.0));
+        sample
     }
 
     pub fn disk_metrics_ready(&self) -> bool {
-        self.disk_capacity().is_some()
+        self.drives.inspect(Option::is_some)
     }
 
     pub fn facts(&self) -> Facts {
@@ -94,16 +91,11 @@ impl Collector {
 
     pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
         frame.cpu = cpu_percent(&mut self.host.cpu, read_system_times());
-        (
-            frame.mem_total,
-            frame.mem_used,
-            frame.mem_cached,
-            frame.swap_total,
-            frame.swap_used,
-            frame.procs,
-        ) = memory_and_procs();
+        let (mut storage, processes) = memory_and_procs();
+        frame.procs = processes;
         (frame.gpus, frame.smart, frame.temp) = self.devices.read();
-        (frame.disk_total, frame.disk_used, frame.disks) = self.drives.read().unwrap_or_default();
+        storage.disks = self.drives.read().unwrap_or_default();
+        frame.set_storage(storage);
 
         let rows = query_net_interfaces(&self.host.ifaces);
         frame.set_links(self.host.links(rows.as_deref(), now));
@@ -130,39 +122,28 @@ fn read_system_times() -> Option<CpuSample> {
     Some(CpuSample { total: total_ticks, idle: idle_ticks })
 }
 
-fn memory_and_procs() -> (u64, u64, Option<u64>, u64, u64, u32) {
+fn memory_and_procs() -> (Storage, u32) {
+    let mut sample = Storage::default();
     let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    let mem_ok = unsafe { GlobalMemoryStatusEx(&mut ms) } != 0;
-
-    let (mem_total, mem_used, swap_total, swap_used) = if mem_ok {
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
         let total = ms.ullTotalPhys;
-        let avail = ms.ullAvailPhys.min(total);
-        let used = total.saturating_sub(avail);
-        // `ullTotalPageFile` is the system commit limit (RAM + page files).
-        let sw_total = ms.ullTotalPageFile.saturating_sub(total);
-        let commit_used = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
-        let sw_used = commit_used.saturating_sub(used).min(sw_total);
-        (total, used, sw_total, sw_used)
-    } else {
-        (0, 0, 0, 0)
-    };
+        let used = total.saturating_sub(ms.ullAvailPhys);
+        let commit = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+        let swap = ms.ullTotalPageFile.saturating_sub(total);
+        sample.memory = (total, used, None);
+        sample.swap = (swap, commit.saturating_sub(used).min(swap));
+    }
 
     let mut perf: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     perf.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
-    let perf_ok = unsafe { GetPerformanceInfo(&mut perf, perf.cb) } != 0;
-
-    let (mem_cached, procs) = if perf_ok {
-        let page_size = perf.PageSize as u64;
-        let cache = (perf.SystemCache as u64)
-            .saturating_mul(page_size)
-            .min(mem_total.saturating_sub(mem_used));
-        ((mem_total > 0).then_some(cache), perf.ProcessCount)
-    } else {
-        (None, 0)
-    };
-
-    (mem_total, mem_used, mem_cached, swap_total, swap_used, procs)
+    if unsafe { GetPerformanceInfo(&mut perf, perf.cb) } == 0 {
+        return (sample, 0);
+    }
+    let (total, used, cached) = &mut sample.memory;
+    let bytes = (perf.SystemCache as u64).saturating_mul(perf.PageSize as u64);
+    *cached = (*total > 0).then(|| bytes.min(total.saturating_sub(*used)));
+    (sample, perf.ProcessCount)
 }
 
 fn scan_fixed_drives() -> Drives {

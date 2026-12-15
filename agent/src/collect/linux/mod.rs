@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
-use super::{accumulate, skip_iface, Capacities, CounterWindow, Facts, Host, Ifaces, Metrics, Storage};
+use super::{accumulate, skip_iface, CounterWindow, Facts, Host, Ifaces, Metrics, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
 pub(super) use sysfs::{read_into, read_small_str, read_trim};
@@ -106,11 +106,7 @@ impl Collector {
             .collect()
     }
 
-    pub fn capacities(&mut self) -> Capacities {
-        self.storage().capacities()
-    }
-
-    fn storage(&mut self) -> Storage {
+    pub(super) fn capacity_sample(&mut self) -> Storage {
         let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
         let arc = if self.in_container {
             0
@@ -134,7 +130,7 @@ impl Collector {
             .unwrap_or_default();
         Storage {
             memory: (total, used, (total > 0).then_some(cache)),
-            swap: mem.swap(),
+            swap: mem.swap,
             disks,
         }
     }
@@ -147,7 +143,7 @@ impl Collector {
     }
 
     pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
-        frame.set_storage(self.storage());
+        frame.set_storage(self.capacity_sample());
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
         frame.set_links(self.sample_network(now));
         (frame.tcp, frame.udp) = read_socket_totals();
@@ -226,7 +222,7 @@ mod tests {
     };
     use super::*;
 
-    use super::super::tests::ScopedTempDir;
+    use crate::scratch::TempDir;
 
     fn mem_pair(snap: &MemSnapshot) -> (u64, u64) {
         let (tot, used, _) = snap.usage(0);
@@ -245,7 +241,7 @@ mod tests {
         assert_eq!(used, (4_008_884 - 2_947_484) * 1024);
         assert_eq!(cached, (129_100 + 2_351_560 + 154_008 - 2_176) * 1024);
         assert!(used + cached <= tot);
-        assert_eq!(snap.swap(), (1_048_572 * 1024, (1_048_572 - 987_264) * 1024));
+        assert_eq!(snap.swap, (1_048_572 * 1024, (1_048_572 - 987_264) * 1024));
 
         let no_avail = parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 100 kB\nCached: 300 kB\n");
         assert_eq!(mem_pair(&no_avail), (1000 * 1024, 400 * 1024));
@@ -306,7 +302,7 @@ mod tests {
 
     #[test]
     fn physical_disks_and_temp_sensors_filter_correctly() {
-        let dir = ScopedTempDir::new("blk-temp");
+        let dir = TempDir::new("blk-temp");
         let blk = dir.0.join("block");
         for whole in ["sda", "nvme0n1"] {
             fs::create_dir_all(blk.join(whole).join("device")).unwrap();
@@ -349,7 +345,7 @@ mod tests {
 
     #[test]
     fn mounts_dedup_btrfs_zfs_shadowed_and_overlay() {
-        let dir = ScopedTempDir::new("btrfs");
+        let dir = TempDir::new("btrfs");
         let devs = dir.0.join("1111-2222/devices");
         fs::create_dir_all(&devs).unwrap();
         fs::write(devs.join("sdb1"), "").unwrap();
@@ -431,13 +427,13 @@ tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n";
         assert_eq!(decode_arm_cpu(&core(0xc0, 0xac5)).as_deref(), Some("Ampere"));
         assert_eq!(decode_arm_cpu(&core(0x99, 0xd0c)), None);
 
-        let root = ScopedTempDir::new("virt");
+        let root = TempDir::new("virt");
         fs::create_dir_all(root.0.join("run/systemd")).unwrap();
         fs::write(root.0.join("run/systemd/container"), "lxc\n").unwrap();
         assert_eq!(detect_container(&root.0, "").as_deref(), Some("lxc"));
         assert_eq!(resolve_virtualization(None, "6.6.87.2-microsoft-standard-WSL2"), "wsl");
 
-        let sys = ScopedTempDir::new("net");
+        let sys = TempDir::new("net");
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         fs::create_dir_all(sys.0.join("tun_p")).unwrap();
         fs::write(sys.0.join("tun_p/tun_flags"), "0x1001\n").unwrap();

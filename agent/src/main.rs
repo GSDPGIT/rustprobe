@@ -1,6 +1,10 @@
 //! RustProbe Agent entrypoint (`rustprobe-agent`): collects telemetry across
 //! Linux, Windows, macOS, and FreeBSD and streams signed/CBOR updates to the Hub.
 
+#[cfg(test)]
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+
 mod cbor_wire;
 mod cli;
 mod collect;
@@ -200,17 +204,6 @@ mod tests {
         assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
     }
 
-    fn scheduled(id: i64, target: &str, interval: u64) -> PingTask {
-        PingTask {
-            id,
-            target: target.into(),
-            interval,
-            kind: "tcp".into(),
-            expect_code: 0,
-            expect_keyword: String::new(),
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn zero_interval_worker_ticks_at_floor_and_stops_on_removal() {
         let (tx, mut rx) = mpsc::channel(4);
@@ -218,9 +211,10 @@ mod tests {
             tx, reply_method: "ping", allow_private: false, use_cbor: false, tls_cfg: shared_tls_config(),
         };
         // A filtered literal produces a result without DNS or a network connection.
-        let task = scheduled(1, "127.0.0.1:1", 0);
+        let task = PingTask::fixture(1, "127.0.0.1:1", 0);
         let mut workers = std::collections::HashMap::new();
-        sync_ping_workers(&mut workers, vec![task.clone()], &ctx);
+        let conflict = PingTask { interval: 60, ..task.clone() };
+        sync_ping_workers(&mut workers, vec![task.clone(), conflict], &ctx);
         let original = workers[&1].handle.abort_handle();
         let timeout = Duration::from_secs(6);
         let mut next = async || tokio::time::timeout(timeout, rx.recv()).await.unwrap();
@@ -294,7 +288,7 @@ mod tests {
         let _guard = rt.enter();
         let (tx, _rx) = mpsc::channel(8);
         let ctx = ProbeRunnerCtx { tx, reply_method: "ping", allow_private: false, use_cbor: true, tls_cfg: shared_tls_config() };
-        let mk = |id, target: &str| scheduled(id, target, 60);
+        let mk = |id, target: &str| PingTask::fixture(id, target, 60);
         let mut workers = std::collections::HashMap::new();
         sync_ping_workers(&mut workers, vec![mk(1, "a:1"), mk(2, "b:2")], &ctx);
         let (id1, id2) = (workers[&1].handle.id(), workers[&2].handle.id());

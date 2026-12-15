@@ -491,7 +491,7 @@ fn read_i64(path: &Path) -> Option<i64> {
 mod tests {
     use super::*;
 
-    use super::super::tests::ScopedTempDir;
+    use crate::scratch::TempDir;
 
     #[test]
     fn docker_http_chunked_and_containers_json_parse_sort_and_count() {
@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn drm_sysfs_and_nvidia_parsers_extract_gpu_utilization_vram_temp_and_power() {
-        let tmp = ScopedTempDir::new("drm");
+        let tmp = TempDir::new("drm");
         // Valid AMD card0 with VRAM + hwmon temp & power.
         let c0 = tmp.0.join("card0").join("device");
         let h0 = c0.join("hwmon").join("hwmon2");
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn nvme_sysfs_and_smartctl_json_parsers_evaluate_health_wear_and_hours() {
-        let tmp = ScopedTempDir::new("nvme");
+        let tmp = TempDir::new("nvme");
         let nv0 = tmp.0.join("nvme0");
         fs::create_dir_all(nv0.join("nvme0n1")).unwrap();
         fs::create_dir_all(nv0.join("hwmon1")).unwrap();

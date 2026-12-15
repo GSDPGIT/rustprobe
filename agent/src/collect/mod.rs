@@ -143,18 +143,11 @@ fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
     }
 }
 
-#[cfg(not(windows))]
+#[derive(Default)]
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
     disks: (u64, u64, Vec<DiskMount>),
-}
-
-#[cfg(not(windows))]
-impl Storage {
-    fn capacities(&self) -> Capacities {
-        Capacities { mem_total: self.memory.0, swap_total: self.swap.0, disk_total: self.disks.0 }
-    }
 }
 
 // Keep the CPU baseline, network epoch and immutable host identity together.
@@ -182,6 +175,15 @@ impl<C> Host<C> {
 }
 
 impl Collector {
+    pub fn capacities(&mut self) -> Capacities {
+        let sample = self.capacity_sample();
+        Capacities {
+            mem_total: sample.memory.0,
+            swap_total: sample.swap.0,
+            disk_total: sample.disks.0,
+        }
+    }
+
     /// Take the clock and interface snapshot once before calling a native
     /// driver. All rates in a frame use that same monotonic timestamp.
     pub fn collect(&mut self) -> Metrics {
@@ -193,7 +195,6 @@ impl Collector {
 }
 
 impl Metrics {
-    #[cfg(not(windows))]
     fn set_storage(&mut self, sample: Storage) {
         (self.mem_total, self.mem_used, self.mem_cached) = sample.memory;
         (self.swap_total, self.swap_used) = sample.swap;
@@ -236,25 +237,6 @@ mod tests {
 
     use super::network::valid_iface_name;
     use super::*;
-    use std::fs;
-
-    pub(super) struct ScopedTempDir(pub(super) std::path::PathBuf);
-
-    impl ScopedTempDir {
-        pub(super) fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("rustprobe-agent-v3-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-
-    impl Drop for ScopedTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
         let mut previous = None;

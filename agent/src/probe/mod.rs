@@ -34,6 +34,20 @@ pub struct PingTask {
     pub expect_keyword: String,
 }
 
+#[cfg(test)]
+impl PingTask {
+    pub(crate) fn fixture(id: i64, target: impl Into<String>, interval: u64) -> Self {
+        Self {
+            id,
+            target: target.into(),
+            interval,
+            kind: default_probe_kind(),
+            expect_code: 0,
+            expect_keyword: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PingResult {
     pub task_id: i64,
@@ -74,13 +88,10 @@ impl JitterEstimator {
         if latency_ms < 0 {
             return None;
         }
-        let jitter = self.last_good_ms.map(|prev| {
-            let delta = f64::from(latency_ms.abs_diff(prev));
-            self.smoothed += (delta - self.smoothed) / 16.0;
-            (self.smoothed.round() as i32).max(0)
-        });
-        self.last_good_ms = Some(latency_ms);
-        jitter
+        let prev = self.last_good_ms.replace(latency_ms)?;
+        let delta = f64::from(latency_ms.abs_diff(prev));
+        self.smoothed += (delta - self.smoothed) / 16.0;
+        Some((self.smoothed.round() as i32).max(0))
     }
 }
 
@@ -300,14 +311,13 @@ fmnA/nslrOwEVUw=\n\
         roots.add(ca).unwrap();
         let cfg = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
 
-        let task = PingTask {
-            id: 7,
-            target: format!("http://{http_addr}/ok"),
-            interval: 60,
+        let http_task = |id, url: String, code, keyword: &str| PingTask {
             kind: "http".into(),
-            expect_code: 0,
-            expect_keyword: "healthy".into(),
+            expect_code: code,
+            expect_keyword: keyword.into(),
+            ..PingTask::fixture(id, url, 60)
         };
+        let task = http_task(7, format!("http://{http_addr}/ok"), 0, "healthy");
         assert_eq!(execute_probe(&task, false, &cfg).await.unwrap().latency_ms, -1);
         let ok = execute_probe(&task, true, &cfg).await.unwrap();
         assert!(ok.latency_ms >= 0 && ok.status_code == Some(200) && ok.cert_days.is_none() && ok.chain_ok.is_none());
@@ -360,14 +370,7 @@ daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
             }
         });
 
-        let https_t = PingTask {
-            id: 42,
-            target: format!("https://{tls_addr}/probe"),
-            interval: 60,
-            kind: "http".into(),
-            expect_code: 201,
-            expect_keyword: "tls-ready".into(),
-        };
+        let https_t = http_task(42, format!("https://{tls_addr}/probe"), 201, "tls-ready");
         let tls_out = execute_probe(&https_t, true, &cfg).await.unwrap();
         assert!(tls_out.latency_ms >= 0 && tls_out.status_code == Some(201) && tls_out.cert_days.is_some());
         assert_eq!(tls_out.chain_ok, Some(false));
