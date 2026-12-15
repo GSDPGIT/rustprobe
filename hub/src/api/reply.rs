@@ -7,11 +7,18 @@ use axum::{
 use serde::Serialize;
 use serde_json::json;
 
-use super::guard::{answer, fail, BodyResult};
+use super::endpoint::ApiResult;
+use super::guard::{answer, bad, fail, BodyResult};
+
+// Some editors promise a localized parse error; others expose Axum's
+// detailed input error. Neither path runs validation after a parse failure.
+pub(crate) fn input<T>(body: BodyResult<T>, message: &'static str) -> ApiResult<T> {
+    body.map(|Json(value)| value).map_err(|_| bad(message))
+}
 
 pub(crate) fn validated<T>(
-    body: BodyResult<T>, validate: impl FnOnce(T) -> Result<T, Response>,
-) -> Result<T, Response> {
+    body: BodyResult<T>, validate: impl FnOnce(T) -> ApiResult<T>,
+) -> ApiResult<T> {
     let Json(input) = body.map_err(|error| answer(axum::http::StatusCode::BAD_REQUEST, error.body_text()))?;
     validate(input)
 }

@@ -174,6 +174,14 @@ pub(crate) fn fail(error: impl Into<anyhow::Error>) -> Response {
     }
 }
 
+pub(super) fn caption(text: &str, max: usize, required: bool, error: &'static str) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if (required && trimmed.is_empty()) || trimmed.chars().enumerate().any(|(i, c)| i == max || c.is_control()) {
+        return Err(error);
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub(crate) fn bad(message: &str) -> Response {
     authored(StatusCode::BAD_REQUEST, message.to_owned())
 }
@@ -186,7 +194,7 @@ pub(crate) fn no_such_node() -> Response {
 
 pub(crate) use super::reply::record as saved;
 
-fn missing(reason: Option<&str>) -> Response {
+pub(super) fn missing(reason: Option<&str>) -> Response {
     let status = StatusCode::NOT_FOUND;
     reason.map_or_else(|| status.into_response(), |msg| answer(status, msg))
 }

@@ -22,6 +22,10 @@ pub(crate) type AdminPath<T = i64> = (super::Admin, Path<T>);
 pub(crate) type SiteRequest = (State<Shared>, HeaderMap);
 pub(crate) type PeerRequest = (State<Shared>, ConnectInfo<std::net::SocketAddr>, HeaderMap);
 
+// Both variants are already HTTP responses. Axum forwards status, headers
+// and authored error extensions unchanged, including for extractor errors.
+pub(crate) type ApiResult<T = Response> = std::result::Result<T, Response>;
+
 pub const MAX_FRAME: usize = 64 * 1024;
 
 pub(crate) fn bounded_socket(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {

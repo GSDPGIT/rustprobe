@@ -156,9 +156,7 @@ impl Db {
 mod tests {
     use super::*;
 
-    #[test]
-    fn offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup() -> Result<()> {
-        let dir = crate::TempDir::new("legacy-schema");
+    storage_case!(offline_upgrade_creates_new_tables_but_rejects_a_damaged_current_backup, "legacy-schema", |dir| {
         let file = dir.0.join("snapshot.db");
         let legacy = Connection::open(&file)?;
         legacy.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
@@ -168,12 +166,9 @@ mod tests {
         Db::check_offline_backup(&file, [0; 32])?;
         Connection::open(&file)?.execute_batch("DROP TABLE push_sample")?;
         assert!(Db::check_offline_backup(&file, [0; 32]).is_err());
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn backup_validate_and_restore_round_trip_preserves_id_marks() {
-        let dir = crate::TempDir::new("db-backup-rt");
+    storage_case!(backup_validate_and_restore_round_trip_preserves_id_marks, "db-backup-rt", |dir| {
         let live_path = dir.0.join("live.db");
         let snap_path = dir.0.join("snap.db");
         let db = Db::open(live_path.to_str().unwrap()).unwrap();
@@ -196,11 +191,9 @@ mod tests {
         // Next allocated ID must still exceed n2.
         let n3 = db.seed_node("gamma", false, "tok-c");
         assert!(n3 > n2);
-    }
+    });
 
-    #[test]
-    fn check_backup_rejects_views_triggers_and_missing_tables() {
-        let dir = crate::TempDir::new("db-backup-reject");
+    storage_case!(check_backup_rejects_views_triggers_and_missing_tables, "db-backup-reject", |dir| {
         let live = Db::open(dir.0.join("live.db").to_str().unwrap()).unwrap();
         for (name, snapshot, ddl) in [
             ("bad.db", false, "CREATE TABLE only_one (id INTEGER PRIMARY KEY);"),
@@ -213,5 +206,5 @@ mod tests {
             Connection::open(file).unwrap().execute_batch(ddl).unwrap();
             assert!(live.check_backup(file).is_err(), "{name}");
         }
-    }
+    });
 }

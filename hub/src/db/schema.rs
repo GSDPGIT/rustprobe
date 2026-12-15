@@ -729,9 +729,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn heartbeat_rename_preserves_tokens_samples_and_deleted_ids() -> Result<()> {
-        let dir = crate::TempDir::new("push-upgrade");
+    storage_case!(heartbeat_rename_preserves_tokens_samples_and_deleted_ids, "push-upgrade", |dir| {
         let file = dir.0.join("pre-v26.db");
         let path = file.to_str().unwrap();
         let db = Db::open(path)?;
@@ -762,12 +760,9 @@ mod tests {
         assert_eq!(read()?, 1);
         assert!(db.delete_push_check(id)?);
         assert_eq!(read()?, 0);
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn interrupted_v1_upgrade_preserves_schema_and_node_data() -> Result<()> {
-        let dir = crate::TempDir::new("schema-rollback");
+    storage_case!(interrupted_v1_upgrade_preserves_schema_and_node_data, "schema-rollback", |dir| {
         let path = dir.0.join("legacy.db");
         let db = legacy(&path)?;
         db.execute_batch(
@@ -789,12 +784,9 @@ mod tests {
         restored.execute_batch("DROP TRIGGER stop_upgrade")?;
         drop(restored);
         Db::open(path.to_str().expect("fixture path"))?;
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn upgraded_v1_database_matches_fresh_schema_and_is_idempotent() -> Result<()> {
-        let dir = crate::TempDir::new("schema-upgrade");
+    storage_case!(upgraded_v1_database_matches_fresh_schema_and_is_idempotent, "schema-upgrade", |dir| {
         let path = dir.0.join("v1.db");
         let path_str = path.to_str().expect("fixture path");
         legacy(&path)?;
@@ -821,12 +813,9 @@ mod tests {
         Connection::open(&path)?.execute_batch("PRAGMA user_version = 0")?;
         let reopened = Db::open(path_str)?;
         assert_eq!(reopened.nodes().unwrap().len(), 0);
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn ping_record_rekey_allows_index_seek_without_temp_sorter() -> Result<()> {
-        let dir = crate::TempDir::new("ping-rekey");
+    storage_case!(ping_record_rekey_allows_index_seek_without_temp_sorter, "ping-rekey", |dir| {
         let path = dir.0.join("legacy.db");
         let conn = legacy(&path)?;
         conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
@@ -843,6 +832,5 @@ mod tests {
         let latency: i64 = connection
             .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))?;
         assert_eq!(latency, 15);
-        Ok(())
-    }
+    });
 }

@@ -169,22 +169,21 @@ pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
     }).collect()
 }
 
+fn provision(app: &App, headers: &HeaderMap) -> ApiResult<()> {
+    check_provisioning(app, headers).map_err(|reason| answer(StatusCode::FORBIDDEN, reason))
+}
+
 pub async fn create_node(
     Admin(app): Admin,
     headers: HeaderMap,
     body: super::BodyResult<Node>,
-) -> Response {
-    if let Err(msg) = check_provisioning(&app, &headers) {
-        return answer(StatusCode::FORBIDDEN, msg);
-    }
-    let Ok(Json(mut node)) = body else {
-        return bad("节点数据格式不对");
-    };
-    if let Err(problem) = validate_create(&mut node) {
-        return bad(problem);
-    }
-    let token = random_token();
-    reply::field("id", app.db.create_node(&node, &token).inspect(|_| invalidate_snapshot(&app)))
+) -> ApiResult<Json<Value>> {
+    provision(&app, &headers)?;
+    let mut node = reply::input(body, "节点数据格式不对")?;
+    validate_create(&mut node).map_err(bad)?;
+    let id = app.db.create_node(&node, &random_token()).map_err(fail)?;
+    invalidate_snapshot(&app);
+    Ok(Json(json!({ "id": id })))
 }
 
 pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
@@ -257,15 +256,13 @@ fn enrolled_nodes_follow_name_only_request_defaults() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> Response {
-    if let Err(msg) = check_provisioning(&app, &headers) {
-        return answer(StatusCode::FORBIDDEN, msg);
-    }
+pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    provision(&app, &headers)?;
     let key = random_token();
     let deadline = Utc::now().timestamp() + REGISTER_TTL_SECS;
-    reply::json(app.db.set_registration_window(&key, deadline).map(|()| {
-        json!({ "register_key": key, "register_left": REGISTER_TTL_SECS })
-    }))
+    app.db.set_registration_window(&key, deadline).map_err(fail)?;
+    let window = json!({ "register_key": key, "register_left": REGISTER_TTL_SECS });
+    Ok(Json(window))
 }
 
 pub async fn close_register(Admin(app): Admin) -> Response {
@@ -588,12 +585,8 @@ pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Respo
     reply::acknowledge(app.db.reorder(db::Sequence::Nodes, &order.ids).inspect(|_| invalidate_snapshot(&app)))
 }
 
-pub(super) fn node_lookup_error(app: &App, id: i64, missing: impl FnOnce() -> Response) -> Option<Response> {
-    match app.db.contains_node(id) {
-        Ok(true) => None,
-        Ok(false) => Some(missing()),
-        Err(error) => Some(fail(error)),
-    }
+pub(super) fn require_node(app: &App, id: i64, missing: impl FnOnce() -> Response) -> ApiResult<()> {
+    app.db.contains_node(id).map_err(fail)?.then_some(()).ok_or_else(missing)
 }
 
 pub async fn delete_node((Admin(app), Path(id)): AdminPath) -> Response {

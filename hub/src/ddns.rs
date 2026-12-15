@@ -449,7 +449,7 @@ pub async fn reconcile(app: Shared) {
     }
 }
 
-fn validate_ddns_body(b: DdnsRuleInput, is_create: bool) -> Result<DdnsRuleInput, Response> {
+fn validate_ddns_body(b: DdnsRuleInput, is_create: bool) -> ApiResult<DdnsRuleInput> {
     if b.node_id <= 0 {
         return Err(answer(StatusCode::BAD_REQUEST, "请选择要绑定的节点"));
     }
@@ -505,28 +505,22 @@ pub async fn save_ddns_rule(
     Admin(app): Admin,
     target: Option<Path<i64>>,
     body: BodyResult<DdnsRuleInput>,
-) -> Response {
-    let input = match reply::validated(body, |edit| validate_ddns_body(edit, target.is_none())) {
-        Ok(rule) => rule,
-        Err(response) => return response,
-    };
+) -> ApiResult {
+    let input = reply::validated(body, |edit| validate_ddns_body(edit, target.is_none()))?;
     if let Some(Path(id)) = target {
-        let permit = match edit_permit().await {
-            Ok(permit) => permit,
-            Err(response) => return response,
-        };
+        let permit = edit_permit().await?;
         let changed = app.db.update_ddns_rule(id, &input);
         drop(permit);
         if input.enabled && matches!(changed, Ok(true)) {
             trigger_for_node(app, input.node_id);
         }
-        return crate::api::changed(changed, None);
+        return Ok(crate::api::changed(changed, None));
     }
-    reply::inserted(app.db.create_ddns_rule(&input), |id| app.db.ddns_rule(id), |_| {
+    Ok(reply::inserted(app.db.create_ddns_rule(&input), |id| app.db.ddns_rule(id), |_| {
         if input.enabled {
             trigger_for_node(app.clone(), input.node_id);
         }
-    })
+    }))
 }
 
 pub async fn delete_ddns_rule(Admin(app): Admin, Path(id): Path<i64>) -> Response {

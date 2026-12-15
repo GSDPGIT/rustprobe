@@ -397,7 +397,7 @@ mod tests {
     const TOKEN: &str = "mcp-test-token";
 
     fn app(enabled: bool) -> Shared {
-        let mut app = crate::App::for_test(crate::db::Db::memory());
+        let mut app = crate::App::isolated();
         app.mcp = Config { enabled, token_hash: Some(Sha256::digest(TOKEN.as_bytes()).into()) };
         std::sync::Arc::new(app)
     }

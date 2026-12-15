@@ -8,7 +8,7 @@ use chrono::DateTime;
 
 use super::reply;
 use super::guard::{
-    answer, bad, fail, is_foreign_origin, parse_host_port, with_public_cors, Admin, ViewerUser,
+    answer, bad, caption, fail, is_foreign_origin, parse_host_port, with_public_cors, Admin, ViewerUser,
     HISTORY_GATE,
 };
 use super::views::export_fleet;
@@ -50,40 +50,39 @@ pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     with_public_cors(reply::field("incidents", incidents))
 }
 
-fn published_page(app: &App, raw: &str) -> Result<StatusPageRow, Response> {
-    let slug = raw.trim().to_ascii_lowercase();
-    let missing = || with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"));
-    if !is_valid_slug(&slug) {
-        return Err(missing());
-    }
-    app.db.status_page_by_slug(&slug)
-        .map_err(|e| with_public_cors(fail(e)))?
-        .ok_or_else(missing)
+fn public_failure(error: anyhow::Error) -> Response {
+    with_public_cors(fail(error))
 }
 
-pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<String>) -> Response {
-    let page = match published_page(&app, &raw_slug) {
-        Ok(page) => page,
-        Err(response) => return response,
-    };
+fn page_missing() -> Response {
+    with_public_cors(answer(StatusCode::NOT_FOUND, "状态页不存在"))
+}
 
+fn published_page(app: &App, raw: &str) -> ApiResult<StatusPageRow> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if !is_valid_slug(&slug) {
+        return Err(page_missing());
+    }
+    app.db.status_page_by_slug(&slug).map_err(public_failure)?.ok_or_else(page_missing)
+}
+
+pub async fn public_status_page(State(app): State<Shared>, Path(slug): Path<String>) -> ApiResult {
+    let page = published_page(&app, &slug)?;
+    render_page(&app, page).await
+}
+
+async fn render_page(app: &Shared, page: StatusPageRow) -> ApiResult {
     let sampled = Utc::now();
     let now_ts = sampled.timestamp();
-    let incidents = match app.db.public_incidents(Some(&page.slug), now_ts) {
-        Ok(rows) => rows,
-        Err(err) => return with_public_cors(fail(err)),
-    };
-    let selected = match app.db.page_nodes(&page.node_ids, &page.groups) {
-        Ok(nodes) => nodes,
-        Err(err) => return with_public_cors(fail(err)),
-    };
-    let fleet = export_fleet(&app, sampled, &selected, page.show_hardware);
+    let incidents = app.db.public_incidents(Some(&page.slug), now_ts).map_err(public_failure)?;
+    let selected = app.db.page_nodes(&page.node_ids, &page.groups).map_err(public_failure)?;
+    let fleet = export_fleet(app, sampled, &selected, page.show_hardware);
     // Do not retain the full DB rows across a potentially slow matrix query.
     let selected_ids = (page.show_matrix && !selected.is_empty())
         .then(|| selected.iter().map(|node| node.id).collect::<HashSet<_>>());
     drop(selected);
     let matrix = match selected_ids {
-        Some(ids) => page_matrix(&app, now_ts, ids).await,
+        Some(ids) => page_matrix(app, now_ts, ids).await,
         None => Value::Null,
     };
     let watches = app.db.domain_watches().unwrap_or_default();
@@ -99,7 +98,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         page: Value,
     }
 
-    with_public_cors(Json(PublicStatus {
+    Ok(with_public_cors(Json(PublicStatus {
         domain_watches,
         fleet_sla_30d: fleet.totals.rounded_sla(),
         incidents,
@@ -115,7 +114,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
             "show_hardware": page.show_hardware,
             "show_matrix": page.show_matrix,
         }),
-    }))
+    })))
 }
 
 async fn page_matrix(hub: &Shared, at: i64, ids: HashSet<i64>) -> Value {
@@ -148,32 +147,26 @@ impl From<crate::db::DomainWatchRow> for DomainStatus {
     }
 }
 
-pub async fn status_page_by_host((State(app), headers): SiteRequest) -> Response {
+pub async fn status_page_by_host((State(app), headers): SiteRequest) -> ApiResult {
     let raw = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let (host, _) = parse_host_port(raw);
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if clean.is_empty() {
-        return with_public_cors(answer(StatusCode::NOT_FOUND, "未绑定自定义域名状态页"));
+    let clean = host.trim().trim_end_matches('.');
+    let page = app.db.status_page_by_domain(clean).map_err(public_failure)?
+        .ok_or_else(|| with_public_cors(answer(StatusCode::NOT_FOUND, "未绑定自定义域名状态页")))?;
+    // Canonical rows are complete projections. Legacy slugs still go
+    // through normalization and the same lookup as the public slug route.
+    if !is_valid_slug(&page.slug) {
+        return public_status_page(State(app), Path(page.slug)).await;
     }
-    match app.db.status_page_by_domain(&clean) {
-        Ok(Some(page)) => public_status_page(State(app), Path(page.slug)).await,
-        Ok(None) => with_public_cors(answer(StatusCode::NOT_FOUND, "未绑定自定义域名状态页")),
-        Err(err) => with_public_cors(fail(err)),
-    }
+    render_page(&app, page).await
 }
 
 pub async fn status_page_rss(
     (State(app), headers): SiteRequest,
     Path(raw_slug): Path<String>,
-) -> Response {
-    let page = match published_page(&app, &raw_slug) {
-        Ok(page) => page,
-        Err(response) => return response,
-    };
-    let incidents = match app.db.public_incidents(Some(&page.slug), Utc::now().timestamp()) {
-        Ok(rows) => rows,
-        Err(err) => return with_public_cors(fail(err)),
-    };
+) -> ApiResult {
+    let page = published_page(&app, &raw_slug)?;
+    let incidents = app.db.public_incidents(Some(&page.slug), Utc::now().timestamp()).map_err(public_failure)?;
 
     let base_url = if !app.web.site.is_empty() {
         app.web.site.trim_end_matches('/').to_owned()
@@ -220,18 +213,10 @@ pub async fn status_page_rss(
         escape_xml(&Utc::now().to_rfc2822()),
         items,
     );
-    with_public_cors(([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], feed))
+    Ok(with_public_cors(([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], feed)))
 }
 
 pub type StatusPageBody = StatusPageInput;
-
-fn caption(text: &str, max: usize, required: bool, error: &'static str) -> Result<String, &'static str> {
-    let trimmed = text.trim();
-    if (required && trimmed.is_empty()) || trimmed.chars().count() > max || trimmed.chars().any(char::is_control) {
-        return Err(error);
-    }
-    Ok(trimmed.to_owned())
-}
 
 pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInput, &'static str> {
     let slug = raw.slug.trim().to_ascii_lowercase();
@@ -308,29 +293,21 @@ macro_rules! publication {
             Admin(app): Admin,
             target: Option<Path<i64>>,
             request: super::BodyResult<$body>,
-        ) -> Response {
-            let Ok(Json(payload)) = request else {
-                return bad(concat!($label, "参数格式不对"));
-            };
-            let input = match $validate(payload) {
-                Ok(input) => input,
-                Err(reason) => return bad(reason),
-            };
+        ) -> ApiResult {
+            let payload = reply::input(request, concat!($label, "参数格式不对"))?;
+            let input = $validate(payload).map_err(bad)?;
             let id = match target {
-                Some(Path(id)) => match app.db.$update(id, &input) {
-                    Ok(true) => id,
-                    other => return super::changed(other, Some(concat!($label, "不存在"))),
-                },
-                None => match app.db.$create(&input) {
-                    Ok(id) => id,
-                    Err(error) => return fail(error),
-                },
+                Some(Path(id)) => {
+                    let saved = app.db.$update(id, &input).map_err(fail)?;
+                    saved.then_some(id).ok_or_else(|| super::guard::missing(Some(concat!($label, "不存在"))))?
+                }
+                None => app.db.$create(&input).map_err(fail)?,
             };
             $(
                 let ($app, $event) = (app, input);
                 $notify;
             )?
-            super::saved(id)
+            Ok(super::saved(id))
         }
     };
 }
@@ -424,29 +401,24 @@ pub async fn subscribe_status_page(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Path(raw_slug): Path<String>,
     body: super::BodyResult<StatusSubscribeBody>,
-) -> Response {
-    let slug = match published_page(&app, &raw_slug) {
-        Ok(page) => page.slug,
-        Err(response) => return response,
-    };
-    let Ok(Json(raw)) = body else {
-        return with_public_cors(bad("订阅参数格式不对"));
-    };
+) -> ApiResult {
+    let slug = published_page(&app, &raw_slug)?.slug;
+    let raw = reply::input(body, "订阅参数格式不对").map_err(with_public_cors)?;
     let kind_norm = raw.kind.trim().to_ascii_lowercase();
     let kind = if kind_norm.is_empty() { "webhook" } else { kind_norm.as_str() };
     if kind != "webhook" {
-        return with_public_cors(bad("目前仅支持 webhook 类型的故障通知订阅"));
+        return Err(with_public_cors(bad("目前仅支持 webhook 类型的故障通知订阅")));
     }
     let target = raw.target.trim();
     if target.len() > 1024 || crate::egress::public_https_url(target).is_none() {
-        return with_public_cors(bad("请输入合法的公网 HTTPS Webhook 地址"));
+        return Err(with_public_cors(bad("请输入合法的公网 HTTPS Webhook 地址")));
     }
     if !check_subscribe_rate(&app, &headers, peer.ip()) {
-        return with_public_cors(answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试"));
+        return Err(with_public_cors(answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试")));
     }
     let ip = client_ip(&app, &headers, peer.ip());
     let saved = app.db.create_status_subscriber_from_client(&slug, kind, target, ip);
-    with_public_cors(saved.map_or_else(fail, super::saved))
+    Ok(with_public_cors(super::saved(saved.map_err(public_failure)?)))
 }
 
 pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {

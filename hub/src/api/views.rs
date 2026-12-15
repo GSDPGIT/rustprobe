@@ -1006,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn fx_snapshot_expires_on_schedule_and_never_persists_fallback() -> anyhow::Result<()> {
-        let app = App::for_test(db::Db::memory());
+        let app = App::isolated();
         let first = RateBook::snapshot(&app).await;
         let fallback: Value = serde_json::from_slice(&first)?;
         assert_eq!(fallback["source"], "fallback");
@@ -1090,7 +1090,7 @@ mod tests {
 
     #[test]
     fn summary_hits_share_maps_until_their_independent_deadlines() {
-        let app = App::for_test(db::Db::memory());
+        let app = App::isolated();
         let now = Utc::now();
         let zone = app.db.hub_zone();
         let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);

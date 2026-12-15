@@ -24,6 +24,26 @@ macro_rules! require {
     };
 }
 
+// Fresh storage per test, never a suite-wide singleton. Keep the standard
+// harness names, per-case failure isolation and automatic directory cleanup.
+#[cfg(test)]
+macro_rules! storage_case {
+    ($case:ident, |$db:ident| $steps:block $(,)?) => {
+        storage_case!(@run $case, $db, $crate::db::Db::open(":memory:")?, $steps);
+    };
+    ($case:ident, $label:literal, |$dir:ident| $steps:block $(,)?) => {
+        storage_case!(@run $case, $dir, $crate::TempDir::new($label), $steps);
+    };
+    (@run $case:ident, $fixture:ident, $open:expr, $steps:block) => {
+        #[test]
+        fn $case() -> anyhow::Result<()> {
+            let $fixture = $open;
+            $steps
+            Ok(())
+        }
+    };
+}
+
 mod agent_ws; mod api; mod auth; mod backup_remote; mod cbor_wire; mod crypto; mod db;
 mod ddns; mod egress; mod frontend; mod gitops; mod mcp; mod netdiag; mod notify;
 mod path_probe; mod failure_log; mod relay; mod runtime; mod storage_header; mod tsdb; mod webpush; mod calendar_zone;
@@ -162,6 +182,11 @@ impl App {
             mcp: mcp::Config::from_env(),
         };
         (hub, inbox)
+    }
+
+    #[cfg(test)]
+    fn isolated() -> Self {
+        Self::for_test(Db::memory())
     }
 
     #[cfg(test)]

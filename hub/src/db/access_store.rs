@@ -315,9 +315,7 @@ impl Db {
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_user_inserts_never_publish_or_consume_a_sequence_number() -> Result<()> {
-        let db = Db::open(":memory:")?;
+    storage_case!(failed_user_inserts_never_publish_or_consume_a_sequence_number, |db| {
         let create = |name: &str| db.create_panel_user(name, "hash", "viewer", "group");
         let first = create("Reader")?;
         assert_eq!(create(" reader ").unwrap_err().to_string(), "该用户名已存在");
@@ -332,12 +330,9 @@ mod tests {
         assert!(db.delete_panel_user(first)?);
         assert_eq!(create("next")?, first + Db::MAX_PANEL_USERS);
         assert_eq!(db.panel_users()?.len() as i64, Db::MAX_PANEL_USERS);
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn external_password_reset_invalidates_sessions_across_instances() {
-        let dir = crate::TempDir::new("auth-reset");
+    storage_case!(external_password_reset_invalidates_sessions_across_instances, "auth-reset", |dir| {
         let file = dir.0.join("hub.db");
         let path = file.to_str().unwrap();
         let running = Db::open(path).unwrap();
@@ -351,11 +346,9 @@ mod tests {
         assert!(!running.session_valid("sess-1"));
         assert!(!running.create_password_session("sess-2", exp, "old-hash").unwrap());
         assert!(running.create_password_session("sess-3", exp, "new-hash").unwrap());
-    }
+    });
 
-    #[test]
-    fn scoped_api_key_and_passkey_lifecycle() {
-        let db = Db::memory();
+    storage_case!(scoped_api_key_and_passkey_lifecycle, |db| {
         let created = db.create_api_key("grafana", "metrics,read").unwrap();
         assert!(db.verify_api_key(&created.key, "metrics").unwrap());
         assert!(!db.verify_api_key(&created.key, "admin").unwrap());
@@ -370,5 +363,5 @@ mod tests {
         assert!(db.delete_passkey(pid).unwrap());
         assert!(!db.has_passkeys());
         assert!(!db.session_valid("pk-sess"));
-    }
+    });
 }

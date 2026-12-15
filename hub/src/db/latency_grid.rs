@@ -269,9 +269,7 @@ mod coverage {
         assert_eq!((only.latest, only.p95_ms, only.jitter), (Some(13), Some(13.0), Some(5)));
     }
 
-    #[test]
-    fn both_views_obey_scope_and_preserve_the_loss_alias() -> Result<()> {
-        let db = Db::open(":memory:")?;
+    storage_case!(both_views_obey_scope_and_preserve_the_loss_alias, |db| {
         let node = db.create_node(&Node { public: false, ..Node::default() }, "private-grid")?;
         let task = db.save_ping_task(&PingTask::fixture(node, "restricted", "example.test", "icmp", 60))?;
         let now = 1_770_000_000;
@@ -288,6 +286,5 @@ mod coverage {
         assert_eq!(nested["loss_pct"], flat["loss_pct"]);
         assert_eq!(flat["latest"], 25);
         assert!(flat.get("loss").is_none());
-        Ok(())
-    }
+    });
 }

@@ -680,9 +680,7 @@ mod tests {
         Ok(out)
     }
 
-    #[test]
-    fn streaming_backup_preserves_snapshot_and_key() {
-        let tmp = crate::TempDir::new("backup-v2");
+    storage_case!(streaming_backup_preserves_snapshot_and_key, "backup-v2", |tmp| {
         let snapshot = tmp.0.join("snapshot");
         let packed = tmp.0.join("archive");
         let opened = tmp.0.join("opened");
@@ -698,11 +696,9 @@ mod tests {
         let mut recovered = private_file(&opened).unwrap();
         assert_eq!(format::unseal_v2(&mut archive, &mut recovered, pass).unwrap(), key);
         assert_eq!(std::fs::read(&opened).unwrap(), input);
-    }
+    });
 
-    #[test]
-    fn offline_recovery_reopens_sealed_credentials_and_discards_sessions() {
-        let tmp = crate::TempDir::new("recover-v2");
+    storage_case!(offline_recovery_reopens_sealed_credentials_and_discards_sessions, "recover-v2", |tmp| {
         let source = tmp.0.join("source.db");
         let snapshot = tmp.0.join("snapshot.db");
         let archive = tmp.0.join("snapshot.rpbk");
@@ -733,11 +729,9 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
-    }
+    });
 
-    #[test]
-    fn offline_recovery_rejects_wrong_password_truncation_and_trailing_data() {
-        let tmp = crate::TempDir::new("recover-damaged");
+    storage_case!(offline_recovery_rejects_wrong_password_truncation_and_trailing_data, "recover-damaged", |tmp| {
         let source = crate::db::Db::open(tmp.0.join("source.db").to_str().unwrap()).unwrap();
         let snapshot = tmp.0.join("snapshot");
         source.backup_into(snapshot.to_str().unwrap()).unwrap();
@@ -764,11 +758,9 @@ mod tests {
         assert!(!std::fs::read_dir(&tmp.0)
             .unwrap()
             .any(|entry| { entry.unwrap().file_name().to_string_lossy().starts_with(".rustprobe-backup-") }));
-    }
+    });
 
-    #[test]
-    fn offline_recovery_refuses_target_sidecars_and_links() {
-        let tmp = crate::TempDir::new("recover-sidecars");
+    storage_case!(offline_recovery_refuses_target_sidecars_and_links, "recover-sidecars", |tmp| {
         let archive = tmp.0.join("missing-archive");
         let recovered = tmp.0.join("restored.db");
         for suffix in ["", ".key", "-journal", "-wal", "-shm"] {
@@ -789,11 +781,9 @@ mod tests {
                 .contains("恢复目标已有文件或链接"));
             assert!(std::fs::symlink_metadata(key).unwrap().is_symlink());
         }
-    }
+    });
 
-    #[test]
-    fn offline_legacy_verification_requires_the_original_database_key() {
-        let tmp = crate::TempDir::new("recover-legacy");
+    storage_case!(offline_legacy_verification_requires_the_original_database_key, "recover-legacy", |tmp| {
         let db_path = tmp.0.join("source.db");
         let source = crate::db::Db::open(db_path.to_str().unwrap()).unwrap();
         source.set("github_client_secret", "legacy-provider-credential").unwrap();
@@ -823,11 +813,9 @@ mod tests {
         recover_to(&raw_key_archive, &restored, None, Some(&key_path)).unwrap();
         let recovered = crate::db::Db::open(restored.to_str().unwrap()).unwrap();
         assert_eq!(recovered.get("github_client_secret").as_deref(), Some("legacy-provider-credential"));
-    }
+    });
 
-    #[test]
-    fn database_startup_refuses_missing_and_wrong_keys() {
-        let tmp = crate::TempDir::new("check-startup-key");
+    storage_case!(database_startup_refuses_missing_and_wrong_keys, "check-startup-key", |tmp| {
         let db_path = tmp.0.join("db");
         let db_name = db_path.to_str().unwrap();
         let store = crate::db::Db::open(db_name).unwrap();
@@ -845,11 +833,9 @@ mod tests {
         std::fs::write(&key_path, &raw).unwrap();
         let reopened = crate::db::Db::open(db_name).unwrap();
         assert_eq!(reopened.get("backup_passphrase").as_deref(), Some("sample recovery passphrase"));
-    }
+    });
 
-    #[test]
-    fn schema_22_seals_existing_github_oauth_secret() {
-        let tmp = crate::TempDir::new("migrate-github-secret");
+    storage_case!(schema_22_seals_existing_github_oauth_secret, "migrate-github-secret", |tmp| {
         let path = tmp.0.join("db");
         let name = path.to_str().unwrap();
         drop(crate::db::Db::open(name).unwrap());
@@ -868,7 +854,7 @@ mod tests {
             .unwrap();
         assert!(stored.starts_with(crate::crypto::ENC_PREFIX));
         assert!(!stored.contains("legacy-oauth-value"));
-    }
+    });
 
     #[test]
     fn rpbk1_chacha20_poly1305_envelope_and_aws_sigv4_put_work() {

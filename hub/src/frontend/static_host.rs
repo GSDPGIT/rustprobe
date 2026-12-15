@@ -579,7 +579,7 @@ mod tests {
         assert!(site_icon(&data_url("png", b"<html><script>")).is_err());
         assert!(site_icon(&data_url("png", &[png_bytes.as_slice(), &[0; MAX_ICON_BYTES]].concat())).is_err());
 
-        let app = App::for_test(crate::db::Db::memory());
+        let app = App::isolated();
         let tpl = br#"<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#;
         let render = || String::from_utf8(stamp_icons(&app, tpl.to_vec())).unwrap();
         let before = render();

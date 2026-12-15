@@ -218,19 +218,14 @@ pub async fn list_api_keys(Admin(app): Admin) -> Response {
 pub async fn create_api_key(
     Admin(app): Admin,
     body: super::BodyResult<CreateApiKeyBody>,
-) -> Response {
-    let Ok(Json(raw)) = body else {
-        return bad("API Key 参数格式不对");
-    };
-    let name = raw.name.trim();
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return bad("API Key 名称不能为空，最多 64 个字，不能含控制字符");
-    }
+) -> ApiResult {
+    let raw = reply::input(body, "API Key 参数格式不对")?;
+    let name = super::guard::caption(&raw.name, 64, true, "API Key 名称不能为空，最多 64 个字，不能含控制字符").map_err(bad)?;
     let mut scopes = Vec::new();
     for item in raw.scopes.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let lower = item.to_ascii_lowercase();
         if !matches!(lower.as_str(), "metrics" | "read" | "widget") {
-            return bad("API Key 权限范围只能包含 metrics、read 和 widget");
+            return Err(bad("API Key 权限范围只能包含 metrics、read 和 widget"));
         }
         if !scopes.contains(&lower) {
             scopes.push(lower);
@@ -240,7 +235,7 @@ pub async fn create_api_key(
         scopes.push("metrics".to_owned());
         scopes.push("read".to_owned());
     }
-    reply::json(app.db.create_api_key(name, &scopes.join(",")))
+    Ok(reply::json(app.db.create_api_key(&name, &scopes.join(","))))
 }
 
 pub async fn delete_api_key((Admin(app), Path(id)): AdminPath) -> Response {
@@ -656,39 +651,25 @@ pub async fn ops_identity((Admin(app), Path(id)): AdminPath) -> Response {
 pub async fn exec_node_ops(
     (Admin(app), Path(id)): AdminPath,
     body: super::BodyResult<OpsRequest>,
-) -> Response {
-    let Ok(Json(req)) = body else {
-        return bad("远程运维请求格式不对");
-    };
-    if let Some(error) = super::nodes::node_lookup_error(&app, id, no_such_node) {
-        return error;
-    }
-    let verified = match verify_signed_ops(&app, &req) {
-        Ok(v) => v,
-        Err((status, msg)) => {
-            return json_answer(status, json!({ "ok": false, "error": msg, "data": Value::Null }));
-        }
-    };
-    let Ok(reply) = tokio::spawn(send_ops_and_wait(app, id, verified)).await else {
-        return fail(anyhow::anyhow!("remote operation task stopped"));
-    };
-    Json(json!({
-        "req_id": reply.req_id,
-        "ok": reply.ok,
-        "error": reply.error,
-        "status": reply.status,
-        "data": reply.data,
-    }))
-    .into_response()
+) -> ApiResult<Json<Value>> {
+    let req = reply::input(body, "远程运维请求格式不对")?;
+    super::nodes::require_node(&app, id, no_such_node)?;
+    let verified = verify_signed_ops(&app, &req)
+        .map_err(|(status, message)| json_answer(status, operation_error(message)))?;
+    let result = tokio::spawn(send_ops_and_wait(app, id, verified)).await
+        .map_err(|_| fail(anyhow::anyhow!("remote operation task stopped")))?;
+    Ok(Json(json!(result)))
+}
+
+fn operation_error(message: impl AsRef<str>) -> Value {
+    json!({ "ok": false, "error": message.as_ref(), "data": null })
 }
 
 pub async fn exec_batch_ops(
     Admin(app): Admin,
     body: super::BodyResult<BatchOpsRequest>,
-) -> Response {
-    let Ok(Json(req)) = body else {
-        return bad("批量远程运维请求格式不对");
-    };
+) -> ApiResult<Json<Value>> {
+    let req = reply::input(body, "批量远程运维请求格式不对")?;
     let items: Vec<BatchOpsItem> = if !req.items.is_empty() {
         req.items
     } else {
@@ -703,7 +684,7 @@ pub async fn exec_batch_ops(
             .collect()
     };
     if items.is_empty() || items.len() > 64 {
-        return bad("批量运维单次请选择 1 到 64 个节点");
+        return Err(bad("批量运维单次请选择 1 到 64 个节点"));
     }
 
     let mut handles = Vec::with_capacity(items.len());
@@ -715,38 +696,19 @@ pub async fn exec_batch_ops(
                 sig_b64: item.sig_b64,
                 pubkey_b64: item.pubkey_b64,
             };
-            match verify_signed_ops(&hub, &single) {
-                Ok(verified) => {
-                    let reply = send_ops_and_wait(hub, item.node_id, verified).await;
-                    json!({
-                        "node_id": item.node_id,
-                        "req_id": reply.req_id,
-                        "ok": reply.ok,
-                        "error": reply.error,
-                        "status": reply.status,
-                        "data": reply.data,
-                    })
-                }
-                Err((_, msg)) => json!({
-                    "node_id": item.node_id,
-                    "ok": false,
-                    "error": msg,
-                    "data": Value::Null,
-                }),
-            }
+            let mut result = match verify_signed_ops(&hub, &single) {
+                Ok(verified) => json!(send_ops_and_wait(hub, item.node_id, verified).await),
+                Err((_, message)) => operation_error(message),
+            };
+            result["node_id"] = item.node_id.into();
+            result
         }));
     }
 
     let mut results = Vec::with_capacity(handles.len());
     for handle in handles {
-        match handle.await {
-            Ok(val) => results.push(val),
-            Err(_) => results.push(json!({
-                "ok": false,
-                "error": "任务执行异常终止",
-                "data": Value::Null,
-            })),
-        }
+        let result = handle.await.unwrap_or_else(|_| operation_error("任务执行异常终止"));
+        results.push(result);
     }
-    Json(json!({ "results": results })).into_response()
+    Ok(Json(json!({ "results": results })))
 }

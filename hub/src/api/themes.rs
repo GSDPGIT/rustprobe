@@ -33,11 +33,8 @@ pub struct Repository {
 }
 
 pub(crate) fn is_release_fresh(cached: &crate::Releases, now_ts: i64) -> bool {
-    let ttl = if cached.hub.is_empty() || cached.agent.is_empty() {
-        RELEASE_RETRY_SECS
-    } else {
-        RELEASE_CACHE_SECS
-    };
+    let complete = !cached.hub.is_empty() && !cached.agent.is_empty();
+    let ttl = if complete { RELEASE_CACHE_SECS } else { RELEASE_RETRY_SECS };
     cached.read_at != 0 && (0..ttl).contains(&(now_ts - cached.read_at))
 }
 
@@ -59,7 +56,7 @@ impl GhRelease {
 
 async fn fetch_versions(app: &App) -> crate::Releases {
     let fetch = async |slug: &str| {
-        query_latest_release(app, slug).await.ok().map(|release| release.version().to_owned()).unwrap_or_default()
+        query_latest_release(app, slug).await.map_or_else(|_| String::new(), |release| release.version().to_owned())
     };
     let (hub, agent) = (crate::hub_repo(), crate::agent_repo());
     let (hub, agent) = match hub == agent {
@@ -111,15 +108,16 @@ async fn sync_theme(
         refuse!("{message}");
     };
     let slug = format!("{owner}/{repo}");
-    let release = query_latest_release(app, &slug).await.or_else(|err| {
-        let reason = match err.status().map(|s| s.as_u16()) {
-            None if err.is_decode() => "GitHub 的回复无法识别，稍后再试",
-            Some(404) => "仓库不存在，或者还没有正式 release",
-            Some(403 | 429) => "GitHub 限制了这台机器的请求次数，过一小时再试",
+    let release = query_latest_release(app, &slug).await.map_err(|error| {
+        let reason = match error.status() {
+            Some(StatusCode::NOT_FOUND) => "仓库不存在，或者还没有正式 release",
+            Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) =>
+                "GitHub 限制了这台机器的请求次数，过一小时再试",
             Some(_) => "GitHub 接口出错，稍后再试",
+            None if error.is_decode() => "GitHub 的回复无法识别，稍后再试",
             None => "hub 连不上 api.github.com，检查它的网络",
         };
-        Err(err).context(crate::Shown(format!("读不到 {slug} 的最新 release：{reason}")))
+        anyhow::Error::new(error).context(crate::Shown(format!("读不到 {slug} 的最新 release：{reason}")))
     })?;
     let expected = match prior {
         Some((_, theme)) if theme.version == release.version() => return Ok((false, theme)),
@@ -143,17 +141,12 @@ async fn sync_theme(
     let download = app.http.get(fetch_url).timeout(Duration::from_secs(75));
     let resp = checked(download).await.with_context(net_err)?;
 
-    match resp.content_length() {
-        Some(len) if len <= MAX_THEME => {}
-        Some(len) => {
-            refuse!(
-                "主题包 {} MiB，超过 {} MiB 的上限",
-                len / 1024 / 1024,
-                MAX_THEME / 1024 / 1024
-            )
-        }
-        None => refuse!("下载没有给出大小，无法确认它在 {} MiB 以内", MAX_THEME / 1024 / 1024),
-    }
+    const MIB: u64 = 1024 * 1024;
+    let limit = MAX_THEME / MIB;
+    let bytes = resp.content_length().ok_or_else(|| {
+        crate::Shown(format!("下载没有给出大小，无法确认它在 {limit} MiB 以内"))
+    }).map_err(anyhow::Error::msg)?;
+    require!(bytes <= MAX_THEME, "主题包 {} MiB，超过 {limit} MiB 的上限", bytes / MIB);
 
     let archive = resp.bytes().await.with_context(net_err)?;
     if !archive.starts_with(&frontend::GZIP_MAGIC) {
@@ -179,35 +172,27 @@ async fn apply_package(
     apply(permit, move || install(&root)).await
 }
 
-pub async fn upload_theme(request: Upload, body: Body) -> Response {
+pub async fn upload_theme(request: Upload, body: Body) -> ApiResult {
     let paths = |app: &App| {
         let local = |name: &str| app.web.themes.join(name).to_string_lossy().into_owned();
         (local(".upload.tar.gz"), local(&format!(".installing-{}.tar.gz", &random_token()[..16])))
     };
-    let (app, staged, permit) = match THEMES.stage(request, body, paths).await {
-        Ok(upload) => upload,
-        Err(response) => return response,
-    };
+    let (app, staged, permit) = THEMES.stage(request, body, paths).await?;
     let installed = apply_package(&app, permit, move |root| {
         let result = std::fs::File::open(&staged).map_err(anyhow::Error::from)
             .and_then(|package| frontend::install(root, package, None));
         let _ = std::fs::remove_file(staged);
         result
     }).await;
-    reply::field("theme", installed)
+    Ok(reply::field("theme", installed))
 }
 
-pub async fn update_theme((Admin(app), Path(short)): AdminPath<String>) -> Response {
-    let installed = match frontend::installed_theme(&app, &short) {
-        Ok(Some(theme)) => theme,
-        Ok(None) => return bad("没有这个主题"),
-        Err(err) => return fail(err),
-    };
+pub async fn update_theme((Admin(app), Path(short)): AdminPath<String>) -> ApiResult<Json<Value>> {
+    let installed = frontend::installed_theme(&app, &short)
+        .map_err(fail)?.ok_or_else(|| bad("没有这个主题"))?;
     let url = installed.url.clone();
-    match sync_theme(&app, &url, Some((&short, installed))).await {
-        Ok((updated, theme)) => Json(json!({ "updated": updated, "version": theme.version })).into_response(),
-        Err(err) => fail(err),
-    }
+    let (updated, theme) = sync_theme(&app, &url, Some((&short, installed))).await.map_err(fail)?;
+    Ok(Json(json!({ "updated": updated, "version": theme.version })))
 }
 
 pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> Response {
@@ -237,26 +222,25 @@ fn config_storage_key(short: &str) -> Option<String> {
 pub async fn theme_config(
     (State(app), headers): SiteRequest,
     Path(short): Path<String>,
-) -> Response {
+) -> ApiResult {
     let viewer = ViewerUser::from_headers(&app, &headers);
     if viewer.is_none() && !app.public_page() {
-        return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
+        return Err(with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看")));
     }
-    let Some(key) = config_storage_key(&short) else {
-        return with_public_cors(StatusCode::NOT_FOUND);
-    };
+    let key = config_storage_key(&short).ok_or_else(|| with_public_cors(StatusCode::NOT_FOUND))?;
     let body = app.db.get(&key).unwrap_or_else(|| "{}".to_owned());
-    with_public_cors(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+    Ok(with_public_cors(([(header::CONTENT_TYPE, "application/json")], body)))
 }
 
 pub async fn save_theme_config(
     (Admin(app), Path(short)): AdminPath<String>,
     Json(values): Json<serde_json::Map<String, Value>>,
-) -> Response {
-    match config_storage_key(&short) {
-        Some(key) if frontend::selectable(&app, &short) => reply::empty(app.db.set(&key, &Value::Object(values).to_string())),
-        _ => bad("主题没有安装"),
-    }
+) -> ApiResult<StatusCode> {
+    let key = config_storage_key(&short)
+        .filter(|_| frontend::selectable(&app, &short))
+        .ok_or_else(|| bad("主题没有安装"))?;
+    app.db.set(&key, &Value::Object(values).to_string()).map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn themes(Admin(app): Admin) -> Response {

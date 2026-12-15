@@ -681,9 +681,7 @@ mod tests {
     use super::*;
     use crate::db::{Node, PushCheckInput};
 
-    #[test]
-    fn edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets() -> Result<()> {
-        let db = Db::open(":memory:")?;
+    storage_case!(edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets, |db| {
         let a = db.create_node(&Node::default(), "a")?;
         let b = db.create_node(&Node::default(), "b")?;
         let mut task = PingTask { name: "first".into(), nodes: vec![a], ..Default::default() };
@@ -709,8 +707,7 @@ mod tests {
         task.nodes = vec![a, 999];
         assert!(db.save_ping_task(&task).is_err());
         assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
-        Ok(())
-    }
+    });
 
     #[test]
     fn loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows() {
@@ -771,9 +768,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ping_relay_feeds_push_check_and_stays_hidden_from_matrix() {
-        let db = Db::memory();
+    storage_case!(ping_relay_feeds_push_check_and_stays_hidden_from_matrix, |db| {
         let src = db.seed_node("SRC", true, "t1");
         let dst = db.seed_node("DST", true, "t2");
         let link = PushCheckInput::linked("Relay", "card", dst, "SRC -> DST", 3);
@@ -823,11 +818,9 @@ mod tests {
         // No edge: preserve the normal one-second batching path.
         assert!(db.insert_pings(src, &[(tid, now + 420, 40)]).unwrap().is_empty());
         assert!(!db.current().is_autocommit());
-    }
+    });
 
-    #[test]
-    fn explicit_batch_commit_reports_deferred_failure_once() {
-        let db = Db::memory();
+    storage_case!(explicit_batch_commit_reports_deferred_failure_once, |db| {
         db.execute_for_test(
             "PRAGMA foreign_keys = ON;
              CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
@@ -841,5 +834,5 @@ mod tests {
         assert!(!db.batch_lost());
         assert_eq!(db.rollback_gen(), generation + 1);
         assert!(db.current().is_autocommit());
-    }
+    });
 }

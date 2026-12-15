@@ -251,7 +251,7 @@ pub async fn save_settings(
 
 #[tokio::test]
 async fn settings_project_the_existing_github_flag_without_the_secret() -> anyhow::Result<()> {
-    let app = std::sync::Arc::new(App::for_test(db::Db::memory()));
+    let app = std::sync::Arc::new(App::isolated());
     let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000)));
     for value in ["", "fixture", ""] {
         app.db.set("github_client_secret", value)?;

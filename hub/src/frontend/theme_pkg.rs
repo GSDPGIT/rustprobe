@@ -365,9 +365,7 @@ mod tests {
         result.unwrap_err().downcast::<crate::Shown>().unwrap().0
     }
 
-    #[test]
-    fn path_containment_blocks_traversal_and_symlinks() {
-        let tmp = crate::TempDir::new("theme-containment");
+    storage_case!(path_containment_blocks_traversal_and_symlinks, "theme-containment", |tmp| {
         let base = &tmp.0;
         let dist = base.join("pkg/dist");
         fs::create_dir_all(dist.join("assets")).unwrap();
@@ -383,11 +381,9 @@ mod tests {
             std::os::unix::fs::symlink(base.join("secret"), dist.join("assets/sym")).unwrap();
             assert!(read_inside(&dist, "assets/sym").is_none());
         }
-    }
+    });
 
-    #[test]
-    fn size_and_entry_ceilings_are_enforced_at_boundary() {
-        let tmp = crate::TempDir::new("theme-limits");
+    storage_case!(size_and_entry_ceilings_are_enforced_at_boundary, "theme-limits", |tmp| {
         let base = &tmp.0;
         let spec = manifest("x", "x", "1");
         let package = |fill: &dyn Fn(&mut Package)| {
@@ -430,11 +426,9 @@ mod tests {
             shown(pack_entries(MAX_ENTRIES + 1)),
             format!("主题包里的文件和目录超过 {MAX_ENTRIES} 个")
         );
-    }
+    });
 
-    #[test]
-    fn install_replace_reject_corrupt_and_remove_lifecycle() {
-        let tmp = crate::TempDir::new("theme-lifecycle");
+    storage_case!(install_replace_reject_corrupt_and_remove_lifecycle, "theme-lifecycle", |tmp| {
         let base = &tmp.0;
         let sample_meta = manifest("RustProbe", "sample", "1");
 
@@ -503,5 +497,5 @@ mod tests {
         remove(base, "sample").unwrap();
         assert!(!selectable(&app, "sample"));
         assert!(remove(base, "sample").is_err());
-    }
+    });
 }

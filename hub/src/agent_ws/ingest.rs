@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     net::IpAddr,
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -15,7 +15,6 @@ use chrono::DateTime;
 use serde_json::{value::RawValue, Number};
 use tokio::sync::{mpsc, mpsc::Sender};
 use tracing::{debug, info, warn};
-use std::sync::MutexGuard;
 
 use super::{
     geo::{pick_lookup_ip, public, schedule_locate},
@@ -253,6 +252,15 @@ impl ConnState {
         match std::mem::replace(&mut self.warned_bad, true) {
             true => debug!("node {node_id}: {msg}"),
             false => warn!("node {node_id}: {msg}; more of these on this connection are logged at debug"),
+        }
+    }
+
+    fn finish_minute(&mut self, app: &App, node: i64, minute: i64) {
+        let pending = self.buffered_pings.first().map(|(_, at, _)| Arrival::bucket(*at));
+        if pending.is_some_and(|bucket| bucket != minute) {
+            if let Err(error) = run_blocking(|| self.flush_pings(app, node)) {
+                self.note_issue(node, format_args!("filing probe results failed: {error:#}"));
+            }
         }
     }
 
@@ -507,20 +515,27 @@ impl Inbound<'_> {
             return Ok(None);
         }
 
-        if state
-            .buffered_pings
-            .first()
-            .is_some_and(|&(_, ts, _)| Arrival::bucket(ts) != arrival.minute())
-        {
-            if let Err(err) = run_blocking(|| state.flush_pings(app, node_id)) {
-                state.note_issue(node_id, format_args!("filing probe results failed: {err:#}"));
-            }
-        }
-
+        state.finish_minute(app, node_id, arrival.minute());
         let parse_val = || serde_json::from_str::<Value>(params);
         match method {
-            "hello" => return self.hello(state, conn_ip, params),
-            "report" => self.report(state, params)?,
+            "hello" => {
+                let accepted = state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1);
+                if accepted {
+                    state.deferred_hello = None;
+                    let facts = parse_val()?;
+                    return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
+                }
+                debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
+                state.deferred_hello = Some(parse_val()?);
+            }
+            "report" if state.reports.admit(arrival.tick, REPORT_MIN_GAP, 1) => {
+                let sample = state.sticky.decode(params)?;
+                ingest_report(app, node_id, sample, arrival)?;
+            }
+            "report" => {
+                state.sticky.remember(params);
+                debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
+            }
             "ping.result" | "ping" if state.probe_budget.admit(arrival.tick, PROBE_WINDOW, PROBE_CAP) => {
                 self.ping(parse_val()?, state)?;
             }
@@ -528,27 +543,12 @@ impl Inbound<'_> {
                 "more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"
             )),
             "ssh_event" if !state.ssh.admit(arrival.tick, REPORT_MIN_GAP, 1) => {}
-            "ssh_event" => {
-                let ev = parse_val()?;
-                let id_ok = ev["id"].as_str().filter(|s| url_id(s, 22));
-                let ip_ok = ev["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
-                if let (Some(id), Some(ip)) = (id_ok, ip_ok) {
-                    let ip_s = ip.to_string();
-                    let is_new = run_blocking(|| app.db.record_ssh_event(node_id, id, &ip_s, arrival.at.timestamp()))?;
-                    if is_new {
-                        run_blocking(|| notify_root_login(app, node_id, &ip_s, arrival.at.timestamp()));
-                    }
-                    state.pending_ssh_ack = Some(id.to_owned());
-                }
-            }
+            "ssh_event" => self.login_event(state, parse_val()?)?,
             "node_config_ack" => {
                 let ack = parse_val()?;
-                if let Some(rev) = ack
-                    .get("revision")
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    state.acked_rev = rev.to_owned();
+                let valid = |s: &&str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                if let Some(revision) = ack["revision"].as_str().filter(valid) {
+                    revision.clone_into(&mut state.acked_rev);
                 }
             }
             "ops_identity" => {
@@ -578,29 +578,23 @@ impl Inbound<'_> {
         Ok(None)
     }
 
-    fn hello(&self, state: &mut ConnState, address: &str, body: &str) -> Result<Option<String>> {
-        let node = self.node_id;
-        if state.hello.admit(self.arrival.tick, HELLO_MIN_GAP, 1) {
-            state.deferred_hello = None;
-            let facts = serde_json::from_str(body)?;
-            run_blocking(|| persist_facts(self.app, node, address, &facts))
-        } else {
-            debug!("node {node}: a hello within {HELLO_MIN_GAP:?} of the last was held");
-            state.deferred_hello = Some(serde_json::from_str(body)?);
-            Ok(None)
+    // Persist and notify on the same blocking lane. A repeated event still
+    // receives its acknowledgement, but a failed write must never be acked.
+    fn login_event(&self, state: &mut ConnState, event: Value) -> Result<()> {
+        let id = event["id"].as_str().filter(|s| url_id(s, 22));
+        let ip = event["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
+        if let Some((key, source)) = id.zip(ip) {
+            let Self { app, node_id, arrival } = *self;
+            let now = arrival.at.timestamp();
+            let address = source.to_string();
+            run_blocking(|| app.db.record_ssh_event(node_id, key, &address, now).map(|fresh| {
+                if fresh {
+                    notify_root_login(app, node_id, &address, now);
+                }
+                state.pending_ssh_ack = Some(key.to_owned());
+            }))?;
         }
-    }
-
-    fn report(&self, state: &mut ConnState, body: &str) -> Result<()> {
-        let node = self.node_id;
-        if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP, 1) {
-            let sample = state.sticky.decode(body)?;
-            ingest_report(self.app, node, sample, self.arrival)
-        } else {
-            state.sticky.remember(body);
-            debug!("node {node}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
-            Ok(())
-        }
+        Ok(())
     }
 
     fn ping(&self, params: Value, state: &mut ConnState) -> Result<()> {
@@ -979,10 +973,6 @@ mod tests {
     };
     use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
 
-    fn test_app() -> App {
-        App::for_test(Db::memory())
-    }
-
     #[test]
     fn minute_rate_keeps_the_first_baseline_and_resets_on_a_boot_change() {
         let mut anchor = None;
@@ -1047,7 +1037,7 @@ mod tests {
     }
 
     fn connected() -> (App, i64, mpsc::Receiver<()>, ConnState) {
-        let app = test_app();
+        let app = App::isolated();
         let (id, inbox) = connect_node(&app);
         (app, id, inbox, ConnState::default())
     }
@@ -1107,7 +1097,7 @@ mod tests {
 
     #[test]
     fn auth_enlist_release_and_bearer_rules() {
-        let app = test_app();
+        let app = App::isolated();
         let tok = crate::auth::random_token();
         let id = app.db.seed_node("n", false, &tok);
 
@@ -1209,7 +1199,7 @@ mod tests {
 
     #[test]
     fn config_ack_suppresses_only_the_matching_revision() -> Result<()> {
-        let app = test_app();
+        let app = App::isolated();
         let node = add_node(&app);
         let update = |flags| app.db.update_node(node, &NodePatch {
             watch_targets: Some("dns, , http ".into()),
@@ -1259,7 +1249,7 @@ mod tests {
 
     #[test]
     fn flushing_one_node_leaves_other_pending_counters_untouched() -> Result<()> {
-        let app = test_app();
+        let app = App::isolated();
         let (first, _first_rx) = connect_node(&app);
         let (second, _second_rx) = connect_node(&app);
         for id in [first, second] {
@@ -1280,7 +1270,7 @@ mod tests {
 
     #[test]
     fn holding_readings_matches_immediate_booking_and_recovers_on_rollback() -> Result<()> {
-        let app = test_app();
+        let app = App::isolated();
         let (held, immediate) = (add_node(&app), add_node(&app));
         app.db
             .update_nodes(

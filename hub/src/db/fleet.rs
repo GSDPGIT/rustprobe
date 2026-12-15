@@ -713,9 +713,7 @@ mod tests {
     use super::*;
     use chrono::{Local, TimeZone};
 
-    #[test]
-    fn page_scope_unions_names_and_ids_without_exposing_private_rows() -> Result<()> {
-        let db = Db::memory();
+    storage_case!(page_scope_unions_names_and_ids_without_exposing_private_rows, |db| {
         let add = |group: &str, public| db.create_node(&Node {
             group: group.into(), public, name: group.into(), ..Node::default()
         }, &format!("key-{group}"));
@@ -733,24 +731,18 @@ mod tests {
         assert_eq!(select(&[west], "eAst")?, [west, east]);
         assert_eq!(select(&[], " , ")?, [north, west, east]);
         assert!(select(&[hidden], "none")?.is_empty());
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn missing_batch_member_rolls_back_earlier_edits() -> Result<()> {
-        let db = Db::memory();
+    storage_case!(missing_batch_member_rolls_back_earlier_edits, |db| {
         let id = db.seed_node("original", false, "batch-rollback");
         let patch = NodePatch { name: Some("renamed".into()), ..NodePatch::default() };
         assert!(!db.update_nodes(&[id, id + 1], &patch)?);
         assert_eq!(db.node(id)?.unwrap().name, "original");
         assert!(db.update_nodes(&[id], &patch)?);
         assert_eq!(db.node(id)?.unwrap().name, "renamed");
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn editable_node_columns_round_trip_without_overwriting_host_facts() -> Result<()> {
-        let db = Db::memory();
+    storage_case!(editable_node_columns_round_trip_without_overwriting_host_facts, |db| {
         let id = db.create_node(&Node::default(), "persisted")?;
         let data = serde_json::json!({
             "name": "east", "public": true, "price": 22.5, "currency": "EUR",
@@ -773,12 +765,9 @@ mod tests {
         assert_eq!(actual.token, "persisted");
         assert_eq!(actual.mem_total, 0);
         assert_eq!(actual.name, "east");
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn unsuccessful_insert_does_not_publish_an_allocation() {
-        let db = Db::memory();
+    storage_case!(unsuccessful_insert_does_not_publish_an_allocation, |db| {
         let first = db.create_node(&Node::default(), "first").unwrap();
         db.execute_for_test(
             "CREATE TEMP TRIGGER cancel_traffic BEFORE INSERT ON traffic
@@ -792,11 +781,9 @@ mod tests {
         let next = db.create_node(&Node::default(), "second").unwrap();
         assert_eq!(next, first + 1);
         assert_eq!(db.get("node_id_issued"), Some(next.to_string()));
-    }
+    });
 
-    #[test]
-    fn failed_batch_deletion_keeps_nodes_and_ping_history() {
-        let db = Db::memory();
+    storage_case!(failed_batch_deletion_keeps_nodes_and_ping_history, |db| {
         let a = db.seed_node("first", false, "one");
         let b = db.seed_node("last", false, "two");
         db.execute_for_test(&format!(
@@ -814,7 +801,7 @@ mod tests {
         assert_eq!(db.delete_nodes(&[a, b, 999]).unwrap(), 2);
         assert!(db.present_nodes(&[a, b]).unwrap().is_empty());
         assert_eq!(history(), 0);
-    }
+    });
 
     #[test]
     fn billing_period_clamps_short_months_and_respects_reset_time() {
@@ -832,9 +819,7 @@ mod tests {
         assert_eq!(next_reset(d("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
     }
 
-    #[test]
-    fn traffic_accumulates_handles_reboots_and_billing_rollover() {
-        let db = Db::memory();
+    storage_case!(traffic_accumulates_handles_reboots_and_billing_rollover, |db| {
         let id = db.seed_node("vps", false, "tok-1");
         let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 10, 0, 0).unwrap();
         let point = |epoch, counters, seconds| Transfer {
@@ -856,11 +841,9 @@ mod tests {
             .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
             .unwrap();
         assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
-    }
+    });
 
-    #[test]
-    fn node_facts_cache_previous_country_and_token_lookup_is_constant_time() {
-        let db = Db::memory();
+    storage_case!(node_facts_cache_previous_country_and_token_lookup_is_constant_time, |db| {
         let id = db.seed_node("hk", false, "secret-token");
         assert_eq!(db.node_by_token("secret-token").unwrap(), Some(id));
         assert_eq!(db.node_by_token("wrong").unwrap(), None);
@@ -880,5 +863,5 @@ mod tests {
         assert_eq!(db.node_by_token("rotated-token").unwrap(), Some(id));
 
         let _ = Local::now();
-    }
+    });
 }

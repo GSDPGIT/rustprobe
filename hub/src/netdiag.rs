@@ -704,7 +704,7 @@ pub(crate) fn validate_domain_watch(b: DomainWatchInput) -> Result<DomainWatchIn
     Ok(DomainWatchInput { name, domain, expect_dns: expect_ips.join(","), ..b })
 }
 
-fn validate_domain_watch_body(b: DomainWatchInput) -> Result<DomainWatchInput, Response> {
+fn validate_domain_watch_body(b: DomainWatchInput) -> ApiResult<DomainWatchInput> {
     validate_domain_watch(b).map_err(|msg| answer(StatusCode::BAD_REQUEST, msg))
 }
 
@@ -716,22 +716,19 @@ pub async fn save_domain_watch(
     Admin(app): Admin,
     target: Option<Path<i64>>,
     body: BodyResult<DomainWatchInput>,
-) -> Response {
-    let input = match reply::validated(body, validate_domain_watch_body) {
-        Ok(watch) => watch,
-        Err(response) => return response,
-    };
+) -> ApiResult {
+    let input = reply::validated(body, validate_domain_watch_body)?;
     if let Some(Path(id)) = target {
-        return crate::api::changed(app.db.update_domain_watch(id, &input), None);
+        return Ok(crate::api::changed(app.db.update_domain_watch(id, &input), None));
     }
-    reply::inserted(app.db.create_domain_watch(&input), |id| app.db.domain_watch(id), |id| {
+    Ok(reply::inserted(app.db.create_domain_watch(&input), |id| app.db.domain_watch(id), |id| {
         let owner = app.clone();
         tokio::spawn(async move {
             if let Ok(Some(watch)) = owner.db.domain_watch(id) {
                 let _ = check_and_record_watch(&owner, &watch).await;
             }
         });
-    })
+    }))
 }
 
 pub async fn delete_domain_watch(Admin(app): Admin, Path(id): Path<i64>) -> Response {

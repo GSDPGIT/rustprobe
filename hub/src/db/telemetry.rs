@@ -669,9 +669,7 @@ mod tests {
         later
     }
 
-    #[test]
-    fn rollup_compaction_and_chunked_metric_queries_stay_consistent() {
-        let db = Db::memory();
+    storage_case!(rollup_compaction_and_chunked_metric_queries_stay_consistent, |db| {
         let node = db.seed_node("tsdb", false, "tok-tsdb");
         let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
         let later = archived_fixture(&db, node, hour, |m| MetricSample {
@@ -686,11 +684,9 @@ mod tests {
         assert_eq!(before[0]["cpu"], after[0]["cpu"]);
         assert_eq!(before, after);
         assert_eq!(db.compact_chunks(later + 3_600, 3_600).unwrap(), 0);
-    }
+    });
 
-    #[test]
-    fn a_late_correction_survives_compaction_even_when_the_row_count_is_unchanged() {
-        let db = Db::memory();
+    storage_case!(a_late_correction_survives_compaction_even_when_the_row_count_is_unchanged, |db| {
         let id = db.seed_node("corrected", false, "late");
         let hour = 490_000 * 3600;
         let later = archived_fixture(&db, id, hour, |_| MetricSample {
@@ -709,11 +705,9 @@ mod tests {
         db.roll_up(later + 7200, 30).unwrap();
         db.compact_chunks(later + 7200, 7200).unwrap();
         assert_eq!(read(), corrected);
-    }
+    });
 
-    #[test]
-    fn chart_stream_merges_overlaps_and_corrections_across_hour_boundaries() -> Result<()> {
-        let db = Db::open(":memory:")?;
+    storage_case!(chart_stream_merges_overlaps_and_corrections_across_hour_boundaries, |db| {
         let id = db.create_node(&Node { name: "overlap".into(), ..Default::default() }, "chart")?;
         let sample = |ts, cpu| MetricSample { ts, cpu, ..Default::default() };
         let save = |start: i64, block: &[MetricSample]| -> Result<()> {
@@ -741,12 +735,9 @@ mod tests {
         let exact = db.metrics(id, Span::minutes(3599, 1))?;
         assert_eq!(exact[0]["cpu"], 24.0);
         assert_eq!(exact[1]["cpu"], 48.0);
-        Ok(())
-    }
+    });
 
-    #[test]
-    fn compaction_requires_matching_content_and_length() -> Result<()> {
-        let db = Db::open(":memory:")?;
+    storage_case!(compaction_requires_matching_content_and_length, |db| {
         let node = db.create_node(&Node { name: "length".into(), ..Default::default() }, "length")?;
         let samples = [60, 120].map(|ts| MetricSample { ts, ..Default::default() });
         db.insert_metric(node, &samples[0])?;
@@ -755,8 +746,7 @@ mod tests {
         let conn = db.conn();
         assert!(!matches_archive(&conn, node, 0, &samples[..1])?);
         assert!(matches_archive(&conn, node, 0, &samples)?);
-        Ok(())
-    }
+    });
 
     #[test]
     fn hub_restart_window_exempts_brief_upgrade_downtime_from_sla() {

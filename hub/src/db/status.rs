@@ -430,9 +430,8 @@ impl Db {
     delete_by_id!(delete_webpush_sub, webpush_subscription);
 }
 
-#[test]
-fn status_page_rename_and_delete_purge_scoped_subscriptions() {
-    let db = Db::memory();
+#[cfg(test)]
+storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
     let sp_id = db
         .create_status_page(&StatusPageInput {
             slug: "vip".into(),
@@ -453,4 +452,4 @@ fn status_page_rename_and_delete_purge_scoped_subscriptions() {
     .unwrap();
     assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
     assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
-}
+});

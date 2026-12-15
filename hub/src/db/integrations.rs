@@ -418,9 +418,7 @@ mod tests {
         assert_eq!(chart[360], json!(rows[720]));
     }
 
-    #[test]
-    fn push_check_rebinds_nodes_tracks_streak_and_computes_history_stats() {
-        let db = Db::memory();
+    storage_case!(push_check_rebinds_nodes_tracks_streak_and_computes_history_stats, |db| {
         let a = db.seed_node("PO0-HK", true, "t-a");
         let b = db.seed_node("PO0-JP", true, "t-b");
         let input = PushCheckInput::linked("Home->Exit", "Home", a, "Home -> Exit", 2);
@@ -473,5 +471,5 @@ mod tests {
         assert_eq!((late[0].id, late[0].down_since), (pm_id, t0 + 241));
         assert_eq!(late[0].last_status, "down");
         assert!(db.expire_checks(t0 + 242).unwrap().is_empty());
-    }
+    });
 }

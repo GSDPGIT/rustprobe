@@ -965,15 +965,11 @@ mod tests {
 
     use super::*;
     use crate::{agent_ws::Agent, api::endpoint::json};
-    use crate::db::{Db, NodePatch, NotifyChannelInput, PingTask, TrafficPatch};
+    use crate::db::{NodePatch, NotifyChannelInput, PingTask, TrafficPatch};
     use crate::notify::channels::{
         channel_matches, render_template, setting_error, sign_dingtalk_url, sign_feishu,
         unpin_default_text, DEFAULT_BODY, DEFAULT_TEXT,
     };
-
-    fn test_app() -> App {
-        App::for_test(Db::memory())
-    }
 
     const START: i64 = 1_850_000_000;
 
@@ -996,7 +992,7 @@ mod tests {
     }
 
     fn fixture(name: &str, thresholds: &[&str]) -> (App, i64) {
-        let app = test_app();
+        let app = App::isolated();
         arm(&app);
         let id = mk_node(&app, name, true, START);
         online(&app, id);
@@ -1042,7 +1038,7 @@ mod tests {
             assert_eq!(setting_error(key, value).is_none(), valid, "{key}: {value}");
         }
 
-        let app = test_app();
+        let app = App::isolated();
         let setting = "notify_telegram_text";
         app.db.set(setting, DEFAULT_TEXT)?;
         unpin_default_text(&app)?;
@@ -1061,7 +1057,7 @@ mod tests {
 
     #[test]
     fn offline_flap_traffic_and_expiry_lifecycle() -> Result<()> {
-        let app = test_app();
+        let app = App::isolated();
         const EPOCH: i64 = 1_000_000;
         let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
         let mut st = WatchState::default();
@@ -1113,7 +1109,7 @@ mod tests {
 
     #[test]
     fn hysteresis_hardware_service_oom_routing_and_digest() -> Result<()> {
-        let app = test_app();
+        let app = App::isolated();
         let ch_id = app
             .db
             .create_notify_channel(&NotifyChannelInput {

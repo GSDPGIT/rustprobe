@@ -181,25 +181,22 @@ pub async fn update_ping_task(
     persist_task(&app, PingTask { id, ..task })
 }
 
-pub async fn reprobe_node((Admin(app), Path(id)): AdminPath) -> Response {
-    if let Some(error) = super::nodes::node_lookup_error(&app, id, no_such_node) {
-        return error;
-    }
+pub async fn reprobe_node((Admin(app), Path(id)): AdminPath) -> ApiResult<Json<Value>> {
+    super::nodes::require_node(&app, id, no_such_node)?;
     let notified = agent_ws::push_reprobe(&app, &[id]) != 0;
     let country = agent_ws::refresh_node_rir_country(&app, id).await.unwrap_or_default();
     invalidate_snapshot(&app);
     let report = json!({ "ok": true, "ip_rir_country": country, "agent_notified": notified });
-    Json(report).into_response()
+    Ok(Json(report))
 }
 
 pub async fn set_node_ping_tasks(
     (Admin(app), Path(id)): AdminPath,
     body: super::BodyResult<crate::db::TaskSelection>,
-) -> Response {
-    let Ok(Json(probes)) = body else {
-        return bad("监控列表格式不对");
-    };
-    node_change(app.db.set_node_ping_tasks(id, &probes), || distribute(&app, Some(id), reply::ok))
+) -> ApiResult {
+    let probes = reply::input(body, "监控列表格式不对")?;
+    let result = app.db.set_node_ping_tasks(id, &probes);
+    Ok(node_change(result, || distribute(&app, Some(id), reply::ok)))
 }
 
 pub async fn delete_ping_task((Admin(app), Path(id)): AdminPath) -> Response {

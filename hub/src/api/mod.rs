@@ -74,13 +74,21 @@ mod tests {
     use super::themes::{is_safe_segment, is_release_fresh, parse_github_repo};
     use super::uploads::{receive_chunk, Chunk};
     use super::*;
-    use crate::db::{Db, Node, NodePatch, PingTask, StatusPageInput};
+    use crate::db::{Node, NodePatch, PingTask, StatusPageInput};
 
-    fn test_app() -> Shared {
-        Shared::new(App::for_test(Db::memory()))
+    macro_rules! api_case {
+        ($name:ident, |$app:ident| $scenario:block $(,)?) => {
+            #[tokio::test]
+            async fn $name() -> anyhow::Result<()> {
+                let $app = Shared::new(App::isolated());
+                $scenario
+                Ok(())
+            }
+        };
     }
 
-    async fn response_json(response: Response, limit: usize) -> anyhow::Result<Value> {
+    async fn response_json(reply: impl IntoResponse, limit: usize) -> anyhow::Result<Value> {
+        let response = reply.into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), limit).await?;
         Ok(serde_json::from_slice(&body)?)
@@ -93,7 +101,7 @@ mod tests {
 
     async fn save_page(app: &Shared, id: Option<i64>, body: Value) -> anyhow::Result<crate::db::StatusPageRow> {
         let input = Json(serde_json::from_value(body)?);
-        let saved = admin_save_status_page(Admin(app.clone()), id.map(Path), Ok(input)).await;
+        let saved = admin_save_status_page(Admin(app.clone()), id.map(Path), Ok(input)).await.into_response();
         assert_eq!(saved.status(), StatusCode::OK);
         Ok(app.db.status_page_by_slug("demo")?.expect("saved demo page"))
     }
@@ -104,9 +112,7 @@ mod tests {
         Ok(data["nodes"].as_array().expect("page nodes").len())
     }
 
-    #[tokio::test]
-    async fn regression_page_metadata_keeps_scope_until_explicit_clear() -> anyhow::Result<()> {
-        let app = test_app();
+    api_case!(regression_page_metadata_keeps_scope_until_explicit_clear, |app| {
         for (name, group, public) in [("A", "one", true), ("B", "two", true), ("C", "one", false)] {
             grouped(&app, name, group, public, &format!("fixture-{name}"))?;
         }
@@ -125,12 +131,28 @@ mod tests {
             "slug": "demo", "title": "All public", "groups": [], "node_ids": []
         })).await?;
         assert_eq!(page_count(&app).await?, 2);
-        Ok(())
-    }
+    });
 
-    #[tokio::test]
-    async fn incident_node_scope_distinguishes_omission_and_clear() -> anyhow::Result<()> {
-        let app = test_app();
+    api_case!(custom_host_keeps_the_public_projection_and_cors, |app| {
+        grouped(&app, "exposed", "one", true, "fixture-east")?;
+        grouped(&app, "hidden", "one", false, "fixture-west")?;
+        save_page(&app, None, json!({
+            "slug": "demo", "title": "Status", "custom_domain": "status.example.com",
+            "groups": "one", "node_ids": [], "show_matrix": false
+        })).await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "STATUS.example.com.:443".parse()?);
+        let reply = status_page_by_host((State(app.clone()), headers)).await.into_response();
+        assert_eq!(reply.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let page = response_json(reply, 65536).await?;
+        assert_eq!(page["page"]["slug"], "demo");
+        assert_eq!(page["nodes"].as_array().expect("nodes").len(), 1);
+        let empty = status_page_by_host((State(app), HeaderMap::new())).await.into_response();
+        assert_eq!(empty.status(), StatusCode::NOT_FOUND);
+        assert_eq!(empty.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    });
+
+    api_case!(incident_node_scope_distinguishes_omission_and_clear, |app| {
         let mut id = None;
         for (payload, expected) in [
             (json!({"title":"Investigate", "node_ids":[3, 7]}), vec![3, 7]),
@@ -139,19 +161,16 @@ mod tests {
             (json!({"title":"Cleared", "node_ids":[]}), vec![]),
         ] {
             let body = Json(serde_json::from_value(payload)?);
-            let res = admin_save_incident(Admin(app.clone()), id.map(Path), Ok(body)).await;
+            let res = admin_save_incident(Admin(app.clone()), id.map(Path), Ok(body)).await.into_response();
             assert_eq!(res.status(), StatusCode::OK, "incident {id:?}");
             let incidents = app.db.incidents()?;
             assert_eq!(incidents.len(), 1);
             assert_eq!(incidents[0].node_ids, expected);
             id = Some(incidents[0].id);
         }
-        Ok(())
-    }
+    });
 
-    #[tokio::test]
-    async fn regression_failed_settings_rollback_cache_and_database() {
-        let app = test_app();
+    api_case!(regression_failed_settings_rollback_cache_and_database, |app| {
         let db = &app.db;
         db.set("public_page", "on").unwrap();
         db.replace_password("before").unwrap();
@@ -188,11 +207,9 @@ mod tests {
         let sessions = db.sessions().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_ne!(sessions[0].0, "existing");
-    }
+    });
 
-    #[tokio::test]
-    async fn batch_mutes_are_deduplicated_scoped_and_atomic() {
-        let app = test_app();
+    api_case!(batch_mutes_are_deduplicated_scoped_and_atomic, |app| {
         let create = |name: &str| {
             let node = Node { name: name.into(), group: name.into(), ..Default::default() };
             app.db.create_node(&node, name).unwrap()
@@ -222,10 +239,10 @@ mod tests {
         assert_eq!(response["affected"], 1);
         assert_eq!(app.db.node(east).unwrap().unwrap().mute_until, 500);
         assert_eq!(app.db.node(west).unwrap().unwrap().mute_until, 0);
-    }
+    });
 
     fn site_app(site: &str) -> Shared {
-        let mut app = App::for_test(Db::memory());
+        let mut app = App::isolated();
         app.web.site = site.to_owned();
         Shared::new(app)
     }
@@ -289,7 +306,7 @@ mod tests {
             assert!(is_tcp_target(ok_t), "{ok_t}");
         }
 
-        let app = test_app();
+        let app = Shared::new(App::isolated());
         let long = format!("{}:443", "a".repeat(MAX_TARGET_BYTES));
         for (name, target, interval, expected) in [
             (" Edge ", "1.1.1.1:443 ", 60, StatusCode::OK),
@@ -338,9 +355,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn delta_stream_emits_snapshot_then_minimal_delta_and_removal() {
-        let app = test_app();
+    api_case!(delta_stream_emits_snapshot_then_minimal_delta_and_removal, |app| {
         let id = app.db.seed_node("hk-1", true, "tok-1");
         let mut stream = DeltaState::default();
         let mut next = || {
@@ -359,11 +374,9 @@ mod tests {
         super::invalidate_snapshot(&app);
         let removed = next();
         assert_eq!(removed["removed"], json!([id]));
-    }
+    });
 
-    #[tokio::test]
-    async fn status_subscriptions_dedup_and_badges_escape_xml() -> anyhow::Result<()> {
-        let app = test_app();
+    api_case!(status_subscriptions_dedup_and_badges_escape_xml, |app| {
         let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..StatusPageInput::default() };
         app.db.create_status_page(&page)?;
         let peer = ConnectInfo(SocketAddr::from(([198, 51, 100, 77], 40000)));
@@ -406,6 +419,5 @@ mod tests {
         )
         .await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        Ok(())
-    }
+    });
 }
