@@ -1,10 +1,12 @@
-import { Flow, Columns, Stack, Tiles, SettingsSection, Tracks } from "@/components/ui/layout"
+import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
+import { Copy } from "lucide-react"
+import { FlexItem, Flow, Columns, Stack, Tiles, SettingsSection, Tracks } from "@/components/ui/layout"
 import { Modal } from "@/components/ui/ModalFrame"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
-import { Button, Input } from "@/components/ui"
+import { Label, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import type { BatchForm } from "./BatchActions"
-import { SegmentField, ChoiceField, Field, OptionRow, Segments, DialogFormShell, FormActions, TextField } from "@/components/FieldKit"
+import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, Field, OptionRow, Segments, DialogFormShell, EditorForm, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
@@ -19,6 +21,31 @@ import { MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
 
 export { BatchBillingModal, BatchPingBindModal } from "./BatchActions"
+
+export { ConfirmDialog }
+
+export function RemoveNodes({ site, platform, onPlatformChange, batch, ...dialog }:
+  React.ComponentProps<typeof ConfirmDialog> & {
+    site: string | null; batch?: boolean; platform: CommandPlatform; onPlatformChange: (next: CommandPlatform) => void
+  }) {
+  const command = site === null ? "" : uninstallCommand(site, platform)
+  const heading = batch ? "卸载各机器上的 agent" : "卸载 agent"
+  return <ConfirmDialog {...dialog}>
+    {command && (
+      <Stack space={2}>
+        <Flow wrap split>
+          <Label className="text-sm font-medium">{heading}</Label>
+          <Flow gap={1.5}>
+            <Segments label="卸载平台" value={platform} onPick={onPlatformChange} options={[{ key: "unix", label: "Linux/BSD" }, { key: "windows", label: "Windows" }]} />
+            <Button variant="ghost" size="sm" onClick={() => copy(command)}><Copy className="size-4" /> 复制</Button>
+          </Flow>
+        </Flow>
+        <Command>{command}</Command>
+        {!batch && <p className="text-xs text-muted-foreground">{platform === "windows" ? "在管理员 PowerShell 执行，停止并移除 Windows 服务与二进制文件。" : "在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。"}</p>}
+      </Stack>
+    )}
+  </ConfirmDialog>
+}
 
 const splitField = "col-span-2 sm:col-span-1"
 const baseUnits = [1024, 1000].map(mb => ({ key: String(mb), label: `1 GB = ${mb} MB` }))
@@ -77,7 +104,7 @@ function useGroupEdit(ids: number[], done: () => void, focus?: (group: string) =
 export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { nodes: Node[] }) {
   const { input, label, busy, submit } = useGroupEdit(ids, onDone)
   return (
-    <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={label}>
+    <DialogFormShell title="批量修改分组" description={`已选中 ${ids.length} 台节点，留空保存表示移出分组。`} onClose={onClose} save={[busy, submit]} submitLabel={label}>
       <Field label="目标分组" hint="公开页可见，最多 13 字"><GroupInput nodes={nodes} {...input} /></Field>
     </DialogFormShell>
   )
@@ -90,7 +117,7 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
     onSaved(first?.id ?? ids[0], group)
   })
   return (
-    <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" maxWidth="sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} submitDisabled={busy || !ids.length} submitContent={<><span className="truncate">{label}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
+    <DialogFormShell title="设置分组" description="勾选节点，设为同一个分组。改名或解散：先筛选出这个分组、全选，再填新名字或清空。" width="2xl" manual onClose={onClose} save={[busy, submit]} submitDisabled={!ids.length} submitContent={<><span className="truncate">{label}</span>{ids.length > 0 && <span className="tnum shrink-0">（{ids.length} 台）</span>}</>}>
       <Field label="分组名" hint="公开页可见，最多 13 字；留空为移出分组"><GroupInput nodes={nodes} {...input} /></Field>
       <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
     </DialogFormShell>
@@ -99,14 +126,14 @@ export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClos
 
 export function CreateNode({ onClose, onSaved }: { onClose: () => void; onSaved: (id: number) => void }) {
   const { text, input } = useTextField("名称", "", 64)
-  const [busy, submit] = useFormSave(onClose, (commit) => text ? commit(
+  const formSave = useFormSave(onClose, (commit) => text ? commit(
     () => api<{ id: number }>("/nodes", jsonInit("POST", { name: text })),
     "节点已添加",
     ({ id }) => onSaved(id),
   ) : "请填写节点名称")
 
   return (
-    <DialogFormShell title="添加节点" onClose={onClose} onSubmit={submit} submitLabel="添加" submitDisabled={busy}>
+    <DialogFormShell title="添加节点" onClose={onClose} save={formSave} submitLabel="添加">
       <TextField {...input} autoFocus placeholder="香港 · 甲商家" />
     </DialogFormShell>
   )
@@ -273,14 +300,12 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
       titleClass="pr-6"
       tabs={<Flow align="stretch" gap={0} className="justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></Flow>}
     >
-      <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
+      <EditorForm noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit} inset
+        onClose={onClose} primary={<Button type="submit" disabled={busy}>保存</Button>}>
+        <FlexItem grow className="min-h-0 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
           {views[tab]()}
-        </div>
-        <FormActions onClose={onClose} inset>
-          <Button type="submit" disabled={busy}>保存</Button>
-        </FormActions>
-      </form>
+        </FlexItem>
+      </EditorForm>
     </Modal>
   )
 }

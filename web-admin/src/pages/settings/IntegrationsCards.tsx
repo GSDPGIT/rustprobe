@@ -49,7 +49,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
   const [scopes, setScopes] = useState({ metrics: true, read: true, widget: false })
   const [busy, issue] = useDialogSave()
   const [issued, setIssued] = useState<{ name: string; key: string; scopes: string } | null>(null)
-  const [pendingDelete, setPendingDelete, revoking, confirmRevoke] = useConfirmDelete<ApiKeyItem>(
+  const [pendingDelete, setPendingDelete, deletion] = useConfirmDelete<ApiKeyItem>(
     id => api(`/api-keys/${id}`, { method: "DELETE" }),
     item => `已吊销密钥「${item.name}」`,
     refresh,
@@ -142,7 +142,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
           ))}
         </SettingsList>
       )}
-      {pendingDelete && <ConfirmDialog title={`吊销 API 密钥「${pendingDelete.name}」？`} description="吊销后使用该密钥抓取 /api/metrics 或 /api/v1/fleet 的外部服务将立即收到 401 拒绝。" confirmLabel="确认吊销" busy={revoking} onClose={() => setPendingDelete(null)} onConfirm={() => void confirmRevoke()} />}
+      {pendingDelete && <ConfirmDialog title={`吊销 API 密钥「${pendingDelete.name}」？`} description="吊销后使用该密钥抓取 /api/metrics 或 /api/v1/fleet 的外部服务将立即收到 401 拒绝。" confirmLabel="确认吊销" {...deletion} />}
     </SettingsPanel>
   )
 }

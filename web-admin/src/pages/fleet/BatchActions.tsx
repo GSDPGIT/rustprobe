@@ -18,7 +18,7 @@ export type BatchForm = {
 export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
   const [cycle, setCycle] = useState("monthly")
   const currency = useTextField("结算币种", "CNY", 3)
-  const [busy, submit] = useFormSave(onDone, (commit) => {
+  const formSave = useFormSave(onDone, (commit) => {
     const iso = currency.text.toUpperCase()
     if (!/^[A-Z]{3}$/.test(iso)) return "请填写 3 个字母的 ISO 货币代码，如 CNY、USD、HKD"
     return commit(
@@ -27,7 +27,7 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
     )
   })
   return (
-    <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} onSubmit={submit} submitDisabled={busy} submitLabel={`应用到 ${ids.length} 台`}>
+    <DialogFormShell title="批量修改计费周期与币种" description={`统一设置已选中的 ${ids.length} 台节点的计费周期与结算货币。`} onClose={onClose} save={formSave} submitLabel={`应用到 ${ids.length} 台`}>
       <Columns>
         <ChoiceField label="计费周期" value={cycle} onValueChange={setCycle}>
           {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
@@ -59,7 +59,7 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
 
   return (
     <DialogFormShell title="批量绑定 / 解绑探测任务" description={`为已选中的 ${ids.length} 台节点一键追加或解除三网 TCP / ICMP / HTTP 监控项，下发后实时生效。`}
-      maxWidth="sm:max-w-lg" locked={busy} onClose={onClose} onSubmit={submit} submitDisabled={busy || picked.size === 0}
+      width="lg" locked={busy} onClose={onClose} save={[busy, submit]} submitDisabled={picked.size === 0}
       submitLabel={busy ? "处理中…" : mode === "bind_ping_tasks" ? `绑定 ${picked.size} 项到 ${ids.length} 台` : `解绑 ${picked.size} 项（${ids.length} 台）`}>
       <Flow wrap split>
         <Segments label="绑定模式" value={mode} onPick={setMode} options={[{ key: "bind_ping_tasks", label: "批量追加绑定" }, { key: "unbind_ping_tasks", label: "批量解除绑定" }]} />

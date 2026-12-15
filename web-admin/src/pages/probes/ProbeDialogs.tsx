@@ -67,7 +67,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
     props: Omit<React.ComponentProps<typeof TextField>, "value" | "onValue">,
   ) => <TextField {...props} {...bind(key)} />
 
-  const [busy, handleSave] = useFormSave(onClose, (commit) => {
+  const formSave = useFormSave(onClose, (commit) => {
     const result = prepareProbe(draft, selection)
     if (!result.body) return result.error
     return commit(
@@ -78,7 +78,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
   })
 
   return (
-    <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
+    <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} width="2xl" scroll manual onClose={onClose} save={formSave} submitLabel="保存">
       <Stack space={5}>
         <SegmentField label="探测协议" groupLabel="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} />
         <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
@@ -183,14 +183,14 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
     tasks.filter((task) => task.nodes.includes(node.id)).map((task) => task.id),
   )
 
-  const [busy, handleSave] = useFormSave(onClose, (commit) => commit(
+  const formSave = useFormSave(onClose, (commit) => commit(
     () => api(`/nodes/${node.id}/ping-tasks`, jsonInit("PUT", { tasks: ids, base })),
     "已保存，正在下发",
     () => onSaved(),
   ))
 
   return (
-    <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} maxWidth="sm:max-w-xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
+    <DialogFormShell title={`「${nameText(node.name)}」的探测任务`} width="xl" manual onClose={onClose} save={formSave} submitLabel="保存">
       <section className="min-w-0 space-y-3">
         <Flow split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {ids.length} / {tasks.length}</span></Flow>
         <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />

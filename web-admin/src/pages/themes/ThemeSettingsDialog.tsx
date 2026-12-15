@@ -1,11 +1,11 @@
 import { Flow } from "@/components/ui/layout"
-import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { Modal } from "@/components/ui/ModalFrame"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Button, Input } from "@/components/ui"
 import { useState } from "react"
 import { savedNotice, showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
-import { useFileChoice, Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
+import { EditorForm, useFileChoice, Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -120,7 +120,14 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       className={wide ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
       title={<>{theme.name} 设置</>}
     >
-      <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
+      <EditorForm className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}
+        onClose={onClose} primary={<Button type="submit" disabled={saving}>保存</Button>}
+        tools={<>
+          <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
+          <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
+          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={presetFile.open} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
+          {presetFile.input(handleImport)}
+        </>}>
         <Flow column align="stretch" gap={4} className="min-h-0 flex-1 sm:flex-row">
           {tabbed && (
             <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
@@ -142,15 +149,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
             </div>
           </div>
         </Flow>
-        <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
-          <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
-          <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
-          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={presetFile.open} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
-          {presetFile.input(handleImport)}
-          <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-          <Button type="submit" disabled={saving}>保存</Button>
-        </DialogFooter>
-      </form>
+      </EditorForm>
     </Modal>
   )
 }

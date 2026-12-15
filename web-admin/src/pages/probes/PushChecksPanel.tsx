@@ -74,7 +74,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
   }))
   const { mode: placement, exitTag, nodeId: boundNodeId } = draft
   const chain = useTextField("多跳链路路径（可选）", initial.chain, 200)
-  const [busy, submit] = useFormSave(onClose, (commit) => {
+  const formSave = useFormSave(onClose, (commit) => {
     const cleanName = name.text
     if (!cleanName) return "请填写看门狗任务名称"
     const error = period.error || grace.error || threshold.error
@@ -97,7 +97,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
 
   return (
     <DialogFormShell title={editing ? "编辑被动心跳 / 端到端链路监控" : "新建被动心跳 / 端到端链路监控"} description="生成专属 Webhook 打卡地址，适合 Cron 定时任务、内网服务存活或家庭→中转→落地端到端链路延迟上报。"
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel={editing ? "保存修改" : "创建并生成打卡地址"}>
+      width="lg" scroll manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel={editing ? "保存修改" : "创建并生成打卡地址"}>
       <TextField {...name.input}
         autoFocus={!editing}
         placeholder="例如：家中→品川→落地 E2E 或 每日数据库备份 Cron"
@@ -156,7 +156,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
   const [openSnippetId, setOpenSnippetId] = useState<number | null>(null)
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
 
-  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PushCheck>(
+  const [toDelete, setToDelete, deletion] = useConfirmDelete<PushCheck>(
     deletePushCheck,
     (item) => `已删除心跳看门狗「${item.name}」`,
     refresh,
@@ -247,7 +247,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建被动心跳看门狗。点击「新建心跳看门狗」可获取一行式 curl 打卡命令与家庭→中转→落地 E2E 探测脚本。</div>}
 
       {isAdmin && draft && <PushCheckFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}
-      {isAdmin && toDelete && <ConfirmDialog title={`删除心跳看门狗「${toDelete.name}」？`} description="删除后对应的 /api/push/<token> 地址将立即失效。" confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
+      {isAdmin && toDelete && <ConfirmDialog title={`删除心跳看门狗「${toDelete.name}」？`} description="删除后对应的 /api/push/<token> 地址将立即失效。" confirmLabel="确认删除" {...deletion} />}
     </AdvancedFold>
   )
 }

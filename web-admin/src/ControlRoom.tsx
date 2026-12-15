@@ -1,12 +1,11 @@
-import { Flow, Stack } from "@/components/ui/layout"
+import { FlexItem, Flow, Stack } from "@/components/ui/layout"
 import { TooltipProvider } from "@/components/ui/HintBubble"
 import { Badge, Button, Skeleton } from "@/components/ui"
 import { onWindow } from "../../web-shared/viewport"
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
-import { AccountView, Login } from "@/components/SignInPanel"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/controlClient"
 import { useResource } from "@/lib/useCollection"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
@@ -90,21 +89,37 @@ function useThemeToggle() {
   return { title, Icon, isDark, step }
 }
 
-function ShellBody({ path, go, me, reloadMe }: { path: string; go: (to: string) => void; me: Me; reloadMe: () => void }) {
-  const { ready, admin, error } = useNodesStatus()
-  const role: UserRole = me.role ?? "admin"
-  useEffect(() => { if (me.authed && role === "admin" && admin === false) reloadMe() }, [admin, me.authed, role, reloadMe])
-  return (
-    <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
-      {error && <p className="text-sm text-destructive">{error}</p>}
-      {ready ? (
-        <Admin path={path} go={go} role={role} site={me.site || location.origin} refusal={provisionRefusal(location.origin, me.site)} totpEnabled={Boolean(me.totp_enabled)} reloadMe={reloadMe} />
-      ) : (
-        <Skeleton className="h-64" />
-      )}
-    </main>
-  )
+const pageBody = "mx-auto max-w-7xl space-y-5 px-4 py-6"
+function ShellBody({ path, go, me, reloadMe, role }: { role: UserRole; path: string; go: (to: string) => void; me: Me; reloadMe: () => void }) {
+  const { ready, admin: sessionAdmin, error: nodeError } = useNodesStatus()
+  useEffect(() => { if (me.authed && role === "admin" && sessionAdmin === false) reloadMe() }, [sessionAdmin, me.authed, role, reloadMe])
+  const content = ready
+    ? <Admin path={path} go={go} role={role} site={me.site || location.origin}
+        refusal={provisionRefusal(location.origin, me.site)} totpEnabled={Boolean(me.totp_enabled)} reloadMe={reloadMe} />
+    : <Skeleton className="h-64" />
+  return <main className={pageBody}>
+    {nodeError && <p className="text-sm text-destructive">{nodeError}</p>}
+    {content}
+  </main>
 }
+
+const COOKIE_KEY = "rustprobe_login_error"
+function popAuthError(): string {
+  const hit = document.cookie.split("; ").find((c) => c.startsWith(`${COOKIE_KEY}=`))
+  if (!hit) return ""
+  document.cookie = `${COOKIE_KEY}=; Path=/admin; Max-Age=0${location.protocol === "https:" ? "; Secure" : ""}`
+  try { return decodeURIComponent(hit.slice(COOKIE_KEY.length + 1)) } catch { return "" }
+}
+
+// Consume the redirect notice at boot even when the session is already live.
+// Only signed-out sessions need the sign-in form and passkey code.
+let loginNotice = popAuthError()
+const clearNotice = () => { loginNotice = "" }
+const Login = lazy(() => import("@/components/SignInPanel"))
+
+const AccountView = ({ muted, children }: React.PropsWithChildren<{ muted?: boolean }>) => (
+  <div className={`grid min-h-svh place-items-center p-6${muted ? " text-sm text-muted-foreground" : ""}`}>{children}</div>
+)
 
 const AccountPending = ({ message, retry }: { message?: string; retry: () => void }) => (
   <AccountView muted>
@@ -118,7 +133,8 @@ export default function App() {
   const { data: me, error, refresh: reloadMe } = useResource(loadAccount)
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
-  if (!me) return <AccountPending message={error?.message} retry={reloadMe} />
+  const pending = <AccountPending message={error?.message} retry={reloadMe} />
+  if (!me) return pending
 
   const notices = <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
   const signedIn = () => {
@@ -126,7 +142,12 @@ export default function App() {
     refreshNodes()
     go("/admin/nodes")
   }
-  if (!me.authed) return <><Login me={me} onDone={signedIn} />{notices}</>
+  if (!me.authed) return <>
+    <Suspense fallback={pending}>
+      <AccountView><Login me={me} notice={loginNotice} clearNotice={clearNotice} onDone={signedIn} /></AccountView>
+    </Suspense>
+    {notices}
+  </>
 
   const signOut = async () => { clearSessionPrivateKey(); await api("/auth/logout", { method: "POST" }).catch(() => {}); location.href = "/" }
   const role: UserRole = me.role ?? "admin"
@@ -142,14 +163,14 @@ export default function App() {
             <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
             <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
             {isSub && <Badge variant="outline" title={scopeTitle} className="font-normal">{ROLE_LABELS[role]}{me.username && me.username !== "admin" ? ` · ${me.username}` : ""}</Badge>}
-            <div className="flex-1" />
+            <FlexItem grow />
             <Button variant={path === "/admin/guide" ? "secondary" : "ghost"} size="sm" onClick={() => go("/admin/guide")} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
             <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
             <Button variant="ghost" size="icon" onClick={step} title={title} aria-label={title}><Icon /></Button>
             <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
           </Flow>
         </header>
-        <ShellBody path={path} go={go} me={me} reloadMe={reloadMe} />
+        <ShellBody {...{ path, go, me, reloadMe, role }} />
         {notices}
       </div>
     </TooltipProvider>

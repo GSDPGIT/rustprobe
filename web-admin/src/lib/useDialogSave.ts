@@ -126,6 +126,14 @@ export function useFormSave(close: () => void, prepare: (commit: Commit) => stri
   return [busy, submit] as const
 }
 
+// The draft lives exactly as long as its dialog; cancellation must not
+// re-fetch the collection. Callers can override the success handler.
+export function useRowEditor<T>(onSaved: () => void) {
+  const [initial, open] = useState<Partial<T> | null>(null)
+  const dialog = initial && { initial, onSaved, onClose: () => open(null) }
+  return [dialog, open] as const
+}
+
 // Keep the confirmation open on failure. Refresh only after the success toast and close.
 export function useConfirmDelete<T extends { id: number }>(
   remove: (id: number) => Promise<unknown>,
@@ -142,5 +150,6 @@ export function useConfirmDelete<T extends { id: number }>(
     if (!target || writing.current) return
     return commit(() => remove(target.id), () => message(target), refresh)
   }
-  return [target, setTarget, busy, confirm] as const
+  const dialog = { busy, onClose: () => setTarget(null), onConfirm: confirm }
+  return [target, setTarget, dialog] as const
 }

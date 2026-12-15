@@ -4,55 +4,42 @@ import { Button, Card } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
 import { flushSync } from "react-dom"
 import { onWindow, watchFullDocument } from "../../../../web-shared/viewport"
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
 import { buttonProps } from "@/components/ui/ActionButton"
-import { ConfirmDialog, Segments } from "@/components/FieldKit"
+import { Segments } from "@/components/QuickControls"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
 import { savedNotice, orderSaved, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
-import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
+import type { CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
 import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetAccess, fleetRows, createFleetWindow, fleetSymbols, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
-import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
+import { MuteMenuPopover } from "@/pages/fleet/fleetUi"
 
-// Only mount the requested group. An unresolved chunk need not replace the
-// surrounding table with a Suspense fallback, or delay an already ready form.
+// Each panel loads its own chunk. Cached groups can open synchronously,
+// without a Suspense boundary replacing a neighbouring editor.
 function panelGroup<T extends object>(load: () => Promise<T>) {
   let ready: T | undefined
   const open = async () => ready ??= await load()
-  return function panel<P extends object>(resolve: (module: T) => React.ComponentType<P>) {
-    return function Deferred(props: P) {
-      const { data, error } = useResource(open, !ready)
-      if (error) throw error
-      const bundle = data ?? ready
-      if (!bundle) return null
-      const Content = resolve(bundle)
-      return <Content {...props} />
-    }
+  type Draw = (module: T) => React.ReactNode
+  function Deferred({ draw }: { draw: Draw }) {
+    const { data, error } = useResource(open, !ready)
+    if (error) throw error
+    const bundle = data ?? ready
+    return bundle ? draw(bundle) : null
   }
+  return (draw: Draw) => <Deferred draw={draw} />
 }
 
 const setupPanel = panelGroup(() => import("@/pages/AgentSetup"))
-const InstallDialog = setupPanel(m => m.InstallDialog)
-const RegisterDialog = setupPanel(m => m.RegisterDialog)
 const opsPanel = panelGroup(() => import("@/pages/OpsModal"))
-const BatchOpsUpgradeModal = opsPanel(m => m.BatchOpsUpgradeModal)
-const OpsModal = opsPanel(m => m.OpsModal)
 const detailPanel = panelGroup(() => import("@/pages/fleet/FleetDetailDrawer"))
-const FleetDetailDrawer = detailPanel(m => m.FleetDetailDrawer)
 const editorPanel = panelGroup(() => import("@/pages/fleet/FleetDialogs"))
-const BatchBillingModal = editorPanel(m => m.BatchBillingModal)
-const BatchPingBindModal = editorPanel(m => m.BatchPingBindModal)
-const CreateNode = editorPanel(m => m.CreateNode)
-const BatchGroupModal = editorPanel(m => m.BatchGroupModal)
-const GroupDialog = editorPanel(m => m.GroupDialog)
-const NodeForm = editorPanel(m => m.NodeForm)
 
 const batchMute = {
   ...buttonProps({ size: "xs", variant: "outline" }),
@@ -83,7 +70,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const [panel, show] = useState<Panel | null>(null)
   const closePanel = () => show(null)
-  const [delTarget, setDelTarget, delBusy, doDeleteOne] = useConfirmDelete<Node>(
+  const [delTarget, setDelTarget, deletion] = useConfirmDelete<Node>(
     (id) => api(`/nodes/${id}`, { method: "DELETE" }),
     () => "已删除",
     refresh,
@@ -172,7 +159,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }, [frozenCols])
 
   const colW = (i: number) => (frozenCols?.ratios[i] ? { width: `${frozenCols.ratios[i] * 100}%` } : undefined)
-  const unCmd = refusal || (!delTarget && batchDlg !== "delete") ? "" : uninstallCommand(site, unPlat)
+  const removal = { site: refusal ? null : site, platform: unPlat, onPlatformChange: setUnPlat }
   const notifyLocked = () => toast("筛选时不能拖动排序", { id: "drag-locked", action: { label: "清除筛选", onClick: () => { scrollTo(0, 0); setQuery(""); setGroup("all"); setBadgeKey("all") } } })
   const blockDrag = {
     onPointerDown: (e: React.PointerEvent) => e.button === 0 && notifyLocked(),
@@ -367,34 +354,28 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         </Flow>
       )}
 
-      <Suspense fallback={null}>
-        {panel?.kind === "inspect" && (
-          <FleetDetailDrawer nodeId={panel.node.id} initialNode={panel.node} nodes={nodes} site={site}
-            onOpenOps={isAdmin ? node => show({ kind: "ops", node }) : undefined} onRefresh={refresh} onClose={closePanel} />
-        )}
-        {isAdmin && panel?.kind === "ops" && (
-          <OpsModal node={nodes.find(n => n.id === panel.node.id) ?? panel.node} onClose={closePanel} />
-        )}
-        {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />}
-        {batchDlg === "ping-bind" && <BatchPingBindModal {...batchForm} />}
-        {batchDlg === "group" && <BatchGroupModal nodes={nodes} {...batchForm} />}
-        {batchDlg === "billing" && <BatchBillingModal {...batchForm} />}
-        {batchDlg === "delete" && (
-          <ConfirmDialog title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)}>
-            <UninstallSnippet heading="卸载各机器上的 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} />
-          </ConfirmDialog>
-        )}
-        {panel?.kind === "add" && <CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />}
-        {panel?.kind === "edit" && <NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />}
-        {panel?.kind === "sort" && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />}
-        {panel?.kind === "groups" && <GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />}
-        {panel?.kind === "register" && <RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />}
-        {panel?.kind === "install" && <InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />}
-      </Suspense>
+      {panel?.kind === "inspect" && (
+        detailPanel(m => <m.FleetDetailDrawer nodeId={panel.node.id} initialNode={panel.node} nodes={nodes} site={site}
+          onOpenOps={isAdmin ? node => show({ kind: "ops", node }) : undefined} onRefresh={refresh} onClose={closePanel} />)
+      )}
+      {isAdmin && panel?.kind === "ops" && (
+        opsPanel(m => <m.OpsModal node={nodes.find(n => n.id === panel.node.id) ?? panel.node} onClose={closePanel} />)
+      )}
+      {batchDlg === "ops-upgrade" && opsPanel(m => <m.BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />)}
+      {batchDlg === "ping-bind" && editorPanel(m => <m.BatchPingBindModal {...batchForm} />)}
+      {batchDlg === "group" && editorPanel(m => <m.BatchGroupModal nodes={nodes} {...batchForm} />)}
+      {batchDlg === "billing" && editorPanel(m => <m.BatchBillingModal {...batchForm} />)}
+      {batchDlg === "delete" && (
+        editorPanel(m => <m.RemoveNodes {...removal} batch title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)} />)
+      )}
+      {panel?.kind === "add" && editorPanel(m => <m.CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />)}
+      {panel?.kind === "edit" && editorPanel(m => <m.NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />)}
+      {panel?.kind === "sort" && editorPanel(m => <m.ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />)}
+      {panel?.kind === "groups" && editorPanel(m => <m.GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />)}
+      {panel?.kind === "register" && setupPanel(m => <m.RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />)}
+      {panel?.kind === "install" && setupPanel(m => <m.InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />)}
       {delTarget && (
-        <ConfirmDialog title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" busy={delBusy} onClose={() => setDelTarget(null)} onConfirm={() => void doDeleteOne()}>
-          <UninstallSnippet heading="卸载 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} showHint />
-        </ConfirmDialog>
+        editorPanel(m => <m.RemoveNodes {...removal} title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" {...deletion} />)
       )}
     </Stack>
   )

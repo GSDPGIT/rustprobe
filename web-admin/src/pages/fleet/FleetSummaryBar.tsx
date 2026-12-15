@@ -3,7 +3,7 @@ import { Card } from "@/components/ui"
 import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
-import { copy } from "@/components/FieldKit"
+import { copy } from "@/components/QuickControls"
 import type { FxRates, Node } from "@/lib/controlClient"
 import { bytes, estimateMonthlySpend, monthlyCharges, rate } from "@/lib/displayUnits"
 import type { summarizeFleet } from "@/pages/fleet/FleetRow"

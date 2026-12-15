@@ -1,6 +1,7 @@
 import { Flow } from "@/components/ui/layout"
 import { useId, useMemo, useState, type ReactNode } from "react"
 
+export const chartFrame = "rounded-xl border bg-muted/20 p-3.5"
 export interface SeriesSpec { label: string; color: string; fill?: boolean; values: (number | null)[] }
 const W = 600, H = 140, PAD = 10, PLOT = H - PAD * 2
 
@@ -35,39 +36,56 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
 
     const shapes = series.map((spec) => {
       const strokes: string[] = [], fills: string[] = []
-      let run: [number, number][] = []
-      const seal = () => {
-        if (run.length === 1) { const [x, y] = run[0]; strokes.push(`M ${(x - 1).toFixed(1)} ${y.toFixed(1)} L ${(x + 1).toFixed(1)} ${y.toFixed(1)}`) }
-        else if (run.length > 1) {
-          const d = run.map(([x, y], k) => `${k ? "L" : "M"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ")
-          strokes.push(d)
-          if (spec.fill) fills.push(`${d} L ${run[run.length - 1][0].toFixed(1)} ${baseY.toFixed(1)} L ${run[0][0].toFixed(1)} ${baseY.toFixed(1)} Z`)
-        }
-        run = []
+      let path = "", first = 0, last = 0, y = "", count = 0
+      // Isolated points get a short tick, never a filled area. A missing
+      // value or time discontinuity ends the current run.
+      function seal() {
+        if (!path) return
+        strokes.push(count === 1 ? `M ${(first - 1).toFixed(1)} ${y} L ${(first + 1).toFixed(1)} ${y}` : path)
+        if (count > 1 && spec.fill) fills.push(`${path} L ${last.toFixed(1)} ${baseY.toFixed(1)} L ${first.toFixed(1)} ${baseY.toFixed(1)} Z`)
+        path = ""
+        count = 0
       }
-      for (let i = 0; i < timestamps.length; i++) {
-        const v = spec.values[i]
-        if (v === null || !Number.isFinite(v) || v < 0) { seal(); continue }
-        if (run.length && i > 0 && timestamps[i] - timestamps[i - 1] > gap) seal()
-        run.push([xOf(timestamps[i], i), yOf(v)])
-      }
+      timestamps.forEach((time, idx) => {
+        const sample = spec.values[idx]
+        if (sample === null || !Number.isFinite(sample) || sample < 0) return seal()
+        if (idx && time - timestamps[idx - 1] > gap) seal()
+        last = xOf(time, idx)
+        y = yOf(sample).toFixed(1)
+        if (!count) first = last
+        count++
+        path += `${path ? " L" : "M"} ${last.toFixed(1)} ${y}`
+      })
       seal()
       return { ...spec, stroke: strokes.join(" "), area: fills.join(" ") }
     })
-    return { ceiling, shapes, xOf, yOf }
-  }, [timestamps, series, fixedMax, hours])
+    const plot = <>
+      <defs>
+        {shapes.map((s, idx) => s.fill ? <linearGradient key={s.label} id={`${uid}-g-${idx}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={s.color} stopOpacity="0.24" /><stop offset="100%" stopColor={s.color} stopOpacity="0.01" /></linearGradient> : null)}
+      </defs>
+      {[0, 0.5, 1].map((frac) => <line key={frac} x1={0} x2={W} y1={PAD + PLOT * frac} y2={PAD + PLOT * frac} stroke="currentColor" strokeDasharray={frac === 1 ? undefined : "3 3"} className="text-border" vectorEffect="non-scaling-stroke" />)}
+      {shapes.map((s, idx) => (
+        <g key={s.label}>
+          {s.fill && s.area && <path d={s.area} fill={`url(#${uid}-g-${idx})`} />}
+          {s.stroke && <path d={s.stroke} fill="none" stroke={s.color} strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />}
+        </g>
+      ))}
+    </>
+    return { ceiling, shapes, xOf, yOf, plot }
+  }, [timestamps, series, fixedMax, hours, uid])
 
   const shownIdx = cursorIdx !== null && cursorIdx < timestamps.length ? cursorIdx : timestamps.length - 1
+  const cx = chart && cursorIdx !== null && cursorIdx < timestamps.length ? chart.xOf(timestamps[shownIdx], shownIdx) : null
   const rawPeak = chart ? chart.ceiling / (fixedMax !== undefined ? 1 : 1.12) : 0
 
   return (
-    <div className="rounded-xl border bg-muted/20 p-3.5">
+    <div className={chartFrame}>
       <Flow wrap split align="baseline" className="mb-2">
         <Flow align="baseline"><h4 className="text-xs font-medium">{title}</h4>{subtitle && <span className="tnum text-[11px] text-muted-foreground">{subtitle}</span>}</Flow>
         {chart && shownIdx >= 0 && (
           <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-xs">
             {cursorIdx !== null && <span className="text-muted-foreground">{fmtStamp(timestamps[shownIdx], hours)}</span>}
-            {series.map((s) => {
+            {chart.shapes.map((s) => {
               const v = s.values[shownIdx]
               return <span key={s.label} className="inline-flex items-center gap-1"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} /><span className="text-muted-foreground">{s.label}</span><span className="font-medium">{v !== null && v >= 0 ? formatValue(v) : "—"}</span></span>
             })}
@@ -83,28 +101,14 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
               const frac = Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width))
               setCursorIdx(closestIdx(timestamps, timestamps[0] + frac * (timestamps[timestamps.length - 1] - timestamps[0])))
             }} onPointerLeave={() => setCursorIdx(null)}>
-            <defs>
-              {chart.shapes.map((s, idx) => s.fill ? <linearGradient key={s.label} id={`${uid}-g-${idx}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={s.color} stopOpacity="0.24" /><stop offset="100%" stopColor={s.color} stopOpacity="0.01" /></linearGradient> : null)}
-            </defs>
-            {[0, 0.5, 1].map((frac) => <line key={frac} x1={0} x2={W} y1={PAD + PLOT * frac} y2={PAD + PLOT * frac} stroke="currentColor" strokeDasharray={frac === 1 ? undefined : "3 3"} className="text-border" vectorEffect="non-scaling-stroke" />)}
-            {chart.shapes.map((s, idx) => (
-              <g key={s.label}>
-                {s.fill && s.area && <path d={s.area} fill={`url(#${uid}-g-${idx})`} />}
-                {s.stroke && <path d={s.stroke} fill="none" stroke={s.color} strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />}
-              </g>
-            ))}
-            {cursorIdx !== null && cursorIdx < timestamps.length && (() => {
-              const cx = chart.xOf(timestamps[cursorIdx], cursorIdx)
-              return (
-                <g>
-                  <line x1={cx} x2={cx} y1={PAD} y2={PAD + PLOT} stroke="currentColor" strokeDasharray="2 2" className="text-muted-foreground/60" vectorEffect="non-scaling-stroke" />
-                  {chart.shapes.map((s) => {
-                    const v = s.values[cursorIdx]
-                    return v !== null && v >= 0 ? <circle key={s.label} cx={cx} cy={chart.yOf(v)} r={3.5} fill={s.color} stroke="var(--background)" strokeWidth={1.5} vectorEffect="non-scaling-stroke" /> : null
-                  })}
-                </g>
-              )
-            })()}
+            {chart.plot}
+            {cx !== null && <g>
+              <line x1={cx} x2={cx} y1={PAD} y2={PAD + PLOT} stroke="currentColor" strokeDasharray="2 2" className="text-muted-foreground/60" vectorEffect="non-scaling-stroke" />
+              {chart.shapes.map((s) => {
+                const v = s.values[shownIdx]
+                return v !== null && v >= 0 ? <circle key={s.label} cx={cx} cy={chart.yOf(v)} r={3.5} fill={s.color} stroke="var(--background)" strokeWidth={1.5} vectorEffect="non-scaling-stroke" /> : null
+              })}
+            </g>}
           </svg>
           <Flow split align="stretch" gap={0} className="tnum mt-1 text-[10px] text-muted-foreground">
             <span>{fmtStamp(timestamps[0], hours)}</span><span>峰值 {formatValue(rawPeak)}</span><span>{fmtStamp(timestamps[timestamps.length - 1], hours)}</span>

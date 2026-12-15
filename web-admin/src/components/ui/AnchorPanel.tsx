@@ -7,12 +7,25 @@ const POPOVER_CLS = [
   floatingMotion,
 ]
 
-export function Popover(props: ComponentProps<typeof RadixPopover.Root>) {
-  return <RadixPopover.Root data-slot="popover" {...props} />
+type PanelProps = ComponentProps<typeof RadixPopover.Content>
+type Overlay = PanelProps & {
+  anchor: React.ReactElement
+  open: boolean
+  onOpenChange: (value: boolean) => void
+  trigger?: boolean
 }
 
-export function PopoverTrigger(props: ComponentProps<typeof RadixPopover.Trigger>) {
-  return <RadixPopover.Trigger data-slot="popover-trigger" {...props} />
+// Completion inputs own focus. Action buttons instead delegate opening,
+// dismissal and focus restoration to the trigger.
+export function AnchorPanel({ anchor, open, onOpenChange, trigger, className, ...content }: Overlay) {
+  const Target = trigger ? RadixPopover.Trigger : RadixPopover.Anchor
+  return <RadixPopover.Root data-slot="popover" open={open} onOpenChange={onOpenChange}>
+    <Target data-slot={trigger ? "popover-trigger" : "popover-anchor"} asChild>{anchor}</Target>
+    <RadixPopover.Portal>
+      <RadixPopover.Content data-slot="popover-content" sideOffset={4} align="center"
+        {...content} className={cn(POPOVER_CLS, className)} />
+    </RadixPopover.Portal>
+  </RadixPopover.Root>
 }
 
 // Mount the floating panel on first activation. Keep its trigger afterwards
@@ -21,35 +34,17 @@ export function ActionMenu<T>({ trigger, onSelect, children, ...panel }: {
   trigger: Omit<ComponentProps<"button">, "onClick">
   onSelect: (value: T) => void
   children: (select: (value: T) => void) => ReactNode
-} & Pick<ComponentProps<typeof PopoverContent>, "align" | "side" | "className">) {
+} & Pick<PanelProps, "align" | "side" | "className">) {
   const [open, setOpen] = useState<boolean>()
   const button = { ...trigger, "data-slot": "popover-trigger" }
   if (open === undefined) {
     return <button {...button} data-state="closed" aria-haspopup="dialog" aria-expanded={false} onClick={() => setOpen(true)} />
   }
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild><button {...button} /></PopoverTrigger>
-      <PopoverContent {...panel}>
-        {children((value) => { setOpen(false); onSelect(value) })}
-      </PopoverContent>
-    </Popover>
-  )
+  const choose = (value: T) => {
+    setOpen(false)
+    onSelect(value)
+  }
+  return <AnchorPanel {...panel} trigger anchor={<button {...button} />} open={open} onOpenChange={setOpen}>
+    {children(choose)}
+  </AnchorPanel>
 }
-
-export function PopoverAnchor(props: ComponentProps<typeof RadixPopover.Anchor>) {
-  return <RadixPopover.Anchor data-slot="popover-anchor" {...props} />
-}
-
-type PanelProps = ComponentProps<typeof RadixPopover.Content>
-export const PopoverContent = ({ className, align = "center", sideOffset = 4, ...panel }: PanelProps) => (
-  <RadixPopover.Portal>
-    <RadixPopover.Content
-      data-slot="popover-content"
-      align={align}
-      sideOffset={sideOffset}
-      {...panel}
-      className={cn(POPOVER_CLS, className)}
-    />
-  </RadixPopover.Portal>
-)

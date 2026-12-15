@@ -1,11 +1,10 @@
 import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
-import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { LiteralField, AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
-import { savedNotice, useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
+import { useRowEditor, savedNotice, useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
@@ -30,7 +29,7 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
   const period = useIntegerField(initial.interval_secs ?? 3600, 60, 86400, "巡检间隔请填 60–86400 秒之间的整数")
   const days = useIntegerField(initial.alert_days ?? 14, 1, 365, "提前预警天数请填 1–365 之间的整数")
 
-  const [busy, submit] = useFormSave(onClose, (commit) => {
+  const formSave = useFormSave(onClose, (commit) => {
     const cleanName = name.text, cleanHost = domain.text.replace(/^https?:\/\//i, "").replace(/\/.*$/, "")
     if (!cleanName || !cleanHost) return "请填写监控名称和域名"
     const error = port.error || period.error || days.error
@@ -45,7 +44,7 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
 
   return (
     <DialogFormShell title={editing ? "编辑域名与证书链监控" : "添加域名与证书链监控"} description="自动查询 RDAP 注册到期日、TLS 证书有效期与中间证书链完整性，并校验权威 DNS 解析防止劫持。"
-      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel="保存">
+      width="lg" manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel="保存">
       <Columns>
         <TextField {...name.input} autoFocus={!editing} placeholder="例如：主站核心域名" />
         <LiteralField {...domain.input}
@@ -69,14 +68,14 @@ function DomainWatchFormDialog({ initial, onClose, onSaved }: { initial: Partial
 
 export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
   const { items: rows, refresh } = useCollection(listDomainWatches, true)
-  const [draft, setDraft] = useState<Partial<DomainWatch> | null>(null)
+  const [draft, setDraft] = useRowEditor<DomainWatch>(refresh)
   const [probingId, runProbe] = usePendingAction<number | null>(null)
 
   const probe = (item: DomainWatch) => runProbe(item.id, async () => {
     await checkDomainWatch(item.id)
     savedNotice(`已完成「${item.domain}」即时巡检`, refresh)
   })
-  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<DomainWatch>(
+  const [toDelete, setToDelete, deletion] = useConfirmDelete<DomainWatch>(
     deleteDomainWatch,
     (item) => `已删除域名监控「${item.name}」`,
     refresh,
@@ -128,8 +127,8 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
           })}
         </SettingsList>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未配置域名监控。点击「添加域名监控」即可开启 RDAP 注册期、SSL 证书链与权威 DNS 巡检。</div>}
-      {isAdmin && draft && <DomainWatchFormDialog initial={draft} onClose={() => setDraft(null)} onSaved={refresh} />}
-      {isAdmin && toDelete && <ConfirmDialog title={`删除域名监控「${toDelete.name}」？`} description={`将停止对 ${toDelete.domain} 的 RDAP、DNS 与证书链巡检。`} confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
+      {isAdmin && draft && <DomainWatchFormDialog {...draft} />}
+      {isAdmin && toDelete && <ConfirmDialog title={`删除域名监控「${toDelete.name}」？`} description={`将停止对 ${toDelete.domain} 的 RDAP、DNS 与证书链巡检。`} confirmLabel="确认删除" {...deletion} />}
     </AdvancedFold>
   )
 }

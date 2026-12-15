@@ -1,11 +1,9 @@
-import { Flow, Stack } from "@/components/ui/layout"
+import { Flow } from "@/components/ui/layout"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
-import { Badge, Button, Label } from "@/components/ui"
+import { Badge } from "@/components/ui"
 import type { ComponentProps, ReactNode } from "react"
 import { buttonProps } from "@/components/ui/ActionButton"
-import { Copy, Wrench } from "lucide-react"
-import { Command, copy, Segments } from "@/components/FieldKit"
-import type { CommandPlatform } from "@/lib/agentCommands"
+import { Wrench } from "lucide-react"
 
 export type PillTone = "ok" | "warn" | "crit" | "info" | "neutral"
 
@@ -72,22 +70,3 @@ const unmute = muteTrigger(true)
 export const RowMuteButton = ({ muted, onPick }: { muted: boolean; onPick: (hours: number) => void }) => (
   <MuteMenuPopover includeCancel={muted} onSelect={onPick} trigger={muted ? unmute : mute} />
 )
-
-export function UninstallSnippet({ heading, command, platform, onPlatformChange, showHint = false }: {
-  heading: string; command: string; platform: CommandPlatform; onPlatformChange: (next: CommandPlatform) => void; showHint?: boolean
-}) {
-  if (!command) return null
-  return (
-    <Stack space={2}>
-      <Flow wrap split>
-        <Label className="text-sm font-medium">{heading}</Label>
-        <Flow gap={1.5}>
-          <Segments label="卸载平台" value={platform} onPick={onPlatformChange} options={[{ key: "unix", label: "Linux/BSD" }, { key: "windows", label: "Windows" }]} />
-          <Button variant="ghost" size="sm" onClick={() => copy(command)}><Copy className="size-4" /> 复制</Button>
-        </Flow>
-      </Flow>
-      <Command>{command}</Command>
-      {showHint && <p className="text-xs text-muted-foreground">{platform === "windows" ? "在管理员 PowerShell 执行，停止并移除 Windows 服务与二进制文件。" : "在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。"}</p>}
-    </Stack>
-  )
-}

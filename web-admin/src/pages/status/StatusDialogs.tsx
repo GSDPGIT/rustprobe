@@ -35,7 +35,7 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
   const { chosen, toggle } = useSelection(() => extractPageNodeIds(initial))
   const [showHardware, setShowHardware] = useState(initial.show_hardware ?? false), [showMatrix, setShowMatrix] = useState(initial.show_matrix ?? true)
 
-  const [saving, handleSubmit] = useFormSave(onClose, commit => {
+  const formSave = useFormSave(onClose, commit => {
     if (!SLUG_RE.test(cleanSlug)) return "路径标识 (slug) 需以小写字母或数字开头，仅含小写字母、数字和连字符"
     if (RESERVED.has(cleanSlug)) return "路径标识 (slug) 不能使用保留字 api 或 admin"
     if (!title.text) return "请填写状态页标题"
@@ -50,8 +50,8 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
 
   return (
     <DialogFormShell title={editing ? "编辑分身状态页" : "新建分身状态页"} description={<>为不同客户群、业务线或公开状态展示创建独立访问路径 <code>/s/&lt;slug&gt;</code> 与专属 RSS 订阅源。</>}
-      submitLabel="保存状态页" noValidate preventAutoFocus descriptionClass="" saving={saving}
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" onClose={onClose} onSubmit={handleSubmit}>
+      submitLabel="保存状态页" manual descriptionClass="" savingLabel="保存中…"
+      width="2xl" scroll onClose={onClose} save={formSave}>
       <Columns>
         <LiteralField
           label="路径标识 (slug)"
@@ -105,7 +105,7 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
     replace(prev => ({ ...prev, body: prev.body.trim() ? `${prev.body.trimEnd()}\n${stamp}` : stamp }))
   }
 
-  const [saving, handleSubmit] = useFormSave(onClose, commit => {
+  const formSave = useFormSave(onClose, commit => {
     const title = draft.title.trim()
     if (!title) return "请填写故障或维护公告标题"
     const payload = { page_slug: scope === GLOBAL_KEY ? "" : scope, title, severity, status, body: body.trim() }
@@ -114,8 +114,8 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
 
   return (
     <DialogFormShell title={editing ? "更新故障与维护公告" : "发布故障与维护公告"} description="公告将实时同步到对应的公开状态页横幅与时间轴，并写入状态页的 RSS 2.0 订阅源。"
-      submitLabel={editing ? "保存进展" : "立即发布"} noValidate preventAutoFocus descriptionClass="" saving={saving}
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl" onClose={onClose} onSubmit={handleSubmit}>
+      submitLabel={editing ? "保存进展" : "立即发布"} manual descriptionClass="" savingLabel="保存中…"
+      width="xl" scroll onClose={onClose} save={formSave}>
       <TextField label="标题" maxLength={100} {...field("title")}
         autoFocus={!editing}
         placeholder="例如：香港核心机房上游国际海缆计划割接"
@@ -139,7 +139,7 @@ export function IncidentModal({ initial, pages, onClose, onSaved }: { initial: P
 export function StatusSubscribersFold() {
   const { items, refresh } = useCollection(listStatusSubscribers, true)
 
-  const [pending, setPending, removing, doRemove] = useConfirmDelete<StatusSubscriber>(
+  const [pending, setPending, deletion] = useConfirmDelete<StatusSubscriber>(
     deleteStatusSubscriber,
     () => "已移除该访客故障订阅",
     refresh,
@@ -166,7 +166,7 @@ export function StatusSubscribersFold() {
           ))}
         </SettingsList>
       ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
-      {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" busy={removing} onClose={() => setPending(null)} onConfirm={doRemove} />}
+      {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" {...deletion} />}
     </AdvancedFold>
   )
 }

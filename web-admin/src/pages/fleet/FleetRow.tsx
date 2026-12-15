@@ -1,11 +1,11 @@
 import { createContext, memo, useCallback, useContext, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { onWindow, slotObserver } from "../../../../web-shared/viewport"
-import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
+import { GripVertical, Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
 import { Flow, Stack } from "@/components/ui/layout"
 import { cellProps, rowProps } from "@/components/ui/DataGrid"
-import { copy } from "@/components/FieldKit"
+import { copy } from "@/components/QuickControls"
 import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
@@ -171,7 +171,7 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
 
 // A single set of paths for the active fleet, including print/find mode.
 // Rows only mount references, with the button's current color and size.
-const symbols = { inspect: Activity, ops: Terminal, install: Download, edit: Pencil, delete: Trash2, copy: Copy }
+const symbols = { inspect: Activity, ops: Terminal, install: Download, edit: Pencil, delete: Trash2, copy: Copy, grip: GripVertical, bell: Bell }
 export const fleetSymbols = (
   <svg aria-hidden="true" className="hidden">
     <defs>{Object.entries(symbols).map(([id, Icon]) => <Icon key={id} id={`fleet-${id}`} />)}</defs>
@@ -185,6 +185,8 @@ function glyph(id: keyof typeof symbols, className?: string) {
 
 // A viewport jump can expose dozens of addresses. Keep a native copy
 // button until the first hint request, then let Radix handle dismissal.
+const fleetGrip = glyph("grip", "size-4")
+const alertBell = <span title="已开启离线与资源告警" className="inline-flex items-center">{glyph("bell", "size-3 opacity-70")}</span>
 const copyIcon = glyph("copy", "size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100")
 
 function AddressAction({ address, source }: Addresses[number]) {
@@ -318,20 +320,18 @@ function widthScanner() {
 // incremental scrolling smooth without mounting two extra rows on jumps.
 function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver> {
   type Visit = Parameters<ReturnType<typeof slotObserver>>[1]
-  const pendingRows = new Map<Element, Visit>()
-  const visibleRows = new Map<Element, Visit>()
+  const slots = new Map<Element, Visit>()
+  const mounted = new Set<Element>()
   let previousY: number | undefined
+
   function revealJump() {
-    const y = scrollY
     const from = previousY
-    previousY = y
+    previousY = scrollY
     const height = innerHeight
-    if (from !== undefined && Math.abs(y - from) < height) return
-    const body = pendingRows.keys().next().value?.closest("tbody")
+    if (from !== undefined && Math.abs(previousY - from) < height) return
+    const body = slots.keys().next().value?.closest("tbody")
     if (!body) return
     const start = -top, end = height + bottom
-    // DOM sibling traversal avoids repeated indexing into a live collection
-    // after table mutations. Read all geometry before committing new cells.
     const rows = body.rows
     let first = 0, limit = rows.length
     while (first < limit) {
@@ -339,37 +339,30 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       if (rows[at].getBoundingClientRect().bottom < start) first = at + 1
       else limit = at
     }
-    // React applies these state updates together when the callback exits.
-    // No temporary row arrays or per-jump visit maps are needed.
     flushSync(() => {
-      for (const [row, visit] of visibleRows) {
+      for (const row of mounted) {
         const box = row.getBoundingClientRect()
-        if (box.bottom < start || box.top > end) visit(false, box.height)
+        if (box.bottom < start || box.top > end) slots.get(row)?.(false, box.height)
       }
       for (let row: Element | null = rows.item(first); row; row = row.nextElementSibling) {
         if (row.getBoundingClientRect().top > end) break
-        if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
+        if (!row.firstElementChild) slots.get(row)?.(true, 0)
       }
     })
   }
 
-  const observe = slotObserver(top, flushSync, bottom, pendingRows, () => {
-    // Don't read scrollY while mounting the table; the first scroll locates it.
+  const watch = slotObserver(top, flushSync, bottom, slots, () => {
     previousY = undefined
     return onWindow("scroll", revealJump, { passive: true })
-  }, row => visibleRows.delete(row))
+  }, row => mounted.delete(row))
 
-  return (row, visit) => {
-    const update: Visit = (active, height) => {
-      // Re-observation after print, search or a change of row type may
-      // start with cells already mounted even for an offscreen row.
-      if (active ? visibleRows.has(row) : !visibleRows.has(row) && !row.firstElementChild) return
-      if (active) visibleRows.set(row, update)
-      else visibleRows.delete(row)
-      visit(active, height)
-    }
-    return observe(row, update)
-  }
+  return (row, visit) => watch(row, (active, height) => {
+    if (active) {
+      if (mounted.has(row)) return
+      mounted.add(row)
+    } else if (!mounted.delete(row) && !row.firstElementChild) return
+    visit(active, height)
+  })
 }
 
 const compactSlots = tableSlots(4, 4)
@@ -396,6 +389,9 @@ export function createFleetWindow() {
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
 const placeholder = { "data-slot": "table-row", className: "border-b" }
+const reserved = { compact: { height: compactHeight }, tall: { height: 81 } }
+const spacerStyle = (height: number) =>
+  height === compactHeight ? reserved.compact : height === reserved.tall.height ? reserved.tall : { height }
 
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const { node, dragged, selected, observe, appearance } = props
@@ -413,7 +409,7 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   return (
     <tr {...attrs} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
-      style={mount ? undefined : { height: spacer || rowHeight(node) }}>
+      style={mount ? undefined : spacerStyle(spacer || rowHeight(node))}>
       {mount && <MountedCells slot={props} />}
     </tr>
   )
@@ -493,7 +489,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
       {isAdmin && (
         <td {...cells.order}>
           <Flow gap={1}>
-            <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
+            <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"}>{fleetGrip}</DragHandle>
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
           </Flow>
         </td>
@@ -507,7 +503,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
           {(row.group || row.notifyOn) && (
             <Flow gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}
-              {row.notifyOn && <span title="已开启离线与资源告警" className="inline-flex items-center"><Bell className="size-3 opacity-70" /></span>}
+              {row.notifyOn && alertBell}
             </Flow>
           )}
         </div>

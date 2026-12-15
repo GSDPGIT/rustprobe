@@ -5,7 +5,8 @@ import { HintBubble } from "@/components/ui/HintBubble"
 import { DialogFooter, Modal, type Dismiss } from "@/components/ui/ModalFrame"
 import { useRef, useId, useState, type ComponentProps, type ReactNode } from "react"
 import { ChevronRight, CircleQuestionMark } from "lucide-react"
-import { savedNotice, showFailure } from "@/lib/useDialogSave"
+import { Segments, type SegmentProps, type SinglePick } from "./QuickControls"
+export { copy, Segments } from "./QuickControls"
 
 // Clear the native input before dispatch: importing the same file again
 // must raise another change event, including after a rejected import.
@@ -25,43 +26,6 @@ export function useFileChoice(accept: string) {
 
 export const TEXT_BOX = "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30"
 export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
-
-function clipboardFallback(text: string) {
-  const write = (event: ClipboardEvent) => {
-    event.clipboardData?.setData("text/plain", text)
-    event.preventDefault()
-  }
-  document.addEventListener("copy", write)
-  try {
-    return document.execCommand("copy")
-  } finally {
-    document.removeEventListener("copy", write)
-  }
-}
-
-export const copy = (text: string, done = "已复制", after?: () => void, failure = "复制失败") => {
-  const success = () => savedNotice(done, after)
-  const reject = () => showFailure(failure)
-  if (navigator.clipboard) void navigator.clipboard.writeText(text).then(success, reject)
-  else if (clipboardFallback(text)) success()
-  else reject()
-}
-
-type SinglePick<K extends string> = { value: K; onPick: (key: K) => void }
-type SegmentProps<K extends string> = SinglePick<K> & {
-  label: string; options: readonly { key: K; label: ReactNode }[]
-}
-
-const segmentStyle = (active: boolean) => `rounded-md px-3 py-1 text-sm transition-colors ${active ? "bg-background font-medium shadow-sm" : "text-foreground/65 hover:text-foreground"}`
-export const Segments = <K extends string>({ label, options, value, onPick }: SegmentProps<K>) => (
-  <Flow wrap role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
-    {options.map(({ key, label: caption }) => (
-      <button key={key} type="button" aria-pressed={value === key} onClick={() => onPick(key)} className={segmentStyle(value === key)}>
-        {caption}
-      </button>
-    ))}
-  </Flow>
-)
 
 export const Command = ({ className = "", children }: { className?: string; children: ReactNode }) => (
   <pre className={`overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed select-all ${className}`}>{children}</pre>
@@ -89,25 +53,24 @@ const hintFor = ({ hint }: Caption) => hint && (
   <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>
 )
 
-const fieldHeading = (caption: Caption, action?: ReactNode) => {
+// Share the label, action slot, control and hint across all field kinds.
+// A composed field renders its control directly without a second component.
+function fieldBody({ action, className, ...caption }: FieldOptions, control: ReactNode) {
   const heading = <Flow gap={1.5}><Label className="text-sm font-medium">{caption.label}</Label>{helpFor(caption)}</Flow>
-  return action ? <Flow split gap={0}>{heading}{action}</Flow> : heading
-}
-
-export const Field = ({ action, className, children, ...caption }: React.PropsWithChildren<FieldOptions>) => (
-  <Stack space={2} className={className}>
-    {fieldHeading(caption, action)}
-    {children}
+  return <Stack space={2} className={className}>
+    {action ? <Flow split gap={0}>{heading}{action}</Flow> : heading}
+    {control}
     {hintFor(caption)}
   </Stack>
-)
+}
+
+export const Field = ({ children, ...options }: React.PropsWithChildren<FieldOptions>) => fieldBody(options, children)
 
 export const SegmentField = <K extends string>({
-  label, groupLabel = label, options, value, onPick, ...caption
-}: FieldOptions & SegmentProps<K> & { groupLabel?: string }) => (
-  <Field label={label} {...caption}>
-    <Segments label={groupLabel} {...{ options, value, onPick }} />
-  </Field>
+  groupLabel, options, value, onPick, ...caption
+}: FieldOptions & SegmentProps<K> & { groupLabel?: string }) => fieldBody(
+  caption,
+  <Segments label={groupLabel ?? caption.label} {...{ options, value, onPick }} />,
 )
 
 type TextFieldProps = Caption & Omit<ComponentProps<typeof Input>, "children" | "onChange" | "value"> & {
@@ -119,10 +82,9 @@ type TextFieldProps = Caption & Omit<ComponentProps<typeof Input>, "children" | 
 
 export const TextField = ({
   label, hint, help, helpWidth, action, fieldClassName, onValue, ...input
-}: TextFieldProps) => (
-  <Field {...{ label, hint, help, helpWidth, action }} className={fieldClassName}>
-    <Input {...input} onChange={event => onValue(event.target.value)} />
-  </Field>
+}: TextFieldProps) => fieldBody(
+  { label, hint, help, helpWidth, action, className: fieldClassName },
+  <Input {...input} onChange={event => onValue(event.target.value)} />,
 )
 
 // Identifiers are literal values, not prose. Keep case styling separate from
@@ -137,25 +99,17 @@ export function LiteralField({ styleKey = "plain", ...props }: TextFieldProps & 
   return <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
 }
 
-type ChoiceFieldProps = Omit<ComponentProps<typeof Choice>, "label"> & Pick<Caption, "label" | "hint"> & {
-  triggerLabel?: string
-}
+type ChoiceFieldProps = Omit<ComponentProps<typeof Choice>, "label"> & Caption & { triggerLabel?: string }
 
-export const ChoiceField = ({ label, hint, triggerLabel, ...choice }: ChoiceFieldProps) => (
-  <Field label={label} hint={hint}>
-    <Choice {...choice} label={triggerLabel} />
-  </Field>
-)
+export const ChoiceField = ({ label, hint, help, helpWidth, triggerLabel, ...choice }: ChoiceFieldProps) =>
+  fieldBody({ label, hint, help, helpWidth }, <Choice {...choice} label={triggerLabel} />)
 
 type Catalog<K extends string> = SinglePick<K> & { catalog: Record<K, { label: string }> }
 
-export const CatalogField = <K extends string>({ catalog, value, onPick, ...caption }: Catalog<K> & Caption) => (
-  <Field {...caption}>
-    <Choice value={value} onValueChange={key => onPick(key as K)}>
-      {(Object.keys(catalog) as K[]).map(key => <SelectItem key={key} value={key}>{catalog[key].label}</SelectItem>)}
-    </Choice>
-  </Field>
-)
+export const CatalogField = <K extends string>({ catalog, value, onPick, ...caption }: Catalog<K> & Caption) =>
+  fieldBody(caption, <Choice value={value} onValueChange={key => onPick(key as K)}>
+    {(Object.keys(catalog) as K[]).map(key => <SelectItem key={key} value={key}>{catalog[key].label}</SelectItem>)}
+  </Choice>)
 
 type SwitchValue = { checked: boolean; onChange: (on: boolean) => void; disabled?: boolean }
 
@@ -196,33 +150,52 @@ export function OptionRow(props: OptionProps) {
   )
 }
 
-export const FormActions = ({ onClose, locked, inset, children }: React.PropsWithChildren<Dismiss & { inset?: boolean }>) => (
-  <DialogFooter className={inset ? "border-t px-6 py-4" : "border-t pt-4"}>
-    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
-    {children}
-  </DialogFooter>
-)
+type Actions = Dismiss & {
+  tools?: ReactNode
+  primary: ReactNode
+  inset?: boolean
+}
 
+function actions({ onClose, locked, inset, tools, primary }: Actions) {
+  const layout = tools ? "flex-row flex-wrap items-center gap-1.5 border-t pt-4" : inset ? "border-t px-6 py-4" : "border-t pt-4"
+  return <DialogFooter className={layout}>
+    {tools}
+    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+    {primary}
+  </DialogFooter>
+}
+
+export function EditorForm({ onClose, locked, inset, tools, primary, children, ...form }: Actions & Omit<ComponentProps<"form">, keyof Actions>) {
+  return <form {...form}>
+    {children}
+    {actions({ onClose, locked, inset, tools, primary })}
+  </form>
+}
+
+// Pass the submit lock and handler together, including for edits where
+// closing the dialog and committing the batch have different callbacks.
 type EditorProps = Dismiss & React.PropsWithChildren<{
-  title: ReactNode; description?: ReactNode; maxWidth?: string; preventAutoFocus?: boolean
-  descriptionClass?: string; noValidate?: boolean; saving?: boolean
-  onSubmit: (event: React.FormEvent) => void
-  submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode
+  title: ReactNode; description?: ReactNode; descriptionClass?: string
+  width?: "md" | "lg" | "xl" | "2xl"; scroll?: boolean; manual?: boolean
+  save: ReturnType<typeof import("@/lib/useDialogSave").useFormSave>
+  savingLabel?: string; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode
 }>
+const dialogWidths = { md: "sm:max-w-md", lg: "sm:max-w-lg", xl: "sm:max-w-xl", "2xl": "sm:max-w-2xl" }
 
 export const DialogFormShell = ({
-  maxWidth = "sm:max-w-md", descriptionClass = "tnum leading-relaxed", noValidate, saving,
-  onSubmit, submitLabel, submitDisabled, submitContent, children, ...modal
-}: EditorProps) => (
-  <Modal {...modal} className={maxWidth} descriptionClass={descriptionClass}>
-    <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
-      {children}
-      <FormActions onClose={modal.onClose} locked={modal.locked}>
-        <Button type="submit" disabled={saving || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{saving ? "保存中…" : submitContent ?? submitLabel}</Button>
-      </FormActions>
-    </form>
+  width = "md", scroll, manual, descriptionClass = "tnum leading-relaxed", save: [pending, submit],
+  savingLabel, submitLabel, submitDisabled, submitContent, children, ...modal
+}: EditorProps) => {
+  const size = dialogWidths[width]
+  const primary = <Button type="submit" disabled={pending || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>
+    {pending && savingLabel ? savingLabel : submitContent ?? submitLabel}
+  </Button>
+  return <Modal {...modal} preventAutoFocus={manual} descriptionClass={descriptionClass}
+    className={scroll ? `max-h-[calc(100dvh-2rem)] overflow-y-auto ${size}` : size}>
+    <EditorForm noValidate={manual} className="space-y-4" onSubmit={submit}
+      onClose={modal.onClose} locked={modal.locked} primary={primary}>{children}</EditorForm>
   </Modal>
-)
+}
 
 type ConfirmProps = Dismiss & React.PropsWithChildren<{
   title: string; description: string; confirmLabel: string; busy?: boolean; onConfirm: () => void
@@ -230,9 +203,10 @@ type ConfirmProps = Dismiss & React.PropsWithChildren<{
 export const ConfirmDialog = ({ confirmLabel, busy, onConfirm, children, ...modal }: ConfirmProps) => (
   <Modal {...modal} className="sm:max-w-md" descriptionClass="leading-relaxed">
     {children}
-    <FormActions onClose={modal.onClose} locked={modal.locked}>
-      <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
-    </FormActions>
+    {actions({
+      onClose: modal.onClose, locked: modal.locked,
+      primary: <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>,
+    })}
   </Modal>
 )
 

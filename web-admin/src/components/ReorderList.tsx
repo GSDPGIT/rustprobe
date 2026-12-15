@@ -88,17 +88,16 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     const p = ptrRef.current
 
     const withinTable = () => {
-      const rect = tbody.parentElement!.getBoundingClientRect()
-      return p.x >= rect.left && p.x <= rect.right && p.y >= rect.top && p.y <= rect.bottom
+      const { left, right, top, bottom } = tbody.parentElement!.getBoundingClientRect()
+      return p.x >= left && p.x <= right && p.y >= top && p.y <= bottom
     }
 
     const syncHit = () => {
       if (!withinTable()) return
       const rows = tbody.rows
-      if (!rows.length) return
-      const relY = p.y - rows[0].offsetParent!.getBoundingClientRect().top
       const source = tbody.querySelector<HTMLTableRowElement>(`tr[data-id="${activeId}"]`)
       if (!source) return
+      const relY = p.y - source.offsetParent!.getBoundingClientRect().top
       const src = source.sectionRowIndex
       // Physical rows remain in document order, including virtual spacers.
       let dst = 0
@@ -110,7 +109,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       }
       if (src === dst || dst === rows.length || relY < rows[dst].offsetTop) return
       const dstRow = rows[dst]
-      const srcH = rows[src].offsetHeight
+      const srcH = source.offsetHeight
       if (dst > src ? relY < dstRow.offsetTop + dstRow.offsetHeight - srcH : relY >= dstRow.offsetTop + srcH) return
       shiftRow(activeId, dst)
     }
@@ -124,15 +123,14 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       else abortDrag()
     }
     const onEsc = (ev: KeyboardEvent) => ev.key === "Escape" && abortDrag()
-    const ptrEvents = ["pointermove", "pointerup", "pointercancel"] as const
-    for (const kind of ptrEvents) document.addEventListener(kind, onPtr)
-    document.addEventListener("keydown", onEsc)
-    addEventListener("scroll", syncHit)
-    return () => {
-      for (const kind of ptrEvents) document.removeEventListener(kind, onPtr)
-      document.removeEventListener("keydown", onEsc)
-      removeEventListener("scroll", syncHit)
+    const events = new AbortController()
+    const { signal } = events
+    for (const kind of ["pointermove", "pointerup", "pointercancel"] as const) {
+      document.addEventListener(kind, onPtr, { signal })
     }
+    document.addEventListener("keydown", onEsc, { signal })
+    addEventListener("scroll", syncHit, { signal })
+    return () => events.abort()
   })
 
   useEffect(() => {

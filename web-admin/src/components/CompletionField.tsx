@@ -1,4 +1,4 @@
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/AnchorPanel"
+import { AnchorPanel } from "@/components/ui/AnchorPanel"
 import { Input } from "@/components/ui"
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { Check, ChevronDown } from "lucide-react"
@@ -29,63 +29,51 @@ export function PickerField({ shown, label, open, close, collapse = close, compa
   compact?: boolean; leading?: React.ReactNode; collapse?: () => void
 }) {
   const field = useRef<HTMLInputElement>(null)
-  return (
-    <Popover open={shown} onOpenChange={next => next ? open() : close()}>
-      <PopoverAnchor asChild>
-        <div className="relative">
-          {leading}
-          <Input {...input} ref={field} role="combobox" aria-expanded={shown} spellCheck={false} />
-          <button type="button" tabIndex={-1} aria-label={`选择${label}`}
-            className={`absolute inset-y-0 right-0 flex ${compact ? "w-8" : "w-9"} items-center justify-center text-muted-foreground`}
-            onMouseDown={e => {
-              e.preventDefault()
-              if (shown) return collapse()
-              field.current?.focus()
-              open()
-            }}
-          >
-            <ChevronDown className={`size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`} />
-          </button>
-        </div>
-      </PopoverAnchor>
-      <PopoverContent align={compact ? "end" : "start"} className={compact ? "w-56 p-1" : "w-(--radix-popover-trigger-width) p-1"}
-        onOpenAutoFocus={preventFocus} onCloseAutoFocus={preventFocus}
-        onInteractOutside={e => field.current?.parentElement?.contains(e.target as Element) && e.preventDefault()}
-        onMouseDown={preventFocus}
-      >
-        {children}
-      </PopoverContent>
-    </Popover>
-  )
+  const toggle = (event: React.MouseEvent) => {
+    preventFocus(event)
+    if (shown) return collapse()
+    field.current?.focus()
+    open()
+  }
+  const anchor = <div className="relative">
+    {leading}
+    <Input {...input} ref={field} role="combobox" aria-expanded={shown} spellCheck={false} />
+    <button type="button" tabIndex={-1} aria-label={`选择${label}`} onMouseDown={toggle}
+      className={`absolute inset-y-0 right-0 flex ${compact ? "w-8" : "w-9"} items-center justify-center text-muted-foreground`}>
+      <ChevronDown className={`size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`} />
+    </button>
+  </div>
+  return <AnchorPanel anchor={anchor} open={shown} onOpenChange={next => next ? open() : close()}
+    align={compact ? "end" : "start"} className={compact ? "w-56 p-1" : "w-(--radix-popover-trigger-width) p-1"}
+    onOpenAutoFocus={preventFocus} onCloseAutoFocus={preventFocus} onMouseDown={preventFocus}
+    onInteractOutside={e => field.current?.parentElement?.contains(e.target as Element) && e.preventDefault()}
+  >{children}</AnchorPanel>
 }
 
 interface Candidate { value: string; note?: string }
 
 export function SuggestInput(p: { options: () => Candidate[]; empty: string; label: string; value: string; onChange: (value: string) => void; maxLength?: number; pickFirst?: boolean; searchNotes?: boolean; fresh?: (typed: string) => string }) {
   const menuId = useId()
-  const [filtering, setFiltering] = useState(false)
-  const [active, setActive] = useState(0)
-  const [items, setItems] = useState<Candidate[] | null>(null)
-
-  const list = items ?? []
+  const [menu, setMenu] = useState<{ list: Candidate[]; active: number; filtering: boolean } | null>(null)
+  const { list = [], active = 0, filtering = false } = menu ?? {}
+  const focus = (index: number) => setMenu(current =>
+    current && current.active !== index ? { ...current, active: index } : current)
   const clean = p.value.trim()
   const needle = filtering ? clean.toLowerCase() : ""
   const hits = !needle ? list : list.filter((c) => c.value.toLowerCase().includes(needle) || (p.searchNotes && c.note?.toLowerCase().includes(needle)))
   const rows: Candidate[] = needle ? hits : [...hits, { value: "" }]
   const novel = filtering && clean !== "" && !list.some((c) => c.value === clean)
-  const shown = items !== null && (hits.length > 0 || (novel && Boolean(p.fresh)))
+  const shown = menu !== null && (hits.length > 0 || (novel && Boolean(p.fresh)))
 
   useEffect(() => { if (shown) document.getElementById(`${menuId}-${active}`)?.scrollIntoView({ block: "nearest" }) }, [menuId, active, shown])
 
   const openList = () => {
-    const src = items ?? p.options()
-    if (!items) setItems(src)
-    setFiltering(false)
+    const src = menu?.list ?? p.options()
     const match = src.findIndex(o => o.value === clean)
-    setActive(match >= 0 ? match : clean ? 0 : src.length)
+    setMenu({ list: src, filtering: false, active: match >= 0 ? match : clean ? 0 : src.length })
   }
-  const dismiss = () => setItems(null)
-  const select = (v: string) => { p.onChange(v); setFiltering(false); dismiss() }
+  const dismiss = () => setMenu(null)
+  const select = (v: string) => { p.onChange(v); dismiss() }
 
   const onKey = (ev: ReactKeyboardEvent) => {
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
@@ -93,7 +81,7 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
       if (!shown) return openList()
       if (!rows.length) return
       const dir = ev.key === "ArrowDown" ? 1 : -1
-      setActive((cur) => (cur < 0 ? (dir > 0 ? 0 : rows.length - 1) : (cur + dir + rows.length) % rows.length))
+      focus((Math.max(active, dir > 0 ? -1 : 0) + dir + rows.length) % rows.length)
     } else if (ev.key === "Enter" && shown) {
       ev.preventDefault()
       if (rows[active] !== undefined) select(rows[active].value)
@@ -107,10 +95,8 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
       aria-activedescendant={shown && rows[active] ? `${menuId}-${active}` : undefined}
       maxLength={p.maxLength} value={p.value} placeholder={p.empty} className="pr-9"
       onChange={(ev) => {
-        if (!items) setItems(p.options())
+        setMenu({ list: menu?.list ?? p.options(), filtering: true, active: p.pickFirst ? 0 : -1 })
         p.onChange(ev.target.value)
-        setFiltering(true)
-        setActive(p.pickFirst ? 0 : -1)
       }}
       onClick={openList} onKeyDown={onKey}
     >
@@ -118,7 +104,7 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
         {rows.map((opt, idx) => (
           <div key={opt.value || "\0"}>
             {opt.value === "" && itemDivider}
-            <PickEntry id={`${menuId}-${idx}`} selected={opt.value === clean} onMouseEnter={() => setActive(idx)} onClick={() => select(opt.value)} className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${idx === active ? "bg-accent text-accent-foreground" : ""}`}>
+            <PickEntry id={`${menuId}-${idx}`} selected={opt.value === clean} onMouseEnter={() => focus(idx)} onClick={() => select(opt.value)} className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${idx === active ? "bg-accent text-accent-foreground" : ""}`}>
               <span className={`truncate ${opt.value ? "" : "text-muted-foreground"}`}>{opt.value || p.empty}</span>
               {opt.note && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{opt.note}</span>}
             </PickEntry>

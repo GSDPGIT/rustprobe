@@ -71,28 +71,17 @@ function command(rawSite: string, platform: CommandPlatform, request: Enrollment
   return script(site, args)
 }
 
-export function installCommand(
+const enrollment = (mode: Enrollment["mode"]) => (
   site: string,
-  token: string,
-  seconds: number | undefined,
-  iface: string | undefined,
-  platform: CommandPlatform = "unix",
-  adminPubkey?: string,
-) {
-  return command(site, platform, { mode: "Token", credential: token, seconds, iface, adminPubkey })
-}
-
-export function registerCommand(
-  site: string,
-  key: string,
+  credential: string,
   seconds: number | undefined,
   iface: string | undefined,
   platform: CommandPlatform = "unix",
   adminPubkey?: string,
   name?: string,
-) {
-  return command(site, platform, { mode: "Register", credential: key, name, seconds, iface, adminPubkey })
-}
+) => command(site, platform, { mode, credential, seconds, iface, adminPubkey, name })
 
+export const installCommand = enrollment("Token")
+export const registerCommand = enrollment("Register")
 export const uninstallCommand = (site: string, platform: CommandPlatform = "unix") => command(site, platform, "Uninstall")
 export const upgradeCommand = (site: string, platform: CommandPlatform = "unix") => command(site, platform, "Upgrade")

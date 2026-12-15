@@ -5,7 +5,7 @@ import { useCollection } from "@/lib/useCollection"
 import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2 } from "lucide-react"
 import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
 import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/controlClient"
-import { savedNotice, useDialogSave } from "@/lib/useDialogSave"
+import { useRowEditor, savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"
 
@@ -15,8 +15,8 @@ export function StatusPages({ site }: { site: string }) {
   const { rows: pages, refresh: reloadPages } = useCollection(statusPages.list)
   const { rows: incidents, refresh: reloadIncidents } = useCollection(incidentApi.list)
   const refresh = () => { void reloadPages(); void reloadIncidents() }
-  const [pageDraft, setPageDraft] = useState<Partial<StatusPageItem> | null>(null), [pageToDelete, setPageToDelete] = useState<StatusPageItem | null>(null)
-  const [incidentDraft, setIncidentDraft] = useState<Partial<IncidentItem> | null>(null), [incidentToDelete, setIncidentToDelete] = useState<IncidentItem | null>(null)
+  const [pageDraft, setPageDraft] = useRowEditor<StatusPageItem>(refresh), [pageToDelete, setPageToDelete] = useState<StatusPageItem | null>(null)
+  const [incidentDraft, setIncidentDraft] = useRowEditor<IncidentItem>(refresh), [incidentToDelete, setIncidentToDelete] = useState<IncidentItem | null>(null)
   const [busy, save] = useDialogSave()
 
   const runAction = (fn: () => Promise<void>, okMsg: string) => save(async () => {
@@ -110,9 +110,9 @@ export function StatusPages({ site }: { site: string }) {
       )}
 
       <StatusSubscribersFold />
-      {pageDraft && <StatusPageModal initial={pageDraft} nodes={nodes} onClose={() => setPageDraft(null)} onSaved={refresh} />}
+      {pageDraft && <StatusPageModal {...pageDraft} nodes={nodes} />}
       {pageToDelete && <ConfirmDialog title={`删除分身状态页「${pageToDelete.title}」？`} description={`删除后公开路径 /s/${pageToDelete.slug} 与对应的 RSS 订阅源将立即失效（不影响节点本身）。`} confirmLabel="删除状态页" busy={busy} onClose={() => setPageToDelete(null)} onConfirm={() => void runAction(async () => { await statusPages.remove(pageToDelete.id); setPageToDelete(null) }, `已删除状态页 /s/${pageToDelete.slug}`)} />}
-      {incidentDraft && <IncidentModal initial={incidentDraft} pages={pages ?? []} onClose={() => setIncidentDraft(null)} onSaved={refresh} />}
+      {incidentDraft && <IncidentModal {...incidentDraft} pages={pages ?? []} />}
       {incidentToDelete && <ConfirmDialog title={`删除公告「${incidentToDelete.title}」？`} description="该条故障/维护时间轴记录将从状态页与 RSS 中永久移除。" confirmLabel="确认删除" busy={busy} onClose={() => setIncidentToDelete(null)} onConfirm={() => void runAction(async () => { await incidentApi.remove(incidentToDelete.id); setIncidentToDelete(null) }, "已删除公告记录")} />}
     </Stack>
   )

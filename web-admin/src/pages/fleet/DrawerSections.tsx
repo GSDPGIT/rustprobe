@@ -11,22 +11,20 @@ const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "�
 const DIAG_ZH: Record<string, string> = { ip_blocked: "出口阻断 / 疑似被墙", port_blocked: "服务端口阻断", true_down: "全网不可达 (宕机)" }
 const SMART_TONES: Record<string, { tone: PillTone; label: string }> = { crit: { tone: "crit", label: "危险" }, warn: { tone: "warn", label: "预警" }, ok: { tone: "ok", label: "健康" } }
 
-export function UptimeStrip({ node: { sla_30d: sla, uptime_bars: bars } }: { node: Node }) {
-  if (sla == null && !bars?.length) return null
-  return (
+export const UptimeStrip = ({ node: { sla_30d: sla, uptime_bars: bars } }: { node: Node }) =>
+  sla == null && !bars?.length ? null : (
     <Flow split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
       <div className="text-xs">
         <span className="text-muted-foreground">近 30 天可用率</span>
         {sla != null && <span className={`tnum ml-2 font-semibold ${sla < 95 ? "text-over" : sla < 99 ? "text-near" : "text-foreground"}`}>{sla.toFixed(2)}%</span>}
       </div>
-      {bars && bars.length > 0 && (
+      {!!bars?.length && (
         <Flow gap={0.5} title="过去 30 天每日在线健康度（右端为今日）">
           {bars.map((v, i) => <span key={i} title={v === 255 ? "未建档" : `${v}%`} className={`h-4 w-1.5 rounded-[1px] ${v === 255 ? "bg-muted-foreground/20" : v >= 99 ? "bg-emerald-500" : v >= 90 ? "bg-amber-500" : "bg-rose-500"}`} />)}
         </Flow>
       )}
     </Flow>
   )
-}
 
 type GridProps = React.ComponentProps<typeof SectionHeader> & React.PropsWithChildren<{ gap?: 2 | 2.5 }>
 
@@ -37,11 +35,26 @@ const MetricGrid = ({ gap = 2, children, ...header }: GridProps) => (
   </SettingsSection>
 )
 
+function sampleGrid<T>(items: T[] | undefined, icon: typeof Gauge, title: string,
+  render: (sample: T, index: number) => React.ReactNode, options?: { gap?: 2.5; right?: React.ReactNode }) {
+  if (!items?.length) return null
+  const Icon = icon
+  return <MetricGrid icon={<Icon className="size-3.5" />} title={`${title} (${items.length})`} {...options}>
+    {items.map(render)}
+  </MetricGrid>
+}
+
+const statusCount = (label: string, up: number, total: number) => (
+  <span className="tnum text-xs text-muted-foreground">{label} <span className="font-medium text-foreground">{up}</span> / {total}</span>
+)
+
+const occupied = (used: number, capacity: number) => capacity > 0 ? Math.min(100, (used / capacity) * 100) : 0
+
 export function ServicesSection({ services }: { services?: ServiceStatus[] }) {
   if (!services?.length) return null
   return (
     <MetricGrid icon={<CheckCircle2 className="size-3.5" />} title="关键服务 / 进程 / 端口守护"
-        right={<span className="tnum text-xs text-muted-foreground">正常 <span className="font-medium text-foreground">{services.filter((s) => s.ok).length}</span> / {services.length}</span>}>
+        right={statusCount("正常", services.filter((s) => s.ok).length, services.length)}>
       {services.map((svc) => (
         <InfoCard key={svc.target} className="flex items-center justify-between gap-2 py-2">
           <FlexItem>
@@ -88,7 +101,7 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
         </InfoCard>
       )}
       {showZfs && zfs!.map((pool) => {
-        const pct = pool.size > 0 ? Math.min(100, (pool.alloc / pool.size) * 100) : 0
+        const pct = occupied(pool.alloc, pool.size)
         return (
           <InfoCard key={pool.name} className="space-y-1.5">
             <Flow split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Flow>
@@ -149,78 +162,63 @@ const GpuMeter = ({ label, percent }: { label: string; percent: number }) => (
 )
 
 export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
-  if (!gpus?.length) return null
-  return (
-    <MetricGrid icon={<Gauge className="size-3.5" />} gap={2.5} title={`GPU 算力与显存状态 (${gpus.length})`}>
-      {gpus.map((gpu, idx) => {
-        const vramPct = gpu.mem_total > 0 ? Math.min(100, (gpu.mem_used / gpu.mem_total) * 100) : 0
-        return (
-          <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
-            <Flow split>
-              <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
-              <Flow fixed className="tnum text-[11px] text-muted-foreground">
-                {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
-                {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
-              </Flow>
-            </Flow>
-            <GpuMeter label="核心利用率" percent={gpu.util} />
-            {gpu.mem_total > 0 && (
-              <GpuMeter label={`显存 ${bytes(gpu.mem_used)} / ${bytes(gpu.mem_total)}`} percent={vramPct} />
-            )}
-          </InfoCard>
-        )
-      })}
-    </MetricGrid>
-  )
+  return sampleGrid(gpus, Gauge, "GPU 算力与显存状态", (gpu, idx) => {
+    const vramPct = occupied(gpu.mem_used, gpu.mem_total)
+    return (
+      <InfoCard key={`${gpu.name}-${idx}`} className="space-y-2">
+        <Flow split>
+          <span className="truncate font-medium" title={gpu.name}>{gpu.name}</span>
+          <Flow fixed className="tnum text-[11px] text-muted-foreground">
+            {gpu.temp !== undefined && gpu.temp > 0 && <span className={levelTextClass(gpu.temp, 78, 88)}>{gpu.temp.toFixed(0)}°C</span>}
+            {gpu.power_w !== undefined && gpu.power_w > 0 && <span>{gpu.power_w.toFixed(0)}W</span>}
+          </Flow>
+        </Flow>
+        <GpuMeter label="核心利用率" percent={gpu.util} />
+        {gpu.mem_total > 0 && (
+          <GpuMeter label={`显存 ${bytes(gpu.mem_used)} / ${bytes(gpu.mem_total)}`} percent={vramPct} />
+        )}
+      </InfoCard>
+    )
+  }, { gap: 2.5 })
 }
 
 export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[]; totalUsed: number; totalSize: number }) {
   const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "/", fs: "总磁盘", total: totalSize, used: totalUsed }] : []
-  if (!rows.length) return null
-  return (
-    <MetricGrid icon={<HardDrive className="size-3.5" />} title={`磁盘与挂载分区 (${rows.length})`} right={totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span>}>
-      {rows.map((disk) => {
-        const pct = disk.total > 0 ? Math.min(100, (disk.used / disk.total) * 100) : 0
-        return (
-          <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
-            <Flow split>
-              <Flow shrinkable gap={1.5}><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Flow>
-              <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
-            </Flow>
-            <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
-            <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
-          </InfoCard>
-        )
-      })}
-    </MetricGrid>
-  )
+  return sampleGrid(rows, HardDrive, "磁盘与挂载分区", disk => {
+    const pct = occupied(disk.used, disk.total)
+    return (
+      <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
+        <Flow split>
+          <Flow shrinkable gap={1.5}><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Flow>
+          <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
+        </Flow>
+        <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
+        <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
+      </InfoCard>
+    )
+  }, { right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span> })
 }
 
 export function SmartSection({ smart }: { smart?: SmartInfo[] }) {
-  if (!smart?.length) return null
-  return (
-    <MetricGrid icon={<Disc className="size-3.5" />} title={`硬盘 S.M.A.R.T. 健康与磨损寿命 (${smart.length})`}>
-      {smart.map((dev) => {
-        const meta = SMART_TONES[dev.health ?? ""] ?? { tone: "neutral" as PillTone, label: "未知" }
-        const remain = dev.wear_pct !== undefined ? Math.max(0, 100 - dev.wear_pct) : null
-        const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
-        return (
-          <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
-            <Flow split>
-              <FlexItem><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</FlexItem>
-              <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
-            </Flow>
-            <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-              {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
-              {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
-              {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
-            </Flow>
-            {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
-          </InfoCard>
-        )
-      })}
-    </MetricGrid>
-  )
+  return sampleGrid(smart, Disc, "硬盘 S.M.A.R.T. 健康与磨损寿命", dev => {
+    const meta = SMART_TONES[dev.health ?? ""] ?? { tone: "neutral" as PillTone, label: "未知" }
+    const remain = dev.wear_pct !== undefined ? Math.max(0, 100 - dev.wear_pct) : null
+    const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
+    return (
+      <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
+        <Flow split>
+          <FlexItem><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</FlexItem>
+          <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
+        </Flow>
+        <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+          {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
+          {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
+          {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
+        </Flow>
+        {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
+      </InfoCard>
+    )
+  })
 }
 
 export function ContainersSection({ containers, running, total }: { containers?: ContainerInfo[]; running?: number; total?: number }) {
@@ -228,7 +226,7 @@ export function ContainersSection({ containers, running, total }: { containers?:
   if (!rows.length && !totalCnt) return null
   return (
     <SettingsSection space={2.5}>
-      <SectionHeader icon={<Box className="size-3.5" />} title="Docker / Podman 容器" right={<span className="tnum text-xs text-muted-foreground">运行中 <span className="font-medium text-foreground">{runningCnt}</span> / {totalCnt}</span>} />
+      <SectionHeader icon={<Box className="size-3.5" />} title="Docker / Podman 容器" right={statusCount("运行中", runningCnt, totalCnt)} />
       {rows.length > 0 && (
         <div className="max-h-56 divide-y overflow-y-auto rounded-lg border bg-muted/20 px-3 [scrollbar-gutter:stable]">
           {rows.map((ctr) => {

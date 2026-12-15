@@ -1,11 +1,10 @@
 import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Badge, Button, Input } from "@/components/ui"
-import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
 import { SegmentField, LiteralField, AdvancedFold, ConfirmDialog, Field, DialogFormShell, TextField } from "@/components/FieldKit"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
-import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { useDraft, useFormSave, useRowEditor, useConfirmDelete } from "@/lib/useDialogSave"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
   { key: "admin", label: "Admin", desc: "全权管理员：拥有面板完整管理、安全设置与节点增删权限", cls: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300" },
@@ -15,39 +14,41 @@ const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string 
 
 function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial: Partial<PanelUser>; knownGroups: string[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
-  const [username, setUsername] = useState(initial.username ?? ""), [password, setPassword] = useState("")
-  const [role, setRole] = useState<UserRole>(initial.role ?? "viewer"), [groupText, setGroupText] = useState(() => normalizeGroupsCsv(initial.allowed_groups))
-  const [busy, save] = useDialogSave()
+  const { draft: { username, password, role, groupText }, set, field, input } = useDraft(() => ({
+    username: initial.username ?? "", password: "", role: initial.role ?? "viewer",
+    groupText: normalizeGroupsCsv(initial.allowed_groups),
+  }))
   const picked = normalizeGroupsCsv(groupText).split(",").filter(Boolean)
   const roleInfo = ROLES.find((r) => r.key === role) ?? ROLES[2]
 
-  const toggleGroup = (g: string) => { const s = new Set(picked); if (s.has(g)) s.delete(g); else s.add(g); setGroupText([...s].join(", ")) }
+  const toggleGroup = (g: string) => { const s = new Set(picked); if (s.has(g)) s.delete(g); else s.add(g); set("groupText", [...s].join(", ")) }
 
-  function submit(e: React.FormEvent) {
-    e.preventDefault()
+  const formSave = useFormSave(onClose, commit => {
     const clean = username.trim()
-    if (!clean) return void showFailure("请填写子账号用户名")
-    if (clean.toLowerCase() === "admin") return void showFailure("admin 为主控保留标识，请使用其它子账号用户名")
-    if (!editing && password.length < 10) return void showFailure("子账号初始密码至少需要 10 位")
-    if (editing && password !== "" && password.length < 10) return void showFailure("新密码至少需要 10 位（留空则保持不变）")
-    const allowed_groups = role === "admin" ? "" : normalizeGroupsCsv(groupText)
-    return save(async () => {
-      if (editing) { await updateUser(initial.id!, { username: clean, role, allowed_groups, ...(password ? { password } : {}) }); savedNotice(`子账号「${clean}」已更新`) }
-      else { await createUser({ username: clean, password, role, allowed_groups }); savedNotice(`子账号「${clean}」已创建`) }
-      onClose(); onSaved()
-    })
-  }
+    if (!clean) return "请填写子账号用户名"
+    if (clean.toLowerCase() === "admin") return "admin 为主控保留标识，请使用其它子账号用户名"
+    if ((!editing || password) && password.length < 10) {
+      return editing ? "新密码至少需要 10 位（留空则保持不变）" : "子账号初始密码至少需要 10 位"
+    }
+    const account = { username: clean, role, allowed_groups: role === "admin" ? "" : normalizeGroupsCsv(groupText) }
+    return commit(
+      async () => {
+        if (editing) await updateUser(initial.id!, password ? { ...account, password } : account)
+        else await createUser({ ...account, password })
+      },
+      `子账号「${clean}」已${editing ? "更新" : "创建"}`, onSaved,
+    )
+  })
 
   return (
     <DialogFormShell title={editing ? `编辑子账号「${initial.username}」` : "创建 RBAC 子账号"} description="子账号通过登录页「切换子账号登录」输入用户名与密码进入后台，自动按角色与授权分组隔离视野。"
-      maxWidth="sm:max-w-lg" noValidate preventAutoFocus onClose={onClose} onSubmit={submit} saving={busy} submitLabel={editing ? "保存修改" : "创建账号"}>
+      width="lg" manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel={editing ? "保存修改" : "创建账号"}>
       <Columns>
         <LiteralField
           label="用户名"
           autoFocus={!editing}
           maxLength={32}
-          value={username}
-          onValue={setUsername}
+          {...field("username")}
           placeholder="例如：ops-asia"
         />
         <TextField
@@ -55,15 +56,14 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
           hint={editing ? "留空保持原密码不变；修改时至少 10 位" : "至少 10 位"}
           type="password"
           autoComplete="new-password"
-          value={password}
-          onValue={setPassword}
+          {...field("password")}
           placeholder={editing ? "••••••••••" : "至少 10 位密码"}
         />
       </Columns>
-      <SegmentField label="角色权限 (Role)" hint={roleInfo.desc} groupLabel="子账号角色" value={role} onPick={setRole} options={ROLES.map((r) => ({ key: r.key, label: r.label }))} />
+      <SegmentField label="角色权限 (Role)" hint={roleInfo.desc} groupLabel="子账号角色" value={role} onPick={value => set("role", value)} options={ROLES} />
       {role !== "admin" && (
         <Field label="允许访问的节点分组 (allowed_groups)" hint="逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）">
-          <Input value={groupText} onChange={(e) => setGroupText(e.target.value)} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
+          <Input {...input("groupText")} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />
           {knownGroups.length > 0 && (
             <Flow wrap gap={1.5} className="pt-1">
               <span className="text-[11px] text-muted-foreground">点选现有分组：</span>
@@ -82,9 +82,9 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
 export function RbacUsersFold() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
   const { items: accounts, refresh } = useCollection(listUsers, true)
-  const [draft, setDraft] = useState<Partial<PanelUser> | null>(null)
+  const [draft, setDraft] = useRowEditor<PanelUser>(refresh)
 
-  const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<PanelUser>(
+  const [toDelete, setToDelete, deletion] = useConfirmDelete<PanelUser>(
     deleteUser,
     (user) => `已删除子账号「${user.username}」`,
     refresh,
@@ -120,8 +120,8 @@ export function RbacUsersFold() {
           })}
         </SettingsList>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建子账号。单人自用无需配置，保持极简主控登录即可。</div>}
-      {draft && <UserEditorDialog initial={draft} knownGroups={knownGroups} onClose={() => setDraft(null)} onSaved={refresh} />}
-      {toDelete && <ConfirmDialog title={`删除子账号「${toDelete.username}」？`} description="删除后该子账号将无法再登录后台，已建立的会话也会失效。" confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
+      {draft && <UserEditorDialog {...draft} knownGroups={knownGroups} />}
+      {toDelete && <ConfirmDialog title={`删除子账号「${toDelete.username}」？`} description="删除后该子账号将无法再登录后台，已建立的会话也会失效。" confirmLabel="确认删除" {...deletion} />}
     </AdvancedFold>
   )
 }

@@ -21,20 +21,24 @@ const SettingsTab = lazy(() => loadSettings().then(m => ({ default: m.SettingsTa
 const StatusPages = lazy(() => import("@/pages/StatusPages").then(m => ({ default: m.StatusPages })))
 const Themes = lazy(() => import("@/pages/ThemeLibrary").then(m => ({ default: m.Themes })))
 
-const MENU = [
-  ["/admin/nodes", "节点", Server, false],
-  ["/admin/status-pages", "状态页与公告", Globe, true],
-  ["/admin/ping", "探测", Radio, false],
-  ["/admin/notify", "通知", Bell, true],
-  ["/admin/data", "数据", Database, true],
-  ["/admin/themes", "主题", Palette, true],
-  ["/admin/security", "安全", Shield, true],
-  ["/admin/settings", "设置", Settings, true],
-  ["/admin/update", "更新", ArrowUpCircle, true],
-  ["/admin/guide", "使用指南", BookOpen, false],
-] as const
+type FrameProps = { path: string; go: (to: string) => void; role?: UserRole; site: string; refusal: string; totpEnabled: boolean; reloadMe: () => void }
+type Page = FrameProps & { role: UserRole; versions: Versions | null; reload: () => void }
+type Route = [path: string, name: string, icon: typeof Server, restricted: boolean, render: (ctx: Page) => React.ReactNode]
 
-const SHARED_ROUTES = new Set<string>(MENU.filter(([, , , restricted]) => !restricted).map(([path]) => path))
+// One definition governs navigation, the sub-account allowlist and dispatch.
+const menu: Route[] = [
+  ["/admin/nodes", "节点", Server, false, p => <LiveFleetView site={p.site} refusal={p.refusal} role={p.role} />],
+  ["/admin/status-pages", "状态页与公告", Globe, true, p => <StatusPages site={p.site} />],
+  ["/admin/ping", "探测", Radio, false, p => <ProbeView {...p} />],
+  ["/admin/notify", "通知", Bell, true, () => <Notify />],
+  ["/admin/data", "数据", Database, true, () => <Data />],
+  ["/admin/themes", "主题", Palette, true, () => <Themes />],
+  ["/admin/security", "安全", Shield, true, p => <Security site={p.site} totpEnabled={p.totpEnabled} reloadMe={p.reloadMe} />],
+  ["/admin/settings", "设置", Settings, true, p => <SettingsTab site={p.site} onSaved={p.reloadMe} />],
+  ["/admin/update", "更新", ArrowUpCircle, true, p => <ReleaseView {...p} />],
+  ["/admin/guide", "使用指南", BookOpen, false, p => <Guide site={p.site} role={p.role} go={p.go} />],
+]
+const shared = menu.filter(([, , , restricted]) => !restricted)
 
 function UpdateIndicator({ info }: { info: Versions }) {
   const { nodes } = useNodes()
@@ -47,21 +51,26 @@ const LiveFleetView = memo(function LiveFleetView(p: { site: string; refusal: st
   return <FleetPage nodes={nodes ?? []} refresh={refresh} site={p.site} refusal={p.refusal} role={p.role} />
 })
 
-const ProbeView = (p: { site: string; role: UserRole; initialTab: "probe" | "path"; onTabChange?: (next: "probe" | "path") => void }) => (
-  <Ping nodes={useStaticNodes().nodes} site={p.site} role={p.role} initialTab={p.initialTab} onTabChange={p.onTabChange} />
+function ProbeView({ path, site, role, go }: Page) {
+  const direct = path === "/admin/path-probes"
+  return <Ping nodes={useStaticNodes().nodes} site={site} role={role} initialTab={direct ? "path" : "probe"}
+    onTabChange={next => direct && next === "probe" && go("/admin/ping")} />
+}
+
+const ReleaseView = ({ versions, reload, site, refusal }: Page) => (
+  <Update {...{ versions, reload, site, refusal }} nodes={useStaticNodes().nodes} />
 )
 
-const ReleaseView = (p: { versions: Versions | null; reload: () => void; site: string; refusal: string }) => (
-  <Update versions={p.versions} reload={p.reload} nodes={useStaticNodes().nodes} site={p.site} refusal={p.refusal} />
-)
-
-export function Admin(props: { path: string; go: (to: string) => void; role?: UserRole; site: string; refusal: string; totpEnabled: boolean; reloadMe: () => void }) {
-  const { path, go, role = "admin", site, refusal, totpEnabled, reloadMe } = props
+export function Admin(props: FrameProps) {
+  const { path, go, role = "admin" } = props
   const isAdmin = role === "admin"
   const { data: versions, refresh: reload } = useResource(fetchVersions, isAdmin)
   const navEl = useRef<HTMLElement>(null)
 
-  useEffect(() => { if (!isAdmin && !SHARED_ROUTES.has(path)) go("/admin/nodes") }, [isAdmin, path, go])
+  const routes = isAdmin ? menu : shared
+  const route = isAdmin && path === "/admin/path-probes" ? "/admin/ping" : path
+  const current = routes.find(([url]) => url === route)
+  useEffect(() => { if (!isAdmin && !current) go("/admin/nodes") }, [isAdmin, current, go])
   useEffect(() => {
     // Only the horizontal mobile strip scrolls. Avoid synchronously
     // laying out the entire fleet to center a desktop sidebar item.
@@ -74,28 +83,13 @@ export function Admin(props: { path: string; go: (to: string) => void; role?: Us
     if (cr.left < br.left || cr.right > br.right) bar.scrollLeft += cr.left - br.left - (br.width - cr.width) / 2
   }, [path])
 
-  const content = (() => {
-    if (path === "/admin/ping" || (isAdmin && path === "/admin/path-probes")) {
-      return <ProbeView site={site} role={role} initialTab={path === "/admin/path-probes" ? "path" : "probe"} onTabChange={(next) => path === "/admin/path-probes" && next === "probe" && go("/admin/ping")} />
-    }
-    if (path === "/admin/guide") return <Guide site={site} role={role} go={go} />
-    if (isAdmin) {
-      if (path === "/admin/status-pages") return <StatusPages site={site} />
-      if (path === "/admin/notify") return <Notify />
-      if (path === "/admin/data") return <Data />
-      if (path === "/admin/themes") return <Themes />
-      if (path === "/admin/security") return <Security site={site} totpEnabled={totpEnabled} reloadMe={reloadMe} />
-      if (path === "/admin/settings") return <SettingsTab site={site} onSaved={reloadMe} />
-      if (path === "/admin/update") return <ReleaseView versions={versions} reload={reload} site={site} refusal={refusal} />
-    }
-    return <LiveFleetView site={site} refusal={refusal} role={role} />
-  })()
-
+  const render = (current ?? menu[0])[4]
+  const content = render({ ...props, role, versions, reload })
   return (
     <Flow column align="stretch" gap={6} className="md:flex-row">
       <nav ref={navEl} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
-        {MENU.filter(([, , , restricted]) => isAdmin || !restricted).map(([to, label, Icon]) => {
-          const on = path === to || (to === "/admin/ping" && path === "/admin/path-probes")
+        {routes.map(([to, label, Icon]) => {
+          const on = route === to
           return (
             <button key={to} onClick={() => go(to)} aria-current={on ? "page" : undefined} className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${on ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
               <Icon className="size-4" />{label}{to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}

@@ -5,7 +5,7 @@ import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
-import { savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
+import { useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
   label: string; badgeCls: string; targetLbl: string; targetPh: string; targetHint: string
@@ -31,6 +31,22 @@ const EVENT_NAMES = new Map<string, string>(EVENTS)
 export const splitCsvList = (raw: string): string[] => raw.split(",").map((s) => s.trim()).filter(Boolean)
 const pillCls = (on: boolean) => `rounded-full border px-2.5 py-1 text-xs transition-colors ${on ? "border-primary bg-primary text-primary-foreground font-medium" : "border-border bg-background text-muted-foreground hover:text-foreground"}`
 
+// Empty means unrestricted. Only the fixed event catalog is exhaustive;
+// choosing every known group must not opt in future groups.
+function filterPills(all: string, choices: readonly [string, string][], selected: string[],
+  set: React.Dispatch<React.SetStateAction<string[]>>, exhaustive = false) {
+  function toggle(key: string) {
+    set(values => {
+      const next = values.includes(key) ? values.filter(v => v !== key) : [...values, key]
+      return exhaustive && next.length === choices.length ? [] : next
+    })
+  }
+  return <>
+    <button type="button" onClick={() => set([])} className={pillCls(!selected.length)}>{all}</button>
+    {choices.map(([key, label]) => <button key={key} type="button" onClick={() => toggle(key)} className={pillCls(selected.includes(key))}>{label}</button>)}
+  </>
+}
+
 function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial: Partial<NotifyChannel>; knownGroups: string[]; onClose: () => void; onSaved: () => void }) {
   const editing = typeof initial.id === "number"
   const name = useTextField("通道名称", initial.name, 48)
@@ -40,11 +56,9 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
   const [extraGroup, setExtraGroup] = useState(""), [events, setEvents] = useState<string[]>(() => splitCsvList(initial.events ?? ""))
 
   const spec = PLATFORMS[kind], groupPool = [...new Set([...knownGroups, ...groups])]
-  const toggleGroup = (g: string) => setGroups((p) => (p.includes(g) ? p.filter((x) => x !== g) : [...p, g]))
   const addGroup = () => { const c = extraGroup.trim(); if (c) { setGroups((p) => (p.includes(c) ? p : [...p, c])); setExtraGroup("") } }
-  const toggleEvent = (k: string) => setEvents((p) => { const n = p.includes(k) ? p.filter((x) => x !== k) : [...p, k]; return n.length === EVENTS.length ? [] : n })
 
-  const [busy, save] = useFormSave(onClose, commit => {
+  const formSave = useFormSave(onClose, commit => {
     if (!name.text) return "请填写通知通道名称"
     if (!target.trim()) return `请填写 ${spec.targetLbl}`
     if (spec.secretReq && !secret.trim() && (!editing || !initial.secret_set)) return `请填写 ${spec.secretLbl || "密钥"}`
@@ -61,9 +75,16 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
   })
 
   const secretPh = editing && initial.secret_set && !dropSecret ? "••••••••" : spec.secretPh
+  const secretControl = {
+    placeholder: secretPh, value: secret,
+    onChange({ target }: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
+      setSecret(target.value)
+      if (target.value) setDropSecret(false)
+    },
+  }
   return (
     <DialogFormShell title={editing ? "编辑通知通道" : "添加命名通知通道"} description="支持按节点分组与告警类别精准分流，例如将「亚太主力」的硬件/离线告警推至运维飞书群，账单提醒推至个人 Bark。"
-      maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={save} saving={busy} submitLabel="保存通道">
+      width="2xl" scroll manual onClose={onClose} save={formSave} savingLabel="保存中…" submitLabel="保存通道">
       <Columns>
         <TextField {...name.input}
           hint="便于识别用途，例如：运维主力飞书群"
@@ -83,15 +104,14 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
         <Field label={spec.secretLbl || "密钥"} hint={editing && initial.secret_set ? (dropSecret ? "保存后将清除已存密钥" : "已设置，留空保持不变") : spec.secretHint}
           action={editing && initial.secret_set && !spec.secretReq ? <button type="button" onClick={() => setDropSecret((v) => !v)} className="text-xs text-muted-foreground hover:text-foreground hover:underline">{dropSecret ? "取消清除" : "清除已存密钥"}</button> : undefined}>
           {spec.secretKind === "multiline"
-            ? <textarea rows={2} className={TEXTAREA} placeholder={secretPh} value={secret} onChange={(e) => { setSecret(e.target.value); if (e.target.value) setDropSecret(false) }} />
-            : <Input type="password" autoComplete="off" placeholder={secretPh} value={secret} onChange={(e) => { setSecret(e.target.value); if (e.target.value) setDropSecret(false) }} />}
+            ? <textarea rows={2} className={TEXTAREA} {...secretControl} />
+            : <Input type="password" autoComplete="off" {...secretControl} />}
         </Field>
       )}
       <Field label="绑定节点分组" hint={groups.length === 0 ? "当前匹配：全站所有节点（含未分组节点）" : `仅接收以下 ${groups.length} 个分组的节点告警`}>
         <Stack space={2} className="rounded-xl border bg-muted/20 p-3">
           <Flow wrap align="stretch" gap={1.5}>
-            <button type="button" onClick={() => setGroups([])} className={pillCls(groups.length === 0)}>全站所有节点</button>
-            {groupPool.map((g) => <button key={g} type="button" onClick={() => toggleGroup(g)} className={pillCls(groups.includes(g))}>{g}</button>)}
+            {filterPills("全站所有节点", groupPool.map(group => [group, group]), groups, setGroups)}
           </Flow>
           <Flow className="pt-1">
             <Input maxLength={13} value={extraGroup} onChange={(e) => setExtraGroup(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addGroup() } }} placeholder="输入新分组名按回车预绑定…" className="h-7 bg-background text-xs" />
@@ -101,8 +121,7 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
       </Field>
       <Field label="订阅事件类别" hint={events.length === 0 ? `当前订阅：全部 ${EVENTS.length} 类告警、简报与安全事件` : `仅推送已选的 ${events.length} 类事件`}>
         <Flow wrap align="stretch" gap={1.5} className="rounded-xl border bg-muted/20 p-3">
-          <button type="button" onClick={() => setEvents([])} className={pillCls(events.length === 0)}>全部事件</button>
-          {EVENTS.map(([k, lbl]) => <button key={k} type="button" onClick={() => toggleEvent(k)} className={pillCls(events.includes(k))}>{lbl}</button>)}
+          {filterPills("全部事件", EVENTS, events, setEvents, true)}
         </Flow>
       </Field>
       <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" checked={enabled} onChange={setEnabled} />
@@ -115,7 +134,7 @@ const readChannels = listReader<NotifyChannel>("/notify-channels", "channels")
 export function MultiChannelMatrix() {
   const { nodes } = useStaticNodes(), knownGroups = groupsOf(nodes)
   const { rows: channels, refresh, replace: setChannels } = useCollection(readChannels)
-  const [draft, setDraft] = useState<Partial<NotifyChannel> | null>(null)
+  const [draft, setDraft] = useRowEditor<NotifyChannel>(refresh)
   const [toDelete, setToDelete] = useState<NotifyChannel | null>(null)
   const [testingId, runTest] = usePendingAction<number | null>(null)
   const [busyId, mutateChannel] = usePendingAction<number | null>(null)
@@ -180,7 +199,7 @@ export function MultiChannelMatrix() {
           })}
         </Columns>
       ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null}
-      {draft && <ChannelEditorDialog initial={draft} knownGroups={knownGroups} onClose={() => setDraft(null)} onSaved={refresh} />}
+      {draft && <ChannelEditorDialog {...draft} knownGroups={knownGroups} />}
       {toDelete && <ConfirmDialog title={`删除通知通道「${toDelete.name}」？`} description="删除后该通道将不再接收任何告警通知。" confirmLabel="确认删除" busy={busyId === toDelete.id} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
     </Card>
   )

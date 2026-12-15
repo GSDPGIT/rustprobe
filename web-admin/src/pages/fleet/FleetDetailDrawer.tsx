@@ -8,7 +8,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 import { Segments } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText } from "@/components/ScopePickers"
-import { TrendChart } from "@/components/TrendChart"
+import { chartFrame, TrendChart } from "@/components/TrendChart"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/controlClient"
 import { savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { bytes, rate, uptime } from "@/lib/displayUnits"
@@ -42,7 +42,7 @@ function assemblePingPlot(tracks: PingSeries[]) {
 const MetricTile = ({ icon: Icon, label, compact, reading, children }: React.PropsWithChildren<{
   icon: typeof Cpu; label: string; compact?: boolean; reading: React.ReactNode
 }>) => (
-  <Stack space={compact ? 1.5 : 2} className="rounded-xl border bg-muted/20 p-3.5">
+  <Stack space={compact ? 1.5 : 2} className={chartFrame}>
     <Flow split gap={0} className="text-xs">
       <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Icon className="size-3.5" /> {label}</span>
       {reading}
@@ -198,7 +198,7 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
         <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
         {pingPlot && <TrendChart title="探测延迟曲线" timestamps={pingPlot.ts} hours={span.hours} formatValue={(v) => `${Math.round(v)} ms`} series={pingPlot.series} />}
         {matTasks.length > 0 && (
-          <div className="rounded-xl border bg-muted/20 p-3.5">
+          <div className={chartFrame}>
             <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
             <Columns gap={2}>
               {matTasks.map(({ cell: c, ...t }) => {

@@ -57,7 +57,7 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
   const health = useMemo(() => summarizeLatencyHealth(nodes, matrix), [nodes, matrix])
   const drag = useDragOrder(tasks ?? [], "ping-tasks", reload)
 
-  const [removing, setRemoving, delBusy, doDelete] = useConfirmDelete<PingTask>(
+  const [removing, setRemoving, deletion] = useConfirmDelete<PingTask>(
     (id) => api(`/ping-tasks/${id}`, { method: "DELETE" }),
     () => "监控已删除",
     () => void reload(),
@@ -161,7 +161,7 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
           {isAdmin && <DomainWatchesFold isAdmin />}
           <PushChecksFold site={site} nodes={nodes} isAdmin={isAdmin} />
           {isAdmin && editing && <PingForm task={editing} nodes={nodes} onClose={() => setEditing(null)} onSaved={() => void reload()} />}
-          {isAdmin && removing && <ConfirmDialog title={`删除监控「${removing.name}」？`} description="该监控及其历史延迟与证书记录一并删除，不可恢复。" confirmLabel="删除监控" busy={delBusy} onClose={() => setRemoving(null)} onConfirm={doDelete} />}
+          {isAdmin && removing && <ConfirmDialog title={`删除监控「${removing.name}」？`} description="该监控及其历史延迟与证书记录一并删除，不可恢复。" confirmLabel="删除监控" {...deletion} />}
         </>
       ) : null}
     </Stack>

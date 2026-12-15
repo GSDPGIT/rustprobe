@@ -8,5 +8,19 @@ const { config, flags } = dashboard(import.meta.dirname, true)
 export default defineConfig({
   ...config,
   plugins: [react(), tailwindcss(), flags],
-  build: { chunkSizeWarningLimit: 900 },
+  build: {
+    chunkSizeWarningLimit: 900,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          // Keep tiny shared glyphs from fragmenting every deferred panel.
+          groups: [
+            { name: "console", tags: ["$initial"], priority: 2 },
+            { name: "editor-ui", test: /\/(FieldKit|PagePrimitives)\.tsx$/, priority: 1 },
+            { name: "panel-icons", test: /\/lucide-react\/dist\/esm\/icons\//, minShareCount: 2 },
+          ],
+        },
+      },
+    },
+  },
 })

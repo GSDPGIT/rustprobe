@@ -70,7 +70,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
       onChanged()
     })
   }
-  const [toRemove, setToRemove, deleteBusy, removeKey] = useConfirmDelete<PasskeyItem>(
+  const [toRemove, setToRemove, deletion] = useConfirmDelete<PasskeyItem>(
     (id) => api(`/auth/passkeys/${id}`, { method: "DELETE" }),
     (key) => `已移除通行密钥「${key.name}」`,
     () => { refresh(); onChanged() },
@@ -108,7 +108,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
           <Button type="submit" size="sm" className="h-9" disabled={registering}><Plus className="size-4" />{registering ? "等待系统验证…" : "添加此设备的 Passkey"}</Button>
         </form>
       ) : <p className="text-xs text-muted-foreground">当前环境不支持 WebAuthn，请通过 HTTPS 域名或 localhost 访问后台以绑定 Passkey。</p>}
-      {toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" busy={deleteBusy} onClose={() => setToRemove(null)} onConfirm={removeKey} />}
+      {toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" {...deletion} />}
     </SettingsPanel>
   )
 }
