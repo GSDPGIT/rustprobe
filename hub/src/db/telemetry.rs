@@ -155,7 +155,7 @@ metric_layout! {
     16 cpu_steal => "AVG(cpu_steal)", "SUM(cpu_steal*w)/SUM(w)";
 }
 
-fn history_nodes(conn: &Connection) -> Result<Vec<i64>> {
+pub(super) fn history_nodes(conn: &Connection) -> Result<Vec<i64>> {
     read_rows(conn, "SELECT id FROM node", [], |record| record.get(0))
 }
 
@@ -177,6 +177,8 @@ fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut samples = Vec::new();
+    // Keep the weighted median buffers bounded by the busiest single node.
+    let mut available = Vec::new();
     let mut written = 0;
     for node in history_nodes(conn)? {
         samples.clear();
@@ -192,10 +194,12 @@ fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
         let mut groups = BTreeMap::<i64, ProbeTally>::new();
         while let Some(record) = readings.next()? {
             let latency = ProbeSample::from_latency(record.get(1)?);
-            groups.entry(record.get(0)?).or_default().add(latency);
+            let tally = groups.entry(record.get(0)?).or_insert_with(|| available.pop().unwrap_or_default());
+            tally.add(latency);
         }
         for (task, mut group) in groups {
             let point = group.finish();
+            available.push(group);
             written += save_probe.execute(params![
                 node, task, hour, point.answered, point.lost, point.median, point.lo, point.hi
             ])?;
@@ -298,17 +302,14 @@ impl ChartStream {
 fn merge_intervals(mut pairs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     pairs.retain(|&(s, e)| e > s);
     pairs.sort_unstable_by_key(|&(s, _)| s);
-    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(pairs.len());
-    for (s, e) in pairs {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
+    pairs.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-        merged.push((s, e));
-    }
-    merged
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+    pairs
 }
 
 fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
@@ -326,26 +327,22 @@ impl Db {
                 return read_rows(conn, HOURLY_CHART, args, map_chart_row);
             }
 
-            let chunked: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM metric_chunk WHERE node_id = ?1 AND hour_ts >= ?2)",
-                [node_id, span.since.saturating_sub(3599)],
-                |row| row.get(0),
-            )?;
-            if chunked {
-                Self::metrics_combined_chunks(conn, node_id, span)
-            } else {
-                read_rows(conn, MINUTE_CHART, [node_id, span.since, span.step], map_chart_row)
-            }
+            Self::minute_series(conn, node_id, span)
         })
     }
 
-    fn metrics_combined_chunks(conn: &Connection, node_id: i64, span: Span) -> Result<Vec<Value>> {
+    fn minute_series(conn: &Connection, node_id: i64, span: Span) -> Result<Vec<Value>> {
         let mut blocks = conn.prepare_cached(
             "SELECT hour_ts, samples, data FROM metric_chunk
              WHERE node_id = ?1 AND hour_ts >= ?2 ORDER BY hour_ts",
         )?;
+        let mut archives = blocks.query([node_id, span.since.saturating_sub(3599)])?;
+        // The first seek also selects the SQL-only path; no separate EXISTS scan.
+        let mut block = archives.next()?;
+        if block.is_none() {
+            return read_rows(conn, MINUTE_CHART, [node_id, span.since, span.step], map_chart_row);
+        }
         let mut raw = conn.prepare_cached(LIVE_SAMPLES)?;
-        let mut archives = blocks.query(params![node_id, span.since.saturating_sub(3599)])?;
         let mut corrections = raw.query_map(params![node_id, span.since], decode_metric_sample_row)?;
         let mut live = corrections.next().transpose()?;
         let mut chart = ChartStream { step: span.step.max(1), active: None, points: Vec::new() };
@@ -354,7 +351,6 @@ impl Db {
         // block wins within that overlap, and raw samples always take priority.
         let mut pending = Vec::<MetricSample>::new();
         loop {
-            let block = archives.next()?;
             let boundary = block.map(|r| r.get::<_, i64>(0)).transpose()?;
             let sealed = pending.partition_point(|point| boundary.is_none_or(|end| point.ts < end));
             for archived in pending.drain(..sealed) {
@@ -368,22 +364,23 @@ impl Db {
                 }
             }
             let (Some(row), Some(hour)) = (block, boundary) else { break };
-            let blob: Vec<u8> = row.get(2)?;
-            match verify_metric_chunk(hour, row.get(1)?, &blob) {
+            let blob = row.get_ref(2)?.as_blob()?;
+            match verify_metric_chunk(hour, row.get(1)?, blob) {
                 Ok(mut samples) => {
                     if hour < span.since {
                         samples.retain(|s| s.ts >= span.since);
                     }
-                    if pending.is_empty() {
-                        pending = samples;
-                    } else {
-                        let overlap: BTreeMap<_, _> = pending.drain(..).chain(samples)
-                            .map(|s| (s.ts, s)).collect();
-                        pending.extend(overlap.into_values());
+                    if !pending.is_empty() {
+                        // Newer block first: stable sorting preserves its priority on ties.
+                        samples.append(&mut pending);
+                        samples.sort_by_key(|s| s.ts);
+                        samples.dedup_by_key(|s| s.ts);
                     }
+                    pending = samples;
                 }
                 Err(_) => warn!("skipping corrupt metric chunk: node={node_id} hour={hour}"),
             }
+            block = archives.next()?;
         }
         if let Some(last) = live {
             chart.accept(&last);
@@ -399,10 +396,7 @@ impl Db {
     fn commit_watermark(&self, tx: rusqlite::Transaction<'_>, timestamp: i64) -> Result<()> {
         let value = timestamp.to_string();
         put_setting(&tx, ROLLED, &value)?;
-        tx.commit()?;
-        let mut cache = self.settings_mut();
-        cache.insert(ROLLED.to_owned(), value);
-        Ok(())
+        self.publish(tx, [(ROLLED.to_owned(), value)])
     }
 
     fn rollup_limit(&self, now: i64) -> Result<Option<i64>> {
@@ -442,13 +436,9 @@ impl Db {
     }
 
     // Take the id snapshot once. Do not pin the writer across nodes or yields.
-    fn maintain_history(&self, mut process: impl FnMut(i64) -> Result<usize>) -> Result<usize> {
+    fn maintain_history(&self, process: impl FnMut(i64) -> Result<usize>) -> Result<usize> {
         let ids = history_nodes(&self.conn())?;
-        let mut total = 0;
-        for id in ids.into_iter().take_while(|_| !halted()) {
-            total += process(id)?;
-        }
-        Ok(total)
+        ids.into_iter().take_while(|_| !halted()).map(process).sum()
     }
 
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
@@ -504,10 +494,13 @@ impl Db {
 
     fn compact_hour(tx: &Connection, node: i64, hour: i64) -> Result<Option<usize>> {
         let key = [node, hour];
-        let chunk = read_optional(tx, "SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2",
-            key, |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))?;
-        let Some((count, data)) = chunk else { return Ok(None) };
-        let Ok(samples) = verify_metric_chunk(hour, count, &data) else {
+        let decoded = {
+            let mut chunks = tx.prepare_cached("SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2")?;
+            let mut rows = chunks.query(key)?;
+            let Some(row) = rows.next()? else { return Ok(None) };
+            verify_metric_chunk(hour, row.get(0)?, row.get_ref(1)?.as_blob()?)
+        };
+        let Ok(samples) = decoded else {
             warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}");
             return Ok(None);
         };
@@ -763,6 +756,8 @@ mod tests {
 
     #[test]
     fn hub_restart_window_exempts_brief_upgrade_downtime_from_sla() {
+        let windows = vec![(5, 9), (0, 2), (2, 5), (2, 3), (9, 9), (12, 11), (11, 12)];
+        assert_eq!(merge_intervals(windows), [(0, 9), (11, 12)]);
         for (hour, minute, expected_today) in [(6, 0, 100), (0, 2, 255)] {
             let now = "2026-12-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
                 + chrono::Duration::minutes(hour * 60 + minute);

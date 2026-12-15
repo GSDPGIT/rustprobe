@@ -74,37 +74,38 @@ macro_rules! counter_columns {
 }
 
 #[derive(PartialEq)]
-struct Schedule(u32, u32, String);
+struct Schedule {
+    day: u32,
+    clock: u32,
+    zone: String,
+}
 
 impl Schedule {
     fn load(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
-        Ok(Self(row.get(start)?, row.get(start + 1)?, row.get(start + 2)?))
+        Ok(Self { day: row.get(start)?, clock: row.get(start + 1)?, zone: row.get(start + 2)? })
     }
 
     fn period(&self, now: DateTime<Utc>, hub: &Zone) -> String {
-        let date = billing_date(now, self.1, &Zone::billing(&self.2, hub));
-        period_start(date, self.0).to_string()
+        let date = billing_date(now, self.clock, &Zone::billing(&self.zone, hub));
+        period_start(date, self.day).to_string()
     }
 }
 
 impl Traffic {
-    // Never read an expired pair. Accounting reads keep both for rollover.
-    fn read(row: &Row<'_>, base: usize, active: Option<(&str, &str)>) -> rusqlite::Result<Self> {
+    // The list projection supplies a day-match flag after the counters.
+    // Accounting reads keep both pairs for rollover, without that extra column.
+    fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
         let pair = |index: usize| -> rusqlite::Result<(i64, i64)> {
             Ok((row.get(index)?, row.get(index + 1)?))
         };
         let mut counters = Self { month_start: row.get(base + 4)?, ..Self::default() };
         (counters.total_rx, counters.total_tx) = pair(base)?;
-        if let Some((period, _)) = active.filter(|&(p, _)| p != counters.month_start) {
+        if let Some(period) = active.filter(|&p| p != counters.month_start) {
             period.clone_into(&mut counters.month_start);
         } else {
             (counters.month_rx, counters.month_tx) = pair(base + 2)?;
         }
-        let current = match active {
-            Some((_, today)) => row.get::<_, String>(base + 7)? == today,
-            None => true,
-        };
-        if current {
+        if active.is_none() || row.get::<_, bool>(base + 7)? {
             (counters.day_rx, counters.day_tx) = pair(base + 5)?;
         }
         Ok(counters)
@@ -129,10 +130,8 @@ struct TrafficRowState {
     baseline: (i64, i64),
     counters: Traffic,
     day_start: String,
-    reset_day: u32,
+    schedule: Schedule,
     last_seen: i64,
-    reset_time: u32,
-    billing_tz: String,
     hub_tz: Option<String>,
 }
 
@@ -161,7 +160,7 @@ impl TrafficRowState {
 fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
     let mut statement = conn.prepare_cached(concat!(
         "SELECT t.boot_id, t.last_rx, t.last_tx, ", counter_columns!(),
-        ", t.day_start, n.traffic_reset_day, n.last_seen, n.traffic_reset_time, n.billing_timezone,
+        ", t.day_start, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone, n.last_seen,
          (SELECT value FROM setting WHERE key = 'timezone')
          FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1"
     ))?;
@@ -171,10 +170,8 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
             baseline: (row.get(1)?, row.get(2)?),
             counters: Traffic::read(row, 3, None)?,
             day_start: row.get(10)?,
-            reset_day: row.get(11)?,
-            last_seen: row.get(12)?,
-            reset_time: row.get(13)?,
-            billing_tz: row.get(14)?,
+            schedule: Schedule::load(row, 11)?,
+            last_seen: row.get(14)?,
             hub_tz: row.get(15)?,
         })
     };
@@ -532,10 +529,7 @@ impl Db {
             refuse!("排序里有重复的条目");
         }
         self.write(TransactionBehavior::Deferred, |tx| {
-            let total: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-            if total as usize != ids.len() {
-                refuse!("列表已在别处改动，刷新后再排序");
-            }
+            Self::check_order(ids, super::table_size(tx, table)? as usize)?;
             Self::store_order(tx, table, ids)
         })
     }
@@ -546,6 +540,10 @@ impl Db {
              WHERE {table}.id = chosen.value"
         );
         let count = tx.prepare_cached(&sql)?.execute([serde_json::to_string(ids)?])?;
+        Self::check_order(ids, count)
+    }
+
+    fn check_order(ids: &[i64], count: usize) -> Result<()> {
         if count != ids.len() {
             refuse!("列表已在别处改动，刷新后再排序");
         }
@@ -629,7 +627,7 @@ impl Db {
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
         const LIST: &str = concat!(
             "SELECT t.node_id, ", counter_columns!(),
-            ", t.day_start, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
+            ", t.day_start = ?1, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
              FROM traffic t JOIN node n ON n.id = t.node_id"
         );
         self.with_calendar(|conn, hub, now| {
@@ -637,14 +635,13 @@ impl Db {
             let mut last = None;
             let mut period = String::new();
             let mut query = conn.prepare_cached(LIST).ok()?;
-            let rows = query.query_map([], |row| {
+            let rows = query.query_map([today], |row| {
                 let schedule = Schedule::load(row, 9)?;
                 if last.as_ref() != Some(&schedule) {
                     period = schedule.period(now, hub);
                     last = Some(schedule);
                 }
-                let active = Some((period.as_str(), today.as_str()));
-                Ok((row.get(0)?, Traffic::read(row, 1, active)?))
+                Ok((row.get(0)?, Traffic::read(row, 1, Some(&period))?))
             }).ok()?;
             Some(rows.flatten().collect())
         }).unwrap_or_default()
@@ -662,7 +659,8 @@ impl Db {
         let conn = self.batched()?;
         let st = load_or_heal_traffic_state(&conn, node_id)?;
         let hub = Zone::hub(st.hub_tz.as_deref());
-        let billing_zone = Zone::billing(&st.billing_tz, &hub);
+        let schedule = &st.schedule;
+        let billing_zone = Zone::billing(&schedule.zone, &hub);
 
         let delta = st.delta(node_id, &sample, booted);
         let mut totals = st.counters;
@@ -673,11 +671,11 @@ impl Db {
             Ok(date) if date <= today => date.max(sample),
             _ => sample,
         };
-        let bill_on = |instant| billing_date(instant, st.reset_time, &billing_zone);
+        let bill_on = |instant| billing_date(instant, schedule.clock, &billing_zone);
         let sample_day = bill_on(at_utc);
         let billed = clamp(&totals.month_start, sample_day, bill_on(now));
         let day = clamp(&st.day_start, hub.date(at_utc), hub.date(now)).to_string();
-        totals.book(delta, period_start(billed, st.reset_day).to_string(), st.day_start == day);
+        totals.book(delta, period_start(billed, schedule.day).to_string(), st.day_start == day);
 
         let sql = "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4,
                    total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
@@ -686,7 +684,7 @@ impl Db {
             node_id, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
             totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
-        totals.next_reset = next_reset(sample_day, st.reset_day, st.reset_time, &billing_zone);
+        totals.next_reset = next_reset(sample_day, schedule.day, schedule.clock, &billing_zone);
         Ok(totals)
     }
 

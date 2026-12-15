@@ -139,15 +139,17 @@ fn constraint(message: &'static str) -> impl FnOnce(rusqlite::Error) -> anyhow::
     }
 }
 
+fn table_size(conn: &Connection, table: &str) -> Result<i64> {
+    scalar(conn, &format!("SELECT COUNT(*) FROM {table}"), [])
+}
+
 fn check_capacity(
     tx: &Transaction<'_>,
     table: &'static str,
     limit: i64,
     message: impl FnOnce(i64) -> String,
 ) -> Result<()> {
-    let sql = format!("SELECT COUNT(*) FROM {table}");
-    let count: i64 = tx.prepare_cached(&sql)?.query_row([], |row| row.get(0))?;
-    if count >= limit {
+    if table_size(tx, table)? >= limit {
         refuse!("{}", message(limit));
     }
     Ok(())
@@ -296,19 +298,46 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
     Ok(CachedState { settings, has_passkeys })
 }
 
-/// Handle to the SQLite writer connection while an agent-report batch transaction is active.
+// A failed explicit COMMIT and a statement-triggered rollback both invalidate
+// pending readings. Only the holder of the journal reference can report it.
+struct ReportJournal {
+    lost: AtomicBool,
+    generation: AtomicU64,
+    errors: Recurring,
+}
+
+impl ReportJournal {
+    fn invalidate(&self) {
+        self.lost.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn commit(&self, writer: &Connection) -> Result<()> {
+        writer.execute_batch("COMMIT").inspect_err(|err| {
+            self.errors.failed(err.sqlite_error_code(), err);
+            let _ = writer.execute_batch("ROLLBACK");
+            self.invalidate();
+        })?;
+        self.errors.succeeded();
+        Ok(())
+    }
+
+    fn settle(&self, writer: &Connection) {
+        if !writer.is_autocommit() {
+            let _ = self.commit(writer);
+        }
+    }
+}
+
 pub(crate) struct Batch<'a> {
     conn: MutexGuard<'a, Connection>,
-    db: &'a Db,
-    finalized: bool,
+    pending: Option<&'a ReportJournal>,
 }
 
 impl Batch<'_> {
-    // A notification must not escape an uncommitted batch. The explicit
-    // commit path handles its own rollback accounting, exactly once.
+    // Consume the rollback guard before trying to publish an alert.
     fn commit(mut self) -> Result<()> {
-        self.finalized = true;
-        self.db.try_commit(&self.conn)
+        self.pending.take().expect("active report batch").commit(&self.conn)
     }
 }
 
@@ -321,8 +350,8 @@ impl std::ops::Deref for Batch<'_> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if !self.finalized && self.conn.is_autocommit() {
-            self.db.note_rollback();
+        if let Some(journal) = self.pending.filter(|_| self.conn.is_autocommit()) {
+            journal.invalidate();
         }
     }
 }
@@ -342,9 +371,7 @@ pub struct Db {
     keyring: Keyring,
     settings: RwLock<HashMap<String, String>>,
     has_passkeys: AtomicBool,
-    lost: AtomicBool,
-    rollback_gen: AtomicU64,
-    failing: Recurring,
+    reports: ReportJournal,
 }
 
 impl Drop for Db { fn drop(&mut self) { self.commit_batch(); } }
@@ -448,7 +475,7 @@ impl Db {
             Ok(keyring)
         })?;
 
-        let is_fresh = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get::<_, i64>(0))? == 0;
+        let is_fresh = scalar(&conn, "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table')", [])?;
         schema::initialize(&conn)?;
         restrict_db_files(path);
         schema::migrate(&conn, if is_fresh { schema::SCHEMA_VERSION } else { version }, &keyring)?;
@@ -465,24 +492,35 @@ impl Db {
             keyring,
             settings: settings.into(),
             has_passkeys: has_passkeys.into(),
-            lost: AtomicBool::default(),
-            rollback_gen: AtomicU64::default(),
-            failing: Recurring::new("committing the reports' writes"),
+            reports: ReportJournal {
+                lost: AtomicBool::default(),
+                generation: AtomicU64::default(),
+                errors: Recurring::new("committing the reports' writes"),
+            },
         })
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         let guard = lock(&self.conn);
-        self.settle(&guard);
+        self.reports.settle(&guard);
         guard
     }
 
-    /// Publish the high-water mark under the writer lock, and only after
-    /// SQLite has accepted the same transaction that allocated the ID.
-    fn commit_issued(&self, tx: rusqlite::Transaction<'_>, table: &str, id: i64) -> Result<i64> {
+    // Writer still held: never publish rolled-back settings or allow an
+    // older transaction to overwrite a later cache entry.
+    fn publish(
+        &self,
+        tx: Transaction<'_>,
+        values: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<()> {
         tx.commit()?;
-        self.settings_mut().insert(format!("{table}_id_issued"), id.to_string());
-        Ok(id)
+        self.settings_mut().extend(values);
+        Ok(())
+    }
+
+    fn commit_issued(&self, tx: Transaction<'_>, table: &str, id: i64) -> Result<i64> {
+        let issued = (format!("{table}_id_issued"), id.to_string());
+        self.publish(tx, [issued]).map(|()| id)
     }
 
     fn create_record(
@@ -557,41 +595,19 @@ impl Db {
         if guard.is_autocommit() {
             guard.execute_batch("BEGIN IMMEDIATE")?;
         }
-        Ok(Batch { conn: guard, db: self, finalized: false })
+        Ok(Batch { conn: guard, pending: Some(&self.reports) })
     }
 
     pub fn commit_batch(&self) {
-        self.settle(&lock(&self.conn));
-    }
-
-    pub(crate) fn settle(&self, conn: &Connection) {
-        if !conn.is_autocommit() {
-            let _ = self.try_commit(conn);
-        }
-    }
-
-    fn note_rollback(&self) {
-        self.lost.store(true, Ordering::SeqCst);
-        self.rollback_gen.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn try_commit(&self, conn: &Connection) -> Result<()> {
-        if let Err(error) = conn.execute_batch("COMMIT") {
-            self.failing.failed(error.sqlite_error_code(), &error);
-            let _ = conn.execute_batch("ROLLBACK");
-            self.note_rollback();
-            return Err(error.into());
-        }
-        self.failing.succeeded();
-        Ok(())
+        drop(self.conn());
     }
 
     pub fn batch_lost(&self) -> bool {
-        self.lost.swap(false, Ordering::SeqCst)
+        self.reports.lost.swap(false, Ordering::SeqCst)
     }
 
     pub fn rollback_gen(&self) -> u64 {
-        self.rollback_gen.load(Ordering::SeqCst)
+        self.reports.generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -607,7 +623,7 @@ impl Db {
 
     fn flush_if_idle(&self) {
         if let Ok(writer) = self.conn.try_lock() {
-            self.settle(&writer);
+            self.reports.settle(&writer);
         }
     }
 
@@ -619,7 +635,7 @@ impl Db {
         let first = lock(head);
         let _parked: Vec<_> = rest.iter().map(lock).collect();
         if let Ok(writer) = self.conn.try_lock() {
-            self.settle(&writer);
+            self.reports.settle(&writer);
             let _ = writer.busy_timeout(Duration::ZERO);
             truncate_wal(&writer);
             let _ = writer.busy_timeout(BUSY_LIMIT);
@@ -691,9 +707,7 @@ impl Db {
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut updates = Vec::new();
         let value = save(&tx, &mut updates)?;
-        tx.commit()?;
-        self.settings_mut().extend(updates);
-        Ok(value)
+        self.publish(tx, updates).map(|()| value)
     }
 
     pub(crate) fn apply_settings(
@@ -750,18 +764,12 @@ impl Db {
         status: &str,
         receipt: Option<&str>,
     ) -> Result<()> {
-        self.publish_settings(|tx, updates| {
-            let ts_text = finished_at.to_string();
-            let mut pairs = vec![("backup_last_at", ts_text.as_str()), ("backup_last_status", status)];
-            if let Some(tag) = receipt {
-                pairs.extend([("backup_last_success_at", ts_text.as_str()), ("backup_last_receipt", tag)]);
-            }
-            for (k, v) in pairs {
-                schema::put_setting(tx, k, v)?;
-                updates.push((k.to_owned(), v.to_owned()));
-            }
-            Ok(())
-        })
+        let time = finished_at.to_string();
+        let changes = [
+            ("backup_last_at", time.as_str()), ("backup_last_status", status),
+            ("backup_last_success_at", time.as_str()), ("backup_last_receipt", receipt.unwrap_or_default()),
+        ];
+        self.apply_settings(if receipt.is_some() { &changes } else { &changes[..2] }, None)
     }
 
     fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {

@@ -7,10 +7,17 @@ use serde_json::Map;
 
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
-use super::telemetry::rolled_watermark;
+use super::telemetry::{history_nodes, rolled_watermark};
 use super::{let_waiters_in, DETAIL_DAYS, PING_HOURS, PING_ROWS};
 
-pub(super) struct ProbeSample { pub answered: i64, pub lost: i64, pub median: Option<i64>, pub lo: Option<i64>, pub hi: Option<i64> }
+#[derive(Default)]
+pub(super) struct ProbeSample {
+    pub answered: i64,
+    pub lost: i64,
+    pub median: Option<i64>,
+    pub lo: Option<i64>,
+    pub hi: Option<i64>,
+}
 
 impl ProbeSample {
     pub(super) fn from_latency(latency: i64) -> Self {
@@ -22,33 +29,31 @@ impl ProbeSample {
 #[derive(Default)]
 pub(super) struct ProbeTally {
     weighted: Vec<(i64, i64)>,
-    answered: i64,
-    lost: i64,
-    low: Option<i64>,
-    high: Option<i64>,
+    summary: ProbeSample,
 }
 
 impl ProbeTally {
     pub(super) fn add(&mut self, sample: ProbeSample) {
+        let total = &mut self.summary;
         if let Some(value) = sample.median {
             self.weighted.push((value, sample.answered));
-            self.answered += sample.answered;
+            total.answered += sample.answered;
         }
-        self.lost += sample.lost;
-        self.low = self.low.into_iter().chain(sample.lo).min();
-        self.high = self.high.max(sample.hi);
+        total.lost += sample.lost;
+        total.lo = total.lo.into_iter().chain(sample.lo).min();
+        total.hi = total.hi.max(sample.hi);
     }
 
     // Locate both middle ranks in a single pass without expanding hourly weights.
-    fn midpoint(&mut self) -> Option<i64> {
+    fn midpoint(&mut self, answered: i64) -> Option<i64> {
         self.weighted.sort_unstable();
         let mut lower = None;
         let mut through = 0;
         for &(value, weight) in &self.weighted {
             through += weight;
-            if through >= (self.answered + 1) / 2 {
+            if through >= (answered + 1) / 2 {
                 let left = *lower.get_or_insert(value);
-                if through > self.answered / 2 {
+                if through > answered / 2 {
                     return Some(((i128::from(left) + i128::from(value)) / 2) as i64);
                 }
             }
@@ -57,15 +62,10 @@ impl ProbeTally {
     }
 
     pub(super) fn finish(&mut self) -> ProbeSample {
-        let result = ProbeSample {
-            median: self.midpoint(),
-            answered: std::mem::take(&mut self.answered),
-            lost: std::mem::take(&mut self.lost),
-            lo: self.low.take(),
-            hi: self.high.take(),
-        };
+        let mut sample = std::mem::take(&mut self.summary);
+        sample.median = self.midpoint(sample.answered);
         self.weighted.clear();
-        result
+        sample
     }
 }
 
@@ -329,39 +329,36 @@ impl Db {
             }
         };
         Assignment::Task(id).reconcile(tx, base, &task.nodes)?;
-        Self::check_node_probe_cap(tx, None)?;
+        let global = "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
+                      GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1";
+        let limit = Self::MAX_PROBES_PER_NODE;
+        Self::ensure_room(read_optional(tx, global, [limit], |r| r.get(0))?)?;
         let auto_count: i64 = scalar(tx, "SELECT COUNT(*) FROM ping_task WHERE auto_join", [])?;
-        let cap = Self::MAX_PROBES_PER_NODE;
-        if auto_count > cap {
-            refuse!("新节点会自动加入 {auto_count} 个探测任务，agent 最多只跑 {cap} 个");
+        if auto_count > limit {
+            refuse!("新节点会自动加入 {auto_count} 个探测任务，agent 最多只跑 {limit} 个");
         }
         Ok(id)
     }
 
-    fn check_node_probe_cap(tx: &Transaction<'_>, only_node: Option<i64>) -> Result<()> {
-        let overloaded: Option<String> = match only_node {
-            Some(id) => read_optional(
-                tx,
-                "SELECT name FROM node WHERE id = ?2
-                 AND (SELECT COUNT(*) FROM ping_node WHERE node_id = ?2) > ?1",
-                [Self::MAX_PROBES_PER_NODE, id],
-                |row| row.get(0),
-            )?,
-            None => read_optional(
-                tx,
-                "SELECT n.name FROM ping_node p JOIN node n ON n.id = p.node_id
-                 GROUP BY p.node_id HAVING COUNT(*) > ?1 LIMIT 1",
-                [Self::MAX_PROBES_PER_NODE],
-                |row| row.get(0),
-            )?,
-        };
+    fn ensure_room(overloaded: Option<String>) -> Result<()> {
+        let limit = Self::MAX_PROBES_PER_NODE;
         if let Some(name) = overloaded {
-            refuse!(
-                "节点「{name}」会被分配超过 {} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉",
-                Self::MAX_PROBES_PER_NODE
-            );
+            refuse!("节点「{name}」会被分配超过 {limit} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉");
         }
         Ok(())
+    }
+
+    // Reuse the index seek for the whole batch and stop after the first excess link.
+    fn node_quota(conn: &Connection) -> Result<impl FnMut(i64) -> Result<()> + '_> {
+        let mut over = conn.prepare_cached(
+            "SELECT name FROM node WHERE id = ?1 AND EXISTS (
+                SELECT 1 FROM ping_node WHERE node_id = ?1 LIMIT 1 OFFSET ?2
+             )",
+        )?;
+        Ok(move |id| {
+            let name = over.query_row([id, Self::MAX_PROBES_PER_NODE], |r| r.get(0)).optional()?;
+            Self::ensure_room(name)
+        })
     }
 
     pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
@@ -370,7 +367,7 @@ impl Db {
                 return Ok(false);
             }
             Assignment::Node(node).reconcile(tx, base, tasks)?;
-            Self::check_node_probe_cap(tx, Some(node))?;
+            Self::node_quota(tx)?(node)?;
             Ok(true)
         })
     }
@@ -396,10 +393,11 @@ impl Db {
             let mut link = tx.prepare_cached(
                 "INSERT OR IGNORE INTO ping_node (task_id, node_id) SELECT value, ?2 FROM json_each(?1)"
             )?;
+            let mut verify = Self::node_quota(tx)?;
             let mut affected = 0;
             for &node in node_ids {
                 affected += link.execute((&tasks, node))?;
-                Self::check_node_probe_cap(tx, Some(node))?;
+                verify(node)?;
             }
             Ok(affected)
         })
@@ -409,7 +407,7 @@ impl Db {
         let mut remaining = {
             let writer = self.conn();
             apply_sql(&writer, "DELETE FROM ping_task WHERE id = ?1", [id])?;
-            read_rows(&writer, "SELECT id FROM node", [], |row| row.get::<_, i64>(0))?.into_iter()
+            history_nodes(&writer)?.into_iter()
         };
         let prune = "DELETE FROM ping_record WHERE node_id = ?1 AND task_id = ?2";
         while let Some(node) = remaining.next() {
@@ -765,6 +763,15 @@ mod tests {
             let single = add_task(2, "http", 60);
             for index in 3..tasks {
                 add_task(index, "tcp", 60);
+            }
+            if tasks == 64 {
+                let other = db.seed_node("other", false, "other-token");
+                let spare = PingTask::fixture(other, "spare", "example.test", "tcp", 60);
+                let extra = db.save_ping_task(&spare).unwrap();
+                assert_eq!(db.batch_bind_ping_tasks(&[src], &[quick], true).unwrap(), 0);
+                assert!(db.batch_bind_ping_tasks(&[other, src], &[extra, slow], true).is_err());
+                assert_eq!(db.ping_tasks_for(other).unwrap().len(), 1);
+                assert_eq!(db.ping_tasks_for(src).unwrap().len(), 64);
             }
             let now = 1_770_000_000;
             assert!(db.probe_diag_summary(now).unwrap().is_empty());
