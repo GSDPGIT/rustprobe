@@ -1,17 +1,26 @@
 //! RustProbe Hub: lightweight single-binary telemetry collector and panel server.
 
 #[derive(Debug)]
-pub struct Shown(pub String);
+struct Shown(String);
 
-impl std::fmt::Display for Shown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
 macro_rules! refuse {
-    ($($arg:tt)*) => {
-        return Err(anyhow::Error::msg($crate::Shown(format!($($arg)*))))
+    ($($message:tt)+) => {
+        anyhow::bail!($crate::Shown(format!($($message)+)))
+    };
+}
+
+// Like ensure!, but with a message that the API may show to the user.
+macro_rules! require {
+    ($valid:expr, $($message:tt)+) => {
+        if !$valid {
+            refuse!($($message)+);
+        }
     };
 }
 
@@ -21,6 +30,7 @@ mod path_probe; mod failure_log; mod relay; mod runtime; mod storage_header; mod
 
 use std::{
     collections::HashMap,
+    fmt,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
@@ -28,21 +38,25 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use axum::http::HeaderMap;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{agent_ws::Agent, db::Db};
 
-pub use relay::{agent_repo, hub_repo, proxied};
+pub(crate) use relay::{agent_repo, hub_repo, proxied};
 #[cfg(test)]
 pub(crate) use runtime::router;
 
-pub type Shared = Arc<App>;
+pub(crate) type Shared = Arc<App>;
 const DEFAULT_LISTEN: &str = "127.0.0.1:28080";
 
 #[derive(Default, Clone)]
-pub struct Releases { pub read_at: i64, pub hub: String, pub agent: String }
+struct Releases {
+    read_at: i64,
+    hub: String,
+    agent: String,
+}
 
 // Live readings and their owners have the same lifetime, but independent
 // locks. Never take the ledger lock while holding the agent registry.
@@ -51,7 +65,7 @@ struct Fleet {
     active: RwLock<HashMap<i64, Agent>>,
     pending: Mutex<HashMap<i64, agent_ws::Reading>>,
     peers: Mutex<HashMap<i64, ddns::ObservedPeer>>,
-    replies: Mutex<HashMap<(i64, u64, String), tokio::sync::oneshot::Sender<agent_ws::OpsReply>>>,
+    replies: Mutex<HashMap<(i64, u64, String), oneshot::Sender<agent_ws::OpsReply>>>,
 }
 
 impl Fleet {
@@ -65,10 +79,10 @@ impl Fleet {
             ids.iter().for_each(|id| { registry.remove(id); });
         }
         let mut ledger = db::lock(&self.pending);
-        for &id in ids {
-            ledger.remove(&id);
-            agent_ws::forget_locate(id);
-        }
+        ids.iter().for_each(|id| {
+            ledger.remove(id);
+            agent_ws::forget_locate(*id);
+        });
     }
 }
 
@@ -93,21 +107,19 @@ impl<T: Clone> RemoteValue<T> {
     }
 }
 
-pub struct App {
-    pub db: Db,
+pub(crate) struct App {
+    db: Db,
     fleet: Fleet,
     cache: RemoteCache,
-    pub views: api::ViewCache,
+    views: api::ViewCache,
     login: auth::LoginState,
-    pub path_probes: Arc<path_probe::Probes>,
-    pub registrations: auth::Throttle,
-    pub(crate) proxy_ip_secret: Option<String>,
-    pub http: reqwest::Client,
-    pub site: String,
-    pub themes: PathBuf,
-    pub notes: mpsc::Sender<notify::Note>,
-    pub github_callbacks: failure_log::Recurring,
-    pub mcp: mcp::Config,
+    path_probes: Arc<path_probe::Probes>,
+    registrations: auth::Throttle,
+    http: reqwest::Client,
+    web: WebRoot,
+    notes: mpsc::Sender<notify::Note>,
+    github_callbacks: failure_log::Recurring,
+    mcp: mcp::Config,
 }
 
 impl App {
@@ -142,11 +154,9 @@ impl App {
             views: api::ViewCache::default(),
             login: auth::LoginState::default(),
             path_probes: Arc::default(),
-            registrations: auth::Throttle::default(),
-            proxy_ip_secret: web.proxy_secret,
+            registrations: Default::default(),
+            web,
             http: egress::relay_client(),
-            site: web.site,
-            themes: web.themes,
             notes,
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
@@ -155,24 +165,23 @@ impl App {
     }
 
     #[cfg(test)]
-    pub fn for_test(db: Db) -> Self {
+    fn for_test(db: Db) -> Self {
         let web = WebRoot { site: String::new(), themes: "themes".into(), proxy_secret: None };
         Self::assemble(db, web, 1).0
     }
 
-    pub fn public_page(&self) -> bool {
+    fn public_page(&self) -> bool {
         self.db.enabled_by_default("public_page")
     }
 
-    pub fn bust_snapshot(&self) {
+    fn bust_snapshot(&self) {
         api::invalidate_snapshot(self);
     }
 
-    pub fn secure_cookies(&self, headers: &HeaderMap) -> bool {
-        if self.site.is_empty() {
-            auth::secure_request(headers)
-        } else {
-            !self.site.starts_with("http://")
+    fn secure_cookies(&self, headers: &HeaderMap) -> bool {
+        match self.web.site.as_str() {
+            "" => auth::secure_request(headers),
+            configured => !configured.starts_with("http://"),
         }
     }
 }
@@ -220,7 +229,7 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, 
             }
             mode => {
                 let archive = |text: String| {
-                    anyhow::ensure!(!text.is_empty(), "{mode} requires an archive path");
+                    ensure!(!text.is_empty(), "{mode} requires an archive path");
                     Ok::<_, anyhow::Error>(PathBuf::from(text))
                 };
                 let next = match mode {
@@ -230,16 +239,15 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, 
                     "--unseal-backup" => RunMode::UnsealBackup(archive(value())?),
                     _ => anyhow::bail!("unknown argument: {mode}"),
                 };
-                anyhow::ensure!(operation.replace(next).is_none(), "choose one operational mode");
+                ensure!(operation.replace(next).is_none(), "choose one operational mode");
             }
         }
     }
-    let listen: SocketAddr = listen_raw.unwrap_or_else(|| DEFAULT_LISTEN.to_owned()).parse()?;
+    let listen: SocketAddr = listen_raw.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?;
     let mode = operation.unwrap_or(RunMode::Serve);
-    anyhow::ensure!(
-        !matches!(mode, RunMode::UnsealBackup(_)) || db_raw.as_ref().is_some_and(|p| !p.is_empty()),
-        "--unseal-backup requires an explicit new --db path"
-    );
+    if matches!(mode, RunMode::UnsealBackup(_)) {
+        ensure!(db_raw.as_ref().is_some_and(|path| !path.is_empty()), "--unseal-backup requires an explicit new --db path");
+    }
     let database = db_raw.unwrap_or_else(|| "rustprobe.db".to_owned());
     let themes = themes_dir.unwrap_or_else(|| {
         Path::new(&database).parent().unwrap_or_else(|| Path::new(".")).join("themes")
@@ -253,7 +261,7 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
     }
-    anyhow::ensure!(addr.ip().is_loopback(), "healthcheck requires a loopback address");
+    ensure!(addr.ip().is_loopback(), "healthcheck requires a loopback address");
     let wait = Duration::from_secs(2);
     let mut stream = TcpStream::connect_timeout(&addr, wait)?;
     stream.set_read_timeout(Some(wait))?;
@@ -261,8 +269,11 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
     write!(stream, "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
     let mut status_line = String::new();
     BufReader::new(stream.take(128)).read_line(&mut status_line)?;
-    anyhow::ensure!(status_line.split_ascii_whitespace().take(2).eq(["HTTP/1.1", "204"]), "Hub readiness probe failed");
-    Ok(())
+    let mut status = status_line.split_ascii_whitespace();
+    match (status.next(), status.next()) {
+        (Some("HTTP/1.1"), Some("204")) => Ok(()),
+        _ => anyhow::bail!("Hub readiness probe failed"),
+    }
 }
 
 fn main() -> Result<()> {
@@ -290,7 +301,7 @@ async fn dispatch(command: RunMode, options: CliOpts) -> Result<()> {
             println!("Recovered database and key to {file} and {file}.key");
         }
         RunMode::ResetPassword => {
-            anyhow::ensure!(Path::new(file).is_file(), "no database at {file}");
+            ensure!(Path::new(file).is_file(), "no database at {file}");
             let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
             println!("Emergency password: {password}");
         }

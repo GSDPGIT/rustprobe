@@ -64,37 +64,26 @@ impl BitWriter {
 
     /// Writes the lowest `count` (`0..=64`) bits of `val`, MSB-first.
     fn write_bits(&mut self, val: u64, mut count: u8) {
-        while count > 0 {
-            let free = 8 - self.used;
-            if count >= free {
-                let shift = count - free;
-                let mask = if free == 8 { 0xff } else { (1u8 << free) - 1 };
-                let part = ((val >> shift) as u8) & mask;
-                self.cur |= part;
-                self.bytes.push(self.cur);
-                self.cur = 0;
+        while count != 0 {
+            let room = 8 - self.used;
+            let width = count.min(room);
+            count -= width;
+            let part = (val >> count) as u8 & (u8::MAX >> (8 - width));
+            self.cur |= part << (room - width);
+            self.used += width;
+            if self.used == 8 {
+                self.bytes.push(std::mem::take(&mut self.cur));
                 self.used = 0;
-                count -= free;
-            } else {
-                let mask = (1u8 << count) - 1;
-                let part = (val as u8) & mask;
-                self.cur |= part << (free - count);
-                self.used += count;
-                count = 0;
             }
         }
     }
 
     fn write_varint(&mut self, mut val: u64) {
-        loop {
-            let byte = (val & 0x7f) as u8;
+        while val >= 128 {
+            self.write_bits((val & 127) | 128, 8);
             val >>= 7;
-            if val == 0 {
-                self.write_bits(u64::from(byte), 8);
-                break;
-            }
-            self.write_bits(u64::from(byte | 0x80), 8);
         }
+        self.write_bits(val, 8);
     }
 
     fn write_zigzag(&mut self, val: i64) {
@@ -145,9 +134,8 @@ impl<'a> BitReader<'a> {
             let avail = 8 - self.bit_pos;
             let take = count.min(avail);
             let shift = avail - take;
-            let mask = if take == 8 { 0xff } else { (1u8 << take) - 1 };
-            let part = (b >> shift) & mask;
-            out = if take == 64 { u64::from(part) } else { (out << take) | u64::from(part) };
+            let part = (b >> shift) & (u8::MAX >> (8 - take));
+            out = (out << take) | u64::from(part);
             self.bit_pos += take;
             if self.bit_pos == 8 {
                 self.bit_pos = 0;
@@ -160,8 +148,7 @@ impl<'a> BitReader<'a> {
 
     fn read_varint(&mut self) -> Result<u64> {
         let mut out = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
+        for shift in (0..=63).step_by(7) {
             let byte = self.read_bits(8)? as u8;
             if shift == 63 && byte > 1 {
                 bail!("varint overflow in TSDB chunk");
@@ -170,7 +157,6 @@ impl<'a> BitReader<'a> {
             if byte & 0x80 == 0 {
                 return Ok(out);
             }
-            shift += 7;
         }
         bail!("unterminated varint in TSDB chunk")
     }
@@ -180,211 +166,171 @@ impl<'a> BitReader<'a> {
     }
 }
 
+// The wire prefix is a run of one bits terminated by a zero. Four
+// ones instead introduce an absolute timestamp. Width zero repeats the
+// last delta exactly; each later bucket stores a biased difference.
+const DOD: [(u8, i128); 4] = [(0, 0), (7, 63), (9, 255), (12, 2047)];
+
 fn encode_timestamps(w: &mut BitWriter, samples: &[MetricSample]) {
-    if samples.is_empty() {
-        return;
+    let mut times = samples.iter().map(|s| s.ts);
+    let Some(first) = times.next() else { return };
+    w.write_zigzag(first);
+    let Some(mut last) = times.next() else { return };
+    let mut delta = i128::from(last) - i128::from(first);
+    let compact = i64::try_from(delta);
+    w.write_bit(compact.is_err());
+    match compact {
+        Ok(value) => w.write_zigzag(value),
+        Err(_) => w.write_bits(last as u64, 64),
     }
-    w.write_zigzag(samples[0].ts);
-    if samples.len() == 1 {
-        return;
-    }
-    let mut prev_ts = samples[1].ts;
-    let mut prev_delta = i128::from(prev_ts) - i128::from(samples[0].ts);
-    // First delta is typically 60s; encode via ZigZag varint if fits i64, else escape.
-    if let Ok(d64) = i64::try_from(prev_delta) {
-        w.write_bit(false);
-        w.write_zigzag(d64);
-    } else {
-        w.write_bit(true);
-        w.write_bits(prev_ts as u64, 64);
-    }
-    for s in &samples[2..] {
-        let delta = i128::from(s.ts) - i128::from(prev_ts);
-        let dod = delta - prev_delta;
-        if dod == 0 {
-            w.write_bit(false);
-        } else if (-63..=64).contains(&dod) {
-            w.write_bits(0b10, 2);
-            w.write_bits(((dod + 63) as u64) & 0x7f, 7);
-        } else if (-255..=256).contains(&dod) {
-            w.write_bits(0b110, 3);
-            w.write_bits(((dod + 255) as u64) & 0x1ff, 9);
-        } else if (-2047..=2048).contains(&dod) {
-            w.write_bits(0b1110, 4);
-            w.write_bits(((dod + 2047) as u64) & 0xfff, 12);
-        } else {
-            w.write_bits(0b1111, 4);
-            w.write_bits(s.ts as u64, 64);
+    for timestamp in times {
+        let next = i128::from(timestamp) - i128::from(last);
+        let diff = next - delta;
+        let bucket = DOD.iter().position(|&(width, bias)| (0..(1_i128 << width)).contains(&(diff + bias)));
+        match bucket {
+            Some(index) => {
+                let (width, bias) = DOD[index];
+                w.write_bits((1 << (index + 1)) - 2, index as u8 + 1);
+                w.write_bits((diff + bias) as u64, width);
+            }
+            None => {
+                w.write_bits(0b1111, 4);
+                w.write_bits(timestamp as u64, 64);
+            }
         }
-        prev_delta = delta;
-        prev_ts = s.ts;
+        last = timestamp;
+        delta = next;
     }
 }
 
 fn decode_timestamps(r: &mut BitReader<'_>, count: usize) -> Result<Vec<MetricSample>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(count);
-    let ts0 = r.read_zigzag()?;
-    out.push(MetricSample { ts: ts0, ..MetricSample::default() });
-    if count == 1 {
-        return Ok(out);
-    }
-    let mut prev_ts = if r.read_bit()? {
-        r.read_bits(64)? as i64
-    } else {
-        let d = r.read_zigzag()?;
-        ts0.checked_add(d).ok_or_else(|| anyhow!("timestamp overflow in TSDB chunk"))?
+    let mut rows = vec![MetricSample::default(); count];
+    let mut slots = rows.iter_mut();
+    let Some(first) = slots.next() else { return Ok(rows) };
+    first.ts = r.read_zigzag()?;
+    let Some(second) = slots.next() else { return Ok(rows) };
+    second.ts = match r.read_bit()? {
+        true => r.read_bits(64)? as i64,
+        false => first.ts.checked_add(r.read_zigzag()?).ok_or_else(|| anyhow!("timestamp overflow in TSDB chunk"))?,
     };
-    out.push(MetricSample { ts: prev_ts, ..MetricSample::default() });
-    let mut prev_delta = i128::from(prev_ts) - i128::from(ts0);
-    for _ in 2..count {
-        let cur_ts = if !r.read_bit()? {
-            let next = i128::from(prev_ts) + prev_delta;
-            i64::try_from(next).map_err(|_| anyhow!("timestamp dod=0 overflow"))?
-        } else if !r.read_bit()? {
-            let dod = i128::from(r.read_bits(7)?) - 63;
-            let delta = prev_delta + dod;
-            let next = i128::from(prev_ts) + delta;
-            prev_delta = delta;
-            i64::try_from(next).map_err(|_| anyhow!("timestamp dod7 overflow"))?
-        } else if !r.read_bit()? {
-            let dod = i128::from(r.read_bits(9)?) - 255;
-            let delta = prev_delta + dod;
-            let next = i128::from(prev_ts) + delta;
-            prev_delta = delta;
-            i64::try_from(next).map_err(|_| anyhow!("timestamp dod9 overflow"))?
-        } else if !r.read_bit()? {
-            let dod = i128::from(r.read_bits(12)?) - 2047;
-            let delta = prev_delta + dod;
-            let next = i128::from(prev_ts) + delta;
-            prev_delta = delta;
-            i64::try_from(next).map_err(|_| anyhow!("timestamp dod12 overflow"))?
-        } else {
-            let raw = r.read_bits(64)? as i64;
-            prev_delta = i128::from(raw) - i128::from(prev_ts);
-            raw
+    let mut last = i128::from(second.ts);
+    let mut delta = last - i128::from(first.ts);
+    for row in slots {
+        let mut index = 0;
+        while index < DOD.len() && r.read_bit()? {
+            index += 1;
+        }
+        row.ts = match DOD.get(index) {
+            Some(&(width, bias)) => {
+                delta += i128::from(r.read_bits(width)?) - bias;
+                i64::try_from(last + delta).map_err(|_| match width {
+                    0 => anyhow!("timestamp dod=0 overflow"),
+                    bits => anyhow!("timestamp dod{bits} overflow"),
+                })?
+            }
+            None => {
+                let absolute = r.read_bits(64)? as i64;
+                delta = i128::from(absolute) - last;
+                absolute
+            }
         };
-        out.push(MetricSample { ts: cur_ts, ..MetricSample::default() });
-        prev_ts = cur_ts;
+        last = i128::from(row.ts);
     }
-    Ok(out)
+    Ok(rows)
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    leading: u8,
+    trailing: u8,
+}
+
+impl Window {
+    fn width(self) -> u8 {
+        64 - self.leading - self.trailing
+    }
+
+    fn covers(self, next: Self) -> bool {
+        self.leading <= next.leading && self.trailing <= next.trailing
+    }
 }
 
 fn encode_floats(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSample) -> f64) {
-    if samples.is_empty() {
-        return;
-    }
-    let mut prev = get(&samples[0]).to_bits();
-    w.write_bits(prev, 64);
-    let mut prev_lead: u8 = u8::MAX;
-    let mut prev_trail: u8 = 0;
-    for s in &samples[1..] {
-        let cur = get(s).to_bits();
-        let xor = cur ^ prev;
-        if xor == 0 {
-            w.write_bit(false);
-        } else {
-            w.write_bit(true);
-            let lead = (xor.leading_zeros() as u8).min(31);
-            let trail = xor.trailing_zeros() as u8;
-            if prev_lead != u8::MAX && lead >= prev_lead && trail >= prev_trail {
-                w.write_bit(false);
-                let sig = 64 - prev_lead - prev_trail;
-                w.write_bits(xor >> prev_trail, sig);
-            } else {
-                w.write_bit(true);
-                let sig = 64 - lead - trail;
-                w.write_bits(u64::from(lead), 5);
-                w.write_bits(u64::from(sig - 1), 6);
-                w.write_bits(xor >> trail, sig);
-                prev_lead = lead;
-                prev_trail = trail;
-            }
+    let mut values = samples.iter().map(|row| get(row).to_bits());
+    let Some(mut previous) = values.next() else { return };
+    w.write_bits(previous, 64);
+    let mut active: Option<Window> = None;
+    for value in values {
+        let diff = std::mem::replace(&mut previous, value) ^ value;
+        w.write_bit(diff != 0);
+        if diff != 0 {
+            let needed = Window {
+                leading: (diff.leading_zeros() as u8).min(31),
+                trailing: diff.trailing_zeros() as u8,
+            };
+            let reuse = active.filter(|window| window.covers(needed));
+            w.write_bit(reuse.is_none());
+            let window = reuse.unwrap_or_else(|| {
+                w.write_bits(u64::from(needed.leading), 5);
+                w.write_bits(u64::from(needed.width() - 1), 6);
+                active = Some(needed);
+                needed
+            });
+            w.write_bits(diff >> window.trailing, window.width());
         }
-        prev = cur;
     }
 }
 
-fn decode_floats(
-    r: &mut BitReader<'_>,
-    rows: &mut [MetricSample],
-    field: fn(&mut MetricSample) -> &mut f64,
-) -> Result<()> {
+type Column<T> = fn(&mut MetricSample) -> &mut T;
+
+fn decode_floats(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<f64>) -> Result<()> {
     let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
-    let mut prev = r.read_bits(64)?;
-    *field(first) = f64::from_bits(prev);
-    let mut prev_lead: u8 = u8::MAX;
-    let mut prev_trail: u8 = 0;
-    for row in tail {
-        if !r.read_bit()? {
-            *field(row) = f64::from_bits(prev);
-            continue;
+    let mut value = r.read_bits(64)?;
+    *field(first) = f64::from_bits(value);
+    let mut active = None;
+    tail.iter_mut().try_for_each(|row| {
+        if r.read_bit()? {
+            if r.read_bit()? {
+                let lead = r.read_bits(5)? as u8;
+                let sig = r.read_bits(6)? as u8 + 1;
+                if lead + sig > 64 {
+                    bail!("corrupt Gorilla float lead={lead} sig={sig}");
+                }
+                active = Some(Window { leading: lead, trailing: 64 - lead - sig });
+            }
+            let window = active.ok_or_else(|| anyhow!("corrupt Gorilla float window reference before initialization"))?;
+            value ^= r.read_bits(window.width())? << window.trailing;
         }
-        let xor = if !r.read_bit()? {
-            if prev_lead == u8::MAX {
-                bail!("corrupt Gorilla float window reference before initialization");
-            }
-            let sig = 64u8
-                .checked_sub(prev_lead.saturating_add(prev_trail))
-                .filter(|&s| s > 0)
-                .ok_or_else(|| anyhow!("invalid Gorilla float window"))?;
-            let bits = r.read_bits(sig)?;
-            bits << prev_trail
-        } else {
-            let lead = r.read_bits(5)? as u8;
-            let sig = (r.read_bits(6)? as u8) + 1;
-            if lead.saturating_add(sig) > 64 {
-                bail!("corrupt Gorilla float lead={lead} sig={sig}");
-            }
-            let trail = 64 - lead - sig;
-            let bits = r.read_bits(sig)?;
-            prev_lead = lead;
-            prev_trail = trail;
-            bits << trail
-        };
-        prev ^= xor;
-        *field(row) = f64::from_bits(prev);
-    }
-    Ok(())
+        *field(row) = f64::from_bits(value);
+        Ok(())
+    })
 }
 
 fn encode_ints(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSample) -> i64) {
-    if samples.is_empty() {
-        return;
-    }
-    let mut prev = get(&samples[0]);
-    w.write_zigzag(prev);
-    for s in &samples[1..] {
-        let cur = get(s);
-        let delta = cur.wrapping_sub(prev);
-        if delta == 0 {
-            w.write_bit(false);
-        } else {
-            w.write_bit(true);
+    let mut values = samples.iter().map(get);
+    let Some(mut previous) = values.next() else { return };
+    w.write_zigzag(previous);
+    for value in values {
+        let delta = value.wrapping_sub(previous);
+        w.write_bit(delta != 0);
+        if delta != 0 {
             w.write_zigzag(delta);
         }
-        prev = cur;
+        previous = value;
     }
 }
 
-fn decode_ints(
-    r: &mut BitReader<'_>,
-    rows: &mut [MetricSample],
-    field: fn(&mut MetricSample) -> &mut i64,
-) -> Result<()> {
+fn decode_ints(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<i64>) -> Result<()> {
     let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
-    let mut prev = r.read_zigzag()?;
-    *field(first) = prev;
-    for row in tail {
+    let mut value = r.read_zigzag()?;
+    *field(first) = value;
+    tail.iter_mut().try_for_each(|row| {
         if r.read_bit()? {
-            let delta = r.read_zigzag()?;
-            prev = prev.wrapping_add(delta);
+            value = value.wrapping_add(r.read_zigzag()?);
         }
-        *field(row) = prev;
-    }
-    Ok(())
+        *field(row) = value;
+        Ok(())
+    })
 }
 
 // Wire order is independent of struct layout. Decode into the final rows so a
@@ -427,10 +373,6 @@ pub fn encode_chunk(samples: &[MetricSample]) -> Result<Vec<u8>> {
     for b in count.to_le_bytes() {
         writer.write_bits(u64::from(b), 8);
     }
-    if samples.is_empty() {
-        return Ok(append_checksum(writer.finish()));
-    }
-
     MetricSample::write_columns(&mut writer, samples);
     Ok(append_checksum(writer.finish()))
 }
@@ -463,9 +405,6 @@ pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
     let count = usize::from(u16::from_le_bytes([blob[5], blob[6]]));
     if count > MAX_SAMPLES_PER_CHUNK {
         bail!("TSDB chunk sample count {count} exceeds ceiling");
-    }
-    if count == 0 {
-        return Ok(Vec::new());
     }
     MetricSample::read_columns(&mut BitReader::new(&blob[7..]), count)
 }
@@ -528,6 +467,12 @@ mod tests {
     fn gorilla_tsdb_handles_single_sample_empty_and_extreme_values() {
         let empty = encode_chunk(&[]).unwrap();
         assert!(decode_chunk(&empty).unwrap().is_empty());
+
+        for diff in [-2048, -2047, -256, -255, -64, -63, 0, 64, 65, 256, 257, 2048, 2049] {
+            let samples = [0, 60, 120 + diff].map(|ts| MetricSample { ts, ..MetricSample::default() });
+            let encoded = encode_chunk(&samples).unwrap();
+            assert_eq!(decode_chunk(&encoded).unwrap(), samples, "delta of delta {diff}");
+        }
 
         let edge = vec![
             MetricSample {

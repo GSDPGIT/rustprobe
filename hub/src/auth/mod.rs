@@ -42,6 +42,7 @@ mod flow {
     pub(super) use anyhow::{anyhow, Context, Result};
     pub(super) use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     pub(super) use sha2::{Digest, Sha256};
+    pub(super) use tokio::sync::Semaphore;
     pub(super) use std::{
         collections::HashMap,
         sync::{Mutex, OnceLock},
@@ -57,5 +58,30 @@ mod flow {
     ) -> bool {
         let ip = client_ip(app, headers, remote);
         limiter.get_or_init(Throttle::default).allow_burst(ip, 20, Duration::from_secs(60))
+    }
+}
+
+#[cfg(test)]
+mod fixture {
+    use crate::api::endpoint::*;
+    use super::session::{login, LoginBody};
+
+    pub fn peer(app: &Shared, headers: HeaderMap) -> PeerRequest {
+        (State(app.clone()), ConnectInfo("198.51.100.7:40000".parse().unwrap()), headers)
+    }
+
+    pub async fn password(app: &Shared, user: Option<&str>, secret: &str) -> Response {
+        let body = LoginBody { username: user.map(str::to_owned), password: secret.into(), totp_code: None };
+        login(peer(app, HeaderMap::new()), Json(body)).await
+    }
+
+    pub fn cookies(response: &Response) -> impl Iterator<Item = &str> {
+        response.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap())
+    }
+
+    pub fn session(response: &Response) -> HeaderMap {
+        assert_eq!(response.status(), StatusCode::OK);
+        let first = cookies(response).next().expect("missing session").split(';').next().unwrap();
+        HeaderMap::from_iter([(header::COOKIE, first.parse().unwrap())])
     }
 }

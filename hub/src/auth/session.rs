@@ -1,6 +1,7 @@
 //! Password hashing, session cookies, per-IP/64 throttling, proxy IP attestation,
 //! and local/sub-account login & logout handlers.
 
+use super::flow::{Digest, Result, Semaphore, Sha256};
 use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
@@ -9,14 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
 use ring::hmac;
-use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::totp::{consume_recovery_code, decode_base32, verify_totp_step, TOTP_LAST_STEP, TOTP_SECRET};
@@ -25,7 +23,7 @@ use crate::db::SessionMeta;
 
 pub const COOKIE: &str = "rustprobe_session";
 pub(super) const FAILURE_COOKIE: &str = "rustprobe_login_error";
-const SESSION_LIFETIME_DAYS: i64 = 14;
+const SESSION_TTL: i64 = 14 * 86_400;
 const FAIL_LIMIT: u32 = 5;
 const LOCKOUT_SECS: Duration = Duration::from_secs(900);
 const MAX_IP_SLOTS: usize = 16_384;
@@ -39,23 +37,23 @@ pub fn sha256(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
 
-pub fn random_token() -> String {
-    hex::encode(rand::random::<[u8; 32]>())
+pub(crate) fn random_token() -> String {
+    let entropy: [u8; 32] = rand::random();
+    hex::encode(entropy)
 }
 
 pub fn hash_password(plain: &str) -> Result<String> {
-    let salt =
-        SaltString::encode_b64(&rand::random::<[u8; 16]>()).map_err(|err| anyhow::anyhow!("salt: {err}"))?;
-    Ok(Argon2::default()
+    let entropy: [u8; 16] = rand::random();
+    let salt = SaltString::encode_b64(&entropy).map_err(|err| anyhow::anyhow!("salt: {err}"))?;
+    Argon2::default()
         .hash_password(plain.as_bytes(), &salt)
-        .map_err(|err| anyhow::anyhow!("hash password: {err}"))?
-        .to_string())
+        .map(|hash| hash.to_string())
+        .map_err(|err| anyhow::anyhow!("hash password: {err}"))
 }
 
 pub(super) fn check_password(plain: &str, encoded: &str) -> bool {
     PasswordHash::new(encoded)
-        .map(|ph| Argon2::default().verify_password(plain.as_bytes(), &ph).is_ok())
-        .unwrap_or(false)
+        .is_ok_and(|hash| Argon2::default().verify_password(plain.as_bytes(), &hash).is_ok())
 }
 
 pub(crate) fn constant_eq(lhs: &[u8], rhs: &[u8]) -> bool {
@@ -65,7 +63,7 @@ pub(crate) fn constant_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     dl.iter().zip(dr.iter()).fold(diff, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-pub struct Throttle {
+pub(crate) struct Throttle {
     buckets: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     window: Duration,
 }
@@ -77,24 +75,23 @@ impl Default for Throttle {
 }
 
 impl Throttle {
-    fn bucket_ip(ip: IpAddr) -> IpAddr {
-        match ip {
-            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (!0u128 << 64)).into()),
-            v4 => v4,
+    fn bucket_ip(mut ip: IpAddr) -> IpAddr {
+        if let IpAddr::V6(addr) = &mut ip {
+            *addr = (u128::from(*addr) & (!0u128 << 64)).into();
         }
+        ip
     }
 
     pub(crate) fn locked(&self, ip: IpAddr) -> bool {
         let key = Self::bucket_ip(ip);
-        let mut map = crate::db::lock(&self.buckets);
-        match map.get(&key) {
-            Some((hits, ts)) if ts.elapsed() < self.window => *hits >= FAIL_LIMIT,
-            Some(_) => {
-                map.remove(&key);
-                false
+        let mut active = crate::db::lock(&self.buckets);
+        if let Some(&(hits, at)) = active.get(&key) {
+            if at.elapsed() < self.window {
+                return hits >= FAIL_LIMIT;
             }
-            None => false,
+            active.remove(&key);
         }
+        false
     }
 
     pub(crate) fn allow_attempt(&self, ip: IpAddr) -> bool {
@@ -113,16 +110,18 @@ impl Throttle {
         let key = Self::bucket_ip(address);
         let mut active = crate::db::lock(&self.buckets);
         active.retain(|_, (_, at)| at.elapsed() < window);
-        if let Some((hits, _)) = active.get_mut(&key) {
-            if limit.is_some_and(|cap| *hits >= cap) {
-                return false;
+        match active.get_mut(&key) {
+            Some((hits, _)) if limit.is_some_and(|cap| *hits >= cap) => false,
+            Some((hits, _)) => {
+                *hits += 1;
+                true
             }
-            *hits += 1;
-        } else {
-            evict_oldest(&mut active, MAX_IP_SLOTS);
-            active.insert(key, (1, Instant::now()));
+            None => {
+                evict_oldest(&mut active, MAX_IP_SLOTS);
+                active.insert(key, (1, Instant::now()));
+                true
+            }
         }
-        true
     }
 
     pub(crate) fn clear(&self, ip: IpAddr) {
@@ -208,24 +207,27 @@ pub fn session_user(app: &App, headers: &HeaderMap) -> Option<SessionMeta> {
     app.db.session_meta(&current_session(headers)?)
 }
 
-pub fn authed(app: &App, headers: &HeaderMap) -> bool {
+pub(crate) fn authed(app: &App, headers: &HeaderMap) -> bool {
     session_user(app, headers).is_some_and(|m| m.role == "admin")
 }
 
-pub fn current_session(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn current_session(headers: &HeaderMap) -> Option<String> {
     read_cookie(headers, COOKIE).map(|tok| sha256(&tok))
 }
 
-pub fn issued_at(expires_at: i64) -> i64 {
-    expires_at - SESSION_LIFETIME_DAYS * 86_400
+pub(crate) fn issued_at(expires_at: i64) -> i64 {
+    expires_at - SESSION_TTL
 }
 
-pub(super) fn fresh_session_pair() -> (String, i64) {
-    (random_token(), Utc::now().timestamp() + SESSION_LIFETIME_DAYS * 86_400)
-}
-
-pub(super) fn make_session_cookie(app: &App, headers: &HeaderMap, token: &str) -> String {
-    format_cookie(COOKIE, token, SESSION_LIFETIME_DAYS * 86_400, app.secure_cookies(headers))
+// Keep the clear token local until the database accepts its digest. Callers
+// retain their own transaction and credential revalidation rules.
+pub(super) fn issue_cookie<T>(
+    app: &App, headers: &HeaderMap, store: impl FnOnce(&str, i64) -> Result<T>,
+) -> Result<(T, String)> {
+    let token = random_token();
+    let saved = store(&sha256(&token), Utc::now().timestamp() + SESSION_TTL)?;
+    let cookie = format_cookie(COOKIE, &token, SESSION_TTL, app.secure_cookies(headers));
+    Ok((saved, cookie))
 }
 
 pub(crate) fn save_panel_settings(
@@ -238,19 +240,11 @@ pub(crate) fn save_panel_settings(
         app.db.apply_settings(edits, None)?;
         return Ok(String::new());
     };
-    let (token, expires) = fresh_session_pair();
-    let token_hash = sha256(&token);
-    let change = crate::db::PasswordChange { digest, replacement: Some((&token_hash, expires)) };
-    app.db.apply_settings(edits, Some(change))?;
-    Ok(make_session_cookie(app, headers, &token))
-}
-
-fn issue_password_session(app: &App, headers: &HeaderMap, expected_hash: &str) -> Result<String> {
-    let (tok, exp) = fresh_session_pair();
-    if !app.db.create_password_session(&sha256(&tok), exp, expected_hash)? {
-        refuse!("登录凭据已变化，请重新登录");
-    }
-    Ok(make_session_cookie(app, headers, &tok))
+    let (_, cookie) = issue_cookie(app, headers, |hash, expires| {
+        let change = crate::db::PasswordChange { digest, replacement: Some((hash, expires)) };
+        app.db.apply_settings(edits, Some(change))
+    })?;
+    Ok(cookie)
 }
 
 pub(super) fn sso_epoch(app: &App, provider: &str) -> Result<String> {
@@ -264,16 +258,16 @@ pub(super) fn issue_sso_session(
     subject: &str,
     epoch: &str,
 ) -> Result<String> {
-    let (tok, exp) = fresh_session_pair();
-    if !app.db.create_sso_session(&sha256(&tok), exp, provider, subject, epoch)? {
-        refuse!("身份提供方配置已变化，请重新登录");
-    }
-    Ok(make_session_cookie(app, headers, &tok))
+    let (accepted, cookie) = issue_cookie(app, headers, |hash, expires| {
+        app.db.create_sso_session(hash, expires, provider, subject, epoch)
+    })?;
+    require!(accepted, "身份提供方配置已变化，请重新登录");
+    Ok(cookie)
 }
 
 #[derive(Deserialize)]
-pub struct LoginBody {
-    pub username: Option<String>,
+pub(crate) struct LoginBody {
+    pub(super) username: Option<String>,
     pub(super) password: String,
     pub(super) totp_code: Option<String>,
 }
@@ -341,48 +335,34 @@ pub async fn login(
         if code.is_empty() {
             return json_answer(
                 StatusCode::PRECONDITION_REQUIRED,
-                serde_json::json!({
+                json!({
                     "totp_required": true,
                     "error": "请输入两步验证动态口令",
                 }),
             );
         }
-        let totp_ok = match decode_base32(&secret_b32) {
-            Some(raw_secret) => {
-                let _lock = crate::db::lock(&app.login.totp_step_lock);
-                let prev_step = app.db.get(TOTP_LAST_STEP).and_then(|s| s.parse::<u64>().ok());
-                match verify_totp_step(&raw_secret, code, Utc::now().timestamp(), prev_step) {
-                    Some(step) => {
-                        if let Err(err) = app.db.set(TOTP_LAST_STEP, &step.to_string()) {
-                            return fail(err);
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            }
-            None => false,
-        };
-        let second_factor = if totp_ok {
-            true
-        } else {
-            match consume_recovery_code(&app, code) {
-                Ok(hit) => hit,
-                Err(err) => return fail(err),
-            }
-        };
-        if !second_factor {
-            return attempt.rejected("动态口令或恢复码错误");
+        let step = decode_base32(&secret_b32).and_then(|secret| {
+            let _lock = crate::db::lock(&app.login.totp_step_lock);
+            let previous = app.db.get(TOTP_LAST_STEP).and_then(|s| s.parse().ok());
+            let current = verify_totp_step(&secret, code, Utc::now().timestamp(), previous)?;
+            Some(app.db.set(TOTP_LAST_STEP, &current.to_string()))
+        });
+        match step.map_or_else(|| consume_recovery_code(&app, code), |written| written.map(|_| true)) {
+            Ok(false) => return attempt.rejected("动态口令或恢复码错误"),
+            Err(err) => return fail(err),
+            Ok(true) => (),
         }
     }
 
     attempt.verified();
-    match issue_password_session(&app, &headers, &expected) {
-        Ok(cookie) => {
-            attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"}))
-        }
-        Err(err) => fail(err),
-    }
+    let stored = issue_cookie(&app, &headers, |hash, expiry| {
+        let valid = app.db.create_password_session(hash, expiry, &expected)?;
+        require!(valid, "登录凭据已变化，请重新登录");
+        Ok(())
+    });
+    stored.map_or_else(fail, |(_, cookie)| {
+        attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"}))
+    })
 }
 
 async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Response {
@@ -413,16 +393,16 @@ async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Resp
     let Some(user) = record.filter(|_| ok) else {
         return attempt.rejected("用户名或密码错误");
     };
-    let (tok, exp) = fresh_session_pair();
-    let meta =
-        match app.db.create_verified_user_session(&sha256(&tok), exp, user.id, uname, &user.password_hash) {
-            Ok(Some(m)) => m,
-            Ok(None) => return answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"),
-            Err(err) => return fail(err),
-        };
+    let created = issue_cookie(app, attempt.headers, |hash, expiry| {
+        app.db.create_verified_user_session(hash, expiry, user.id, uname, &user.password_hash)
+    });
+    let (meta, cookie) = match created {
+        Ok((Some(meta), cookie)) => (meta, cookie),
+        Ok((None, _)) => return answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"),
+        Err(err) => return fail(err),
+    };
     attempt.verified();
     let _ = app.db.touch_panel_user_login(user.id, Utc::now().timestamp());
-    let cookie = make_session_cookie(app, attempt.headers, &tok);
     let profile = json!({"ok": true, "role": meta.role, "username": meta.username});
     attempt.complete(&format!("子账号 ({})", meta.username), cookie, profile)
 }
@@ -436,15 +416,12 @@ pub async fn logout((State(app), headers): SiteRequest) -> Response {
 }
 
 pub fn proxy_ip_secret_from_env() -> Option<String> {
-    let val = std::env::var("RUSTPROBE_TRUSTED_PROXY_SECRET").ok()?;
-    if val.is_empty() {
-        return None;
-    }
-    if val.trim().len() < 32 {
+    let value = std::env::var("RUSTPROBE_TRUSTED_PROXY_SECRET").ok().filter(|s| !s.is_empty())?;
+    let valid = value.trim().len() >= 32;
+    if !valid {
         warn!("RUSTPROBE_TRUSTED_PROXY_SECRET must contain at least 32 bytes; forwarded client IP headers will be ignored");
-        return None;
     }
-    Some(val)
+    valid.then_some(value)
 }
 
 fn trusted_proxies() -> &'static [IpAddr] {
@@ -515,7 +492,7 @@ pub fn client_ip(app: &App, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
     let direct = peer.to_canonical();
     let cdn = app.db.get("origin_cdn_only").as_deref() == Some("on");
     let attested =
-        app.proxy_ip_secret.as_deref().filter(|_| cdn).and_then(|secret| attested_client_ip(headers, secret));
+        app.web.proxy_secret.as_deref().filter(|_| cdn).and_then(|secret| attested_client_ip(headers, secret));
     attested
         .or_else(|| {
             let proxies = trusted_proxies();
@@ -535,9 +512,6 @@ pub fn node_ip(app: &App, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
 
 pub(super) fn strip_port(raw: &str) -> Option<&str> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
     if let Some(rest) = s.strip_prefix('[') {
         let (v6, _) = rest.split_once(']')?;
         return (!v6.is_empty()).then_some(v6);
@@ -550,7 +524,7 @@ pub(super) fn strip_port(raw: &str) -> Option<&str> {
 }
 
 pub(super) fn configured_site(app: &App) -> Option<String> {
-    let cli = app.site.trim().trim_end_matches('/');
+    let cli = app.web.site.trim().trim_end_matches('/');
     if !cli.is_empty() {
         return Some(cli.to_owned());
     }
@@ -599,7 +573,7 @@ mod tests {
         // Proxy IP attestation: IPv4/IPv6, duplicate, mixed and invalid signatures.
         let mut app = App::for_test(crate::db::Db::memory());
         let sec = "proxy-attestation-key-with-at-least-32-bytes";
-        app.proxy_ip_secret = Some(sec.into());
+        app.web.proxy_secret = Some(sec.into());
         app.db.set("origin_cdn_only", "on").unwrap();
         let peer: IpAddr = "127.0.0.1".parse().unwrap();
         let target: IpAddr = "198.51.100.12".parse().unwrap();
@@ -639,28 +613,15 @@ mod tests {
         let _guard = GATE_LOCK.lock().await;
         let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
         app.db.replace_password(&hash_password("right-pass").unwrap()).unwrap();
-        let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
-
-        let bad = login(
-            (State(app.clone()), peer, HeaderMap::new()),
-            Json(LoginBody { username: None, password: "nope".into(), totp_code: None }),
-        )
-        .await;
+        use crate::auth::fixture;
+        let bad = fixture::password(&app, None, "nope").await;
         assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-        let ok = login(
-            (State(app.clone()), peer, HeaderMap::new()),
-            Json(LoginBody { username: None, password: "right-pass".into(), totp_code: None }),
-        )
-        .await;
-        assert_eq!(ok.status(), StatusCode::OK);
-        let raw_cookie = ok.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
-        let tok = raw_cookie.split(';').next().unwrap().split_once('=').unwrap().1;
-        assert!(app.db.session_valid(&sha256(tok)));
-
-        let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, format!("{COOKIE}={tok}").parse().unwrap());
-        logout((State(app.clone()), h)).await;
-        assert!(!app.db.session_valid(&sha256(tok)));
+        let ok = fixture::password(&app, None, "right-pass").await;
+        let headers = fixture::session(&ok);
+        let tok = read_cookie(&headers, COOKIE).expect("session token");
+        assert!(app.db.session_valid(&sha256(&tok)));
+        logout((State(app.clone()), headers)).await;
+        assert!(!app.db.session_valid(&sha256(&tok)));
     }
 }

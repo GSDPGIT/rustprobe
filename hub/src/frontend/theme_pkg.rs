@@ -1,18 +1,17 @@
 //! Theme catalog listing, safe tar.gz installation with size/entry budgets,
 //! preview lookup, and deletion.
 
-use std::collections::HashSet;
-use std::fs::{self, DirEntry};
-use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-
+use std::{
+    collections::HashSet,
+    fs::{self, DirEntry},
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
 use anyhow::{Context, Result};
-use rust_embed::RustEmbed;
-use serde::{Deserialize, Serialize};
-
+use crate::api::endpoint::{Deserialize, Serialize};
 use crate::{App, auth::random_token};
 
-pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+pub(crate) const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 2_000;
@@ -26,6 +25,8 @@ const ERR_CORRUPT: &str = "主题包损坏或不完整（可能没下载完）�
 const ERR_CONFLICT: &str = "主题包里有同名的文件和目录，或者文件名过长，包本身有问题，请联系主题作者";
 const ERR_NOT_GZIP: &str = "选的不是主题包：到主题仓库的 Releases 下载 theme.tar.gz，不要选 Source code";
 
+use rust_embed::RustEmbed;
+
 #[derive(RustEmbed)]
 #[folder = "../web-theme"]
 #[include = "preview.png"]
@@ -34,13 +35,13 @@ struct EmbeddedPreview;
 // Only the update service needs to consume manifest values directly. Catalog
 // flags are maintained here; a package never controls builtin or preview.
 #[derive(Debug, Default, Deserialize, Serialize)]
-pub struct Theme {
+pub(crate) struct Theme {
     name: String,
     pub(super) short: String,
     description: String,
-    pub version: String,
+    pub(crate) version: String,
     author: String,
-    pub url: String,
+    pub(crate) url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<serde_json::Value>,
     #[serde(default)]
@@ -128,9 +129,7 @@ pub(super) fn external_theme_dist(themes_dir: &Path, short: &str) -> Option<Them
 }
 
 fn decode_manifest(raw: &[u8]) -> Result<Theme> {
-    if raw.len() > MAX_MANIFEST_BYTES {
-        refuse!("theme.json 过大");
-    }
+    require!(raw.len() <= MAX_MANIFEST_BYTES, "theme.json 过大");
     serde_json::from_slice(raw).context(crate::Shown("theme.json 格式不对".into()))
 }
 
@@ -149,7 +148,7 @@ fn builtin_theme() -> Theme {
 // Share directory-entry matching (case and symlinks included). Point lookups
 // stop at the first match and do not parse unrelated manifests or previews.
 fn catalog<'a>(app: &App, only: Option<&'a str>) -> io::Result<impl Iterator<Item = Theme> + 'a> {
-    let base = ThemeDir::open(&app.themes);
+    let base = ThemeDir::open(&app.web.themes);
     let entries = base.as_ref().map(|root| fs::read_dir(&root.0)).transpose()?;
     Ok(entries.into_iter().flatten().filter_map(move |item| base.as_ref()?.inspect(item.ok()?, only)))
 }
@@ -172,7 +171,7 @@ pub fn themes(app: &App) -> io::Result<Vec<Theme>> {
             selected = position;
         }
         item.selected = false;
-        item.preview = open_preview(&app.themes, &item.short).is_some();
+        item.preview = open_preview(&app.web.themes, &item.short).is_some();
     }
     list[selected].selected = true;
     Ok(list)
@@ -183,21 +182,19 @@ pub fn installed_theme(app: &App, short: &str) -> io::Result<Option<Theme>> {
     Ok(found.or_else(|| (short == "default").then(builtin_theme)))
 }
 
-pub fn selectable(app: &App, short: &str) -> bool {
+pub(crate) fn selectable(app: &App, short: &str) -> bool {
     short.is_empty() || short == "default" || installed_theme(app, short).is_ok_and(|t| t.is_some())
 }
 
 pub fn install<R: Read>(themes_dir: &Path, archive: R, expect: Option<&str>) -> Result<Theme> {
     let staging = themes_dir.join(format!(".staging-{}", &random_token()[..16]));
-    let outcome = extract_tar_gz(archive, &staging).and_then(|()| promote_theme(themes_dir, &staging, expect));
-    if outcome.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    outcome
+    extract_tar_gz(archive, &staging)
+        .and_then(|()| promote_theme(themes_dir, &staging, expect))
+        .inspect_err(|_| { let _ = fs::remove_dir_all(staging); })
 }
 
 fn classify_io_err(err: std::io::Error) -> anyhow::Error {
-    use std::io::ErrorKind::*;
+    use io::ErrorKind::*;
     let msg = match err.kind() {
         UnexpectedEof | InvalidInput | InvalidData => ERR_CORRUPT,
         NotADirectory | IsADirectory | AlreadyExists | InvalidFilename => ERR_CONFLICT,
@@ -208,9 +205,7 @@ fn classify_io_err(err: std::io::Error) -> anyhow::Error {
 
 fn extract_tar_gz<R: Read>(reader: R, dest: &Path) -> Result<()> {
     let mut buffered = BufReader::new(reader);
-    if !buffered.fill_buf()?.starts_with(&GZIP_MAGIC) {
-        refuse!("{ERR_NOT_GZIP}");
-    }
+    require!(buffered.fill_buf()?.starts_with(&GZIP_MAGIC), "{ERR_NOT_GZIP}");
     fs::create_dir(dest)?;
 
     let decoder = flate2::read::GzDecoder::new(buffered).take(MAX_DECOMPRESSED_STREAM);
@@ -226,13 +221,9 @@ fn extract_tar_gz<R: Read>(reader: R, dest: &Path) -> Result<()> {
         extra_byte = stream.read(&mut [0u8; 1]).map_err(classify_io_err)?;
     }
 
-    if stream.limit() == 0 {
-        refuse!("主题包解压后超过 {} MiB", MAX_TOTAL_EXPANDED >> 20);
-    }
+    require!(stream.limit() > 0, "主题包解压后超过 {} MiB", MAX_TOTAL_EXPANDED >> 20);
     unpacked?;
-    if extra_byte != 0 {
-        refuse!("主题包在 tar 结尾之后还有超过 1 MiB 的数据，包本身有问题，请联系主题作者");
-    }
+    require!(extra_byte == 0, "主题包在 tar 结尾之后还有超过 1 MiB 的数据，包本身有问题，请联系主题作者");
     Ok(())
 }
 
@@ -243,52 +234,35 @@ fn unpack_bounded<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -> Result
 
     for (idx, raw_entry) in archive.entries()?.enumerate() {
         let mut entry = raw_entry.context(crate::Shown(ERR_CORRUPT.into()))?;
-        if idx >= MAX_ENTRIES {
-            refuse!("主题包里的条目超过 {MAX_ENTRIES} 个");
-        }
+        require!(idx < MAX_ENTRIES, "主题包里的条目超过 {MAX_ENTRIES} 个");
         let kind = entry.header().entry_type();
         let is_pax_global = kind.is_pax_global_extensions();
-        if !kind.is_file() && !kind.is_dir() && !is_pax_global {
-            refuse!("主题包里有不支持的条目：{}", entry.path()?.display());
-        }
+        require!(kind.is_file() || kind.is_dir() || is_pax_global, "主题包里有不支持的条目：{}", entry.path()?.display());
         let len = entry.size();
-        if len > MAX_SINGLE_FILE {
-            refuse!("{} 超过单个文件 {} MiB 的上限", entry.path()?.display(), MAX_SINGLE_FILE >> 20);
-        }
-        if total_bytes > MAX_TOTAL_EXPANDED - len {
-            refuse!("主题包解压后超过 {} MiB", MAX_TOTAL_EXPANDED >> 20);
-        }
+        require!(len <= MAX_SINGLE_FILE, "{} 超过单个文件 {} MiB 的上限", entry.path()?.display(), MAX_SINGLE_FILE >> 20);
+        require!(total_bytes <= MAX_TOTAL_EXPANDED - len, "主题包解压后超过 {} MiB", MAX_TOTAL_EXPANDED >> 20);
         total_bytes += len;
         if is_pax_global {
             continue;
         }
 
-        let rel_path = entry.path()?.into_owned();
-        if rel_path.as_os_str().len() > 4096 {
-            refuse!("主题包里的路径过长");
-        }
-        if kind.is_file() {
-            file_count += 1;
-        }
+        let rel_path = entry.path()?;
+        require!(rel_path.as_os_str().len() <= 4096, "主题包里的路径过长");
+        file_count += usize::from(kind.is_file());
         // A file contributes its parents; a directory also counts itself.
         for dir in rel_path.ancestors().skip(usize::from(kind.is_file())) {
             if dir.file_name().is_none() || !dir_set.insert(dir.to_owned()) {
                 break;
             }
         }
-        if file_count + dir_set.len() > MAX_ENTRIES {
-            refuse!("主题包里的文件和目录超过 {MAX_ENTRIES} 个");
-        }
-        if !entry.unpack_in(dest).map_err(classify_io_err)? {
-            refuse!("主题包里的路径越出了主题目录");
-        }
+        require!(file_count + dir_set.len() <= MAX_ENTRIES, "主题包里的文件和目录超过 {MAX_ENTRIES} 个");
+        require!(entry.unpack_in(dest).map_err(classify_io_err)?, "主题包里的路径越出了主题目录");
     }
     Ok(())
 }
 
 fn generate_gzip_sidecars(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for asset in entries.flatten() {
+    for asset in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = asset.path();
         match asset.file_type() {
             Ok(kind) if kind.is_dir() => generate_gzip_sidecars(&path),
@@ -318,43 +292,33 @@ fn promote_theme(themes_dir: &Path, staging: &Path, expect: Option<&str>) -> Res
         refuse!("主题包里没有 theme.json，下载的若是 Source code，换成 Releases 里的 theme.tar.gz");
     };
     let meta = decode_manifest(&raw)?;
-    if !valid_short(&meta.short) {
-        refuse!("theme.json 里的 short 不能作为目录名：{:?}", meta.short);
-    }
+    require!(valid_short(&meta.short), "theme.json 里的 short 不能作为目录名：{:?}", meta.short);
     if let Some(wanted) = expect.filter(|&e| e != meta.short) {
         refuse!("这个包里是主题 {:?}，不是 {wanted:?}", meta.short);
     }
-    if !staging.join("dist").join("index.html").is_file() {
-        refuse!("主题包里没有 dist/index.html");
-    }
+    let dist = staging.join("dist");
+    require!(dist.join("index.html").is_file(), "主题包里没有 dist/index.html");
 
-    generate_gzip_sidecars(&staging.join("dist").join("assets"));
+    generate_gzip_sidecars(&dist.join("assets"));
 
     let final_dir = themes_dir.join(&meta.short);
     let backup_dir = themes_dir.join(format!(".replaced-{}", &random_token()[..16]));
-    let had_existing = final_dir.exists();
-    if had_existing {
-        fs::rename(&final_dir, &backup_dir)?;
+    if !final_dir.exists() {
+        fs::rename(staging, final_dir)?;
+        return Ok(meta);
     }
-    match fs::rename(staging, &final_dir) {
-        Ok(()) => {
-            if had_existing {
-                let _ = fs::remove_dir_all(&backup_dir);
-            }
-            Ok(meta)
+    fs::rename(&final_dir, &backup_dir)?;
+    if let Err(move_err) = fs::rename(staging, &final_dir) {
+        if let Err(rb_err) = fs::rename(&backup_dir, &final_dir) {
+            anyhow::bail!(
+                "theme publish failed ({move_err}); rollback from {} also failed ({rb_err})",
+                backup_dir.display()
+            );
         }
-        Err(move_err) => {
-            if had_existing {
-                if let Err(rb_err) = fs::rename(&backup_dir, &final_dir) {
-                    return Err(anyhow::anyhow!(
-                        "theme publish failed ({move_err}); rollback from {} also failed ({rb_err})",
-                        backup_dir.display()
-                    ));
-                }
-            }
-            Err(move_err.into())
-        }
+        return Err(move_err.into());
     }
+    let _ = fs::remove_dir_all(backup_dir);
+    Ok(meta)
 }
 
 enum Preview {

@@ -14,21 +14,24 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Months, NaiveDate, Utc};
-use tokio::{net::TcpListener, sync::watch, time};
+use tokio::{net::{TcpListener, TcpStream}, select, signal, spawn, sync::watch, time};
+use tower::ServiceExt;
 use tower_http::{
     compression::{predicate::{DefaultPredicate, NotForContentType}, Predicate},
     limit::RequestBodyLimitLayer,
 };
 use tracing::{info, warn};
+use crate::failure_log::Recurring;
 
 use crate::{
     agent_ws, api, auth, backup_remote, db::{self, Db}, ddns, frontend, gitops, mcp, netdiag, notify,
-    failure_log, path_probe, relay, webpush, App, CliOpts, Shared,
+    path_probe, relay, webpush, App, CliOpts, Shared,
 };
 
 pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     let CliOpts { listen, database, mut web } = options;
-    raise_open_files();
+    #[cfg(unix)]
+    platform::raise_open_files();
     std::fs::create_dir_all(&web.themes)?;
     if let Err(err) = db::temp_files_beside(&database) {
         warn!("SQLite keeps its temporary files in its default directory: {err:#}");
@@ -37,11 +40,11 @@ pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     web.proxy_secret = auth::proxy_ip_secret_from_env();
     let (hub, inbox) = App::assemble(db, web, notify::QUEUE);
     let app = Shared::new(hub);
-    let address = advertised_url(&app.site, listen);
+    let site = &app.web.site;
+    let address = advertised_url(site, listen);
     init_first_run_password(&app, &address)?;
     attempt("recording hub restart window", app.db.record_hub_restart(Utc::now().timestamp()));
     warn_exposure(listen, &address);
-    let site = &app.site;
     if !site.is_empty() && api::https_domain(site).is_none() {
         warn!("--site {site} is not an https domain entry, so adding and installing nodes will be refused");
     }
@@ -67,14 +70,12 @@ pub(crate) fn polling_clock(period: Duration) -> time::Interval {
 }
 
 fn start_jobs(hub: &Shared, inbox: tokio::sync::mpsc::Receiver<notify::Note>) {
-    use tokio::spawn;
-
     attempt("clearing a Telegram text stored as the default", notify::unpin_default_text(hub));
     spawn(housekeeping(hub.clone()));
     spawn(netdiag::watch_domains(hub.clone()));
     spawn(ddns::reconcile(hub.clone()));
     spawn(backup_remote::schedule_backups(hub.clone()));
-    spawn(commit_batches(hub.clone()));
+    spawn(hub.clone().commit_batches());
     spawn(notify::deliver(hub.clone(), inbox));
     spawn(notify::watch(hub.clone()));
     spawn(agent_ws::backfill_rir_countries(hub.clone()));
@@ -136,18 +137,15 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     let snapshot = Utc::now();
     let connected: HashSet<_> = app.agents().keys().copied().collect();
     let nodes = app.db.watch_nodes()?;
-    let renewals = nodes.iter().filter(|n| connected.contains(&n.id)).filter_map(|node| {
-        let (expiry, local_date) = node.expiry_dates(snapshot, &hub_zone)?;
-        let next = roll_expiry(expiry, &node.billing_cycle, local_date)?;
-        Some((node, expiry, next))
+    let due = nodes.iter().filter(|node| connected.contains(&node.id)).filter_map(|node| {
+        let (expiry, today) = node.expiry_dates(snapshot, &hub_zone)?;
+        Some((node, expiry, roll_expiry(expiry, &node.billing_cycle, today)?))
     });
-    let mut renewed = Vec::new();
-    for (node, expiry, next) in renewals {
-        let date = next.to_string();
-        app.db.set_expiry(node.id, &date)?;
+    let renewed = due.map(|(node, expiry, next)| {
+        app.db.set_expiry(node.id, &next.to_string())?;
         info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
-        renewed.push((node.name.as_str(), format!("{expiry} → {date}")));
-    }
+        Ok((node.name.as_str(), format!("{expiry} → {next}")))
+    }).collect::<Result<Vec<_>>>()?;
     notify::renewed(app, renewed);
     Ok(())
 }
@@ -156,15 +154,16 @@ pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
     Duration::from_secs((900 - now.timestamp().rem_euclid(900)) as u64)
 }
 
-async fn commit_batches(app: Shared) {
-    let mut interval = time::interval(db::BATCH);
-    loop {
-        interval.tick().await;
-        let flush = app.db_task(|database| {
-            database.commit_batch();
-            Ok(())
-        });
-        let _ = flush.await;
+impl App {
+    async fn commit_batches(self: Shared) {
+        let mut schedule = time::interval(db::BATCH);
+        loop {
+            schedule.tick().await;
+            let _ = self.db_task(|db| {
+                db.commit_batch();
+                Ok(())
+            }).await;
+        }
     }
 }
 
@@ -191,19 +190,20 @@ async fn housekeeping(app: Shared) {
     loop {
         attempt("rolling expiry dates", renew_online_nodes(&app));
         attempt("expiring sessions", app.db.expire_sessions());
-        let dispatch = |job, result| {
-            if let Some(Some(note)) = attempt(job, result) {
+        for (job, digest) in [
+            ("expiry digest", notify::expiry_digest as fn(&App, DateTime<Utc>) -> Result<Option<notify::Note>>),
+            ("fleet digest", notify::fleet_digest),
+        ] {
+            if let Some(note) = attempt(job, digest(&app, Utc::now())).flatten() {
                 notify::send(&app, note);
             }
-        };
-        dispatch("expiry digest", notify::expiry_digest(&app, Utc::now()));
-        dispatch("fleet digest", notify::fleet_digest(&app, Utc::now()));
-        let hour = Utc::now().timestamp().div_euclid(3_600);
-        if last_folded_hour.replace(hour) != Some(hour) {
+        }
+        let current = Utc::now().timestamp().div_euclid(3_600);
+        if last_folded_hour.replace(current) != Some(current) {
             attempt("maintaining history", app.db_task(maintain_history).await);
             netdiag::sweep_rbl(&app).await;
         }
-        tokio::time::sleep(next_quarter_delay(Utc::now())).await;
+        time::sleep(next_quarter_delay(Utc::now())).await;
     }
 }
 
@@ -331,23 +331,20 @@ pub(crate) fn router(app: Shared) -> Router {
     .layer(RequestBodyLimitLayer::new(64 * 1024));
 
     let gitops_upload = mount_routes!(Router::new(), "/api/admin/gitops/import" => post(gitops::import_gitops))
-        .layer(RequestBodyLimitLayer::new(600 * 1024))
-        .with_state(app.clone());
+        .layer(RequestBodyLimitLayer::new(600 * 1024));
 
     let chunked_uploads = mount_routes!(
         Router::new(),
         "/api/db/restore" => post(api::db_restore),
         "/api/themes" => post(api::upload_theme),
     )
-    .layer(RequestBodyLimitLayer::new(api::MAX_CHUNK))
-    .with_state(app.clone());
+    .layer(RequestBodyLimitLayer::new(api::MAX_CHUNK));
 
     let public_subscribe = mount_routes!(
         Router::new(),
         "/api/status-pages/{slug}/subscribe" => post(api::subscribe_status_page).options(api::subscribe_status_page_preflight),
     )
-    .layer(RequestBodyLimitLayer::new(64 * 1024))
-    .with_state(app.clone());
+    .layer(RequestBodyLimitLayer::new(64 * 1024));
 
     let agent_and_machine = mount_routes!(
         Router::new(),
@@ -362,46 +359,32 @@ pub(crate) fn router(app: Shared) -> Router {
         "/mcp" => post(mcp::handle),
         "/agent/{arch}" => get(relay::agent_binary),
     )
-    .layer(RequestBodyLimitLayer::new(64 * 1024))
-    .with_state(app.clone());
+    .layer(RequestBodyLimitLayer::new(64 * 1024));
 
     // Keep subscription preflight outside the browser write guard and
     // machine endpoints outside the browser response mapper.
     let writes = axum::middleware::from_fn(api::same_origin_writes);
     let errors = axum::middleware::map_response(api::plain_errors);
     let encoding = tower_http::compression::CompressionLayer::new().compress_when(compressible());
-    public_and_panel
+    let routes = public_and_panel
         .merge(gitops_upload)
         .merge(chunked_uploads)
         .layer(writes)
         .merge(public_subscribe)
         .layer(errors)
         .merge(agent_and_machine)
-        .layer(encoding)
-        .with_state(app)
-}
-
-async fn handle_accept_error(tracker: &failure_log::Recurring, err: std::io::Error) {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
-    if !matches!(err.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset) {
-        tracker.failed(err.raw_os_error(), &err);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+        .layer(encoding);
+    routes.with_state(app)
 }
 
 async fn wait_shutdown() {
-    let term = async {
-        #[cfg(unix)]
-        if let Ok(mut events) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            events.recv().await;
-            return;
-        }
-        std::future::pending::<()>().await;
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = term => {}
+    #[cfg(unix)]
+    select! {
+        _ = signal::ctrl_c() => (),
+        () = platform::terminated() => (),
     }
+    #[cfg(not(unix))]
+    let _ = signal::ctrl_c().await;
     info!("shutting down");
     db::halt();
 }
@@ -415,12 +398,11 @@ struct Connections {
 }
 
 impl Connections {
-    fn accept(&self, stream: tokio::net::TcpStream, peer: SocketAddr) {
+    fn accept(&self, stream: TcpStream, peer: SocketAddr) {
         use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-        use tower::ServiceExt;
 
         #[cfg(unix)]
-        let _ = rustix::net::sockopt::set_tcp_user_timeout(&stream, 60_000);
+        platform::set_timeout(&stream);
         let service = self.routes.clone().map_request(move |mut request: axum::http::Request<hyper::body::Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
             request
@@ -428,13 +410,15 @@ impl Connections {
         let io = TokioIo::new(stream);
         let connection = self.http.serve_connection(io, TowerToHyperService::new(service));
         let mut draining = self.stop.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             let mut active = std::pin::pin!(connection.with_upgrades());
-            tokio::select! {
-                _ = active.as_mut() => return,
-                _ = draining.changed() => active.as_mut().graceful_shutdown(),
+            select! {
+                _ = active.as_mut() => (),
+                _ = draining.changed() => {
+                    active.as_mut().graceful_shutdown();
+                    let _ = active.await;
+                }
             }
-            let _ = active.await;
         });
     }
 }
@@ -444,17 +428,23 @@ async fn serve(listener: TcpListener, routes: Router) {
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(hyper_util::rt::TokioTimer::new());
     let connections = Connections { http, routes, stop };
-    let failures = failure_log::Recurring::new("accepting a connection");
+    let failures = Recurring::new("accepting a connection");
     let mut shutdown = std::pin::pin!(wait_shutdown());
+    use std::io::ErrorKind as Io;
     loop {
-        tokio::select! {
+        let accepted = select! {
             () = &mut shutdown => break,
-            result = listener.accept() => match result {
-                Err(err) => handle_accept_error(&failures, err).await,
-                Ok((stream, peer)) => {
-                    failures.succeeded();
-                    connections.accept(stream, peer);
-                }
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                failures.succeeded();
+                connections.accept(stream, peer);
+            }
+            Err(err) if matches!(err.kind(), Io::ConnectionAborted | Io::ConnectionRefused | Io::ConnectionReset) => (),
+            Err(err) => {
+                failures.failed(err.raw_os_error(), &err);
+                time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
@@ -464,34 +454,41 @@ async fn serve(listener: TcpListener, routes: Router) {
 }
 
 #[cfg(unix)]
-pub(crate) fn raise_open_files() {
-    use rustix::process::{getrlimit, setrlimit, Resource};
-    const TARGET_NOFILE: u64 = 65_536;
-    let mut lim = getrlimit(Resource::Nofile);
-    let Some(cur) = lim.current else {
-        return;
-    };
-    let target = lim.maximum.map_or(TARGET_NOFILE, |hard| hard.min(TARGET_NOFILE));
-    let mut effective = cur;
-    if cur < target {
-        lim.current = Some(target);
-        match setrlimit(Resource::Nofile, lim) {
-            Ok(()) => effective = target,
-            Err(err) => warn!("open-file limit could not be raised from {cur}: {err}"),
+mod platform {
+    use rustix::{net::sockopt, process::{self, Resource::Nofile}};
+    use tokio::{net::TcpStream, signal::unix::{signal, SignalKind}};
+
+    pub(super) async fn terminated() {
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => { stream.recv().await; }
+            Err(_) => std::future::pending::<()>().await,
         }
     }
-    if effective < TARGET_NOFILE {
-        warn!(
-            "open-file limit is {effective}, and the hub stops accepting connections near it. Raise \
-             LimitNOFILE for the service, or --ulimit nofile for the container"
-        );
-    } else if effective > cur {
-        info!("open-file limit raised from {cur} to {effective}");
+
+    pub(super) fn set_timeout(stream: &TcpStream) {
+        let _ = sockopt::set_tcp_user_timeout(stream, 60_000);
+    }
+
+    pub(super) fn raise_open_files() {
+        const GOAL: u64 = 65_536;
+        let mut limit = process::getrlimit(Nofile);
+        let Some(current) = limit.current else { return };
+        let wanted = limit.maximum.unwrap_or(GOAL).min(GOAL);
+        let mut effective = current;
+        if wanted > current {
+            limit.current = Some(wanted);
+            match process::setrlimit(Nofile, limit) {
+                Ok(()) => effective = wanted,
+                Err(err) => tracing::warn!("open-file limit could not be raised from {current}: {err}"),
+            }
+        }
+        if effective < GOAL {
+            tracing::warn!("open-file limit is {effective}, and the hub stops accepting connections near it. Raise LimitNOFILE for the service, or --ulimit nofile for the container");
+        } else if effective > current {
+            tracing::info!("open-file limit raised from {current} to {effective}");
+        }
     }
 }
-
-#[cfg(not(unix))]
-pub(crate) fn raise_open_files() {}
 
 pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
     [("0.0.0.0:0", "1.1.1.1:80"), ("[::]:0", "[2606:4700:4700::1111]:80")]
@@ -504,14 +501,16 @@ pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
 }
 
 pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
-    if !site.is_empty() {
-        return site.to_owned();
+    match site {
+        "" => {
+            let mut address = listen;
+            if address.ip().is_unspecified() {
+                address.set_ip(detect_outbound_ip().unwrap_or(listen.ip()));
+            }
+            format!("http://{address}")
+        }
+        configured => configured.to_owned(),
     }
-    let mut endpoint = listen;
-    if listen.ip().is_unspecified() {
-        endpoint.set_ip(detect_outbound_ip().unwrap_or(listen.ip()));
-    }
-    format!("http://{endpoint}")
 }
 
 pub(crate) fn warn_exposure(listen: SocketAddr, advertised: &str) {
@@ -520,34 +519,23 @@ pub(crate) fn warn_exposure(listen: SocketAddr, advertised: &str) {
         return;
     }
     let port = listen.port();
-    let bind_hint = if running_in_container() {
-        format!(
-            "publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when \
-             the proxy shares the container's network; under host networking, --listen 127.0.0.1:{port} instead"
-        )
-    } else {
-        format!("--listen 127.0.0.1:{port}")
+    let local = format!("--listen 127.0.0.1:{port}");
+    let bind_hint = match running_in_container() {
+        true => format!("publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when the proxy shares the container's network; under host networking, {local} instead"),
+        false => local,
     };
-    if plain_http {
-        warn!(
-            "this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. \
-             Put it behind a TLS reverse proxy and close this port: {bind_hint}"
-        );
-    } else {
-        warn!(
-            "listening on {} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}",
-            listen
-        );
+    match plain_http {
+        true => warn!("this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. Put it behind a TLS reverse proxy and close this port: {bind_hint}"),
+        false => warn!("listening on {listen} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}"),
     }
 }
 
 fn authority_is_loopback(authority: &str) -> bool {
     let head = authority.split('/').next().unwrap_or("");
     let host_port = head.rsplit('@').next().unwrap_or("");
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
     };
     host.is_empty() || host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
@@ -569,64 +557,52 @@ pub(crate) fn rotate_emergency_password(db: &Db) -> Result<String> {
 }
 
 pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
-    if app.db.read_settings(|s| s.contains_key("admin_password_hash")) {
-        return Ok(());
+    if !app.db.read_settings(|s| s.contains_key("admin_password_hash")) {
+        let secret = rotate_emergency_password(&app.db)?;
+        let advice = "This is shown once. Change it, and set up GitHub sign-in, under Security.";
+        println!("\n  RustProbe hub is ready.\n\n  Sign in at {url}/admin\n  Emergency password: {secret}\n\n  {advice}\n");
     }
-    let secret = rotate_emergency_password(&app.db)?;
-    println!(
-        "\n  RustProbe hub is ready.\n\n  \
-         Sign in at {url}/admin\n  \
-         Emergency password: {secret}\n\n  \
-         This is shown once. Change it, and set up GitHub sign-in, under Security.\n"
-    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use axum::http::Uri;
-    use axum::response::Response;
-    use chrono::{Local, TimeZone};
-    use tower::ServiceExt;
-
     use super::*;
-    use crate::agent_ws::Agent;
-    use crate::TempDir;
+    use axum::{body::Body, http::{Request, Uri}, response::Response};
+    use chrono::{FixedOffset, Local, TimeZone};
+    use crate::{agent_ws::Agent, TempDir};
 
     fn mk_app(site: &str) -> App {
         let mut app = App::for_test(Db::memory());
-        app.site = site.to_owned();
+        app.web.site = site.to_owned();
         app
     }
 
     fn json_request(method: &str, uri: &str, site: &str) -> axum::http::request::Builder {
-        axum::http::Request::builder().method(method).uri(uri)
-            .header("sec-fetch-site", site)
-            .header(header::CONTENT_TYPE, "application/json")
+        let builder = Request::builder().uri(uri).method(method);
+        builder.header(header::CONTENT_TYPE, "application/json").header("sec-fetch-site", site)
     }
 
     #[tokio::test(start_paused = true)]
     async fn batch_committer_flushes_metrics_on_tick() {
         let dir = TempDir::new("rt-batch");
         let path = dir.0.join("hub.db").to_string_lossy().into_owned();
-        let app = Arc::new(App::for_test(Db::open(&path).unwrap()));
+        let app = Shared::new(App::for_test(Db::open(&path).unwrap()));
         let nid = app.db.seed_node("n1", false, "tok");
         let observer = db::open_read_only(&path).unwrap();
         let count_rows = || observer.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
-        tokio::spawn(commit_batches(app.clone()));
-        tokio::time::sleep(db::BATCH / 2).await;
+        spawn(app.clone().commit_batches());
+        time::sleep(db::BATCH / 2).await;
         let sample = crate::tsdb::MetricSample { ts: 60, cpu: 2.5, ..Default::default() };
         app.db.insert_metric(nid, &sample).unwrap();
         assert_eq!(count_rows(), 0);
-        tokio::time::sleep(db::BATCH).await;
+        time::sleep(db::BATCH).await;
         assert_eq!(count_rows(), 1);
     }
 
     #[tokio::test]
     async fn admin_writes_require_the_right_session_and_distinguish_missing_from_invalid_ids() {
-        let app = Arc::new(App::for_test(Db::memory()));
+        let app = Shared::new(App::for_test(Db::memory()));
         let routes = router(app.clone());
         let staff = crate::auth::sha256("staff");
         let manager = crate::auth::sha256("manager");
@@ -635,7 +611,7 @@ mod tests {
         let request = |method: &str, path: &str, session: &str, body: &'static str| {
             let req = json_request(method, path, "same-origin")
                 .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
-                .body(axum::body::Body::from(body))
+                .body(Body::from(body))
                 .unwrap();
             routes.clone().oneshot(req)
         };
@@ -672,39 +648,36 @@ mod tests {
 
     #[tokio::test]
     async fn router_applies_body_limits_csrf_and_compression_correctly() {
-        let routes = router(Arc::new(App::for_test(Db::memory())));
+        let routes = router(Shared::new(App::for_test(Db::memory())));
         let make_req = |method: &str, uri: &str, len: usize, site: &str| {
             json_request(method, uri, site)
                 .header(header::CONTENT_LENGTH, len)
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
-                .body(axum::body::Body::from(vec![b' '; len]))
+                .body(Body::from(vec![b' '; len]))
                 .unwrap()
         };
-        let call = |method: &str, uri: &str, len: usize, site: &str| {
-            let fut = routes.clone().oneshot(make_req(method, uri, len, site));
-            async move {
-                let resp = fut.await.unwrap();
-                let st = resp.status();
-                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-                (st, String::from_utf8_lossy(&bytes).into_owned())
+        let login = "/api/auth/login";
+        let too_large = StatusCode::PAYLOAD_TOO_LARGE;
+        let denied = StatusCode::UNAUTHORIZED;
+        let limit = 65 * 1024;
+        for (method, uri, len, site, expected, message) in [
+            ("POST", login, limit, "same-origin", too_large, Some("提交的内容过大")),
+            ("POST", login, 1024, "same-site", StatusCode::FORBIDDEN, Some("请求来自其他网站，已拒绝")),
+            ("GET", "/api/badge/summary.svg", 0, "none", StatusCode::OK, None),
+            ("GET", "/api/incidents", 0, "none", StatusCode::OK, None),
+            ("GET", "/api/metrics", 0, "same-origin", denied, None),
+            ("POST", "/api/db/restore", limit, "same-origin", denied, None),
+            ("POST", "/api/db/restore", api::MAX_CHUNK + 1, "same-origin", too_large, None),
+            ("POST", "/api/themes", limit, "same-origin", denied, None),
+            ("POST", "/api/themes", api::MAX_CHUNK + 1, "same-origin", too_large, None),
+        ] {
+            let request = make_req(method, uri, len, site);
+            let reply = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), expected, "{method} {uri}, {site}, {len}");
+            let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+            if let Some(text) = message {
+                assert_eq!(String::from_utf8_lossy(&bytes), text, "{uri}, {site}");
             }
-        };
-
-        assert_eq!(
-            call("POST", "/api/auth/login", 65 * 1024, "same-origin").await,
-            (StatusCode::PAYLOAD_TOO_LARGE, "提交的内容过大".to_owned())
-        );
-        assert_eq!(
-            call("POST", "/api/auth/login", 1024, "same-site").await,
-            (StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝".to_owned())
-        );
-        assert_eq!(call("GET", "/api/badge/summary.svg", 0, "none").await.0, StatusCode::OK);
-        assert_eq!(call("GET", "/api/incidents", 0, "none").await.0, StatusCode::OK);
-        assert_eq!(call("GET", "/api/metrics", 0, "same-origin").await.0, StatusCode::UNAUTHORIZED);
-
-        for path in ["/api/db/restore", "/api/themes"] {
-            assert_eq!(call("POST", path, 65 * 1024, "same-origin").await.0, StatusCode::UNAUTHORIZED);
-            assert_eq!(call("POST", path, api::MAX_CHUNK + 1, "same-origin").await.0, StatusCode::PAYLOAD_TOO_LARGE);
         }
 
         let health = routes.clone().oneshot(make_req("GET", "/healthz", 0, "none")).await.unwrap();
@@ -719,14 +692,19 @@ mod tests {
 
     #[test]
     fn billing_rollover_and_quarter_hour_schedule() {
-        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
-        assert_eq!(roll_expiry(d("2026-01-31"), "monthly", d("2026-02-01")), Some(d("2026-02-28")));
-        assert_eq!(roll_expiry(d("2026-03-10"), "60m", d("2026-08-28")), Some(d("2031-03-10")));
-        assert_eq!(roll_expiry(d("2026-08-28"), "monthly", d("2026-08-28")), None);
-        assert_eq!(roll_expiry(d("2020-01-01"), "once", d("2026-08-28")), None);
+        let date = |text: &str| text.parse::<NaiveDate>().unwrap();
+        for (start, cycle, now, expected) in [
+            ("2026-01-31", "monthly", "2026-02-01", Some("2026-02-28")),
+            ("2026-03-10", "60m", "2026-08-28", Some("2031-03-10")),
+            ("2026-08-28", "monthly", "2026-08-28", None),
+            ("2020-01-01", "once", "2026-08-28", None),
+        ] {
+            let actual = roll_expiry(date(start), cycle, date(now));
+            assert_eq!(actual, expected.map(date), "{start} {cycle} {now}");
+        }
 
         let app = mk_app("");
-        let yesterday = (Local::now().date_naive() - chrono::Days::new(1)).to_string();
+        let yesterday = Local::now().date_naive().pred_opt().unwrap().to_string();
         let expired = |name: &str, token| {
             let node = db::Node { name: name.into(), billing_cycle: "monthly".into(), ..Default::default() };
             let id = app.db.create_node(&node, token).unwrap();
@@ -741,14 +719,14 @@ mod tests {
         assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
         assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);
 
-        let nepal = chrono::FixedOffset::east_opt(5 * 3_600 + 45 * 60).unwrap();
+        let nepal = FixedOffset::east_opt(345 * 60).unwrap();
         let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
         assert_eq!(next_quarter_delay(dt).as_secs(), 30);
     }
 
     #[test]
     fn compression_cookie_and_exposure_guards() {
-        let mut resp = Response::new(axum::body::Body::from("a".repeat(1024)));
+        let mut resp = Response::new(Body::from("a".repeat(1024)));
         resp.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         assert!(compressible().should_compress(&resp));
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store, no-transform".parse().unwrap());
@@ -773,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn spa_fallback_rejects_unknown_api_and_stale_assets() {
-        let app = Arc::new(mk_app("http://localhost:8080"));
+        let app = Shared::new(mk_app("http://localhost:8080"));
         let hit = |p: &str| frontend::serve((axum::extract::State(app.clone()), HeaderMap::new()), p.parse::<Uri>().unwrap());
         assert_eq!(hit("/api/missing").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(hit("/assets/missing-hash.js").await.status(), StatusCode::NOT_FOUND);
@@ -784,12 +762,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_http1_connection_times_out() {
         use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, Router::new()));
-        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = listener.local_addr().expect("test address");
+        let server = spawn(serve(listener, Router::new()));
+        let mut conn = TcpStream::connect(endpoint).await.unwrap();
         let mut sink = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(31), conn.read_to_end(&mut sink)).await;
+        let closed = time::timeout(Duration::from_secs(31), conn.read_to_end(&mut sink)).await;
+        server.abort();
         assert!(matches!(closed, Ok(Ok(_))));
     }
 }

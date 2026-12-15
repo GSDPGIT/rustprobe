@@ -2,16 +2,15 @@
 
 use super::flow::*;
 use axum::response::Redirect;
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::session::{
     failure_cookie, format_cookie, issue_sso_session, percent_encode, random_token, read_cookie, sso_epoch,
     strip_port, with_cookies,
 };
-use crate::api::answer;
+use crate::api::{answer, INTERNAL};
 
-pub const GITHUB_IDS: &str = "github_user_ids";
+pub(crate) const GITHUB_IDS: &str = "github_user_ids";
 
 const GH_STATE_COOKIE: &str = "rustprobe_oauth_state";
 const OIDC_STATE_COOKIE: &str = "rustprobe_oidc_state";
@@ -20,7 +19,7 @@ const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const OIDC_MAX_PENDING: usize = 1024;
 
 #[derive(Deserialize, Default)]
-pub struct Callback {
+pub(crate) struct Callback {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -33,7 +32,7 @@ struct Provider {
     fallback: &'static str,
 }
 
-const GITHUB: Provider = Provider { cookie: GH_STATE_COOKIE, lifetime: 600, fallback: crate::api::INTERNAL };
+const GITHUB: Provider = Provider { cookie: GH_STATE_COOKIE, lifetime: 600, fallback: INTERNAL };
 const OIDC: Provider = Provider {
     cookie: OIDC_STATE_COOKIE,
     lifetime: OIDC_STATE_TTL.as_secs() as i64,
@@ -49,6 +48,11 @@ impl Provider {
     fn finish(&self, secure: bool, cookie: String) -> Response {
         let clear = format_cookie(self.cookie, "", 0, secure);
         with_cookies(Redirect::to("/admin/nodes"), [clear, cookie])
+    }
+
+    fn signed_in(&self, app: &App, headers: &HeaderMap, remote: std::net::IpAddr, label: String, cookie: String) -> Response {
+        crate::notify::signed_in(app, &label, client_ip(app, headers, remote));
+        self.finish(app.secure_cookies(headers), cookie)
     }
 
     fn reject(&self, secure: bool, error: anyhow::Error) -> Response {
@@ -162,9 +166,7 @@ struct GithubToken {
 
 async fn gh_exchange_code(app: &App, code: &str) -> Result<String> {
     let (id, secret) = app.db.get(GH_ID).zip(app.db.get(GH_SECRET)).context(Shown(GH_SETUP.into()))?;
-    if !github_enabled(app) {
-        refuse!("没有配置允许登录的 GitHub 账号 ID");
-    }
+    require!(github_enabled(app), "没有配置允许登录的 GitHub 账号 ID");
     let request = app
         .http
         .post("https://github.com/login/oauth/access_token")
@@ -223,13 +225,11 @@ async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<GhProfile> {
             .context(format!("user response ({status}): {excerpt}"))
             .context(Shown(reason))
     })?;
-    if !status.is_success() || profile.id <= 0 {
-        refuse!("GitHub 未返回有效的账号身份");
-    }
+    require!(status.is_success() && profile.id > 0, "GitHub 未返回有效的账号身份");
     Ok(profile)
 }
 
-pub async fn github_callback(
+pub(crate) async fn github_callback(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Query(q): Query<Callback>,
 ) -> Response {
@@ -260,9 +260,7 @@ pub async fn github_callback(
         Err(error) => rejected(error),
         Ok((login, session)) => {
             app.github_callbacks.succeeded();
-            let ip = client_ip(&app, &headers, peer.ip());
-            crate::notify::signed_in(&app, &format!("GitHub {login}"), ip);
-            GITHUB.finish(secure, session)
+            GITHUB.signed_in(&app, &headers, peer.ip(), format!("GitHub {login}"), session)
         }
     }
 }
@@ -312,27 +310,23 @@ fn oidc_store() -> &'static Mutex<HashMap<String, PendingOidc>> {
 }
 
 fn oidc_callback_url(app: &App, headers: &HeaderMap) -> Result<String> {
-    if let Some(site) = configured_site(app) {
-        let parsed = reqwest::Url::parse(&site)?;
-        if parsed.scheme() != "https" && !parsed.host_str().is_some_and(is_loopback) {
-            refuse!("生产环境下的 OIDC 回调要求 HTTPS");
+    let base = match configured_site(app) {
+        Some(site) => {
+            let parsed = reqwest::Url::parse(&site)?;
+            require!(parsed.scheme() == "https" || parsed.host_str().is_some_and(is_loopback),
+                "生产环境下的 OIDC 回调要求 HTTPS");
+            site
         }
-        return Ok(format!("{site}/api/auth/oidc/callback"));
-    }
-    let raw_host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("localhost");
-    let Some(host) = strip_port(raw_host) else {
-        refuse!("请求 Host 头格式无效");
+        None => {
+            let raw = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+            let authority = if raw.is_empty() { "localhost" } else { raw };
+            let host = strip_port(authority).context(Shown("请求 Host 头格式无效".into()))?;
+            require!(is_loopback(host), "生产环境启用 OIDC 前，请先配置 HTTPS 站点地址");
+            let scheme = if app.secure_cookies(headers) { "https" } else { "http" };
+            format!("{scheme}://{authority}")
+        }
     };
-    if !is_loopback(host) {
-        refuse!("生产环境启用 OIDC 前，请先配置 HTTPS 站点地址");
-    }
-    let scheme = if app.secure_cookies(headers) { "https" } else { "http" };
-    Ok(format!("{scheme}://{raw_host}/api/auth/oidc/callback"))
+    Ok(format!("{base}/api/auth/oidc/callback"))
 }
 
 fn validate_oidc_url(raw: &str) -> Result<reqwest::Url> {
@@ -523,9 +517,7 @@ fn verify_id_token(jwt: &str, jwks: JwkSet, issuer: &str, client_id: &str, nonce
         || claims.iat > now + 60
         || claims.nbf.is_some_and(|nbf| nbf > now + 60)
         || !constant_eq(claims.nonce.as_bytes(), nonce.as_bytes());
-    if bad_claims {
-        refuse!("OIDC ID Token 的发行者、受众、有效期或随机数校验失败");
-    }
+    require!(!bad_claims, "OIDC ID Token 的发行者、受众、有效期或随机数校验失败");
     Ok(claims.sub)
 }
 
@@ -540,9 +532,7 @@ pub async fn oidc_callback(
             .remove(state)
             .filter(|p| p.created.elapsed() < OIDC_STATE_TTL)
             .context(Shown("登录已过期，请从登录页重新开始".into()))?;
-        if q.error.is_some() {
-            refuse!("身份提供方拒绝了登录");
-        }
+        require!(q.error.is_none(), "身份提供方拒绝了登录");
         if !oidc_enabled(&app)
             || sso_epoch(&app, "oidc")? != pending.epoch
             || oidc_callback_url(&app, &headers)? != pending.redirect_uri
@@ -592,9 +582,8 @@ pub async fn oidc_callback(
             verify_id_token(&token.id_token, jwks, &pending.meta.issuer, client_id.trim(), &pending.nonce)?;
 
         let allowed = app.db.auth_setting("oidc_admin_subjects")?.unwrap_or_default();
-        if !allowed.split(',').map(str::trim).any(|s| s == sub) {
-            refuse!("当前 SSO 账号不在允许登录的名单里");
-        }
+        let listed = allowed.split(',').map(str::trim).any(|s| s == sub);
+        require!(listed, "当前 SSO 账号不在允许登录的名单里");
         let cookie = issue_sso_session(&app, &headers, "oidc", &sub, &pending.epoch)?;
         Ok((cookie, sub))
     }
@@ -603,12 +592,8 @@ pub async fn oidc_callback(
     match outcome {
         Ok((cookie, sub)) => {
             let clean = crate::db::reported_text(&sub, 64);
-            crate::notify::signed_in(
-                &app,
-                &format!("{} ({clean})", oidc_name(&app)),
-                client_ip(&app, &headers, peer.ip()),
-            );
-            OIDC.finish(app.secure_cookies(&headers), cookie)
+            let label = format!("{} ({clean})", oidc_name(&app));
+            OIDC.signed_in(&app, &headers, peer.ip(), label, cookie)
         }
         Err(err) => {
             warn!("OIDC sign-in refused: {err:#}");
@@ -618,43 +603,35 @@ pub async fn oidc_callback(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::auth::session::{COOKIE, FAILURE_COOKIE};
+#[tokio::test]
+async fn github_callback_guards_and_account_admission() {
+    use crate::auth::{fixture, session::{COOKIE, FAILURE_COOKIE}};
+    let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
 
-    #[tokio::test]
-    async fn github_callback_guards_and_account_admission() {
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
-        let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
-
-        app.db.set("github_allowed_users", "Alice,bob,id:2121").unwrap();
-        app.db.set(GITHUB_IDS, "alice:1001").unwrap();
-        assert!(admit_gh_account(&app, "renamed", "2121").is_ok());
-        assert!(admit_gh_account(&app, "ALICE", "1001").is_ok());
-        assert!(admit_gh_account(&app, "bob", "3434").is_err());
-        assert!(admit_gh_account(&app, "alice", "2002").is_err());
-        assert!(admit_gh_account(&app, "stranger", "9999").is_err());
-
-        // Missing or mismatched OAuth state never issues session cookie
-        let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
-        let res = github_callback((State(app.clone()), peer, HeaderMap::new()), Query(q)).await;
-        assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
-        let cookies: Vec<_> =
-            res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
-        assert!(!cookies.iter().any(|c| c.starts_with(&format!("{COOKIE}="))));
-        assert!(cookies.iter().any(|c| c.starts_with(&format!("{FAILURE_COOKIE}="))));
-
-        // Access denied carries its own message
-        let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, format!("{GH_STATE_COOKIE}=abc").parse().unwrap());
-        let denied =
-            Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
-        let res = github_callback((State(app), peer, h), Query(denied)).await;
-        let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
-        assert!(res
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .any(|c| c.to_str().unwrap().starts_with(&expected)));
+    app.db.set("github_allowed_users", "Alice,bob,id:2121").unwrap();
+    app.db.set(GITHUB_IDS, "alice:1001").unwrap();
+    for (name, id, allowed) in [
+        ("renamed", "2121", true),
+        ("ALICE", "1001", true),
+        ("bob", "3434", false),
+        ("alice", "2002", false),
+        ("stranger", "9999", false),
+    ] {
+        assert_eq!(admit_gh_account(&app, name, id).is_ok(), allowed, "{name} / {id}");
     }
+
+    // Missing or mismatched OAuth state never issues session cookie
+    let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
+    let res = github_callback(fixture::peer(&app, HeaderMap::new()), Query(q)).await;
+    assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
+    let has_cookie = |name: &str| fixture::cookies(&res).any(|c| c.starts_with(&format!("{name}=")));
+    assert!(!has_cookie(COOKIE));
+    assert!(has_cookie(FAILURE_COOKIE));
+
+    let state = format!("{GH_STATE_COOKIE}=abc").parse().unwrap();
+    let headers = HeaderMap::from_iter([(header::COOKIE, state)]);
+    let denied = Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
+    let res = github_callback(fixture::peer(&app, headers), Query(denied)).await;
+    let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
+    assert!(fixture::cookies(&res).any(|c| c.starts_with(&expected)));
 }

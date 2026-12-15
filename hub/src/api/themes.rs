@@ -183,7 +183,7 @@ async fn apply_package(
     permit: SemaphorePermit<'static>,
     install: impl FnOnce(&std::path::Path) -> anyhow::Result<frontend::Theme> + Send + 'static,
 ) -> anyhow::Result<frontend::Theme> {
-    let root = app.themes.clone();
+    let root = app.web.themes.clone();
     tokio::task::spawn_blocking(move || {
         let _hold = permit;
         install(&root)
@@ -199,7 +199,7 @@ pub async fn upload_theme(
     let Ok(permit) = THEME_APPLY.try_acquire() else {
         return answer(StatusCode::CONFLICT, INSTALL_BUSY);
     };
-    let local_path = |name: &str| app.themes.join(name).to_string_lossy().into_owned();
+    let local_path = |name: &str| app.web.themes.join(name).to_string_lossy().into_owned();
     let target = UploadTarget {
         slot: &THEME_UPLOAD,
         limit: MAX_THEME,
@@ -241,7 +241,7 @@ pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> R
 }
 
 pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    match frontend::preview(&app.themes, &short) {
+    match frontend::preview(&app.web.themes, &short) {
         Some(png) => {
             let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
             (headers, png).into_response()
@@ -254,7 +254,7 @@ pub async fn delete_theme(Admin(app): Admin, Path(short): Path<String>) -> Respo
     let Ok(_permit) = THEME_APPLY.try_acquire() else {
         return answer(StatusCode::CONFLICT, INSTALL_BUSY);
     };
-    reply::empty(frontend::remove(&app.themes, &short))
+    reply::empty(frontend::remove(&app.web.themes, &short))
 }
 
 fn config_storage_key(short: &str) -> Option<String> {

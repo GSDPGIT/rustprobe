@@ -175,8 +175,8 @@ pub async fn status_page_rss(
         Err(err) => return with_public_cors(fail(err)),
     };
 
-    let base_url = if !app.site.is_empty() {
-        app.site.trim_end_matches('/').to_owned()
+    let base_url = if !app.web.site.is_empty() {
+        app.web.site.trim_end_matches('/').to_owned()
     } else if let Some(cfg) = app.db.get("site_url").filter(|s| !s.trim().is_empty()) {
         cfg.trim().trim_end_matches('/').to_owned()
     } else if let Some(host) = headers

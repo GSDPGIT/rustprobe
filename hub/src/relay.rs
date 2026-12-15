@@ -9,53 +9,50 @@ use std::{
 
 use axum::body::{Body, Bytes};
 use axum::http::HeaderName;
-use base64::Engine;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_core::Stream;
-use ring::signature::{UnparsedPublicKey, ED25519};
+use ring::signature;
 use sha2::{Digest, Sha256};
+use tokio::{sync::{oneshot, Semaphore, SemaphorePermit}, time};
 use tracing::warn;
 
 use crate::{api, egress};
 
-pub const AGENT_REPO: &str = "GSDPGIT/rustprobe";
-pub const HUB_REPO: &str = "GSDPGIT/rustprobe";
-
+const DEFAULT_REPO: &str = "GSDPGIT/rustprobe";
 const RELAY_CONCURRENCY: usize = 4;
 const RELAY_QUEUE_WAIT: Duration = Duration::from_secs(30);
 const RELAY_FETCH_BUDGET: Duration = Duration::from_secs(55);
 const RELAY_TRANSFER_CAP: Duration = Duration::from_secs(180);
 const MAX_AGENT_BYTES: usize = 16 << 20;
 
-static RELAY_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RELAY_CONCURRENCY);
+static RELAY_SEMAPHORE: Semaphore = Semaphore::const_new(RELAY_CONCURRENCY);
 
 const AGENT_PUBKEY: [u8; 32] = [
     0x5c, 0x09, 0x70, 0x7d, 0x14, 0x8f, 0x3c, 0xe0, 0x9a, 0x90, 0xf7, 0xbb, 0x05, 0xfd, 0x2d, 0xcb, 0xf5,
     0x2c, 0x77, 0x84, 0x70, 0x55, 0xfe, 0x2f, 0x79, 0x2c, 0xfe, 0x14, 0x57, 0xeb, 0x1b, 0xa5,
 ];
 
-fn env_override(keys: &[&str], default: &str) -> String {
-    keys.iter()
-        .find_map(|key| std::env::var(key).ok())
+fn component_repo(key: &str) -> String {
+    std::env::var(key).or_else(|_| std::env::var("RUSTPROBE_REPO"))
+        .ok()
         .map(|val| val.trim().to_owned())
         .filter(|val| !val.is_empty())
-        .unwrap_or_else(|| default.to_owned())
+        .unwrap_or_else(|| DEFAULT_REPO.to_owned())
 }
 
-pub fn agent_repo() -> String {
-    env_override(&["RUSTPROBE_AGENT_REPO", "RUSTPROBE_REPO"], AGENT_REPO)
+pub(crate) fn agent_repo() -> String {
+    component_repo("RUSTPROBE_AGENT_REPO")
 }
 
-pub fn hub_repo() -> String {
-    env_override(&["RUSTPROBE_HUB_REPO", "RUSTPROBE_REPO"], HUB_REPO)
+pub(crate) fn hub_repo() -> String {
+    component_repo("RUSTPROBE_HUB_REPO")
 }
 
-pub fn proxied(app: &App, url: String) -> String {
-    let Some(raw) = app.db.get("github_proxy") else { return url };
-    let prefix = raw.trim();
-    if egress::public_https_url(prefix).is_some() {
-        format!("{}/{url}", prefix.trim_end_matches('/'))
-    } else {
-        url
+pub(crate) fn proxied(app: &App, url: String) -> String {
+    let proxy = app.db.get("github_proxy");
+    match proxy.as_deref().map(str::trim) {
+        Some(base) if egress::public_https_url(base).is_some() => format!("{}/{url}", base.trim_end_matches('/')),
+        _ => url,
     }
 }
 
@@ -76,8 +73,8 @@ const POWERSHELL: Installer = Installer {
     script: include_str!("../../install.ps1"),
 };
 
-async fn reserve_download() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    tokio::time::timeout(RELAY_QUEUE_WAIT, RELAY_SEMAPHORE.acquire()).await.ok()?.ok()
+async fn reserve_download() -> Option<SemaphorePermit<'static>> {
+    time::timeout(RELAY_QUEUE_WAIT, RELAY_SEMAPHORE.acquire()).await.ok()?.ok()
 }
 
 fn queue_full() -> Response {
@@ -127,7 +124,7 @@ fn release_url(app: &App, path: &str) -> String {
 }
 
 fn verify_ed25519(key: &[u8], payload: &[u8], sig: &[u8]) -> bool {
-    UnparsedPublicKey::new(&ED25519, key).verify(payload, sig).is_ok()
+    signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(payload, sig).is_ok()
 }
 
 fn matches_arch_header(binary: &[u8], arch: &str) -> bool {
@@ -216,35 +213,29 @@ async fn download_bounded(app: &App, url: &str, label: &str, max_bytes: usize) -
     Ok(buf)
 }
 
-struct PermitStream<S> {
-    inner: S,
-    _release: tokio::sync::oneshot::Sender<()>,
+// Only verified, fully buffered responses reach the relay. Keep the permit
+// tied to the response body even after the chunk has been polled.
+struct Delivery {
+    payload: Option<Bytes>,
+    _release: oneshot::Sender<()>,
 }
 
-impl<S: Stream + Unpin> Stream for PermitStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
+impl Delivery {
+    fn hold(payload: Bytes, permit: SemaphorePermit<'static>) -> Self {
+        let (release, dropped) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = time::timeout(RELAY_TRANSFER_CAP, dropped).await;
+            drop(permit);
+        });
+        Self { payload: Some(payload), _release: release }
     }
 }
 
-fn attach_permit<S>(stream: S, permit: tokio::sync::SemaphorePermit<'static>) -> PermitStream<S> {
-    let (_release, dropped) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _hold = permit;
-        let _ = tokio::time::timeout(RELAY_TRANSFER_CAP, dropped).await;
-    });
-    PermitStream { inner: stream, _release }
-}
-
-struct SingleChunk(Option<Bytes>);
-
-impl Stream for SingleChunk {
+impl Stream for Delivery {
     type Item = Result<Bytes, std::convert::Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.0.take().map(Ok))
+        Poll::Ready(self.payload.take().map(Ok))
     }
 }
 
@@ -252,7 +243,7 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
     let Some(asset) = asset_for_arch(&arch) else {
         return api::answer(StatusCode::NOT_FOUND, "unknown architecture");
     };
-    let started = tokio::time::Instant::now();
+    let started = time::Instant::now();
     let Some(permit) = reserve_download().await else {
         return queue_full();
     };
@@ -282,7 +273,7 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
     };
 
     let remaining = RELAY_FETCH_BUDGET.saturating_sub(started.elapsed());
-    let (binary, sig, manifest, manifest_sig) = match tokio::time::timeout(remaining, fetch_all).await {
+    let (binary, sig, manifest, manifest_sig) = match time::timeout(remaining, fetch_all).await {
         Ok(Ok(verified)) => verified,
         Ok(Err(reason)) => return api::answer(StatusCode::BAD_GATEWAY, reason),
         Err(_) => {
@@ -293,7 +284,7 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
         }
     };
     let metadata = |name, bytes| {
-        let value = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let value = STANDARD.encode(bytes);
         (HeaderName::from_static(name), value)
     };
     let headers = [
@@ -302,7 +293,7 @@ pub(crate) async fn agent_binary(State(app): State<Shared>, Path(arch): Path<Str
         metadata("x-rustprobe-release", manifest),
         metadata("x-rustprobe-release-signature", manifest_sig),
     ];
-    let body = Body::from_stream(attach_permit(SingleChunk(Some(binary.into())), permit));
+    let body = Body::from_stream(Delivery::hold(binary.into(), permit));
     (headers, body).into_response()
 }
 
@@ -313,17 +304,10 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    struct EmptyStream;
-    impl Stream for EmptyStream {
-        type Item = ();
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Ready(None)
-        }
-    }
-
     #[test]
     fn ed25519_arch_and_manifest_verification_reject_tampering() {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let random = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).expect("test signing key");
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let pubk = kp.public_key().as_ref();
 
@@ -357,32 +341,37 @@ mod tests {
         app.db.set("github_proxy", "https://127.0.0.1/").unwrap();
         assert_eq!(latest_asset_url(&app, asset), direct);
 
-        let check = |a: &str, b: &str, hops: usize| {
-            egress::allow_redirect(&reqwest::Url::parse(a).unwrap(), &reqwest::Url::parse(b).unwrap(), hops)
-        };
-        assert!(check("https://github.com/a/b", "https://1.1.1.1/x", 1).is_ok());
-        assert!(check("https://github.com/a/b", "http://1.1.1.1/x", 1).is_err());
-        assert!(check("https://github.com/a/b", "https://127.0.0.1/x", 1).is_err());
-        assert!(check("https://github.com/a/b", "https://169.254.169.254/x", 1).is_err());
-        assert!(check("https://github.com/a/b", "https://1.1.1.1/x", 10).is_err());
+        let source = reqwest::Url::parse("https://github.com/a/b").unwrap();
+        for (destination, hops, permitted) in [
+            ("https://1.1.1.1/x", 1, true),
+            ("http://1.1.1.1/x", 1, false),
+            ("https://127.0.0.1/x", 1, false),
+            ("https://169.254.169.254/x", 1, false),
+            ("https://1.1.1.1/x", 10, false),
+        ] {
+            let target = reqwest::Url::parse(destination).unwrap();
+            let allowed = egress::allow_redirect(&source, &target, hops).is_ok();
+            assert_eq!(allowed, permitted, "{destination} after {hops} hops");
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn metered_permit_releases_on_drop_and_deadline() {
-        let held: Vec<_> = (1..RELAY_CONCURRENCY).map(|_| RELAY_SEMAPHORE.try_acquire().unwrap()).collect();
-        let stream = attach_permit(EmptyStream, RELAY_SEMAPHORE.try_acquire().unwrap());
-        tokio::task::yield_now().await;
+        use tokio::task::yield_now;
+        let reserve = || RELAY_SEMAPHORE.try_acquire().unwrap();
+        let held: Vec<_> = (1..RELAY_CONCURRENCY).map(|_| reserve()).collect();
+        let response = || Delivery::hold(Bytes::new(), reserve());
+        let stream = response();
+        yield_now().await;
         assert!(RELAY_SEMAPHORE.try_acquire().is_err());
-
         drop(stream);
-        tokio::task::yield_now().await;
-        let freed = RELAY_SEMAPHORE.try_acquire().unwrap();
-        drop(freed);
+        yield_now().await;
+        drop(reserve());
 
-        let stalled = attach_permit(EmptyStream, RELAY_SEMAPHORE.try_acquire().unwrap());
-        tokio::task::yield_now().await;
-        tokio::time::advance(RELAY_TRANSFER_CAP + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
+        let stalled = response();
+        yield_now().await;
+        time::advance(RELAY_TRANSFER_CAP + Duration::from_secs(1)).await;
+        yield_now().await;
         assert!(RELAY_SEMAPHORE.try_acquire().is_ok());
         drop((stalled, held));
     }

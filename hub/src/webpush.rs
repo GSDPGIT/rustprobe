@@ -2,7 +2,7 @@
 //! ECDH-P256 payload encryption) and iOS Scriptable widget generator (v5.0 D13).
 
 use crate::api::endpoint::*;
-use std::time::Duration;
+use std::{sync::{Arc, OnceLock}, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
@@ -32,16 +32,9 @@ fn decode_b64_flexible(input: &str) -> Result<Vec<u8>> {
     if let Ok(b) = B64_URL.decode(trimmed.as_bytes()) {
         return Ok(b);
     }
-    let std_norm: String = trimmed
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .collect();
-    let pad = (4 - (std_norm.len() % 4)) % 4;
-    let padded = format!("{std_norm}{}", "=".repeat(pad));
+    let mut padded = trimmed.replace('-', "+").replace('_', "/");
+    let missing = (4 - padded.len() % 4) % 4;
+    padded.extend(std::iter::repeat_n('=', missing));
     B64_STD
         .decode(padded.as_bytes())
         .map_err(|_| anyhow!("invalid base64 encoding"))
@@ -240,62 +233,54 @@ async fn send_single_webpush(
     .await
     .map_err(|_| anyhow!("Web Push HTTP timeout"))??;
 
-    let code = resp.status().as_u16();
-    if code == 404 || code == 410 {
-        let _ = app.db.delete_webpush_sub(sub.id);
-        bail!("subscription expired (HTTP {code})");
+    match resp.status().as_u16() {
+        200..=299 => Ok(()),
+        code @ (404 | 410) => {
+            let _ = app.db.delete_webpush_sub(sub.id);
+            bail!("subscription expired (HTTP {code})");
+        }
+        code => bail!("push service returned HTTP {code}"),
     }
-    if !(200..300).contains(&code) {
-        bail!("push service returned HTTP {code}");
-    }
-    Ok(())
+}
+
+// Fan-out jobs share the immutable key, sender and encoded payload.
+struct Dispatch {
+    key: Vec<u8>,
+    from: String,
+    payload: String,
 }
 
 /// Fans out a Web Push notification to all subscribers of `scope` (`"admin"` or
 /// a status page `<slug>`).
 pub async fn broadcast_scope(app: &Shared, scope: &str, title: &str, body: &str, url: &str) -> usize {
-    let Ok(subs) = app.db.webpush_subs(scope) else { return 0 };
-    if subs.is_empty() {
-        return 0;
+    let Some(subs) = app.db.webpush_subs(scope).ok().filter(|rows| !rows.is_empty()) else { return 0 };
+    let Ok((key, _)) = ensure_vapid_keys(&app.db) else { return 0 };
+    let from = app.db.get("site_url").unwrap_or_default();
+    let url = if url.is_empty() { "/" } else { url };
+    let encode = |body: &str| json!({ "title": title, "body": body, "url": url, "ts": Utc::now().timestamp() }).to_string();
+    let mut payload = encode(body);
+    if payload.len() > 3500 {
+        payload = encode(&body.chars().take(400).collect::<String>());
     }
-    let Ok((pkcs8_der, _)) = ensure_vapid_keys(&app.db) else { return 0 };
-    let site_url = app.db.get("site_url").unwrap_or_default();
-    let payload = serde_json::json!({
-        "title": title,
-        "body": body,
-        "url": if url.is_empty() { "/" } else { url },
-        "ts": Utc::now().timestamp(),
-    });
-    let mut payload_str = payload.to_string();
-    if payload_str.len() > 3500 {
-        let truncated: String = body.chars().take(400).collect();
-        payload_str = serde_json::json!({
-            "title": title,
-            "body": truncated,
-            "url": if url.is_empty() { "/" } else { url },
-            "ts": Utc::now().timestamp(),
-        })
-        .to_string();
-    }
+
     const FANOUT_PARALLELISM: usize = 8;
     static DELIVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let mut sent = 0usize;
-    let mut remaining = subs.into_iter();
-    let mut running = tokio::task::JoinSet::new();
-    loop {
-        while running.len() < FANOUT_PARALLELISM {
-            let Some(sub) = remaining.next() else { break };
-            let (app, key, from, payload) = (app.clone(), pkcs8_der.clone(), site_url.clone(), payload_str.clone());
-            running.spawn(async move {
-                let Ok(_permit) = DELIVERY.acquire().await else { return false };
-                send_single_webpush(&app, &key, &from, &sub, payload.as_bytes()).await.is_ok()
-            });
+    let message = Arc::new(Dispatch { key, from, payload });
+    let mut sent = 0;
+    let mut jobs = tokio::task::JoinSet::new();
+    for sub in subs {
+        if jobs.len() == FANOUT_PARALLELISM {
+            sent += usize::from(matches!(jobs.join_next().await, Some(Ok(true))));
         }
-        match running.join_next().await {
-            Some(Ok(true)) => sent += 1,
-            Some(_) => {}
-            None => break,
-        }
+        let app = app.clone();
+        let msg = message.clone();
+        jobs.spawn(async move {
+            let Ok(_permit) = DELIVERY.acquire().await else { return false };
+            send_single_webpush(&app, &msg.key, &msg.from, &sub, msg.payload.as_bytes()).await.is_ok()
+        });
+    }
+    while let Some(result) = jobs.join_next().await {
+        sent += usize::from(matches!(result, Ok(true)));
     }
     sent
 }
@@ -303,10 +288,7 @@ pub async fn broadcast_scope(app: &Shared, scope: &str, title: &str, body: &str,
 // ---- HTTP Handlers ----
 
 pub async fn vapid_public_key(State(app): State<Shared>) -> Response {
-    match ensure_vapid_keys(&app.db) {
-        Ok((_, pub_b64)) => Json(serde_json::json!({ "public_key": pub_b64 })).into_response(),
-        Err(e) => err(e),
-    }
+    reply::field("public_key", ensure_vapid_keys(&app.db).map(|(_, key)| key))
 }
 
 #[derive(Deserialize)]
@@ -329,24 +311,23 @@ fn default_admin_scope() -> String {
 
 fn status_push_scope(scope: &str) -> String {
     let scope = scope.trim().to_ascii_lowercase();
-    if scope == "admin" || scope.starts_with("status:") {
-        scope
-    } else {
-        format!("status:{scope}")
+    match scope.as_str() {
+        "admin" => scope,
+        page if page.starts_with("status:") => scope,
+        _ => format!("status:{scope}"),
     }
 }
 
-fn subscription_scope(app: &Shared, scope: &str, headers: &HeaderMap) -> Result<Option<Option<String>>> {
+fn subscription_scope(
+    app: &Shared, scope: &str, headers: &HeaderMap, denied: &'static str,
+) -> Result<Option<String>, Response> {
     if scope == "admin" {
-        return Ok(auth::current_session(headers)
-            .filter(|_| auth::authed(app, headers))
-            .map(Some));
+        let session = auth::current_session(headers).filter(|_| auth::authed(app, headers));
+        return session.map(Some).ok_or_else(|| answer(StatusCode::FORBIDDEN, denied));
     }
-    let Some(slug) = scope.strip_prefix("status:") else { return Ok(None) };
-    if slug.is_empty() || slug.len() > 48 || app.db.status_page_by_slug(slug)?.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(None))
+    let missing = || answer(StatusCode::NOT_FOUND, "状态页不存在");
+    let page = scope.strip_prefix("status:").filter(|slug| (1..=48).contains(&slug.len())).ok_or_else(missing)?;
+    app.db.status_page_by_slug(page).map_err(err)?.map(|_| None).ok_or_else(missing)
 }
 
 pub async fn subscribe(
@@ -358,23 +339,17 @@ pub async fn subscribe(
         Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
     };
     let scope = status_push_scope(&b.scope);
-    let session = match subscription_scope(&app, &scope, &headers) {
-        Ok(Some(session)) => session,
-        Ok(None) if scope == "admin" => return answer(StatusCode::FORBIDDEN, "订阅管理端告警需要管理员权限"),
-        Ok(None) => return answer(StatusCode::NOT_FOUND, "状态页不存在"),
-        Err(e) => return err(e),
+    let session = match subscription_scope(&app, &scope, &headers, "订阅管理端告警需要管理员权限") {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let public_source = if session.is_none() {
-        static PUBLIC_SUBS: std::sync::OnceLock<auth::Throttle> = std::sync::OnceLock::new();
-        let attempts = PUBLIC_SUBS.get_or_init(Default::default);
-        let ip = auth::client_ip(&app, &headers, peer.ip());
-        if !attempts.allow_attempt(ip) {
+    let public_source = session.is_none().then(|| auth::client_ip(&app, &headers, peer.ip()));
+    if let Some(ip) = public_source {
+        static PUBLIC_SUBS: OnceLock<auth::Throttle> = OnceLock::new();
+        if !PUBLIC_SUBS.get_or_init(Default::default).allow_attempt(ip) {
             return answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试");
         }
-        Some(ip)
-    } else {
-        None
-    };
+    }
     let endpoint = b.endpoint.trim();
     if endpoint.len() > 1024 || crate::egress::public_https_url(endpoint).is_none() {
         return answer(StatusCode::BAD_REQUEST, "Web Push Endpoint 必须为合法的公网 HTTPS 地址");
@@ -388,21 +363,11 @@ pub async fn subscribe(
     if ua_pub.len() != 65 || ua_pub[0] != 0x04 || auth_sec.len() != 16 {
         return answer(StatusCode::BAD_REQUEST, "Web Push 订阅密钥长度不符合 P-256 规范");
     }
+    let p256dh = B64_URL.encode(ua_pub);
+    let auth = B64_URL.encode(auth_sec);
     let result = match public_source {
-        Some(ip) => app.db.upsert_webpush_sub_from_client(
-            &scope,
-            endpoint,
-            &B64_URL.encode(&ua_pub),
-            &B64_URL.encode(&auth_sec),
-            ip,
-        ),
-        None => app.db.upsert_webpush_sub(
-            &scope,
-            endpoint,
-            &B64_URL.encode(&ua_pub),
-            &B64_URL.encode(&auth_sec),
-            session.as_deref(),
-        ),
+        Some(ip) => app.db.upsert_webpush_sub_from_client(&scope, endpoint, &p256dh, &auth, ip),
+        None => app.db.upsert_webpush_sub(&scope, endpoint, &p256dh, &auth, session.as_deref()),
     };
     result.map_or_else(crate::api::fail, reply::record)
 }
@@ -421,26 +386,21 @@ pub async fn subscription(
     Json(req): Json<SubscriptionRequest>,
 ) -> Response {
     let scope = status_push_scope(&req.scope);
-    let session = match subscription_scope(&app, &scope, &headers) {
-        Ok(Some(session)) => session,
-        Ok(None) if scope == "admin" => return answer(StatusCode::FORBIDDEN, "管理端告警需要管理员权限"),
-        Ok(None) => return answer(StatusCode::NOT_FOUND, "状态页不存在"),
-        Err(e) => return err(e),
+    let session = match subscription_scope(&app, &scope, &headers, "管理端告警需要管理员权限") {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if req.endpoint.len() > 1024 {
         return answer(StatusCode::BAD_REQUEST, "订阅地址过长");
     }
-    let Ok(auth) = decode_b64_flexible(&req.auth) else {
-        return answer(StatusCode::BAD_REQUEST, "订阅认证值无效");
+    let auth = match decode_b64_flexible(&req.auth) {
+        Ok(bytes) if bytes.len() == 16 => B64_URL.encode(bytes),
+        _ => return answer(StatusCode::BAD_REQUEST, "订阅认证值无效"),
     };
-    if auth.len() != 16 {
-        return answer(StatusCode::BAD_REQUEST, "订阅认证值无效");
-    }
-    let auth = B64_URL.encode(auth);
-    let result = if req.cancel {
-        app.db.unsubscribe_webpush(&scope, &req.endpoint, session.as_deref(), &auth).map(|()| false)
-    } else {
-        app.db.webpush_subscription_active(&scope, &req.endpoint, session.as_deref(), &auth)
+    let session = session.as_deref();
+    let result = match req.cancel {
+        true => app.db.unsubscribe_webpush(&scope, &req.endpoint, session, &auth).map(|()| false),
+        false => app.db.webpush_subscription_active(&scope, &req.endpoint, session, &auth),
     };
     reply::field("active", result)
 }
@@ -579,50 +539,45 @@ Script.complete();
         .into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames() {
+    let db = Db::memory();
+    let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
+    let pub_raw = B64_URL.decode(pub_b64.as_bytes()).unwrap();
+    assert_eq!(pub_raw.len(), 65);
+    assert_eq!(pub_raw[0], 0x04);
 
-    #[test]
-    fn vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames() {
-        let db = Db::memory();
-        let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
-        let pub_raw = B64_URL.decode(pub_b64.as_bytes()).unwrap();
-        assert_eq!(pub_raw.len(), 65);
-        assert_eq!(pub_raw[0], 0x04);
-
-        let auth_hdr = build_vapid_authorization(
-            &pkcs8,
-            "https://fcm.googleapis.com/fcm/send/abc",
-            "https://probe.example.com",
-            1_700_000_000,
-        )
+    let auth_hdr = build_vapid_authorization(
+        &pkcs8,
+        "https://fcm.googleapis.com/fcm/send/abc",
+        "https://probe.example.com",
+        1_700_000_000,
+    )
+    .unwrap();
+    assert!(auth_hdr.starts_with("vapid t="));
+    assert!(auth_hdr.contains(&format!(", k={pub_b64}")));
+    let jwt = auth_hdr
+        .strip_prefix("vapid t=")
+        .unwrap()
+        .split(',')
+        .next()
         .unwrap();
-        assert!(auth_hdr.starts_with("vapid t="));
-        assert!(auth_hdr.contains(&format!(", k={pub_b64}")));
-        let jwt = auth_hdr
-            .strip_prefix("vapid t=")
-            .unwrap()
-            .split(',')
-            .next()
-            .unwrap();
-        let parts: Vec<&str> = jwt.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let sig_bytes = B64_URL.decode(parts[2].as_bytes()).unwrap();
-        assert_eq!(sig_bytes.len(), 64, "ES256 JWS signature must be 64-byte raw R||S");
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let sig_bytes = B64_URL.decode(parts[2].as_bytes()).unwrap();
+    assert_eq!(sig_bytes.len(), 64, "ES256 JWS signature must be 64-byte raw R||S");
 
-        // Simulate browser subscriber P-256 ECDH public key + 16-byte auth secret
-        let rng = SystemRandom::new();
-        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
-        let ua_pub = ua_priv.compute_public_key().unwrap();
-        let auth_sec = [0x42u8; 16];
+    // Simulate browser subscriber P-256 ECDH public key + 16-byte auth secret
+    let rng = SystemRandom::new();
+    let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+    let ua_pub = ua_priv.compute_public_key().unwrap();
+    let auth_sec = [0x42u8; 16];
 
-        let plaintext = br#"{"title":"Alert","body":"HK-01 offline"}"#;
-        let encrypted = encrypt_rfc8291_aes128gcm(ua_pub.as_ref(), &auth_sec, plaintext).unwrap();
-        // 86-byte aes128gcm header + plaintext + 1 delimiter byte + 16-byte GCM tag
-        assert_eq!(encrypted.len(), 86 + plaintext.len() + 1 + 16);
-        assert_eq!(&encrypted[16..20], &4096u32.to_be_bytes());
-        assert_eq!(encrypted[20], 65);
-        assert_eq!(encrypted[21], 0x04);
-    }
+    let plaintext = br#"{"title":"Alert","body":"HK-01 offline"}"#;
+    let encrypted = encrypt_rfc8291_aes128gcm(ua_pub.as_ref(), &auth_sec, plaintext).unwrap();
+    // 86-byte aes128gcm header + plaintext + 1 delimiter byte + 16-byte GCM tag
+    assert_eq!(encrypted.len(), 86 + plaintext.len() + 1 + 16);
+    assert_eq!(&encrypted[16..20], &4096u32.to_be_bytes());
+    assert_eq!(encrypted[20], 65);
+    assert_eq!(encrypted[21], 0x04);
 }

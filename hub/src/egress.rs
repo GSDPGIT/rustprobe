@@ -1,11 +1,14 @@
 //! Outbound HTTPS to destinations selected outside the Hub's trust boundary.
 
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-use std::{io, net::IpAddr};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Client, Url};
+use reqwest::{redirect::Policy, Client, Url};
 
 /// Bound decoded bytes as they arrive, including chunked responses.
 /// HTTP status, redirects and timeouts remain endpoint policy.
@@ -50,8 +53,7 @@ fn normalized_host(host: &str) -> &str {
 }
 
 fn local_name(lower: &str) -> bool {
-    lower.is_empty()
-        || lower == "localhost"
+    matches!(lower, "" | "localhost")
         || [".localhost", ".local", ".internal"].iter().any(|suffix| lower.ends_with(suffix))
 }
 
@@ -85,25 +87,22 @@ pub(crate) fn allow_redirect(from: &Url, to: &Url, hops: usize) -> Result<(), &'
 }
 
 pub(crate) fn relay_client() -> Client {
-    let policy = reqwest::redirect::Policy::custom(|request| {
+    let policy = Policy::custom(|request| {
         let chain = request.previous();
         let next = request.url();
-        if let Err(reason) = allow_redirect(chain.last().unwrap_or(next), next, chain.len()) {
-            request.error(reason)
-        } else {
-            request.follow()
+        match allow_redirect(chain.last().unwrap_or(next), next, chain.len()) {
+            Ok(()) => request.follow(),
+            Err(reason) => request.error(reason),
         }
     });
     https_builder(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
 }
 
 pub(crate) fn public_https_url(raw: &str) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    (url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(public_host))
-    .then_some(url)
+    Url::parse(raw).ok().filter(|url| {
+        let anonymous = url.username().is_empty() && url.password().is_none();
+        url.scheme() == "https" && anonymous && url.host_str().is_some_and(public_host)
+    })
 }
 
 pub(crate) fn https_builder(timeout: Duration) -> reqwest::ClientBuilder {
@@ -118,7 +117,7 @@ fn client(
         https_builder(timeout)
             .connect_timeout(Duration::from_secs(10))
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(Policy::none())
             .build()
     })
     .as_ref()
@@ -137,29 +136,24 @@ pub(crate) fn backup_client() -> anyhow::Result<&'static Client> {
     client(&CLIENT, Duration::from_secs(600))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_https_and_public_destinations_are_eligible() {
-        assert!(public_https_url("https://api.example.com/delivery").is_some());
-        assert!(public_https_url("https://[2606:4700::1]/delivery").is_some());
-        assert!(public_https_url("https://[2001:3::1]/delivery").is_some());
-        assert!(public_https_url("https://192.0.0.9/delivery").is_some());
-        for url in [
-            "http://api.example.com/delivery",
-            "https://name:password@api.example.com/delivery",
-            "https://api.localhost./delivery",
-            "https://127.0.0.1/delivery",
-            "https://[::ffff:10.0.0.1]/delivery",
-            "https://[fec0::1]/delivery",
-            "https://[2d00::1]/delivery",
-            "https://[3000::1]/delivery",
-            "https://[3fff:1000::1]/delivery",
-            "https://192.0.0.4/delivery",
-        ] {
-            assert!(public_https_url(url).is_none(), "{url}");
-        }
+#[test]
+fn only_https_and_public_destinations_are_eligible() {
+    assert!(public_https_url("https://api.example.com/delivery").is_some());
+    assert!(public_https_url("https://[2606:4700::1]/delivery").is_some());
+    assert!(public_https_url("https://[2001:3::1]/delivery").is_some());
+    assert!(public_https_url("https://192.0.0.9/delivery").is_some());
+    for url in [
+        "http://api.example.com/delivery",
+        "https://name:password@api.example.com/delivery",
+        "https://api.localhost./delivery",
+        "https://127.0.0.1/delivery",
+        "https://[::ffff:10.0.0.1]/delivery",
+        "https://[fec0::1]/delivery",
+        "https://[2d00::1]/delivery",
+        "https://[3000::1]/delivery",
+        "https://[3fff:1000::1]/delivery",
+        "https://192.0.0.4/delivery",
+    ] {
+        assert!(public_https_url(url).is_none(), "{url}");
     }
 }

@@ -10,11 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use chrono::DateTime;
 use serde_json::{value::RawValue, Number};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, mpsc::Sender};
 use tracing::{debug, info, warn};
+use std::sync::MutexGuard;
 
 use super::{
     geo::{pick_lookup_ip, public, schedule_locate},
@@ -34,7 +35,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
 // Rates use monotonic elapsed time. Wall-clock slot boundaries must be
 // identical for probe results, ledger entries and minute history.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct Arrival {
     tick: Instant,
     at: DateTime<Utc>,
@@ -70,29 +71,32 @@ impl Transfer<&str> {
     // Only the monotonic clock belongs in the per-agent baseline. Wall
     // time is needed by the pending ledger but never by the rate divisor.
     fn rate(&self, slot: &mut Option<Transfer<String, Instant>>, emit: bool) -> Option<(i64, i64)> {
-        let Some(previous) = slot.as_mut().filter(|p| p.epoch == self.epoch) else {
-            *slot = Some(self.save(self.arrival.tick));
-            return None;
+        let tick = self.arrival.tick;
+        let previous = match slot {
+            Some(point) if point.epoch == self.epoch => point,
+            baseline => {
+                *baseline = Some(self.save(tick));
+                return None;
+            }
         };
         emit.then(|| {
-            let elapsed = self.arrival.tick.saturating_duration_since(previous.arrival);
+            let elapsed = tick.saturating_duration_since(previous.arrival);
             let seconds = elapsed.as_secs_f64().max(1.0);
             let (rx, tx) = self.growth(previous.counters);
-            previous.arrival = self.arrival.tick;
+            previous.arrival = tick;
             previous.counters = self.counters;
             ((rx as f64 / seconds) as i64, (tx as f64 / seconds) as i64)
         })
     }
 }
 
-#[derive(Debug)]
 struct Cadence {
     first: Instant,
     latest: Arrival,
     gaps: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct MinuteState {
     anchor: Option<Transfer<String, Instant>>,
     rollup: MinuteRollup,
@@ -104,26 +108,25 @@ struct HistoryWrite {
     row: Option<MetricSample>,
 }
 
-#[derive(Debug)]
-pub struct Agent {
-    pub session: u64,
-    tx: mpsc::Sender<()>,
-    pub cmd_tx: Option<mpsc::Sender<String>>,
+pub(crate) struct Agent {
+    pub(crate) session: u64,
+    tx: Sender<()>,
+    pub(crate) cmd_tx: Option<Sender<String>>,
     pub(crate) path: Option<crate::path_probe::Participant>,
-    pub ops_identity: Option<OpsIdentity>,
-    pub metrics: Option<Arc<Report>>,
+    pub(crate) ops_identity: Option<OpsIdentity>,
+    pub(crate) metrics: Option<Arc<Report>>,
     history: MinuteState,
 }
 
 impl Agent {
-    pub(crate) fn new(session: u64, tx: mpsc::Sender<()>) -> Self {
+    pub(crate) fn new(session: u64, tx: Sender<()>) -> Self {
         Self {
             session, tx, cmd_tx: None, path: None, ops_identity: None, metrics: None,
             history: MinuteState::default(),
         }
     }
 
-    pub fn with_cmd(session: u64, tx: mpsc::Sender<()>, cmd_tx: mpsc::Sender<String>) -> Self {
+    pub fn with_cmd(session: u64, tx: Sender<()>, cmd_tx: Sender<String>) -> Self {
         Self { cmd_tx: Some(cmd_tx), ..Self::new(session, tx) }
     }
 
@@ -161,17 +164,12 @@ impl MinuteState {
         &mut self, node: i64, when: Arrival, report: &Report, transfer: Option<Transfer<&str>>,
     ) -> Option<HistoryWrite> {
         let first = self.cadence.is_none();
-        let emit = match &mut self.cadence {
-            Some(span) => {
-                span.gaps = span.gaps.saturating_add(1);
-                std::mem::replace(&mut span.latest, when).minute() != when.minute()
-            }
-            None => {
-                verify_contract(node, report);
-                self.cadence = Some(Cadence { first: when.tick, latest: when, gaps: 0 });
-                false
-            }
-        };
+        let span = self.cadence.get_or_insert_with(|| {
+            verify_contract(node, report);
+            Cadence { first: when.tick, latest: when, gaps: 0 }
+        });
+        span.gaps = span.gaps.saturating_add(u32::from(!first));
+        let emit = std::mem::replace(&mut span.latest, when).minute() != when.minute();
         self.rollup.fold(report);
         let rate = transfer.and_then(|point| point.rate(&mut self.anchor, emit));
         let row = emit.then(|| std::mem::take(&mut self.rollup).finish(
@@ -181,40 +179,36 @@ impl MinuteState {
     }
 }
 
-impl Report {
-    fn transfer_at(&self, arrival: Arrival) -> Option<Transfer<&str>> {
-        let counters = (self.net_rx_total()?.as_i64()?, self.net_tx_total()?.as_i64()?);
-        Some(Transfer { epoch: self.boot_id_str()?, counters, arrival })
-    }
-}
+type Ledger = HashMap<i64, Reading>;
 
-#[derive(Debug, Clone)]
-pub struct Reading {
+#[derive(Clone)]
+pub(crate) struct Reading {
     transfer: Transfer<String>,
     booted_at: Option<i64>,
     booked: bool,
     next_reset: i64,
 }
 
+// A sample can be held, start a fresh baseline, or close the prior
+// interval. Only a counter restart may require both writes.
 enum Booking {
     Hold,
-    Write { flush_previous: bool, publish: bool },
+    Baseline,
+    Close { restart: bool },
 }
 
 impl Reading {
     fn transition(&self, incoming: &Transfer<&str>) -> Booking {
-        let recorded = &self.transfer;
-        let restarted = incoming.epoch != recorded.epoch
-            || incoming.counters.0 < recorded.counters.0
-            || incoming.counters.1 < recorded.counters.1;
-        let crossed = incoming.arrival.minute() != recorded.arrival.minute();
-        let reset = incoming.arrival.at.timestamp() >= self.next_reset;
-        let flush_previous = !self.booked && (restarted || crossed || reset);
-        let publish = restarted || (crossed && self.booked);
-        if publish || flush_previous {
-            Booking::Write { flush_previous, publish }
-        } else {
-            Booking::Hold
+        let last = &self.transfer;
+        let restart = incoming.epoch != last.epoch
+            || incoming.counters.0 < last.counters.0
+            || incoming.counters.1 < last.counters.1;
+        let boundary = incoming.arrival.minute() != last.arrival.minute();
+        match self.booked {
+            true if restart || boundary => Booking::Baseline,
+            false if restart || boundary || incoming.arrival.at.timestamp() >= self.next_reset =>
+                Booking::Close { restart },
+            _ => Booking::Hold,
         }
     }
 
@@ -223,36 +217,22 @@ impl Reading {
     }
 
     // A delayed DB result must never mark a replacement sample as written.
-    fn confirm(&self, held: &mut HashMap<i64, Reading>, node: i64, reset: Option<i64>) {
-        if let Some(current) = held.get_mut(&node).filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick) {
+    fn confirm(&self, held: &mut Ledger, node: i64, reset: Option<i64>) {
+        let same = held.get_mut(&node).filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick);
+        if let Some(current) = same {
             current.booked = true;
-            if let Some(reset) = reset {
-                current.next_reset = reset;
-            }
+            current.next_reset = reset.unwrap_or(current.next_reset);
         }
     }
 }
 
-// A rejected frame never moves the next eligible time. Each stream
-// keeps an independent clock, including deferred hello retries.
-#[derive(Debug, Default)]
-struct Spacing(Option<Instant>);
-
-impl Spacing {
-    fn admit(&mut self, now: Instant, gap: Duration) -> bool {
-        let ready = self.0.is_none_or(|last| now.saturating_duration_since(last) >= gap);
-        if ready {
-            self.0 = Some(now);
-        }
-        ready
-    }
-}
-
-#[derive(Debug, Default)]
+// All admission clocks are non-sliding. Single-event streams use a
+// budget of one so a rejected frame never postpones the next opening.
+#[derive(Default)]
 struct ConnState {
-    hello: Spacing,
-    reports: Spacing,
-    ssh: Spacing,
+    hello: WindowBudget,
+    reports: WindowBudget,
+    ssh: WindowBudget,
     deferred_hello: Option<Value>,
     probe_budget: WindowBudget,
     warned_bad: bool,
@@ -266,14 +246,13 @@ struct ConnState {
 impl ConnState {
     fn take_due_hello(&mut self, tick: Instant) -> Option<Value> {
         self.deferred_hello.as_ref()?;
-        self.hello.admit(tick, HELLO_MIN_GAP).then(|| self.deferred_hello.take()).flatten()
+        self.hello.admit(tick, HELLO_MIN_GAP, 1).then(|| self.deferred_hello.take()).flatten()
     }
 
     fn note_issue(&mut self, node_id: i64, msg: impl std::fmt::Display) {
-        if std::mem::replace(&mut self.warned_bad, true) {
-            debug!("node {node_id}: {msg}");
-        } else {
-            warn!("node {node_id}: {msg}; more of these on this connection are logged at debug");
+        match std::mem::replace(&mut self.warned_bad, true) {
+            true => debug!("node {node_id}: {msg}"),
+            false => warn!("node {node_id}: {msg}; more of these on this connection are logged at debug"),
         }
     }
 
@@ -309,20 +288,14 @@ struct RpcEnvelope<'a> {
 }
 
 pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|tok| !tok.is_empty())
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ").filter(|tok| !tok.is_empty())
 }
 
 fn verify_bearer<'h>(app: &App, headers: &'h HeaderMap) -> Result<(i64, &'h str), &'static str> {
-    let tok = bearer(headers).ok_or("missing token")?;
-    match app.db.node_by_token(tok) {
-        Ok(Some(id)) => Ok((id, tok)),
-        _ => Err("invalid token"),
-    }
+    let token = bearer(headers).ok_or("missing token")?;
+    let node = app.db.node_by_token(token).ok().flatten().ok_or("invalid token")?;
+    Ok((node, token))
 }
 
 pub async fn upgrade_agent<const ECHO_ONLY: bool>(
@@ -397,27 +370,24 @@ fn register_session(app: &App, id: i64, credential: &str) -> Option<Inbox> {
 
 fn unregister_session(app: &App, node_id: i64, sid: u64) -> Option<Agent> {
     let mut map = app.agents_mut();
-    match map.entry(node_id) {
-        std::collections::hash_map::Entry::Occupied(live) if live.get().session == sid => Some(live.remove()),
-        _ => None,
-    }
+    map.get(&node_id).filter(|agent| agent.session == sid)?;
+    map.remove(&node_id)
 }
 
 fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mut ConnState) {
     if let Some(sid) = state.session_id {
         crate::db::lock(&app.fleet.replies).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
     }
-    if dropped.is_none() && !app.agents().contains_key(&node_id) {
-        return;
+    if dropped.is_some() || app.agents().contains_key(&node_id) {
+        if let Err(err) = state.flush_pings(app, node_id) {
+            warn!("node {node_id}: filing its last probe results failed: {err:#}");
+        }
     }
-    if let Err(err) = state.flush_pings(app, node_id) {
-        warn!("node {node_id}: filing its last probe results failed: {err:#}");
-    }
-    let Some(agent) = dropped else {
-        return;
-    };
-    book_held(app, Some(node_id));
-    if let Some(seen) = agent.reported_at() {
+    let last = dropped.and_then(|agent| {
+        book_held(app, Some(node_id));
+        Some((agent, agent.reported_at()?))
+    });
+    if let Some((agent, seen)) = last {
         let capacity = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
         if let Err(err) = app.db.touch_seen(node_id, seen, capacity) {
             warn!("node {node_id}: recording when it was last seen failed: {err:#}");
@@ -464,24 +434,20 @@ impl Peer {
 
         loop {
             tokio::select! {
-                poke = tasks.recv() => match poke {
-                    Some(()) => updates.tasks(&mut ws).await?,
-                    None => break Ok(()),
+                request = tasks.recv() => {
+                    if request.is_none() { break; }
+                    updates.tasks(&mut ws).await?;
                 },
-                cmd = commands.recv() => {
-                    if let Some(frame) = cmd {
-                        if frame == CONFIG_DIRTY_SIGNAL {
-                            updates.config(&mut ws, &state.acked_rev).await?;
-                        } else if let Some(out) = app.path_probes.outbound((self.id, session), frame) {
-                            ws.send(Message::Text(out.into())).await?;
-                        }
+                Some(frame) = commands.recv() => {
+                    if frame == CONFIG_DIRTY_SIGNAL {
+                        updates.config(&mut ws, &state.acked_rev).await?;
+                    } else if let Some(out) = app.path_probes.outbound((self.id, session), frame) {
+                        ws.send(Message::Text(out.into())).await?;
                     }
                 },
                 _ = hb.tick() => {
                     let idle = last_activity.elapsed();
-                    if idle > SILENCE_LIMIT {
-                        break Err(anyhow::anyhow!("silent for {}s", idle.as_secs()));
-                    }
+                    ensure!(idle <= SILENCE_LIMIT, "silent for {}s", idle.as_secs());
                     updates.refresh_location(state, &self.address);
                     if updates.retry_tasks {
                         updates.tasks(&mut ws).await?;
@@ -493,12 +459,12 @@ impl Peer {
                     ws.send(Message::Ping(Vec::new().into())).await?;
                 },
                 msg = ws.recv() => {
-                    let Some(frame) = msg.transpose()? else { break Ok(()) };
+                    let frame = match msg.transpose()? {
+                        None | Some(Message::Close(_)) => break,
+                        Some(data) => data,
+                    };
                     let stamp = Arrival::sample(Instant::now(), Utc::now());
                     last_activity = stamp.tick;
-                    if matches!(frame, Message::Close(_)) {
-                        break Ok(());
-                    }
                     updates.receive(state, &self.address, frame, stamp);
                 },
             }
@@ -507,6 +473,7 @@ impl Peer {
                 ws.send(Message::Text(ack.into())).await?;
             }
         }
+        Ok(())
     }
 }
 
@@ -530,8 +497,8 @@ impl Inbound<'_> {
 
         let method = env.method.as_ref();
         if matches!(method, "path_capability" | "path_result") {
-            if let Some(session) = state.session_id {
-                let peer = (node_id, session);
+            if let Some(sid) = state.session_id {
+                let peer = (node_id, sid);
                 match method {
                     "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
                     _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
@@ -554,19 +521,14 @@ impl Inbound<'_> {
         match method {
             "hello" => return self.hello(state, conn_ip, params),
             "report" => self.report(state, params)?,
-            "ping.result" | "ping" => {
-                if state.probe_budget.admit(arrival.tick, PROBE_WINDOW, PROBE_CAP) {
-                    self.ping(parse_val()?, state)?;
-                } else {
-                    state.note_issue(node_id, format_args!(
-                        "more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"
-                    ));
-                }
+            "ping.result" | "ping" if state.probe_budget.admit(arrival.tick, PROBE_WINDOW, PROBE_CAP) => {
+                self.ping(parse_val()?, state)?;
             }
+            "ping.result" | "ping" => state.note_issue(node_id, format_args!(
+                "more than {PROBE_CAP} probe results within {PROBE_WINDOW:?} were dropped"
+            )),
+            "ssh_event" if !state.ssh.admit(arrival.tick, REPORT_MIN_GAP, 1) => {}
             "ssh_event" => {
-                if !state.ssh.admit(arrival.tick, Duration::from_millis(500)) {
-                    return Ok(None);
-                }
                 let ev = parse_val()?;
                 let id_ok = ev["id"].as_str().filter(|s| url_id(s, 22));
                 let ip_ok = ev["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
@@ -603,13 +565,11 @@ impl Inbound<'_> {
             }
             "ops_result" => {
                 let reply: OpsReply = serde_json::from_str(params)?;
-                if !reply.req_id.is_empty() && reply.req_id.len() <= 64 {
-                    if let Some(sid) = state.session_id {
-                        if let Some(waiter) =
-                            crate::db::lock(&app.fleet.replies).remove(&(node_id, sid, reply.req_id.clone()))
-                        {
-                            let _ = waiter.send(reply);
-                        }
+                if let Some(sid) = state.session_id.filter(|_| (1..=64).contains(&reply.req_id.len())) {
+                    let key = (node_id, sid, reply.req_id.clone());
+                    let waiter = db::lock(&app.fleet.replies).remove(&key);
+                    if let Some(target) = waiter {
+                        let _ = target.send(reply);
                     }
                 }
             }
@@ -620,7 +580,7 @@ impl Inbound<'_> {
 
     fn hello(&self, state: &mut ConnState, address: &str, body: &str) -> Result<Option<String>> {
         let node = self.node_id;
-        if state.hello.admit(self.arrival.tick, HELLO_MIN_GAP) {
+        if state.hello.admit(self.arrival.tick, HELLO_MIN_GAP, 1) {
             state.deferred_hello = None;
             let facts = serde_json::from_str(body)?;
             run_blocking(|| persist_facts(self.app, node, address, &facts))
@@ -633,7 +593,7 @@ impl Inbound<'_> {
 
     fn report(&self, state: &mut ConnState, body: &str) -> Result<()> {
         let node = self.node_id;
-        if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP) {
+        if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP, 1) {
             let sample = state.sticky.decode(body)?;
             ingest_report(self.app, node, sample, self.arrival)
         } else {
@@ -646,8 +606,8 @@ impl Inbound<'_> {
     fn ping(&self, params: Value, state: &mut ConnState) -> Result<()> {
         let Self { app, node_id, arrival } = *self;
         let number = |key: &str| params.get(key)?.as_i64();
-        let Some(task_id) = number("task_id").filter(|id| *id > 0) else { return Ok(()) };
-        let Some(latency) = number("latency_ms") else { return Ok(()) };
+        let task = number("task_id").filter(|id| *id > 0);
+        let Some((task_id, latency)) = task.zip(number("latency_ms")) else { return Ok(()) };
         let now = arrival.at.timestamp();
         state.buffered_pings.push((task_id, now, latency));
 
@@ -705,14 +665,20 @@ fn verify_contract(node_id: i64, rep: &Report) {
     }
 }
 
-fn lock_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
-    let mut map = crate::db::lock(&app.fleet.pending);
+fn lock_readings(app: &App) -> MutexGuard<'_, Ledger> {
+    let mut map = db::lock(&app.fleet.pending);
     if app.db.batch_lost() {
-        for r in map.values_mut() {
-            r.booked = false;
-        }
+        map.values_mut().for_each(|reading| reading.booked = false);
     }
     map
+}
+
+// Check the rollback generation under the same lock as the confirmation.
+fn confirm_batch(app: &App, generation: u64, write: impl FnOnce(&mut Ledger)) {
+    let mut held = lock_readings(app);
+    if app.db.rollback_gen() == generation {
+        write(&mut held);
+    }
 }
 
 fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
@@ -728,9 +694,8 @@ fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: O
                     last.booked = false;
                     return Ok(());
                 }
-                Booking::Write { flush_previous, publish } => {
-                    (flush_previous.then(|| last.clone()), publish, last.next_reset)
-                }
+                Booking::Baseline => (None, true, last.next_reset),
+                Booking::Close { restart } => (Some(last.clone()), restart, last.next_reset),
             },
         }
     };
@@ -740,10 +705,7 @@ fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: O
         reset_ts = run_blocking(|| prev.book(app, node_id))?;
         if should_book_now {
             // Preserve the first successful write even if the reboot sample fails.
-            let mut held = lock_readings(app);
-            if app.db.rollback_gen() == gen_snap {
-                prev.confirm(&mut held, node_id, Some(reset_ts));
-            }
+            confirm_batch(app, gen_snap, |held| prev.confirm(held, node_id, Some(reset_ts)));
         }
     }
     let mut next = Reading {
@@ -783,20 +745,20 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
             todo.push((id, reading.clone()));
         }
     });
-    if todo.is_empty() { return; }
-    let gen_snap = app.db.rollback_gen();
-    todo.retain(|(id, reading)| match reading.book(app, *id) {
-        Ok(_) => true,
-        Err(err) => {
-            warn!("node {id}: booking its last reading failed: {err:#}");
-            false
+    if !todo.is_empty() {
+        let generation = app.db.rollback_gen();
+        todo.retain(|(id, reading)| {
+            reading.book(app, *id)
+                .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
+                .is_ok()
+        });
+        if !todo.is_empty() {
+            confirm_batch(app, generation, |held| {
+                for (id, reading) in todo {
+                    reading.confirm(held, id, None);
+                }
+            });
         }
-    });
-    if todo.is_empty() { return; }
-    let mut held = lock_readings(app);
-    if app.db.rollback_gen() != gen_snap { return; }
-    for (id, reading) in todo {
-        reading.confirm(&mut held, id, None);
     }
 }
 
@@ -838,10 +800,8 @@ fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> 
 }
 
 fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
-    if !app.db.read_settings(crate::notify::AlertPolicy::notify_ssh) {
-        return;
-    }
-    if let Ok(Some(node)) = app.db.alert_node(node_id) {
+    let enabled = app.db.read_settings(crate::notify::AlertPolicy::notify_ssh);
+    if let Some(node) = enabled.then(|| app.db.alert_node(node_id).ok().flatten()).flatten() {
         if (node.probe_extra & 4) != 0
             && node.mute_until <= now
             && crate::notify::group_allowed(app, &node.group)
@@ -906,43 +866,41 @@ impl SessionUpdates<'_> {
         }
     }
 
-    async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
-        let node_id = self.node_id;
-        let result = run_blocking(|| self.app.db.ping_task_frame(node_id));
-        let retrying = std::mem::replace(&mut self.retry_tasks, result.is_err());
-        match result {
-            Ok(frame) => {
-                if retrying {
-                    info!("node {node_id}: its probe list was read and sent after failing");
-                }
-                if frame.len() > crate::api::MAX_FRAME {
-                    warn!("node {node_id}: probe list ({} bytes) exceeds 64 KiB frame limit", frame.len());
-                }
-                ws.send(Message::Text(frame.into())).await?;
-            }
-            Err(err) if retrying => debug!("node {node_id}: reading its probe list failed again: {err:#}"),
-            Err(err) => {
-                warn!("node {node_id}: reading its probe list failed; retried each heartbeat: {err:#}")
-            }
+    async fn send(&self, ws: &mut WebSocket, frame: Option<String>) -> Result<()> {
+        if let Some(payload) = frame {
+            ws.send(Message::Text(payload.into())).await?;
         }
         Ok(())
+    }
+
+    async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
+        let node = self.node_id;
+        let tasks = run_blocking(|| self.app.db.ping_task_frame(node));
+        let retry = std::mem::replace(&mut self.retry_tasks, tasks.is_err());
+        let frame = tasks.inspect(|text| {
+            if retry {
+                info!("node {node}: its probe list was read and sent after failing");
+            }
+            if text.len() > MAX_FRAME {
+                warn!("node {node}: probe list ({} bytes) exceeds 64 KiB frame limit", text.len());
+            }
+        }).inspect_err(|err| match retry {
+            true => debug!("node {node}: reading its probe list failed again: {err:#}"),
+            false => warn!("node {node}: reading its probe list failed; retried each heartbeat: {err:#}"),
+        });
+        self.send(ws, frame.ok()).await
     }
 
     async fn config(&self, ws: &mut WebSocket, acknowledged: &str) -> Result<()> {
-        let node_id = self.node_id;
-        match run_blocking(|| pending_node_config(self.app, node_id, acknowledged)) {
-            Ok(Some(frame)) => ws.send(Message::Text(frame.into())).await?,
-            Ok(None) => {}
-            Err(err) => warn!("node {node_id}: reading node_config failed: {err:#}"),
-        }
-        Ok(())
+        let node = self.node_id;
+        let pending = run_blocking(|| pending_node_config(self.app, node, acknowledged))
+            .inspect_err(|err| warn!("node {node}: reading node_config failed: {err:#}"));
+        self.send(ws, pending.ok().flatten()).await
     }
 }
 
-pub fn push_ping_tasks(app: &App, only: Option<i64>) {
-    visit_nodes(&app.agents(), only, |_, agent| {
-        let _ = agent.tx.try_send(());
-    });
+pub(crate) fn push_ping_tasks(app: &App, only: Option<i64>) {
+    visit_nodes(&app.agents(), only, |_, agent| { let _ = agent.tx.try_send(()); });
 }
 
 fn rpc(method: &str, params: Value) -> Value {
@@ -1011,9 +969,8 @@ pub fn send_ops_exec(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
-    use chrono::{Local, TimeZone};
+    use std::sync::LazyLock;
+    use chrono::{Local, TimeZone, Duration as Offset};
 
     use super::*;
     use crate::agent_ws::geo::{iso2_country, parse_ripestat_whois_country};
@@ -1096,12 +1053,11 @@ mod tests {
     }
 
     fn arrival_ms(ms: u64) -> Arrival {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        let origin = *EPOCH.get_or_init(Instant::now);
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
         let wall = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
         Arrival::sample(
-            origin + Duration::from_millis(ms),
-            (wall + chrono::Duration::milliseconds(ms as i64)).with_timezone(&Utc),
+            *EPOCH + Duration::from_millis(ms),
+            (wall + Offset::milliseconds(ms as i64)).with_timezone(&Utc),
         )
     }
 
@@ -1155,11 +1111,7 @@ mod tests {
         let tok = crate::auth::random_token();
         let id = app.db.seed_node("n", false, &tok);
 
-        let mk_hdr = |val: &str| {
-            let mut h = HeaderMap::new();
-            h.insert("authorization", val.parse().unwrap());
-            h
-        };
+        let mk_hdr = |value: &str| HeaderMap::from_iter([(header::AUTHORIZATION, value.parse().unwrap())]);
         assert_eq!(verify_bearer(&app, &mk_hdr(&format!("Bearer {tok}"))).ok(), Some((id, tok.as_str())));
         assert!(verify_bearer(&app, &HeaderMap::new()).is_err());
         assert!(verify_bearer(&app, &mk_hdr("Bearer wrong")).is_err());

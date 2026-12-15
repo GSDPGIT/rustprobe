@@ -4,7 +4,7 @@ use tar::{Builder, EntryType, Header};
 
 pub(super) fn app_at(root: &std::path::Path) -> crate::Shared {
     let mut app = crate::App::for_test(crate::db::Db::open(":memory:").unwrap());
-    app.themes = root.to_owned();
+    app.web.themes = root.to_owned();
     std::sync::Arc::new(app)
 }
 

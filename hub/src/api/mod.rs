@@ -55,7 +55,7 @@ pub use themes::{
 pub use uploads::{db_backup, db_restore, db_stats, db_vacuum, MAX_CHUNK, MAX_RESTORE};
 pub(crate) use views::{gzip_bytes, invalidate_snapshot, report_contract};
 pub use views::{focus_probes, fx_rates, latency_matrix, me, metrics, nodes, Frame, RateBook, ViewCache};
-pub use crate::{App, Shared};
+pub(crate) use crate::{App, Shared};
 
 #[cfg(test)]
 mod tests {
@@ -225,7 +225,7 @@ mod tests {
 
     fn site_app(site: &str) -> Shared {
         let mut app = App::for_test(Db::memory());
-        app.site = site.to_owned();
+        app.web.site = site.to_owned();
         Shared::new(app)
     }
 

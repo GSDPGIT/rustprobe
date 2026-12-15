@@ -2,26 +2,14 @@
 
 use crate::api::endpoint::*;
 use std::{borrow::Cow, io::Read};
+use rust_embed::RustEmbed;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-use axum::body::Bytes;
-use axum::http::{HeaderValue, Uri};
-use axum::response::Redirect;
-use rust_embed::RustEmbed;
+use axum::{body::Bytes, http::{HeaderValue, Uri}, response::Redirect};
 use sha2::{Digest, Sha256};
 
 use super::theme_pkg::{external_theme_dist, ThemeDir};
-use crate::api::answer;
-
-#[derive(RustEmbed)]
-#[folder = "../web-admin/dist"]
-#[cfg_attr(packed_assets, exclude = "assets/*")]
-struct AdminBundle;
-
-#[derive(RustEmbed)]
-#[folder = "../web-theme/dist"]
-#[cfg_attr(packed_assets, exclude = "assets/*")]
-struct ThemeBundle;
+use crate::api::{answer, accepts};
 
 #[allow(dead_code)]
 enum Body {
@@ -111,26 +99,17 @@ fn sniff_icon_mime(buf: &[u8]) -> Option<&'static str> {
 
 fn extract_host_domain(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let bare = if let Some(v6) = raw.strip_prefix('[') {
-        v6.split_once(']')?.0
-    } else {
-        match raw.rsplit_once(':') {
-            Some((h, _)) if !h.contains(':') => h,
-            _ => raw,
-        }
+    let bare = match raw.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?.0,
+        None => raw.rsplit_once(':').filter(|(host, _)| !host.contains(':')).map_or(raw, |(host, _)| host),
     };
     let norm = bare.trim().trim_end_matches('.').to_ascii_lowercase();
     (!norm.is_empty()).then_some(norm)
 }
 
 fn insert_after_head_tag(html: Vec<u8>, snippet: &str, script_fallback: bool) -> Vec<u8> {
-    let mut text = match String::from_utf8(html) {
-        Ok(s) => s,
-        Err(err) => return err.into_bytes(),
-    };
+    let mut bytes = html;
+    let Ok(text) = std::str::from_utf8(&bytes) else { return bytes };
     // Only inspect possible tag starts. Keep the original UTF-8 bytes and
     // remember the first script in case the document has no usable head.
     let mut fallback = (!script_fallback).then_some(0);
@@ -147,9 +126,9 @@ fn insert_after_head_tag(html: Vec<u8>, snippet: &str, script_fallback: bool) ->
         None
     });
     if let Some(idx) = head.or(fallback) {
-        text.insert_str(idx, snippet);
+        bytes.splice(idx..idx, snippet.bytes());
     }
-    text.into_bytes()
+    bytes
 }
 
 fn attach_status_slug(slug: &str, html: Vec<u8>) -> Vec<u8> {
@@ -282,7 +261,7 @@ impl<'a> AssetRequest<'a> {
         }
 
         let selected = app.db.get("theme").unwrap_or_default();
-        external_theme_dist(&app.themes, &selected)
+        external_theme_dist(&app.web.themes, &selected)
             .and_then(|dir| self.disk_theme(&dir, path, rewrite))
             .unwrap_or_else(|| builtin(path, rewrite))
     }
@@ -353,17 +332,24 @@ trait Bundle: RustEmbed {
     const POLICY: AssetPolicy;
 }
 
-impl Bundle for AdminBundle {
-    const TABLE: &'static [(&'static str, Body)] = packed::ADMIN;
-    const MISSING: &'static str = "面板没有构建，在 web-admin/ 下运行 npm run build";
-    const POLICY: AssetPolicy = AssetPolicy::Admin;
+// Keep the on-disk root, precompressed table and response policy together.
+macro_rules! bundle {
+    ($name:ident, $root:tt, $table:ident, $policy:ident, $missing:literal) => {
+        #[derive(RustEmbed)]
+        #[folder = $root]
+        #[cfg_attr(packed_assets, exclude = "assets/*")]
+        struct $name;
+
+        impl Bundle for $name {
+            const TABLE: &'static [(&'static str, Body)] = packed::$table;
+            const MISSING: &'static str = $missing;
+            const POLICY: AssetPolicy = AssetPolicy::$policy;
+        }
+    };
 }
 
-impl Bundle for ThemeBundle {
-    const TABLE: &'static [(&'static str, Body)] = packed::THEME;
-    const MISSING: &'static str = "默认主题没有构建，在 web-theme/ 下运行 npm run build";
-    const POLICY: AssetPolicy = AssetPolicy::Public;
-}
+bundle!(AdminBundle, "../web-admin/dist", ADMIN, Admin, "面板没有构建，在 web-admin/ 下运行 npm run build");
+bundle!(ThemeBundle, "../web-theme/dist", THEME, Public, "默认主题没有构建，在 web-theme/ 下运行 npm run build");
 
 impl AssetRequest<'_> {
     fn embedded<B: Bundle>(&self, requested: &str, rewrite: HtmlRewriter) -> Response {
@@ -391,7 +377,7 @@ impl AssetRequest<'_> {
             let raw = dist.file(path)?;
             let sidecar = dist.file(&format!("{path}.gz"));
             let gzip = sidecar.as_ref()
-                .filter(|_| crate::api::accepts(self.headers, "gzip"))
+                .filter(|_| accepts(self.headers, "gzip"))
                 .and_then(|file| std::fs::read(file).ok());
             let res = match gzip {
                 Some(data) => negotiated_response(path, data, Some("gzip")),
@@ -424,7 +410,7 @@ fn serve_precompressed(
         Body::Packed { br, gzip } => (br, gzip),
     };
     for (coding, payload) in [("br", br), ("gzip", gzip)] {
-        if crate::api::accepts(req_headers, coding) {
+        if accepts(req_headers, coding) {
             return Some(negotiated_response(path, Bytes::from_static(payload), Some(coding)));
         }
     }
@@ -465,7 +451,6 @@ fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write;
 
     use super::*;
     use crate::frontend::fixture::{app_at, manifest, Package};
@@ -486,34 +471,34 @@ mod tests {
     #[test]
     fn precompressed_asset_negotiates_encoding() {
         let plain_js = b"console.log('packed');".repeat(40);
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        gz.write_all(&plain_js).unwrap();
-        let gz_static: &'static [u8] = Box::leak(gz.finish().unwrap().into_boxed_slice());
-
-        let tbl: &[(&str, Body)] = &[
-            ("assets/a.js", Body::Packed { br: b"brotli bytes", gzip: gz_static }),
+        let compressed = crate::api::gzip_bytes(&plain_js).expect("gzip fixture");
+        let gzip: &'static [u8] = Box::leak(compressed.to_vec().into_boxed_slice());
+        let br = b"brotli bytes".as_slice();
+        let tbl = &[
+            ("assets/a.js", Body::Packed { br, gzip }),
             ("assets/b.png", Body::Plain(b"png bytes")),
         ];
 
         let rt = runtime();
-        let fetch = |ae: &str| {
-            let mut h = HeaderMap::new();
-            if !ae.is_empty() {
-                h.insert(header::ACCEPT_ENCODING, ae.parse().unwrap());
+        for (offer, encoding, payload) in [
+            ("gzip, deflate, br, zstd", Some("br"), br),
+            ("gzip, deflate", Some("gzip"), gzip),
+            ("br;q=0, x-gzip", Some("gzip"), gzip),
+            ("", None, plain_js.as_slice()),
+            ("identity", None, &plain_js),
+            ("br;q=0, gzip;q=0", None, &plain_js),
+            ("*", None, &plain_js),
+        ] {
+            let mut headers = HeaderMap::new();
+            if !offer.is_empty() {
+                headers.insert(header::ACCEPT_ENCODING, offer.parse().unwrap());
             }
-            let res = serve_precompressed(tbl, "assets/a.js", &h).unwrap();
-            let enc = header_value(&res, header::CONTENT_ENCODING);
-            assert_eq!(res.headers()[header::VARY], "accept-encoding");
-            assert_eq!(res.headers()[header::CONTENT_TYPE], "text/javascript");
-            let bytes = rt.block_on(response_bytes(res));
-            (enc, bytes.to_vec())
-        };
-
-        assert_eq!(fetch("gzip, deflate, br, zstd"), (Some("br".into()), b"brotli bytes".to_vec()));
-        assert_eq!(fetch("gzip, deflate"), (Some("gzip".into()), gz_static.to_vec()));
-        assert_eq!(fetch("br;q=0, x-gzip"), (Some("gzip".into()), gz_static.to_vec()));
-        for offer in ["", "identity", "br;q=0, gzip;q=0", "*"] {
-            assert_eq!(fetch(offer), (None, plain_js.clone()), "offer={offer}");
+            let response = serve_precompressed(tbl, "assets/a.js", &headers).unwrap();
+            let actual = header_value(&response, header::CONTENT_ENCODING);
+            assert_eq!(actual.as_deref(), encoding, "offer={offer}");
+            assert_eq!(response.headers()[header::VARY], "accept-encoding");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript");
+            assert_eq!(rt.block_on(response_bytes(response)).as_ref(), payload, "offer={offer}");
         }
 
         let png = serve_precompressed(tbl, "assets/b.png", &HeaderMap::new()).unwrap();

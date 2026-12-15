@@ -4,7 +4,7 @@
 use super::flow::*;
 use tracing::warn;
 
-use super::session::{evict_oldest, fresh_session_pair, make_session_cookie, sha256, SignIn};
+use super::session::{evict_oldest, issue_cookie, SignIn};
 use crate::api::{reply, answer, fail, Admin};
 use crate::db::PasskeyRecord;
 
@@ -563,158 +563,126 @@ pub async fn passkey_login_finish(
             return attempt.rejected(msg);
         }
     };
-    let (tok, exp) = fresh_session_pair();
-    match app
-        .db
-        .create_passkey_session(&sha256(&tok), exp, rec.id, &rec.public_key, next_count)
-    {
-        Ok(true) => {
+    let stored = issue_cookie(&app, &headers, |hash, expires| {
+        app.db.create_passkey_session(hash, expires, rec.id, &rec.public_key, next_count)
+    });
+    match stored {
+        Ok((true, cookie)) => {
             attempt.verified();
-            let cookie = make_session_cookie(&app, &headers, &tok);
             attempt.complete(&format!("Passkey ({})", rec.name), cookie, json!({ "ok": true }))
         }
-        Ok(false) => answer(StatusCode::UNAUTHORIZED, "Passkey 已变化，请重新登录"),
+        Ok((false, _)) => answer(StatusCode::UNAUTHORIZED, "Passkey 已变化，请重新登录"),
         Err(err) => fail(err),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[tokio::test]
+async fn es256_cbor_registration_login_clone_check_and_pool_isolation() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
-    #[tokio::test]
-    async fn es256_cbor_registration_login_clone_check_and_pool_isolation() {
-        use ring::rand::SystemRandom;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
+    use crate::auth::fixture;
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pub_raw = kp.public_key().as_ref();
+    let (x, y) = (&pub_raw[1..33], &pub_raw[33..65]);
 
-        let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
-        let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-        let pub_raw = kp.public_key().as_ref();
-        let (x, y) = (&pub_raw[1..33], &pub_raw[33..65]);
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(header::HOST, "probe.example.com".parse().unwrap());
+    assert_eq!(
+        passkey_register_start(Admin(app.clone()), hdrs.clone()).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    app.db.set("site_url", "https://probe.example.com").unwrap();
 
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(header::HOST, "probe.example.com".parse().unwrap());
-        assert_eq!(
-            passkey_register_start(Admin(app.clone()), hdrs.clone()).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        app.db.set("site_url", "https://probe.example.com").unwrap();
+    let start = passkey_register_start(Admin(app.clone()), hdrs.clone()).await;
+    assert_eq!(start.status(), StatusCode::OK);
+    let start_val: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(start.into_body(), 4096).await.unwrap()).unwrap();
+    let reg_ch = start_val["challenge"].as_str().unwrap();
 
-        let start = passkey_register_start(Admin(app.clone()), hdrs.clone()).await;
-        assert_eq!(start.status(), StatusCode::OK);
-        let start_val: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(start.into_body(), 4096).await.unwrap()).unwrap();
-        let reg_ch = start_val["challenge"].as_str().unwrap();
+    let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(x);
+    cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose.extend_from_slice(y);
 
-        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
-        cose.extend_from_slice(x);
-        cose.extend_from_slice(&[0x22, 0x58, 0x20]);
-        cose.extend_from_slice(y);
+    let cred_raw = b"cred-es256-01";
+    let cred_b64 = URL_SAFE_NO_PAD.encode(cred_raw);
+    let rp_hash = Sha256::digest(b"probe.example.com");
+    let mut ad = Vec::new();
+    ad.extend_from_slice(&rp_hash);
+    ad.push(0x45);
+    ad.extend_from_slice(&1u32.to_be_bytes());
+    ad.extend_from_slice(&[0u8; 16]);
+    ad.extend_from_slice(&(cred_raw.len() as u16).to_be_bytes());
+    ad.extend_from_slice(cred_raw);
+    ad.extend_from_slice(&cose);
 
-        let cred_raw = b"cred-es256-01";
-        let cred_b64 = URL_SAFE_NO_PAD.encode(cred_raw);
-        let rp_hash = Sha256::digest(b"probe.example.com");
-        let mut ad = Vec::new();
-        ad.extend_from_slice(&rp_hash);
-        ad.push(0x45);
-        ad.extend_from_slice(&1u32.to_be_bytes());
-        ad.extend_from_slice(&[0u8; 16]);
-        ad.extend_from_slice(&(cred_raw.len() as u16).to_be_bytes());
-        ad.extend_from_slice(cred_raw);
-        ad.extend_from_slice(&cose);
+    let mut att = vec![0xa1, 0x68];
+    att.extend_from_slice(b"authData");
+    att.extend_from_slice(&[0x58, ad.len() as u8]);
+    att.extend_from_slice(&ad);
 
-        let mut att = vec![0xa1, 0x68];
-        att.extend_from_slice(b"authData");
-        att.extend_from_slice(&[0x58, ad.len() as u8]);
-        att.extend_from_slice(&ad);
+    let cd = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": reg_ch,
+        "origin": "https://probe.example.com",
+    })
+    .to_string();
+    let fin = passkey_register_finish(
+        Admin(app.clone()),
+        Json(PasskeyRegisterFinishBody {
+            name: "Key".into(),
+            credential_id: cred_b64.clone(),
+            client_data_json: URL_SAFE_NO_PAD.encode(cd.as_bytes()),
+            attestation_object: Some(URL_SAFE_NO_PAD.encode(&att)),
+            public_key: None,
+            public_key_alg: None,
+            authenticator_data: None,
+        }),
+    )
+    .await;
+    assert_eq!(fin.status(), StatusCode::OK);
 
-        let cd = serde_json::json!({
-            "type": "webauthn.create",
-            "challenge": reg_ch,
+    // Two independent challenges, same signed counter. The second
+    // assertion must be rejected even though its signature is valid.
+    let mut auth_data = rp_hash.to_vec();
+    auth_data.push(0x05);
+    auth_data.extend_from_slice(&2u32.to_be_bytes());
+    for expected in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+        let request = || fixture::peer(&app, hdrs.clone());
+        let start = passkey_login_start(request()).await;
+        let body = axum::body::to_bytes(start.into_body(), 4096).await.unwrap();
+        let challenge = serde_json::from_slice::<Value>(&body).unwrap();
+        let client = json!({
+            "type": "webauthn.get",
+            "challenge": challenge["challenge"].as_str().unwrap(),
             "origin": "https://probe.example.com",
-        })
-        .to_string();
-        let fin = passkey_register_finish(
-            Admin(app.clone()),
-            Json(PasskeyRegisterFinishBody {
-                name: "Key".into(),
-                credential_id: cred_b64.clone(),
-                client_data_json: URL_SAFE_NO_PAD.encode(cd.as_bytes()),
-                attestation_object: Some(URL_SAFE_NO_PAD.encode(&att)),
-                public_key: None,
-                public_key_alg: None,
-                authenticator_data: None,
-            }),
-        )
-        .await;
-        assert_eq!(fin.status(), StatusCode::OK);
-
-        // Login with incremented signCount
-        let ls = passkey_login_start((State(app.clone()), peer, hdrs.clone())).await;
-        let lch = serde_json::from_slice::<serde_json::Value>(
-            &axum::body::to_bytes(ls.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap()["challenge"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let lcd = serde_json::json!({"type": "webauthn.get", "challenge": lch, "origin": "https://probe.example.com"}).to_string();
-        let mut assert_ad = Vec::new();
-        assert_ad.extend_from_slice(&rp_hash);
-        assert_ad.push(0x05);
-        assert_ad.extend_from_slice(&2u32.to_be_bytes());
-        let mut msg = assert_ad.clone();
-        msg.extend_from_slice(&Sha256::digest(lcd.as_bytes()));
-        let sig = kp.sign(&rng, &msg).unwrap();
-
-        let lf = passkey_login_finish(
-            (State(app.clone()), peer, hdrs.clone()),
-            Json(PasskeyLoginFinishBody {
-                credential_id: cred_b64.clone(),
-                authenticator_data: URL_SAFE_NO_PAD.encode(&assert_ad),
-                client_data_json: URL_SAFE_NO_PAD.encode(lcd.as_bytes()),
-                signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
-            }),
-        )
-        .await;
-        assert_eq!(lf.status(), StatusCode::OK);
-
-        // Cloned / rolled-back signCount rejected
-        let ls2 = passkey_login_start((State(app.clone()), peer, hdrs.clone())).await;
-        let lch2 = serde_json::from_slice::<serde_json::Value>(
-            &axum::body::to_bytes(ls2.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap()["challenge"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let lcd2 = serde_json::json!({"type": "webauthn.get", "challenge": lch2, "origin": "https://probe.example.com"}).to_string();
-        let mut msg2 = assert_ad.clone();
-        msg2.extend_from_slice(&Sha256::digest(lcd2.as_bytes()));
-        let sig2 = kp.sign(&rng, &msg2).unwrap();
-        let clone_res = passkey_login_finish(
-            (State(app), peer, hdrs),
-            Json(PasskeyLoginFinishBody {
-                credential_id: cred_b64,
-                authenticator_data: URL_SAFE_NO_PAD.encode(&assert_ad),
-                client_data_json: URL_SAFE_NO_PAD.encode(lcd2.as_bytes()),
-                signature: URL_SAFE_NO_PAD.encode(sig2.as_ref()),
-            }),
-        )
-        .await;
-        assert_eq!(clone_res.status(), StatusCode::UNAUTHORIZED);
-
-        // Register challenge pool is isolated from login challenge floods
-        let ch = Challenges::default();
-        let mk_orig = || ExpectedOrigin { rp_id: "localhost".into(), origin: "http://localhost".into() };
-        let reg = ch.issue(Purpose::Register, mk_orig());
-        for _ in 0..=LOGIN_CAP {
-            ch.issue(Purpose::Login, mk_orig());
-        }
-        assert!(ch.consume(&reg, Purpose::Register).is_some());
-        assert!(ch.consume(&reg, Purpose::Register).is_none());
+        });
+        let bytes = serde_json::to_vec(&client).unwrap();
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(&bytes));
+        let signature = kp.sign(&rng, &signed).unwrap();
+        let assertion = PasskeyLoginFinishBody {
+            credential_id: cred_b64.clone(),
+            authenticator_data: URL_SAFE_NO_PAD.encode(&auth_data),
+            client_data_json: URL_SAFE_NO_PAD.encode(bytes),
+            signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
+        };
+        let result = passkey_login_finish(request(), Json(assertion)).await;
+        assert_eq!(result.status(), expected, "same-counter challenge: {expected}");
     }
+
+    // Register challenge pool is isolated from login challenge floods
+    let ch = Challenges::default();
+    let mk_orig = || ExpectedOrigin { rp_id: "localhost".into(), origin: "http://localhost".into() };
+    let reg = ch.issue(Purpose::Register, mk_orig());
+    for _ in 0..=LOGIN_CAP {
+        ch.issue(Purpose::Login, mk_orig());
+    }
+    assert!(ch.consume(&reg, Purpose::Register).is_some());
+    assert!(ch.consume(&reg, Purpose::Register).is_none());
 }

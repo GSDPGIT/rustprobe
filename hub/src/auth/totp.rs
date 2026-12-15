@@ -203,34 +203,29 @@ pub async fn totp_disable(Admin(app): Admin) -> Response {
     reply::acknowledge(cleared)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn rfc6238_vectors_base32_and_recovery_codes() {
+    let seed = b"12345678901234567890";
+    let b32 = encode_base32(seed);
+    assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    assert_eq!(decode_base32(&b32).unwrap(), seed);
 
-    #[test]
-    fn rfc6238_vectors_base32_and_recovery_codes() {
-        let seed = b"12345678901234567890";
-        let b32 = encode_base32(seed);
-        assert_eq!(b32, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
-        assert_eq!(decode_base32(&b32).unwrap(), seed);
-
-        for (ts, want) in [
-            (59i64, 287_082u32),
-            (1_111_111_109, 81_804),
-            (1_234_567_890, 5_924),
-            (2_000_000_000, 279_037),
-        ] {
-            assert_eq!(hotp_code(seed, ts as u64 / 30), want);
-            let s = format!("{want:06}");
-            let step = verify_totp_step(seed, &s, ts, None).unwrap();
-            assert!(verify_totp_step(seed, &s, ts, Some(step)).is_none(), "replay blocked");
-            assert!(verify_totp_step(seed, &s, ts + 29, None).is_some());
-            assert!(verify_totp_step(seed, &s, ts + 90, None).is_none());
-        }
-
-        let app = App::for_test(crate::db::Db::memory());
-        app.db.set(TOTP_RECOVERY, &sha256("ABCD2345")).unwrap();
-        assert!(consume_recovery_code(&app, "abcd-2345").unwrap());
-        assert!(!consume_recovery_code(&app, "abcd-2345").unwrap());
+    for (ts, want) in [
+        (59i64, 287_082u32),
+        (1_111_111_109, 81_804),
+        (1_234_567_890, 5_924),
+        (2_000_000_000, 279_037),
+    ] {
+        assert_eq!(hotp_code(seed, ts as u64 / 30), want);
+        let s = format!("{want:06}");
+        let step = verify_totp_step(seed, &s, ts, None).unwrap();
+        assert!(verify_totp_step(seed, &s, ts, Some(step)).is_none(), "replay blocked");
+        assert!(verify_totp_step(seed, &s, ts + 29, None).is_some());
+        assert!(verify_totp_step(seed, &s, ts + 90, None).is_none());
     }
+
+    let app = App::for_test(crate::db::Db::memory());
+    app.db.set(TOTP_RECOVERY, &sha256("ABCD2345")).unwrap();
+    assert!(consume_recovery_code(&app, "abcd-2345").unwrap());
+    assert!(!consume_recovery_code(&app, "abcd-2345").unwrap());
 }

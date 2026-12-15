@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, T
 
 // An absent rule set follows the host, not a fixed copy of its current offset.
 #[derive(Clone, Default, Debug)]
-pub struct Zone(Option<Arc<Rules>>);
+pub(crate) struct Zone(Option<Arc<Rules>>);
 
 #[derive(Debug)]
 struct Rules {
@@ -45,13 +45,9 @@ fn read_zone_file(name: &str) -> Option<Vec<u8>> {
     {
         let mut path = root.clone();
         for part in name.split('/') {
-            if !std::fs::read_dir(&path)
-                .ok()?
-                .flatten()
-                .any(|entry| entry.file_name() == std::ffi::OsStr::new(part))
-            {
-                return None;
-            }
+            let entries = std::fs::read_dir(&path).ok()?;
+            let exact = std::ffi::OsStr::new(part);
+            entries.flatten().find(|item| item.file_name() == exact)?;
             path.push(part);
         }
     }
@@ -63,7 +59,7 @@ impl Zone {
         self.0.as_ref().map(|rules| rules.key.as_ref())
     }
 
-    pub fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         if raw.is_empty() {
             return Some(Self::default());
         }
@@ -79,32 +75,32 @@ impl Zone {
         Some(Self(Some(rules.clone())))
     }
 
-    pub fn missing_database() -> bool {
+    pub(crate) fn missing_database() -> bool {
         !tzdata_root().join("UTC").exists()
     }
 
-    pub fn hub(configured: Option<&str>) -> Self {
+    pub(crate) fn hub(configured: Option<&str>) -> Self {
         configured.and_then(Self::parse).unwrap_or_default()
     }
 
-    pub fn billing(node_tz: &str, fallback: &Self) -> Self {
+    pub(crate) fn billing(node_tz: &str, fallback: &Self) -> Self {
         if node_tz.is_empty() {
             return fallback.clone();
         }
         Self::parse(node_tz).unwrap_or_else(|| fallback.clone())
     }
 
-    pub fn offset(&self, utc: DateTime<Utc>) -> FixedOffset {
+    pub(crate) fn offset(&self, utc: DateTime<Utc>) -> FixedOffset {
         let Some(rules) = self.0.as_ref() else { return *utc.with_timezone(&Local).offset() };
         let seconds = rules.data.find_local_time_type(utc.timestamp()).map_or(0, |info| info.ut_offset());
         FixedOffset::east_opt(seconds).unwrap_or(chrono::Offset::fix(&Utc))
     }
 
-    pub fn local(&self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
+    pub(crate) fn local(&self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
         utc.with_timezone(&self.offset(utc))
     }
 
-    pub fn date(&self, utc: DateTime<Utc>) -> NaiveDate {
+    pub(crate) fn date(&self, utc: DateTime<Utc>) -> NaiveDate {
         self.local(utc).date_naive()
     }
 
@@ -129,13 +125,14 @@ impl Zone {
         None
     }
 
-    pub fn instant(&self, wall: NaiveDateTime) -> DateTime<Utc> {
-        let minute = wall.with_second(0).unwrap_or(wall);
-        let forward = (1..=1440).map(|n| minute + Duration::minutes(n));
-        std::iter::once(wall).chain(forward).find_map(|time| self.resolve_exact(time)).unwrap_or(wall.and_utc())
+    pub(crate) fn instant(&self, wall: NaiveDateTime) -> DateTime<Utc> {
+        self.resolve_exact(wall).or_else(|| {
+            let start = wall.with_second(0).unwrap_or(wall);
+            (1..=1440).find_map(|n| self.resolve_exact(start + Duration::minutes(n)))
+        }).unwrap_or_else(|| wall.and_utc())
     }
 
-    pub fn names() -> Vec<String> {
+    pub(crate) fn names() -> Vec<String> {
         let root = tzdata_root();
         let mut list = Vec::new();
         let table = ["zone1970.tab", "zone.tab"].into_iter().find_map(|file| std::fs::read_to_string(root.join(file)).ok());
@@ -152,16 +149,16 @@ impl Zone {
         list
     }
 
-    pub fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         let label = self.name().map(String::from).unwrap_or_else(|| match Self::system_name() {
             sys if sys.is_empty() => "the system zone".to_owned(),
             sys => format!("the system zone, {sys}"),
         });
-        let offset = utc_offset(self.offset(Utc::now()).local_minus_utc());
-        format!("{label} ({offset})")
+        let seconds = self.offset(Utc::now()).local_minus_utc();
+        format!("{label} ({})", utc_offset(seconds))
     }
 
-    pub fn system_name() -> String {
+    pub(crate) fn system_name() -> String {
         let env = std::env::var("TZ").ok();
         if let Some(value) = env.as_deref().map(|s| s.trim_start_matches(':')).filter(|s| !s.is_empty()) {
             return value.rsplit("zoneinfo/").next().unwrap_or(value).to_owned();
@@ -174,7 +171,7 @@ impl Zone {
     }
 }
 
-pub fn utc_offset(offset_secs: i32) -> String {
+pub(crate) fn utc_offset(offset_secs: i32) -> String {
     let prefix = if offset_secs < 0 { '-' } else { '+' };
     let total_mins = offset_secs.unsigned_abs() / 60;
     format!("UTC{prefix}{:02}:{:02}", total_mins / 60, total_mins % 60)
@@ -195,16 +192,16 @@ mod tests {
         assert_eq!(cn.name(), Some("Asia/Shanghai"));
         let again = Zone::parse("Asia/Shanghai").unwrap();
         assert!(Arc::ptr_eq(cn.0.as_ref().unwrap(), again.0.as_ref().unwrap()));
-        for invalid in [
-            "asia/shanghai",
-            "UTC+8",
-            "CST-8",
-            "../zoneinfo/UTC",
-            "/etc/localtime",
-            "Asia//Shanghai",
-            "zone.tab",
+        for (invalid, reason) in [
+            ("asia/shanghai", "noncanonical case"),
+            ("UTC+8", "UTC offset"),
+            ("CST-8", "POSIX offset"),
+            ("../zoneinfo/UTC", "traversal"),
+            ("/etc/localtime", "absolute path"),
+            ("Asia//Shanghai", "empty segment"),
+            ("zone.tab", "catalog, not a zone"),
         ] {
-            assert_eq!(Zone::parse(invalid), None, "unexpectedly parsed {invalid}");
+            assert_eq!(Zone::parse(invalid), None, "{reason}: unexpectedly parsed {invalid}");
         }
 
         let pacific = Zone::parse("America/Los_Angeles").unwrap();

@@ -115,46 +115,27 @@ pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::extract::{ConnectInfo, State};
-    use axum::http::{header, HeaderMap};
+#[tokio::test]
+async fn rbac_user_creation_and_scoped_login() {
+    use crate::auth::{fixture, session::{authed, session_user, GATE_LOCK}};
+    let _guard = GATE_LOCK.lock().await;
+    let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::memory()));
+    let res = save_user(
+        Admin(app.clone()),
+        None,
+        Ok(Json(PanelUserBody {
+            username: "Ops_Alice".into(),
+            password: "operator-password-123".into(),
+            role: "operator".into(),
+            allowed_groups: "APAC, Homelab".into(),
+        })),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
 
-    use super::*;
-    use crate::auth::session::{authed, login, session_user, LoginBody, GATE_LOCK};
-
-    #[tokio::test]
-    async fn rbac_user_creation_and_scoped_login() {
-        let _guard = GATE_LOCK.lock().await;
-        let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::memory()));
-        let res = save_user(
-            Admin(app.clone()),
-            None,
-            Ok(Json(PanelUserBody {
-                username: "Ops_Alice".into(),
-                password: "operator-password-123".into(),
-                role: "operator".into(),
-                allowed_groups: "APAC, Homelab".into(),
-            })),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::OK);
-
-        let peer = ConnectInfo("198.51.100.7:40000".parse().unwrap());
-        let ok = login(
-            (State(app.clone()), peer, HeaderMap::new()),
-            Json(LoginBody {
-                username: Some("ops_alice".into()),
-                password: "operator-password-123".into(),
-                totp_code: None,
-            }),
-        )
-        .await;
-        assert_eq!(ok.status(), StatusCode::OK);
-        let raw_cookie = ok.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
-        let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, raw_cookie.split(';').next().unwrap().parse().unwrap());
-        let meta = session_user(&app, &h).unwrap();
-        assert_eq!((meta.role.as_str(), meta.username.as_str(), meta.allowed_groups.as_str()), ("operator", "ops_alice", "APAC,Homelab"));
-        assert!(!authed(&app, &h));
-    }
+    let ok = fixture::password(&app, Some("ops_alice"), "operator-password-123").await;
+    let h = fixture::session(&ok);
+    let meta = session_user(&app, &h).unwrap();
+    assert_eq!((meta.role.as_str(), meta.username.as_str(), meta.allowed_groups.as_str()), ("operator", "ops_alice", "APAC,Homelab"));
+    assert!(!authed(&app, &h));
 }

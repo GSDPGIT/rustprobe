@@ -263,15 +263,15 @@ fn is_loopback_origin(origin: &str) -> bool {
 }
 
 pub(crate) fn check_provisioning(app: &App, headers: &HeaderMap) -> Result<(), &'static str> {
-    if !app.site.is_empty() && https_domain(&app.site).is_none() {
-        debug!("provisioning refused: invalid --site {:?}", app.site);
+    if !app.web.site.is_empty() && https_domain(&app.web.site).is_none() {
+        debug!("provisioning refused: invalid --site {:?}", app.web.site);
         return Err(PROVISIONING_REFUSED);
     }
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         debug!("provisioning refused: absent Origin header");
         return Err(ORIGIN_ABSENT);
     };
-    if https_domain(origin).is_none() && !(is_loopback_origin(origin) && !app.site.is_empty()) {
+    if https_domain(origin).is_none() && !(is_loopback_origin(origin) && !app.web.site.is_empty()) {
         debug!("provisioning refused: Origin {:?} not eligible", origin);
         return Err(PROVISIONING_REFUSED);
     }

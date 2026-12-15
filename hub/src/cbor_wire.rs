@@ -19,11 +19,9 @@ pub fn decode(bytes: &[u8]) -> Result<Value> {
     let mut val = wire_codec::decode(bytes, wire_codec::Receiver::Hub)?;
     // If an encoder interned top-level JSON-RPC `method` as a dictionary index,
     // resolve it to the canonical method string without altering numeric metrics.
-    if let Value::Object(obj) = &mut val {
-        if let Some(idx) = obj.get("method").and_then(Value::as_u64) {
-            if let Some(&name) = CBOR_KEY_DICT.get(idx as usize) {
-                obj.insert("method".to_owned(), Value::String(name.to_owned()));
-            }
+    if let Some(method) = val.get_mut("method") {
+        if let Some(&name) = method.as_u64().and_then(|n| CBOR_KEY_DICT.get(n as usize)) {
+            *method = Value::String(name.to_owned());
         }
     }
     Ok(val)
@@ -38,7 +36,7 @@ pub fn decode_to_json_string(bytes: &[u8]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::api::endpoint::json;
     use wire_codec::SELF_DESCRIBED_CBOR_PREFIX;
 
     #[test]
@@ -64,42 +62,43 @@ mod tests {
 
     #[test]
     fn cbor_round_trips_rpc_report_with_interned_and_plain_keys() {
+        let payload = json!({
+            "boot_id": "a1b2c3",
+            "iface": "eth0",
+            "uptime": 86400,
+            "cpu": 23.75,
+            "cpu_steal": 0.5,
+            "load": [0.42, 0.31, 0.19],
+            "mem_total": 8589934592u64,
+            "mem_used": 2147483648u64,
+            "net_rx_total": 9876543210u64,
+            "net_tx_total": 1234567890u64,
+            "pve": {
+                "lxc_running": 4,
+                "lxc_total": 5,
+                "qemu_running": 2,
+                "qemu_total": 2
+            },
+            "ups": {
+                "charge_pct": 100,
+                "load_pct": 18,
+                "power_w": 85,
+                "runtime_secs": 2400,
+                "status": "OL"
+            },
+            "zfs": [
+                {"alloc": 1099511627776u64, "health": "ONLINE", "name": "tank", "size": 4398046511104u64}
+            ],
+            "ssh_failed": 12,
+            "ssh_alert_ip": "198.51.100.42",
+            "custom_unlisted_field": -999999
+        });
+
         let rpc = json!({
             "jsonrpc": "2.0",
             "method": "report",
-            "params": {
-                "boot_id": "a1b2c3",
-                "iface": "eth0",
-                "uptime": 86400,
-                "cpu": 23.75,
-                "cpu_steal": 0.5,
-                "load": [0.42, 0.31, 0.19],
-                "mem_total": 8589934592u64,
-                "mem_used": 2147483648u64,
-                "net_rx_total": 9876543210u64,
-                "net_tx_total": 1234567890u64,
-                "pve": {
-                    "lxc_running": 4,
-                    "lxc_total": 5,
-                    "qemu_running": 2,
-                    "qemu_total": 2
-                },
-                "ups": {
-                    "charge_pct": 100,
-                    "load_pct": 18,
-                    "power_w": 85,
-                    "runtime_secs": 2400,
-                    "status": "OL"
-                },
-                "zfs": [
-                    {"alloc": 1099511627776u64, "health": "ONLINE", "name": "tank", "size": 4398046511104u64}
-                ],
-                "ssh_failed": 12,
-                "ssh_alert_ip": "198.51.100.42",
-                "custom_unlisted_field": -999999
-            }
+            "params": payload,
         });
-
         let json_bytes = serde_json::to_vec(&rpc).unwrap();
         let cbor_bytes = encode(&rpc);
         assert!(cbor_bytes.starts_with(&SELF_DESCRIBED_CBOR_PREFIX));
@@ -110,12 +109,10 @@ mod tests {
             json_bytes.len()
         );
 
-        let decoded = decode(&cbor_bytes).unwrap();
-        assert_eq!(decoded, rpc);
-
-        // Also decodes without the 0xD9D9F7 tag prefix.
-        let decoded_bare = decode(&cbor_bytes[3..]).unwrap();
-        assert_eq!(decoded_bare, rpc);
+        for prefix in [0, SELF_DESCRIBED_CBOR_PREFIX.len()] {
+            let decoded = decode(&cbor_bytes[prefix..]).unwrap();
+            assert_eq!(decoded, rpc, "skip {prefix} prefix bytes");
+        }
     }
 
     #[test]

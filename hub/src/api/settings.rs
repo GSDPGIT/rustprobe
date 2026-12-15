@@ -81,7 +81,7 @@ pub async fn settings(
 ) -> Json<Value> {
     let mut map = serde_json::Map::new();
     map.insert("your_address".to_owned(), json!(client_ip(&app, &headers, peer.ip()).to_string()));
-    map.insert("proxy_ip_secret_configured".to_owned(), json!(app.proxy_ip_secret.is_some()));
+    map.insert("proxy_ip_secret_configured".to_owned(), json!(app.web.proxy_secret.is_some()));
 
     let receipt = app.db.read_settings(|values| {
         let raw = |key: &str| values.get(key).map(String::as_str).filter(|s| !s.is_empty());

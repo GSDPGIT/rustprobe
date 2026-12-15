@@ -765,7 +765,7 @@ pub async fn me((State(app), headers): SiteRequest) -> Response {
         site_name,
         public_page: app.public_page(),
         history_days: app.db.retention_days(),
-        site: &app.site,
+        site: &app.web.site,
     });
     if authed_now { payload.into_response() } else { with_public_cors(payload) }
 }
