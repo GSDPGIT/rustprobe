@@ -55,6 +55,18 @@ impl Heartbeat {
 }
 
 impl PushCheckRow {
+    // The watchdog also covers never-reported targets. Public cards, in
+    // contrast, only mark a check stale after its first actual report.
+    pub(crate) fn overdue_for(&self, now: i64) -> Option<i64> {
+        let baseline = match self.last_push_at {
+            last if last > 0 => last,
+            _ => self.created_at,
+        };
+        let elapsed = now.saturating_sub(baseline);
+        let window = self.interval_secs.max(15).saturating_add(self.grace_secs.max(5));
+        (baseline > 0 && elapsed > window).then_some(elapsed)
+    }
+
     // Explicit public projection: do not serialize credentials or routing options.
     fn card(&self, now: i64, node_id: Option<i64>) -> Value {
         let stale = self.last_push_at > 0

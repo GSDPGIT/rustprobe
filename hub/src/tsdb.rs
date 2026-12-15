@@ -221,13 +221,13 @@ fn encode_timestamps(w: &mut BitWriter, samples: &[MetricSample]) {
     }
 }
 
-fn decode_timestamps(r: &mut BitReader<'_>, count: usize) -> Result<Vec<i64>> {
+fn decode_timestamps(r: &mut BitReader<'_>, count: usize) -> Result<Vec<MetricSample>> {
     if count == 0 {
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(count);
     let ts0 = r.read_zigzag()?;
-    out.push(ts0);
+    out.push(MetricSample { ts: ts0, ..MetricSample::default() });
     if count == 1 {
         return Ok(out);
     }
@@ -237,7 +237,7 @@ fn decode_timestamps(r: &mut BitReader<'_>, count: usize) -> Result<Vec<i64>> {
         let d = r.read_zigzag()?;
         ts0.checked_add(d).ok_or_else(|| anyhow!("timestamp overflow in TSDB chunk"))?
     };
-    out.push(prev_ts);
+    out.push(MetricSample { ts: prev_ts, ..MetricSample::default() });
     let mut prev_delta = i128::from(prev_ts) - i128::from(ts0);
     for _ in 2..count {
         let cur_ts = if !r.read_bit()? {
@@ -266,7 +266,7 @@ fn decode_timestamps(r: &mut BitReader<'_>, count: usize) -> Result<Vec<i64>> {
             prev_delta = i128::from(raw) - i128::from(prev_ts);
             raw
         };
-        out.push(cur_ts);
+        out.push(MetricSample { ts: cur_ts, ..MetricSample::default() });
         prev_ts = cur_ts;
     }
     Ok(out)
@@ -307,18 +307,19 @@ fn encode_floats(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSam
     }
 }
 
-fn decode_floats(r: &mut BitReader<'_>, count: usize) -> Result<Vec<f64>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(count);
+fn decode_floats(
+    r: &mut BitReader<'_>,
+    rows: &mut [MetricSample],
+    field: fn(&mut MetricSample) -> &mut f64,
+) -> Result<()> {
+    let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
     let mut prev = r.read_bits(64)?;
-    out.push(f64::from_bits(prev));
+    *field(first) = f64::from_bits(prev);
     let mut prev_lead: u8 = u8::MAX;
     let mut prev_trail: u8 = 0;
-    for _ in 1..count {
+    for row in tail {
         if !r.read_bit()? {
-            out.push(f64::from_bits(prev));
+            *field(row) = f64::from_bits(prev);
             continue;
         }
         let xor = if !r.read_bit()? {
@@ -344,9 +345,9 @@ fn decode_floats(r: &mut BitReader<'_>, count: usize) -> Result<Vec<f64>> {
             bits << trail
         };
         prev ^= xor;
-        out.push(f64::from_bits(prev));
+        *field(row) = f64::from_bits(prev);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn encode_ints(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSample) -> i64) {
@@ -368,21 +369,49 @@ fn encode_ints(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSampl
     }
 }
 
-fn decode_ints(r: &mut BitReader<'_>, count: usize) -> Result<Vec<i64>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(count);
+fn decode_ints(
+    r: &mut BitReader<'_>,
+    rows: &mut [MetricSample],
+    field: fn(&mut MetricSample) -> &mut i64,
+) -> Result<()> {
+    let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
     let mut prev = r.read_zigzag()?;
-    out.push(prev);
-    for _ in 1..count {
+    *field(first) = prev;
+    for row in tail {
         if r.read_bit()? {
             let delta = r.read_zigzag()?;
             prev = prev.wrapping_add(delta);
         }
-        out.push(prev);
+        *field(row) = prev;
     }
-    Ok(out)
+    Ok(())
+}
+
+// Wire order is independent of struct layout. Decode into the final rows so a
+// chunk never needs a second copy of all columns in temporary vectors.
+macro_rules! metric_columns {
+    (floats: $($float:ident),+; ints: $($int:ident),+ $(,)?) => {
+        impl MetricSample {
+            fn write_columns(writer: &mut BitWriter, samples: &[Self]) {
+                encode_timestamps(writer, samples);
+                $(encode_floats(writer, samples, |s| s.$float);)+
+                $(encode_ints(writer, samples, |s| s.$int);)+
+            }
+
+            fn read_columns(reader: &mut BitReader<'_>, count: usize) -> Result<Vec<Self>> {
+                let mut rows = decode_timestamps(reader, count)?;
+                $(decode_floats(reader, &mut rows, |row| &mut row.$float)?;)+
+                $(decode_ints(reader, &mut rows, |row| &mut row.$int)?;)+
+                Ok(rows)
+            }
+        }
+    };
+}
+
+metric_columns! {
+    floats: cpu, cpu_max, temp, cpu_steal;
+    ints: mem_used, swap_used, disk_used, net_rx, net_tx, net_rx_max, net_tx_max,
+          tcp, udp, procs, disk_read, disk_write,
 }
 
 /// Encodes up to `MAX_SAMPLES_PER_CHUNK` minute samples into a checksummed `RPTS2` blob.
@@ -402,26 +431,7 @@ pub fn encode_chunk(samples: &[MetricSample]) -> Result<Vec<u8>> {
         return Ok(append_checksum(writer.finish()));
     }
 
-    encode_timestamps(&mut writer, samples);
-
-    encode_floats(&mut writer, samples, |s| s.cpu);
-    encode_floats(&mut writer, samples, |s| s.cpu_max);
-    encode_floats(&mut writer, samples, |s| s.temp);
-    encode_floats(&mut writer, samples, |s| s.cpu_steal);
-
-    encode_ints(&mut writer, samples, |s| s.mem_used);
-    encode_ints(&mut writer, samples, |s| s.swap_used);
-    encode_ints(&mut writer, samples, |s| s.disk_used);
-    encode_ints(&mut writer, samples, |s| s.net_rx);
-    encode_ints(&mut writer, samples, |s| s.net_tx);
-    encode_ints(&mut writer, samples, |s| s.net_rx_max);
-    encode_ints(&mut writer, samples, |s| s.net_tx_max);
-    encode_ints(&mut writer, samples, |s| s.tcp);
-    encode_ints(&mut writer, samples, |s| s.udp);
-    encode_ints(&mut writer, samples, |s| s.procs);
-    encode_ints(&mut writer, samples, |s| s.disk_read);
-    encode_ints(&mut writer, samples, |s| s.disk_write);
-
+    MetricSample::write_columns(&mut writer, samples);
     Ok(append_checksum(writer.finish()))
 }
 
@@ -457,50 +467,7 @@ pub fn decode_chunk(blob: &[u8]) -> Result<Vec<MetricSample>> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    let mut reader = BitReader::new(&blob[7..]);
-
-    let ts = decode_timestamps(&mut reader, count)?;
-    let cpu = decode_floats(&mut reader, count)?;
-    let cpu_max = decode_floats(&mut reader, count)?;
-    let temp = decode_floats(&mut reader, count)?;
-    let cpu_steal = decode_floats(&mut reader, count)?;
-
-    let mem_used = decode_ints(&mut reader, count)?;
-    let swap_used = decode_ints(&mut reader, count)?;
-    let disk_used = decode_ints(&mut reader, count)?;
-    let net_rx = decode_ints(&mut reader, count)?;
-    let net_tx = decode_ints(&mut reader, count)?;
-    let net_rx_max = decode_ints(&mut reader, count)?;
-    let net_tx_max = decode_ints(&mut reader, count)?;
-    let tcp = decode_ints(&mut reader, count)?;
-    let udp = decode_ints(&mut reader, count)?;
-    let procs = decode_ints(&mut reader, count)?;
-    let disk_read = decode_ints(&mut reader, count)?;
-    let disk_write = decode_ints(&mut reader, count)?;
-
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        out.push(MetricSample {
-            ts: ts[i],
-            cpu: cpu[i],
-            cpu_max: cpu_max[i],
-            mem_used: mem_used[i],
-            swap_used: swap_used[i],
-            disk_used: disk_used[i],
-            net_rx: net_rx[i],
-            net_tx: net_tx[i],
-            net_rx_max: net_rx_max[i],
-            net_tx_max: net_tx_max[i],
-            tcp: tcp[i],
-            udp: udp[i],
-            procs: procs[i],
-            disk_read: disk_read[i],
-            disk_write: disk_write[i],
-            temp: temp[i],
-            cpu_steal: cpu_steal[i],
-        });
-    }
-    Ok(out)
+    MetricSample::read_columns(&mut BitReader::new(&blob[7..]), count)
 }
 
 #[cfg(test)]

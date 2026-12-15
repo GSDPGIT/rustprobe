@@ -316,27 +316,26 @@ pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<N
 
 fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
     let allowed = group_filter(app);
-    let mut upcoming: Vec<_> = app.db.watch_nodes()?.into_iter()
-        .filter(|n| allowed(&n.group))
-        .filter_map(|n| {
-            let (end, left) = due_within(&n, zone, utc, window)?;
-            Some((end, left, n.name, n.group))
-        })
-        .collect();
-    upcoming.sort();
-    let rows = upcoming.iter().map(|(exp, left, name, group)| {
+    let nodes = app.db.watch_nodes()?;
+    let mut upcoming = Vec::new();
+    for node in nodes.iter().filter(|node| allowed(&node.group)) {
+        if let Some((end, left)) = due_within(node, zone, utc, window) {
+            upcoming.push((end, left, node.name.as_str(), node.group.as_str()));
+        }
+    }
+    upcoming.sort_unstable();
+    let rows = upcoming.into_iter().map(|(exp, left, name, group)| {
         let detail = match left {
             0 => format!("{exp} 今天到期"),
             _ => format!("{exp} 还剩 {left} 天"),
         };
-        (name.as_str(), group.as_str(), detail)
+        (name, group, detail)
     });
     Ok(pack_note("expiry", "⏳", "即将到期", rows))
 }
 
 pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> {
     let nodes = app.db.watch_nodes()?;
-    let traffic = app.db.all_traffic();
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
     let total = nodes.len();
@@ -345,46 +344,45 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
         nodes.iter().filter(|n| connected.contains_key(&n.id)).count()
     };
     let offline = total - online;
-    let (sum, count) = nodes.iter().filter_map(|n| sla.get(&n.id)?.0)
-        .fold((0.0, 0usize), |(sum, count), value| (sum + value, count + 1));
+    let mut costs = BTreeMap::<String, f64>::new();
+    let (mut sum, mut count, mut soon) = (0.0, 0usize, 0usize);
+    for node in &nodes {
+        if let Some((Some(value), _)) = sla.get(&node.id) {
+            sum += *value;
+            count += 1;
+        }
+        soon += usize::from(due_within(node, &hub_tz, utc, 14).is_some());
+        if node.price > 0.0 && node.price.is_finite() {
+            let code = match node.currency.trim() {
+                "" => "USD".to_owned(),
+                currency => currency.to_ascii_uppercase(),
+            };
+            *costs.entry(code).or_default() += crate::runtime::monthly_equivalent(node.price, &node.billing_cycle);
+        }
+    }
     let sla_row = match count {
         0 => "近 30 天可用率：暂无足够历史数据".to_owned(),
         _ => format!("近 30 天平均 SLA：{:.2}%", sum / count as f64),
     };
-
-    let bytes: i128 = traffic
-        .values()
-        .map(|t| i128::from(t.month_rx.max(0)) + i128::from(t.month_tx.max(0)))
-        .sum();
-    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let flow = if gib >= 1024.0 {
-        format!("{:.2} TiB", gib / 1024.0)
-    } else {
-        format!("{gib:.2} GiB")
-    };
-
-    let mut by_currency: BTreeMap<String, f64> = BTreeMap::new();
-    for n in &nodes {
-        if n.price > 0.0 && n.price.is_finite() {
-            let code = if n.currency.trim().is_empty() {
-                "USD".to_owned()
-            } else {
-                n.currency.trim().to_ascii_uppercase()
-            };
-            *by_currency.entry(code).or_insert(0.0) += crate::runtime::monthly_equivalent(n.price, &n.billing_cycle);
-        }
+    let mut cost_row = String::from("折算月度成本：");
+    if costs.is_empty() {
+        cost_row.push_str("未配置账单");
     }
-    let cost_row = if by_currency.is_empty() {
-        "折算月度成本：未配置账单".to_owned()
-    } else {
-        let parts: Vec<String> = by_currency
-            .into_iter()
-            .map(|(c, v)| format!("{c} {v:.2}"))
-            .collect();
-        format!("折算月度成本：{}", parts.join(" / "))
+    for (index, (code, value)) in costs.into_iter().enumerate() {
+        use std::fmt::Write;
+        if index != 0 {
+            cost_row.push_str(" / ");
+        }
+        write!(cost_row, "{code} {value:.2}")?;
+    }
+    let bytes: i128 = app.db.all_traffic().values().map(|meter| {
+        i128::from(meter.month_rx.max(0)) + i128::from(meter.month_tx.max(0))
+    }).sum();
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    let flow = match gib >= 1024.0 {
+        true => format!("{:.2} TiB", gib / 1024.0),
+        false => format!("{gib:.2} GiB"),
     };
-
-    let soon = nodes.iter().filter(|n| due_within(n, &hub_tz, utc, 14).is_some()).count();
 
     Ok(Note {
         event: "digest",
@@ -411,20 +409,11 @@ pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<No
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
-    let Ok(list) = app.db.push_checks(false) else {
-        return;
-    };
+    let checks = app.db.push_checks(false).unwrap_or_default();
     let push_on = app.db.read_settings(AlertPolicy::notify_push);
-    for m in list {
-        let limit = m.interval_secs.max(15).saturating_add(m.grace_secs.max(5));
-        let anchor = if m.last_push_at > 0 { m.last_push_at } else { m.created_at };
-        if anchor <= 0 || m.down_since > 0 || now.saturating_sub(anchor) <= limit {
-            continue;
-        }
-        let flipped = app
-            .db
-            .set_push_check_down(m.id, m.last_push_at, now, "down")
-            .unwrap_or(false);
+    for m in checks.iter().filter(|check| check.down_since <= 0) {
+        let Some(silent) = m.overdue_for(now) else { continue };
+        let flipped = app.db.set_push_check_down(m.id, m.last_push_at, now, "down").unwrap_or(false);
         if flipped && m.notify && push_on {
             emit(
                 app,
@@ -435,7 +424,7 @@ fn check_push_watchdogs(app: &App, now: i64) {
                 format!(
                     "监控项「{}」已超过 {} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
                     m.name,
-                    now.saturating_sub(anchor),
+                    silent,
                     m.interval_secs,
                     m.grace_secs
                 ),
@@ -577,9 +566,8 @@ impl Cycle<'_> {
         let mut tracker = parsed.unwrap_or_default();
         tracker.retain(|id, _| st.nodes.contains_key(id));
 
-        let mut candidates = samples.iter()
-            .filter(|s| self.armed && pct_limit > 0 && s.visible() && s.node.traffic_limit > 0)
-            .peekable();
+        let eligible = if self.armed && pct_limit > 0 { samples } else { &[] };
+        let mut candidates = eligible.iter().filter(|s| s.visible() && s.node.traffic_limit > 0).peekable();
         // No quota to check: still prune and persist the tracker, but skip the fleet query.
         let traffic = candidates.peek().map(|_| app.db.all_traffic());
         let alerts = candidates.filter_map(|sample| {
@@ -593,16 +581,11 @@ impl Cycle<'_> {
                 tracker.insert(node.id, (t.month_start.clone(), tier));
             }
             (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
-                (
-                    node.name.as_str(),
-                    node.group.as_str(),
-                    format!(
-                        "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
-                        format_gb(used, node.traffic_base),
-                        format_gb(node.traffic_limit, node.traffic_base),
-                        t.month_start
-                    ),
-                )
+                let used = format_gb(used, node.traffic_base);
+                let limit = format_gb(node.traffic_limit, node.traffic_base);
+                let start = &t.month_start;
+                let detail = format!("已用 {share}%，{used} / {limit}（{mode_lbl}），本期自 {start} 起");
+                (node.name.as_str(), node.group.as_str(), detail)
             })
         });
         let note = pack_note("traffic", "⚠️", "流量提醒", alerts);
@@ -946,22 +929,15 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
 mod tests {
     #[test]
     fn muted_samples_interrupt_streaks_but_group_removal_forgets_active_alerts() {
-        let app = test_app();
-        arm(&app);
-        let now = 1_850_000_000;
-        let id = mk_node(&app, "east", true, now);
-        online(&app, id);
-        app.db.set("notify_cpu", "80").unwrap();
-        let mut watch = WatchState::default();
+        let (app, id) = fixture("east", &["notify_cpu"]);
+        let mut observe = samples(&app, id, START);
         let mut tick = |step: i64, cpu: i64| {
-            let report = serde_json::from_value(json!({ "cpu": cpu })).unwrap();
-            app.agents_mut().get_mut(&id).unwrap().publish_report(report);
-            run_sweep(&app, &mut watch, now + step * 30, step * 30).unwrap()
-                .into_iter().map(|note| note.event).collect::<Vec<_>>()
+            let events = observe(step * 30, json!({"cpu": cpu})).unwrap();
+            events.iter().map(|note| note.event).collect::<Vec<_>>()
         };
         assert!(tick(0, 90).is_empty());
         assert!(tick(1, 90).is_empty());
-        app.db.update_node(id, &NodePatch { mute_until: Some(now + 90), ..Default::default() }).unwrap();
+        app.db.update_node(id, &NodePatch { mute_until: Some(START + 90), ..Default::default() }).unwrap();
         for step in 2..5 {
             assert!(tick(step, 90).is_empty());
         }
@@ -991,19 +967,11 @@ mod tests {
             ("bootA/2222222222222222", 1),
             ("bootB/1111111111111111", 0),
         ] {
-            let app = test_app();
-            arm(&app);
-            let now = 1_850_000_000;
-            let id = mk_node(&app, "fixture", true, now);
-            online(&app, id);
-            let mut watch = WatchState::default();
-            for (dt, kills) in [(0, 3), (30, 5)] {
-                let boot = if dt > 0 { second } else { "bootA/1111111111111111" };
-                let rep: crate::agent_ws::Report = serde_json::from_value(json!({
-                    "boot_id": boot, "cpu": 5.0, "oom_kills": kills
-                })).unwrap();
-                app.agents_mut().get_mut(&id).unwrap().publish_report(rep);
-                let notices = run_sweep(&app, &mut watch, now + dt, dt).unwrap();
+            let (app, id) = fixture("fixture", &[]);
+            let mut observe = samples(&app, id, START);
+            for (dt, kills, boot) in [(0, 3, "bootA/1111111111111111"), (30, 5, second)] {
+                let fields = json!({"boot_id": boot, "cpu": 5.0, "oom_kills": kills});
+                let notices = observe(dt, fields).unwrap();
                 if dt > 0 {
                     let count = notices.iter().filter(|n| n.event == "oom").count();
                     assert_eq!(count, expected_count);
@@ -1028,27 +996,48 @@ mod tests {
         App::for_test(Db::memory())
     }
 
+    const START: i64 = 1_850_000_000;
+
     fn mk_node(app: &App, name: &str, notify: bool, seen: i64) -> i64 {
-        let id = app
-            .db
-            .create_node(&Node { name: name.into(), traffic_reset_day: 1, ..Default::default() }, name)
-            .unwrap();
-        app.db.update_node(id, &NodePatch { notify: Some(notify), ..Default::default() }).unwrap();
+        let seed = Node { name: name.into(), traffic_reset_day: 1, ..Node::default() };
+        let id = app.db.create_node(&seed, name).unwrap();
+        let flags = NodePatch { notify: Some(notify), ..NodePatch::default() };
+        app.db.update_node(id, &flags).unwrap();
         app.db.touch_seen(id, seen, [None; 3]).unwrap();
         id
     }
 
     fn online(app: &App, id: i64) {
-        let (tx, _) = mpsc::channel(1);
-        app.agents_mut().insert(id, Agent::new(1, tx));
+        app.agents_mut().insert(id, Agent::new(1, mpsc::channel(1).0));
     }
 
     fn arm(app: &App) {
-        app.db.set("notify_webhook_url", "http://127.0.0.1:9/").unwrap();
+        let url = "http://127.0.0.1:9/";
+        app.db.set("notify_webhook_url", url).unwrap();
+    }
+
+    fn fixture(name: &str, thresholds: &[&str]) -> (App, i64) {
+        let app = test_app();
+        arm(&app);
+        let id = mk_node(&app, name, true, START);
+        online(&app, id);
+        for key in thresholds {
+            app.db.set(key, "80").unwrap();
+        }
+        (app, id)
+    }
+
+    fn samples(app: &App, id: i64, start: i64) -> impl FnMut(i64, serde_json::Value) -> Result<Vec<Note>> + '_ {
+        let mut state = WatchState::default();
+        move |elapsed, fields| {
+            let reading = serde_json::from_value(fields)?;
+            app.agents_mut().get_mut(&id).expect("connected node").publish_report(reading);
+            run_sweep(app, &mut state, start + elapsed, elapsed)
+        }
     }
 
     #[test]
-    fn template_rendering_validation_and_signing() {
+    fn template_rendering_validation_and_signing() -> Result<()> {
         let sample = Note {
             event: "test",
             node: r#"a"b\c"#.into(),
@@ -1071,18 +1060,23 @@ mod tests {
         let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::default(), false);
         assert_eq!(mixed, "{{other{{message}}test {{");
 
-        assert_eq!(setting_error("notify_webhook_body", DEFAULT_BODY), None);
-        assert!(setting_error("notify_webhook_body", r#"{"x": {{title}}}"#).is_some());
-        assert!(setting_error("notify_telegram_token", "123:a/../b").is_some());
-        assert_eq!(setting_error("notify_telegram_token", "12345:AA-b_c"), None);
-        assert_eq!(setting_error("notify_grace", "30"), None);
-        assert!(setting_error("notify_grace", "31").is_some());
-        assert!(setting_error("notify_expiry_sent", "2026-01-01").is_some());
+        for (key, value, valid) in [
+            ("notify_webhook_body", DEFAULT_BODY, true),
+            ("notify_webhook_body", r#"{"x": {{title}}}"#, false),
+            ("notify_telegram_token", "123:a/../b", false),
+            ("notify_telegram_token", "12345:AA-b_c", true),
+            ("notify_grace", "30", true),
+            ("notify_grace", "31", false),
+            ("notify_expiry_sent", "2026-01-01", false),
+        ] {
+            assert_eq!(setting_error(key, value).is_none(), valid, "{key}: {value}");
+        }
 
         let app = test_app();
-        app.db.set("notify_telegram_text", DEFAULT_TEXT).unwrap();
-        unpin_default_text(&app).unwrap();
-        assert_eq!(app.db.get("notify_telegram_text").as_deref(), Some(""));
+        let setting = "notify_telegram_text";
+        app.db.set(setting, DEFAULT_TEXT)?;
+        unpin_default_text(&app)?;
+        assert_eq!(app.db.get(setting).as_deref(), Some(""));
 
         let s1 = sign_feishu(1_700_000_000, "sec");
         assert!(!s1.is_empty() && s1 == sign_feishu(1_700_000_000, "sec"));
@@ -1092,6 +1086,7 @@ mod tests {
         let names: Vec<String> = (0..30).map(|i| format!("n{i}")).collect();
         let note = pack_simple("offline", "🔴", "离线", names.iter().map(|n| (n.as_str(), "d".into())).collect()).unwrap();
         assert_eq!(note.message.lines().count(), MAX_LISTED_ITEMS + 1);
+        Ok(())
     }
 
     #[test]
@@ -1174,17 +1169,13 @@ mod tests {
         let task = app.db.save_ping_task(&https)?;
         app.db.update_ping_task_meta(id, task, [Some(200), Some(5), None])?;
 
-        let mut st = WatchState::default();
+        let mut observe = samples(&app, id, now);
         let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {
-            let rep: Report = serde_json::from_value(json!({
-                "boot_id": "b1",
-                "cpu": cpu,
-                "oom_kills": oom,
+            observe(elapsed, json!({
+                "boot_id": "b1", "cpu": cpu, "oom_kills": oom,
                 "containers": [{"name": "app", "image": "x", "state": "dead", "status": "Dead"}],
                 "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
-            }))?;
-            app.agents_mut().get_mut(&id).expect("connected node").publish_report(rep);
-            run_sweep(&app, &mut st, now + elapsed, elapsed)
+            }))
         };
         let n1 = publish(0, 85.0, 1, false)?;
         assert!(n1.iter().any(|n| n.event == "container"));
@@ -1219,22 +1210,14 @@ mod tests {
 
     #[test]
     fn gauge_order_and_service_recovery_survive_suppressed_realerts() {
-        let app = test_app();
-        arm(&app);
-        let now = 1_850_000_000;
-        let id = mk_node(&app, "fixture", true, now);
-        online(&app, id);
-        app.db.set("notify_mem", "80").unwrap();
-        app.db.set("notify_disk", "80").unwrap();
-        let mut watch = WatchState::default();
+        let (app, id) = fixture("fixture", &["notify_mem", "notify_disk"]);
+        let mut observe = samples(&app, id, START);
         let mut sweep = |dt: i64, used: u64, ok: bool| {
-            let report = serde_json::from_value(json!({
+            observe(dt, json!({
                 "mem_used": used, "mem_total": 100, "disk_used": used, "disk_total": 100,
                 "disks": [{"fs": "ext4", "mount": "/data", "used": used, "total": 100}],
                 "services": [{"name": "db", "ok": ok}]
-            })).unwrap();
-            app.agents_mut().get_mut(&id).unwrap().publish_report(report);
-            run_sweep(&app, &mut watch, now + dt, dt).unwrap()
+            })).unwrap()
         };
         assert!(sweep(0, 80, true).is_empty());
         assert!(sweep(30, 80, true).is_empty());

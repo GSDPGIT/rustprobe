@@ -237,7 +237,7 @@ pub(super) struct Presence {
 
 impl Presence {
     fn at(node: &Node, live: Option<&Agent>, timestamp: i64) -> Self {
-        let reported = live.map(|a| a.last_seen).filter(|ts| *ts > 0);
+        let reported = live.and_then(Agent::reported_at);
         let seen = reported.unwrap_or(node.last_seen);
         Self {
             id: node.id,

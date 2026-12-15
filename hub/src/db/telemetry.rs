@@ -32,14 +32,20 @@ fn newest_timestamp(conn: &Connection, tables: &[&str]) -> Result<Option<i64>> {
 
 fn boundary_timestamp(conn: &Connection, tables: &[&str], latest: bool, from_ts: i64) -> Result<Option<i64>> {
     let agg = if latest { "MAX" } else { "MIN" };
-    let branches: Vec<String> = tables
-        .iter()
-        .map(|tbl| {
-            format!("SELECT (SELECT {agg}(ts) FROM {tbl} WHERE node_id = n.id AND ts >= ?1) AS ts FROM node n")
-        })
-        .collect();
-    let sql = format!("SELECT {agg}(ts) FROM ({})", branches.join(" UNION ALL "));
-    Ok(conn.query_row(&sql, [from_ts], |r| r.get(0))?)
+    use std::fmt::Write;
+    let mut sql = format!("SELECT {agg}(ts) FROM (");
+    for (i, table) in tables.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" UNION ALL ");
+        }
+        write!(sql, "SELECT (SELECT {agg}(ts) FROM {table} WHERE node_id = n.id AND ts >= ?1) AS ts FROM node n")?;
+    }
+    sql.push(')');
+    scalar(conn, &sql, [from_ts])
+}
+
+fn archive_bound(db: &Connection, cutoff: i64) -> Result<i64> {
+    Ok(cutoff.min(rolled_watermark(db)?.unwrap_or(i64::MIN)))
 }
 
 fn hour_start(ts: i64) -> i64 {
@@ -399,89 +405,86 @@ impl Db {
         Ok(())
     }
 
-    pub fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
-        let newest = {
-            let mut conn = self.conn();
-            if rolled_watermark(&conn)?.is_none() {
-                if let Some(first) = oldest_timestamp(&conn, DETAIL_TABLES)? {
-                    self.commit_watermark(conn.transaction()?, hour_start(first))?;
-                }
+    fn rollup_limit(&self, now: i64) -> Result<Option<i64>> {
+        let mut writer = self.conn();
+        if rolled_watermark(&writer)?.is_none() {
+            if let Some(first) = oldest_timestamp(&writer, DETAIL_TABLES)? {
+                self.commit_watermark(writer.transaction()?, hour_start(first))?;
             }
-            newest_timestamp(&conn, DETAIL_TABLES)?
-        };
-        let Some(latest_ts) = newest else { return Ok(0) };
-        let floor = hour_start(now - keep_days * 86_400);
-        let limit = (now - 3_600 - LATE).min(latest_ts - 3_600);
-        let mut folded = 0usize;
-        while !halted() && self.fold_one_hour(floor, limit)? {
-            let_waiters_in();
-            folded += 1;
         }
-        Ok(folded)
+        Ok(newest_timestamp(&writer, DETAIL_TABLES)?.map(|last| (now - LATE).min(last) - 3_600))
+    }
+
+    pub fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
+        let Some(limit) = self.rollup_limit(now)? else { return Ok(0) };
+        let floor = hour_start(now - keep_days * 86_400);
+        let mut completed = 0;
+        while !halted() && self.fold_one_hour(floor, limit)? {
+            completed += 1;
+            let_waiters_in();
+        }
+        Ok(completed)
     }
 
     fn fold_one_hour(&self, floor: i64, limit: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let Some(hour) = rolled_watermark(&tx)?.map(|h| h.max(floor)).filter(|&h| h <= limit) else {
-            return Ok(false);
-        };
+        let mut writer = self.conn();
+        let batch = writer.transaction()?;
+        let start = rolled_watermark(&batch)?.map(|stamp| floor.max(stamp));
+        let Some(hour) = start.filter(|stamp| *stamp <= limit) else { return Ok(false) };
 
-        let metrics = tx.prepare_cached(REDUCE_HOUR)?.execute([hour])?;
-        let written = metrics + archive_hour(&tx, hour)?;
-        let next_hour = if written == 0 {
-            boundary_timestamp(&tx, DETAIL_TABLES, false, hour + 3_600)?
-                .map_or(hour + 3_600, |ts| hour_start(ts).max(hour + 3_600))
-        } else {
-            hour + 3_600
+        let rows = batch.prepare_cached(REDUCE_HOUR)?.execute([hour])? + archive_hour(&batch, hour)?;
+        let end = hour + 3_600;
+        let next = match rows {
+            0 => boundary_timestamp(&batch, DETAIL_TABLES, false, end)?.map_or(end, |ts| end.max(hour_start(ts))),
+            _ => end,
         };
-        self.commit_watermark(tx, next_hour)?;
-        Ok(true)
+        self.commit_watermark(batch, next).map(|()| true)
+    }
+
+    // Take the id snapshot once. Do not pin the writer across nodes or yields.
+    fn maintain_history(&self, mut process: impl FnMut(i64) -> Result<usize>) -> Result<usize> {
+        let ids = history_nodes(&self.conn())?;
+        let mut total = 0;
+        for id in ids.into_iter().take_while(|_| !halted()) {
+            total += process(id)?;
+        }
+        Ok(total)
     }
 
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
         let now = Utc::now().timestamp();
         let raw = now - keep_days.min(DETAIL_DAYS) * 86_400;
         let hourly = now - keep_days * 86_400;
-        // Prepare the four plans once, not once per node and delete slice.
         let plans = [("metric", true), ("ping_record", true), ("metric_hour", false), ("ping_hour", false)]
             .map(|(table, detail)| (
                 format!("SELECT MIN(ts) FROM {table} WHERE node_id = ?1"),
                 format!("DELETE FROM {table} WHERE node_id = ?1 AND ts < ?2"),
                 detail,
             ));
-        let mut removed = 0;
-        let nodes = history_nodes(&self.conn())?;
-        for node in nodes {
+        let mut removed = self.maintain_history(|node| {
+            let mut count = 0;
             for (oldest, delete, detail) in &plans {
                 while !halted() {
-                    let count = {
-                        let db = self.conn();
-                        let bound = match detail {
-                            true => raw.min(rolled_watermark(&db)?.unwrap_or(i64::MIN)),
-                            false => hourly,
-                        };
-                        let first: Option<i64> = db.prepare_cached(oldest)?.query_row([node], |r| r.get(0))?;
-                        let Some(start) = first.filter(|&ts| ts < bound) else { break };
-                        let end = if *detail { bound.min(start.saturating_add(86_400)) } else { bound };
-                        let mut stmt = db.prepare_cached(delete)?;
-                        stmt.execute([node, end])?
-                    };
-                    removed += count;
+                    let writer = self.conn();
+                    let bound = if *detail { archive_bound(&writer, raw)? } else { hourly };
+                    let first = scalar::<Option<i64>>(&writer, oldest, [node])?;
+                    let Some(start) = first.filter(|&ts| ts < bound) else { break };
+                    let end = if *detail { bound.min(start.saturating_add(86_400)) } else { bound };
+                    count += writer.prepare_cached(delete)?.execute([node, end])?;
+                    drop(writer);
                     let_waiters_in();
                 }
             }
-            if halted() {
-                return Ok(removed);
+            if !halted() {
+                let writer = self.conn();
+                let end = archive_bound(&writer, hour_start(raw))?;
+                let delete = "DELETE FROM metric_chunk WHERE node_id = ?1 AND hour_ts < ?2";
+                count += writer.prepare_cached(delete)?.execute([node, end])?;
+                drop(writer);
+                let_waiters_in();
             }
-            {
-                let db = self.conn();
-                let bound = hour_start(raw).min(rolled_watermark(&db)?.unwrap_or(i64::MIN));
-                removed += db.prepare_cached("DELETE FROM metric_chunk WHERE node_id = ?1 AND hour_ts < ?2")?
-                    .execute([node, bound])?;
-            }
-            let_waiters_in();
-        }
+            Ok(count)
+        })?;
         if !halted() {
             removed += self.conn().prepare_cached("DELETE FROM push_sample WHERE ts < ?1")?
                 .execute([now.saturating_sub(7 * 86_400)])?;
@@ -491,9 +494,8 @@ impl Db {
 
     fn archived_hours(&self, node: i64, cutoff: i64) -> Result<Vec<i64>> {
         let db = self.conn();
-        let bound = cutoff.min(rolled_watermark(&db)?.unwrap_or(i64::MIN));
-        let first: Option<i64> = db.prepare_cached("SELECT MIN(ts) FROM metric WHERE node_id = ?1")?
-            .query_row([node], |row| row.get(0))?;
+        let bound = archive_bound(&db, cutoff)?;
+        let first: Option<i64> = scalar(&db, "SELECT MIN(ts) FROM metric WHERE node_id = ?1", [node])?;
         let Some(start) = first.filter(|&ts| ts < bound) else { return Ok(Vec::new()) };
         read_rows(&db, "SELECT hour_ts FROM metric_chunk
             WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
@@ -519,20 +521,19 @@ impl Db {
 
     pub fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {
         let cutoff = hour_start(now - hot_secs.max(0));
-        let mut total = 0;
-        let nodes = history_nodes(&self.conn())?;
-        for node in nodes.into_iter().take_while(|_| !halted()) {
+        self.maintain_history(|node| {
+            let mut deleted = 0;
             for hour in self.archived_hours(node, cutoff)?.into_iter().take_while(|_| !halted()) {
-                let deleted = self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
+                let result = self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
                     Self::compact_hour(tx, node, hour)
                 })?;
-                if let Some(n) = deleted.filter(|&n| n > 0) {
-                    total += n;
+                if let Some(count) = result.filter(|&n| n > 0) {
+                    deleted += count;
                     let_waiters_in();
                 }
             }
-        }
-        Ok(total)
+            Ok(deleted)
+        })
     }
 
     pub fn record_hub_stop(&self, stop_ts: i64) -> Result<()> {
@@ -545,20 +546,12 @@ impl Db {
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|&s| s > 0 && s <= start_ts && start_ts - s <= 7 * 86_400);
 
-        if last_stop.is_none() {
-            let has_history: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM metric LIMIT 1) OR EXISTS(SELECT 1 FROM metric_hour LIMIT 1)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !has_history {
-                return Ok(());
-            }
-        }
-
-        let stop_ts = last_stop.unwrap_or_else(|| start_ts.saturating_sub(60));
+        const HISTORY: &str = "SELECT EXISTS(SELECT 1 FROM metric) OR EXISTS(SELECT 1 FROM metric_hour)";
+        let stop_ts = match last_stop {
+            Some(ts) => ts,
+            None if scalar::<bool>(&conn, HISTORY, []).unwrap_or(false) => start_ts.saturating_sub(60),
+            None => return Ok(()),
+        };
         let mut windows = restart_windows(&conn)?;
         windows.push((stop_ts, start_ts.saturating_add(HUB_RESTART_GRACE_SECS)));
 
@@ -665,32 +658,28 @@ mod tests {
     use super::*;
     use crate::db::Node;
 
+    fn archived_fixture(
+        db: &Db, id: i64, start: i64, point: impl Fn(i64) -> MetricSample, later_memory: i64,
+    ) -> i64 {
+        for minute in 0..5 {
+            let sample = MetricSample { ts: start + minute * 60, mem_used: 1000, ..point(minute) };
+            db.insert_metric(id, &sample).unwrap();
+        }
+        let later = start + 3 * 3600;
+        let trigger = MetricSample { ts: later, cpu: 20.0, mem_used: later_memory, ..MetricSample::default() };
+        db.insert_metric(id, &trigger).unwrap();
+        assert!(db.roll_up(later + 3600, 30).unwrap() >= 1);
+        later
+    }
+
     #[test]
     fn rollup_compaction_and_chunked_metric_queries_stay_consistent() {
         let db = Db::memory();
         let node = db.seed_node("tsdb", false, "tok-tsdb");
         let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
-        for m in 0..5 {
-            let sample = MetricSample {
-                ts: hour + m * 60,
-                cpu: 10.0 + m as f64,
-                mem_used: 1000,
-                net_rx: 500,
-                net_tx: 250,
-                ..Default::default()
-            };
-            db.insert_metric(node, &sample).unwrap();
-        }
-        // Trigger rollup with a later sample so `hour` is complete.
-        let later = hour + 3 * 3_600;
-        db.insert_metric(node, &MetricSample {
-            ts: later,
-            cpu: 20.0,
-            mem_used: 1200,
-            ..Default::default()
-        }).unwrap();
-        let folded = db.roll_up(later + 3_600, 30).unwrap();
-        assert!(folded >= 1);
+        let later = archived_fixture(&db, node, hour, |m| MetricSample {
+            cpu: 10.0 + m as f64, net_rx: 500, net_tx: 250, ..MetricSample::default()
+        }, 1200);
 
         let before = db.metrics(node, Span::minutes(hour, 60)).unwrap();
         let compacted = db.compact_chunks(later + 3_600, 3_600).unwrap();
@@ -707,21 +696,9 @@ mod tests {
         let db = Db::memory();
         let id = db.seed_node("corrected", false, "late");
         let hour = 490_000 * 3600;
-        for minute in 0..5 {
-            db.insert_metric(id, &MetricSample {
-                ts: hour + minute * 60,
-                cpu: 12.0,
-                mem_used: 1000,
-                ..Default::default()
-            }).unwrap();
-        }
-        let later = hour + 3 * 3600;
-        db.insert_metric(id, &MetricSample {
-            ts: later,
-            cpu: 20.0,
-            ..Default::default()
-        }).unwrap();
-        assert!(db.roll_up(later + 3600, 30).unwrap() > 0);
+        let later = archived_fixture(&db, id, hour, |_| MetricSample {
+            cpu: 12.0, ..MetricSample::default()
+        }, 0);
         db.insert_metric(id, &MetricSample {
             ts: hour + 120,
             cpu: 88.0,
