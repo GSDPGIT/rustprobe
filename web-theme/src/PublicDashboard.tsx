@@ -20,11 +20,11 @@ import { AppHeader, DemoBannerPill, SiteFooter, SystemBanners } from "@/componen
 import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/shell/FleetToolbar"
 
 type DetailTab = "all" | "system" | "ping" | "e2e"
-const useNodeDetail = lazyWidget(() => import("@/components/NodeWorkspace").then(m => m.NodeDetail))
-const useSecondary = lazyWidget(() => import("@/components/ViewOutlet").then(m => m.SecondaryViews))
-const useMapView = lazyWidget(() => import("@/components/WorldMap").then(m => m.WorldMap))
-const useShare = lazyWidget(() => import("@/components/ShareModal").then(m => m.ShareModal))
-const useStatus = lazyWidget(() => import("@/components/StatusPage").then(m => m.StatusPage))
+const useNodeDetail = lazyWidget(() => import("@/components/NodeWorkspace"))
+const useSecondary = lazyWidget(() => import("@/components/ViewOutlet"))
+const useMapView = lazyWidget(() => import("@/components/WorldMap"))
+const useShare = lazyWidget(() => import("@/components/ShareModal"))
+const useStatus = lazyWidget(() => import("@/components/StatusPage"))
 
 export function readStatusSlug(pathname = location.pathname, doc: Pick<Document, "querySelector"> | undefined = globalThis.document): string | null {
   const hit = pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i)?.[1]

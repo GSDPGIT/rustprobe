@@ -12,13 +12,11 @@ export function fitText(ctx: CanvasRenderingContext2D, text: string, maxW: numbe
   return `${out}…`
 }
 
-export function posterText(ctx: CanvasRenderingContext2D) {
-  return (text: string, x: number, y: number, font: string, color: string, limit?: number) => {
+export const posterText = (ctx: CanvasRenderingContext2D) => (text: string, x: number, y: number, font: string, color: string, limit?: number) => {
     ctx.font = `${font} ${FONT_SANS}`
     ctx.fillStyle = color
     ctx.fillText(limit ? fitText(ctx, text, limit) : text, x, y)
   }
-}
 
 export function download(href: string, filename: string, revokeMs = 0) {
   const anchor = document.createElement("a")

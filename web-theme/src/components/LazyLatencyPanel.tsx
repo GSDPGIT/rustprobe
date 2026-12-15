@@ -5,7 +5,7 @@ import { lazyWidget, useSeries } from "@/lib/lifetime"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
-const useChart = lazyWidget(() => import("@/components/TelemetryPlots").then(m => m.LatencyChart))
+const useChart = lazyWidget(() => import("@/components/TelemetryPlots"))
 
 const WINDOW_PRESETS = [
   { hours: 1, zh: "1小时", en: "1h", ja: "1時間" },
@@ -15,9 +15,7 @@ const WINDOW_PRESETS = [
 ] as const
 
 export function LazyLatencyPanel({ nodeId }: { nodeId: number }) {
-  const { lang } = useI18n()
-  const isEn = lang.startsWith("en")
-  const isJa = lang.startsWith("ja")
+  const { en: isEn, ja: isJa } = useI18n()
   const [hours, setHours] = useState(24)
   const [Widget] = useChart(true)
   const { data, loading, err } = useSeries(

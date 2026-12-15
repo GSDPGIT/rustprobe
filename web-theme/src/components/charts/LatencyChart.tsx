@@ -6,7 +6,7 @@ import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
-  AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
+  AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption,
   PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
@@ -177,10 +177,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           <h4 className="text-xs font-semibold text-foreground">多线路 TCP / HTTP 延迟与丢包监测</h4>
           {!compact && (
             <Flow wrap gap={0} className="tnum gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-              {timeline.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
-              <span>{timeline.length > 1 ? "· " : ""}采样 {timeline.length} 个点</span>
-              <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
-              {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</Action>}
+              {timeCaption(timeline.length, minTs, maxTs, zoomRange, setZoomRange, "latency")}
             </Flow>
           )}
         </Stack>
@@ -362,10 +359,9 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     <Stack space={2.5}>
       <Flow wrap split className="text-[11px] text-muted-foreground">
         <Flow wrap className="tnum">
-          {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
-          <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
-          {failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>}
-          {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand/18">还原缩放</Action>}
+          {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "push",
+            failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>
+          )}
         </Flow>
         <Flow gap={1.5}>
           <ToggleChip checked={smooth} label="平滑曲线" compactPadding onChange={setSmooth} />

@@ -128,10 +128,18 @@ export function normalizeLang(raw?: string | null): LangCode {
   return "zh-CN"
 }
 
-const locale = observable<{ lang: LangCode; dict: I18nDict }>({ lang: "zh-CN", dict: ZH_DICT })
+// One immutable view per dictionary change, not one language object
+// and two prefix checks for every visible node on every live sample.
+function language(lang: LangCode, dict: I18nDict) {
+  const view = { lang, en: lang === "en-US", ja: lang === "ja-JP", t, setLang }
+  return { dict, view }
+}
+const locale = observable(language("zh-CN", ZH_DICT))
 const dictCache: Partial<Record<LangCode, I18nDict>> = { "zh-CN": ZH_DICT }
-export const getLang = () => locale.current().lang
-export const t = (key: I18nKey): string => locale.current().dict[key] ?? ZH_DICT[key]
+export const getLang = () => locale.current().view.lang
+export function t(key: I18nKey): string {
+  return locale.current().dict[key] ?? ZH_DICT[key]
+}
 
 let loadSeq = 0
 async function activate(lang: LangCode) {
@@ -140,7 +148,7 @@ async function activate(lang: LangCode) {
   const dict = dictCache[lang] ??= lang === "en-US"
     ? (await import("./locales/en")).EN_DICT
     : (await import("./locales/ja")).JA_DICT
-  if (seq === loadSeq) locale.publish({ lang, dict })
+  if (seq === loadSeq) locale.publish(language(lang, dict))
   return dict
 }
 
@@ -160,7 +168,4 @@ function restoreLanguage() {
 }
 restoreLanguage()
 
-export function useI18n() {
-  const { lang } = locale.useSnapshot()
-  return { lang, t, setLang }
-}
+export const useI18n = () => locale.useSnapshot().view

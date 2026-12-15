@@ -5,9 +5,7 @@ export function onWindow<K extends keyof WindowEventMap>(
   return () => window.removeEventListener(name, handle, options)
 }
 
-export function disposeTogether(...cleanups: (() => void)[]) {
-  return () => cleanups.forEach(stop => stop())
-}
+export const disposeTogether = (...cleanups: (() => void)[]) => () => cleanups.forEach(stop => stop())
 
 // Keep a small positive lead for incremental scrolling. A full extra row
 // on both edges can mean two more rows of charts on a jump.

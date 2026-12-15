@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import { onWindow } from "../../../web-shared/viewport"
 
 // Cache the module, not component state. Each consumer can also warm it on intent.
-export function lazyWidget<T>(load: () => Promise<T>) {
+export function lazyWidget<T>(load: () => Promise<{ default: T }>) {
   let request: Promise<T> | undefined
   return function useWidget(visible = false) {
     const [widget, setWidget] = useState<T | null>(null)
     const warm = useCallback(() => {
-      void (request ??= load()).then(view => setWidget(() => view))
+      void (request ??= load().then(module => module.default)).then(view => setWidget(() => view))
     }, [])
     useEffect(() => { if (visible) warm() }, [visible, warm])
     return [widget, warm] as const

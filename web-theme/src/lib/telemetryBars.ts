@@ -73,9 +73,8 @@ export function latencyGradientFor(
 }
 
 /** A short strip shows the most recent days; a wider one subdivides the same history. */
-export function slaDayIndex(days: number, slots: number, index: number): number {
-  return slots <= days ? days - slots + index : Math.floor(index * days / slots)
-}
+export const slaDayIndex = (days: number, slots: number, index: number): number =>
+  slots <= days ? days - slots + index : Math.floor(index * days / slots)
 
 /**
  * Builds 30d SLA bar samples where 100% days render full-height gradient bars,

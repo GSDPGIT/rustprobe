@@ -12,9 +12,8 @@ const library = [...STUDIO_SKINS.filter(item => editions.has(item.id)), ...STUDI
 const groups = ["all", "multi", "wide"] as const
 type Group = typeof groups[number]
 
-function includesSkin(skin: StudioSkinDef, group: Group) {
-  return group === "all" || (group === "wide") === (skin.gridMode === "grid-1")
-}
+const includesSkin = (skin: StudioSkinDef, group: Group) =>
+  group === "all" || (group === "wide") === (skin.gridMode === "grid-1")
 
 const counts = groups.map(group => library.filter(item => includesSkin(item, group)).length)
 
@@ -46,9 +45,9 @@ function SampleTile({ skin }: { skin: StudioSkinDef }) {
 }
 
 export function SkinDrawerTrigger({ activeLayout, open, onToggle }: { activeLayout: LayoutId; open: boolean; onToggle: () => void }) {
-  const { lang, t } = useI18n()
+  const { en, t } = useI18n()
   const skin = resolveStudioSkin(activeLayout, false) ?? STUDIO_SKINS[0]
-  const name = lang.startsWith("en") ? skin.nameEn : skin.shortName
+  const name = en ? skin.nameEn : skin.shortName
   return <Action className="rp-chooser" title={t("skinTitle") + " · " + name}
     aria-label={t("skinTitle")} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? "skin-library" : undefined} onClick={onToggle}>
     <IconPalette className="size-3.5" />
@@ -71,8 +70,7 @@ type DrawerProps = {
 
 export function SkinDrawerPanel(props: DrawerProps) {
   const { open, setOpen, activeLayout, defaultLayout, isDark, isCustom, onSelectLayout, onReset } = props
-  const { lang, t } = useI18n()
-  const en = lang.startsWith("en"), ja = lang.startsWith("ja")
+  const { en, ja, t } = useI18n()
   const label = (zh: string, english: string, japanese: string) => en ? english : ja ? japanese : zh
   const [filter, setFilter] = useState<Group>("all")
   const [query, setQuery] = useState("")

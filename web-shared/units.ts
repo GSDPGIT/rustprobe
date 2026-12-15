@@ -48,9 +48,8 @@ const amountFormat = cachedIntl((currency) =>
   new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 }),
 )
 
-export function money(val: number, currency: string): string {
-  return amountFormat(currency)?.format(val) ?? `${currency} ${val.toFixed(2)}`.trim()
-}
+export const money = (val: number, currency: string): string =>
+  amountFormat(currency)?.format(val) ?? `${currency} ${val.toFixed(2)}`.trim()
 
 export function pair(used: number, total: number, base = 1024): string {
   if (used > 0 && total > 0) {

@@ -119,9 +119,8 @@ export function timeIndex(rows: Timed[], ts: number, after = false) {
   return lo
 }
 
-export function timeSlice<T extends Timed>(rows: T[], [from, to]: [number, number]) {
-  return rows.slice(timeIndex(rows, from), timeIndex(rows, to, true))
-}
+export const timeSlice = <T extends Timed>(rows: T[], [from, to]: [number, number]) =>
+  rows.slice(timeIndex(rows, from), timeIndex(rows, to, true))
 
 export function clipWindow<T extends { ts: number }>(rows: T[], zoom: [number, number] | null): T[] {
   if (!zoom) return rows
@@ -208,8 +207,6 @@ export function inferIntervalSec(points: { ts: number }[]): number | null {
   }
   return steps.length ? Math.max(1, Math.round(sortedMedian(steps))) : null
 }
-
-export type SeriesStats = ReturnType<typeof computeSeriesStats>
 
 export function computeSeriesStats(
   points: { ts: number; raw: number | null; loss?: number }[],

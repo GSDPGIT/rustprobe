@@ -228,8 +228,7 @@ export function SiteFooter() {
 }
 
 export function DemoBannerPill({ onClose }: { onClose: () => void }) {
-  const { lang } = useI18n()
-  const en = lang.startsWith("en"), ja = lang.startsWith("ja")
+  const { en, ja } = useI18n()
   return (
     <aside aria-label={en ? "Demo Environment Notice" : ja ? "デモ環境の案内" : "模拟演示站提示"}
       className="fixed right-3.5 bottom-3.5 z-40 flex items-center gap-2 rounded-full border border-border/80 bg-card/90 px-3 py-1.5 text-[11.5px] text-foreground shadow-lg backdrop-blur-md">

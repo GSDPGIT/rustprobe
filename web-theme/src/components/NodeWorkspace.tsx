@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact"
 import { Tracks, Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { useMemo } from "preact/hooks"
 import type { Node, PublicPushCheck } from "@/lib/fleetClient"
@@ -13,6 +14,14 @@ import { DetailedUptimeStrip, hasHomelabTelemetry, hasNetSecurityTelemetry, Home
 
 export { hasHomelabTelemetry, hasNetSecurityTelemetry, type DetailTab }
 
+const summaryCell = { space: 3, className: "surface flex flex-col justify-between p-4" } as const
+const summaryTitle = (Icon: typeof IconCpu, label: string, detail: ComponentChildren, tone = "text-brand") => (
+  <Flow split gap={0} className="text-xs text-muted-foreground">
+    <span className="inline-flex items-center gap-1.5 font-medium"><Icon className={`size-3.5 ${tone}`} />{label}</span>
+    {detail}
+  </Flow>
+)
+
 const StatMini = ({ label, value, level }: { label: string; value: string; level?: "warn" | "danger" | null }) => (
   <div className="rounded-md bg-muted/55 px-2 py-1">
     <div className="text-[10px] text-muted-foreground">{label}</div>
@@ -20,7 +29,7 @@ const StatMini = ({ label, value, level }: { label: string; value: string; level
   </div>
 )
 
-export function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
+export default function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
   const { node, historyDays, showBilling, targetCurrency, publicPushChecks, initialTab, onBack, onShare } = p
   const { t } = useI18n()
   useLiveRates()
@@ -58,12 +67,9 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
       <DetailedUptimeStrip bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
 
       <Tracks gap={3.5} className="md:grid-cols-2 xl:grid-cols-4">
-        <Stack space={3} className="surface flex flex-col justify-between p-4">
+        <Stack {...summaryCell}>
           <Stack space={1}>
-            <Flow split gap={0} className="text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium"><IconCpu className="size-3.5 text-brand" />{t("cpuCard")}</span>
-              {node.virt && node.virt !== "none" && <span className="rounded bg-muted px-1.5 py-px text-[10px] font-medium uppercase text-foreground/80">{node.virt} · {node.arch}</span>}
-            </Flow>
+            {summaryTitle(IconCpu, t("cpuCard"), node.virt && node.virt !== "none" && <span className="rounded bg-muted px-1.5 py-px text-[10px] font-medium uppercase text-foreground/80">{node.virt} · {node.arch}</span>)}
             <div className="truncate text-xs font-semibold text-foreground" title={node.cpu_name}>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核处理器`}</div>
             <Flow gap={1.5} className="text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span className="truncate">{[osName(node.os), node.kernel].filter(Boolean).join(" · ") || "—"}</span></Flow>
             {gpus.length > 0 && <Flow gap={1.5} className="text-[11px] text-muted-foreground" title={gpus.map((g) => g.name).join(" / ")}><IconGpu className="size-3.5 shrink-0 text-[oklch(0.64_0.20_300)]" /><span className="truncate font-medium text-foreground/85">GPU: {gpus.map((g) => g.name).join(" · ")}</span></Flow>}
@@ -78,22 +84,16 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
           </Stack>
         </Stack>
 
-        <Stack space={3} className="surface flex flex-col justify-between p-4">
-          <Flow split gap={0} className="text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium"><IconServer className="size-3.5 text-brand" />{t("memCard")}</span>
-            <span className="tnum font-medium text-foreground">{bytes(node.mem_total)}</span>
-          </Flow>
+        <Stack {...summaryCell}>
+          {summaryTitle(IconServer, t("memCard"), <span className="tnum font-medium text-foreground">{bytes(node.mem_total)}</span>)}
           <Meter label="物理内存 (含缓存双段)" pct={m ? percent(m.mem_used, m.mem_total) : null} secondaryPct={m?.mem_cached ? percent(m.mem_cached, m.mem_total) : null} foot={m ? `已用 ${bytes(m.mem_used)}${m.mem_cached ? ` · 缓存 ${bytes(m.mem_cached)}` : ""}` : bytes(node.mem_total)} />
           <Stack space={2} className="border-t border-border/60 pt-2.5">
             <Meter label="Swap 交换分区" pct={node.swap_total > 0 && m ? percent(m.swap_used, m.swap_total) : null} empty={node.swap_total > 0 ? "—" : "未启用"} foot={node.swap_total > 0 ? (m ? pair(m.swap_used, node.swap_total) : bytes(node.swap_total)) : "0 B"} />
           </Stack>
         </Stack>
 
-        <Stack space={3} className="surface flex flex-col justify-between p-4">
-          <Flow split gap={0} className="text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium"><IconHardDrive className="size-3.5 text-brand" />{t("diskCard")}</span>
-            <span className="tnum font-medium text-foreground">{bytes(node.disk_total)}</span>
-          </Flow>
+        <Stack {...summaryCell}>
+          {summaryTitle(IconHardDrive, t("diskCard"), <span className="tnum font-medium text-foreground">{bytes(node.disk_total)}</span>)}
           <Tiles className="tnum rounded-lg bg-muted/50 px-2.5 py-1.5 text-[11px]">
             <div><span className="text-muted-foreground">读速率 </span><span className="font-semibold text-foreground">{m ? rate(m.disk_read ?? 0) : "—"}</span></div>
             <div><span className="text-muted-foreground">写速率 </span><span className="font-semibold text-foreground">{m ? rate(m.disk_write ?? 0) : "—"}</span></div>
@@ -103,11 +103,8 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
           </Stack>
         </Stack>
 
-        <Stack space={3} className="surface flex flex-col justify-between p-4">
-          <Flow split gap={0} className="text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium"><IconActivity className="size-3.5 text-online" />{t("netCard")}</span>
-            {node.traffic_reset_day > 0 && <span className="tnum rounded bg-muted px-1.5 py-px text-[10px]">每月 {node.traffic_reset_day} 日重置</span>}
-          </Flow>
+        <Stack {...summaryCell}>
+          {summaryTitle(IconActivity, t("netCard"), node.traffic_reset_day > 0 && <span className="tnum rounded bg-muted px-1.5 py-px text-[10px]">每月 {node.traffic_reset_day} 日重置</span>, "text-online")}
           <Meter label="当月套餐流量" pct={node.traffic_limit > 0 ? percent(used, node.traffic_limit) : null} empty={FOREVER} foot={node.traffic_limit > 0 ? pair(used, node.traffic_limit, base) : `${bytes(used, undefined, base)} / 无上限`} />
           <Stack space={1.5} className="tnum border-t border-border/60 pt-2 text-[11px]">
             <Flow split align="stretch" gap={0}><span className="text-muted-foreground">连接与进程</span><span className="font-medium text-foreground">{m ? `TCP ${m.tcp} · UDP ${m.udp} · ${m.procs} 进程` : "—"}</span></Flow>

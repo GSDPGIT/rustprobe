@@ -15,7 +15,7 @@ import { cn } from "@/lib/classNames"
 import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
-const useSubscription = lazyWidget(() => import("@/components/StatusSubscribeModal").then(m => m.StatusSubscribeModal))
+const useSubscription = lazyWidget(() => import("@/components/StatusSubscribeModal"))
 
 const STATUS_MAP: Record<string, { label: string; cls: string; dot: string }> = {
   investigating: { label: "正在排查", cls: "bg-danger/14 text-danger ring-danger/30", dot: "bg-danger" },
@@ -128,7 +128,7 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   download(canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
 }
 
-export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
+export default function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
   const { t } = useI18n()
   const [logoFailed, setLogoFailed] = useState(false)
   const [exportedKind, setExportedKind] = useState<"png" | "csv" | "">("")

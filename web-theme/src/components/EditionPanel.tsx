@@ -49,9 +49,8 @@ const Etching = ({ design }: { design: EditionStyle }) => design === "folio" ? n
       </g>
   )
 
-function ratio(value: number | null) {
-  return value == null ? "—" : Math.round(value) + "%"
-}
+const ratio = (value: number | null) =>
+  value == null ? "—" : Math.round(value) + "%"
 
 function Dial({ value, arc }: { value: number; arc: boolean }) {
   const track = arc ? "M5 46 A41 41 0 0 1 87 46" : "M46 5 A41 41 0 1 1 45.99 5"

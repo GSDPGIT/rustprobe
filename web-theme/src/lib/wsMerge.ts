@@ -40,8 +40,6 @@ export type Node = Capacity & Traffic & {
   month_start: string; day_rx: number; day_tx: number
 }
 
-export type NodeData = Node
-
 export type Incident = {
   id: number; title: string
   status: "investigating" | "identified" | "watching" | "resolved" | "maintenance" | string

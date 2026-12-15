@@ -36,15 +36,13 @@ const protoStyle = (k: string) => (k === "icmp" ? "bg-[oklch(0.68_0.16_165/0.14)
 export const healthTone = (s: number) => (s >= 85 ? "bg-online/14 text-online ring-online/28" : s >= 65 ? CYAN_PILL : s >= 45 ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/16 text-danger ring-danger/30")
 const swatchTone = (s: number) => (s >= 85 ? "bg-online" : s >= 65 ? "bg-[oklch(0.68_0.14_205)]" : s >= 45 ? "bg-warn" : "bg-danger")
 
-export function computeDegradationHighlights<T extends { id: number; name: string }>(
+export const computeDegradationHighlights = <T extends { id: number; name: string }>(
   nodes: readonly T[], cells: CellMap, taskIds: readonly number[],
-) {
-  return matrixReport(nodes, cells, taskIds).overview
-}
+) =>
+  matrixReport(nodes, cells, taskIds).overview
 
-export function computeRowAverage(cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]): RowAverageSummary | null {
-  return readMatrixRow(cells, taskIds)?.average ?? null
-}
+export const computeRowAverage = (cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]): RowAverageSummary | null =>
+  readMatrixRow(cells, taskIds)?.average ?? null
 
 export function sortMatrixNodes<T extends { id: number }>(
   nodes: readonly T[], cells: CellMap, taskIds: readonly number[], key: MatrixSortKey,

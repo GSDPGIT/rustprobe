@@ -55,9 +55,7 @@ export function LinkHealthStrip({
   onOpenNode: (nodeId: number, tab?: "e2e") => void
 }) {
   const [hoveredId, setHoveredId] = useState<number | null>(null)
-  const { lang } = useI18n()
-  const isEn = lang.startsWith("en")
-  const isJa = lang.startsWith("ja")
+  const { en: isEn, ja: isJa } = useI18n()
 
   const title = isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"
   const visible = selectTopStripChecks(checks)

@@ -16,7 +16,7 @@ function decodeVapidKey(b64Url: string): Uint8Array<ArrayBuffer> {
 
 const TABS = [["webhook", "Webhook"], ["webpush", "浏览器推送"], ["rss", "RSS 2.0"]] as const
 
-export function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: StatusSubscribeModalProps) {
+export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: StatusSubscribeModalProps) {
   const [tab, setTab] = useState<"webhook" | "webpush" | "rss">("webhook"), [webhookUrl, setWebhookUrl] = useState("")
   const [busy, setBusy] = useState(false), [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [copied, setCopied] = useState(false), [pushActive, setPushActive] = useState(false)

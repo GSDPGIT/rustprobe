@@ -204,8 +204,8 @@ export function isValidWallpaperUrl(raw?: string | null): boolean {
  * Decodes CSS escape sequences (`\\HHHHHH ` hex escapes and `\\x` char escapes)
  * solely for security pattern detection so obfuscated keywords cannot slip through.
  */
-function stripCssEscapes(s: string): string {
-  return s
+const stripCssEscapes = (s: string): string =>
+  s
     .replace(/\\(?:\r\n|\r|\n|\f)/g, "")
     .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/g, (_, hex: string) => {
       const cp = parseInt(hex, 16)
@@ -215,7 +215,6 @@ function stripCssEscapes(s: string): string {
       return String.fromCodePoint(cp)
     })
     .replace(/\\([\s\S])/g, "$1")
-}
 
 // A hex escape consumes up to six digits and one optional whitespace
 // terminator. A non-hex escape consumes one character (CRLF counts as one).
@@ -330,9 +329,8 @@ export function hoverHistory(config: HoverPanoramaConfig | null) {
   return { needsHistory: Boolean(ping || resources), series } as const
 }
 
-export function hasAnyHoverSection(cfg: HoverPanoramaConfig): boolean {
-  return cfg.hover_enabled && hoverKeys.some(key => cfg[key])
-}
+export const hasAnyHoverSection = (cfg: HoverPanoramaConfig): boolean =>
+  cfg.hover_enabled && hoverKeys.some(key => cfg[key])
 
 function clampNum(val: unknown, fallback: number, min: number, max: number): number {
   const n = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" ? Number(val) : NaN
@@ -340,9 +338,8 @@ function clampNum(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, n))
 }
 
-function choice<T extends string>(value: unknown, valid: ReadonlySet<string>, fallback: T): T {
-  return typeof value === "string" && valid.has(value) ? value as T : fallback
-}
+const choice = <T extends string>(value: unknown, valid: ReadonlySet<string>, fallback: T): T =>
+  typeof value === "string" && valid.has(value) ? value as T : fallback
 
 function pickNonEmptyString(val: unknown, fallback: string): string {
   if (typeof val !== "string") return fallback

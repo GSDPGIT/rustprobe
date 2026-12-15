@@ -17,9 +17,8 @@ export const rate = (val: number): string => `${bytes(val, 1)}/s`
 export const compactRate = (val: number): string => `${compactBytes(val)}/s`
 export const percent = (part: number, whole: number): number => (whole > 0 ? (part / whole) * 100 : 0)
 
-export function liveMetrics(node: Pick<Node, "online" | "metrics">) {
-  return node.online ? node.metrics : null
-}
+export const liveMetrics = (node: Pick<Node, "online" | "metrics">) =>
+  node.online ? node.metrics : null
 
 type Counters = Pick<Node, "month_used" | "month_rx" | "month_tx" | "traffic_mode">
 
@@ -190,11 +189,6 @@ export function cycleMonths(plan: string): number | null {
 
 const periodDays = (months: number) =>
   PERIODS[months]?.days ?? (months % 12 === 0 ? months / 12 * 365 : months * 30.4375)
-
-export function cycleDays(plan: string): number | null {
-  const months = cycleMonths(plan)
-  return months ? periodDays(months) : null
-}
 
 function cycleText(plan: string, compact: boolean) {
   if (plan === "once") return compact ? "买断" : "一次性"

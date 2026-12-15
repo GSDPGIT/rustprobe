@@ -6,7 +6,7 @@ import { cn } from "@/lib/classNames"
 import { bytes, rate } from "@/lib/readings"
 import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/plotScales"
 import {
-  AreaGradient, buildBand, buildCurveAndArea, formatRange,
+  AreaGradient, buildBand, buildCurveAndArea, timeCaption,
   linearY, logY, SyncChartCard, TIME_SHORT, ToggleChip, type ChartControls, useChartFrame, useContainerWidth, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
@@ -25,8 +25,7 @@ const C = {
   udp: "oklch(0.62 0.21 300)", procs: "oklch(0.65 0.17 156)", amber: "oklch(0.70 0.18 52)", hot: "oklch(0.65 0.20 25)",
 }
 
-function ModePillSwitch<T extends string>({ value, options, onChange }: { value: T; options: readonly [T, string][]; onChange: (next: T) => void }) {
-  return (
+const ModePillSwitch = <T extends string>({ value, options, onChange }: { value: T; options: readonly [T, string][]; onChange: (next: T) => void }) => (
     <Flow fixed inline align="stretch" gap={0} className="rounded-md bg-muted p-0.5 text-[10px]">
       {options.map(([key, label]) => (
         <Action key={key} onClick={() => onChange(key)}
@@ -34,7 +33,6 @@ function ModePillSwitch<T extends string>({ value, options, onChange }: { value:
       ))}
     </Flow>
   )
-}
 
 const FocusDot = ({ x, y, fill, r = 3.5 }: { x: number; y: number; fill: string; r?: number }) => (
   <circle cx={x} cy={y} r={r} fill={fill} stroke="var(--card)" stroke-width={1.5} />
@@ -115,10 +113,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
       {showControls && (
         <Flow wrap split className="px-0.5 text-[11px] text-muted-foreground">
           <Flow wrap className="tnum">
-            {rows.length > 1 && <span>覆盖 {formatRange(minTs, maxTs)}</span>}
-            <span>· 采样 {rows.length} 个点</span>
-            <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
-            {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</Action>}
+            {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "resource")}
           </Flow>
           <ToggleChip resource label="断点连线" checked={connectGaps} onChange={setConnectGaps} />
         </Flow>

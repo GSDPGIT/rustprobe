@@ -1,6 +1,5 @@
-@import "tailwindcss" source(none);
+@import "tailwindcss" source("./");
 @source "../index.html";
-@source "../src";
 @source "../../web-shared";
 
 @import "../../web-shared/foundation.css";

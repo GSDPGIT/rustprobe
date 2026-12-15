@@ -282,7 +282,7 @@ const regionNode = (
   </div>
 )
 
-export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
+export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   const uid = useId()
   const dotsPatternId = `map-dots-${uid}`
   const arcGradId = `arc-pulse-${uid}`

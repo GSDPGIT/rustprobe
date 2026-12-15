@@ -12,8 +12,7 @@ import {
   type HoverPopoverLayout,
 } from "@/lib/hoverIntent"
 
-export type HoverPanoramaProps = Parameters<typeof import("../HoverPanorama").HoverPanorama>[0]
-const usePopover = lazyWidget(() => import("@/components/HoverPanorama").then(m => m.HoverPanorama))
+const usePopover = lazyWidget(() => import("@/components/HoverPanorama"))
 
 export interface HoverPreviewState {
   nodeId: number

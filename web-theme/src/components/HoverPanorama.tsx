@@ -82,7 +82,7 @@ function collectAlerts(node: Node): { tone: "danger" | "warn"; title: string; de
   return out
 }
 
-export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popoverRef, onEnter, onLeave, onClose, onOpenDetail }: {
+export default function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popoverRef, onEnter, onLeave, onClose, onOpenDetail }: {
   node: Node; layout: HoverPopoverLayout; hoverConfig: HoverPanoramaConfig; targetCurrency: TargetCurrency
   popoverRef?: { current: HTMLDivElement | null }; onEnter: () => void; onLeave: (relatedTarget: EventTarget | null) => void
   onClose: () => void; onOpenDetail: (id: number) => void

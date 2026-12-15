@@ -429,16 +429,25 @@
     return result
   }
 
+  const failurePercent = (failures, count) => +((failures * 100) / Math.max(1, count)).toFixed(1)
+
   const statsFromSamples = (rows) => {
-    const okMs = rows.filter((r) => r.ok && r.ping_ms != null).map((r) => r.ping_ms).sort((a, b) => a - b)
-    const failCount = rows.filter((r) => !r.ok).length
-    const p99 = okMs.length ? okMs[Math.min(okMs.length - 1, Math.ceil(okMs.length * 0.99) - 1)] : null
-    return {
-      okMs,
-      failRate: +((failCount * 100) / Math.max(1, rows.length)).toFixed(1),
-      avg: okMs.length ? Math.round(okMs.reduce((s, v) => s + v, 0) / okMs.length) : null,
-      p99,
+    let failures = 0, total = 0
+    const times = []
+    for (const { ok, ping_ms } of rows) {
+      if (!ok) failures++
+      else if (ping_ms != null) {
+        total += ping_ms
+        times.push(ping_ms)
+      }
     }
+    times.sort((a, b) => a - b)
+    const n = times.length
+    // The preview's historical latest_ms is the last sorted value.
+    const max = times[n - 1] ?? null
+    const p99 = times[Math.ceil(n * 0.99) - 1] ?? null
+    const avg = n ? Math.round(total / n) : null
+    return { min: times[0] ?? null, max, p99, avg, failRate: failurePercent(failures, rows.length) }
   }
 
   const pushSamples = (monId, count, stepSec, baseMs) => {
@@ -464,7 +473,7 @@
       return {
         source: "ping", task_id: 4, name, kind: "http", chain, interval: 60,
         latest_ms: valid.length ? valid[valid.length - 1].ms : null,
-        fail_rate: +(((bars.length - valid.length) * 100) / Math.max(1, bars.length)).toFixed(1),
+        fail_rate: failurePercent(bars.length - valid.length, bars.length),
         bars,
       }
     }
@@ -506,8 +515,8 @@
     return {
       check: mon, hours: win, samples,
       stats: {
-        count: samples.length, latest_ms: st.okMs.length ? st.okMs[st.okMs.length - 1] : null,
-        avg_ms: st.avg, p99_ms: st.p99, min_ms: st.okMs[0] ?? null, max_ms: st.okMs[st.okMs.length - 1] ?? null, fail_rate: st.failRate,
+        count: samples.length, latest_ms: st.max,
+        avg_ms: st.avg, p99_ms: st.p99, min_ms: st.min, max_ms: st.max, fail_rate: st.failRate,
       },
     }
   }
@@ -519,7 +528,7 @@
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="32" viewBox="0 0 ${w} 32"><rect x="0.5" y="0.5" width="${w - 1}" height="31" rx="7" fill="${p[1]}" stroke="${p[2]}"/><path d="M8 0.5H${lw}V31.5H8A7.5 7.5 0 0 1 0.5 24V8A7.5 7.5 0 0 1 8 0.5Z" fill="${p[0]}"/><circle cx="14" cy="16" r="4" fill="${dot}"/><text x="24" y="20" fill="${p[3]}" font-family="system-ui,-apple-system,sans-serif" font-size="12" font-weight="600">${xmlSafe(left)}</text><text x="${lw + 12}" y="20" fill="${p[4]}" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500">${xmlSafe(right)}</text></svg>`
   }
 
-  const respondJson = (data) => ({ status: 200, type: "application/json", body: JSON.stringify(data) })
+  const respondJson = (data, type = "application/json") => ({ status: 200, type, body: JSON.stringify(data) })
   const respondText = (status, body) => ({ status, type: "text/plain; charset=utf-8", body })
 
   const dispatchApi = (method, url) => {
@@ -527,10 +536,7 @@
     const p = url.pathname
     const verb = method.toUpperCase()
     if (verb === "GET" && p === "/manifest.webmanifest") {
-      return {
-        status: 200, type: "application/manifest+json; charset=utf-8",
-        body: JSON.stringify({ name: "RustProbe", short_name: "RustProbe", start_url: "/", display: "standalone", background_color: "#0b0f19", theme_color: "#2563eb", icons: [{ src: "/favicon.svg", sizes: "any", type: "image/svg+xml" }] }),
-      }
+      return respondJson({ name: "RustProbe", short_name: "RustProbe", start_url: "/", display: "standalone", background_color: "#0b0f19", theme_color: "#2563eb", icons: [{ src: "/favicon.svg", sizes: "any", type: "image/svg+xml" }] }, "application/manifest+json; charset=utf-8")
     }
     if (verb === "GET" && p === "/sw.js") {
       return { status: 200, type: "application/javascript; charset=utf-8", body: "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));" }

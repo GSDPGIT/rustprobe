@@ -149,7 +149,7 @@ function drawPoster(
   ctx.restore()
 }
 
-export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node: Node | null; siteName: string; defaultCurrency: TargetCurrency; onClose: () => void }) {
+export default function ShareModal({ node, siteName, defaultCurrency, onClose }: { node: Node | null; siteName: string; defaultCurrency: TargetCurrency; onClose: () => void }) {
   const ratesMeta = useLiveRates()
   const [posterNode, setPosterNode] = useState<Node | null>(node), [tab, setTab] = useState<"poster" | "badge">(node ? "poster" : "badge")
   const [currency, setCurrency] = useState<TargetCurrency>(defaultCurrency), [badgeTheme, setBadgeTheme] = useState<"dark" | "light">("dark")

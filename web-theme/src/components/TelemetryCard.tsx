@@ -7,9 +7,8 @@ const observeSlot = slotObserver(84)
 
 export type Density = "compact" | "standard" | "comfortable"
 
-export function densityOf(value: string): Density {
-  return value === "compact" || value === "comfortable" ? value : "standard"
-}
+export const densityOf = (value: string): Density =>
+  value === "compact" || value === "comfortable" ? value : "standard"
 
 export function useCardWindow(count: number) {
   const large = count > 36 && typeof IntersectionObserver !== "undefined"

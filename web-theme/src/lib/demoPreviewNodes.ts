@@ -30,9 +30,8 @@ const EN_GROUPS: Record<string, string> = {
 
 const ZH_GROUPS = Object.fromEntries(Object.entries(EN_GROUPS).map(([zh, en]) => [en, zh]))
 
-function makeBars(base = 100, dipIdx = -1): number[] {
-  return Array.from({ length: 30 }, (_, i) => (i === dipIdx ? 98.4 : base))
-}
+const makeBars = (base = 100, dipIdx = -1): number[] =>
+  Array.from({ length: 30 }, (_, i) => (i === dipIdx ? 98.4 : base))
 
 type DemoSpec = Required<Pick<Node, "id" | "name" | "country" | "group" | "price" | "os">> & {
   cpu: number

@@ -30,12 +30,11 @@ export function savePref(store: PreferenceStore, key: string, value: string) {
   optional(() => globalThis[store].setItem(key, value))
 }
 
-function readQueryParam(...keys: string[]) {
-  return optional(() => {
+const readQueryParam = (...keys: string[]) =>
+  optional(() => {
     const query = new URLSearchParams(window.location.search)
     return keys.map(key => query.get(key)?.trim()).find(Boolean)
   }) ?? ""
-}
 
 function urlLayoutOverride() {
   const raw = readQueryParam("layout", "skin")

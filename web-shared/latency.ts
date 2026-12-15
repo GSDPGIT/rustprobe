@@ -51,9 +51,8 @@ export function readMatrixRow(
   return { health: { score, avgMs, avgJitter, avgLoss, validCount, totalCount }, average }
 }
 
-export function computeNodeHealth(cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]) {
-  return readMatrixRow(cells, taskIds)?.health ?? null
-}
+export const computeNodeHealth = (cells: Record<string, MatrixCell> | undefined, taskIds: readonly number[]) =>
+  readMatrixRow(cells, taskIds)?.health ?? null
 
 export function matrixReport<T extends { id: number }>(
   nodes: readonly T[], cells: CellMap, taskIds: readonly number[],

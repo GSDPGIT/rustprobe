@@ -1,5 +1,5 @@
 import { cn } from "@/lib/classNames"
-import { Inline, FlexItem, Flow, Stack } from "@/components/Layout"
+import { Action, Inline, FlexItem, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
@@ -37,7 +37,7 @@ export const TIME_FULL = new Intl.DateTimeFormat("zh-CN", { ...FMT_BASE, second:
 export const formatMs = (v: number | null): string =>
   v === null || !Number.isFinite(v) ? "—" : v >= 100 ? `${Math.round(v)} ms` : `${v.toFixed(1)} ms`
 
-export const formatRange = (lo: number, hi: number): string =>
+const formatRange = (lo: number, hi: number): string =>
   lo && hi && hi > lo ? `${TIME_SHORT.format(lo)} - ${TIME_SHORT.format(hi)}` : ""
 
 export const ToggleChip = ({ checked, label, resource, compactPadding = false, onChange }: {
@@ -328,6 +328,24 @@ export function SyncChartCard({
 }
 
 type Range = [number, number] | null
+
+// Preserve the order of the failure count and the reset action on the
+// end-to-end series. Other charts show sample count before the gesture hint.
+export function timeCaption(
+  count: number, low: number, high: number, range: Range, reset: (range: Range) => void,
+  kind: "resource" | "latency" | "push", failures?: ComponentChildren,
+) {
+  const samples = kind !== "push"
+  const prefix = kind === "resource" || count > 1 ? "· " : ""
+  return <>
+    {count > 1 && <span>覆盖 {formatRange(low, high)}</span>}
+    {samples && <span>{prefix}采样 {count} 个点</span>}
+    <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
+    {failures}
+    {range && <Action onClick={() => reset(null)}
+      className={cn("rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand", samples && "transition-colors", "hover:bg-brand/18")}>还原缩放</Action>}
+  </>
+}
 export interface ChartControls {
   syncTs?: number | null; onSyncTsChange?: (ts: number | null) => void
   zoomRange?: Range; onZoomRangeChange?: (range: Range) => void
