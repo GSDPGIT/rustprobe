@@ -1,4 +1,5 @@
-import { FlexItem, Flow, Skeleton } from "@/components/ui"
+import { FlexItem, Flow } from "@/components/ui/layout"
+import { Skeleton } from "@/components/ui"
 import { lazy, memo, Suspense, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
 import { api, behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
@@ -7,7 +8,8 @@ import { useResource } from "@/lib/useCollection"
 import type { Versions } from "@/pages/ReleaseCenter"
 
 const fetchVersions = () => api<Versions>("/version")
-const Update = lazy(() => import("@/pages/ReleaseCenter").then(m => ({ default: m.Update })))
+const loadSettings = () => import("@/pages/SitePreferences")
+const Update = lazy(() => loadSettings().then(m => ({ default: m.Update })))
 
 // The fleet is the landing route. Load editors and infrequent tools only on demand.
 const Data = lazy(() => import("@/pages/DataPortability").then(m => ({ default: m.Data })))
@@ -15,7 +17,7 @@ const Guide = lazy(() => import("@/pages/Guide").then(m => ({ default: m.Guide }
 const Notify = lazy(() => import("@/pages/AlertChannels").then(m => ({ default: m.Notify })))
 const Ping = lazy(() => import("@/pages/ProbeSchedule").then(m => ({ default: m.Ping })))
 const Security = lazy(() => import("@/pages/AccessPolicy").then(m => ({ default: m.Security })))
-const SettingsTab = lazy(() => import("@/pages/SitePreferences").then(m => ({ default: m.SettingsTab })))
+const SettingsTab = lazy(() => loadSettings().then(m => ({ default: m.SettingsTab })))
 const StatusPages = lazy(() => import("@/pages/StatusPages").then(m => ({ default: m.StatusPages })))
 const Themes = lazy(() => import("@/pages/ThemeLibrary").then(m => ({ default: m.Themes })))
 

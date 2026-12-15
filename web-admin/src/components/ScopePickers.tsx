@@ -1,17 +1,11 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
+import { ActionMenu } from "@/components/ui/AnchorPanel"
+import { Badge, Button, Input } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
-import { Check, Search } from "lucide-react"
-import { PickerField } from "@/components/CompletionField"
+import { Search } from "lucide-react"
+import { itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
-import {
-  Flow,
-  ActionMenu,
-  Badge,
-  Button,
-  Choice,
-  Input,
-  SelectItem,
-  Stack,
-} from "@/components/ui"
 import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/controlClient"
 
 function useSearchText() {
@@ -65,14 +59,15 @@ export function ScopeFields({ scope, className, beforeChange }: {
 
 type SearchProps = {
   value: string; onChange: (value: string) => void
-  placeholder: string; label?: string; className?: string; compact?: boolean
+  placeholder: string; label?: string; className?: string; compact?: boolean; clear?: ReactNode
 }
 
-const SearchBox = ({ value, onChange, className, placeholder, label, compact }: SearchProps) => (
+export const SearchBox = ({ value, onChange, className, placeholder, label, compact, clear }: SearchProps) => (
   <div className={className ? `relative ${className}` : "relative"}>
     <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />
-    <Input className={compact ? "h-7 pl-7 text-xs" : "pl-8"} {...{ placeholder, value }} aria-label={label}
-      onChange={e => onChange(e.target.value)} onKeyDown={compact ? undefined : e => e.key === "Enter" && e.preventDefault()} />
+    <Input className={compact ? "h-7 pl-7 text-xs" : clear ? "h-9 pr-8 pl-8 text-sm" : "pl-8"} {...{ placeholder, value }} aria-label={label}
+      onChange={e => onChange(e.target.value)} onKeyDown={compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault()} />
+    {value && clear && <button type="button" onClick={() => onChange("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索">{clear}</button>}
   </div>
 )
 
@@ -142,27 +137,25 @@ function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selec
   const textSz = p.compact ? "text-xs" : "text-sm"
   const rowCls = `relative flex cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-7 pl-2 ${textSz} hover:bg-accent`
   return (
-    <div role="listbox" id={p.id} aria-label={p.ariaLabel} className={`${p.compact ? "max-h-56" : "max-h-60"} overflow-y-auto [scrollbar-gutter:stable]`}>
+    <PickList id={p.id} label={p.ariaLabel} compact={p.compact}>
       {p.showAuto && (
         <>
-          <div role="option" aria-selected={p.autoOn} onClick={() => p.onSelect("")} className={rowCls}>
+          <PickEntry small selected={p.autoOn} onClick={() => p.onSelect("")} className={rowCls}>
             {p.autoCode ? <CountryFlag code={p.autoCode} className="h-3 w-[18px] opacity-65" /> : <span className="w-[18px]" />}
             <span className="truncate text-muted-foreground">{p.autoLabel}</span>
-            {p.autoOn && <Check className="absolute right-2 size-3.5" />}
-          </div>
-          <div className="my-1 h-px bg-border" />
+          </PickEntry>
+          {itemDivider}
         </>
       )}
       {p.codes.map((iso) => (
-        <div key={iso} role="option" aria-selected={p.selected === iso} onClick={() => p.onSelect(iso)} className={rowCls}>
+        <PickEntry small key={iso} selected={p.selected === iso} onClick={() => p.onSelect(iso)} className={rowCls}>
           <CountryFlag code={iso} className="h-3 w-[18px]" />
           <span className="min-w-0 flex-1 truncate">{regionName(iso)}</span>
           <span className={`tnum shrink-0 ${p.compact ? "text-[11px]" : "text-xs"} text-muted-foreground`}>{iso}</span>
-          {p.selected === iso && <Check className="absolute right-2 size-3.5" />}
-        </div>
+        </PickEntry>
       ))}
       {!p.codes.length && <p className="px-2 py-2 text-xs text-muted-foreground">{p.emptyHint}</p>}
-    </div>
+    </PickList>
   )
 }
 

@@ -1,15 +1,10 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { ActionMenu } from "@/components/ui/AnchorPanel"
+import { Badge, Button, Label } from "@/components/ui"
 import type { ComponentProps, ReactNode } from "react"
 import { buttonProps } from "@/components/ui/ActionButton"
 import { Copy, Wrench } from "lucide-react"
 import { Command, copy, Segments } from "@/components/FieldKit"
-import {
-  Flow,
-  Badge,
-  Button,
-  Label,
-  ActionMenu,
-  Stack,
-} from "@/components/ui"
 import type { CommandPlatform } from "@/lib/agentCommands"
 
 export type PillTone = "ok" | "warn" | "crit" | "info" | "neutral"

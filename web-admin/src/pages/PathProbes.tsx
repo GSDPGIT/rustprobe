@@ -1,19 +1,9 @@
+import { Flow, Stack, Tracks } from "@/components/ui/layout"
+import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
+import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
+import { Button, Card, Skeleton } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowUp, Download, Network, Play, RefreshCw, X } from "lucide-react"
-import {
-  Flow,
-  Button,
-  Card,
-  Choice,
-  SelectItem,
-  Skeleton,
-  Stack,
-  DataGrid,
-  TableCell,
-  TableHead,
-  TableRow,
-  Tracks,
-} from "@/components/ui"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"
 import {
   addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, MAX_PATH_NODES, measurementError, movePathNode,

@@ -21,8 +21,10 @@ export function utcOffset(secEast: number): string {
   return `UTC${secEast < 0 ? "-" : "+"}${pad(mins / 60)}:${pad(mins % 60)}`
 }
 
-export const browserOffset = () => -new Date().getTimezoneOffset() * 60
-export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
+export const browserClock = () => ({
+  offset: -new Date().getTimezoneOffset() * 60,
+  zone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? "",
+})
 
 const canonicalZone = cachedIntl((timeZone) =>
   new Intl.DateTimeFormat("en-US", { timeZone }).resolvedOptions().timeZone,
@@ -92,11 +94,8 @@ const FALLBACK_CNY: Record<string, number> = {
   TWD: 0.225, SGD: 5.4, CAD: 5.2, AUD: 4.7, KRW: 0.0052, CHF: 8.1, RUB: 0.075, MYR: 1.62,
 }
 
-export type MonthlySpendSummary = ReturnType<typeof monthlyCharges>["counts"] & {
-  totalText: string
-  breakdownText: string
-  rateHint?: string
-}
+export type MonthlySpendSummary = ReturnType<typeof monthlyCharges>["counts"] &
+  Record<"totalText" | "breakdownText", string> & { rateHint?: string }
 
 const normCode = (raw: string | undefined, fallback: string) => {
   const c = (raw || fallback).trim().toUpperCase()
@@ -123,24 +122,24 @@ export function monthlyCharges(bills: Bill[]) {
   return { totals, counts }
 }
 
-export function estimateMonthlySpend(
-  input: Bill[] | ReturnType<typeof monthlyCharges>,
-  targetCurrency = "CNY",
+type Ledger = Bill[] | ReturnType<typeof monthlyCharges>
+export const estimateMonthlySpend = (
+  input: Ledger, targetCurrency = "CNY",
   usdRates?: Record<string, number> | null,
   rateSource?: "live" | "cache" | "fallback",
-): MonthlySpendSummary {
+): MonthlySpendSummary => {
   const { totals, counts } = Array.isArray(input) ? monthlyCharges(input) : input
+  const describe = (totalText: string, breakdownText: string, rateHint?: string) =>
+    rateHint ? { totalText, breakdownText, ...counts, rateHint } : { totalText, breakdownText, ...counts }
   const { recurringCount, onceCount } = counts
   const oneTime = onceCount ? `${onceCount}台买断不计月费` : ""
   if (totals.size <= 1) {
     const first = totals.entries().next().value
     const recurring = `${recurringCount} 台周期计费`
     const noBill = onceCount ? `含 ${onceCount} 台一次性买断（不计月费）` : "未设置周期账单"
-    return {
-      totalText: first ? `${money(first[1], first[0])}/月` : "免费",
-      breakdownText: first ? [recurring, oneTime].filter(Boolean).join(" · ") : noBill,
-      ...counts,
-    }
+    return first
+      ? describe(`${money(first[1], first[0])}/月`, [recurring, oneTime].filter(Boolean).join(" · "))
+      : describe("免费", noBill)
   }
 
   const target = normCode(targetCurrency, "CNY")
@@ -160,20 +159,15 @@ export function estimateMonthlySpend(
 
   for (const [code, amt] of totals) {
     labels.push(money(amt, code))
-    if (code === target) {
-      sumTarget += amt
-      continue
-    }
-    const srcUsd = targetUsd !== undefined ? usdRateOf(code) : undefined
-    if (targetUsd !== undefined && srcUsd !== undefined) {
-      sumTarget += amt * (targetUsd / srcUsd)
+    const source = code === target || targetUsd === undefined ? undefined : usdRateOf(code)
+    if (code === target) sumTarget += amt
+    else if (targetUsd !== undefined && source !== undefined) {
+      sumTarget += amt * (targetUsd / source)
       usedLive = true
     } else if (targetCny !== undefined && FALLBACK_CNY[code] !== undefined) {
       sumTarget += (amt * FALLBACK_CNY[code]) / targetCny
       usedRef = true
-    } else {
-      skipped++
-    }
+    } else skipped++
   }
 
   const breakdown = labels.join(" + ")
@@ -183,12 +177,11 @@ export function estimateMonthlySpend(
   if (target !== "USD" && unit !== undefined && Number.isFinite(unit)) rateHint += ` 1 USD ≈ ${money(unit, target)}`
   if (live && usedRef) rateHint += "（部分币种使用参考汇率）"
 
-  return {
-    totalText: skipped < totals.size ? `≈ ${money(sumTarget, target)}/月` : `${breakdown}/月`,
-    breakdownText: [breakdown, skipped && "另含未换算币种", oneTime].filter(Boolean).join(" · "),
-    ...counts,
+  return describe(
+    skipped < totals.size ? `≈ ${money(sumTarget, target)}/月` : `${breakdown}/月`,
+    [breakdown, skipped && "另含未换算币种", oneTime].filter(Boolean).join(" · "),
     rateHint,
-  }
+  )
 }
 
 export function addMonths(isoDate: string, deltaMonths: number): string {

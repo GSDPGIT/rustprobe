@@ -1,7 +1,8 @@
+import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { SettingsPanel, Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
 import { copy, TextField } from "@/components/FieldKit"
-import { SettingsPanel, Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
 import { useSettings } from "@/lib/siteOptions"
 import { PasskeysCard, SessionsCard, TotpCard, useSessions } from "./security/AuthFactors"
 import { RbacUsersFold } from "./security/RbacPanel"
@@ -41,11 +42,10 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
       <TotpCard enabled={totpEnabled} onChanged={reloadMe} />
       <RbacUsersFold />
 
-      <Card variant="panel">
-        <div>
-          <Flow><h3 className="text-sm font-medium">OIDC 单点登录</h3><Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge></Flow>
-          <RedirectUriLine lead="配置支持 RS256 ID Token 的 OIDC 提供方。回调地址：" url={`${site}/api/auth/oidc/callback`} toastText="已复制 OIDC 回调地址" />
-        </div>
+      <SettingsPanel title="OIDC 单点登录"
+        adornment={<Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge>}
+        caption={<RedirectUriLine lead="配置支持 RS256 ID Token 的 OIDC 提供方。回调地址：" url={`${site}/api/auth/oidc/callback`} toastText="已复制 OIDC 回调地址" />}
+      >
         <Columns>
           <TextField
             label="登录按钮显示名称"
@@ -79,13 +79,11 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           <Button size="sm" onClick={commitOidc}>保存 OIDC 设置</Button>
           {(oidcActive || Boolean(s.oidc_client_secret_set)) && <Button size="sm" variant="ghost" onClick={wipeOidc}>清除 OIDC</Button>}
         </Flow>
-      </Card>
+      </SettingsPanel>
 
-      <Card variant="panel">
-        <div>
-          <h3 className="text-sm font-medium">GitHub 单点登录</h3>
-          <RedirectUriLine lead="OAuth App 回调地址" url={`${site}/api/auth/github/callback`} toastText="已复制 GitHub 回调地址" />
-        </div>
+      <SettingsPanel title="GitHub 单点登录"
+        caption={<RedirectUriLine lead="OAuth App 回调地址" url={`${site}/api/auth/github/callback`} toastText="已复制 GitHub 回调地址" />}
+      >
         <Columns>
           <TextField label="Client ID" {...text("github_client_id")} />
           <TextField
@@ -103,7 +101,7 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           placeholder="id:12345678"
         />
         <div><Button size="sm" onClick={commitGithub}>保存 GitHub 设置</Button></div>
-      </Card>
+      </SettingsPanel>
 
       <SettingsPanel title="应急密码"
         description="单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。"

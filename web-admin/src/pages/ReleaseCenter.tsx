@@ -1,11 +1,13 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { Badge, Button, Card } from "@/components/ui"
+import { writeSettings } from "@/lib/siteOptions"
 import { useState } from "react"
-import { ChevronRight, Copy } from "lucide-react"
+import { ChevronRight } from "lucide-react"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { copy, OptionRow } from "@/components/FieldKit"
-import { Flow, Badge, Button, Card, Stack } from "@/components/ui"
-import { api, behind, type Node, outdatedAgents } from "@/lib/controlClient"
+import { Disclosure, OptionRow } from "@/components/FieldKit"
+import { behind, type Node, outdatedAgents } from "@/lib/controlClient"
 import { type CommandPlatform, upgradeCommand } from "@/lib/agentCommands"
-import { CommandPanel } from "@/pages/shared/PagePrimitives"
+import { CopyCommand, CommandPanel } from "@/pages/shared/PagePrimitives"
 
 export type Versions = { hub: string; hub_latest: string; agent_latest: string; notice: boolean }
 
@@ -27,6 +29,26 @@ function bucketByVer(nodes: Node[]): [string, Node[]][] {
   return [...map.entries()].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
 }
 
+const VersionPanel = ({ component, summary, release, children }: React.PropsWithChildren<{
+  component: "hub" | "agent"; summary: React.ReactNode; release?: string
+}>) => {
+  const status = <span className="tnum text-xs text-muted-foreground">{summary}</span>
+  return (
+    <Card variant="panel">
+      <Flow wrap split>
+        <h3 className="text-sm font-medium">{component}</h3>
+        {component === "hub" ? (
+          <Flow gap={3}>
+            {status}
+            {release && <Button size="sm" variant="ghost" asChild><a href={releaseHref(release)} target="_blank" rel="noreferrer">发布说明</a></Button>}
+          </Flow>
+        ) : status}
+      </Flow>
+      {children}
+    </Card>
+  )
+}
+
 export function Update({ versions, reload, nodes, site, refusal }: { versions: Versions | null; reload: () => void; nodes: Node[]; site: string; refusal: string }) {
   const [saving, save] = useDialogSave()
   const [plat, setPlat] = useState<CommandPlatform>("unix")
@@ -42,7 +64,7 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
   const hubStale = behind(versions.hub, versions.hub_latest)
 
   const setNotice = (on: boolean) => save(async () => {
-    await api("/settings", { method: "PUT", body: JSON.stringify({ update_notice: on ? "on" : "off" }) })
+    await writeSettings({ update_notice: on ? "on" : "off" })
     reload()
   })
 
@@ -51,24 +73,12 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
       {!versions.hub_latest && !versions.agent_latest && (
         <Card className="p-5"><p className="text-sm text-muted-foreground">查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。</p></Card>
       )}
-      <Card variant="panel">
-        <Flow wrap split>
-          <h3 className="text-sm font-medium">hub</h3>
-          <Flow gap={3}>
-            <span className="tnum text-xs text-muted-foreground">
-              {hubStale ? <>v{versions.hub}<span className="px-0.5">→</span><span className="ml-0.5 font-medium text-foreground">v{versions.hub_latest}</span></> : versions.hub_latest ? `已是最新 v${versions.hub}` : `当前 v${versions.hub}`}
-            </span>
-            {hubStale && <Button size="sm" variant="ghost" asChild><a href={releaseHref(versions.hub_latest)} target="_blank" rel="noreferrer">发布说明</a></Button>}
-          </Flow>
-        </Flow>
-      </Card>
-      <Card variant="panel">
-        <Flow wrap split>
-          <h3 className="text-sm font-medium">agent</h3>
-          <span className="tnum text-xs text-muted-foreground">
-            {!versions.agent_latest ? "查不到版本" : behindNodes.length > 0 ? <>最新 v{versions.agent_latest} · <span className="font-medium text-foreground">{behindNodes.length} 台待升级</span></> : `全部已是最新 v${versions.agent_latest}`}
-          </span>
-        </Flow>
+      <VersionPanel component="hub" release={hubStale ? versions.hub_latest : undefined}
+        summary={hubStale ? <>v{versions.hub}<span className="px-0.5">→</span><span className="ml-0.5 font-medium text-foreground">v{versions.hub_latest}</span></> : versions.hub_latest ? `已是最新 v${versions.hub}` : `当前 v${versions.hub}`}
+      />
+      <VersionPanel component="agent"
+        summary={!versions.agent_latest ? "查不到版本" : behindNodes.length > 0 ? <>最新 v{versions.agent_latest} · <span className="font-medium text-foreground">{behindNodes.length} 台待升级</span></> : `全部已是最新 v${versions.agent_latest}`}
+      >
         {versions.agent_latest && seen.length > 0 && (
           <Stack space={1.5}>
             <Flow wrap split className="tnum text-xs text-muted-foreground">
@@ -86,7 +96,7 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
                 platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" platformOptions={PLATFORMS} hint={HINTS[plat]} command={cmd}
                 actions={
                   <Flow wrap align="stretch">
-                    <Button size="sm" variant="secondary" onClick={() => copy(cmd)}><Copy className="size-4" /> 复制命令</Button>
+                    <CopyCommand command={cmd} secondary />
                     {versions.agent_latest && <Button size="sm" variant="ghost" asChild><a href={releaseHref(versions.agent_latest)} target="_blank" rel="noreferrer">发布说明</a></Button>}
                     <Button size="sm" variant="ghost" asChild><a href={`${REPO}#readme`} target="_blank" rel="noreferrer">查看升级文档</a></Button>
                   </Flow>
@@ -94,11 +104,10 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
               />
             ) : <p className="text-xs text-muted-foreground">{refusal}</p>}
             {behindNodes.length > 0 && (
-              <details className="group border-t pt-3">
-                <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md text-xs text-muted-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+              <Disclosure muted heading={<>
                   <span className="flex items-center gap-1.5"><ChevronRight className="size-4 transition-transform group-open:rotate-90" />待升级的节点</span>
                   {offBehind > 0 && <span className="tnum">其中 {offBehind} 台离线</span>}
-                </summary>
+              </>}>
                 <Stack space={3} className="mt-3 max-h-60 overflow-auto">
                   {bucketByVer(behindNodes).map(([ver, list]) => (
                     <Stack key={ver} space={1.5}>
@@ -109,11 +118,11 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
                     </Stack>
                   ))}
                 </Stack>
-              </details>
+              </Disclosure>
             )}
           </>
         )}
-      </Card>
+      </VersionPanel>
       <OptionRow title="更新提醒" hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查" checked={versions.notice} disabled={saving} onChange={setNotice} />
     </Stack>
   )

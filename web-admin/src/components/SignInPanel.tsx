@@ -1,7 +1,8 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { Button, Card, Input, Label, Separator } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
 import type { Me } from "@/ControlRoom"
-import { Flow, Button, Card, Input, Label, Separator, Stack } from "@/components/ui"
 import { ApiError, login } from "@/lib/controlClient"
 import { loginWithPasskey } from "@/lib/webauthn"
 
@@ -16,6 +17,10 @@ function popAuthError(): string {
 }
 
 let bootError = popAuthError()
+
+export const AccountView = ({ muted, children }: React.PropsWithChildren<{ muted?: boolean }>) => (
+  <div className={`grid min-h-svh place-items-center p-6${muted ? " text-sm text-muted-foreground" : ""}`}>{children}</div>
+)
 
 export function Login({ me, onDone }: { me: Me; onDone: () => void }) {
   const ghOn = Boolean(me.github_enabled ?? me.github)
@@ -59,7 +64,7 @@ export function Login({ me, onDone }: { me: Me; onDone: () => void }) {
   const linkCls = "text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
 
   return (
-    <div className="grid min-h-svh place-items-center p-6">
+    <AccountView>
       <Card className="w-full max-w-sm gap-5 p-6">
         <Stack space={1}>
           <h1 className="text-lg font-semibold">登录后台</h1>
@@ -105,6 +110,6 @@ export function Login({ me, onDone }: { me: Me; onDone: () => void }) {
           </Button>
         </form>
       </Card>
-    </div>
+    </AccountView>
   )
 }

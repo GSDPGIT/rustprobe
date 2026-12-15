@@ -1,19 +1,9 @@
+import { Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
+import { Badge, Button, Card, Input, Switch, SettingsPanel } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
+import { Disclosure, SegmentField, AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
-import {
-  Flow,
-  Badge,
-  Button,
-  Card,
-  Columns,
-  Input,
-  Stack,
-  Switch,
-  SettingsPanel,
-  Tracks,
-} from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection, useSettings, type ThresholdRule } from "@/lib/siteOptions"
@@ -24,20 +14,21 @@ import { WebPushFold } from "./alerts/WebPushPanel"
 const VARS_HINT = "{{title}} {{message}} {{node}} {{event}} {{site}} {{time}}"
 const SAMPLE_VARS = { title: "🔴 香港 · 甲商家 离线", message: "最后上报 09-15 20:13 +08:00", node: "香港 · 甲商家", event: "offline", time: "09-15 20:16 +08:00" }
 
-const MAIN_TOGGLES = [
+type AlertOption = readonly [key: string, title: string, hint: string, defaultOn?: boolean]
+const MAIN_TOGGLES: AlertOption[] = [
   ["notify_service", "关键服务异常提醒 (notify_service)", "节点配置的 watch_targets（systemd / 进程 / 端口 / Windows 服务）探活失败或恢复时告警", true],
   ["notify_oom", "内核 OOM Kill 提醒 (notify_oom)", "检测到 Linux 内核或 cgroup 触发 OOM Killer 强杀进程时立即推送告警", true],
   ["notify_container", "Docker / Podman 容器异常退出告警", "节点上原本运行中的容器变为 exited / dead 异常状态时告警", false],
   ["notify_smart", "硬盘 S.M.A.R.T. 寿命临界预警", "物理硬盘健康状态变为 warn / crit 或磨损度临界时立即告警", true],
-] as const
+]
 
-const EXTRA_TOGGLES = [
+const EXTRA_TOGGLES: AlertOption[] = [
   ["notify_ssh", "SSH 安全审计告警 (notify_ssh)", "检测到外部异常 Root 登录或高频 SSH 暴力破解风险时推送通知"],
   ["notify_rbl", "IP 黑名单命中告警 (notify_rbl)", "节点公网 IP 新增命中主流 DNSBL / RBL 黑名单时告警"],
   ["notify_domain", "域名到期 / DNS 防劫持 / 证书链告警 (notify_domain)", "RDAP 注册临期、中间证书链缺失或权威 DNS 解析偏离期望 IP 时告警"],
   ["notify_push", "被动心跳看门狗失联告警 (notify_push)", "Push Check / Cron 打卡任务超出期望周期与宽限缓冲仍未上报时告警"],
   ["notify_homelab", "Homelab 宿主机告警 (notify_homelab)", "ZFS 存储池降级 (DEGRADED/FAULTED) 或 UPS 切换电池供电 (OB/LB) 时立即告警"],
-] as const
+]
 
 function PreviewBox({ tpl, site, isJson = false }: { tpl: string; site: string; isJson?: boolean }) {
   if (!tpl.trim()) return <p className="text-xs text-muted-foreground">留空保存即恢复默认模板</p>
@@ -57,18 +48,16 @@ function PreviewBox({ tpl, site, isJson = false }: { tpl: string; site: string; 
 
 const LegacyFold = ({ title, active, children }: { title: string; active: boolean; children: React.ReactNode }) => (
   <Card className="p-5">
-    <details className="group">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+    <Disclosure selectable heading={<>
         <span className="flex items-center gap-2 text-sm font-medium"><ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />{title}</span>
         <Badge variant={active ? "secondary" : "outline"}>{active ? "已配置" : "未配置"}</Badge>
-      </summary>
+    </>}>
       <Stack className="mt-4">{children}</Stack>
-    </details>
+    </Disclosure>
   </Card>
 )
 
-function NodeNotifyMatrix() {
-  const { nodes, refresh } = useStaticNodes()
+function NodeNotifyMatrix({ nodes, refresh }: ReturnType<typeof useStaticNodes>) {
   const [edits, setEdits] = useState<Map<number, boolean>>(() => new Map())
   const [saving, save] = useDialogSave()
 
@@ -101,9 +90,9 @@ function NodeNotifyMatrix() {
 }
 
 export function Notify() {
-  const { s, get, text, secret, set, save } = useSettings()
-  const { nodes } = useStaticNodes()
-  const allGroups = useMemo(() => groupsOf(nodes), [nodes])
+  const { s, get, text, secret, set, save, toggle } = useSettings()
+  const fleet = useStaticNodes()
+  const allGroups = useMemo(() => groupsOf(fleet.nodes), [fleet.nodes])
   const [view, setView] = useState<"config" | "logs">("config")
   const [testing, testNotification] = useDialogSave()
   const [digestTesting, testDigest] = useDialogSave()
@@ -111,6 +100,7 @@ export function Notify() {
 
   const secretPatch = (...ks: string[]) => Object.fromEntries(ks.filter((k) => typeof s[k] === "string" && s[k] !== "").map((k) => [k, get(k)]))
   const digestSched = (["off", "daily", "weekly"].includes(get("digest_schedule")) ? get("digest_schedule") : "off") as "off" | "daily" | "weekly"
+  const digestHour = { type: "number", min: 0, max: 23, className: "tnum", ...text("digest_hour", "9"), placeholder: "9" }
   const pickedGroups = splitCsvList(get("notify_groups"))
 
   const sendDigestTest = () => testDigest(async () => {
@@ -135,22 +125,22 @@ export function Notify() {
     return <TextField key={key} type="number" className="tnum" label={caption} {...{ min, max, hint, placeholder }} {...text(key, placeholder)} />
   })
 
-  const flag = (key: string, defaultOn = true) => defaultOn ? s[key] !== "off" : s[key] === "on"
-  const switchField = ([key, title, hint, defaultOn]: readonly [string, string, string, boolean?]) => (
-    <OptionRow key={key} title={title} hint={hint} checked={flag(key, defaultOn)} onChange={(on) => set(key, on ? "on" : "off")} />
+  const login = toggle("notify_login", true)
+  const switchField = ([key, title, hint, defaultOn = true]: AlertOption) => (
+    <OptionRow key={key} title={title} hint={hint} {...toggle(key, defaultOn)} />
   )
 
   const saveBase = () => {
     const res = normalizeNotifyPatch(NOTIFY_BASE_RULES, (k) => get(k))
     if (!res.ok) return void showFailure(res.error)
-    save({ ...res.patch, notify_login: s.notify_login === "off" ? "off" : "on" }, "基础提醒规则已保存")
+    save({ ...res.patch, notify_login: login.checked ? "on" : "off" }, "基础提醒规则已保存")
   }
 
   const saveMetrics = () => {
     const res = normalizeNotifyPatch(NOTIFY_RESOURCE_RULES, (key, fallback) => s[key] === undefined ? fallback : get(key))
     if (!res.ok) return void showFailure(res.error)
     const flags = Object.fromEntries([...MAIN_TOGGLES, ...EXTRA_TOGGLES].map(
-      ([key, , , defaultOn]) => [key, flag(key, defaultOn) ? "on" : "off"],
+      ([key, , , defaultOn]) => [key, toggle(key, defaultOn ?? true).checked ? "on" : "off"],
     ))
     save({ ...res.patch, notify_groups: [...new Set(pickedGroups)].join(","), ...flags }, "负载、服务守护与安全/宿主机规则已保存")
   }
@@ -175,21 +165,13 @@ export function Notify() {
               </Button>
             </Flow>
             <Tracks gap={4} align="end" className="sm:grid-cols-[auto_10rem_1fr]">
-              <Field label="简报推送频率"><Segments label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} /></Field>
-              <TextField
-                label="推送整点（0–23 时）"
-                type="number"
-                min={0}
-                max={23}
-                className="tnum"
-                {...text("digest_hour", "9")}
-                placeholder="9"
-              />
+              <SegmentField label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} />
+              <TextField label="推送整点（0–23 时）" {...digestHour} />
               <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
             </Tracks>
           </Card>
 
-          <NodeNotifyMatrix />
+          <NodeNotifyMatrix {...fleet} />
 
           <SettingsPanel title="节点离线、流量与账单提醒"
             description={<>控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</>}
@@ -198,7 +180,7 @@ export function Notify() {
               {fields(NOTIFY_BASE_RULES)}
             </Columns>
             <Flow className="text-sm">
-              <Switch aria-labelledby="notify-login-label" checked={s.notify_login !== "off"} onCheckedChange={(v) => set("notify_login", v ? "on" : "off")} />
+              <Switch aria-labelledby="notify-login-label" checked={login.checked} onCheckedChange={login.onChange} />
               <span id="notify-login-label">登录管理后台时发送安全提醒</span>
             </Flow>
             <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>

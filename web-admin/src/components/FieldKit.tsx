@@ -1,23 +1,27 @@
-import { useId, useState, type ComponentProps, type ReactNode } from "react"
-import {
-  Choice,
-  SelectItem,
-  FlexItem,
-  Flow,
-  Button,
-  Card,
-  DialogFooter,
-  Input,
-  Label,
-  Modal,
-  Stack,
-  Switch,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui"
+import { FlexItem, Flow, Stack } from "@/components/ui/layout"
+import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
+import { Button, Card, Input, Label, Switch } from "@/components/ui"
+import { HintBubble } from "@/components/ui/HintBubble"
+import { DialogFooter, Modal, type Dismiss } from "@/components/ui/ModalFrame"
+import { useRef, useId, useState, type ComponentProps, type ReactNode } from "react"
 import { ChevronRight, CircleQuestionMark } from "lucide-react"
-import { toast } from "sonner"
+import { savedNotice, showFailure } from "@/lib/useDialogSave"
+
+// Clear the native input before dispatch: importing the same file again
+// must raise another change event, including after a rejected import.
+export function useFileChoice(accept: string) {
+  const ref = useRef<HTMLInputElement>(null)
+  const open = () => ref.current?.click()
+  const input = (choose: (file: File) => void, cancel?: () => void) => (
+    <input ref={ref} type="file" accept={accept} className="hidden" onChange={event => {
+      const file = event.currentTarget.files?.[0]
+      event.currentTarget.value = ""
+      if (file) choose(file)
+      else cancel?.()
+    }} />
+  )
+  return { open, input }
+}
 
 export const TEXT_BOX = "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30"
 export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
@@ -35,26 +39,29 @@ function clipboardFallback(text: string) {
   }
 }
 
-export function copy(text: string, done = "已复制") {
-  const notify = (ok: boolean) => ok ? toast.success(done) : toast.error("复制失败")
-  if (!navigator.clipboard) return notify(clipboardFallback(text))
-  void navigator.clipboard.writeText(text).then(() => notify(true), () => notify(false))
+export const copy = (text: string, done = "已复制", after?: () => void, failure = "复制失败") => {
+  const success = () => savedNotice(done, after)
+  const reject = () => showFailure(failure)
+  if (navigator.clipboard) void navigator.clipboard.writeText(text).then(success, reject)
+  else if (clipboardFallback(text)) success()
+  else reject()
 }
 
-export function Segments<K extends string>({ label, options, value, onPick }: { label: string; options: { key: K; label: ReactNode }[]; value: K; onPick: (key: K) => void }) {
-  return (
-    <Flow wrap role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
-      {options.map(({ key, label: caption }) => {
-        const selected = value === key
-        return (
-          <button key={key} type="button" aria-pressed={selected} onClick={() => onPick(key)} className={`rounded-md px-3 py-1 text-sm transition-colors ${selected ? "bg-background font-medium shadow-sm" : "text-foreground/65 hover:text-foreground"}`}>
-            {caption}
-          </button>
-        )
-      })}
-    </Flow>
-  )
+type SinglePick<K extends string> = { value: K; onPick: (key: K) => void }
+type SegmentProps<K extends string> = SinglePick<K> & {
+  label: string; options: readonly { key: K; label: ReactNode }[]
 }
+
+const segmentStyle = (active: boolean) => `rounded-md px-3 py-1 text-sm transition-colors ${active ? "bg-background font-medium shadow-sm" : "text-foreground/65 hover:text-foreground"}`
+export const Segments = <K extends string>({ label, options, value, onPick }: SegmentProps<K>) => (
+  <Flow wrap role="group" aria-label={label} align="stretch" gap={0.5} className="w-fit max-w-full rounded-lg bg-muted p-0.5">
+    {options.map(({ key, label: caption }) => (
+      <button key={key} type="button" aria-pressed={value === key} onClick={() => onPick(key)} className={segmentStyle(value === key)}>
+        {caption}
+      </button>
+    ))}
+  </Flow>
+)
 
 export const Command = ({ className = "", children }: { className?: string; children: ReactNode }) => (
   <pre className={`overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed select-all ${className}`}>{children}</pre>
@@ -62,41 +69,46 @@ export const Command = ({ className = "", children }: { className?: string; chil
 
 export function Help({ children, width = "max-w-64" }: { children: ReactNode; width?: string }) {
   const [shown, setShown] = useState(false)
-  return (
-    <Tooltip open={shown} onOpenChange={setShown}>
-      <TooltipTrigger asChild>
-        <button type="button" aria-label="说明" className="text-muted-foreground hover:text-foreground" onPointerDown={(ev) => ev.preventDefault()} onClick={(ev) => { ev.preventDefault(); setShown(true) }}>
-          <CircleQuestionMark className="size-3.5" />
-        </button>
-      </TooltipTrigger>
-      <TooltipContent collisionPadding={16} className={`${width} space-y-1 text-left text-wrap break-keep wrap-anywhere`}>{children}</TooltipContent>
-    </Tooltip>
+  const trigger = (
+    <button type="button" aria-label="说明" className="text-muted-foreground hover:text-foreground"
+      onPointerDown={event => event.preventDefault()}
+      onClick={event => { event.preventDefault(); setShown(true) }}>
+      <CircleQuestionMark className="size-3.5" />
+    </button>
   )
+  const className = `${width} space-y-1 text-left text-wrap break-keep wrap-anywhere`
+  return <HintBubble open={shown} onOpenChange={setShown}
+    trigger={{ asChild: true, children: trigger }} content={{ collisionPadding: 16, className, children }}
+  />
 }
 
-type Caption = {
-  label: string
-  hint?: string
-  help?: ReactNode
-  helpWidth?: string
-}
-
-type FieldProps = Caption & { action?: ReactNode; className?: string; children: ReactNode }
+type Caption = { label: string; hint?: string; help?: ReactNode; helpWidth?: string }
+type FieldOptions = Caption & { action?: ReactNode; className?: string }
 const helpFor = ({ help, helpWidth }: Caption) => help && <Help width={helpWidth}>{help}</Help>
 const hintFor = ({ hint }: Caption) => hint && (
   <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>
 )
 
-export function Field({ action, className = "", children, ...caption }: FieldProps) {
+const fieldHeading = (caption: Caption, action?: ReactNode) => {
   const heading = <Flow gap={1.5}><Label className="text-sm font-medium">{caption.label}</Label>{helpFor(caption)}</Flow>
-  return (
-    <div className={`space-y-2 ${className}`}>
-      {action ? <Flow split gap={0}>{heading}{action}</Flow> : heading}
-      {children}
-      {hintFor(caption)}
-    </div>
-  )
+  return action ? <Flow split gap={0}>{heading}{action}</Flow> : heading
 }
+
+export const Field = ({ action, className, children, ...caption }: React.PropsWithChildren<FieldOptions>) => (
+  <Stack space={2} className={className}>
+    {fieldHeading(caption, action)}
+    {children}
+    {hintFor(caption)}
+  </Stack>
+)
+
+export const SegmentField = <K extends string>({
+  label, groupLabel = label, options, value, onPick, ...caption
+}: FieldOptions & SegmentProps<K> & { groupLabel?: string }) => (
+  <Field label={label} {...caption}>
+    <Segments label={groupLabel} {...{ options, value, onPick }} />
+  </Field>
+)
 
 type TextFieldProps = Caption & Omit<ComponentProps<typeof Input>, "children" | "onChange" | "value"> & {
   action?: ReactNode
@@ -135,11 +147,7 @@ export const ChoiceField = ({ label, hint, triggerLabel, ...choice }: ChoiceFiel
   </Field>
 )
 
-type Catalog<K extends string> = {
-  catalog: Record<K, { label: string }>
-  value: K
-  onPick: (key: K) => void
-}
+type Catalog<K extends string> = SinglePick<K> & { catalog: Record<K, { label: string }> }
 
 export const CatalogField = <K extends string>({ catalog, value, onPick, ...caption }: Catalog<K> & Caption) => (
   <Field {...caption}>
@@ -188,61 +196,64 @@ export function OptionRow(props: OptionProps) {
   )
 }
 
-export function FormActions({ onClose, locked, inset, children }: {
-  onClose: () => void; locked?: boolean; inset?: boolean; children: ReactNode
-}) {
-  return (
-    <DialogFooter className={inset ? "border-t px-6 py-4" : "border-t pt-4"}>
-      <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
-      {children}
-    </DialogFooter>
-  )
-}
+export const FormActions = ({ onClose, locked, inset, children }: React.PropsWithChildren<Dismiss & { inset?: boolean }>) => (
+  <DialogFooter className={inset ? "border-t px-6 py-4" : "border-t pt-4"}>
+    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
+    {children}
+  </DialogFooter>
+)
+
+type EditorProps = Dismiss & React.PropsWithChildren<{
+  title: ReactNode; description?: ReactNode; maxWidth?: string; preventAutoFocus?: boolean
+  descriptionClass?: string; noValidate?: boolean; saving?: boolean
+  onSubmit: (event: React.FormEvent) => void
+  submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode
+}>
 
 export const DialogFormShell = ({
-  title, description, maxWidth = "sm:max-w-md", locked = false, noValidate = false, preventAutoFocus = false,
-  descriptionClass = "tnum leading-relaxed", saving = false,
-  onClose, onSubmit, submitLabel, submitDisabled = false, submitContent, children,
-}: {
-  title: ReactNode; description?: ReactNode; maxWidth?: string; locked?: boolean; noValidate?: boolean; preventAutoFocus?: boolean
-  descriptionClass?: string; saving?: boolean
-  onClose: () => void; onSubmit: (e: React.FormEvent) => void; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode; children: ReactNode
-}) => (
-  <Modal
-    onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}
-    title={title}
-    description={description}
-    descriptionClass={descriptionClass}
-  >
+  maxWidth = "sm:max-w-md", descriptionClass = "tnum leading-relaxed", noValidate, saving,
+  onSubmit, submitLabel, submitDisabled, submitContent, children, ...modal
+}: EditorProps) => (
+  <Modal {...modal} className={maxWidth} descriptionClass={descriptionClass}>
     <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
       {children}
-      <FormActions onClose={onClose} locked={locked}>
+      <FormActions onClose={modal.onClose} locked={modal.locked}>
         <Button type="submit" disabled={saving || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{saving ? "保存中…" : submitContent ?? submitLabel}</Button>
       </FormActions>
     </form>
   </Modal>
 )
 
-export function ConfirmDialog({ title, description, confirmLabel, busy = false, locked = false, onClose, onConfirm, children }: { title: string; description: string; confirmLabel: string; busy?: boolean; locked?: boolean; onClose: () => void; onConfirm: () => void; children?: ReactNode }) {
-  return (
-    <Modal
-      onClose={onClose} locked={locked} className="sm:max-w-md"
-      title={title}
-      description={description}
-      descriptionClass="leading-relaxed"
-    >
-      {children}
-      <FormActions onClose={onClose} locked={locked}>
-        <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
-      </FormActions>
-    </Modal>
-  )
+type ConfirmProps = Dismiss & React.PropsWithChildren<{
+  title: string; description: string; confirmLabel: string; busy?: boolean; onConfirm: () => void
+}>
+export const ConfirmDialog = ({ confirmLabel, busy, onConfirm, children, ...modal }: ConfirmProps) => (
+  <Modal {...modal} className="sm:max-w-md" descriptionClass="leading-relaxed">
+    {children}
+    <FormActions onClose={modal.onClose} locked={modal.locked}>
+      <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
+    </FormActions>
+  </Modal>
+)
+
+type FoldOptions = {
+  defaultOpen?: boolean; onOpen?: () => void; muted?: boolean; selectable?: boolean
+  heading: ReactNode; children: ReactNode
 }
+const summaryBase = "flex cursor-pointer list-none items-center justify-between gap-3 rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden"
+export const Disclosure = ({ defaultOpen, onOpen, muted, selectable, heading, children }: FoldOptions) => (
+  <details open={defaultOpen} onToggle={onOpen ? event => { if (event.currentTarget.open) onOpen() } : undefined}
+    className={muted ? "group border-t pt-3" : "group"}>
+    <summary className={`${summaryBase}${muted ? " text-xs text-muted-foreground" : selectable ? "" : " select-none"}`}>
+      {heading}
+    </summary>
+    {children}
+  </details>
+)
 
 export function AdvancedFold({ title, summary, badge, defaultOpen = false, variant = "card", onOpen, className = "", children }: { title: ReactNode; summary?: ReactNode; badge?: ReactNode; defaultOpen?: boolean; variant?: "card" | "inline"; onOpen?: () => void; className?: string; children: ReactNode }) {
   const inner = (
-    <details open={defaultOpen} onToggle={(ev) => (ev.currentTarget as HTMLDetailsElement).open && onOpen?.()} className="group">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md select-none outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
+    <Disclosure {...{ defaultOpen, onOpen }} heading={<>
         <FlexItem grow>
           <Flow className="text-sm font-medium">
             <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-90" />
@@ -251,9 +262,9 @@ export function AdvancedFold({ title, summary, badge, defaultOpen = false, varia
           {summary && <p className="mt-1 pl-6 text-xs leading-relaxed text-muted-foreground">{summary}</p>}
         </FlexItem>
         {badge && <div className="shrink-0">{badge}</div>}
-      </summary>
+    </>}>
       <Stack className="mt-4 border-t pt-4">{children}</Stack>
-    </details>
+    </Disclosure>
   )
   return variant === "inline" ? <div className={`rounded-xl border bg-muted/25 px-4 py-3 ${className}`}>{inner}</div> : <Card className={`p-5 ${className}`}>{inner}</Card>
 }

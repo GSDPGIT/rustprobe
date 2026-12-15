@@ -1,17 +1,11 @@
+import { PathProbes } from "@/pages/PathProbes"
+import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button, Card } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
-import {
-  Flow,
-  Badge,
-  Button,
-  Card,
-  Columns,
-  Skeleton,
-  Stack,
-} from "@/components/ui"
 import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
 import { useCollection, useResource } from "@/lib/useCollection"
 import { showFailure, useConfirmDelete } from "@/lib/useDialogSave"
@@ -27,7 +21,6 @@ const byTask = tableView({
   nodes: ["运行节点", "w-[13%]", "tnum text-sm whitespace-nowrap text-muted-foreground"],
 }, ["操作", "text-right", "text-right whitespace-nowrap"])
 
-const LazyPathProbes = lazy(() => import("@/pages/PathProbes").then((m) => ({ default: m.PathProbes })))
 
 const scoreTone = (s: number, solid = false) =>
   s >= 85 ? (solid ? "bg-emerald-500" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300")
@@ -80,7 +73,7 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
         </Flow>
       )}
       {isAdmin && tab === "path" ? (
-        <Suspense fallback={<Skeleton className="h-48 w-full" aria-label="加载链路测速" />}><LazyPathProbes /></Suspense>
+        <PathProbes />
       ) : tasks ? (
         <>
           {tasks.length > 0 && health.items.length > 0 && health.fleetAvgScore !== null && (

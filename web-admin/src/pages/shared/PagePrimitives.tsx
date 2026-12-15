@@ -1,11 +1,8 @@
+import { Copy } from "lucide-react"
+import { FlexItem, Flow, Stack } from "@/components/ui/layout"
+import { Button, Badge } from "@/components/ui"
 import type { ReactNode } from "react"
-import { Command, Segments } from "@/components/FieldKit"
-import {
-  FlexItem,
-  Flow,
-  Badge,
-  Stack,
-} from "@/components/ui"
+import { copy, Command, Segments } from "@/components/FieldKit"
 import type { CommandPlatform } from "@/lib/agentCommands"
 
 export type StatusTone = "ok" | "warn" | "err" | "info" | "cyan" | "violet" | "muted"
@@ -35,6 +32,13 @@ export const SectionHeader = ({ icon, title, badge, description, action }: { ico
 
 export const EmptyBox = ({ children, className = "" }: { children: ReactNode; className?: string }) => (
   <div className={`rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground ${className}`}>{children}</div>
+)
+
+export const CopyCommand = ({ command, secondary }: { command: string; secondary?: boolean }) => (
+  <Button size={secondary ? "sm" : "default"} variant={secondary ? "secondary" : "default"}
+    onClick={() => copy(command)} disabled={!command}>
+    <Copy className="size-4" /> {secondary ? "复制命令" : "复制"}
+  </Button>
 )
 
 export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", platformOptions, hint, command, placeholder, commandClass = "", actions }: {

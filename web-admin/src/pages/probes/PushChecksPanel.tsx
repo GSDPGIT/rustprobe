@@ -1,18 +1,11 @@
+import { Flow, Stack, Tiles, SettingsList, Tracks } from "@/components/ui/layout"
+import { SelectItem } from "@/components/ui/ChoiceMenu"
+import { Badge, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
 import { ChoiceField, AdvancedFold, Command, ConfirmDialog, copy, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
-import {
-  Flow,
-  Badge,
-  Button,
-  Input,
-  SelectItem,
-  Stack,
-  Tiles,
-  SettingsList, Tracks,
-} from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
 import { useConfirmDelete, useDraft, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"

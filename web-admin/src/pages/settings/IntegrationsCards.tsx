@@ -1,9 +1,10 @@
+import { SettingsList, FlexItem, Flow, Stack } from "@/components/ui/layout"
+import { SettingsPanel, Badge, Button, Card } from "@/components/ui"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
 import { LiteralField, AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
-import { SettingsList, FlexItem, Flow, Badge, Button, Card, Stack } from "@/components/ui"
 import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem, listReader } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
@@ -74,14 +75,12 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
   const fleetCurl = issued ? `curl -fsSL -H "Authorization: Bearer ${issued.key}" ${origin}/api/v1/fleet` : ""
 
   return (
-    <Card variant="panel">
-      <div>
-        <Flow>
-          <KeyRound className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">Prometheus 指标与只读 OpenAPI 密钥</h3>
-          {keys && keys.length > 0 && <Badge variant="secondary" className="tnum font-normal">{keys.length} 个有效密钥</Badge>}
-        </Flow>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">签发受限只读令牌 <code>rustprobe_...</code>，供 Prometheus / VictoriaMetrics 抓取 <code>/api/metrics</code> 或供 Homepage / 外部面板读取 <code>/api/v1/fleet</code>。</p>
-      </div>
+    <SettingsPanel title="Prometheus 指标与只读 OpenAPI 密钥"
+      icon={<KeyRound className="size-4 text-muted-foreground" />}
+      adornment={keys && keys.length > 0 && <Badge variant="secondary" className="tnum font-normal">{keys.length} 个有效密钥</Badge>}
+      relaxed
+      description={<>签发受限只读令牌 <code>rustprobe_...</code>，供 Prometheus / VictoriaMetrics 抓取 <code>/api/metrics</code> 或供 Homepage / 外部面板读取 <code>/api/v1/fleet</code>。</>}
+    >
 
       <form onSubmit={(ev) => void issueKey(ev)} className="flex flex-wrap items-end gap-3 rounded-xl border bg-muted/20 p-3.5">
         <TextField
@@ -144,7 +143,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
         </SettingsList>
       )}
       {pendingDelete && <ConfirmDialog title={`吊销 API 密钥「${pendingDelete.name}」？`} description="吊销后使用该密钥抓取 /api/metrics 或 /api/v1/fleet 的外部服务将立即收到 401 拒绝。" confirmLabel="确认吊销" busy={revoking} onClose={() => setPendingDelete(null)} onConfirm={() => void confirmRevoke()} />}
-    </Card>
+    </SettingsPanel>
   )
 }
 

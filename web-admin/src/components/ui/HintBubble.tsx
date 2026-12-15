@@ -15,26 +15,19 @@ export function TooltipProvider({ delayDuration = 0, ...rest }: ComponentProps<t
   return <RadixTooltip.Provider data-slot="tooltip-provider" delayDuration={delayDuration} {...rest} />
 }
 
-export function Tooltip(props: ComponentProps<typeof RadixTooltip.Root>) {
-  return <RadixTooltip.Root data-slot="tooltip" {...props} />
+type HintProps = Pick<ComponentProps<typeof RadixTooltip.Root>, "open" | "onOpenChange" | "disableHoverableContent"> & {
+  trigger: ComponentProps<typeof RadixTooltip.Trigger>
+  content: ComponentProps<typeof RadixTooltip.Content>
 }
 
-export function TooltipTrigger(props: ComponentProps<typeof RadixTooltip.Trigger>) {
-  return <RadixTooltip.Trigger data-slot="tooltip-trigger" {...props} />
-}
-
-export function TooltipContent({
-  className,
-  sideOffset = 0,
-  children,
-  ...rest
-}: ComponentProps<typeof RadixTooltip.Content>) {
-  return (
+export const HintBubble = ({ trigger, content, ...state }: HintProps) => (
+  <RadixTooltip.Root data-slot="tooltip" {...state}>
+    <RadixTooltip.Trigger data-slot="tooltip-trigger" {...trigger} />
     <RadixTooltip.Portal>
-      <RadixTooltip.Content data-slot="tooltip-content" sideOffset={sideOffset} className={cn(TOOLTIP_CLS, className)} {...rest}>
-        {children}
+      <RadixTooltip.Content data-slot="tooltip-content" sideOffset={0} {...content} className={cn(TOOLTIP_CLS, content.className)}>
+        {content.children}
         <RadixTooltip.Arrow className={ARROW_CLS} />
       </RadixTooltip.Content>
     </RadixTooltip.Portal>
-  )
-}
+  </RadixTooltip.Root>
+)

@@ -1,12 +1,15 @@
+import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button, Card } from "@/components/ui"
 import { showFailure } from "@/lib/useDialogSave"
-import { useRef, useState } from "react"
+import { useState } from "react"
 import { Upload } from "lucide-react"
-import { LiteralField, AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
+import { useFileChoice, AdvancedFold, Field, SwitchRow, TextField } from "@/components/FieldKit"
 import { ZoneInput } from "@/components/CompletionField"
-import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
-import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/displayUnits"
+import { browserClock, hubZoneName, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { OpsPubkeyCard, ReadonlyApiKeysCard, ScriptableWidgetFold } from "@/pages/settings/IntegrationsCards"
+
+export { Update } from "./ReleaseCenter"
 
 const ICON_CAP = 20 * 1024
 const dataUrlSize = (u: string) => Math.floor(((u.length - u.indexOf(",") - 1) * 3) / 4)
@@ -39,13 +42,14 @@ async function buildIconPair(file: File) {
 }
 
 export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => void }) {
-  const { s, get: str, text, set, save } = useSettings()
+  const { s, get: str, text, set, save, toggle } = useSettings()
   const [issuedKey, setIssuedKey] = useState("")
-  const iconInput = useRef<HTMLInputElement>(null)
+  const siteIcon = useFileChoice("image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico")
   if (!s) return null
 
   const hubOffset = Number(s.timezone_offset ?? 0)
-  const matchedZone = hubZoneName(browserZone(), zonesOf(s))
+  const browser = browserClock()
+  const matchedZone = hubZoneName(browser.zone, zonesOf(s))
   const siteBase = String(s.site_url || site || location.origin)
 
   const applyIcons = (pair: { favicon: string; touch_icon: string }, okMsg: string) =>
@@ -53,6 +57,39 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
       const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
       if (ok && link) link.href = `/admin/favicon.svg?${Date.now()}`
     })
+
+  const general = [
+    {
+      key: "site_name",
+      label: "站点名称",
+      placeholder: "RustProbe",
+    },
+    {
+      key: "site_url",
+      spellCheck: false,
+      label: "站点主域名 (site_url)",
+      hint: "例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接",
+      placeholder: "https://probe.example.com",
+    },
+    {
+      key: "retention_days",
+      label: "历史数据保留天数",
+      hint: "1–365 天，超出的自动清理，累计流量不受影响",
+      helpWidth: "max-w-66 min-[408px]:max-w-94",
+      help: <><p>默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。</p><p>最近 <span className="whitespace-nowrap">7 天</span>按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。</p><p>上限 <span className="whitespace-nowrap">365 天</span>。</p></>,
+      type: "number",
+      className: "tnum",
+      placeholder: "30",
+    },
+  ]
+  const proxy = {
+    label: "GitHub 代理",
+    hint: "留空直连，只在 hub 拉不到 GitHub Release 时填",
+    helpWidth: "max-w-58 min-[376px]:max-w-86",
+    help: <p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>,
+    ...text("github_proxy"),
+    placeholder: "https://ghfast.top",
+  }
 
   const saveGeneral = () =>
     void save({
@@ -65,68 +102,37 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
     <Stack>
       <Card variant="panel">
         <Columns>
-          <TextField
-            label="站点名称"
-            {...text("site_name")}
-            placeholder="RustProbe"
-          />
-          <LiteralField
-            label="站点主域名 (site_url)"
-            hint="例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接"
-            {...text("site_url")}
-            placeholder="https://probe.example.com"
-          />
-          <TextField
-            label="历史数据保留天数"
-            hint="1–365 天，超出的自动清理，累计流量不受影响"
-            helpWidth="max-w-66 min-[408px]:max-w-94"
-            help={<><p>默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。</p><p>最近 <span className="whitespace-nowrap">7 天</span>按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。</p><p>上限 <span className="whitespace-nowrap">365 天</span>。</p></>}
-            type="number"
-            className="tnum"
-            {...text("retention_days")}
-            placeholder="30"
-          />
+          {general.map(({ key, ...input }) => <TextField key={key} {...input} {...text(key)} />)}
           <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
             <Flow>
               {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
               <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
-              <Button size="sm" variant="outline" onClick={() => iconInput.current?.click()}><Upload /> 选择图标</Button>
+              <Button size="sm" variant="outline" onClick={siteIcon.open}><Upload /> 选择图标</Button>
               {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
-              <input ref={iconInput} type="file" accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico" className="hidden" onChange={(e) => {
-                const picked = e.target.files?.[0]; e.target.value = ""
-                if (picked) void buildIconPair(picked).then((p) => applyIcons(p, "站点图标已更新"), error => showFailure(error))
-              }} />
+              {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}
             </Flow>
           </Field>
           <Field label="时区" hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}>
             <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
             {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
-            {hubOffset !== browserOffset() && (
+            {hubOffset !== browser.offset && (
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
-                <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browserOffset())}</span>
+                <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browser.offset)}</span>
                 {matchedZone && s.timezone !== matchedZone && <Button size="xs" variant="outline" onClick={() => set("timezone", matchedZone)}>改用 {matchedZone}</Button>}
               </p>
             )}
           </Field>
-          <TextField
-            label="GitHub 代理"
-            hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
-            helpWidth="max-w-58 min-[376px]:max-w-86"
-            help={<p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>}
-            {...text("github_proxy")}
-            placeholder="https://ghfast.top"
-          />
+          <TextField {...proxy} />
         </Columns>
         <Stack>
-          <SwitchRow label="开放公开状态页" hint="关闭后所有页面需登录" checked={s.public_page !== "off"} onChange={(v) => set("public_page", v ? "on" : "off")} />
+          <SwitchRow label="开放公开状态页" hint="关闭后所有页面需登录" {...toggle("public_page", true)} />
           <SwitchRow
             label="信任已签名的代理客户端地址"
             hint={s.proxy_ip_secret_configured === true ? "代理签名密钥已配置" : "未配置签名密钥时始终使用连接对端地址"}
             extra={<p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>当前用于登录和订阅限额的地址</span><code className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-foreground select-all">{str("your_address", "未知")}</code></p>}
             helpWidth="max-w-62 min-[392px]:max-w-90 min-[440px]:max-w-104"
             help={<><p>先在 Hub 服务环境设置 RUSTPROBE_TRUSTED_PROXY_SECRET，长度至少 32 字节。代理需从可信边界取得客户端 IP，并生成该地址的 HMAC-SHA256 签名。</p><p>可用 openssl rand -hex 32 生成密钥。代理发送单值 X-RustProbe-Client-IP 和 X-RustProbe-Client-IP-Signature，签名内容为 rustprobe-client-ip-v1: 后接规范化 IP，密钥使用环境变量的原始文本。</p><p>Hub 仅接受有效签名。缺少签名、签名错误或重复头时按 TCP 连接对端限流。</p></>}
-            checked={s.origin_cdn_only === "on"}
-            onChange={(v) => set("origin_cdn_only", v ? "on" : "off")}
+            {...toggle("origin_cdn_only", false)}
           />
         </Stack>
         <div><Button size="sm" onClick={saveGeneral}>保存站点设置</Button></div>

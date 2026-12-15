@@ -2,7 +2,7 @@ import { Flow } from "./layout"
 import type { ComponentProps, ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
-import { cn } from "@/lib/mergeClasses"
+import { iconRules, cn } from "@/lib/mergeClasses"
 
 const OVERLAY_CLS = [
   "fixed inset-0 z-50 bg-black/50",
@@ -22,10 +22,12 @@ const CLOSE_BTN_CLS = [
   "absolute top-4 right-4 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100",
   "focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none",
   "data-[state=open]:bg-accent data-[state=open]:text-muted-foreground",
-  "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  iconRules,
 ]
 
-type ModalProps = {
+export type Dismiss = { onClose: () => void; locked?: boolean }
+
+type ModalProps = Dismiss & {
   className: string
   title: ReactNode
   titleClass?: string
@@ -34,57 +36,55 @@ type ModalProps = {
   tabs?: ReactNode
   children: ComponentProps<typeof RadixDialog.Content>["children"]
   nestedDialog?: ComponentProps<typeof RadixDialog.Root>["children"]
-  onClose: () => void
-  locked?: boolean
   preventAutoFocus?: boolean
 }
 
-export function Modal({
-  className, children, nestedDialog, onClose, locked, preventAutoFocus,
-  title, titleClass, description, descriptionClass, tabs,
-}: ModalProps) {
-  const changeOpen = (open: boolean) => {
-    if (!open && !locked) onClose()
-  }
-  return (
-    <RadixDialog.Root data-slot="dialog" open onOpenChange={changeOpen}>
-      <RadixDialog.Portal data-slot="dialog-portal">
-        <RadixDialog.Overlay data-slot="dialog-overlay" className={cn(OVERLAY_CLS)} />
-        <RadixDialog.Content
-          data-slot="dialog-content"
-          className={cn(CONTENT_CLS, className)}
-          onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
-        >
-          <Flow data-slot="dialog-header" column align="stretch" gap={tabs ? 3 : 2}
-            className={cn("text-center sm:text-left", tabs && "border-b px-6 pt-6 pb-4")}>
-            <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>
-              {title}
-            </RadixDialog.Title>
-            {description && (
-              <RadixDialog.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", descriptionClass)}>
-                {description}
-              </RadixDialog.Description>
-            )}
-            {tabs}
-          </Flow>
-          {children}
-          <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
-            <XIcon />
-            <span className="sr-only">关闭</span>
-          </RadixDialog.Close>
-        </RadixDialog.Content>
-      </RadixDialog.Portal>
-      {nestedDialog}
-    </RadixDialog.Root>
-  )
-}
+type FrameProps = Dismiss & Pick<ModalProps, "preventAutoFocus" | "nestedDialog" | "className" | "children"> & { drawer?: boolean }
 
-export function DialogFooter({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="dialog-footer"
-      className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
-      {...props}
-    />
-  )
-}
+export const DialogFrame = ({
+  className, children, nestedDialog, onClose, locked, preventAutoFocus, drawer,
+}: FrameProps) => (
+  <RadixDialog.Root data-slot={drawer ? undefined : "dialog"} open onOpenChange={open => { if (!open && !locked) onClose() }}>
+    <RadixDialog.Portal data-slot={drawer ? undefined : "dialog-portal"}>
+      <RadixDialog.Overlay data-slot={drawer ? undefined : "dialog-overlay"} className={cn(OVERLAY_CLS, drawer && "backdrop-blur-[1px]")} />
+      <RadixDialog.Content
+        data-slot={drawer ? undefined : "dialog-content"}
+        className={drawer ? className : cn(CONTENT_CLS, className)}
+        onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
+      >
+        {children}
+      </RadixDialog.Content>
+    </RadixDialog.Portal>
+    {nestedDialog}
+  </RadixDialog.Root>
+)
+
+export const Modal = ({ children, title, titleClass, description, descriptionClass, tabs, ...frame }: ModalProps) => (
+  <DialogFrame {...frame}>
+    <Flow data-slot="dialog-header" column align="stretch" gap={tabs ? 3 : 2}
+      className={cn("text-center sm:text-left", tabs && "border-b px-6 pt-6 pb-4")}>
+      <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>
+        {title}
+      </RadixDialog.Title>
+      {description && (
+        <RadixDialog.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", descriptionClass)}>
+          {description}
+        </RadixDialog.Description>
+      )}
+      {tabs}
+    </Flow>
+    {children}
+    <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
+      <XIcon />
+      <span className="sr-only">关闭</span>
+    </RadixDialog.Close>
+  </DialogFrame>
+)
+
+export const DialogFooter = ({ className, ...props }: ComponentProps<"div">) => (
+  <div
+    data-slot="dialog-footer"
+    className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
+    {...props}
+  />
+)

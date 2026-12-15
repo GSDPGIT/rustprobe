@@ -20,34 +20,26 @@ export const DataGrid = ({ className, columns, headRef, children, ...attrs }: Gr
   </div>
 )
 
-export function rowProps(className?: string) {
-  return {
-    "data-slot": "table-row",
-    className: cn("border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted", className),
-  }
-}
+export const rowProps = (className?: string) => ({
+  "data-slot": "table-row",
+  className: cn("border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted", className),
+})
 
 export function TableRow({ className, ...rest }: ComponentProps<"tr">) {
   return <tr {...rowProps(className)} {...rest} />
 }
 
-export function TableHead({ className, ...rest }: ComponentProps<"th">) {
-  return (
-    <th
-      data-slot="table-head"
-      scope="col"
-      className={cn("h-10 px-2 text-left align-middle font-medium whitespace-nowrap text-foreground", CELL_CHECKBOX_CLS, className)}
-      {...rest}
-    />
-  )
-}
+const columnHeader = { "data-slot": "table-head", scope: "col" }
+const headingStyle = "h-10 px-2 text-left align-middle font-medium whitespace-nowrap text-foreground"
 
-export function cellProps(className?: string, checkbox = false) {
-  return {
-    "data-slot": "table-cell",
-    className: cn("p-2 align-middle whitespace-nowrap", checkbox && CELL_CHECKBOX_CLS, className),
-  }
-}
+export const TableHead = ({ className, ...props }: ComponentProps<"th">) => (
+  <th {...columnHeader} className={cn(headingStyle, CELL_CHECKBOX_CLS, className)} {...props} />
+)
+
+export const cellProps = (className?: string, checkbox = false) => ({
+  "data-slot": "table-cell",
+  className: cn("p-2 align-middle whitespace-nowrap", checkbox && CELL_CHECKBOX_CLS, className),
+})
 
 export function TableCell({ className, ...rest }: ComponentProps<"td">) {
   return <td {...cellProps(className, true)} {...rest} />

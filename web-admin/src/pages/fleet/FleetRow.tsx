@@ -3,13 +3,14 @@ import { flushSync } from "react-dom"
 import { onWindow, slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
+import { Flow, Stack } from "@/components/ui/layout"
 import { cellProps, rowProps } from "@/components/ui/DataGrid"
 import { copy } from "@/components/FieldKit"
 import { DragHandle } from "@/components/ReorderList"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
 import { badgeProps } from "@/components/ui/StatusTag"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui"
+import { HintBubble } from "@/components/ui/HintBubble"
 import { type Node, shortAddress, type Source, type UserRole } from "@/lib/controlClient"
 import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/displayUnits"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
@@ -25,12 +26,17 @@ export interface FleetRowHandlers {
   pinCountry: (id: number, countryPin: string) => void
 }
 
+export function fleetAccess(role: UserRole, refusal: string) {
+  const isAdmin = role === "admin"
+  return { isAdmin, canOp: isAdmin || role === "operator", refused: Boolean(refusal) }
+}
+
+type FleetAccess = ReturnType<typeof fleetAccess>
 interface FleetView {
   totalCount: number
   thresholds: FleetThresholds
   filtering: boolean
-  refused: boolean
-  role: UserRole
+  access: FleetAccess
   handlers: FleetRowHandlers
 }
 
@@ -117,7 +123,7 @@ export function summarizeFleet(nodes: Node[], t: FleetThresholds) {
 }
 
 function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetView) {
-  const { thresholds: t, totalCount, filtering, refused, role, handlers } = view
+  const { thresholds: t, totalCount, filtering, access, handlers } = view
   const m = liveMetrics(n)
   const memCap = m?.mem_total || n.mem_total || 0
   const temp = m?.temp && m.temp > 0 ? Math.round(m.temp) : 0
@@ -154,7 +160,7 @@ function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetVi
     usedText: bytes(n.month_used, undefined, n.traffic_base), quotaTone: quotaToneClass(n, t.warnAt),
     limitText: n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER,
     priceText: n.price > 0 ? money(n.price, n.currency) : "免费", cycleText: n.price > 0 ? cycleLabel(n.billing_cycle) : "",
-    expiryText, expiryTone, filtering, refused, role, handlers,
+    expiryText, expiryTone, filtering, access, handlers,
   }
 }
 
@@ -163,9 +169,23 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
   a.length === b.length && a.every(({ address, source }, i) => address === b[i].address && source === b[i].source)
 )
 
+// A single set of paths for the active fleet, including print/find mode.
+// Rows only mount references, with the button's current color and size.
+const symbols = { inspect: Activity, ops: Terminal, install: Download, edit: Pencil, delete: Trash2, copy: Copy }
+export const fleetSymbols = (
+  <svg aria-hidden="true" className="hidden">
+    <defs>{Object.entries(symbols).map(([id, Icon]) => <Icon key={id} id={`fleet-${id}`} />)}</defs>
+  </svg>
+)
+function glyph(id: keyof typeof symbols, className?: string) {
+  return <svg aria-hidden="true" className={className} width="24" height="24" viewBox="0 0 24 24">
+    <use href={`#fleet-${id}`} />
+  </svg>
+}
+
 // A viewport jump can expose dozens of addresses. Keep a native copy
 // button until the first hint request, then let Radix handle dismissal.
-const copyIcon = <Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+const copyIcon = glyph("copy", "size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100")
 
 function AddressAction({ address, source }: Addresses[number]) {
   const [hint, setHint] = useState<"keyboard" | "pointer" | "closed">()
@@ -187,15 +207,17 @@ function AddressAction({ address, source }: Addresses[number]) {
       onFocus={e => { if (e.currentTarget.matches(":focus-visible")) setHint("keyboard") }}
     />
   }
-  return (
-    <Tooltip disableHoverableContent open={hint !== "closed"} onOpenChange={open => setHint(open ? "pointer" : "closed")}>
-      <TooltipTrigger {...button} autoFocus={hint === "keyboard"} />
-      <TooltipContent side="right" sideOffset={6} className="max-w-xs">
+  return <HintBubble
+    disableHoverableContent open={hint !== "closed"} onOpenChange={open => setHint(open ? "pointer" : "closed")}
+    trigger={{ ...button, autoFocus: hint === "keyboard" }}
+    content={{
+      side: "right", sideOffset: 6, className: "max-w-xs",
+      children: <>
         <div className="tnum">{address}</div>
         <div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div>
-      </TooltipContent>
-    </Tooltip>
-  )
+      </>,
+    }}
+  />
 }
 
 const missingValue = <span className="text-sm text-muted-foreground">—</span>
@@ -246,38 +268,48 @@ function rowEqual(a: FleetRowModel, b: FleetRowModel) {
   )
 }
 
-// Keep representative wide cells mounted so auto-layout does not reflow
-// when an unusually long address or a name scrolls into view.
-function widthAnchors(rows: Node[]) {
-  const anchors = new Set<number>()
+// Cache the previous frame only. Entries for renamed/removed nodes expire
+// on the next scan, and measurements never cross a font or table change.
+function widthScanner() {
   const ctx = document.createElement("canvas").getContext("2d")
-  if (!ctx) return null
-  const family = getComputedStyle(document.body).fontFamily
-  const widest = (font: string, scan: (measure: (label: string, node: Node) => void) => void) => {
-    ctx.font = font
-    const measured = new Set<string>()
-    let best = 0
-    let id = 0
-    scan((label, node) => {
-      if (measured.has(label)) return
-      measured.add(label)
-      const width = ctx.measureText(label).width
-      if (width > best) {
-        best = width
-        id = node.id
+  let family = ""
+  let names = new Map<string, number>()
+  let addresses = new Map<string, number>()
+  return (rows: Node[]) => {
+    const anchors = new Set<number>()
+    if (!ctx) return anchors
+    const font = getComputedStyle(document.body).fontFamily
+    if (font !== family) {
+      names.clear()
+      addresses.clear()
+      family = font
+    }
+    const widest = (weight: string, previous: Map<string, number>, scan: (visit: (text: string, id: number) => void) => void) => {
+      ctx.font = `${weight}14px ${family}`
+      const current = new Map<string, number>()
+      let peak = 0, anchor = 0
+      scan((text, id) => {
+        if (current.has(text)) return
+        const width = previous.get(text) ?? ctx.measureText(text).width
+        current.set(text, width)
+        if (width > peak) {
+          peak = width
+          anchor = id
+        }
+      })
+      if (peak) anchors.add(anchor)
+      return current
+    }
+    names = widest("500 ", names, visit => {
+      for (const n of rows) visit(n.name.slice(n.name.lastIndexOf(" ") + 1) + n.country, n.id)
+    })
+    addresses = widest("", addresses, visit => {
+      for (const n of rows) {
+        for (const entry of n.addresses ?? []) visit(shortAddress(entry.address), n.id)
       }
     })
-    if (best) anchors.add(id)
+    return anchors
   }
-  widest(`500 14px ${family}`, measure => {
-    for (const n of rows) measure(n.name.slice(n.name.lastIndexOf(" ") + 1) + n.country, n)
-  })
-  widest(`14px ${family}`, measure => {
-    for (const n of rows) {
-      for (const entry of n.addresses ?? []) measure(shortAddress(entry.address), n)
-    }
-  })
-  return anchors
 }
 
 // One observer per table keeps a jump in one synchronous commit. A table
@@ -295,25 +327,26 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
     previousY = y
     const height = innerHeight
     if (from !== undefined && Math.abs(y - from) < height) return
-    const rows = pendingRows.keys().next().value?.closest("tbody")?.rows
-    if (!rows) return
+    const body = pendingRows.keys().next().value?.closest("tbody")
+    if (!body) return
     const start = -top, end = height + bottom
-    const count = rows.length
-    let lo = 0, hi = count
-    // Find the destination once. Read each mounted height before changing
-    // the table, and leave focus/menu protection to the slot itself.
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      if (rows[mid].getBoundingClientRect().bottom < start) lo = mid + 1
-      else hi = mid
+    // DOM sibling traversal avoids repeated indexing into a live collection
+    // after table mutations. Read all geometry before committing new cells.
+    const rows = body.rows
+    let first = 0, limit = rows.length
+    while (first < limit) {
+      const at = (first + limit) >>> 1
+      if (rows[at].getBoundingClientRect().bottom < start) first = at + 1
+      else limit = at
     }
+    // React applies these state updates together when the callback exits.
+    // No temporary row arrays or per-jump visit maps are needed.
     flushSync(() => {
       for (const [row, visit] of visibleRows) {
         const box = row.getBoundingClientRect()
         if (box.bottom < start || box.top > end) visit(false, box.height)
       }
-      for (let i = lo; i < count; i++) {
-        const row = rows[i]
+      for (let row: Element | null = rows.item(first); row; row = row.nextElementSibling) {
         if (row.getBoundingClientRect().top > end) break
         if (!row.firstElementChild) pendingRows.get(row)?.(true, 0)
       }
@@ -346,15 +379,18 @@ const rowHeight = (n: Node) => (n.metrics || (n.addresses?.length ?? 0) > 1) ? 8
 
 // Keep one screen for table auto-layout. Count the same reserved pixels
 // as the offscreen slots, rather than treating every metrics row as compact.
-export function fleetWindow(nodes: Node[], height: number, measure: boolean) {
-  let budget = Math.max(15 * compactHeight, height)
-  let eager = 0
-  while (budget > 0 && eager < 24 && eager < nodes.length) {
-    budget -= rowHeight(nodes[eager++])
+export function createFleetWindow() {
+  let measure: ReturnType<typeof widthScanner> | undefined
+  return (nodes: Node[], height: number, ready: boolean) => {
+    let budget = Math.max(15 * compactHeight, height)
+    let eager = 0
+    while (budget > 0 && eager < 24 && eager < nodes.length) {
+      budget -= rowHeight(nodes[eager++])
+    }
+    const observe = nodes.some(n => rowHeight(n) !== compactHeight) ? variableSlots : compactSlots
+    const anchors = ready ? (measure ??= widthScanner())(nodes) : null
+    return (id: number, index: number) => index < eager || anchors?.has(id) ? null : observe
   }
-  const observe = nodes.some(n => rowHeight(n) !== compactHeight) ? variableSlots : compactSlots
-  const anchors = measure ? widthAnchors(nodes) : null
-  return (id: number, index: number) => index < eager || anchors?.has(id) ? null : observe
 }
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
@@ -392,16 +428,18 @@ function MountedCells({ slot }: { slot: FleetRowProps }) {
 // current row, so a sort or live refresh never leaves a stale node callback.
 const iconAction = buttonProps({ variant: "ghost", size: "icon" })
 
-function action(key: FleetRowAction, label: string, icon: React.ReactNode, disabled = false, title = label) {
-  return <button {...iconAction} data-action={key} disabled={disabled} title={title} aria-label={label}>{icon}</button>
+function action(key: FleetRowAction, label: string, disabled = false, title = label) {
+  return <button {...iconAction} data-action={key} disabled={disabled} title={title} aria-label={label}>
+    {glyph(key, key === "delete" ? "text-destructive" : undefined)}
+  </button>
 }
-const inspect = action("inspect", "实时监控与硬件/容器抽屉", <Activity />)
-const ops = action("ops", "安全轻运维", <Terminal />, false, "安全轻运维 (Zero-Trust Ops)")
-const offline = action("ops", "安全轻运维", <Terminal />, true, "节点离线，无法执行实时轻运维")
-const install = action("install", "安装 Agent", <Download />)
-const refused = action("install", "安装 Agent", <Download />, true)
-const edit = action("edit", "编辑节点", <Pencil />)
-const remove = action("delete", "删除节点", <Trash2 className="text-destructive" />)
+const inspect = action("inspect", "实时监控与硬件/容器抽屉")
+const ops = action("ops", "安全轻运维", false, "安全轻运维 (Zero-Trust Ops)")
+const offline = action("ops", "安全轻运维", true, "节点离线，无法执行实时轻运维")
+const install = action("install", "安装 Agent")
+const refused = action("install", "安装 Agent", true)
+const edit = action("edit", "编辑节点")
+const remove = action("delete", "删除节点")
 
 // Resolve the fixed column variants once, not on every viewport entry.
 const cells = {
@@ -439,8 +477,7 @@ const offlineBadge = <span {...badgeProps("secondary", "font-normal")}>离线</s
 const privateBadge = <span {...badgeProps("outline", "font-normal")}>不公开</span>
 
 const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
-  const isAdmin = row.role === "admin"
-  const canOp = isAdmin || row.role === "operator"
+  const { canOp, isAdmin, refused: blocked } = row.access
   const warnings = row.warnings.map(({ text, tone }) => {
     const size = row.live ? "px-1" : "px-1.5 py-0.5"
     const color = tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"
@@ -455,10 +492,10 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
       )}
       {isAdmin && (
         <td {...cells.order}>
-          <div className="flex items-center gap-1">
+          <Flow gap={1}>
             <DragHandle {...row.handlers.dragHandle(row.id)} name={row.name} disabled={row.filtering} title={row.filtering ? "清空搜索和筛选后可拖动排序（可直接改右侧编号）" : "按住拖动调整默认排序"} />
             <OrderInput id={row.id} rank={row.rank} max={row.totalCount} name={row.name} onCommit={row.handlers.changeRank} />
-          </div>
+          </Flow>
         </td>
       )}
       <td {...cells.name}>
@@ -468,39 +505,39 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
             {isAdmin ? <QuickFlagPicker code={row.country} pinned={row.countryPinned} auto={row.countryAuto} onPick={(pin) => row.handlers.pinCountry(row.id, pin)} /> : row.country && <CountryBadge code={row.country} pinned={row.countryPinned} />}
           </div>
           {(row.group || row.notifyOn) && (
-            <div className="flex items-center gap-1.5 mt-0.5 text-xs text-muted-foreground">
+            <Flow gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}
               {row.notifyOn && <span title="已开启离线与资源告警" className="inline-flex items-center"><Bell className="size-3 opacity-70" /></span>}
-            </div>
+            </Flow>
           )}
         </div>
       </td>
       <td {...cells.plain}><IpColumn items={row.addresses} /></td>
       <td {...cells.plain}>
-        <div className="flex flex-col items-center gap-1 w-fit min-w-14">
+        <Flow column gap={1} className="w-fit min-w-14">
           {row.mutedFor ? <span {...maintenance} title={`计划维护中，剩余 ${row.mutedFor}`}>维护中</span> : row.online ? onlineBadge : offlineBadge}
           {!row.isPublic && privateBadge}
           {(row.mutedFor || row.offlineFor) && <div className="flex w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></div>}
-        </div>
+        </Flow>
       </td>
       <td {...cells.metrics}>
         {row.live ? (
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+          <Stack space={1}>
+            <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
               {cpu(row.cpuPct, row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : undefined)}
               {memory(row.memPct)}
               {disk(row.diskPct)}
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
+            </Flow>
+            <Flow wrap gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
               <span>↑ {row.txRate}</span><span>↓ {row.rxRate}</span>
               {row.gpuTag && <span className="rounded bg-violet-500/10 px-1 text-[10px] text-violet-700 dark:text-violet-300">{row.gpuTag}</span>}
               {row.containerTag && <span className={`rounded px-1 text-[10px] ${row.containerWarn ? "bg-near/15 font-medium text-near" : "bg-muted text-muted-foreground"}`} title="运行中容器 / 总容器数">🐳 {row.containerTag}</span>}
               {warnings}
-            </div>
-          </div>
+            </Flow>
+          </Stack>
         ) : warnings.length ? (
-          <div className="flex flex-wrap items-center gap-1">{warnings}</div>
+          <Flow wrap gap={1}>{warnings}</Flow>
         ) : missingValue}
       </td>
       <td {...cells.traffic}><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></td>
@@ -517,7 +554,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         {inspect}
         {isAdmin && (row.online ? ops : offline)}
         {canOp && <RowMuteButton muted={Boolean(row.mutedFor)} onPick={(hrs) => row.handlers.applyMute(row.id, hrs)} />}
-        {isAdmin && (row.refused ? refused : install)}
+        {isAdmin && (blocked ? refused : install)}
         {isAdmin && edit}
         {isAdmin && remove}
       </td>

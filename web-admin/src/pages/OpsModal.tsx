@@ -1,24 +1,13 @@
+import { FlexItem, Flow, Stack, SettingsList, Tracks } from "@/components/ui/layout"
+import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
+import { SelectItem } from "@/components/ui/ChoiceMenu"
+import { Badge, Button, Input } from "@/components/ui"
 import { useEffect, useMemo, useState } from "react"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { toast } from "sonner"
 import { ChoiceField, LiteralField, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
-import {
-  FlexItem,
-  Flow,
-  Badge,
-  Button,
-  DialogFooter,
-  Input,
-  Modal,
-  SelectItem,
-  Stack,
-  DataGrid,
-  TableCell,
-  TableHead,
-  TableRow,
-  SettingsList, Tracks,
-} from "@/components/ui"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
 import { bytes } from "@/lib/displayUnits"

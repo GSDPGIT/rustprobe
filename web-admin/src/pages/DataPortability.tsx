@@ -1,18 +1,10 @@
+import { Flow, Columns, Stack, Tiles } from "@/components/ui/layout"
+import { Badge, Button, Card, SettingsPanel } from "@/components/ui"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
-import { AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
-import {
-  Flow,
-  Badge,
-  Button,
-  Card,
-  Columns,
-  Stack,
-  Tiles,
-  SettingsPanel,
-} from "@/components/ui"
+import { useFileChoice, SegmentField, AdvancedFold, ConfirmDialog, copy, Field, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
 import { useSettings } from "@/lib/siteOptions"
@@ -78,7 +70,7 @@ function OffsiteBackupSection() {
   return (
     <AdvancedFold title="定时加密异地灾备 (S3 / Cloudflare R2 / WebDAV / Telegram)" summary="自动执行 VACUUM INTO 热快照 → Gzip 压缩 → ChaCha20-Poly1305 加密并上传至远端对象存储或私密频道" badge={<Badge variant={sched !== "off" ? "secondary" : "outline"} className="font-normal">{SCHED_BADGE[sched]}</Badge>} onOpen={reload}>
       <Columns columns={3} className="items-end">
-        <Field label="自动备份计划"><Segments label="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} /></Field>
+        <SegmentField label="自动备份计划" groupLabel="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} />
         <TextField
           label="执行整点（0–23 时）"
           type="number"
@@ -88,7 +80,7 @@ function OffsiteBackupSection() {
           {...text("backup_hour", "3")}
           placeholder="3"
         />
-        <Field label="异地存储目标"><Segments label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} /></Field>
+        <SegmentField label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} />
       </Columns>
       <Columns className="rounded-xl border bg-muted/20 p-4">
         {DEST_FIELDS[dest].map((f) => (
@@ -135,7 +127,7 @@ function GitopsSection() {
   const [expFmt, runExport] = usePendingAction<GitopsFormat | "">("")
   const [busy, perform] = useDialogSave()
   const [stats, setStats] = useState<Record<string, number> | null>(null)
-  const fileEl = useRef<HTMLInputElement>(null)
+  const manifest = useFileChoice(".yaml,.yml,.json,text/yaml,application/json,text/plain")
 
   const doExport = (f: GitopsFormat, intoBox = false) => runExport(f, async () => {
     const body = await exportGitops(f)
@@ -164,12 +156,8 @@ function GitopsSection() {
           <Button size="sm" variant="ghost" disabled={Boolean(expFmt)} onClick={() => void doExport(fmt, true)}><FileCode2 className="size-3.5" /> 读取当前配置至编辑框</Button>
         </Flow>
         <Flow>
-          <Button size="xs" variant="outline" onClick={() => fileEl.current?.click()}><Upload className="size-3" /> 从文件载入</Button>
-          <input ref={fileEl} type="file" accept=".yaml,.yml,.json,text/yaml,application/json,text/plain" className="hidden" onChange={(e) => {
-            const f = e.target.files?.[0]; e.target.value = ""
-            if (!f) return
-            f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) })
-          }} />
+          <Button size="xs" variant="outline" onClick={manifest.open}><Upload className="size-3" /> 从文件载入</Button>
+          {manifest.input(f => f.text().then((raw) => { setFmt(f.name.toLowerCase().endsWith(".json") || raw.trimStart().startsWith("{") ? "json" : "yaml"); setText(raw); toast.success(`已载入文件 ${f.name}`) }))}
         </Flow>
       </Flow>
       <Field label="声明式配置内容（幂等 Upsert，不会清空历史监控数据）" action={
@@ -198,7 +186,7 @@ export function Data() {
   const [pendingDb, setPendingDb] = useState<File | null>(null)
   const [sentBytes, setSentBytes] = useState(0)
   const ctrlRef = useRef<AbortController | null>(null)
-  const pickRef = useRef<HTMLInputElement>(null)
+  const database = useFileChoice(".db,application/octet-stream")
 
   const load = useCallback(() => { api<DbInfo>("/db").then(setInfo).catch(error => showFailure(error)) }, [])
   useEffect(() => { load() }, [load])
@@ -251,8 +239,8 @@ export function Data() {
       >
         <Flow wrap align="stretch">
           <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
-          <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => pickRef.current?.click()}><Upload /> 导入备份</Button>
-          <input ref={pickRef} type="file" accept=".db,application/octet-stream" className="hidden" onChange={(e) => { setPendingDb(e.target.files?.[0] ?? null); e.target.value = "" }} />
+          <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={database.open}><Upload /> 导入备份</Button>
+          {database.input(setPendingDb, () => setPendingDb(null))}
         </Flow>
       </SettingsPanel>
       <OffsiteBackupSection />

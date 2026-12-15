@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { cn, focusRing } from "@/lib/mergeClasses"
+import { fill, cn, focusRing } from "@/lib/mergeClasses"
 
 const baseStyle = [
   "inline-flex w-fit shrink-0 items-center justify-center gap-1 overflow-hidden",
@@ -9,20 +9,18 @@ const baseStyle = [
 ]
 
 const variantStyles = {
-  default: "bg-primary text-primary-foreground",
-  secondary: "bg-secondary text-secondary-foreground",
+  default: fill.primary,
+  secondary: fill.secondary,
   outline: "border-border text-foreground",
 }
 
 type BadgeProps = ComponentProps<"span"> & { variant?: keyof typeof variantStyles | null }
 
-export function badgeProps(variant: BadgeProps["variant"] = "default", className?: string) {
-  return {
-    "data-slot": "badge",
-    "data-variant": variant,
-    className: cn(baseStyle, variant && variantStyles[variant], className),
-  }
-}
+export const badgeProps = (variant: BadgeProps["variant"] = "default", className?: string) => ({
+  "data-slot": "badge",
+  "data-variant": variant,
+  className: cn(baseStyle, variant && variantStyles[variant], className),
+})
 
 export function Badge({ className, variant, ...rest }: BadgeProps) {
   return <span {...badgeProps(variant, className)} {...rest} />

@@ -4,20 +4,20 @@ import { showFailure } from "./useDialogSave.ts"
 // Settings, account and editor collections use the same latest-request
 // policy. An optimistic edit also invalidates outdated in-flight reads.
 export function useResource<T>(load: () => Promise<T>, enabled = true, settled?: () => void) {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState<Error | null>(null)
+  const [{ data, error, resolved }, publish] = useState<{
+    data: T | null; error: Error | null; resolved?: typeof load
+  }>({ data: null, error: null })
   const revision = useRef(0)
   const invalidate = useCallback(() => { revision.current++ }, [])
   const refresh = useCallback(() => {
     const request = ++revision.current
     return load().then(next => {
       if (request !== revision.current) return
-      setData(next)
-      setError(null)
+      publish({ data: next, error: null, resolved: load })
       settled?.()
     }, (err: Error) => {
       if (request !== revision.current) return
-      setError(err)
+      publish(previous => ({ ...previous, error: err, resolved: load }))
       settled?.()
     })
   }, [load, settled])
@@ -29,9 +29,14 @@ export function useResource<T>(load: () => Promise<T>, enabled = true, settled?:
 
   function replace(next: React.SetStateAction<typeof data>) {
     invalidate()
-    setData(next)
+    publish(previous => {
+      const data = typeof next === "function"
+        ? (next as (old: T | null) => T | null)(previous.data)
+        : next
+      return Object.is(data, previous.data) ? previous : { ...previous, data }
+    })
   }
-  return { data, error, refresh, replace }
+  return { data, error, refresh, replace, pending: enabled && resolved !== load }
 }
 
 export function useCollection<T>(load: () => Promise<T[]>, quiet = false, options?: { enabled?: boolean; settled?: () => void }) {

@@ -1,10 +1,12 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { TooltipProvider } from "@/components/ui/HintBubble"
+import { Badge, Button, Skeleton } from "@/components/ui"
 import { onWindow } from "../../web-shared/viewport"
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
-import { Login } from "@/components/SignInPanel"
-import { Flow, Badge, Button, Skeleton, Stack, TooltipProvider } from "@/components/ui"
+import { AccountView, Login } from "@/components/SignInPanel"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/controlClient"
 import { useResource } from "@/lib/useCollection"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
@@ -12,20 +14,21 @@ import { clearSessionPrivateKey } from "@/lib/ed25519"
 clearSessionPrivateKey()
 export type { Me }
 
-function SystemDisplay() {
-  return (
-    <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
-      fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="2" y="3" width="20" height="14" rx="2" />
-      <path d="M8 21h8M12 17v4" />
-    </svg>
-  )
-}
+const SystemDisplay = () => (
+  <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="2" y="3" width="20" height="14" rx="2" />
+    <path d="M8 21h8M12 17v4" />
+  </svg>
+)
 
 type ThemeChoice = "light" | "dark" | "system"
 const ROLE_LABELS: Record<UserRole, string> = { admin: "Admin", operator: "Operator", viewer: "Viewer" }
-const CYCLE_ORDER: Record<ThemeChoice, ThemeChoice> = { light: "dark", dark: "system", system: "light" }
-const THEME_TOOLTIPS: Record<ThemeChoice, string> = { light: "主题：亮色（点击切换暗色）", dark: "主题：暗色（点击切换跟随系统）", system: "主题：跟随系统（点击切换亮色）" }
+const themes = {
+  light: { next: "dark", icon: Sun, title: "主题：亮色（点击切换暗色）" },
+  dark: { next: "system", icon: Moon, title: "主题：暗色（点击切换跟随系统）" },
+  system: { next: "light", icon: SystemDisplay, title: "主题：跟随系统（点击切换亮色）" },
+} as const
 const SYS_DARK_MQ = matchMedia("(prefers-color-scheme: dark)")
 
 const canonicalPath = (p: string) => (p === "/admin" || p === "/admin/" ? "/admin/nodes" : p.replace(/\/$/, "") || "/admin/nodes")
@@ -51,32 +54,40 @@ function useRouteState() {
   return [cur, push] as const
 }
 
+const storageKey = "theme"
+function initialTheme(): ThemeChoice {
+  try {
+    const value = localStorage.getItem(storageKey)
+    if (value === "light" || value === "dark") return value
+  } catch { /* System preference is also the storage fallback. */ }
+  return "system"
+}
+
+function applyTheme(dark: boolean) {
+  const root = document.documentElement
+  if (root.classList.contains("dark") === dark) return
+  const style = document.createElement("style")
+  style.textContent = "*,*::before,*::after{transition:none!important}"
+  document.head.append(style)
+  root.classList.toggle("dark", dark)
+  void root.offsetWidth
+  style.remove()
+}
+
 function useThemeToggle() {
-  const [choice, setChoice] = useState<ThemeChoice>(() => {
-    try { const v = localStorage.getItem("theme"); return v === "light" || v === "dark" ? v : "system" } catch { return "system" }
-  })
+  const [choice, setChoice] = useState(initialTheme)
   const osDark = useSyncExternalStore(watchDark, () => SYS_DARK_MQ.matches)
   const isDark = choice === "system" ? osDark : choice === "dark"
-
-  useEffect(() => {
-    const s = document.createElement("style")
-    s.textContent = "*,*::before,*::after{transition:none!important}"
-    document.head.append(s)
-    document.documentElement.classList.toggle("dark", isDark)
-    void document.body.offsetWidth
-    s.remove()
-  }, [isDark])
-
-  const step = () => {
-    const next = CYCLE_ORDER[choice]
+  useEffect(() => applyTheme(isDark), [isDark])
+  const { next, title, icon: Icon } = themes[choice]
+  function step() {
     try {
-      if (next === "system") localStorage.removeItem("theme")
-      else localStorage.setItem("theme", next)
+      if (next === "system") localStorage.removeItem(storageKey)
+      else localStorage.setItem(storageKey, next)
     } catch { /* Private browsing may deny local persistence. */ }
     setChoice(next)
   }
-
-  return { choice, isDark, step }
+  return { title, Icon, isDark, step }
 }
 
 function ShellBody({ path, go, me, reloadMe }: { path: string; go: (to: string) => void; me: Me; reloadMe: () => void }) {
@@ -96,14 +107,14 @@ function ShellBody({ path, go, me, reloadMe }: { path: string; go: (to: string) 
 }
 
 const AccountPending = ({ message, retry }: { message?: string; retry: () => void }) => (
-  <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
+  <AccountView muted>
     {message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}
-  </div>
+  </AccountView>
 )
 
 export default function App() {
   const [path, go] = useRouteState()
-  const { choice, isDark, step } = useThemeToggle()
+  const { title, Icon, isDark, step } = useThemeToggle()
   const { data: me, error, refresh: reloadMe } = useResource(loadAccount)
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
@@ -134,7 +145,7 @@ export default function App() {
             <div className="flex-1" />
             <Button variant={path === "/admin/guide" ? "secondary" : "ghost"} size="sm" onClick={() => go("/admin/guide")} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
             <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
-            <Button variant="ghost" size="icon" onClick={step} title={THEME_TOOLTIPS[choice]} aria-label={THEME_TOOLTIPS[choice]}>{choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <SystemDisplay />}</Button>
+            <Button variant="ghost" size="icon" onClick={step} title={title} aria-label={title}><Icon /></Button>
             <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
           </Flow>
         </header>

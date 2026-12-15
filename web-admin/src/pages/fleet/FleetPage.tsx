@@ -1,3 +1,6 @@
+import { Flow, Stack } from "@/components/ui/layout"
+import { DataGrid, TableHead } from "@/components/ui/DataGrid"
+import { Button, Card } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
 import { flushSync } from "react-dom"
 import { onWindow, watchFullDocument } from "../../../../web-shared/viewport"
@@ -9,13 +12,12 @@ import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
-import { Flow, Button, Card, DataGrid, TableHead } from "@/components/ui"
 import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
 import { savedNotice, orderSaved, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
-import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetRows, fleetWindow, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetAccess, fleetRows, createFleetWindow, fleetSymbols, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
@@ -42,12 +44,11 @@ const RegisterDialog = setupPanel(m => m.RegisterDialog)
 const opsPanel = panelGroup(() => import("@/pages/OpsModal"))
 const BatchOpsUpgradeModal = opsPanel(m => m.BatchOpsUpgradeModal)
 const OpsModal = opsPanel(m => m.OpsModal)
-const batchPanel = panelGroup(() => import("@/pages/fleet/BatchActions"))
-const BatchBillingModal = batchPanel(m => m.BatchBillingModal)
-const BatchPingBindModal = batchPanel(m => m.BatchPingBindModal)
 const detailPanel = panelGroup(() => import("@/pages/fleet/FleetDetailDrawer"))
 const FleetDetailDrawer = detailPanel(m => m.FleetDetailDrawer)
 const editorPanel = panelGroup(() => import("@/pages/fleet/FleetDialogs"))
+const BatchBillingModal = editorPanel(m => m.BatchBillingModal)
+const BatchPingBindModal = editorPanel(m => m.BatchPingBindModal)
 const CreateNode = editorPanel(m => m.CreateNode)
 const BatchGroupModal = editorPanel(m => m.BatchGroupModal)
 const GroupDialog = editorPanel(m => m.GroupDialog)
@@ -67,8 +68,8 @@ type Panel =
 type BatchModal = "group" | "billing" | "ping-bind" | "delete" | "ops-upgrade" | null
 
 export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { nodes: Node[]; refresh: () => void; site: string; refusal: string; role?: UserRole }) {
-  const isAdmin = role === "admin"
-  const canOp = isAdmin || role === "operator"
+  const access = useMemo(() => fleetAccess(role, refusal), [role, refusal])
+  const { isAdmin, canOp } = access
   const { settings: cfg, registration: regWin } = useFleetSettings(isAdmin)
   const nowSec = Math.floor(Date.now() / 1000)
   const warnAt = Number(cfg?.notify_traffic) || 80
@@ -130,8 +131,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
   const viewport = large ? innerHeight : 0
+  const [fleetWindow] = useState(createFleetWindow)
   const slots = useMemo(() => large ? fleetWindow(visible, viewport, !pendingFonts) : null,
-    [large, visible, viewport, pendingFonts])
+    [fleetWindow, large, visible, viewport, pendingFonts])
   // The normal view is already in rank order. Only filtered rows or
   // pending selections need a reverse lookup in the complete list.
   const needRanks = visible !== drag.order || rawPicked.size !== 0
@@ -191,45 +193,43 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const ctxRef = useRef(context)
   useLayoutEffect(() => { ctxRef.current = context })
 
-  const [handlers] = useState<FleetRowHandlers>(() => {
-    return {
-      dragHandle: (id) => ({
-        onPointerDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onPointerDown(e),
-        onKeyDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onKeyDown(e),
-      }),
-      changeRank: (id, rank) => {
-        const { ids } = ctxRef.current.drag
-        const next = moveIdToRank(ids, id, rank)
-        if (!next) return
-        const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
-        void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && orderSaved(Math.max(1, Math.min(ids.length, Math.round(rank)))))
-      },
-      triggerAction: (kind, id) => {
-        const node = ctxRef.current.nodes.find(n => n.id === id)
-        if (!node) return
-        if (kind === "delete") setDelTarget(node)
-        else show({ kind, node })
-      },
-      applyMute: (id, hours) => {
-        const mute_until = muteUntil(hours)
-        const label = hours > 0 ? `已开启 ${hours} 小时计划维护静默` : "已取消维护窗口"
-        void ctxRef.current.updateNode(id, { mute_until }, label)
-      },
-      pinCountry: (id, pin) => {
-        const iso = pin.trim().toUpperCase()
-        const label = iso ? `已修改国旗为 ${regionName(iso)} (${iso})` : "已恢复按 IP 自动识别国旗"
-        void ctxRef.current.updateNode(id, { country_pin: iso }, label)
-      },
-      selectRow: (id, on, shift) => {
-        const { visIds, pick } = ctxRef.current
-        const anchor = lastClickRef.current
-        lastClickRef.current = id
-        const start = shift && anchor !== null ? visIds.indexOf(anchor) : -1
-        const end = start >= 0 ? visIds.indexOf(id) : -1
-        pick(end < 0 ? [id] : visIds.slice(Math.min(start, end), Math.max(start, end) + 1), on)
-      },
-    }
-  })
+  const [handlers] = useState<FleetRowHandlers>(() => ({
+    dragHandle: (id) => ({
+      onPointerDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onPointerDown(e),
+      onKeyDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onKeyDown(e),
+    }),
+    changeRank: (id, rank) => {
+      const { ids } = ctxRef.current.drag
+      const next = moveIdToRank(ids, id, rank)
+      if (!next) return
+      const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
+      void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && orderSaved(Math.max(1, Math.min(ids.length, Math.round(rank)))))
+    },
+    triggerAction: (kind, id) => {
+      const node = ctxRef.current.nodes.find(n => n.id === id)
+      if (!node) return
+      if (kind === "delete") setDelTarget(node)
+      else show({ kind, node })
+    },
+    applyMute: (id, hours) => {
+      const mute_until = muteUntil(hours)
+      const label = hours > 0 ? `已开启 ${hours} 小时计划维护静默` : "已取消维护窗口"
+      void ctxRef.current.updateNode(id, { mute_until }, label)
+    },
+    pinCountry: (id, pin) => {
+      const iso = pin.trim().toUpperCase()
+      const label = iso ? `已修改国旗为 ${regionName(iso)} (${iso})` : "已恢复按 IP 自动识别国旗"
+      void ctxRef.current.updateNode(id, { country_pin: iso }, label)
+    },
+    selectRow: (id, on, shift) => {
+      const { visIds, pick } = ctxRef.current
+      const anchor = lastClickRef.current
+      lastClickRef.current = id
+      const start = shift && anchor !== null ? visIds.indexOf(anchor) : -1
+      const end = start >= 0 ? visIds.indexOf(id) : -1
+      pick(end < 0 ? [id] : visIds.slice(Math.min(start, end), Math.max(start, end) + 1), on)
+    },
+  }))
 
   const focusNode = (id: number, joined?: string) => { if (joined) scrollPendingRef.current = { id, group: joined }; refresh() }
 
@@ -267,8 +267,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const totalCount = drag.ids.length
   const appearance = useMemo(() => fleetRows(rowClass), [rowClass])
   const policy = useMemo(() => ({
-    totalCount, thresholds, filtering, refused: Boolean(refusal), role, handlers,
-  }), [totalCount, thresholds, filtering, refusal, role, handlers])
+    totalCount, thresholds, filtering, access, handlers,
+  }), [totalCount, thresholds, filtering, access, handlers])
   const tableRows = useMemo(() => visible.map((node, index) => (
     <FleetRow key={node.id} node={node} rank={rankMap?.get(node.id) ?? index + 1}
       observe={slots && !fullTable ? slots(node.id, index) : null}
@@ -276,17 +276,39 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     />
   )), [visible, rankMap, slots, fullTable, rawPicked, activeId, appearance])
 
-  const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
+  const sortName = () => inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" })
+  const nameColumn = isAdmin && nodes.length > 1 ? (
+    <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={sortName}>
+      名称 <ArrowDownAZ className="size-3.5" />
+    </button>
+  ) : "名称"
+  const headers: [string, React.ReactNode, string?][] = [
+    ["w-[19%]", nameColumn],
+    ["w-[14%]", "IP"],
+    ["w-[8%]", "状态"],
+    ["w-[21%]", "实时负载 / 容器 / GPU"],
+    ["w-[12%]", "流量"],
+    ["w-[11%]", "价格 / 到期"],
+    ["text-right", "操作"],
+  ]
+  if (isAdmin) headers.unshift(["w-[86px] pr-1 whitespace-nowrap", "排序", "拖动或手动输入编号调整默认排序，最上方为 1"])
+  if (canOp) headers.unshift(["w-9 pr-0", (
+    <input key="all" ref={masterCheck} type="checkbox" checked={selection === "all"} disabled={!visible.length}
+      aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle"
+      onChange={event => pick(visIds, event.target.checked)}
+    />
+  )])
 
   return (
-    <div className={`space-y-4 ${chosenIds.length > 0 ? "pb-20" : ""}`}>
+    <Stack className={chosenIds.length ? "pb-20" : undefined}>
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
       <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} stats={stats} />
 
       <Flow wrap className="justify-end">
-        <div className={`mr-auto flex w-full gap-2 sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
+        <Flow align="stretch" className={`mr-auto w-full sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
           <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
-        </div>
+        </Flow>
         {showChips && (
           <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
             {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => { snapshotColumns(); setBadgeKey(badgeKey === k ? "all" : k) }} options={chipList} />}
@@ -302,31 +324,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       </Flow>
 
       <Card variant="table">
-        <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef} columns={
-          <>
-            {canOp && (
-              <TableHead className="w-9 pr-0" style={colW(0)}>
-                <input ref={masterCheck} type="checkbox" checked={selection === "all"} disabled={!visible.length} aria-label="全选当前列表节点" className="size-3.5 rounded accent-primary align-middle" onChange={(e) => {
-                  pick(visIds, e.target.checked)
-                }} />
-              </TableHead>
-            )}
-            {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
-            <TableHead className="w-[19%]" style={colW(offsetCol)}>
-              {isAdmin && nodes.length > 1 ? (
-                <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" }))}>
-                  名称 <ArrowDownAZ className="size-3.5" />
-                </button>
-              ) : "名称"}
-            </TableHead>
-            <TableHead className="w-[14%]" style={colW(offsetCol + 1)}>IP</TableHead>
-            <TableHead className="w-[8%]" style={colW(offsetCol + 2)}>状态</TableHead>
-            <TableHead className="w-[21%]" style={colW(offsetCol + 3)}>实时负载 / 容器 / GPU</TableHead>
-            <TableHead className="w-[12%]" style={colW(offsetCol + 4)}>流量</TableHead>
-            <TableHead className="w-[11%]" style={colW(offsetCol + 5)}>价格 / 到期</TableHead>
-            <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
-          </>
-        }>
+        {fleetSymbols}
+        <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef}
+          columns={headers.map(([className, content, title], index) => (
+            <TableHead key={index} className={className} style={colW(index)} title={title}>{content}</TableHead>
+          ))}>
           <FleetPolicy value={policy}>{tableRows}</FleetPolicy>
         </DataGrid>
         {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
@@ -387,13 +389,13 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         {panel?.kind === "sort" && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />}
         {panel?.kind === "groups" && <GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />}
         {panel?.kind === "register" && <RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />}
-        {panel?.kind === "install" && <InstallDialog node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />}
+        {panel?.kind === "install" && <InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />}
       </Suspense>
       {delTarget && (
         <ConfirmDialog title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" busy={delBusy} onClose={() => setDelTarget(null)} onConfirm={() => void doDeleteOne()}>
           <UninstallSnippet heading="卸载 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} showHint />
         </ConfirmDialog>
       )}
-    </div>
+    </Stack>
   )
 }

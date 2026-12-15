@@ -4,21 +4,19 @@ import { api, ApiError } from "./http.ts"
 import { staticNodeKey } from "./fleetHelpers.ts"
 import type { Node } from "./types.ts"
 
-interface StreamState {
-  nodes: Node[] | null
-  admin: boolean | null
-  error: string | null
-}
+type SnapshotFrame = { nodes: Node[] | null; admin: boolean | null }
+type StreamState = SnapshotFrame & { error: string | null }
+const empty: StreamState = { nodes: null, admin: null, error: null }
+let snapshot = empty
+let status = { ready: false, admin: empty.admin, error: empty.error }
+type Projection = { sig: string; nodes: Node[] }
+let projection: Projection | undefined
 
-let snapshot: StreamState = { nodes: null, admin: null, error: null }
-let status = { ready: false, admin: snapshot.admin, error: snapshot.error }
-let projection: { sig: string; nodes: Node[] } | undefined
-
-// Compute the static key once per immutable frame, and only if a static
-// consumer is mounted. A newly opened editor always sees the latest frame.
-function staticSnapshot(nodes: Node[] | null) {
-  const list = nodes ?? []
-  return projection ??= { sig: list.map(staticNodeKey).join("\n"), nodes: list }
+// Compute once per immutable frame, but retain identity per consumer:
+// a newly mounted editor must read the freshest metrics.
+function staticSnapshot() {
+  const nodes = snapshot.nodes ?? []
+  return projection ??= { sig: nodes.map(staticNodeKey).join("\n"), nodes }
 }
 const subscribers = new Set<() => void>()
 let stream: ReturnType<typeof whileVisible> | undefined
@@ -26,20 +24,19 @@ let stream: ReturnType<typeof whileVisible> | undefined
 function publish(update: Partial<StreamState>) {
   const next: StreamState = { ...snapshot, ...update }
   if (next.nodes === snapshot.nodes && next.admin === snapshot.admin && next.error === snapshot.error) return
-  if (next.nodes !== snapshot.nodes) projection = undefined
   const ready = next.nodes !== null
   if (ready !== status.ready || next.error !== status.error || next.admin !== status.admin) {
     status = { ready, admin: next.admin, error: next.error }
   }
+  if (next.nodes !== snapshot.nodes) projection = undefined
   snapshot = next
   for (const fn of subscribers) fn()
 }
 
-type SnapshotFrame = Pick<StreamState, "admin" | "nodes">
 const publishFrame = ({ nodes, admin }: SnapshotFrame) => publish({ nodes, admin, error: null })
 
 function connect() {
-  let socket: WebSocket | undefined
+  let disconnect: (() => void) | undefined
   let poll: ReturnType<typeof setInterval> | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
@@ -51,16 +48,19 @@ function connect() {
     if (loading) return
     loading = true
     const ticket = revision
-    try {
-      const data = await api<SnapshotFrame>("/nodes")
+    await api<SnapshotFrame>("/nodes").then(data => {
       if (ticket === revision) publishFrame(data)
-    } catch (reason) {
+    }).catch((reason: Error) => {
       if (ticket !== revision) return
-      const error = (reason as Error).message
+      const error = reason.message
       publish(reason instanceof ApiError && reason.status === 401 ? { error, admin: false } : { error })
-    } finally {
-      loading = false
-    }
+    }).finally(() => { loading = false })
+  }
+
+  const startPolling = () => { poll ??= setInterval(pull, 5000) }
+  const stopPolling = () => {
+    clearInterval(poll)
+    poll = undefined
   }
 
   function arm() {
@@ -73,26 +73,24 @@ function connect() {
 
   function fallback() {
     clearTimeout(watchdog)
-    poll ??= setInterval(pull, 5000)
+    startPolling()
     retry = setTimeout(dial, 5000)
   }
 
   function dial() {
+    let current: WebSocket
     try {
-      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`)
+      current = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`)
     } catch {
-      poll ??= setInterval(pull, 5000)
-      return
+      return startPolling()
     }
-    const current = socket
     arm()
     current.onmessage = event => {
       try {
         const frame: SnapshotFrame = JSON.parse(event.data)
         if (!Array.isArray(frame?.nodes)) return
         revision++
-        clearInterval(poll)
-        poll = undefined
+        stopPolling()
         arm()
         publishFrame(frame)
       } catch (error) {
@@ -101,52 +99,50 @@ function connect() {
     }
     current.onerror = () => current.close()
     current.onclose = fallback
+    disconnect = () => {
+      current.onmessage = current.onclose = current.onerror = null
+      current.close()
+    }
   }
 
   void pull()
   dial()
-  return () => {
+  function dispose() {
     revision++
-    if (socket) {
-      socket.onmessage = socket.onclose = socket.onerror = null
-      socket.close()
-    }
-    clearInterval(poll)
+    disconnect?.()
+    stopPolling()
     clearTimeout(retry)
     clearTimeout(watchdog)
   }
+  return dispose
 }
 
 function subscribe(cb: () => void) {
   subscribers.add(cb)
   stream ??= whileVisible(connect)
-  return () => {
+  function unsubscribe() {
     subscribers.delete(cb)
-    if (!subscribers.size) {
-      stream?.dispose()
-      stream = undefined
-    }
+    if (subscribers.size) return
+    stream?.dispose()
+    stream = undefined
+    projection = undefined
   }
+  return unsubscribe
 }
 
 export const refreshNodes = () => stream?.refresh()
 
-export function useNodes() {
-  const snap = useSyncExternalStore(subscribe, () => snapshot)
-  return { ...snap, refresh: refreshNodes }
+function useFrame<T extends object>(read: () => T) {
+  return { ...useSyncExternalStore(subscribe, read), refresh: refreshNodes }
 }
-
-export function useNodesStatus() {
-  const state = useSyncExternalStore(subscribe, () => status)
-  return { ...state, refresh: refreshNodes }
-}
-
-export function useStaticNodes() {
-  const prev = useRef<{ sig: string; nodes: Node[] } | null>(null)
-  const nodes = useSyncExternalStore(subscribe, () => {
-    const next = staticSnapshot(snapshot.nodes)
-    if (prev.current?.sig !== next.sig) prev.current = next
-    return prev.current.nodes
+export const useNodes = () => useFrame(() => snapshot)
+export const useNodesStatus = () => useFrame(() => status)
+export const useStaticNodes = () => {
+  const stable = useRef<Projection | undefined>(undefined)
+  const { nodes } = useSyncExternalStore(subscribe, () => {
+    const current = staticSnapshot()
+    if (stable.current?.sig !== current.sig) stable.current = current
+    return stable.current
   })
   return { nodes, refresh: refreshNodes }
 }

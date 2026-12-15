@@ -1,21 +1,22 @@
+import { FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
+import { Modal } from "@/components/ui/ModalFrame"
+import { SettingsPanel, Badge, Button, Card, Input } from "@/components/ui"
+import { writeSettings } from "@/lib/siteOptions"
 import { savedNotice, showFailure, usePendingAction } from "@/lib/useDialogSave"
-import { useRef, useState } from "react"
+import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
-import { ConfirmDialog, Help } from "@/components/FieldKit"
-import {
-  FlexItem,
-  Flow,
-  Badge,
-  Button,
-  Card,
-  Columns,
-  Input,
-  Modal,
-  Stack,
-} from "@/components/ui"
+import { useFileChoice, ConfirmDialog, Help } from "@/components/FieldKit"
 import { api, configFields, upload } from "@/lib/controlClient"
 import { type ThemeItem, ThemeSettingsDialog } from "@/pages/themes/ThemeSettingsDialog"
+
+const installNotes = [
+  <>填主题的 GitHub 仓库地址，例如 <span className="whitespace-nowrap">https://github.com/GSDPGIT/rustprobe</span> 或第三方主题仓库。</>,
+  "仓库首页、Releases 页的地址都可以，总是安装最新的 release。",
+  "也可以上传 release 里的 theme.tar.gz，不要选 Source code。",
+  "两种方式都是同名主题整体替换。",
+  <>主题的 url 指向 GitHub 仓库时，卡片上的 <RefreshCw className="inline size-3" /> 检查更新，版本没变就不下载。</>,
+]
 
 const listThemes = async () => (await api<{ themes: ThemeItem[] }>("/themes")).themes
 
@@ -26,11 +27,11 @@ export function Themes() {
   const [zoomed, setZoomed] = useState<ThemeItem | null>(null)
   const [editing, setEditing] = useState<{ theme: ThemeItem; saved: Record<string, unknown> } | null>(null)
   const [repoUrl, setRepoUrl] = useState("")
-  const archiveInput = useRef<HTMLInputElement>(null)
+  const archive = useFileChoice(".gz,.tgz,application/gzip")
 
   const pickTheme = async (short: string) => {
     try {
-      await api("/settings", { method: "PUT", body: JSON.stringify({ theme: short }) })
+      await writeSettings({ theme: short })
       setItems((cur) => cur?.map((it) => ({ ...it, selected: it.short === short })) ?? cur)
       savedNotice("主题已切换")
     } catch (e) { showFailure(e) }
@@ -64,30 +65,23 @@ export function Themes() {
 
   return (
     <Stack>
-      <Card variant="panel">
-        <div>
-          <Flow gap={1.5}>
-            <h3 className="text-sm font-medium">安装主题</h3>
-            <Help width="max-w-64 min-[480px]:max-w-112">
-              <p>填主题的 GitHub 仓库地址，例如 <span className="whitespace-nowrap">https://github.com/GSDPGIT/rustprobe</span> 或第三方主题仓库。</p>
-              <p>仓库首页、Releases 页的地址都可以，总是安装最新的 release。</p>
-              <p>也可以上传 release 里的 theme.tar.gz，不要选 Source code。</p>
-              <p>两种方式都是同名主题整体替换。</p>
-              <p>主题的 url 指向 GitHub 仓库时，卡片上的 <RefreshCw className="inline size-3" /> 检查更新，版本没变就不下载。</p>
-            </Help>
-            <Button size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7" asChild>
-              <a href="https://rustprobe.com/themes" target="_blank" rel="noreferrer"><Palette /> 浏览主题</a>
-            </Button>
-          </Flow>
-          <p className="mt-1 text-xs text-muted-foreground">主题代码在访客浏览器中执行，请只安装可信来源。</p>
-        </div>
+      <SettingsPanel title="安装主题"
+        tight
+        adornment={<>
+          <Help width="max-w-64 min-[480px]:max-w-112">{installNotes.map((line, i) => <p key={i}>{line}</p>)}</Help>
+          <Button size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7" asChild>
+            <a href="https://rustprobe.com/themes" target="_blank" rel="noreferrer"><Palette /> 浏览主题</a>
+          </Button>
+        </>}
+        description="主题代码在访客浏览器中执行，请只安装可信来源。"
+      >
         <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); installFrom("github", () => api("/theme-install", { method: "POST", body: JSON.stringify({ url: repoUrl.trim() }) })) }}>
           <Input value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} disabled={Boolean(job)} inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false} placeholder="主题 GitHub 仓库地址" aria-label="主题 GitHub 仓库地址" className="h-8 flex-1 basis-60" />
           <Button size="sm" type="submit" disabled={Boolean(job) || !repoUrl.trim()}><Download /> {job === "github" ? "安装中…" : "从 GitHub 安装"}</Button>
-          <Button size="sm" type="button" variant="outline" disabled={Boolean(job)} onClick={() => archiveInput.current?.click()}><Upload /> {job === "upload" ? "安装中…" : "上传主题包"}</Button>
-          <input ref={archiveInput} type="file" accept=".gz,.tgz,application/gzip" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) installFrom("upload", () => upload<{ theme: ThemeItem }>("/themes", f)) }} />
+          <Button size="sm" type="button" variant="outline" disabled={Boolean(job)} onClick={archive.open}><Upload /> {job === "upload" ? "安装中…" : "上传主题包"}</Button>
+          {archive.input(f => installFrom("upload", () => upload<{ theme: ThemeItem }>("/themes", f)))}
         </form>
-      </Card>
+      </SettingsPanel>
 
       <Columns gap={3} className="items-start">
         {items.map((it) => {

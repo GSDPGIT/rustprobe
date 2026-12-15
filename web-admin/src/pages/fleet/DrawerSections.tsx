@@ -1,7 +1,8 @@
+import { SettingsSection, FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/FieldKit"
-import { SettingsSection, FlexItem, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar } from "./fleetUi"
@@ -10,7 +11,7 @@ const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "�
 const DIAG_ZH: Record<string, string> = { ip_blocked: "出口阻断 / 疑似被墙", port_blocked: "服务端口阻断", true_down: "全网不可达 (宕机)" }
 const SMART_TONES: Record<string, { tone: PillTone; label: string }> = { crit: { tone: "crit", label: "危险" }, warn: { tone: "warn", label: "预警" }, ok: { tone: "ok", label: "健康" } }
 
-export function UptimeStrip({ sla, bars }: { sla?: number | null; bars?: number[] | null }) {
+export function UptimeStrip({ node: { sla_30d: sla, uptime_bars: bars } }: { node: Node }) {
   if (sla == null && !bars?.length) return null
   return (
     <Flow split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
@@ -137,17 +138,15 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
   )
 }
 
-function GpuMeter({ label, percent }: { label: string; percent: number }) {
-  return (
-    <Stack space={1}>
-      <Flow split align="stretch" gap={0} className="tnum text-[11px]">
-        <span className="text-muted-foreground">{label}</span>
-        <span className={`font-medium ${levelTextClass(percent, 85, 95)}`}>{percent.toFixed(1)}%</span>
-      </Flow>
-      <UsageBar percent={percent} warn={85} crit={95} />
-    </Stack>
-  )
-}
+const GpuMeter = ({ label, percent }: { label: string; percent: number }) => (
+  <Stack space={1}>
+    <Flow split align="stretch" gap={0} className="tnum text-[11px]">
+      <span className="text-muted-foreground">{label}</span>
+      <span className={`font-medium ${levelTextClass(percent, 85, 95)}`}>{percent.toFixed(1)}%</span>
+    </Flow>
+    <UsageBar percent={percent} warn={85} crit={95} />
+  </Stack>
+)
 
 export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
   if (!gpus?.length) return null

@@ -8,19 +8,13 @@ const SEP_BASE = [
   "data-[orientation=vertical]:h-full data-[orientation=vertical]:w-px",
 ]
 
-export function Separator({
-  className,
-  orientation = "horizontal",
-  decorative = true,
-  ...rest
-}: ComponentProps<typeof RadixSeparator.Root>) {
-  return (
-    <RadixSeparator.Root
-      data-slot="separator"
-      decorative={decorative}
-      orientation={orientation}
-      className={cn(SEP_BASE, className)}
-      {...rest}
-    />
-  )
-}
+type RuleProps = ComponentProps<typeof RadixSeparator.Root>
+export const Separator = ({ className, orientation = "horizontal", decorative = true, ...props }: RuleProps) => (
+  <RadixSeparator.Root
+    data-slot="separator"
+    orientation={orientation}
+    decorative={decorative}
+    {...props}
+    className={cn(SEP_BASE, className)}
+  />
+)

@@ -16,14 +16,8 @@ const THUMB_CLS = [
   "dark:data-[state=checked]:bg-primary-foreground dark:data-[state=unchecked]:bg-foreground",
 ]
 
-export function Switch({
-  className,
-  size = "default",
-  ...rest
-}: ComponentProps<typeof RadixSwitch.Root> & { size?: "sm" | "default" }) {
-  return (
-    <RadixSwitch.Root data-slot="switch" data-size={size} className={cn(TRACK_CLS, className)} {...rest}>
-      <RadixSwitch.Thumb data-slot="switch-thumb" className={cn(THUMB_CLS)} />
-    </RadixSwitch.Root>
-  )
-}
+export const Switch = ({ size = "default", className, ...rest }: ComponentProps<typeof RadixSwitch.Root> & { size?: "sm" | "default" }) => (
+  <RadixSwitch.Root data-slot="switch" data-size={size} className={cn(TRACK_CLS, className)} {...rest}>
+    <RadixSwitch.Thumb data-slot="switch-thumb" className={cn(THUMB_CLS)} />
+  </RadixSwitch.Root>
+)

@@ -94,6 +94,9 @@ const DERIVED_KEYS = [
   "backup_last_status", "backup_last_filename", "backup_last_sha256", "backup_last_target",
 ] as const
 
+export const writeSettings = (patch: Record<string, string>) =>
+  api("/settings", { method: "PUT", body: JSON.stringify(patch) })
+
 export function useSettings(quiet = false, enabled = true) {
   const { data, replace: setData, refresh: reload, error } = useResource(loadSettings, enabled)
   useEffect(() => { if (error && !quiet) showFailure(error) }, [error, quiet])
@@ -103,7 +106,7 @@ export function useSettings(quiet = false, enabled = true) {
   const save = async (patch: Record<string, string>, notice = "已保存") => {
     let persisted = false
     try {
-      await api("/settings", { method: "PUT", body: JSON.stringify(patch) })
+      await writeSettings(patch)
       persisted = true
       toast.success(notice)
       const latest = await loadSettings()
@@ -133,7 +136,11 @@ export function useSettings(quiet = false, enabled = true) {
       placeholder: stored ? "••••••••" : placeholder,
     }
   }
-  return { s: data, reload, set, save, get, text, secret }
+  const toggle = (key: string, defaultOn: boolean) => ({
+    checked: defaultOn ? data?.[key] !== "off" : data?.[key] === "on",
+    onChange: (on: boolean) => set(key, on ? "on" : "off"),
+  })
+  return { s: data, reload, set, save, get, text, secret, toggle }
 }
 
 // The fleet header and registration countdown share a single initial

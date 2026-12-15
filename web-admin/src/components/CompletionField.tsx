@@ -1,7 +1,26 @@
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/AnchorPanel"
+import { Input } from "@/components/ui"
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { Check, ChevronDown } from "lucide-react"
-import { Input, Popover, PopoverAnchor, PopoverContent } from "@/components/ui"
 import { zoneNames, zoneOffset } from "@/lib/displayUnits"
+
+type ListProps = React.PropsWithChildren<{ id?: string; label: string; compact?: boolean }>
+export const PickList = ({ id, label, compact, children }: ListProps) => (
+  <div role="listbox" id={id} aria-label={label} className={`${compact ? "max-h-56" : "max-h-60"} overflow-y-auto [scrollbar-gutter:stable]`}>
+    {children}
+  </div>
+)
+
+type EntryProps = React.ComponentProps<"div"> & { selected: boolean; small?: boolean }
+export const PickEntry = ({ selected, small, children, ...props }: EntryProps) => (
+  <div role="option" aria-selected={selected} {...props}>
+    {children}
+    {selected && <Check className={small ? "absolute right-2 size-3.5" : "absolute right-2 size-4"} />}
+  </div>
+)
+export const itemDivider = <div className="my-1 h-px bg-border" />
+
+const preventFocus = (event: { preventDefault: () => void }) => event.preventDefault()
 
 // Input and disclosure share an anchor: moving between them must not dismiss
 // the list or transfer focus to a menu item.
@@ -30,9 +49,9 @@ export function PickerField({ shown, label, open, close, collapse = close, compa
         </div>
       </PopoverAnchor>
       <PopoverContent align={compact ? "end" : "start"} className={compact ? "w-56 p-1" : "w-(--radix-popover-trigger-width) p-1"}
-        onOpenAutoFocus={e => e.preventDefault()} onCloseAutoFocus={e => e.preventDefault()}
+        onOpenAutoFocus={preventFocus} onCloseAutoFocus={preventFocus}
         onInteractOutside={e => field.current?.parentElement?.contains(e.target as Element) && e.preventDefault()}
-        onMouseDown={e => e.preventDefault()}
+        onMouseDown={preventFocus}
       >
         {children}
       </PopoverContent>
@@ -95,19 +114,18 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
       }}
       onClick={openList} onKeyDown={onKey}
     >
-      <div role="listbox" id={menuId} aria-label={p.label} className="max-h-60 overflow-y-auto [scrollbar-gutter:stable]">
+      <PickList id={menuId} label={p.label}>
         {rows.map((opt, idx) => (
           <div key={opt.value || "\0"}>
-            {opt.value === "" && <div className="my-1 h-px bg-border" />}
-            <div id={`${menuId}-${idx}`} role="option" aria-selected={opt.value === clean} onMouseEnter={() => setActive(idx)} onClick={() => select(opt.value)} className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${idx === active ? "bg-accent text-accent-foreground" : ""}`}>
+            {opt.value === "" && itemDivider}
+            <PickEntry id={`${menuId}-${idx}`} selected={opt.value === clean} onMouseEnter={() => setActive(idx)} onClick={() => select(opt.value)} className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${idx === active ? "bg-accent text-accent-foreground" : ""}`}>
               <span className={`truncate ${opt.value ? "" : "text-muted-foreground"}`}>{opt.value || p.empty}</span>
               {opt.note && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{opt.note}</span>}
-              {opt.value === clean && <Check className="absolute right-2 size-4" />}
-            </div>
+            </PickEntry>
           </div>
         ))}
         {novel && p.fresh && <p className="px-2 py-1.5 text-xs text-muted-foreground">{p.fresh(clean)}</p>}
-      </div>
+      </PickList>
     </PickerField>
   )
 }

@@ -1,15 +1,9 @@
+import { Flow, Columns, Stack, SettingsList, Tracks } from "@/components/ui/layout"
+import { Badge, Button } from "@/components/ui"
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { LiteralField, CatalogField, AdvancedFold, Field, Segments, TextField } from "@/components/FieldKit"
-import {
-  Flow,
-  Badge,
-  Button,
-  Columns,
-  Stack,
-  SettingsList, Tracks,
-} from "@/components/ui"
+import { SegmentField, LiteralField, CatalogField, AdvancedFold, TextField } from "@/components/FieldKit"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
@@ -116,7 +110,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
           <Stack space={3} className="rounded-lg border bg-background p-3 text-xs">
             <Columns gap={3}>
               <CatalogField label="服务商" value={draft.provider} catalog={DDNS_META} onPick={key => patch("provider", key)} />
-              <Field label="地址协议"><Segments label="DDNS 地址栈" value={draft.ip_mode} onPick={(m) => patch("ip_mode", m)} options={IP_MODES} /></Field>
+              <SegmentField label="地址协议" groupLabel="DDNS 地址栈" value={draft.ip_mode} onPick={(m) => patch("ip_mode", m)} options={IP_MODES} />
               <LiteralField
                 label="完整解析域名 (record_name)"
                 styleKey="code"

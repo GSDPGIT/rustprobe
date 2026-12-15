@@ -1,21 +1,15 @@
-import { savedNotice, showFailure } from "@/lib/useDialogSave"
-import { type ReactNode, useEffect, useState } from "react"
-import { Copy } from "lucide-react"
-import { ConfirmDialog, copy, Field, OptionRow, TextField } from "@/components/FieldKit"
+import { Columns, Stack, SettingsSection } from "@/components/ui/layout"
+import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { Button, Input } from "@/components/ui"
+import { useResource } from "@/lib/useCollection"
+import { useTextField, useDialogSave, savedNotice } from "@/lib/useDialogSave"
+import { type ReactNode, useCallback, useState } from "react"
+import { ConfirmDialog, OptionRow, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
-import {
-  Button,
-  Columns,
-  DialogFooter,
-  Input,
-  Modal,
-  Stack,
-    SettingsSection,
-} from "@/components/ui"
 import { api, compileIfaces, currentIface, type IfaceChoice, ifaceChoice, type Node } from "@/lib/controlClient"
 import { type CommandPlatform, installCommand, registerCommand } from "@/lib/agentCommands"
 import { type Registration, useSettings } from "@/lib/siteOptions"
-import { CommandPanel } from "@/pages/shared/PagePrimitives"
+import { CopyCommand, CommandPanel } from "@/pages/shared/PagePrimitives"
 
 const OS_MODES: { key: CommandPlatform; label: string }[] = [{ key: "unix", label: "Linux / macOS / BSD" }, { key: "windows", label: "Windows (PowerShell)" }]
 const OS_NOTES: Record<CommandPlatform, string> = { unix: "以 root 执行，需 OpenSSL 3。FreeBSD 需手动提供自建 Agent。", windows: "在管理员 PowerShell 中执行，需 OpenSSL 3。" }
@@ -35,8 +29,7 @@ function useDeployFlags(baseInterval?: number | null, baseIface?: string) {
   const [ifVal, setIfVal] = useState<IfaceChoice>(() => ifaceChoice(baseIface ?? ""))
   const { error: ifErr, spec: ifCompiled } = ifOn ? compileIfaces(ifVal) : { spec: null }
 
-  const { s } = useSettings(true)
-  const defaultKey = String(s?.ops_pubkey ?? "").trim()
+  const defaultKey = useSettings(true).get("ops_pubkey").trim()
   const [pkOnRaw, setPkOnRaw] = useState<boolean | null>(null)
   const [pkTextRaw, setPkTextRaw] = useState<string | null>(null)
   const pkOn = pkOnRaw ?? defaultKey !== ""
@@ -70,7 +63,10 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
           <Stack space={2.5}>
             <Columns gap={3}>
               {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
-                <Field key={k} label={lbl}><Input value={iface.value[k]} onChange={(e) => iface.setValue({ ...iface.value, [k]: e.target.value })} placeholder={ph} spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs" /></Field>
+                <TextField key={k} label={lbl} value={iface.value[k]} placeholder={ph}
+                  onValue={value => iface.setValue({ ...iface.value, [k]: value })}
+                  spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs"
+                />
               ))}
             </Columns>
             <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
@@ -89,31 +85,34 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
   )
 }
 
-function DeploymentDialog({ title, description, nestedDialog, cmd, onClose, children }: {
+const DeploymentDialog = ({ cmd, onClose, children, ...header }: {
   title: ReactNode; description?: ReactNode; nestedDialog?: ReactNode
   cmd: string; onClose: () => void; children: ReactNode
-}) {
-  return (
-    <Modal
-      onClose={onClose} nestedDialog={nestedDialog} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
-      title={title}
-      description={description}
-      descriptionClass="tnum"
-    >
-      <Stack space={5}>{children}</Stack>
-      <DialogFooter>
-        <Button variant="ghost" onClick={onClose}>关闭</Button>
-        <Button onClick={() => copy(cmd)} disabled={!cmd}><Copy className="size-4" /> 复制</Button>
-      </DialogFooter>
-    </Modal>
-  )
-}
+}) => (
+  <Modal
+    onClose={onClose} {...header} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+    descriptionClass="tnum"
+  >
+    <Stack space={5}>{children}</Stack>
+    <DialogFooter>
+      <Button variant="ghost" onClick={onClose}>关闭</Button>
+      <CopyCommand command={cmd} />
+    </DialogFooter>
+  </Modal>
+)
+
+type Platform = { plat: CommandPlatform; setPlat: (value: CommandPlatform) => void }
+const InstallCommand = ({ plat, setPlat, command, placeholder }: Platform & { command: string; placeholder: string }) => (
+  <CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES}
+    hint={OS_NOTES[plat]} command={command} placeholder={placeholder} commandClass="max-h-40 min-h-24" />
+)
 
 export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Registration; onClose: () => void }) {
   const [plat, setPlat] = useState<CommandPlatform>("unix")
-  const [nodeName, setNodeName] = useState("")
+  const { input: nodeName } = useTextField("自定义节点名（可选）", "", 64)
   const opts = useDeployFlags()
-  const cmd = reg.left > 0 && opts.iface.valid && opts.pubkey.valid ? registerCommand(site, reg.key, opts.interval.flag, opts.iface.flag, plat, opts.pubkey.flag, nodeName) : ""
+  const open = reg.left > 0
+  const cmd = open && opts.iface.valid && opts.pubkey.valid ? registerCommand(site, reg.key, opts.interval.flag, opts.iface.flag, plat, opts.pubkey.flag, nodeName.value) : ""
   const placeholder = !opts.iface.valid ? "网卡名有误，改正后显示命令" : "管理员公钥有误，改正后显示命令"
   const remainText = `${Math.floor(reg.left / 60)}:${String(reg.left % 60).padStart(2, "0")}`
 
@@ -122,18 +121,15 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
       <p className="text-sm text-muted-foreground">开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。</p>
       <DeployOptionList opts={opts} batch extra={
         <TextField
-          label="自定义节点名（可选）"
           hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数"
-          maxLength={64}
-          value={nodeName}
-          onValue={setNodeName}
+          {...nodeName}
           placeholder="例如：HK-CMI-01（留空按默认编号）"
           className="bg-background"
         />
       } />
-      {reg.left > 0 ? (
+      {open ? (
         <SettingsSection space={2.5} divided>
-          <CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={placeholder} commandClass="max-h-40 min-h-24" />
+          <InstallCommand {...{ plat, setPlat }} command={cmd} placeholder={placeholder} />
           <p className="text-xs leading-relaxed text-muted-foreground">
             如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
             <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
@@ -149,31 +145,24 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
 
 export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; site: string; onClose: () => void; onRotated: () => void }) {
   const [plat, setPlat] = useState<CommandPlatform>(() => (/windows/i.test(node.os) ? "windows" : "unix"))
-  const [tok, setTok] = useState("")
-  const [err, setErr] = useState("")
-  const [busy, setBusy] = useState(false)
+  const [busy, commit] = useDialogSave()
   const [askRot, setAskRot] = useState(false)
   const opts = useDeployFlags(node.interval, currentIface(node))
-
-  useEffect(() => {
-    let alive = true
-    api<{ token: string }>(`/nodes/${node.id}/token`).then((r) => alive && setTok((v) => v || r.token)).catch((e: Error) => alive && setErr(e.message))
-    return () => { alive = false }
-  }, [node.id])
+  const path = `/nodes/${node.id}/token`
+  const fetchToken = useCallback(() => api<{ token: string }>(path), [path])
+  const { data, error, refresh, replace } = useResource(fetchToken)
+  const tok = data?.token ?? ""
+  const err = error?.message
 
   const cmd = tok && opts.iface.valid && opts.pubkey.valid ? installCommand(site, tok, opts.interval.flag, opts.iface.flag, plat, opts.pubkey.flag) : ""
   const fallback = !tok ? (err ? `读取凭证失败：${err}` : "正在读取凭证…") : !opts.iface.valid ? "网卡名有误，改正后显示命令" : "运维公钥格式有误，改正后显示命令"
 
-  const rotate = async () => {
-    setBusy(true)
-    try {
-      const r = await api<{ token: string }>(`/nodes/${node.id}/token`, { method: "POST" })
-      setTok(r.token); setErr(""); setAskRot(false); savedNotice("凭证已换发，需用新命令重装"); onRotated()
-    } catch (e) {
-      showFailure(e)
-      api<{ token: string }>(`/nodes/${node.id}/token`).then((r) => setTok(r.token)).catch(() => {})
-    } finally { setBusy(false) }
-  }
+  const rotate = () => commit(async () => {
+    const next = await api<{ token: string }>(path, { method: "POST" })
+    replace(next)
+    setAskRot(false)
+    savedNotice("凭证已换发，需用新命令重装", onRotated)
+  }, { onError: () => void refresh() })
 
   return (
     <DeploymentDialog title={nameText(node.name)} cmd={cmd} onClose={onClose}
@@ -181,7 +170,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
       nestedDialog={askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />}
     >
       <DeployOptionList opts={opts} />
-      <section className="border-t pt-5"><CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={fallback} commandClass="max-h-40 min-h-24" /></section>
+      <section className="border-t pt-5"><InstallCommand {...{ plat, setPlat }} command={cmd} placeholder={fallback} /></section>
       <OptionRow title="换发凭证" hint="旧凭证立即作废，agent 掉线，需用新命令重装"><Button variant="outline" size="sm" disabled={busy} onClick={() => setAskRot(true)}>换发</Button></OptionRow>
     </DeploymentDialog>
   )

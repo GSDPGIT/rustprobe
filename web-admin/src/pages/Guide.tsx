@@ -1,22 +1,11 @@
+import { SearchBox } from "@/components/ScopePickers"
+import { FlexItem, Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
+import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
+import { Badge, Button, Card } from "@/components/ui"
 import { onWindow } from "../../../web-shared/viewport"
-import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, Search, X } from "lucide-react"
+import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
-import { toast } from "sonner"
-import {
-  FlexItem,
-  Flow,
-  Badge,
-  Button,
-  Card,
-  Columns,
-  Input,
-  Stack,
-  DataGrid,
-  TableCell,
-  TableHead,
-  TableRow,
-  Tracks,
-} from "@/components/ui"
+import { copy } from "@/components/FieldKit"
 import type { UserRole } from "@/lib/controlClient"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
 
@@ -35,15 +24,15 @@ const hashSectionId = () => {
 function CodeBlock({ title, lang, code, site }: { title?: string; lang?: string; code: string; site: string }) {
   const [copied, setCopied] = useState(false)
   const rendered = useMemo(() => renderGuideCode(code, site), [code, site])
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(rendered); setCopied(true); toast.success("已复制到剪贴板"); setTimeout(() => setCopied(false), 1800) }
-    catch { toast.error("复制失败，请手动选中复制") }
-  }
+  const copyCode = () => copy(rendered, "已复制到剪贴板", () => {
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1800)
+  }, "复制失败，请手动选中复制")
   return (
     <div className="overflow-hidden rounded-lg border bg-muted/40">
       <Flow split className="border-b bg-muted/60 px-3 py-1.5 text-xs">
         <span className="font-medium text-foreground/85">{title || lang || "命令"}</span>
-        <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copy}>
+        <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copyCode}>
           {copied ? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3.5" />}{copied ? "已复制" : "复制"}
         </Button>
       </Flow>
@@ -68,6 +57,9 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
   useEffect(() => onWindow("hashchange", () => setActiveId(hashSectionId())), [])
 
   const filtered = useMemo(() => filterGuideSections(query), [query])
+  const groups = useMemo(() => GUIDE_GROUPS
+    .map(group => ({ group, items: filtered.filter(section => section.group === group) }))
+    .filter(({ items }) => items.length), [filtered])
   const section = useMemo(() => filtered.find((s) => s.id === activeId) ?? filtered[0] ?? GUIDE_SECTIONS[0], [filtered, activeId])
   const idxAll = GUIDE_SECTIONS.findIndex((s) => s.id === section.id)
   const prevSec = idxAll > 0 ? GUIDE_SECTIONS[idxAll - 1] : null
@@ -134,11 +126,9 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
 
       <Flow column align="stretch" gap={5} className="lg:flex-row lg:items-start">
         <aside className="space-y-3 lg:sticky lg:top-20 lg:w-64 lg:shrink-0">
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜功能：回程、解锁、卡片…" className="h-9 pr-8 pl-8 text-sm" aria-label="搜索使用指南" />
-            {query && <button type="button" onClick={() => setQuery("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索"><X className="size-3.5" /></button>}
-          </div>
+          <SearchBox value={query} onChange={setQuery} placeholder="搜功能：回程、解锁、卡片…"
+            label="搜索使用指南" clear={<X className="size-3.5" />}
+          />
           <Flow wrap align="stretch" gap={1.5}>
             {HOT_TERMS.map((kw) => (
               <button key={kw} type="button" onClick={() => setQuery(query === kw ? "" : kw)}
@@ -149,26 +139,22 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
             <Stack className="px-2.5">
               {!filtered.length ? (
                 <Stack space={2} className="px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></Stack>
-              ) : GUIDE_GROUPS.map((group) => {
-                const items = filtered.filter((s) => s.group === group)
-                if (!items.length) return null
-                return (
-                  <Stack key={group} space={1}>
-                    <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
-                    <Stack space={0.5}>
-                      {items.map((sec) => {
-                        const cur = sec.id === section.id
-                        return (
-                          <button key={sec.id} type="button" onClick={() => openSec(sec.id)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-md border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors ${cur ? "border-primary bg-primary/8 font-medium text-foreground" : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-                            <span className="truncate">{sec.shortTitle}</span>{cur && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
-                          </button>
-                        )
-                      })}
-                    </Stack>
+              ) : groups.map(({ group, items }) => (
+                <Stack key={group} space={1}>
+                  <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
+                  <Stack space={0.5}>
+                    {items.map((sec) => {
+                      const cur = sec.id === section.id
+                      return (
+                        <button key={sec.id} type="button" onClick={() => openSec(sec.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors ${cur ? "border-primary bg-primary/8 font-medium text-foreground" : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
+                          <span className="truncate">{sec.shortTitle}</span>{cur && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
+                        </button>
+                      )
+                    })}
                   </Stack>
-                )
-              })}
+                </Stack>
+              ))}
             </Stack>
           </Card>
         </aside>

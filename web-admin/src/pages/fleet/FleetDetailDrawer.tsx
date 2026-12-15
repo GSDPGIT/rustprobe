@@ -1,11 +1,14 @@
-import { memo, useEffect, useState } from "react"
+import { SettingsSection, Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button } from "@/components/ui"
+import { useResource } from "@/lib/useCollection"
+import { DialogFrame } from "@/components/ui/ModalFrame"
+import { memo, useCallback, useState } from "react"
 import { Activity, Cpu, Lock, MemoryStick, Network, RefreshCw, ShieldAlert, Sparkles, Terminal, Thermometer, XIcon } from "lucide-react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 import { Segments } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText } from "@/components/ScopePickers"
 import { TrendChart } from "@/components/TrendChart"
-import { SettingsSection, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/controlClient"
 import { savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { bytes, rate, uptime } from "@/lib/displayUnits"
@@ -33,15 +36,26 @@ function assemblePingPlot(tracks: PingSeries[]) {
     return { name: s.name, byT }
   })
   const ts = [...tsSet].sort((a, b) => a - b)
-  if (!ts.length) return null
-  return { ts, series: parsed.map((r, i) => ({ label: r.name, color: LINE_PALETTE[i % LINE_PALETTE.length], values: ts.map((t) => r.byT.get(t) ?? null) })) }
+  return ts.length ? { ts, series: parsed.map((r, i) => ({ label: r.name, color: LINE_PALETTE[i % LINE_PALETTE.length], values: ts.map((t) => r.byT.get(t) ?? null) })) } : null
 }
+
+const MetricTile = ({ icon: Icon, label, compact, reading, children }: React.PropsWithChildren<{
+  icon: typeof Cpu; label: string; compact?: boolean; reading: React.ReactNode
+}>) => (
+  <Stack space={compact ? 1.5 : 2} className="rounded-xl border bg-muted/20 p-3.5">
+    <Flow split gap={0} className="text-xs">
+      <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Icon className="size-3.5" /> {label}</span>
+      {reading}
+    </Flow>
+    {children}
+  </Stack>
+)
 
 export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes: Node[]; site: string; onOpenOps?: (node: Node) => void; onRefresh?: () => void; onClose: () => void }) {
   const node = p.nodes.find((n) => n.id === p.nodeId) ?? p.initialNode
-  const m = node.metrics
+  const { metrics: m, mute_until: until = 0 } = node
   const nowSec = Math.floor(Date.now() / 1000)
-  const muteLeft = (node.mute_until ?? 0) > nowSec ? (node.mute_until ?? 0) - nowSec : 0
+  const muteLeft = Math.max(0, (until ?? 0) - nowSec)
 
   const [probing, probe] = useDialogSave()
   const memCap = m?.mem_total || node.mem_total || 0
@@ -58,98 +72,85 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
   const hostLine = [node.os, node.kernel, node.arch, node.virt, node.agent_version && `Agent v${node.agent_version}`, m?.uptime ? `运行 ${uptime(m.uptime)}` : null].filter(Boolean).join(" · ") || "尚未收到系统规格上报"
 
   return (
-    <DialogPrimitive.Root open onOpenChange={(o) => !o && p.onClose()}>
-      <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
-        <DialogPrimitive.Content onOpenAutoFocus={(e) => e.preventDefault()} className="fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-2xl flex-col border-l bg-background shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right">
-          <Flow split align="start" gap={4} className="border-b px-6 py-4">
-            <Stack space={1.5} className="min-w-0">
-              <Flow wrap>
-                <DialogPrimitive.Title className="text-base font-semibold">{nameText(node.name)}</DialogPrimitive.Title>
-                {node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}
-                <Badge variant={node.online ? "default" : "secondary"} className="font-normal">{node.online ? "在线" : "离线"}</Badge>
-                {muteLeft > 0 && <StatusPill tone="info" className="tnum text-xs">维护中 · 剩 {uptime(muteLeft)}</StatusPill>}
-                {!node.public && <Badge variant="outline" className="font-normal">私有节点</Badge>}
-                {node.group && <Badge variant="secondary" className="font-normal">{node.group}</Badge>}
-              </Flow>
-              <DialogPrimitive.Description className="tnum text-xs text-muted-foreground">{hostLine}</DialogPrimitive.Description>
-            </Stack>
-            <Flow fixed gap={1}>
-              {p.onOpenOps && <Button size="xs" variant="outline" disabled={probing} onClick={doReprobe} title="立即重测该节点的原生 IP 归属与流媒体/AI 解锁状态"><Sparkles className={`size-3.5 ${probing ? "animate-pulse" : ""}`} />{probing ? "重测中…" : "重测 IP/解锁"}</Button>}
-              {p.onOpenOps && node.online && <Button size="xs" variant="outline" onClick={() => p.onOpenOps!(node)} title="打开零信任安全轻运维"><Terminal className="size-3.5" /> 轻运维</Button>}
-              <DialogPrimitive.Close aria-label="关闭监控抽屉" className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><XIcon className="size-4" /></DialogPrimitive.Close>
-            </Flow>
+    <DialogFrame drawer preventAutoFocus onClose={p.onClose} className="fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-2xl flex-col border-l bg-background shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right">
+      <Flow split align="start" gap={4} className="border-b px-6 py-4">
+        <Stack space={1.5} className="min-w-0">
+          <Flow wrap>
+            <DialogPrimitive.Title className="text-base font-semibold">{nameText(node.name)}</DialogPrimitive.Title>
+            {node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}
+            <Badge variant={node.online ? "default" : "secondary"} className="font-normal">{node.online ? "在线" : "离线"}</Badge>
+            {muteLeft > 0 && <StatusPill tone="info" className="tnum text-xs">维护中 · 剩 {uptime(muteLeft)}</StatusPill>}
+            {!node.public && <Badge variant="outline" className="font-normal">私有节点</Badge>}
+            {node.group && <Badge variant="secondary" className="font-normal">{node.group}</Badge>}
           </Flow>
+          <DialogPrimitive.Description className="tnum text-xs text-muted-foreground">{hostLine}</DialogPrimitive.Description>
+        </Stack>
+        <Flow fixed gap={1}>
+          {p.onOpenOps && <Button size="xs" variant="outline" disabled={probing} onClick={doReprobe} title="立即重测该节点的原生 IP 归属与流媒体/AI 解锁状态"><Sparkles className={`size-3.5 ${probing ? "animate-pulse" : ""}`} />{probing ? "重测中…" : "重测 IP/解锁"}</Button>}
+          {p.onOpenOps && node.online && <Button size="xs" variant="outline" onClick={() => p.onOpenOps!(node)} title="打开零信任安全轻运维"><Terminal className="size-3.5" /> 轻运维</Button>}
+          <DialogPrimitive.Close aria-label="关闭监控抽屉" className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><XIcon className="size-4" /></DialogPrimitive.Close>
+        </Flow>
+      </Flow>
 
-          <Stack space={5} className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
-            <UptimeStrip sla={node.sla_30d} bars={node.uptime_bars} />
-            <section className="grid gap-3 sm:grid-cols-2">
-              <Stack space={2} className="rounded-xl border bg-muted/20 p-3.5">
-                <Flow split gap={0} className="text-xs">
-                  <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Cpu className="size-3.5" /> CPU 处理器</span>
-                  <Flow className="tnum">
-                    {m?.temp !== undefined && m.temp > 0 && <span className={`inline-flex items-center gap-0.5 font-medium ${levelTextClass(m.temp, 72, 85)}`}><Thermometer className="size-3" />{m.temp.toFixed(1)}°C</span>}
-                    <span className={`text-sm font-semibold ${m ? levelTextClass(m.cpu, 75, 90) : ""}`}>{m ? `${m.cpu.toFixed(1)}%` : "—"}</span>
-                  </Flow>
-                </Flow>
-                {m && <UsageBar percent={m.cpu} warn={75} crit={90} />}
-                <div className="truncate text-xs text-muted-foreground" title={node.cpu_name}>{node.cpu_name || "未知型号"}{node.cpu_cores > 0 && <span className="tnum"> · {node.cpu_cores} 核</span>}</div>
-                {m && (
-                  <Flow wrap align="stretch" gap={0} className="tnum gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                    <span>负载 {m.load.map((v) => v.toFixed(2)).join(" / ")}</span>
-                    {m.cpu_steal !== undefined && <span className={levelTextClass(m.cpu_steal, 10, 25)}>超售 Steal {m.cpu_steal.toFixed(1)}%</span>}
-                    {m.cpu_iowait !== undefined && <span>IOWait {m.cpu_iowait.toFixed(1)}%</span>}
-                  </Flow>
-                )}
-              </Stack>
+      <Stack space={5} className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
+        <UptimeStrip node={node} />
+        <section className="grid gap-3 sm:grid-cols-2">
+          <MetricTile icon={Cpu} label="CPU 处理器" reading={
+            <Flow className="tnum">
+              {m?.temp !== undefined && m.temp > 0 && <span className={`inline-flex items-center gap-0.5 font-medium ${levelTextClass(m.temp, 72, 85)}`}><Thermometer className="size-3" />{m.temp.toFixed(1)}°C</span>}
+              <span className={`text-sm font-semibold ${m ? levelTextClass(m.cpu, 75, 90) : ""}`}>{m ? `${m.cpu.toFixed(1)}%` : "—"}</span>
+            </Flow>
+          }>
+            {m && <UsageBar percent={m.cpu} warn={75} crit={90} />}
+            <div className="truncate text-xs text-muted-foreground" title={node.cpu_name}>{node.cpu_name || "未知型号"}{node.cpu_cores > 0 && <span className="tnum"> · {node.cpu_cores} 核</span>}</div>
+            {m && (
+              <Flow wrap align="stretch" gap={0} className="tnum gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                <span>负载 {m.load.map((v) => v.toFixed(2)).join(" / ")}</span>
+                {m.cpu_steal !== undefined && <span className={levelTextClass(m.cpu_steal, 10, 25)}>超售 Steal {m.cpu_steal.toFixed(1)}%</span>}
+                {m.cpu_iowait !== undefined && <span>IOWait {m.cpu_iowait.toFixed(1)}%</span>}
+              </Flow>
+            )}
+          </MetricTile>
 
-              <Stack space={2} className="rounded-xl border bg-muted/20 p-3.5">
-                <Flow split gap={0} className="text-xs">
-                  <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><MemoryStick className="size-3.5" /> 内存与交换分区</span>
-                  <span className={`tnum text-sm font-semibold ${m ? levelTextClass(memPct, 80, 92) : ""}`}>{m && memCap > 0 ? `${memPct.toFixed(1)}%` : "—"}</span>
-                </Flow>
-                {m && memCap > 0 && <UsageBar percent={memPct} warn={80} crit={92} />}
-                <div className="tnum text-xs text-muted-foreground">{m ? `${bytes(m.mem_used)} / ${bytes(memCap)}` : bytes(memCap)}{m?.mem_cached !== undefined && m.mem_cached > 0 && `（缓存 ${bytes(m.mem_cached)}）`}</div>
-                <Flow wrap split className="tnum text-[11px] text-muted-foreground">
-                  <span>Swap：{swapCap > 0 ? `${m ? bytes(m.swap_used) : "0 B"} / ${bytes(swapCap)} (${swapPct.toFixed(0)}%)` : "未启用"}</span>
-                  {(m?.oom_kills ?? 0) > 0 && <span className="inline-flex items-center gap-0.5 font-medium text-over"><ShieldAlert className="size-3" /> OOM {m!.oom_kills} 次</span>}
-                </Flow>
-              </Stack>
+          <MetricTile icon={MemoryStick} label="内存与交换分区" reading={
+            <span className={`tnum text-sm font-semibold ${m ? levelTextClass(memPct, 80, 92) : ""}`}>{m && memCap > 0 ? `${memPct.toFixed(1)}%` : "—"}</span>
+          }>
+            {m && memCap > 0 && <UsageBar percent={memPct} warn={80} crit={92} />}
+            <div className="tnum text-xs text-muted-foreground">{m ? `${bytes(m.mem_used)} / ${bytes(memCap)}` : bytes(memCap)}{m?.mem_cached !== undefined && m.mem_cached > 0 && `（缓存 ${bytes(m.mem_cached)}）`}</div>
+            <Flow wrap split className="tnum text-[11px] text-muted-foreground">
+              <span>Swap：{swapCap > 0 ? `${m ? bytes(m.swap_used) : "0 B"} / ${bytes(swapCap)} (${swapPct.toFixed(0)}%)` : "未启用"}</span>
+              {(m?.oom_kills ?? 0) > 0 && <span className="inline-flex items-center gap-0.5 font-medium text-over"><ShieldAlert className="size-3" /> OOM {m!.oom_kills} 次</span>}
+            </Flow>
+          </MetricTile>
 
-              <Stack space={1.5} className="rounded-xl border bg-muted/20 p-3.5">
-                <Flow split gap={0} className="text-xs">
-                  <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Network className="size-3.5" /> 实时网络与流量</span>
-                  {m && <span className="tnum text-xs font-medium">↑ {rate(m.net_tx)} · ↓ {rate(m.net_rx)}</span>}
-                </Flow>
-                <div className="tnum text-xs text-muted-foreground">本期：↑ {bytes(node.month_tx, undefined, node.traffic_base)} · ↓ {bytes(node.month_rx, undefined, node.traffic_base)}</div>
-                <div className="tnum text-[11px] text-muted-foreground">累计：↑ {bytes(node.total_tx, undefined, node.traffic_base)} · ↓ {bytes(node.total_rx, undefined, node.traffic_base)}</div>
-              </Stack>
+          <MetricTile icon={Network} label="实时网络与流量" compact reading={
+            m && <span className="tnum text-xs font-medium">↑ {rate(m.net_tx)} · ↓ {rate(m.net_rx)}</span>
+          }>
+            <div className="tnum text-xs text-muted-foreground">本期：↑ {bytes(node.month_tx, undefined, node.traffic_base)} · ↓ {bytes(node.month_rx, undefined, node.traffic_base)}</div>
+            <div className="tnum text-[11px] text-muted-foreground">累计：↑ {bytes(node.total_tx, undefined, node.traffic_base)} · ↓ {bytes(node.total_rx, undefined, node.traffic_base)}</div>
+          </MetricTile>
 
-              <Stack space={1.5} className="rounded-xl border bg-muted/20 p-3.5">
-                <Flow split gap={0} className="text-xs">
-                  <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Activity className="size-3.5" /> 连接数与磁盘吞吐</span>
-                  {m && <span className="tnum text-xs font-medium">进程 {m.procs}</span>}
-                </Flow>
-                <div className="tnum text-xs text-muted-foreground">{m ? `活跃连接：TCP ${m.tcp} · UDP ${m.udp}` : "节点当前离线"}</div>
-                <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${rate(m.disk_read ?? 0)} · 写 ${rate(m.disk_write ?? 0)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
-              </Stack>
-            </section>
+          <MetricTile icon={Activity} label="连接数与磁盘吞吐" compact reading={
+            m && <span className="tnum text-xs font-medium">进程 {m.procs}</span>
+          }>
+            <div className="tnum text-xs text-muted-foreground">{m ? `活跃连接：TCP ${m.tcp} · UDP ${m.udp}` : "节点当前离线"}</div>
+            <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${rate(m.disk_read ?? 0)} · 写 ${rate(m.disk_write ?? 0)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
+          </MetricTile>
+        </section>
 
-            <ServicesSection services={m?.services} />
-            <SecurityPostureSection netDiag={node.net_diag} rblHits={node.rbl_hits} sshFailed={m?.ssh_failed} sshStatus={m?.ssh_status} />
-            <HomelabSection pve={m?.pve} zfs={m?.zfs} ups={m?.ups} />
-            <RoutesAndUnlocksSection routes={m?.routes} unlocks={m?.unlocks} />
-            <GpuSection gpus={m?.gpus} />
-            <DiskList disks={m?.disks} totalUsed={m?.disk_used ?? 0} totalSize={m?.disk_total || node.disk_total || 0} />
-            <SmartSection smart={m?.smart} />
-            <ContainersSection containers={m?.containers} running={m?.containers_running} total={m?.containers_total} />
-            <NodeBadgeSection node={node} site={p.site} />
+        <ServicesSection services={m?.services} />
+        <SecurityPostureSection netDiag={node.net_diag} rblHits={node.rbl_hits} sshFailed={m?.ssh_failed} sshStatus={m?.ssh_status} />
+        <HomelabSection pve={m?.pve} zfs={m?.zfs} ups={m?.ups} />
+        <RoutesAndUnlocksSection routes={m?.routes} unlocks={m?.unlocks} />
+        <GpuSection gpus={m?.gpus} />
+        <DiskList disks={m?.disks} totalUsed={m?.disk_used ?? 0} totalSize={m?.disk_total || node.disk_total || 0} />
+        <SmartSection smart={m?.smart} />
+        <ContainersSection containers={m?.containers} running={m?.containers_running} total={m?.containers_total} />
+        <NodeBadgeSection node={node} site={p.site} />
 
-            <NodeHistory nodeId={node.id} {...{ memCap, swapCap }} />
-          </Stack>
-        </DialogPrimitive.Content>
-      </DialogPrimitive.Portal>
-    </DialogPrimitive.Root>
+        <NodeHistory nodeId={node.id} {...{ memCap, swapCap }} />
+      </Stack>
+    </DialogFrame>
   )
 }
 
@@ -158,39 +159,35 @@ type HistoryProps = { nodeId: number; memCap: number; swapCap: number }
 type SeriesSnapshot = { rows: MetricPoint[]; pingPlot: ReturnType<typeof assemblePingPlot>; mat: LatencyMatrixResponse | null }
 
 const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: HistoryProps) {
-  const [query, select] = useState<{ key: SpanKey }>({ key: "24h" })
-  const [history, publish] = useState<SeriesSnapshot>({ rows: [], pingPlot: null, mat: null })
-  const [result, finish] = useState<{ query: typeof query; nodeId: number; error?: string }>()
-  const span = SPANS.find(item => item.key === query.key) ?? SPANS[2]
-  const loading = result?.query !== query || result.nodeId !== nodeId
-  const err = loading ? undefined : result.error
-  const refreshCharts = () => select({ key: query.key })
-
-  useEffect(() => {
-    let active = true
-    const readings = api<NodeMetricsResponse>(`/nodes/${nodeId}/metrics?hours=${span.hours}&points=${span.points}`)
-    const matrix = fetchLatencyMatrix(span.hours).catch(() => null)
-    void Promise.all([readings, matrix]).then(([data, mat]) => {
-      if (!active) return
-      const rows = Array.isArray(data.metrics) ? data.metrics : []
-      publish({ rows, pingPlot: assemblePingPlot(normalizePingSeries(data)), mat })
-      finish({ query, nodeId })
-    }).catch((failure: Error) => { if (active) finish({ query, nodeId, error: failure.message }) })
-    return () => { active = false }
-  }, [nodeId, span, query])
-
-  const { rows, pingPlot, mat } = history
+  const [query, select] = useState({ span: SPANS[2] })
+  const { span } = query
+  const refreshCharts = () => select({ span })
+  const loadSeries = useCallback(async (): Promise<SeriesSnapshot> => {
+    const { hours, points } = query.span
+    const [data, mat] = await Promise.all([
+      api<NodeMetricsResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}`),
+      fetchLatencyMatrix(hours).catch(() => null),
+    ])
+    const rows = Array.isArray(data.metrics) ? data.metrics : []
+    return { rows, pingPlot: assemblePingPlot(normalizePingSeries(data)), mat }
+  }, [nodeId, query])
+  const { data, error, pending: loading } = useResource(loadSeries)
+  const err = loading ? undefined : error?.message
+  const { rows, pingPlot, mat } = data ?? { rows: [], pingPlot: null, mat: null }
   const tsList = rows.map(r => r.ts)
   const hasSteal = rows.some(r => (r.cpu_steal ?? 0) > 0.05)
   const peakTemp = rows.reduce((hi, r) => Math.max(hi, r.temp || 0), 0)
   const matRow = mat?.nodes.find(r => r.node_id === nodeId)
-  const matTasks = (mat?.tasks ?? []).filter(t => matRow?.cells[String(t.id)] !== undefined)
+  const matTasks = (mat?.tasks ?? []).flatMap(task => {
+    const cell = matRow?.cells[String(task.id)]
+    return cell === undefined ? [] : [{ ...task, cell }]
+  })
   return (
     <SettingsSection divided>
       <Flow wrap split>
         <h3 className="text-sm font-medium">历史趋势曲线</h3>
         <Flow>
-          <Segments label="时间范围" value={query.key} onPick={key => { if (key !== query.key) select({ key }) }} options={SPAN_OPTS} />
+          <Segments label="时间范围" value={span.key} onPick={key => { if (key !== span.key) select({ span: SPANS.find(s => s.key === key) ?? SPANS[2] }) }} options={SPAN_OPTS} />
           <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
         </Flow>
       </Flow>
@@ -204,15 +201,15 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
           <div className="rounded-xl border bg-muted/20 p-3.5">
             <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
             <Columns gap={2}>
-              {matTasks.map((t) => {
-                const c = matRow!.cells[String(t.id)]
+              {matTasks.map(({ cell: c, ...t }) => {
                 const jit = c.jitter ?? t.last_jitter ?? null
+                const hasDetails = t.last_status !== null || t.cert_days !== null
                 const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
                 return (
                   <Flow split key={t.id} className="rounded-lg border bg-background/60 px-3 py-2 text-xs">
                     <Stack space={0.5} className="min-w-0">
                       <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
-                      {(t.last_status !== null || t.cert_days !== null) && (
+                      {hasDetails && (
                         <Flow className="tnum text-[11px] text-muted-foreground">
                           {t.last_status !== null && <span>HTTP {t.last_status}</span>}
                           {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}

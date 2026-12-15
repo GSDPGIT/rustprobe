@@ -1,4 +1,4 @@
-import { Flow } from "@/components/ui"
+import { Flow } from "@/components/ui/layout"
 import { useId, useMemo, useState, type ReactNode } from "react"
 
 export interface SeriesSpec { label: string; color: string; fill?: boolean; values: (number | null)[] }

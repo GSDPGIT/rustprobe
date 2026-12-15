@@ -1,16 +1,11 @@
+import { Flow, Stack, SettingsSection } from "@/components/ui/layout"
+import { Badge, Button } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
-import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
+import { SegmentField, OptionRow, DialogFormShell, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
-import {
-  Flow,
-  Badge,
-  Button,
-  Stack,
-  SettingsSection,
-} from "@/components/ui"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
@@ -85,7 +80,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
   return (
     <DialogFormShell title={task.id ? "编辑探测任务" : "添加探测任务"} maxWidth="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" noValidate preventAutoFocus onClose={onClose} onSubmit={handleSave} submitLabel="保存" submitDisabled={busy}>
       <Stack space={5}>
-        <Field label="探测协议"><Segments label="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} /></Field>
+        <SegmentField label="探测协议" groupLabel="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} />
         <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
           {field("name", {
             label: "名称",

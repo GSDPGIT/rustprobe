@@ -1,20 +1,10 @@
+import { Flow, Stack, Tiles, SettingsList } from "@/components/ui/layout"
+import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { Badge, Button, Card, Input, SettingsPanel } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
 import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
-import {
-  Flow,
-  Badge,
-  Button,
-  Card,
-  DialogFooter,
-  Input,
-  Modal,
-  Stack,
-  Tiles,
-  SettingsPanel,
-  SettingsList,
-} from "@/components/ui"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
@@ -87,11 +77,11 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
   )
 
   return (
-    <Card variant="panel">
-      <div>
-        <Flow><h3 className="text-sm font-medium">Passkey 通行密钥（WebAuthn）</h3><Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge></Flow>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。</p>
-      </div>
+    <SettingsPanel title="Passkey 通行密钥（WebAuthn）"
+      adornment={<Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge>}
+      relaxed
+      description="使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。"
+    >
       {keys.length > 0 && (
         <SettingsList variant="bordered" className="bg-muted/20 px-3.5">
           {keys.map((item) => (
@@ -119,7 +109,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
         </form>
       ) : <p className="text-xs text-muted-foreground">当前环境不支持 WebAuthn，请通过 HTTPS 域名或 localhost 访问后台以绑定 Passkey。</p>}
       {toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" busy={deleteBusy} onClose={() => setToRemove(null)} onConfirm={removeKey} />}
-    </Card>
+    </SettingsPanel>
   )
 }
 

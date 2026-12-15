@@ -1,8 +1,9 @@
+import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button, Input } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
-import { LiteralField, AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
-import { SettingsList, Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
+import { SegmentField, LiteralField, AdvancedFold, ConfirmDialog, Field, DialogFormShell, TextField } from "@/components/FieldKit"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 
@@ -59,7 +60,7 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
           placeholder={editing ? "••••••••••" : "至少 10 位密码"}
         />
       </Columns>
-      <Field label="角色权限 (Role)" hint={roleInfo.desc}><Segments label="子账号角色" value={role} onPick={setRole} options={ROLES.map((r) => ({ key: r.key, label: r.label }))} /></Field>
+      <SegmentField label="角色权限 (Role)" hint={roleInfo.desc} groupLabel="子账号角色" value={role} onPick={setRole} options={ROLES.map((r) => ({ key: r.key, label: r.label }))} />
       {role !== "admin" && (
         <Field label="允许访问的节点分组 (allowed_groups)" hint="逗号分隔多个分组名；留空表示允许查看全部分组（含未分组节点）">
           <Input value={groupText} onChange={(e) => setGroupText(e.target.value)} placeholder="例如：香港主力, 亚太专线（留空为全部分组）" />

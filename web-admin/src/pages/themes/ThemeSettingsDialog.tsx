@@ -1,8 +1,11 @@
-import { useRef, useState } from "react"
+import { Flow } from "@/components/ui/layout"
+import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
+import { Button, Input } from "@/components/ui"
+import { useState } from "react"
 import { savedNotice, showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
-import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
-import { Flow, Button, Choice, DialogFooter, Input, Modal, SelectItem } from "@/components/ui"
+import { useFileChoice, Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -48,7 +51,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
   const [sectionIdx, setSectionIdx] = useState(0)
   const { draft, set: patch, replace: setDraft } = useDraft(() => normalizeDefaults(fields, configValues(fields, saved)))
   const [baseline, setBaseline] = useState(saved)
-  const importRef = useRef<HTMLInputElement>(null)
+  const presetFile = useFileChoice(".json,application/json")
 
   const titleOf = (f: ConfigField) => f.label || f.key
   const valueOf = (f: ConfigField) => (f.type !== "number" ? draft[f.key] : draft[f.key] === "" ? NaN : Number(draft[f.key]))
@@ -142,8 +145,8 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
         <DialogFooter className="flex-row flex-wrap items-center gap-1.5 border-t pt-4">
           <Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(Object.fromEntries(fields.map((f) => [f.key, f.default]))); setBaseline({}) }}>{tabbed ? "全部恢复默认" : "恢复默认"}</Button>
           <Button type="button" variant="outline" size="sm" onClick={handleExport} title="导出脱敏外观配置 JSON（不含密码/密钥）"><Download className="size-3.5" /> 导出 JSON</Button>
-          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={() => importRef.current?.click()} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
-          <input ref={importRef} type="file" accept=".json,application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleImport(f) }} />
+          <Button type="button" variant="outline" size="sm" className="mr-auto" onClick={presetFile.open} title="导入主题外观 JSON 或 GitOps JSON"><Upload className="size-3.5" /> 导入 JSON</Button>
+          {presetFile.input(handleImport)}
           <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
           <Button type="submit" disabled={saving}>保存</Button>
         </DialogFooter>
