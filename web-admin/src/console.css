@@ -47,9 +47,6 @@
 
 @layer base {
   html body[data-scroll-locked] { margin-right: 0 !important; overflow: visible !important; }
-  body {
-    @apply bg-background text-foreground;
-  }
   [data-slot="switch"],
   input[type="checkbox"] {
     cursor: pointer;

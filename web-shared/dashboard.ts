@@ -15,18 +15,21 @@ export function dashboard(root: string, admin = false) {
   const target = admin ? hub || fallback : hub
   const dir = join(root, "node_modules/country-flag-icons/3x2")
   const files = new Map<string, Uint8Array>()
-  const digest = createHash("sha256")
+  const digest = admin ? createHash("sha256") : null
+  const codes: string[] = []
   for (const name of readdirSync(dir).sort()) {
     if (!/^[\w-]+\.svg$/.test(name)) continue
     const data = readFileSync(join(dir, name))
     files.set(name, data)
-    if (admin) digest.update(name).update(data)
+    if (digest) {
+      digest.update(name).update(data)
+      if (/^[A-Z]{2}\.svg$/.test(name)) codes.push(name.slice(0, 2))
+    }
   }
 
   // Themes have a public URL contract. Admin assets use an immutable URL
   // and a compact ISO catalog instead of bundling hundreds of module paths.
-  const path = admin ? `assets/flags-${digest.digest("hex").slice(0, 16)}/` : "assets/flags/"
-  const codes = [...files.keys()].filter(n => /^[A-Z]{2}\.svg$/.test(n)).map(n => n.slice(0, 2))
+  const path = digest ? `assets/flags-${digest.digest("hex").slice(0, 16)}/` : "assets/flags/"
   const flags = {
     name: "rustprobe-flag-assets",
     configureServer(server: { middlewares: { use: (path: string, serve: Middleware) => void } }) {

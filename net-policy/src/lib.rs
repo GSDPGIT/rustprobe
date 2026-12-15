@@ -35,19 +35,13 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, d] = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || a == 0
-        || a >= 224
-        || (a == 100 && b & 0xc0 == 64)
-        || (a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10))
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && b & 0xfe == 18))
+    // Handle special-purpose blocks together, including the two public
+    // anycast exceptions inside 192.0.0.0/24.
+    match ip.octets() {
+        [192, 0, 0, last] => matches!(last, 9 | 10),
+        [0 | 224..=255, ..] | [100, 64..=127, ..] | [192, 88, 99, _] | [198, 18..=19, ..] => false,
+        _ => !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_documentation()),
+    }
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {

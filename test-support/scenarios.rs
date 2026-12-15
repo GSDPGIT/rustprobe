@@ -2,26 +2,21 @@
 //! evaluated inside its test, after the requested Tokio clock has started.
 //! Helpers live in the module; no database or runtime is shared across cases.
 macro_rules! scenarios {
-    (@run check $name:ident $body:block) => {
-        #[test]
-        fn $name() -> anyhow::Result<()> {
+    (@case [$test:meta] [$($modifier:tt)*] $name:ident $body:block) => {
+        #[$test]
+        $($modifier)* fn $name() -> anyhow::Result<()> {
             $body
             Ok(())
         }
+    };
+    (@run check $name:ident $body:block) => {
+        scenarios!(@case [test] [] $name $body);
     };
     (@run task $name:ident $body:block) => {
-        #[tokio::test]
-        async fn $name() -> anyhow::Result<()> {
-            $body
-            Ok(())
-        }
+        scenarios!(@case [tokio::test] [async] $name $body);
     };
     (@run paused $name:ident $body:block) => {
-        #[tokio::test(start_paused = true)]
-        async fn $name() -> anyhow::Result<()> {
-            $body
-            Ok(())
-        }
+        scenarios!(@case [tokio::test(start_paused = true)] [async] $name $body);
     };
     (@group $mode:ident ($binding:pat = $init:expr) { $($name:ident $body:block)+ }) => {
         $(scenarios!(@run $mode $name {

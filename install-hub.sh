@@ -172,9 +172,11 @@ copy_or_remove() {
 	if [ -f "$1" ]; then rm -f "$2" && cp -p "$1" "$2"; else rm -f "$2"; fi
 }
 
+# Fixed basenames only. Restoring a missing file must remove the live copy.
+DB_FILES="rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key"
 apply_snapshot() {
 	snap="$1"
-	for db_item in rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key; do
+	for db_item in $DB_FILES; do
 		copy_or_remove "$snap/$db_item" "$DATA_DIR/$db_item" || return 1
 	done
 	copy_or_remove "$snap/rustprobe-hub" "$HUB_BIN" || return 1
@@ -235,34 +237,32 @@ on_tx_exit() {
 
 begin_tx() {
 	tx_stage=$(mktemp -d "$HUB_ROOT/.hub-install-XXXXXX")
-	tx_unit_tmp="" tx_swapped="" tx_stopped="" tx_was_active="" tx_had_unit="" tx_enabled="" tx_has_healthz=""
+	tx_unit_tmp="" tx_swapped="" tx_stopped="" tx_was_active="" tx_enabled="" tx_has_healthz=""
 	tx_prev_port=$(read_prev_port)
 	trap 'on_tx_exit' EXIT
 }
 
+snapshot_file() {
+	[ ! -L "$1" ] || abort "${3:-数据库路径}不能是符号链接：$1"
+	[ ! -e "$1" ] || [ -f "$1" ] || abort "${3:-数据库路径}不是普通文件：$1"
+	[ ! -f "$1" ] || cp -p "$1" "$2"
+}
+
 snapshot_current() {
-	mkdir -m 0700 "$tx_stage/previous"
-	for path in "$HUB_BIN" "$UNIT_PATH" "$VER_RECORD"; do
-		[ ! -L "$path" ] || abort "安装文件不能是符号链接：$path"
-		[ ! -e "$path" ] || [ -f "$path" ] || abort "安装文件不是普通文件：$path"
-	done
-	[ ! -f "$HUB_BIN" ] || cp -p "$HUB_BIN" "$tx_stage/previous/rustprobe-hub"
-	if [ -f "$UNIT_PATH" ]; then
-		tx_had_unit=1
-		cp -p "$UNIT_PATH" "$tx_stage/previous/unit"
-	fi
-	[ ! -f "$VER_RECORD" ] || cp -p "$VER_RECORD" "$tx_stage/previous/release-version"
-	if [ -n "$tx_had_unit" ]; then
+	snapshot_dir="$tx_stage/previous"
+	mkdir -m 0700 "$snapshot_dir"
+	snapshot_file "$HUB_BIN" "$snapshot_dir/rustprobe-hub" 安装文件
+	snapshot_file "$UNIT_PATH" "$snapshot_dir/unit" 安装文件
+	snapshot_file "$VER_RECORD" "$snapshot_dir/release-version" 安装文件
+	if [ -f "$snapshot_dir/unit" ]; then
 		case "$(systemctl show -p ActiveState --value "$SVC_NAME")" in
 		active | activating | reloading) tx_was_active=1 ;;
 		esac
 		tx_stopped=1
 		systemctl stop "$SVC_NAME"
 	fi
-	for db_item in rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key; do
-		[ ! -L "$DATA_DIR/$db_item" ] || abort "数据库路径不能是符号链接：$DATA_DIR/$db_item"
-		[ ! -e "$DATA_DIR/$db_item" ] || [ -f "$DATA_DIR/$db_item" ] || abort "数据库路径不是普通文件：$DATA_DIR/$db_item"
-		[ ! -f "$DATA_DIR/$db_item" ] || cp -p "$DATA_DIR/$db_item" "$tx_stage/previous/$db_item"
+	for db_item in $DB_FILES; do
+		snapshot_file "$DATA_DIR/$db_item" "$snapshot_dir/$db_item"
 	done
 }
 

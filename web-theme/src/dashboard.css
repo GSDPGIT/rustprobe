@@ -82,15 +82,14 @@
     letter-spacing: -0.02em;
   }
   body {
-    @apply bg-background text-foreground selection:bg-brand/20 selection:text-foreground;
+    @apply selection:bg-brand/20 selection:text-foreground;
   }
 }
 
 /* Signature card surface */
 .surface {
-  @apply bg-card text-card-foreground border-border;
-  border-width: 1px;
-  border-style: solid;
+  @apply bg-card text-card-foreground;
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--panel-day);
 

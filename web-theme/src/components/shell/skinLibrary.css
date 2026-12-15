@@ -8,12 +8,14 @@
   font: inherit;
   transition: color .16s, background-color .16s, border-color .16s;
 }
+.rp-chooser, .rp-library header button, .rp-active-skin button {
+  border: 1px solid var(--border);
+  background: var(--card);
+}
 .rp-chooser {
   flex: none;
   padding: 0 9px;
   height: 32px;
-  border: 1px solid var(--border);
-  background: var(--card);
 }
 .rp-chip-pair { display: inline-flex; }
 .rp-chip-pair i { width: 9px; height: 9px; border-radius: 50%; background: var(--brand); }
@@ -49,8 +51,6 @@
 .rp-library header button, .rp-active-skin button {
   width: 34px;
   height: 34px;
-  border: 1px solid var(--border);
-  background: var(--card);
   font-size: 17px;
 }
 .rp-miniature { width: 70px; height: auto; flex-shrink: 0; }

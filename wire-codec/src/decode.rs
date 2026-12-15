@@ -108,19 +108,16 @@ impl<'a> Decoder<'a> {
         mut output: T,
         mut read: impl FnMut(&mut Self, &mut T) -> Result<()>,
     ) -> Result<T> {
-        match len {
-            Some(n) => {
-                for _ in 0..n {
-                    read(self, &mut output)?;
-                }
+        if let Some(n) = len {
+            for _ in 0..n {
+                read(self, &mut output)?;
             }
-            None => {
-                while self.rest.first() != Some(&0xff) {
-                    read(self, &mut output)?;
-                }
-                self.take(1)?;
-            }
+            return Ok(output);
         }
+        while self.rest.first() != Some(&0xff) {
+            read(self, &mut output)?;
+        }
+        self.take(1)?;
         Ok(output)
     }
 
@@ -130,9 +127,9 @@ impl<'a> Decoder<'a> {
             Hub => hub,
         };
         let n = self.length(ai, kind)?;
-        std::str::from_utf8(self.take(n)?)
-            .map(str::to_owned)
-            .map_err(|_| anyhow!("invalid UTF-8 in CBOR {context}"))
+        let bytes = self.take(n)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("invalid UTF-8 in CBOR {context}"))?;
+        Ok(text.to_owned())
     }
 
     fn container(&mut self, ai: u8, map: bool) -> Result<(Option<usize>, usize)> {

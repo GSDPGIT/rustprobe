@@ -464,16 +464,19 @@
     const now = unixNow()
     const total = clamp(limit || 24, 12, 60)
     const build = (seed, baseMs, name, chain) => {
+      let failures = 0, latest = null
       const bars = Array.from({ length: total }, (_, idx) => {
         const ts = now - (total - 1 - idx) * 60
         const ok = prng(seed, 401, idx) > 0.04
-        return { ts, ms: ok ? Math.round(baseMs + (prng(seed, 402, idx) - 0.5) * baseMs * 0.25) : null, ok }
+        const ms = ok ? Math.round(baseMs + (prng(seed, 402, idx) - 0.5) * baseMs * 0.25) : null
+        if (ok) latest = ms
+        else failures++
+        return { ts, ms, ok }
       })
-      const valid = bars.filter((b) => b.ok && b.ms != null)
       return {
         source: "ping", task_id: 4, name, kind: "http", chain, interval: 60,
-        latest_ms: valid.length ? valid[valid.length - 1].ms : null,
-        fail_rate: failurePercent(bars.length - valid.length, bars.length),
+        latest_ms: latest,
+        fail_rate: failurePercent(failures, bars.length),
         bars,
       }
     }
@@ -485,28 +488,30 @@
     }
   }
 
-  const publicPushData = () => {
-    const now = unixNow()
-    const mk = (id, name, group_name, node_id, chain, count, baseMs, extra) => {
-      const samples = pushSamples(id, count, 60, baseMs)
-      const st = statsFromSamples(samples)
-      return {
-        id, name, group_name, node_id, chain, interval_secs: 60, grace_secs: 60, alert_after: 3,
-        fail_rate_1h: st.failRate, avg_ms_1h: st.avg, p99_ms_1h: st.p99, samples, bars: samples, ...extra(samples),
-      }
-    }
+  // Build just the requested check for history, rather than generating
+  // three full series, sorting each one and discarding the other two.
+  const PUSH_CHECKS = [
+    [1, "SNI/TLS 握手", "", null, "家庭软路由 → 入口 SNI/TLS 1.3 + HTTP/2 探测", 60, 185, 15, 42, "SNI/TLS 1.3 + HTTP2 正常"],
+    [2, "家庭→东京→OpenAI", "亚太主力", 1, "家中 Debian → 东京软银 Reality → WireGuard → OpenAI API", 60, 268, 12, null, "HTTPS 200 出口校验通过"],
+    [3, "家庭→洛杉矶备用", "北美核心", 5, "家中 Debian → 洛杉矶 CN2 GIA 备用隧道", 40, 176, 240, 176, "上次心跳已超时"],
+  ]
+  const checkSummary = ([id, name, group_name, node_id, chain, count, baseMs, age, fixed, last_msg], now) => {
+    const samples = pushSamples(id, count, 60, baseMs)
+    const stale = age > 120
+    const st = stale ? { failRate: 0, avg: 176, p99: 192 } : statsFromSamples(samples)
     return {
-      checks: [
-        mk(1, "SNI/TLS 握手", "", null, "家庭软路由 → 入口 SNI/TLS 1.3 + HTTP/2 探测", 60, 185, () => ({ last_push_at: now - 15, last_status: "ok", last_ping_ms: 42, last_msg: "SNI/TLS 1.3 + HTTP2 正常", stale: false })),
-        mk(2, "家庭→东京→OpenAI", "亚太主力", 1, "家中 Debian → 东京软银 Reality → WireGuard → OpenAI API", 60, 268, (s) => ({ last_push_at: now - 12, last_status: "ok", last_ping_ms: s[s.length - 1]?.ping_ms ?? 265, last_msg: "HTTPS 200 出口校验通过", stale: false })),
-        mk(3, "家庭→洛杉矶备用", "北美核心", 5, "家中 Debian → 洛杉矶 CN2 GIA 备用隧道", 40, 176, () => ({ last_push_at: now - 240, last_status: "ok", last_ping_ms: 176, last_msg: "上次心跳已超时", stale: true, fail_rate_1h: 0, avg_ms_1h: 176, p99_ms_1h: 192 })),
-      ],
+      id, name, group_name, node_id, chain, interval_secs: 60, grace_secs: 60, alert_after: 3,
+      fail_rate_1h: st.failRate, avg_ms_1h: st.avg, p99_ms_1h: st.p99, samples, bars: samples,
+      last_push_at: now - age, last_status: "ok", last_ping_ms: fixed ?? samples[samples.length - 1]?.ping_ms ?? 265,
+      last_msg, stale,
     }
   }
+  const publicPushData = (now = unixNow()) => ({ checks: PUSH_CHECKS.map(check => checkSummary(check, now)) })
 
   const pushHistoryData = (id, hours) => {
-    const mon = publicPushData().checks.find((m) => m.id === id)
-    if (!mon) return null
+    const entry = PUSH_CHECKS.find(([key]) => key === id)
+    if (!entry) return null
+    const mon = checkSummary(entry, unixNow())
     const win = clamp(hours || 24, 1, 168)
     const stepSec = win <= 6 ? 60 : win <= 24 ? 300 : 1800
     const count = clamp(Math.floor((win * 3600) / stepSec), 24, 360)

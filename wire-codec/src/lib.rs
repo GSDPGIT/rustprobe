@@ -1,5 +1,5 @@
 //! Shared telemetry frame format with endpoint-specific reader policies.
-use anyhow::{bail, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 #[macro_use]
@@ -97,24 +97,22 @@ pub fn encode_into(val: &Value, out: &mut Vec<u8>) -> Result<()> {
 /// Encodes `val` as a newly allocated Self-Described CBOR byte vector.
 pub fn encode(val: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
-    encode_into(val, &mut out)?;
-    Ok(out)
+    encode_into(val, &mut out).map(|()| out)
 }
 
 fn write_type_len(out: &mut Vec<u8>, major: u8, val: u64) {
     let tag = major << 5;
     let (width, extra) = match val {
-        0..=23 => {
-            out.push(tag | val as u8);
-            return;
-        }
+        0..=23 => (0, val as u8),
         24..=0xff => (1, 24),
         0x100..=0xffff => (2, 25),
         0x1_0000..=0xffff_ffff => (4, 26),
         _ => (8, 27),
     };
     out.push(tag | extra);
-    out.extend_from_slice(&val.to_be_bytes()[8 - width..]);
+    if width > 0 {
+        out.extend_from_slice(&val.to_be_bytes()[8 - width..]);
+    }
 }
 
 fn encode_str(s: &str, out: &mut Vec<u8>) {
@@ -123,29 +121,22 @@ fn encode_str(s: &str, out: &mut Vec<u8>) {
 }
 
 fn encode_item(val: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
-    if depth > MAX_DEPTH {
-        bail!("CBOR nesting depth exceeded {MAX_DEPTH}");
-    }
+    ensure!(depth <= MAX_DEPTH, "CBOR nesting depth exceeded {MAX_DEPTH}");
     match val {
         Value::Null => out.push(0xf6),
         Value::Bool(false) => out.push(0xf4),
         Value::Bool(true) => out.push(0xf5),
-        Value::Number(n) => {
-            // Integers must never round through f64, even beyond 53 bits.
-            if let Some(unsigned) = n.as_u64() {
-                write_type_len(out, 0, unsigned);
-            } else if let Some(signed) = n.as_i64() {
-                let negative = signed.is_negative();
-                let magnitude = if negative { !signed } else { signed };
-                write_type_len(out, u8::from(negative), magnitude as u64);
-            } else if let Some(float) = n.as_f64() {
-                anyhow::ensure!(float.is_finite(), "non-finite float cannot be encoded in JSON-compatible CBOR");
+        // Preserve integer payloads beyond the exact range of f64.
+        Value::Number(n) => match (n.as_u64(), n.as_i64()) {
+            (Some(value), _) => write_type_len(out, 0, value),
+            (None, Some(negative)) => write_type_len(out, 1, (!negative) as u64),
+            (None, None) => {
+                let float = n.as_f64().context("unsupported JSON number representation")?;
+                ensure!(float.is_finite(), "non-finite float cannot be encoded in JSON-compatible CBOR");
                 out.push(0xfb);
                 out.extend_from_slice(&float.to_be_bytes());
-            } else {
-                bail!("unsupported JSON number representation");
             }
-        }
+        },
         Value::String(s) => encode_str(s, out),
         Value::Array(arr) => {
             write_type_len(out, 4, arr.len() as u64);

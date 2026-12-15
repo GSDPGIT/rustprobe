@@ -81,7 +81,6 @@
 .rp-instruments, .rp-history { padding: var(--spacing-card); min-width: 0; }
 .rp-history {
   padding-top: 0;
-  font-variant-numeric: tabular-nums;
 }
 .rp-history > div:empty { display: none; }
 .rp-invoice { padding: 0 var(--spacing-card) 14px; margin-top: auto; min-width: 0; }
