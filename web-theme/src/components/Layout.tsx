@@ -2,6 +2,8 @@ import type { ComponentChildren, JSX } from "preact"
 import { gaps, layouts, type Line } from "../../../web-shared/layout"
 import { cn } from "@/lib/classNames"
 
+export type { ComponentChildren }
+
 type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "align" | "ref"> & {
   className?: string
 }

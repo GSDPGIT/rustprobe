@@ -1,5 +1,4 @@
-import { drawing } from "./Layout"
-import type { ComponentChildren } from "preact"
+import { drawing, type ComponentChildren } from "./Layout"
 import type { EditionStyle } from "@/lib/collection"
 import type { Node } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, RemarkPills, TempBadge, WorkloadBadges } from "./NodeSignals"

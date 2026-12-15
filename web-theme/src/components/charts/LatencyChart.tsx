@@ -1,5 +1,4 @@
-import { Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
+import { Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
 import { useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
@@ -7,7 +6,7 @@ import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption,
-  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
+  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -57,7 +56,7 @@ export interface LatencyChartProps {
 export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = false, embedded = false, headerExtra, onRefresh }: LatencyChartProps) {
   const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(ping, hours, compact ? 640 : 760)
   const { zoomRange, setZoomRange } = view
-  const [hiddenIds, setHiddenIds] = useState<number[]>([])
+  const [hiddenSet, setHidden] = useState(() => new Set<number>())
   const [focusedId, setFocusedId] = useState<number | null>(null)
 
   const seriesAll = useMemo(() => {
@@ -91,7 +90,6 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
     })
   }, [ping, probes, loss, probeMeta])
 
-  const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds])
   const seriesZoomed = useMemo(() => {
     if (!zoomRange) return seriesAll
     const slices = seriesAll.map(s => timeSlice(s.visiblePoints, zoomRange))
@@ -149,22 +147,28 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   } = useMillisPlot({ rows: timeline, ...view }, width, height, yScale, true)
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
 
-  const geos = useMemo(() => {
-    return visible.map((s) => {
-      const prepared = connectGaps ? s.visiblePoints : withGaps(s.visiblePoints)
-      const geo = buildCurveAndArea(prepared, xOf, (r) => { if (!("raw" in r)) return null; const v = smooth ? r.smooth : r.raw; return v !== null ? yOf(v) : null }, baseY, smooth, connectGaps)
-      const band = s.id === spotlight ? buildBand(prepared, xOf, (r) => { if (!("raw" in r)) return null; const b = smooth ? r.smoothBand : r.rawBand; return b ? [yOf(b[0]), yOf(b[1])] : null }, connectGaps) : ""
-      return { ...s, geo, band, failedXs: s.visiblePoints.filter((p) => p.raw === null).map((p) => xOf(p.ts)) }
-    })
-  }, [visible, smooth, connectGaps, spotlight, plotW, yScale, minTs, spanTs])
+  const geos = useMemo(() => visible.map(s => {
+    const prepared = connectGaps ? s.visiblePoints : withGaps(s.visiblePoints)
+    const geo = buildCurveAndArea(prepared, xOf, (r) => { if (!("raw" in r)) return null; const v = smooth ? r.smooth : r.raw; return v !== null ? yOf(v) : null }, baseY, smooth, connectGaps)
+    const band = s.id === spotlight ? buildBand(prepared, xOf, (r) => { if (!("raw" in r)) return null; const b = smooth ? r.smoothBand : r.rawBand; return b ? [yOf(b[0]), yOf(b[1])] : null }, connectGaps) : ""
+    return { ...s, geo, band, failedXs: s.visiblePoints.filter((p) => p.raw === null).map((p) => xOf(p.ts)) }
+  }), [visible, smooth, connectGaps, spotlight, plotW, yScale, minTs, spanTs])
 
   const chains = useMemo(() => {
     const seen = new Set<string>()
-    return visible.filter((s) => s.chain && !seen.has(s.chain) && (seen.add(s.chain), true)).map((s) => ({ name: s.name, chain: s.chain, color: s.color }))
+    return visible.filter(({ chain }) => {
+      if (!chain || seen.has(chain)) return false
+      seen.add(chain)
+      return true
+    })
   }, [visible])
 
-  const toggleSeries = (id: number) => setHiddenIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-  const allHidden = seriesAll.length > 0 && visible.length === 0
+  const toggleSeries = (id: number) => setHidden(previous => {
+    const next = new Set(previous)
+    if (!next.delete(id)) next.add(id)
+    return next
+  })
+  const allHidden = !visible.length
 
   if (!seriesAll.length) {
     return <div className={cn(embedded ? "rounded-lg border border-border/60 bg-card/60 py-8" : "surface py-12", "text-center text-sm text-muted-foreground")}>当前时间窗口内暂无延迟探测数据</div>
@@ -187,7 +191,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           {!compact && (
             <>
               <ToggleChip checked={connectGaps} label="断点连线" onChange={setConnectGaps} />
-              <Action onClick={() => setHiddenIds(allHidden ? [] : seriesAll.map((s) => s.id))}
+              <Action onClick={() => setHidden(new Set(allHidden ? [] : seriesAll.map(s => s.id)))}
                 className="rounded-lg border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
                 {allHidden ? "显示全部" : "隐藏全部"}
               </Action>
@@ -258,15 +262,11 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                 <Stack space={1}>
                   {visible.map((s) => {
                     const cell = activePoint.values[s.id]
-                    return (
-                      <Flow split key={s.id} gap={3} className="tnum">
-                        <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: s.color }} />{s.name}</span>
-                        <span className={cn("font-semibold", !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground")}>
-                          {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
-                          {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">丢{Math.round(cell.loss)}%</span>}
-                        </span>
-                      </Flow>
-                    )
+                    const tone = !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground"
+                    return tipLine(s.id, s.name, s.color, <>
+                      {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
+                      {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">丢{Math.round(cell.loss)}%</span>}
+                    </>, tone)
                   })}
                 </Stack>
               </PlotTip>

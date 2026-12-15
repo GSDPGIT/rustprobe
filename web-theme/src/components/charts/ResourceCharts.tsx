@@ -1,5 +1,4 @@
-import { Tracks, Action, Flow, Stack } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
+import { Tracks, Action, Flow, Stack, type ComponentChildren } from "@/components/Layout"
 import { useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"

@@ -1,6 +1,5 @@
 import { type Node } from "@/lib/fleetClient"
-import { drawing, Inline, Flow, Stack } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
+import { drawing, Inline, Flow, Stack, type ComponentChildren } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { SlaStyle } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"

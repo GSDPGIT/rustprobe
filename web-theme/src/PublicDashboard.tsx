@@ -13,7 +13,7 @@ import { cn } from "@/lib/classNames"
 import { sortFleet, countryDisplayName, expiresIn, fetchLiveRates, normalizeRegionCode, useLiveRates } from "@/lib/readings"
 import { isDemoShowcaseHost, localizeDemoNodes } from "@/lib/demoPreviewNodes"
 import { t as translate, useI18n } from "@/lib/i18n"
-import { readPref, savePref, useAppearanceState, useThemePreference } from "@/components/shell/appearance"
+import { usePreference, useDismissed, useAppearanceState, useThemePreference } from "@/components/shell/appearance"
 import { useHoverController } from "@/components/shell/useHoverController"
 import { SkinDrawerPanel } from "@/components/shell/SkinDrawer"
 import { AppHeader, DemoBannerPill, SiteFooter, SystemBanners } from "@/components/shell/HeaderAndBanners"
@@ -36,17 +36,21 @@ export function readStatusSlug(pathname = location.pathname, doc: Pick<Document,
   return null
 }
 
-function useDetailRoute() {
+function useDashboardRoute() {
+  const [slug, setSlug] = useState(() => readStatusSlug())
   const parse = () => { const m = location.pathname.match(/^\/node\/(\d+)/); return m ? Number(m[1]) : null }
   const [id, setId] = useState<number | null>(parse)
-  useEffect(() => onWindow("popstate", () => setId(parse())), [])
+  useEffect(() => onWindow("popstate", () => {
+    setSlug(readStatusSlug())
+    setId(parse())
+  }), [])
   const nav = useCallback((next: number | null) => {
     const url = next === null ? "/" : `/node/${next}`
     if (location.pathname !== url) history.pushState({}, "", url)
     setId(next)
     scrollTo({ top: 0, behavior: "instant" as ScrollBehavior })
   }, [])
-  return [id, nav] as const
+  return [slug, id, nav] as const
 }
 
 export { readPref, savePref } from "@/components/shell/appearance"
@@ -85,21 +89,15 @@ export function App() {
   const demoMode = useMemo(() => isDemoShowcaseHost(), [])
   const [hideDemoPill, setHideDemoPill] = useState(false)
   const [themePref, setThemePref, isDark] = useThemePreference()
-  const [slug, setSlug] = useState<string | null>(() => readStatusSlug())
+  const [slug, nodeId, navNode] = useDashboardRoute()
   const [StatusView] = useStatus(!!slug)
   const [{ me, meErr }, updateViewer] = useState({ me: null as MeResponse | null, meErr: "" })
   const [cfg, setCfg] = useState<ThemeConfig | null>(null)
 
-  useEffect(() => onWindow("popstate", () => setSlug(readStatusSlug())), [])
-
   const defaultLayout: LayoutId = cfg?.layout ?? "s317"
   const { activeLayout, isCustom, selectLayout, resetAppearance } = useAppearanceState(defaultLayout, cfg?.palette ?? "p1", isDark)
   const pickLayout = useCallback((next: LayoutId) => { const s = getStudioSkin(next); if (s) setThemePref(s.defaultDark ? "dark" : "light"); selectLayout(next) }, [selectLayout, setThemePref])
-  const [density, setDensity] = useState(() => densityOf(readPref("localStorage", "rustprobe_density")))
-  function chooseDensity(value: Density) {
-    setDensity(value)
-    savePref("localStorage", "rustprobe_density", value)
-  }
+  const [density, chooseDensity] = usePreference<Density>("rustprobe_density", densityOf)
   function resetStyle() {
     const preset = getStudioSkin(defaultLayout)
     if (preset) setThemePref(preset.defaultDark ? "dark" : "light")
@@ -121,7 +119,6 @@ export function App() {
   }, [cfg?.custom_css])
 
   const fxMeta = useLiveRates()
-  const [nodeId, navNode] = useDetailRoute()
   const [tab, setTab] = useState<DetailTab>("all")
   const [probes, setProbes] = useState<FocusProbesMap>({})
   const [pushes, setPushes] = useState<PublicPushCheck[]>([])
@@ -158,15 +155,13 @@ export function App() {
     }).dispose
   }, [slug, closed, stripBars, lang])
 
-  const [savedView, setSavedView] = useState<ViewMode | null>(() => {
-    const v = readPref("localStorage", "view_mode")
-    return v === "grid" || v === "compact" || v === "table" || v === "matrix" || v === "map" ? v : null
-  })
+  const [savedView, pickView] = usePreference<ViewMode | null>("view_mode", value =>
+    value === "grid" || value === "compact" || value === "table" || value === "matrix" || value === "map" ? value : null,
+  )
   const view: ViewMode = savedView ?? cfg?.default_view ?? "grid"
   const [MapView, warmMap] = useMapView(view === "map")
   const [SecondaryView, warmViews] = useSecondary(view !== "map" && view !== "grid")
   const warmExtra = useCallback(() => { warmViews(); warmMap() }, [warmViews, warmMap])
-  const pickView = (next: ViewMode) => { setSavedView(next); savePref("localStorage", "view_mode", next) }
 
   const hoverOn = cfg ? hasAnyHoverSection(cfg) : false
   const hover = useHoverController({
@@ -177,15 +172,17 @@ export function App() {
 
   const [query, setQuery] = useState("")
   const needle = query.trim().toLowerCase()
-  const [grpMode, setGrpMode] = useState<"group" | "region">(() => (readPref("localStorage", "rustprobe_group_mode") === "region" ? "region" : "group"))
+  const [grpMode, setGrpMode] = usePreference<"group" | "region">("rustprobe_group_mode", mode =>
+    mode === "region" ? "region" : "group",
+  )
   const [grp, setGrp] = useState<string | null>(null)
   const [reg, setReg] = useState<string | null>(null)
   const [stFilter, setStFilter] = useState<StatusFilter>("all")
   const [sortBy, setSortBy] = useState<SortOption>("default")
   const [asc, setAsc] = useState(false)
   const searchEl = useQuickSearch(!slug && nodeId === null && shareNode === undefined)
-  const [mutedNotice, setMutedNotice] = useState(() => readPref("sessionStorage", "dismissed_notice"))
-  const [mutedInc, setMutedInc] = useState(() => readPref("sessionStorage", "dismissed_incidents"))
+  const [mutedNotice, setMutedNotice] = useDismissed("dismissed_notice")
+  const [mutedInc, setMutedInc] = useDismissed("dismissed_incidents")
 
   const fetchMe = useCallback(() => api<MeResponse>("/me").then(
     me => updateViewer({ me, meErr: "" }),
@@ -304,7 +301,7 @@ export function App() {
       <Flow column align="stretch" gap={0} className="rp-scale-shell flex-1">
         <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={() => openNode(null)} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
         <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-4 pt-4 sm:px-6">
-          <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => { setMutedInc(incKey); savePref("sessionStorage", "dismissed_incidents", incKey) }} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) { setMutedNotice(cfg.notice); savePref("sessionStorage", "dismissed_notice", cfg.notice) } }} />
+          <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => setMutedInc(incKey)} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) setMutedNotice(cfg.notice) }} />
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><Skeleton height="h-20" /><Skeleton height="h-80" /></Stack>
               : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)
@@ -315,7 +312,7 @@ export function App() {
             <>
               <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
-              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={(m) => { setGrpMode(m); savePref("localStorage", "rustprobe_group_mode", m) }} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
+              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()

@@ -1,5 +1,4 @@
-import { Surface, Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
+import { Surface, Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
 import type { Node } from "@/lib/fleetClient"
 import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"

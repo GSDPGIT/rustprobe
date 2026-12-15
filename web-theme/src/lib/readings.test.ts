@@ -8,6 +8,7 @@ import { selectTopStripChecks } from "../components/LinkHealthStrip"
 import { hasHomelabTelemetry, hasNetSecurityTelemetry } from "../components/NodeWorkspace"
 import { formatIncidentTimestamp, incidentSeverityMeta, incidentStatusMeta } from "../components/StatusPage"
 import themeManifest from "../../theme.json"
+import type { NodeDelta, WsFrame } from "./wsMerge"
 import { applyWsFrame, groupsOf, incidentBody, isIncidentActive, normalizeFocusProbes, safeNodes, sample, speedHistory, type Incident, type Node } from "./fleetClient"
 import { axisBytes, axisTop, clampZoomRange, computeSeriesStats, despike, inferIntervalSec, percentile, quarters, RATE_FLOOR, rateAxis, timeTicks, windows, withGaps } from "./plotScales"
 import { DEFAULT_CONFIG, getStudioSkin, hasAnyHoverSection, isStudioSkin, isValidWallpaperUrl, LAYOUTS, LEGACY_SKIN_MAP, MAX_CUSTOM_CSS_LEN, normalizeConfig, PALETTES_BY_LAYOUT, sanitizeCustomCss, STUDIO_SKINS, type LayoutId, type LegacyLayoutId, type PaletteId, type PlaceholderColor, type SkinId } from "./appearanceSchema"
@@ -209,6 +210,16 @@ describe("api safety, fleet status & theme config validation", () => {
   })
 })
 
+// Exercise both wire forms: explicitly empty removals and omitted removals.
+function fastFrame(ts: number, sample: Omit<NodeDelta, "id" | "online" | "last_seen">, removed?: number[]): WsFrame {
+  return {
+    type: "delta",
+    ts,
+    upserts: [{ id: 1, online: true, last_seen: ts, ...sample }],
+    ...(removed && { removed }),
+  }
+}
+
 describe("v4.0 incremental WS delta lossless merge & status page helpers", () => {
   const makeRichNode = (id: number, name: string): Node =>
     ({
@@ -256,41 +267,31 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     expect(snap.incidents).toEqual([inc])
 
     // 2. Fast-only delta on node #1 (no `node` object attached)
-    const afterFast = applyWsFrame(snap.nodes, {
-      type: "delta",
-      ts: 1764615002,
-      upserts: [
-        {
-          id: 1,
-          online: true,
-          last_seen: 1764615002,
-          last_seen_ago: 0,
-          mute_until: 0,
-          day_rx: 150,
-          day_tx: 260,
-          month_rx: 1050,
-          month_tx: 2060,
-          month_used: 3110,
-          total_rx: 5050,
-          total_tx: 6060,
-          fast: {
-            uptime: 3602,
-            cpu: 48.8,
-            mem_used: 3 * 1024 ** 3,
-            net_rx: 98_304,
-            net_tx: 49_152,
-            disk_used: 21 * 1024 ** 3,
-            swap_used: 128,
-            tcp: 39,
-            udp: 11,
-            procs: 112,
-            temp: 51.2,
-            oom_kills: 2,
-          },
-        },
-      ],
-      removed: [],
-    })
+    const afterFast = applyWsFrame(snap.nodes, fastFrame(1764615002, {
+      last_seen_ago: 0,
+      mute_until: 0,
+      day_rx: 150,
+      day_tx: 260,
+      month_rx: 1050,
+      month_tx: 2060,
+      month_used: 3110,
+      total_rx: 5050,
+      total_tx: 6060,
+      fast: {
+        uptime: 3602,
+        cpu: 48.8,
+        mem_used: 3 * 1024 ** 3,
+        net_rx: 98_304,
+        net_tx: 49_152,
+        disk_used: 21 * 1024 ** 3,
+        swap_used: 128,
+        tcp: 39,
+        udp: 11,
+        procs: 112,
+        temp: 51.2,
+        oom_kills: 2,
+      },
+    }, []))
 
     const merged1 = afterFast.nodes[0]
     expect(merged1.metrics?.cpu).toBe(48.8)
@@ -476,35 +477,26 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
     expect(hasNetSecurityTelemetry(homelabNode)).toBe(true)
 
     // Preserves Homelab & NetDiag fields across 2s fast-only WebSocket delta frames
-    const afterDelta = applyWsFrame([homelabNode], {
-      type: "delta",
-      ts: 1764616000,
-      upserts: [
-        {
-          id: 1,
-          online: true,
-          last_seen: 1764616000,
-          day_rx: 200,
-          day_tx: 200,
-          month_rx: 600,
-          month_tx: 600,
-          total_rx: 1200,
-          total_tx: 1200,
-          fast: {
-            uptime: 1002,
-            cpu: 19.5,
-            mem_used: 600,
-            net_rx: 4096,
-            net_tx: 2048,
-            disk_used: 8192,
-            swap_used: 0,
-            tcp: 14,
-            udp: 3,
-            procs: 52,
-          },
-        },
-      ],
-    })
+    const afterDelta = applyWsFrame([homelabNode], fastFrame(1764616000, {
+      day_rx: 200,
+      day_tx: 200,
+      month_rx: 600,
+      month_tx: 600,
+      total_rx: 1200,
+      total_tx: 1200,
+      fast: {
+        uptime: 1002,
+        cpu: 19.5,
+        mem_used: 600,
+        net_rx: 4096,
+        net_tx: 2048,
+        disk_used: 8192,
+        swap_used: 0,
+        tcp: 14,
+        udp: 3,
+        procs: 52,
+      },
+    }))
     expect(afterDelta.nodes[0].metrics?.pve?.lxc_running).toBe(6)
     expect(afterDelta.nodes[0].metrics?.ups?.charge_pct).toBe(74)
     expect(afterDelta.nodes[0].metrics?.zfs?.[0].name).toBe("tank")

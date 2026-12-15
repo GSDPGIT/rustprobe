@@ -1,5 +1,4 @@
-import type { ComponentChildren } from "preact"
-import { Tracks, Action, Flow, Stack, Tiles } from "@/components/Layout"
+import { Tracks, Action, Flow, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
 import { useMemo } from "preact/hooks"
 import type { Node, PublicPushCheck } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"

@@ -165,8 +165,7 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
 export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; onOpen: (id: number) => void; onWarmDetail: () => void }) {
   const [hours, setHours] = useState(24)
   const [carrier, setCarrier] = useState<MatrixCarrierCategory>("all")
-  const [sortKey, setSortKey] = useState<MatrixSortKey>("default")
-  const [sortDir, setSortDir] = useState<MatrixSortDir>("asc")
+  const [[sortKey, sortDir], setSort] = useState<[MatrixSortKey, MatrixSortDir]>(["default", "asc"])
   const [overflow, setOverflow] = useState(false)
   const [moreRight, setMoreRight] = useState(false)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -200,26 +199,24 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
   )
 
   const toggleSort = useCallback((k: "health" | "avg" | number) => {
-    const first: MatrixSortDir = k === "health" ? "desc" : "asc"
-    const second: MatrixSortDir = k === "health" ? "asc" : "desc"
-    if (activeSort !== k) { setSortKey(k); setSortDir(first) }
-    else if (sortDir === first) setSortDir(second)
-    else { setSortKey("default"); setSortDir("asc") }
+    const first = k === "health" ? "desc" : "asc"
+    if (activeSort !== k) setSort([k, first])
+    else if (sortDir === first) setSort([k, first === "asc" ? "desc" : "asc"])
+    else setSort(["default", "asc"])
   }, [activeSort, sortDir])
 
   const ready = !err && Boolean(data) && tracked.length > 0 && tasks.length > 0
   const syncScroll = useCallback(() => {
-    const el = scrollerRef.current
-    if (!el) { setOverflow(false); setMoreRight(false); return }
-    setOverflow(el.scrollWidth - el.clientWidth > 8)
-    setMoreRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 8)
-  }, [])
+    const el = ready ? scrollerRef.current : null
+    const extra = el ? el.scrollWidth - el.clientWidth : 0
+    setOverflow(extra > 8)
+    setMoreRight(extra - (el?.scrollLeft ?? 0) > 8)
+  }, [ready])
 
   useEffect(() => {
-    if (!ready) { setOverflow(false); setMoreRight(false); return }
     syncScroll()
     const el = scrollerRef.current
-    if (!el || typeof ResizeObserver === "undefined") return
+    if (!ready || !el || typeof ResizeObserver === "undefined") return
     const ro = new ResizeObserver(syncScroll)
     ro.observe(el)
     return () => ro.disconnect()

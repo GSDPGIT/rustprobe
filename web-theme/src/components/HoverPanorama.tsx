@@ -1,6 +1,5 @@
 import { useEscape, useSeries } from "@/lib/lifetime"
-import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
+import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"

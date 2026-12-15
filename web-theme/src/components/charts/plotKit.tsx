@@ -85,13 +85,16 @@ export function findNearest<T extends { ts: number }>(rows: T[], target: number)
 }
 
 type XY = { x: number; y: number }
-const xyStr = (p: XY) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`
+const xy = (x: number, y: number) => `${x.toFixed(1)},${y.toFixed(1)}`
 
 function monotoneCurve(pts: XY[], smooth: boolean): string {
   const n = pts.length
-  if (!n) return ""
-  if (n === 1) return `M${xyStr(pts[0])}`
-  if (!smooth || n === 2) return pts.reduce((acc, pt, idx) => `${acc}${idx ? "L" : "M"}${xyStr(pt)}`, "")
+  // The segment collector routes singletons to dots.
+  let path = "M" + xy(pts[0].x, pts[0].y)
+  if (!smooth || n === 2) {
+    for (let i = 1; i < n; i++) path += "L" + xy(pts[i].x, pts[i].y)
+    return path
+  }
 
   // Adjacent secants suffice to compute each tangent. Keep just the
   // tangents: limiting an interval can still change both its endpoints.
@@ -123,11 +126,12 @@ function monotoneCurve(pts: XY[], smooth: boolean): string {
     slope = nextSlope
     span = nextSpan
   }
-  let path = `M${xyStr(pts[0])}`
   for (let i = 0; i < n - 1; i++) {
     const a = pts[i], b = pts[i + 1]
     const step = (b.x - a.x) / 3
-    path += `C${(a.x + step).toFixed(1)},${(a.y + tang[i] * step).toFixed(1)} ${(b.x - step).toFixed(1)},${(b.y - tang[i + 1] * step).toFixed(1)} ${xyStr(b)}`
+    const start = xy(a.x + step, a.y + tang[i] * step)
+    const end = xy(b.x - step, b.y - tang[i + 1] * step)
+    path += `C${start} ${end} ${xy(b.x, b.y)}`
   }
   return path
 }
@@ -216,26 +220,24 @@ export const AreaGradient = ({ id, color, topOpacity = 0.24, baseY }: { id: stri
   </linearGradient>
 )
 
-export function PlotAxes({ width, height, xTicks, fmtX, xOf, yTicks }: {
+export const PlotAxes = ({ width, height, xTicks, fmtX, xOf, yTicks }: {
   width: number; height: number; xTicks: number[]; fmtX: (ms: number) => string; xOf: (ts: number) => number; yTicks: { y: number; label: string }[]
-}) {
-  return (
-    <>
-      {yTicks.map((tick, idx) => (
-        <g key={idx}>
-          <line x1={PLOT_PAD.l} x2={width - PLOT_PAD.r} y1={tick.y} y2={tick.y} stroke="var(--border)" stroke-dasharray={idx === 0 ? undefined : "3 3"} />
-          <text x={PLOT_PAD.l - 8} y={tick.y + 3.5} text-anchor="end" className="tnum fill-muted-foreground text-[10px]">{tick.label}</text>
-        </g>
-      ))}
-      {xTicks.map((ts) => {
-        const x = xOf(ts)
-        return x < PLOT_PAD.l + 18 || x > width - PLOT_PAD.r - 18 ? null : (
-          <text key={ts} x={x} y={height - 5} text-anchor="middle" className="tnum fill-muted-foreground text-[10px]">{fmtX(ts)}</text>
-        )
-      })}
-    </>
-  )
-}
+}) => (
+  <>
+    {yTicks.map((tick, idx) => (
+      <g key={idx}>
+        <line x1={PLOT_PAD.l} x2={width - PLOT_PAD.r} y1={tick.y} y2={tick.y} stroke="var(--border)" stroke-dasharray={idx === 0 ? undefined : "3 3"} />
+        <text x={PLOT_PAD.l - 8} y={tick.y + 3.5} text-anchor="end" className="tnum fill-muted-foreground text-[10px]">{tick.label}</text>
+      </g>
+    ))}
+    {xTicks.map((ts) => {
+      const x = xOf(ts)
+      return x < PLOT_PAD.l + 18 || x > width - PLOT_PAD.r - 18 ? null : (
+        <text key={ts} x={x} y={height - 5} text-anchor="middle" className="tnum fill-muted-foreground text-[10px]">{fmtX(ts)}</text>
+      )
+    })}
+  </>
+)
 
 export const PlotOverlays = ({ dragRect, syncX, baseY }: { dragRect?: { x: number; w: number } | null; syncX: number | null; baseY: number }) => (
   <>
@@ -278,6 +280,17 @@ export const Plot = ({ width, height, sizing, ...attrs }: PlotProps) => (
 
 export interface TooltipEntry { color: string; label: string; val: string }
 
+export const tipLine = (
+  key: string | number, label: string, color: string, content: ComponentChildren, tone?: string,
+) => (
+  <Flow split key={key} gap={3} className="tnum">
+    <Inline gap={1.5} className={tone === undefined ? "text-muted-foreground" : "text-foreground/85"}>
+      <span className="size-2 rounded-full" style={{ backgroundColor: color }} />{label}
+    </Inline>
+    <span className={cn("font-semibold", tone ?? "text-foreground")}>{content}</span>
+  </Flow>
+)
+
 export function SyncChartCard({
   measureRef, title, readout, headerExtra, panelW, height, xTicks, fmtX, xOf, yTicks,
   syncX, dragRect, tooltip, activeTs, onPointerDown, onPointerMove, onPointerUp, onPointerLeave, onDblClick, children,
@@ -304,14 +317,7 @@ export function SyncChartCard({
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
           <PlotTip detail="resource" left={flipLeft} ts={activeTs}>
             <Stack space={0.5}>
-              {tooltip.map((entry) => (
-                <Flow split key={entry.label} gap={3} className="tnum">
-                  <Inline gap={1.5} className="text-muted-foreground">
-                    <span className="size-2 rounded-full" style={{ backgroundColor: entry.color }} />{entry.label}
-                  </Inline>
-                  <span className="font-semibold text-foreground">{entry.val}</span>
-                </Flow>
-              ))}
+              {tooltip.map(({ label, color, val }) => tipLine(label, label, color, val))}
             </Stack>
           </PlotTip>
         )}
