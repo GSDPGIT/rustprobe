@@ -243,7 +243,9 @@ export function widthAnchors(rows: Node[]) {
 
 // One observer per table keeps a jump in one synchronous commit. A table
 // with variable-height rows must also measure its preceding boundary row.
-const compactSlots = slotObserver(8, flushSync)
+// Compact slots reserve their full height. A small positive lead keeps
+// incremental scrolling smooth without mounting two extra rows on jumps.
+const compactSlots = slotObserver(4, flushSync)
 const variableSlots = slotObserver(84, flushSync, 8)
 const variableHeight = (n: Node) => Boolean(n.metrics) || (n.addresses?.length ?? 0) > 1
 export const fleetWindow = (nodes: Node[]) => nodes.some(variableHeight) ? variableSlots : compactSlots
