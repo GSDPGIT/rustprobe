@@ -48,9 +48,20 @@ macro_rules! input_models {
 mod scenarios;
 
 #[cfg(test)]
-#[macro_use]
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
+
+// Only Hub storage tests open a temporary Db. Both fixture types
+// use the same isolated check runner as the scenario suites.
+#[cfg(test)]
+macro_rules! storage_case {
+    ($case:ident, |$db:ident| $steps:block $(,)?) => {
+        scenarios!(@group check ($db = $crate::db::Db::open(":memory:")?) { $case $steps });
+    };
+    ($case:ident, $label:literal, |$dir:ident| $steps:block $(,)?) => {
+        scenarios!(@group check ($dir = $crate::scratch::TempDir::new($label)) { $case $steps });
+    };
+}
 
 mod agent_ws; mod api; mod auth; mod backup_remote; mod cbor_wire; mod crypto; mod db;
 mod ddns; mod egress; mod frontend; mod gitops; mod mcp; mod netdiag; mod notify;

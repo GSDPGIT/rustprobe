@@ -33,22 +33,3 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-
-// Fresh storage per test, never a suite-wide singleton. Keep the standard
-// harness names, per-case failure isolation and automatic directory cleanup.
-macro_rules! storage_case {
-    ($case:ident, |$db:ident| $steps:block $(,)?) => {
-        storage_case!(@run $case, $db, $crate::db::Db::open(":memory:")?, $steps);
-    };
-    ($case:ident, $label:literal, |$dir:ident| $steps:block $(,)?) => {
-        storage_case!(@run $case, $dir, $crate::scratch::TempDir::new($label), $steps);
-    };
-    (@run $case:ident, $fixture:ident, $open:expr, $steps:block) => {
-        #[test]
-        fn $case() -> anyhow::Result<()> {
-            let $fixture = $open;
-            $steps
-            Ok(())
-        }
-    };
-}

@@ -6,7 +6,6 @@
 mod scenarios;
 
 #[cfg(test)]
-#[macro_use]
 #[path = "../../test-support/scratch.rs"]
 mod scratch;
 
@@ -92,6 +91,23 @@ use tests::loopback;
 scenarios! {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     shared {
+        #[tokio::test]
+        async fn dual_stack_dial_prefers_ipv4_without_rewriting_ipv6_literals() {
+            let (_v4, endpoint) = loopback().await;
+            let port = endpoint.port();
+            let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
+                return eprintln!("skipped: no IPv6 loopback on the same port");
+            };
+            assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
+            let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port)).await.unwrap().collect();
+            if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
+                return eprintln!("skipped: localhost is not dual-stack");
+            }
+            let native = dial_hub("localhost", port, false).await.unwrap();
+            assert_eq!(native.peer_addr().unwrap(), addresses[0]);
+            assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
+        }
+
         pub(crate) async fn loopback() -> (tokio::net::TcpListener, SocketAddr) {
             let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let address = socket.local_addr().unwrap();
@@ -309,22 +325,6 @@ scenarios! {
             let err_line = format_error_chain(&dial_hub("127.0.0.1", 1, false).await.unwrap_err());
             assert!(err_line.starts_with("connect: 127.0.0.1:1: "));
             assert_eq!(err_line.matches("127.0.0.1").count(), 1);
-        }
-
-        dual_stack_dial_prefers_ipv4_without_rewriting_ipv6_literals {
-            let (_v4, endpoint) = loopback().await;
-            let port = endpoint.port();
-            let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
-                return eprintln!("skipped: no IPv6 loopback on the same port");
-            };
-            assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
-            let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port)).await.unwrap().collect();
-            if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
-                return eprintln!("skipped: localhost is not dual-stack");
-            }
-            let native = dial_hub("localhost", port, false).await.unwrap();
-            assert_eq!(native.peer_addr().unwrap(), addresses[0]);
-            assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
         }
     }
 
