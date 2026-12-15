@@ -28,21 +28,13 @@ const EN_GROUPS: Record<string, string> = {
   "欧洲骨干": "Europe Core",
 }
 
-const ZH_GROUPS: Record<string, string> = {
-  "North America": "北美优化",
-  "Asia-Pacific": "亚太精品",
-  "Europe Core": "欧洲骨干",
-}
+const ZH_GROUPS = Object.fromEntries(Object.entries(EN_GROUPS).map(([zh, en]) => [en, zh]))
 
 function makeBars(base = 100, dipIdx = -1): number[] {
   return Array.from({ length: 30 }, (_, i) => (i === dipIdx ? 98.4 : base))
 }
 
-type DemoSpec = {
-  id: number
-  name: string
-  country: string
-  group: string
+type DemoSpec = Required<Pick<Node, "id" | "name" | "country" | "group" | "price" | "os">> & {
   cpu: number
   cores: number
   memG: number
@@ -53,11 +45,9 @@ type DemoSpec = {
   txM: number
   monthG: number
   limitG: number
-  price: number
   cur: string
   cycle: string
   days: number
-  os: string
   cpuName: string
   sla: number
   dip: number
@@ -241,26 +231,25 @@ function buildDemoUnlocks(country: string, isEn: boolean) {
   ]
 }
 
+const byId = new Map(DEMO_SPECS.map(spec => [spec.id, spec]))
+
+function diagnostics(spec: DemoSpec, en: boolean) {
+  const routes = en ? spec.routes.map(r => ({
+    ...r,
+    line: r.line.replace(/直连/g, "Direct").replace(/软银/g, "SoftBank"),
+    detail: `${r.carrier} Direct`,
+  })) : spec.routes
+  return { routes, unlocks: buildDemoUnlocks(spec.country, en) }
+}
+
 export function localizeDemoNodes(nodes: Node[], isEn: boolean): Node[] {
-  return nodes.map((n) => {
-    const spec = DEMO_SPECS.find((s) => s.id === n.id)
-    const group = isEn
-      ? (EN_GROUPS[n.group ?? ""] ?? n.group)
-      : (ZH_GROUPS[n.group ?? ""] ?? n.group)
+  const names = isEn ? EN_GROUPS : ZH_GROUPS
+  return nodes.map(n => {
+    const spec = byId.get(n.id)
+    const group = names[n.group ?? ""] ?? n.group
     if (!spec || !n.metrics) return { ...n, group }
-    const routes = isEn
-      ? spec.routes.map((r) => ({
-          carrier: r.carrier,
-          line: r.line.replace(/直连/g, "Direct").replace(/软银/g, "SoftBank"),
-          detail: `${r.carrier} Direct`,
-          rtt_ms: r.rtt_ms,
-        }))
-      : spec.routes
-    return {
-      ...n,
-      group,
-      metrics: { ...n.metrics, routes, unlocks: buildDemoUnlocks(spec.country, isEn) },
-    }
+    const metrics = { ...n.metrics, ...diagnostics(spec, isEn) }
+    return { ...n, group, metrics }
   })
 }
 
@@ -271,9 +260,16 @@ export function buildDemoPreviewNodes(): Node[] {
   const miB = 1024 ** 2
 
   return DEMO_SPECS.map((s) => {
-    const memTotal = s.memG * giB
-    const diskTotal = s.diskG * giB
     const monthBytes = Math.round(s.monthG * giB)
+    const totals = {
+      mem_total: s.memG * giB,
+      disk_total: s.diskG * giB,
+      swap_total: 2 * giB,
+      total_rx: monthBytes * 4,
+      total_tx: Math.round(monthBytes * 3.6),
+      month_rx: Math.round(monthBytes * 0.52),
+      month_tx: Math.round(monthBytes * 0.48),
+    }
     const expDate = new Date(Date.now() + s.days * 86400_000).toISOString().slice(0, 10)
     return {
       id: s.id,
@@ -295,9 +291,7 @@ export function buildDemoPreviewNodes(): Node[] {
       virt: "kvm",
       cpu_name: s.cpuName,
       cpu_cores: s.cores,
-      mem_total: memTotal,
-      swap_total: 2 * giB,
-      disk_total: diskTotal,
+      ...totals,
       agent_version: "0.1.0",
       price: s.price,
       currency: s.cur,
@@ -307,10 +301,6 @@ export function buildDemoPreviewNodes(): Node[] {
       traffic_limit: s.limitG * giB,
       traffic_mode: "both",
       traffic_reset_day: 1,
-      total_rx: monthBytes * 4,
-      total_tx: Math.round(monthBytes * 3.6),
-      month_rx: Math.round(monthBytes * 0.52),
-      month_tx: Math.round(monthBytes * 0.48),
       month_used: monthBytes,
       month_start: new Date().toISOString().slice(0, 7) + "-01",
       day_rx: Math.round(monthBytes * 0.04),
@@ -319,31 +309,17 @@ export function buildDemoPreviewNodes(): Node[] {
         uptime: 86400 * (38 + s.id * 9),
         cpu: s.cpu,
         load: [Number((s.cpu / 40).toFixed(2)), Number((s.cpu / 44).toFixed(2)), Number((s.cpu / 50).toFixed(2))],
-        mem_total: memTotal,
-        mem_used: Math.round(memTotal * s.memPct),
-        mem_cached: Math.round(memTotal * 0.14),
-        swap_total: 2 * giB,
-        swap_used: Math.round(128 * miB),
-        disk_total: diskTotal,
-        disk_used: Math.round(diskTotal * s.diskPct),
+        ...totals,
+        mem_used: Math.round(totals.mem_total * s.memPct),
+        mem_cached: Math.round(totals.mem_total * 0.14),
+        swap_used: 128 * miB,
+        disk_used: Math.round(totals.disk_total * s.diskPct),
         net_rx: Math.round(s.rxM * miB),
         net_tx: Math.round(s.txM * miB),
-        total_rx: monthBytes * 4,
-        total_tx: Math.round(monthBytes * 3.6),
-        month_rx: Math.round(monthBytes * 0.52),
-        month_tx: Math.round(monthBytes * 0.48),
         tcp: 140 + s.id * 29,
         udp: 18 + s.id * 5,
         procs: 96 + s.id * 7,
-        routes: en
-          ? s.routes.map((r) => ({
-              carrier: r.carrier,
-              line: r.line.replace(/直连/g, "Direct").replace(/软银/g, "SoftBank"),
-              detail: `${r.carrier} Direct`,
-              rtt_ms: r.rtt_ms,
-            }))
-          : s.routes,
-        unlocks: buildDemoUnlocks(s.country, en),
+        ...diagnostics(s, en),
       },
     }
   })
@@ -396,144 +372,73 @@ function makePushSamples(baseMs: number, seed: number, count = 24, stepSec = 180
 /** Realistic direct + selective relay-to-landing checks:
  *  - 5 concise top-bar key-link pills (balanced width, never truncated on desktop)
  *  - 7 card-only (`group_name: "card"`) checks (2 more relay hops + 5 direct links) so all 12 cards show Row 1 telemetry. */
+type LinkCopy = { name: string; chain: string }
+function link(id: number, node_id: number, group_name: string, baseMs: number, zh: LinkCopy, en: LinkCopy) {
+  return { id, node_id, group_name, baseMs, zh, en }
+}
+
+const links = [
+  link(901, 3, "active", 32,
+    { name: "家里→HK-HKG CMI", chain: "家里宽带 → 深港直连 → HK-HKG · CMI Direct" },
+    { name: "HK-HKG CMI", chain: "Home → Direct → HK-HKG · CMI Direct" },
+  ),
+  link(902, 2, "exit:jp-tyo", 54,
+    { name: "家里→JP-TYO IIJ", chain: "家里宽带 → IIJ 直连 → JP-TYO · IIJ Edge" },
+    { name: "JP-TYO IIJ", chain: "Home → IIJ Direct → JP-TYO · IIJ Edge" },
+  ),
+  link(903, 1, "exit:us-lax", 148,
+    { name: "港→US-LAX CN2", chain: "家里宽带 → HK-HKG CMI 中转 → US-LAX · CN2 GIA Pro" },
+    { name: "HK→US-LAX CN2", chain: "Home → HK-HKG CMI Relay → US-LAX · CN2 GIA Pro" },
+  ),
+  link(904, 4, "exit:sg-sin", 74,
+    { name: "家里→SG-SIN BGP", chain: "家里宽带 → CMI 直连 → SG-SIN · BGP Native" },
+    { name: "SG-SIN BGP", chain: "Home → CMI Direct → SG-SIN · BGP Native" },
+  ),
+  link(905, 5, "exit:de-fra", 158,
+    { name: "家里→DE-FRA 9929", chain: "家里宽带 → AS9929 直连 → DE-FRA · 9929 Core" },
+    { name: "DE-FRA 9929", chain: "Home → AS9929 Direct → DE-FRA · 9929 Core" },
+  ),
+  link(906, 6, "card", 124,
+    { name: "港中转→圣何塞", chain: "HK-CMI 中转 → 跨洋海缆 → US-SJC 落地" },
+    { name: "HK Relay→SJC", chain: "HK-CMI Relay → Trans-Pacific → US-SJC" },
+  ),
+  link(907, 7, "card", 169,
+    { name: "家里→伦敦", chain: "家里宽带 → AS9929 直连 → UK-LON" },
+    { name: "Home→UK-LON", chain: "Home → AS9929 Direct → UK-LON" },
+  ),
+  link(908, 8, "card", 46,
+    { name: "家里→首尔", chain: "家里宽带 → CN2 直连 → KR-SEL" },
+    { name: "Home→KR-SEL", chain: "Home → CN2 Direct → KR-SEL" },
+  ),
+  link(909, 9, "card", 163,
+    { name: "家里→阿姆斯特丹", chain: "家里宽带 → AS9929 直连 → NL-AMS" },
+    { name: "Home→NL-AMS", chain: "Home → AS9929 Direct → NL-AMS" },
+  ),
+  link(910, 10, "card", 42,
+    { name: "家里→台北", chain: "家里宽带 → 厦门海缆直连 → TW-HiNet" },
+    { name: "Home→TW-TPE", chain: "Home → Subsea Direct → TW-HiNet" },
+  ),
+  link(911, 11, "card", 179,
+    { name: "家里→纽约", chain: "家里宽带 → AS9929 直连 → US-NYC" },
+    { name: "Home→US-NYC", chain: "Home → AS9929 Direct → US-NYC" },
+  ),
+  link(912, 12, "card", 38,
+    { name: "沪日IEPL→大阪", chain: "沪日 IEPL 中转 → 软银 BBTEC → JP-OSA 落地" },
+    { name: "SH IEPL→OSA", chain: "SH-JP IEPL Relay → SoftBank → JP-OSA" },
+  ),
+]
+
 export function buildDemoPublicPushChecks(): PublicPushCheck[] {
-  const en = isEnglishDemo()
+  const language = isEnglishDemo() ? "en" : "zh"
   const now = NOW()
-  const defs = [
-    // --- Top bar key links (5 detailed server names, sized cleanly for zero ellipsis) ---
-    {
-      id: 901,
-      nameZh: "家里→HK-HKG CMI",
-      nameEn: "HK-HKG CMI",
-      group: "active",
-      nodeId: 3,
-      chainZh: "家里宽带 → 深港直连 → HK-HKG · CMI Direct",
-      chainEn: "Home → Direct → HK-HKG · CMI Direct",
-      baseMs: 32,
-    },
-    {
-      id: 902,
-      nameZh: "家里→JP-TYO IIJ",
-      nameEn: "JP-TYO IIJ",
-      group: "exit:jp-tyo",
-      nodeId: 2,
-      chainZh: "家里宽带 → IIJ 直连 → JP-TYO · IIJ Edge",
-      chainEn: "Home → IIJ Direct → JP-TYO · IIJ Edge",
-      baseMs: 54,
-    },
-    {
-      id: 903,
-      nameZh: "港→US-LAX CN2",
-      nameEn: "HK→US-LAX CN2",
-      group: "exit:us-lax",
-      nodeId: 1,
-      chainZh: "家里宽带 → HK-HKG CMI 中转 → US-LAX · CN2 GIA Pro",
-      chainEn: "Home → HK-HKG CMI Relay → US-LAX · CN2 GIA Pro",
-      baseMs: 148,
-    },
-    {
-      id: 904,
-      nameZh: "家里→SG-SIN BGP",
-      nameEn: "SG-SIN BGP",
-      group: "exit:sg-sin",
-      nodeId: 4,
-      chainZh: "家里宽带 → CMI 直连 → SG-SIN · BGP Native",
-      chainEn: "Home → CMI Direct → SG-SIN · BGP Native",
-      baseMs: 74,
-    },
-    {
-      id: 905,
-      nameZh: "家里→DE-FRA 9929",
-      nameEn: "DE-FRA 9929",
-      group: "exit:de-fra",
-      nodeId: 5,
-      chainZh: "家里宽带 → AS9929 直连 → DE-FRA · 9929 Core",
-      chainEn: "Home → AS9929 Direct → DE-FRA · 9929 Core",
-      baseMs: 158,
-    },
-
-    // --- Card-only checks (2 clear relay examples + 5 clean direct links) ---
-    {
-      id: 906,
-      nameZh: "港中转→圣何塞",
-      nameEn: "HK Relay→SJC",
-      group: "card",
-      nodeId: 6,
-      chainZh: "HK-CMI 中转 → 跨洋海缆 → US-SJC 落地",
-      chainEn: "HK-CMI Relay → Trans-Pacific → US-SJC",
-      baseMs: 124,
-    },
-    {
-      id: 907,
-      nameZh: "家里→伦敦",
-      nameEn: "Home→UK-LON",
-      group: "card",
-      nodeId: 7,
-      chainZh: "家里宽带 → AS9929 直连 → UK-LON",
-      chainEn: "Home → AS9929 Direct → UK-LON",
-      baseMs: 169,
-    },
-    {
-      id: 908,
-      nameZh: "家里→首尔",
-      nameEn: "Home→KR-SEL",
-      group: "card",
-      nodeId: 8,
-      chainZh: "家里宽带 → CN2 直连 → KR-SEL",
-      chainEn: "Home → CN2 Direct → KR-SEL",
-      baseMs: 46,
-    },
-    {
-      id: 909,
-      nameZh: "家里→阿姆斯特丹",
-      nameEn: "Home→NL-AMS",
-      group: "card",
-      nodeId: 9,
-      chainZh: "家里宽带 → AS9929 直连 → NL-AMS",
-      chainEn: "Home → AS9929 Direct → NL-AMS",
-      baseMs: 163,
-    },
-    {
-      id: 910,
-      nameZh: "家里→台北",
-      nameEn: "Home→TW-TPE",
-      group: "card",
-      nodeId: 10,
-      chainZh: "家里宽带 → 厦门海缆直连 → TW-HiNet",
-      chainEn: "Home → Subsea Direct → TW-HiNet",
-      baseMs: 42,
-    },
-    {
-      id: 911,
-      nameZh: "家里→纽约",
-      nameEn: "Home→US-NYC",
-      group: "card",
-      nodeId: 11,
-      chainZh: "家里宽带 → AS9929 直连 → US-NYC",
-      chainEn: "Home → AS9929 Direct → US-NYC",
-      baseMs: 179,
-    },
-    {
-      id: 912,
-      nameZh: "沪日IEPL→大阪",
-      nameEn: "SH IEPL→OSA",
-      group: "card",
-      nodeId: 12,
-      chainZh: "沪日 IEPL 中转 → 软银 BBTEC → JP-OSA 落地",
-      chainEn: "SH-JP IEPL Relay → SoftBank → JP-OSA",
-      baseMs: 38,
-    },
-  ]
-
-  return defs.map((d, idx) => {
+  return links.map((d, idx) => {
     const samples = makePushSamples(d.baseMs, idx * 3 + 1, 24, 150)
     const latest = samples[samples.length - 1]?.ping_ms ?? d.baseMs
     return {
       id: d.id,
-      name: en ? d.nameEn : d.nameZh,
-      group_name: d.group,
-      node_id: d.nodeId,
-      chain: en ? d.chainEn : d.chainZh,
+      ...d[language],
+      group_name: d.group_name,
+      node_id: d.node_id,
       interval_secs: 60,
       grace_secs: 30,
       last_push_at: now - 10 - (idx % 6) * 3,
@@ -551,11 +456,7 @@ export function buildDemoPublicPushChecks(): PublicPushCheck[] {
 }
 
 export function buildDemoPushCheckHistory(id: number, hours: number): PushCheckSample[] {
-  const baseMap: Record<number, number> = {
-    901: 32, 902: 54, 903: 148, 904: 74, 905: 158, 906: 124,
-    907: 169, 908: 46, 909: 163, 910: 42, 911: 179, 912: 38,
-  }
-  const base = baseMap[id] ?? 65
+  const base = links.find(entry => entry.id === id)?.baseMs ?? 65
   const count = hours <= 1 ? 60 : hours <= 6 ? 120 : hours <= 24 ? 160 : 200
   const step = Math.max(60, Math.floor((hours * 3600) / count))
   return makePushSamples(base, id % 19 + 3, count, step)
@@ -639,7 +540,7 @@ export function buildDemoLatencyMatrix(hours: number): LatencyMatrixResponse {
 
 export function buildDemoNodeHistory(nodeId: number, hours: number) {
   const now = NOW()
-  const spec = DEMO_SPECS.find((s) => s.id === nodeId) ?? DEMO_SPECS[0]
+  const spec = byId.get(nodeId) ?? DEMO_SPECS[0]
   // Dense long-running telemetry points (60 for 1h, 120 for 6h, 180 for 24h, 240 for 7d/30d)
   const count = hours <= 1 ? 60 : hours <= 6 ? 120 : hours <= 24 ? 180 : 240
   const step = Math.max(60, Math.floor((hours * 3600) / count))

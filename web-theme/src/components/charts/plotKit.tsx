@@ -1,7 +1,7 @@
 import { FlexItem, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren, Ref } from "preact"
 import { useMemo, useState } from "preact/hooks"
-import { clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
+import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12
@@ -62,13 +62,7 @@ export function useContainerWidth(fallback = 520) {
 export function findNearest<T extends { ts: number }>(rows: T[], target: number): T | null {
   if (!rows.length) return null
   // Lower bound, preferring the newer point for exact midpoint ties.
-  let start = 0
-  let end = rows.length
-  while (start < end) {
-    const pivot = (start + end) >>> 1
-    if (rows[pivot].ts < target) start = pivot + 1
-    else end = pivot
-  }
+  const start = timeIndex(rows, target)
   const before = rows[start - 1]
   const after = rows[start]
   const nearest = !after || (before && target - before.ts < after.ts - target) ? before : after

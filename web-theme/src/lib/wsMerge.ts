@@ -89,12 +89,12 @@ const isNonNegNumber = (v: unknown): v is number => typeof v === "number" && Num
 function sanitizeNode(node: Node): Node {
   const m = node.metrics
   if (!m) return node
-  const ok =
-    REQUIRED_METRIC_KEYS.every((key) => isNonNegNumber(m[key])) &&
-    Array.isArray(m.load) &&
-    m.load.length === 3 &&
-    m.load.every(isNonNegNumber)
-  return ok ? node : { ...node, metrics: null }
+  const { load } = m
+  if (Array.isArray(load) && load.length === 3 && load.every(isNonNegNumber)) {
+    for (const key of REQUIRED_METRIC_KEYS) if (!isNonNegNumber(m[key])) return { ...node, metrics: null }
+    return node
+  }
+  return { ...node, metrics: null }
 }
 
 export const safeNodes = (nodes: Node[]): Node[] => nodes.map(sanitizeNode)
@@ -132,29 +132,33 @@ export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: N
     return { nodes: safeNodes(incoming), incidents }
   }
 
-  const dropped = new Set<number>(Array.isArray(pkt.removed) ? (pkt.removed as number[]) : [])
-  const nextList: Node[] = []
-  const posById = new Map<number, number>()
-  for (const node of prevNodes ?? []) {
-    if (dropped.has(node.id)) continue
-    posById.set(node.id, nextList.length)
-    nextList.push(node)
-  }
+  const remove = pkt.removed
+  const dropped = Array.isArray(remove) && remove.length ? new Set<number>(remove) : null
+  const base = prevNodes ?? []
+  const nextList = dropped ? base.filter(n => !dropped.has(n.id)) : base.slice()
+  const patches: NodeDelta[] = Array.isArray(pkt.upserts) ? pkt.upserts : []
 
-  const patches = Array.isArray(pkt.upserts) ? (pkt.upserts as NodeDelta[]) : []
+  // A heartbeat needs no lookup. Sparse updates scan backwards to keep the
+  // last matching slot, as the dense index does for duplicate IDs.
+  const dense = patches.length > 16 || patches.some(p => p?.node && p.id !== p.node.id)
+  const positions = dense ? new Map<number, number>() : null
+  if (positions) {
+    for (let i = 0; i < nextList.length; i++) positions.set(nextList[i].id, i)
+  }
   for (const patch of patches) {
-    if (!patch || typeof patch.id !== "number" || dropped.has(patch.id)) continue
-    const slot = posById.get(patch.id)
+    if (typeof patch?.id !== "number" || dropped?.has(patch.id)) continue
+    let slot = positions ? positions.get(patch.id) ?? -1 : nextList.length - 1
+    if (!positions) while (slot >= 0 && nextList[slot].id !== patch.id) slot--
     if (patch.node && typeof patch.node === "object") {
       const clean = sanitizeNode(patch.node)
-      if (slot !== undefined) nextList[slot] = clean
+      if (slot >= 0) nextList[slot] = clean
       else {
-        posById.set(clean.id, nextList.length)
+        positions?.set(clean.id, nextList.length)
         nextList.push(clean)
       }
       continue
     }
-    if (slot === undefined) continue
+    if (slot < 0) continue
     const prior = nextList[slot]
     nextList[slot] = sanitizeNode({
       ...prior,
@@ -179,10 +183,11 @@ export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: N
   // against the visitor's clock or invent an age for an unprovisioned node.
   const now = pkt.ts
   if (typeof now === "number" && Number.isFinite(now) && now > 0) {
-    for (const [index, node] of nextList.entries()) {
+    for (let i = 0; i < nextList.length; i++) {
+      const node = nextList[i]
       if (node.online || !(node.last_seen > 0)) continue
       const age = Math.max(0, now - node.last_seen)
-      if (age !== node.last_seen_ago) nextList[index] = { ...node, last_seen_ago: age }
+      if (age !== node.last_seen_ago) nextList[i] = { ...node, last_seen_ago: age }
     }
   }
   return { nodes: nextList, incidents }

@@ -139,75 +139,91 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
 
 export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
   const { t } = useI18n()
-  const [data, setData] = useState<StatusPageData | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState("")
-  const [lastSuccess, setLastSuccess] = useState<Date | null>(null)
-  const inFlight = useRef(false)
+  const [{ data, loading, err, lastSuccess }, setStatus] = useState({
+    data: null as StatusPageData | null,
+    lastSuccess: null as Date | null,
+    loading: true,
+    err: "",
+  })
+  const inFlight = useRef<Promise<StatusPageData> | null>(null)
   const [logoFailed, setLogoFailed] = useState(false)
   const [exportedKind, setExportedKind] = useState<"png" | "csv" | "">("")
   const [subOpen, setSubOpen] = useState(false)
   const [SubModal, setSubModal] = useState<ComponentType<StatusSubscribeModalProps> | null>(null)
 
   const openSubscribe = useCallback(() => { setSubOpen(true); void fetchSubModal().then((Comp) => setSubModal(() => Comp)) }, [])
-  const fetchStatus = useCallback(async (quiet = false) => {
+  const fetchStatus = useCallback((quiet = false) => {
     if (inFlight.current) return
-    inFlight.current = true
-    if (!quiet) setLoading(true)
-    try {
-      // Polling supplies the retry; do not hide six consecutive timeouts.
-      const res = await api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
-      setData({ ...res, nodes: safeNodes(res.nodes ?? []) })
-      setLastSuccess(new Date())
-      setErr("")
-    } catch (e) {
-      setErr(e instanceof Error && e.message ? e.message : "刷新失败")
-    } finally {
-      inFlight.current = false
-      setLoading(false)
-    }
+    if (!quiet) setStatus(previous => ({ ...previous, loading: true }))
+    const request = api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
+    inFlight.current = request
+    void request.then(response => {
+      if (inFlight.current !== request) return
+      const nodes = safeNodes(response.nodes ?? []).sort((a, b) => a.sort - b.sort || a.id - b.id)
+      setStatus({ data: { ...response, nodes }, lastSuccess: new Date(), loading: false, err: "" })
+    }).catch(reason => {
+      if (inFlight.current !== request) return
+      const err = reason instanceof Error && reason.message ? reason.message : "刷新失败"
+      setStatus(previous => ({ ...previous, loading: false, err }))
+    }).finally(() => {
+      if (inFlight.current === request) inFlight.current = null
+    })
   }, [slug])
 
   useEffect(() => {
-    setLogoFailed(false); fetchStatus(false)
+    setLogoFailed(false)
+    fetchStatus()
     const timer = setInterval(() => fetchStatus(true), 15_000)
-    return () => clearInterval(timer)
+    return () => {
+      inFlight.current = null
+      clearInterval(timer)
+    }
   }, [fetchStatus])
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
 
-  const nodes = useMemo(() => [...(data?.nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [data?.nodes])
-  const fleetSla = useMemo(() => {
-    if (data?.fleet_sla_30d != null && Number.isFinite(data.fleet_sla_30d)) return data.fleet_sla_30d
-    const withSla = nodes.filter((n) => typeof n.sla_30d === "number")
-    return withSla.length ? withSla.reduce((acc, n) => acc + (n.sla_30d ?? 0), 0) / withSla.length : null
-  }, [data?.fleet_sla_30d, nodes])
-  const incidents = useMemo(() => data?.incidents ?? [], [data?.incidents])
+  const nodes = useMemo(() => data?.nodes ?? [], [data])
+  const incidents = useMemo(() => data?.incidents ?? [], [data])
   const activeIncidents = useMemo(() => incidents.filter(isIncidentActive), [incidents])
+  const { fleetSla, groupedNodes, down, tracked, maintenance, hasSvcDown, online } = useMemo(() => {
+    let total = 0, samples = 0
+    let down = 0, tracked = 0, maintenance = 0, online = 0
+    let hasSvcDown = false
+    const groups = bucketBy(nodes, node => {
+      if (typeof node.sla_30d === "number") {
+        total += node.sla_30d
+        samples++
+      }
+      if (deployed(node) || node.online || node.sla_30d != null) {
+        tracked++
+        if (isInMaintenance(node)) maintenance++
+        else if (!node.online) down++
+      }
+      if (node.online) {
+        online++
+        hasSvcDown ||= Boolean(node.metrics?.services?.some(s => !s.ok))
+      }
+      return node.group?.trim() || "核心服务节点"
+    })
+    const given = data?.fleet_sla_30d
+    const fleetSla = given != null && Number.isFinite(given) ? given : samples ? total / samples : null
+    return { fleetSla, groupedNodes: [...groups], down, tracked, maintenance, hasSvcDown, online }
+  }, [data, nodes])
 
   const hero = useMemo(() => {
-    const deployedNodes = nodes.filter((n) => deployed(n) || n.online || n.sla_30d != null)
-    const downUnmuted = deployedNodes.filter((n) => !n.online && !isInMaintenance(n))
-    const inMaintNodes = deployedNodes.filter((n) => isInMaintenance(n))
-    const hasSvcDown = nodes.some((n) => n.online && n.metrics?.services?.some((s) => !s.ok))
     const hasCrit = activeIncidents.some((inc) => (inc.severity || "").toLowerCase() === "critical")
-    const maintOnly = !downUnmuted.length && !hasSvcDown && (inMaintNodes.length > 0 || (activeIncidents.length > 0 &&
+    const maintOnly = !down && !hasSvcDown && (maintenance > 0 || (activeIncidents.length > 0 &&
       activeIncidents.every((i) => ["scheduled", "maintenance"].includes(i.status.toLowerCase()) || (i.severity || "").toLowerCase() === "maintenance")))
-    if (hasCrit || (deployedNodes.length > 0 && downUnmuted.length >= Math.ceil(deployedNodes.length / 2))) {
+    if (hasCrit || (tracked > 0 && down >= Math.ceil(tracked / 2))) {
       return { tone: "outage" as const, en: "Major System Outage", zh: t("spOutage"), hex: "#f43f5e", border: "border-danger/35 bg-gradient-to-r from-danger/[0.09] via-card to-card", dot: "bg-danger", badge: "bg-danger/14 text-danger ring-danger/30" }
     }
     if (maintOnly) {
       return { tone: "maint" as const, en: "Scheduled Maintenance", zh: t("spMaint"), hex: "#38bdf8", border: "border-maint/35 bg-gradient-to-r from-maint/[0.09] via-card to-card", dot: "bg-maint", badge: "bg-maint/14 text-maint ring-maint/30" }
     }
-    if (downUnmuted.length > 0 || hasSvcDown || activeIncidents.length > 0) {
+    if (down > 0 || hasSvcDown || activeIncidents.length > 0) {
       return { tone: "degraded" as const, en: "Partial System Degradation", zh: t("spDegraded"), hex: "#f59e0b", border: "border-warn/35 bg-gradient-to-r from-warn/[0.09] via-card to-card", dot: "bg-warn", badge: "bg-warn/15 text-warn ring-warn/32" }
     }
     return { tone: "ok" as const, en: "All Systems Operational", zh: t("spAllOk"), hex: "#10b981", border: "border-online/30 bg-gradient-to-r from-online/[0.08] via-card to-card", dot: "bg-online dot-pulse", badge: "bg-online/12 text-online ring-online/25" }
-  }, [nodes, activeIncidents, t])
-
-  const groupedNodes = useMemo(
-    () => [...bucketBy(nodes, (n) => n.group?.trim() || "核心服务节点")],
-    [nodes],
-  )
+  }, [down, tracked, maintenance, hasSvcDown, activeIncidents, t])
 
   const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = useMemo(
     () => matrixScope(nodes, data?.matrix), [nodes, data?.matrix],
@@ -308,7 +324,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                     <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset", hero.badge)}>{hero.zh}</span>
                   </Flow>
                   <p className="tnum text-xs text-muted-foreground">
-                    当前监控 {nodes.length} 个服务节点 · 在线 {nodes.filter((n) => n.online).length}/{nodes.length}
+                    当前监控 {nodes.length} 个服务节点 · 在线 {online}/{nodes.length}
                     {activeIncidents.length > 0 && ` · ${activeIncidents.length} 项进行中事件`}
                   </p>
                 </Stack>

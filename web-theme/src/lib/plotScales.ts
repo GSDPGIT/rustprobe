@@ -105,9 +105,27 @@ export function prepareResources(points: MetricPoint[]) {
   return { rows, hasDiskIo, hasExtended }
 }
 
+type Timed = { ts: number }
+
+// Series are chronological. Include all duplicates on both zoom boundaries.
+export function timeIndex(rows: Timed[], ts: number, after = false) {
+  let lo = 0, hi = rows.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    const at = rows[mid].ts
+    if (at < ts || (after && at === ts)) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+export function timeSlice<T extends Timed>(rows: T[], [from, to]: [number, number]) {
+  return rows.slice(timeIndex(rows, from), timeIndex(rows, to, true))
+}
+
 export function clipWindow<T extends { ts: number }>(rows: T[], zoom: [number, number] | null): T[] {
   if (!zoom) return rows
-  const inside = rows.filter((r) => r.ts >= zoom[0] && r.ts <= zoom[1])
+  const inside = timeSlice(rows, zoom)
   return inside.length >= 2 ? inside : rows
 }
 

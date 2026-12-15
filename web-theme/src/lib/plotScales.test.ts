@@ -16,6 +16,8 @@ it("keeps original history and window-independent feature flags when zooming", (
   })
   expect(clipWindow(rows, [1000, 2000])).toEqual(rows.slice(0, 2))
   expect(clipWindow(rows, [2000, 2500])).toBe(rows)
+  const repeated = [rows[0], rows[1], rows[1], rows[2]]
+  expect(clipWindow(repeated, [2000, 2000])).toEqual([rows[1], rows[1]])
   expect(clipWindow(rows, null)).toBe(rows)
   expect(points[0]).toEqual(sample(1))
 })

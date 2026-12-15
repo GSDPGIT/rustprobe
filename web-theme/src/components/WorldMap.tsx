@@ -203,7 +203,32 @@ function rankRegions(fleet: readonly Node[]) {
       entry.tx += live.net_tx
     }
   }
-  return [...index.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
+  const clusters = [...index.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
+  let totalRx = 0, totalTx = 0
+  const active: ReturnType<typeof region>[] = []
+  for (const c of clusters) {
+    totalRx += c.rx
+    totalTx += c.tx
+    if (c.online > 0 && c.code !== "UN") active.push(c)
+  }
+  const arcs: ReturnType<typeof arcBetween>[] = []
+  for (let i = 0; i < Math.min(3, active.length); i++) {
+    for (let j = i + 1; j < active.length && arcs.length < 16; j++) {
+      arcs.push(arcBetween(active[i], active[j]))
+    }
+  }
+  return { index, clusters, arcs, totalRx, totalTx }
+}
+
+type Region = ReturnType<typeof region>
+function arcBetween(a: Region, b: Region) {
+  const id = [a.code, b.code].sort().join("-")
+  const distance = Math.hypot(b.x - a.x, b.y - a.y)
+  const arch = Math.min(92, Math.max(22, distance * 0.22))
+  const cx = +((a.x + b.x) / 2).toFixed(1)
+  const cy = +(Math.min(a.y, b.y) - arch * 0.65).toFixed(1)
+  const d = `M${a.x},${a.y} Q${cx},${cy} ${b.x},${b.y}`
+  return { id, d, a, b, cx, cy }
 }
 
 export type MapProps = {
@@ -217,42 +242,8 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   const arcGradId = `arc-pulse-${uid}`
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
-  const clusters = useMemo(() => rankRegions(nodes), [nodes])
-
-  // Build clean backbone pulse arcs connecting active online clusters
-  const arcs = useMemo(() => {
-    const active = clusters.filter((c) => c.online > 0 && c.code !== "UN")
-    if (active.length < 2) return []
-    const pairs: {
-      id: string
-      d: string
-      highlight: boolean
-      x0: number
-      y0: number
-      cx: number
-      cy: number
-      x1: number
-      y1: number
-    }[] = []
-    // Anchor pairs already visited have a lower index. Stop at the visible arc budget.
-    for (let i = 0; i < Math.min(3, active.length); i++) {
-      const a = active[i]
-      for (let j = i + 1; j < active.length && pairs.length < 16; j++) {
-        const b = active[j]
-        const key = a.code < b.code ? `${a.code}-${b.code}` : `${b.code}-${a.code}`
-        const dx = b.x - a.x
-        const dy = b.y - a.y
-        const dist = Math.hypot(dx, dy)
-        const arch = Math.min(92, Math.max(22, dist * 0.22))
-        const cxNum = +((a.x + b.x) / 2).toFixed(1)
-        const cyNum = +(Math.min(a.y, b.y) - arch * 0.65).toFixed(1)
-        const d = `M${a.x},${a.y} Q${cxNum},${cyNum} ${b.x},${b.y}`
-        const highlight = selectedCode === a.code || selectedCode === b.code
-        pairs.push({ id: key, d, highlight, x0: a.x, y0: a.y, cx: cxNum, cy: cyNum, x1: b.x, y1: b.y })
-      }
-    }
-    return pairs
-  }, [clusters, selectedCode])
+  const { clusters, arcs, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
+  const activeCluster = selectedCode === null ? null : index.get(selectedCode)
 
   const { t } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -311,19 +302,20 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
       // 2. Submarine cable light comets along quadratic Bezier arcs
       for (let i = 0; i < curArcs.length; i++) {
         const arc = curArcs[i]
-        const dimmed = sel !== null && !arc.highlight
-        if (dimmed) continue
+        const highlight = arc.a.code === sel || arc.b.code === sel
+        if (sel !== null && !highlight) continue
+        const radius = highlight ? 7.5 : 5.5
         const u = ((nowMs * 0.00038 + i * 0.13) % 1 + 1) % 1
         const inv = 1 - u
-        const px = inv * inv * arc.x0 + 2 * inv * u * arc.cx + u * u * arc.x1
-        const py = inv * inv * arc.y0 + 2 * inv * u * arc.cy + u * u * arc.y1
+        const px = inv * inv * arc.a.x + 2 * inv * u * arc.cx + u * u * arc.b.x
+        const py = inv * inv * arc.a.y + 2 * inv * u * arc.cy + u * u * arc.b.y
 
-        const grad = ctx.createRadialGradient(px, py, 0.5, px, py, arc.highlight ? 7.5 : 5.5)
+        const grad = ctx.createRadialGradient(px, py, 0.5, px, py, radius)
         grad.addColorStop(0, "rgba(52, 211, 153, 0.95)")
         grad.addColorStop(0.45, "rgba(59, 130, 246, 0.55)")
         grad.addColorStop(1, "rgba(59, 130, 246, 0)")
         ctx.beginPath()
-        ctx.arc(px, py, arc.highlight ? 7.5 : 5.5, 0, Math.PI * 2)
+        ctx.arc(px, py, radius, 0, Math.PI * 2)
         ctx.fillStyle = grad
         ctx.fill()
       }
@@ -339,14 +331,6 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
   }, [])
-
-  const activeCluster = useMemo(
-    () => clusters.find((c) => c.code === selectedCode) ?? null,
-    [clusters, selectedCode],
-  )
-
-  const totalRx = clusters.reduce((s, c) => s + c.rx, 0)
-  const totalTx = clusters.reduce((s, c) => s + c.tx, 0)
 
   return (
     <div className="grid gap-3.5 xl:grid-cols-[1fr_360px]">
@@ -412,7 +396,8 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
             {/* Submarine / Cross-region animated pulse arcs */}
             <g>
               {arcs.map((arc) => {
-                const dimmed = selectedCode !== null && !arc.highlight
+                const highlight = arc.a.code === selectedCode || arc.b.code === selectedCode
+                const dimmed = selectedCode !== null && !highlight
                 return (
                   <g key={arc.id} style={{ opacity: dimmed ? 0.18 : 1, transition: "opacity 200ms ease" }}>
                     <path
@@ -426,7 +411,7 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
                       d={arc.d}
                       fill="none"
                       stroke={`url(#${arcGradId})`}
-                      stroke-width={arc.highlight ? "2.2" : "1.6"}
+                      stroke-width={highlight ? "2.2" : "1.6"}
                       stroke-linecap="round"
                       stroke-dasharray="8 28"
                       className="map-arc-flow"

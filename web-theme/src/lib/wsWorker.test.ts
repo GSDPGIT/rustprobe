@@ -32,6 +32,18 @@ it("keeps the REST seed until a live baseline and discards later seeds", async (
     expect(worker.postMessage).toHaveBeenCalledTimes(2)
     send({ ...seed, epoch: 2 })
     expect(worker.postMessage).toHaveBeenLastCalledWith({ type: "frame", source: "seed", epoch: 2, ...seeded })
+
+    const live = Array.from({ length: 4 }, (_, id) => ({ id, online: true, metrics: null }))
+    const ingest = (data: object) => send({ cmd: "ingest", epoch: 2, data: JSON.stringify(data) })
+    ingest({ type: "snapshot", nodes: live })
+    ingest({ type: "delta", ts: 50, upserts: [{ id: 2, node: { ...live[2], online: false } }] })
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenLastCalledWith({
+      type: "changes", epoch: 2, size: 4, updates: [[2, { ...live[2], online: false }]],
+    }))
+    ingest({ type: "delta", ts: 51, removed: [2] })
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenLastCalledWith({
+      type: "frame", source: "stream", epoch: 2, nodes: [live[0], live[1], live[3]],
+    }))
   } finally {
     vi.unstubAllGlobals()
   }

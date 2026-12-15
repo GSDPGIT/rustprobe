@@ -7,6 +7,7 @@ export type WorkerCmd =
   | { cmd: "ingest"; data: string | Blob | ArrayBuffer }
 
 type WorkerEvent =
+  | { type: "changes"; size: number; updates: [number, Node][]; incidents?: Incident[] }
   | { type: "frame"; source: "stream" | "seed"; nodes: Node[]; incidents?: Incident[] }
   | { type: "silent" }
   | { type: "close"; everOpened: boolean }
@@ -32,10 +33,25 @@ function closeSocket() {
 
 function emitMerged(rawFrame: unknown, source: "stream" | "seed") {
   if (source === "seed" ? streamCurrent : !isStreamFrame(rawFrame, streamCurrent)) return false
-  const merged = applyWsFrame(currentNodes, rawFrame)
+  const previous = currentNodes
+  const merged = applyWsFrame(previous, rawFrame)
   currentNodes = merged.nodes
   if (source === "stream") streamCurrent = true
-  post({ type: "frame", source, nodes: merged.nodes, incidents: merged.incidents })
+  // Do not structured-clone every host for a sparse update. The main
+  // thread has the same ordered baseline for this stream epoch.
+  if (source === "stream" && previous?.length && previous.length === currentNodes.length
+      && isStreamFrame(rawFrame, true) && rawFrame.type === "delta") {
+    const updates: [number, Node][] = []
+    const size = previous.length
+    for (let i = 0; i < size && updates.length * 2 < size; i++) {
+      if (previous[i] !== currentNodes[i]) updates.push([i, currentNodes[i]])
+    }
+    if (updates.length * 2 < size) {
+      post({ type: "changes", updates, size, incidents: merged.incidents })
+      return true
+    }
+  }
+  post({ type: "frame", source, ...merged })
   return true
 }
 

@@ -1,3 +1,4 @@
+import { whileVisible } from "../../../web-shared/viewport.ts"
 import type { MatrixCell } from "../../../web-shared/latency.ts"
 export type { MatrixCell }
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
@@ -273,26 +274,22 @@ export function normalizeFocusProbes(raw: unknown): FocusProbesMap {
   return normalized
 }
 
-export async function fetchFocusProbes(limit = 24): Promise<FocusProbesMap | null> {
-  try {
-    const raw = await api<Record<string, unknown>>(`/nodes/focus-probes?limit=${limit}`)
-    const parsed = normalizeFocusProbes(raw)
-    if (!Object.keys(parsed).length && isDemoShowcaseHost()) return buildDemoFocusProbes(limit)
-    return parsed
-  } catch {
-    return isDemoShowcaseHost() ? buildDemoFocusProbes(limit) : null
-  }
+// Live strips retain the last good values on a failed request. An empty
+// successful response only uses sample data on the showcase site.
+async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, demo: () => T) {
+  const values = await api<unknown>(path).then(read).catch(() => null)
+  return (values === null || empty(values)) && isDemoShowcaseHost() ? demo() : values
 }
 
-export async function fetchPublicPushChecks(): Promise<PublicPushCheck[] | null> {
-  try {
-    const raw = await api<unknown>("/push-checks/public")
-    const items = unwrapArray<PublicPushCheck>(raw, "checks", "items")
-    return !items.length && isDemoShowcaseHost() ? buildDemoPublicPushChecks() : items
-  } catch {
-    return isDemoShowcaseHost() ? buildDemoPublicPushChecks() : null
-  }
-}
+export const fetchFocusProbes = (limit = 24) => stripSnapshot(
+  `/nodes/focus-probes?limit=${limit}`, normalizeFocusProbes,
+  entries => !Object.keys(entries).length, () => buildDemoFocusProbes(limit),
+)
+
+export const fetchPublicPushChecks = () => stripSnapshot(
+  "/push-checks/public", raw => unwrapArray<PublicPushCheck>(raw, "checks", "items"),
+  rows => !rows.length, buildDemoPublicPushChecks,
+)
 
 export async function fetchPushCheckHistory(id: number, hours: number): Promise<PushCheckSample[]> {
   try {
@@ -485,7 +482,7 @@ export function useNodes(enabled = true) {
 
     function onSilence() {
       markDegraded(new Error("实时数据流中断，正在重新连接…"))
-      restart()
+      triggerReconnect.current?.()
     }
 
     const openStream = () => {
@@ -508,12 +505,19 @@ export function useNodes(enabled = true) {
       state.retryTimer = null
     }
 
-    const restart = () => {
-      suspend()
+    const begin = () => {
       state.backoffStep = 0
       state.hadGap = true
-      pollSnapshot()
+      void pollSnapshot()
       openStream()
+      return suspend
+    }
+
+    const disposeWorker = () => {
+      const previous = state.worker
+      state.worker = null
+      state.workerOwnsWs = false
+      try { previous?.terminate() } catch {}
     }
 
     if (canUseModuleWorker()) {
@@ -524,7 +528,12 @@ export function useNodes(enabled = true) {
         w.onmessage = (ev: MessageEvent<WorkerMsg>) => {
           const msg = ev.data
           if (!msg || msg.epoch !== state.epoch) return
-          if (msg.type === "frame") {
+          if (msg.type === "changes") {
+            if (!state.liveStream || state.latest?.length !== msg.size) return onSilence()
+            const nodes = state.latest.slice()
+            for (const [slot, node] of msg.updates) nodes[slot] = node
+            acceptStream({ nodes, incidents: msg.incidents })
+          } else if (msg.type === "frame") {
             if (msg.source === "stream") acceptStream(msg)
             else if (!state.liveStream) commitSnapshot(msg)
           } else if (msg.type === "silent") {
@@ -544,36 +553,21 @@ export function useNodes(enabled = true) {
           }
         }
         w.onerror = () => {
-          try {
-            state.worker?.terminate()
-          } catch {}
-          state.worker = null
-          if (state.workerOwnsWs) {
-            state.workerOwnsWs = false
-            openMainSocket()
-          }
+          const reconnect = state.workerOwnsWs
+          disposeWorker()
+          if (reconnect && !document.hidden) openMainSocket()
         }
       } catch {
-        state.worker = null
-        state.workerOwnsWs = false
+        disposeWorker()
       }
     }
 
-    triggerReconnect.current = restart
-    const onVisibility = () => (document.hidden ? suspend() : restart())
-    document.addEventListener("visibilitychange", onVisibility)
-    restart()
-
+    const live = whileVisible(begin)
+    triggerReconnect.current = live.refresh
     return () => {
       triggerReconnect.current = null
-      document.removeEventListener("visibilitychange", onVisibility)
-      suspend()
-      if (state.worker) {
-        try {
-          state.worker.terminate()
-        } catch {}
-        state.worker = null
-      }
+      live.dispose()
+      disposeWorker()
     }
   }, [enabled])
 

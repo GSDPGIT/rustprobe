@@ -1,3 +1,4 @@
+import { useMemo } from "preact/hooks"
 import type { ComponentChildren } from "preact"
 import { Action, FlexItem, Flow, Tiles } from "@/components/Layout"
 import { EditionPanel } from "./EditionPanel"
@@ -173,10 +174,14 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const r1Ms = push0 ? (push0.last_ping_ms != null ? `${push0.last_ping_ms} ms` : push0.last_status === "ok" ? (en ? "OK" : "正常") : (en ? "Timeout" : ja ? "タイムアウト" : "超时"))
     : probe0 ? (probe0.latest_ms != null && probe0.latest_ms >= 0 ? `${probe0.latest_ms} ms` : (en ? "Offline" : ja ? "オフライン" : "离线")) : "—"
   const r1Loss = push0 ? `${failLbl} ${(push0.fail_rate_1h ?? 0).toFixed(1)}%` : probe0 ? `${failLbl} ${(probe0.fail_rate ?? 0).toFixed(1)}%` : (en ? "No data" : ja ? "データなし" : "无数据")
-  const primary = push0
-    ? push0.samples?.slice(-n1).map(s => ({ ms: s.ping_ms ?? null, ok: s.ok }))
-    : probe0?.bars
-  const r1Bars = r1On ? normalizeLatencySamples(primary ?? [], n1, lang, "local") : []
+  // Fast metrics arrive more often than probe history and SLA windows.
+  const r1Bars = useMemo(() => {
+    if (!r1On) return []
+    const rows = push0
+      ? push0.samples?.slice(-n1).map(s => ({ ms: s.ping_ms ?? null, ok: s.ok }))
+      : probe0?.bars
+    return normalizeLatencySamples(rows ?? [], n1, lang, "local")
+  }, [r1On, push0, probe0, n1, lang])
 
   const phOn = probePlaceholder?.probe_placeholder_enabled ?? true
   const phTitle = en ? "OpenAI API" : (probePlaceholder?.probe_placeholder_title?.trim() || "OpenAI 响应")
@@ -190,11 +195,13 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
   const r2Right = r2Bound ? `${failLbl} ${r2Fail.toFixed(1)}%` : phLabel
   const r2RightHex = r2Bound && r2Fail >= 20 ? (skin.dark ? "#fbbf24" : "#d97706") : skin.okHex
   const n2 = Math.max(12, Math.min(36, probeStripBars))
-  const r2Bars = probe1 ? normalizeLatencySamples(probe1.bars ?? [], n2, lang) : null
+  const r2Bars = useMemo(() => probe1 ? normalizeLatencySamples(probe1.bars ?? [], n2, lang) : null,
+    [probe1, n2, lang])
   const r2Lat = r2Bound ? latencyGradientFor(probe1!.latest_ms, r2Ok, skin.barTopRgb, skin.barBotRgb, ERR_RGB, skin.dark) : null
   const r2Rgb = r2Lat ? r2Lat.topRgb : phTone.rgb, r2Hex = r2Lat ? r2Lat.hex : phTone.hex
   const slaVal = node.sla_30d ?? null
-  const slaBars = showSla ? buildSlaSamples(node.uptime_bars ?? undefined, slaStripBars, slaVal, lang) : []
+  const slaBars = useMemo(() => showSla ? buildSlaSamples(node.uptime_bars ?? undefined, slaStripBars, slaVal, lang) : [],
+    [showSla, node.uptime_bars, slaStripBars, slaVal, lang])
 
   const telemetryBlock = () => {
     const md = skin.telMode
@@ -299,6 +306,20 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     </div>
   )
 
+  type Gauge = [label: string, value: number | null, color: string]
+  const gauges = (language: "short" | "local" | "zh" = "short", diskColor = "#94a3b8", last?: Gauge): Gauge[] => {
+    const translated = language === "zh" || (language === "local" && !en)
+    const rows: Gauge[] = [
+      ["CPU", cpu, skin.okHex],
+      [translated ? "内存" : "MEM", mem, skin.accent],
+      [translated ? "磁盘" : language === "local" ? "DISK" : "DSK", disk, diskColor],
+    ]
+    if (last) rows.push(last)
+    return rows
+  }
+  const sideTelemetry = (className = "min-w-0 md:border-l md:pl-5") => (
+    <div className={cn(className, dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+  )
   const design = skin.arch
   if (design === "estuary" || design === "meridian" || design === "parallax" || design === "folio" || design === "canopy") {
     const metrics = [
@@ -348,7 +369,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
             <div className="mt-2 h-[5px] w-full overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full transition-all duration-300" style={{ width: `${Math.max(4, remPct ?? 0)}%`, backgroundColor: skin.accent, boxShadow: `0 0 8px ${skin.accent}` }} /></div>
           </div>
           <Tiles columns={3} className="tnum">
-            {([["CPU", cpu], [en ? "MEM" : "内存", mem], [en ? "DISK" : "磁盘", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div><div className="text-[13px] font-bold">{pctText(v)}</div></div>)}
+            {gauges("local").map(([k, v]) => <div key={k}><div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div><div className="text-[13px] font-bold">{pctText(v)}</div></div>)}
           </Tiles>
           <Flow split gap={0} className="tnum pt-1.5 text-[10.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span style={{ color: skin.accent }}>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
         </Flow>
@@ -422,7 +443,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       </Flow>
       {notes}
       <div className={cn("tnum flex flex-col gap-2", dimCls)}>
-        {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#0284c7"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, col]) => {
+        {gauges("short", "#0284c7", ["REM", remPct, skin.accent]).map(([k, v, col]) => {
           const lit = v === null ? 0 : Math.round((clampPct(v) / 100) * 16)
           return (
             <div key={k} className="grid grid-cols-[30px_1fr_34px] items-center gap-2 text-[10px]">
@@ -455,13 +476,13 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <div className={cn("tnum rounded-[11px] p-2.5", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
           <Flow split align="baseline" gap={0}><span className="text-[10px]" style={{ color: skin.muted }}>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "Headroom" : "可用余量")}</span><span className="text-[20px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span></Flow>
           <Tiles columns={3} className="mt-2 text-[10px]">
-            {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => <div key={k}><span style={{ color: skin.muted }}>{k} </span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></div>)}
+            {gauges().map(([k, v]) => <div key={k}><span style={{ color: skin.muted }}>{k} </span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></div>)}
           </Tiles>
           <Flow split gap={0} className="mt-1.5 pt-1.5 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span></Flow>
         </div>
         {footBilling}
       </Flow>
-      <div className={cn("flex min-w-0 flex-col justify-center md:border-l md:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {sideTelemetry("flex min-w-0 flex-col justify-center md:border-l md:pl-4")}
       {downMask}
     </>)
   }
@@ -479,7 +500,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       </Flow>
       <div className={cn("tnum flex flex-col gap-2", dimCls)}>
         <Tiles columns={4}>
-          {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"], ["REM", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
+          {gauges("short", "#94a3b8", ["REM", remPct, skin.accent]).map(([k, v, c]) => (
             <div key={k} className="px-2 py-1.5" style={{ backgroundColor: skin.subBg, borderRadius: skin.sharp ? "3px" : "8px", border: `1px solid ${skin.rowBorder}` }}>
               <div className="text-[9.5px]" style={{ color: skin.muted }}>{k}</div>
               <div className="mt-0.5 text-[13px] font-bold" style={{ color: skin.fg }}>{pctText(v)}</div>
@@ -489,7 +510,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         </Tiles>
         <Flow split gap={0} className="text-[10.5px]" style={{ color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"} · ↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月用"} {compactBytes(mUsed, base)}</span></Flow>
       </div>
-      <div className={cn("min-w-0 lg:border-l lg:pl-4", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {sideTelemetry("min-w-0 lg:border-l lg:pl-4")}
       {downMask}
     </>, { ...baseStyle, ...rail })
   }
@@ -549,7 +570,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
             <span className="tnum text-[10px]" style={{ color: skin.muted }}>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span>
           </div>
           <div className={cn("tnum flex flex-col gap-1.5", dimCls)}>
-            {([["CPU", cpu], ["MEM", mem], ["DSK", disk]] as [string, number | null][]).map(([k, v]) => (
+            {gauges().map(([k, v]) => (
               <div key={k} className="grid grid-cols-[30px_1fr_32px] items-center gap-2 text-[9.8px]">
                 <span style={{ color: skin.muted }}>{k}</span>
                 <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, background: skin.dark ? "linear-gradient(90deg,#94a3b8,#f8fafc)" : barGrad }} /></div>
@@ -559,7 +580,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           </div>
           {quietFoot}
         </Flow>
-        <div className={cn("min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+        {sideTelemetry()}
       </FlexItem>
       {downMask}
     </>, { background: skin.dark ? "linear-gradient(135deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.06) 35%, rgba(255,255,255,0.04) 70%, rgba(148,163,184,0.22) 100%)" : "linear-gradient(135deg, rgba(15,23,42,0.16) 0%, rgba(15,23,42,0.06) 45%, rgba(14,165,233,0.18) 100%)", boxShadow: skin.dark ? "0 22px 44px -18px rgba(0,0,0,0.8)" : "0 10px 26px -14px rgba(15,23,42,0.12)", color: skin.fg })
@@ -577,7 +598,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         </Flow>
         {notes}
         <div className={cn("tnum flex flex-col gap-1.5 text-[9.8px]", dimCls)}>
-          {([["CPU", cpu, skin.okHex], ["MEM", mem, skin.accent], ["DSK", disk, "#94a3b8"]] as [string, number | null, string][]).map(([k, v, c]) => (
+          {gauges().map(([k, v, c]) => (
             <div key={k} className="grid grid-cols-[28px_1fr_30px] items-center gap-2">
               <span style={{ color: skin.muted }}>{k}</span>
               {meter(v, c, "h-[2.5px] overflow-hidden rounded-full")}
@@ -587,7 +608,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         </div>
         {quietFoot}
       </Flow>
-      <div className={cn("min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {sideTelemetry()}
       {downMask}
     </>, { ...baseStyle, borderRadius: "16px" })
   }
@@ -615,7 +636,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           <Flow column align="end" gap={0.5} className="tnum text-[10.5px] font-medium" style={{ color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
         </Flow>
         <div className={cn("tnum grid grid-cols-3 gap-2", dimCls)}>
-          {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, skin.dark ? "#a78bfa" : "#6366f1"]] as [string, number | null, string][]).map(([lbl, v, col]) => (
+          {gauges("local", skin.dark ? "#a78bfa" : "#6366f1").map(([lbl, v, col]) => (
             <div key={lbl} className="rounded-[12px] px-2.5 py-2" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
               <Flow split align="baseline" gap={1}><span className="font-mono text-[9.5px] font-medium" style={{ color: skin.muted }}>{lbl}</span><strong className="text-[12.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{pctText(v)}</strong></Flow>
               {meter(v, col, "mt-1.5 h-[3.5px] w-full overflow-hidden rounded-full", "h-full rounded-full transition-all duration-300")}
@@ -624,7 +645,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         </div>
         {notes}{quietFoot}
       </Flow>
-      <div className={cn("relative z-10 min-w-0 md:border-l md:pl-5", dimCls)} style={{ borderColor: skin.rowBorder }}>{telemetryBlock()}</div>
+      {sideTelemetry("relative z-10 min-w-0 md:border-l md:pl-5")}
       {downMask}
     </>, { ...baseStyle, borderRadius: "22px", boxShadow: shadow })
   }
@@ -642,13 +663,13 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
     <div className={cn("flex flex-col gap-2.5", dimCls)}>
       {skin.arch === "capsule-rings" ? (
         <Tiles columns={4} gap={1.5}>
-          {([["CPU", cpu, skin.okHex], [en ? "MEM" : "内存", mem, skin.accent], [en ? "DISK" : "磁盘", disk, "#8b5cf6"], [en ? "NET" : "流量", tPct, "#f59e0b"]] as [string, number | null, string][]).map(([lbl, v, fill]) => (
+          {gauges("local", "#8b5cf6", [en ? "NET" : "流量", tPct, "#f59e0b"]).map(([lbl, v, fill]) => (
             <div key={lbl} className="rounded-[11px] py-1.5" style={{ backgroundColor: skin.subBg }}><DonutGauge pctVal={v} track={skin.trackBg} fill={fill} fg={skin.fg} label={lbl} /></div>
           ))}
         </Tiles>
       ) : (
         <Tiles gap={1.5} className="tnum">
-          {([["CPU", cpu, skin.okHex], ["内存", mem, skin.accent], ["磁盘", disk, "#8b5cf6"], ["剩余", remPct, skin.accent]] as [string, number | null, string][]).map(([k, v, c]) => (
+          {gauges("zh", "#8b5cf6", ["剩余", remPct, skin.accent]).map(([k, v, c]) => (
             <div key={k} className="rounded-[9px] px-2.5 py-1.5" style={{ backgroundColor: skin.subBg }}>
               <Flow split align="stretch" gap={0} className="mb-1 text-[10px]"><span style={{ color: skin.muted }}>{k}</span><strong style={{ color: skin.fg }}>{pctText(v)}</strong></Flow>
               {meter(v, c, "h-[4.5px] overflow-hidden rounded-full", "h-full rounded-full")}

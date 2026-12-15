@@ -1,3 +1,4 @@
+import { whileVisible } from "../../web-shared/viewport"
 import { Action, Flow, Columns, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
@@ -150,18 +151,20 @@ export function App() {
   const stripBars = cfg?.probe_strip_bars ?? 24
   useEffect(() => {
     if (slug || closed) return
-    let live = true
     void fetchLiveRates()
-    const pull = () => {
-      if (typeof document !== "undefined" && document.hidden) return
-      void fetchFocusProbes(stripBars).then((r) => live && r !== null && setProbes(r))
-      void fetchPublicPushChecks().then((r) => live && r !== null && setPushes(r))
-    }
-    pull()
-    const iv = window.setInterval(pull, 60_000)
-    const onVis = () => !document.hidden && pull()
-    document.addEventListener("visibilitychange", onVis)
-    return () => { live = false; window.clearInterval(iv); document.removeEventListener("visibilitychange", onVis) }
+    return whileVisible(() => {
+      let active = true
+      const pull = () => {
+        void fetchFocusProbes(stripBars).then(r => active && r !== null && setProbes(r))
+        void fetchPublicPushChecks().then(r => active && r !== null && setPushes(r))
+      }
+      pull()
+      const timer = window.setInterval(pull, 60_000)
+      return () => {
+        active = false
+        window.clearInterval(timer)
+      }
+    }).dispose
   }, [slug, closed, stripBars, lang])
 
   useEffect(() => { if (nodeId !== null) warmDetail() }, [nodeId, warmDetail])

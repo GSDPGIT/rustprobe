@@ -4,7 +4,7 @@ import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
   PLOT_PAD, PlotAxes, PlotOverlays, probeColor, TIME_FULL, useContainerWidth, useTimePlot, type TimeWindow,
@@ -108,7 +108,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds])
   const seriesZoomed = useMemo(() => {
     if (!zoomRange) return seriesAll
-    const slices = seriesAll.map(s => s.visiblePoints.filter(p => p.ts >= zoomRange[0] && p.ts <= zoomRange[1]))
+    const slices = seriesAll.map(s => timeSlice(s.visiblePoints, zoomRange))
     const count = slices.reduce((n, pts, i) => hiddenSet.has(seriesAll[i].id) ? n : n + pts.length, 0)
     if (count < 2) return seriesAll
     return seriesAll.map((s, i) => ({
