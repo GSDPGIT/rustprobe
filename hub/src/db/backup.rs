@@ -9,7 +9,7 @@ use serde_json::Map;
 use tracing::{info, warn};
 
 use super::schema::{
-    check_encrypted_credentials, columns_of, issued, managed_tables, migrate, put_setting, ID_TABLES,
+    check_encrypted_credentials, columns_of, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
     initialize, SCHEMA_VERSION, V1_TABLES,
 };
 use super::telemetry::oldest_timestamp;
@@ -163,16 +163,12 @@ impl Db {
         let prev_marks = ID_TABLES.map(|table| issued(&conn, table));
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
         for (table, prev) in ID_TABLES.into_iter().zip(prev_marks) {
-            let preserved = prev.and_then(|mark| {
-                let high = issued(&conn, table)?.max(mark);
-                put_setting(&conn, &format!("{table}_id_issued"), &high.to_string())
-            });
+            let preserved = prev.and_then(|mark| preserve_ids(&conn, table, Some(mark)));
             if let Err(err) = preserved {
                 warn!("preserving {table} id high mark across restore failed: {err:#}");
             }
         }
-        self.reload_caches(&conn)?;
-        Ok(())
+        self.reload_caches(&conn)
     }
 }
 

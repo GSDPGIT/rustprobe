@@ -942,27 +942,16 @@ async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
         return None;
     }
     const MAX_BODY: usize = 64 * 1024;
-    let mut resp = app
+    let resp = app
         .http
         .get("https://open.er-api.com/v6/latest/USD")
         .timeout(std::time::Duration::from_secs(4))
         .send()
         .await
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp.content_length().is_some_and(|n| n as usize > MAX_BODY) {
-        return None;
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if buf.len().saturating_add(chunk.len()) > MAX_BODY {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    let parsed: Value = serde_json::from_slice(&buf).ok()?;
+    let advertised = resp.content_length().unwrap_or_default();
+    (resp.status().is_success() && advertised <= MAX_BODY as u64).then_some(())?;
+    let parsed: Value = crate::egress::bounded_json(resp, MAX_BODY, "FX response too large").await.ok()?;
     parse_fx_rates(parsed.get("rates"))
 }
 

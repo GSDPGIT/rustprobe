@@ -341,15 +341,8 @@ fn validate_oidc_url(raw: &str) -> Result<reqwest::Url> {
 }
 
 async fn fetch_oidc_json<T: serde::de::DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<T> {
-    let mut resp = req.send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if chunk.len() > OIDC_MAX_BODY - bytes.len() {
-            refuse!("OIDC 响应超过大小限制");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    let response = req.send().await?.error_for_status()?;
+    crate::egress::bounded_json(response, OIDC_MAX_BODY, "OIDC 响应超过大小限制").await
 }
 
 async fn discover_oidc(app: &App) -> Result<OidcDiscovery> {

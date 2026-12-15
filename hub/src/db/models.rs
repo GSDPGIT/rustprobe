@@ -251,6 +251,22 @@ node_layout! {
     }
 }
 
+/// A counter pair always belongs to one epoch and one observation time.
+/// Readers borrow the epoch; only pending and rate samples own it.
+#[derive(Clone, Debug)]
+pub(crate) struct Transfer<E, Clock> {
+    pub epoch: E,
+    pub counters: (i64, i64),
+    pub arrival: Clock,
+}
+
+impl<E, Clock> Transfer<E, Clock> {
+    pub fn growth(&self, prior: (i64, i64)) -> (i64, i64) {
+        let (rx, tx) = self.counters;
+        (rx.saturating_sub(prior.0).max(0), tx.saturating_sub(prior.1).max(0))
+    }
+}
+
 // The four manually adjustable counters have the same names as their
 // published values. Day totals and the next reset are server-owned.
 macro_rules! traffic_model {
@@ -309,6 +325,26 @@ pub struct NotifyChannelInput {
 // another column (as col) or derive from prior values without consuming
 // a cell (as _). The latter preserves aliases and request-only fields.
 macro_rules! read_model {
+    // The initializer follows its field, so adding a column cannot leave
+    // a separate constructor out of sync with the row projection.
+    (preset $name:ident from $table:ident $args:tt $queries:tt {
+        $($(#[$attr:meta])* $field:ident: $ty:ty $(as $sql:tt)? $(=> $convert:expr)? $(; $init:path)?,)+
+    }) => {
+        read_model! {
+            #[derive(Serialize, Deserialize)]
+            $name from $table $args $queries {
+                $($(#[$attr])* $field: $ty $(as $sql)? $(=> $convert)?,)+
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: read_model!(@init $($init)?),)+ }
+            }
+        }
+    };
+    (@init) => { Default::default() };
+    (@init $init:path) => { $init() };
     // The first two columns of named resources are also the identity
     // projection used by lists. Keep private records opt-in for serialization.
     ($(#[$extra:meta])* named $name:ident from $table:ident $args:tt $queries:tt { $($fields:tt)* }) => {
@@ -370,8 +406,7 @@ read_model! {
 }
 
 read_model! {
-    #[derive(Serialize, Deserialize)]
-    PingTask from ping_task (row) {
+    preset PingTask from ping_task (row) {
         LIST: "ORDER BY sort, id",
     } {
         #[serde(default)] id: i64,
@@ -380,7 +415,7 @@ read_model! {
         #[serde(default)] interval: i64,
         #[serde(default)] nodes: Vec<i64> as _ => Vec::new(),
         #[serde(default)] auto_join: bool,
-        #[serde(default = "defaults::protocol")] kind: String,
+        #[serde(default = "defaults::protocol")] kind: String; defaults::protocol,
         #[serde(default)] expect_code: i64,
         #[serde(default)] expect_keyword: String,
         #[serde(default, skip_deserializing)] last_cert_days: Option<i64>,
@@ -389,28 +424,6 @@ read_model! {
         #[serde(default)] card_pin: bool,
         #[serde(default)] chain: String,
         #[serde(default, skip_serializing)] base: Option<Vec<i64>> as _ => None,
-    }
-}
-
-impl Default for PingTask {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            name: String::new(),
-            target: String::new(),
-            interval: 0,
-            nodes: Vec::new(),
-            auto_join: false,
-            kind: defaults::protocol(),
-            expect_code: 0,
-            expect_keyword: String::new(),
-            last_cert_days: None,
-            last_status: None,
-            last_jitter: None,
-            card_pin: false,
-            chain: String::new(),
-            base: None,
-        }
     }
 }
 

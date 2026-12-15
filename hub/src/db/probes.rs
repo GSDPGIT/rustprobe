@@ -228,7 +228,7 @@ impl Db {
         let base = match task.base.as_deref() {
             Some(original) if task.id > 0 => original,
             _ => {
-                tx.execute("DELETE FROM ping_node WHERE task_id = ?1", [id])?;
+                apply_sql(tx, "DELETE FROM ping_node WHERE task_id = ?1", [id])?;
                 &[]
             }
         };
@@ -311,7 +311,7 @@ impl Db {
     pub fn delete_ping_task(&self, id: i64) -> Result<()> {
         let node_ids: Vec<i64> = {
             let conn = self.conn();
-            conn.execute("DELETE FROM ping_task WHERE id = ?1", [id])?;
+            apply_sql(&conn, "DELETE FROM ping_task WHERE id = ?1", [id])?;
             read_rows(&conn, "SELECT id FROM node", [], |row| row.get(0))?
         };
         for (idx, nid) in node_ids.iter().enumerate() {
@@ -324,8 +324,7 @@ impl Db {
                 let_waiters_in();
             }
         }
-        self.conn().execute("DELETE FROM ping_record WHERE task_id = ?1", [id])?;
-        Ok(())
+        apply_sql(&self.conn(), "DELETE FROM ping_record WHERE task_id = ?1", [id])
     }
 
     pub fn ping_tasks_for(&self, node_id: i64) -> Result<Vec<Value>> {
@@ -356,13 +355,14 @@ impl Db {
                    last_jitter = COALESCE(?5, last_jitter)
                    WHERE id = ?1 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?1 AND node_id = ?2)";
         let values = (task_id, node_id, status, days, jitter);
-        self.batched()?.prepare_cached(sql)?.execute(values)?;
-        Ok(())
+        let batch = self.batched()?;
+        apply_sql(&batch, sql, values)
     }
 
     pub fn record_ssh_event(&self, node_id: i64, id: &str, addr: &str, now: i64) -> Result<bool> {
         let conn = self.conn();
-        conn.execute(
+        apply_sql(
+            &conn,
             "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login' AND received_at < ?2",
             params![node_id, now.saturating_sub(7 * 86_400)],
         )?;
@@ -379,7 +379,8 @@ impl Db {
         let key = task_id.to_string();
         let conn = self.conn();
         if chain_ok {
-            conn.execute(
+            apply_sql(
+                &conn,
                 "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'tls_chain' AND event_key = ?2
                  AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?3 AND node_id = ?1)",
                 params![node_id, key, task_id],

@@ -385,39 +385,56 @@ fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchRepl
     }
 }
 
-#[derive(Deserialize, Default)]
+/// Both batch routes use the same sorted, nonempty selection. Parsing a
+/// legacy patch remains strict; unrelated top-level keys are ignored.
+#[derive(Deserialize)]
+pub struct Selection<T> {
+    ids: Vec<i64>,
+    #[serde(flatten)]
+    command: T,
+}
+
+impl<T> Selection<T> {
+    fn read(body: super::BodyResult<Self>, invalid: &'static str) -> Result<(Vec<i64>, T), &'static str> {
+        let Json(batch) = body.map_err(|_| invalid)?;
+        let ids = selection(batch.ids).ok_or("没有选中节点")?;
+        Ok((ids, batch.command))
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BatchPatch {
+struct BatchPatch {
     group: Option<String>,
     notify: Option<bool>,
 }
 
 #[derive(Deserialize)]
-pub struct NodeBatch {
-    ids: Vec<i64>,
+pub struct Edit {
     #[serde(default)]
     patch: BatchPatch,
 }
 
-pub async fn update_nodes(
-    Admin(app): Admin,
-    body: super::BodyResult<NodeBatch>,
-) -> Response {
-    let Ok(Json(batch)) = body else { return bad("批量修改只支持分组和通知") };
-    let Some(ids) = selection(batch.ids) else { return bad("没有选中节点") };
-    let BatchPatch { group, notify } = batch.patch;
-    let patch = NodePatch { group, notify, ..Default::default() };
-    save_patch(&app, &ids, patch, PatchReply::Updated)
+pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<Edit>>) -> Response {
+    match Selection::read(body, "批量修改只支持分组和通知") {
+        Ok((ids, edit)) => {
+            let BatchPatch { group, notify } = edit.patch;
+            let patch = NodePatch { group, notify, ..Default::default() };
+            save_patch(&app, &ids, patch, PatchReply::Updated)
+        }
+        Err(reason) => bad(reason),
+    }
 }
 
 // Each action lists exactly the columns it may update. Keep the wire types
 // and the nonempty check together, including false and zero as valid edits.
 macro_rules! batch_edits {
     ($($action:pat => $message:literal { $($field:ident: $kind:ty),+ $(,)? })+) => {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct BatchFields {
+        #[derive(Default, Deserialize)]
+        pub struct BatchFields {
+            action: String,
             group: Option<String>,
+            #[serde(default)]
             task_ids: Vec<i64>,
             $($($field: Option<$kind>,)+)+
         }
@@ -461,19 +478,30 @@ batch_edits! {
 }
 
 #[test]
+fn batch_payloads_keep_distinct_field_rules() -> serde_json::Result<()> {
+    let parse = serde_json::from_value::<Selection<Edit>>;
+    assert!(parse(json!({"ids":[3], "patch":{"price":5}})).is_err());
+    let legacy = parse(json!({"ids":[3,1,3], "patch":{"notify":false}}))?;
+    let (ids, edit) = Selection::read(Ok(Json(legacy)), "bad").expect("valid patch");
+    assert_eq!(ids, [1, 3]);
+    assert_eq!(edit.patch.notify, Some(false));
+
+    let action = serde_json::from_value::<Selection<BatchFields>>;
+    assert!(action(json!({"ids":[3]})).is_err());
+    let empty = action(json!({"ids":[], "action":"delete"}))?;
+    assert!(Selection::read(Ok(Json(empty)), "bad").is_err());
+    let command = action(json!({"ids":[3], "action":"set_mute", "mute_until":0}))?.command;
+    assert_eq!(command.mute_until, Some(0));
+    assert!(command.task_ids.is_empty());
+    Ok(())
+}
+
+#[test]
 fn batch_actions_only_apply_requested_columns() {
     let fields = || BatchFields { notify: Some(false), price: Some(0.0), ..Default::default() };
     assert!(fields().patch("set_public").is_err());
     assert!(fields().patch("set_notify").unwrap() == NodePatch { notify: Some(false), ..Default::default() });
     assert!(fields().patch("set_billing").unwrap() == NodePatch { price: Some(0.0), ..Default::default() });
-}
-
-#[derive(Deserialize)]
-pub struct BatchActionRequest {
-    ids: Vec<i64>,
-    action: String,
-    #[serde(flatten)]
-    f: BatchFields,
 }
 
 fn forget_nodes(app: &Shared, ids: &[i64]) {
@@ -547,12 +575,13 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
 pub async fn batch_nodes_as(
     actor: OperatorUser,
     State(app): State<Shared>,
-    body: super::BodyResult<BatchActionRequest>,
+    body: super::BodyResult<Selection<BatchFields>>,
 ) -> Response {
-    let Ok(Json(BatchActionRequest { ids, action, f: fields })) = body else {
-        return bad("批量操作请求格式不对");
+    let (ids, mut fields) = match Selection::read(body, "批量操作请求格式不对") {
+        Ok(parsed) => parsed,
+        Err(reason) => return bad(reason),
     };
-    let Some(ids) = selection(ids) else { return bad("没有选中节点") };
+    let action = std::mem::take(&mut fields.action);
     if actor.0.role != "admin" {
         if action != "set_mute" {
             return answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态");

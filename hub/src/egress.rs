@@ -7,6 +7,23 @@ use std::time::Duration;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url};
 
+/// Bound decoded bytes as they arrive, including chunked responses.
+/// HTTP status, redirects and timeouts remain endpoint policy.
+pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+    overflow: &'static str,
+) -> anyhow::Result<T> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - data.len() {
+            refuse!("{overflow}");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
 pub(crate) struct PublicDns;
 
 impl Resolve for PublicDns {

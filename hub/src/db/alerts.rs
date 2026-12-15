@@ -37,7 +37,8 @@ impl Db {
 
     pub fn insert_alert_log(&self, entry: &AlertLogInput<'_>) -> Result<i64> {
         let conn = self.conn();
-        conn.execute(
+        apply_sql(
+            &conn,
             "INSERT INTO alert_log
                (created_at, event, node_name, channel_id, channel_name, channel_kind,
                 title, message, status, http_code, error_msg)
@@ -57,7 +58,8 @@ impl Db {
             ],
         )?;
         let id = conn.last_insert_rowid();
-        conn.execute(
+        apply_sql(
+            &conn,
             "DELETE FROM alert_log WHERE id NOT IN (SELECT id FROM alert_log ORDER BY id DESC LIMIT ?1)",
             [Self::MAX_ALERT_LOGS],
         )?;
@@ -74,7 +76,6 @@ impl Db {
     }
 
     pub fn clear_alert_logs(&self) -> Result<()> {
-        self.conn().execute("DELETE FROM alert_log", [])?;
-        Ok(())
+        apply_sql(&self.conn(), "DELETE FROM alert_log", [])
     }
 }

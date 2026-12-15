@@ -93,9 +93,7 @@ macro_rules! metric_layout {
                     "INSERT OR REPLACE INTO metric (node_id, ts", $(", ", stringify!($field),)+
                     ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
                 );
-                self.prepare_cached(INSERT)?
-                    .execute(params![node_id, sample.ts, $(sample.$field,)+])?;
-                Ok(())
+                apply_sql(self, INSERT, params![node_id, sample.ts, $(sample.$field,)+])
             }
         }
 
@@ -569,8 +567,7 @@ impl Db {
         let merged = merge_intervals(windows);
         let recent = &merged[merged.len().saturating_sub(256)..];
         put_setting(&conn, HUB_RESTARTS_KEY, &serde_json::to_string(recent)?)?;
-        conn.execute("DELETE FROM setting WHERE key = ?1", [HUB_LAST_STOP_KEY])?;
-        Ok(())
+        apply_sql(&conn, "DELETE FROM setting WHERE key = ?1", [HUB_LAST_STOP_KEY])
     }
 
     pub fn sla_summary(&self, now: DateTime<Utc>, hub: &Zone) -> Result<HashMap<i64, NodeSla>> {

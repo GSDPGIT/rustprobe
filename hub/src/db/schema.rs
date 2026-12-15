@@ -57,23 +57,36 @@ pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
 pub(super) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     let sql = "INSERT INTO setting (key, value) VALUES (?1, ?2)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value";
-    conn.prepare_cached(sql)?.execute([key, value])?;
-    Ok(())
+    apply_sql(conn, sql, [key, value])
 }
 
-pub(super) fn issued(conn: &Connection, table: &str) -> Result<i64> {
+// Startup, restore and transactional allocation must all honor the same
+// high-water mark, including when the latest row has since been deleted.
+fn watermark(conn: &Connection, table: &str) -> Result<(String, i64)> {
+    let key = format!("{table}_id_issued");
     let sql = format!(
         "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1), 0),
                     COALESCE((SELECT MAX(id) FROM {table}), 0))"
     );
-    let mut query = conn.prepare_cached(&sql)?;
-    Ok(query.query_row([format!("{table}_id_issued")], |row| row.get(0))?)
+    let high = conn.prepare_cached(&sql)?.query_row([&key], |row| row.get(0))?;
+    Ok((key, high))
 }
 
-pub(super) fn next_id(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<i64> {
-    let id = issued(tx, table)? + 1;
-    put_setting(tx, &format!("{table}_id_issued"), &id.to_string())?;
-    Ok(id)
+pub(super) fn preserve_ids(conn: &Connection, table: &str, previous: Option<i64>) -> Result<()> {
+    let (key, current) = watermark(conn, table)?;
+    let high = previous.map_or(current, |old| old.max(current));
+    put_setting(conn, &key, &high.to_string())
+}
+
+pub(super) fn issued(conn: &Connection, table: &str) -> Result<i64> {
+    watermark(conn, table).map(|(_, high)| high)
+}
+
+pub(super) fn next_id(tx: &Transaction<'_>, table: &str) -> Result<i64> {
+    let (key, high) = watermark(tx, table)?;
+    let next = high.checked_add(1).ok_or_else(|| anyhow::anyhow!("{table}: ID exhausted"))?;
+    put_setting(tx, &key, &next.to_string())?;
+    Ok(next)
 }
 
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -196,7 +209,34 @@ pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) 
 // Startup and restore share the canonical DDL. Restore runs only the table
 // groups introduced after the backup version so missing required tables in
 // a current database are still detected by validation.
-const CORE: &str = r#"
+// The two metric stores have a common key and I/O tail. Keep the
+// middle columns in their historical order for positional backups.
+macro_rules! metrics {
+    ($table:ident, $columns:literal) => {
+        concat!(
+            "CREATE TABLE IF NOT EXISTS ", stringify!($table), " (",
+            "node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE, ",
+            "ts INTEGER NOT NULL, ", $columns,
+            "disk_read INTEGER NOT NULL DEFAULT 0, disk_write INTEGER NOT NULL DEFAULT 0, ",
+            "temp REAL NOT NULL DEFAULT 0, cpu_steal REAL NOT NULL DEFAULT 0, ",
+            "PRIMARY KEY (node_id, ts)) WITHOUT ROWID;"
+        )
+    };
+}
+
+// Rebuilds and new databases must agree on the time-first index. Do not
+// use IF NOT EXISTS on a temporary rekey table left by a failed migration.
+macro_rules! ping_records {
+    ($create:literal) => {
+        concat!($create,
+            " (node_id INTEGER NOT NULL, task_id INTEGER NOT NULL, ",
+            "ts INTEGER NOT NULL, latency INTEGER NOT NULL, ",
+            "PRIMARY KEY (node_id, ts, task_id)) WITHOUT ROWID;"
+        )
+    };
+}
+
+const CORE: &str = concat!(r#"
 PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864;
 PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576;
@@ -240,17 +280,13 @@ CREATE TABLE IF NOT EXISTS traffic (
   day_tx INTEGER NOT NULL DEFAULT 0, day_start TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS metric (
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  ts INTEGER NOT NULL, cpu REAL NOT NULL, mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL,
-  disk_used INTEGER NOT NULL, net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL,
-  tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
-  net_rx_max INTEGER NOT NULL DEFAULT 0, net_tx_max INTEGER NOT NULL DEFAULT 0,
-  cpu_max REAL NOT NULL DEFAULT 0, disk_read INTEGER NOT NULL DEFAULT 0,
-  disk_write INTEGER NOT NULL DEFAULT 0, temp REAL NOT NULL DEFAULT 0,
-  cpu_steal REAL NOT NULL DEFAULT 0, PRIMARY KEY (node_id, ts)
-) WITHOUT ROWID;
-
+"#, metrics!(metric, "
+    cpu REAL NOT NULL, mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL,
+    disk_used INTEGER NOT NULL, net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL,
+    tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
+    net_rx_max INTEGER NOT NULL DEFAULT 0, net_tx_max INTEGER NOT NULL DEFAULT 0,
+    cpu_max REAL NOT NULL DEFAULT 0, "
+), r#"
 CREATE TABLE IF NOT EXISTS ping_task (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, target TEXT NOT NULL,
   interval INTEGER NOT NULL DEFAULT 60, auto_join INTEGER NOT NULL DEFAULT 0,
@@ -267,30 +303,21 @@ CREATE TABLE IF NOT EXISTS ping_node (
 );
 CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);
 
-CREATE TABLE IF NOT EXISTS ping_record (
-  node_id INTEGER NOT NULL, task_id INTEGER NOT NULL, ts INTEGER NOT NULL,
-  latency INTEGER NOT NULL, PRIMARY KEY (node_id, ts, task_id)
-) WITHOUT ROWID;
-"#;
+"#, ping_records!("CREATE TABLE IF NOT EXISTS ping_record"));
 
-const HOURLY: &str = r#"
-CREATE TABLE IF NOT EXISTS metric_hour (
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  ts INTEGER NOT NULL, minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL,
-  mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL,
-  net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL, net_rx_max INTEGER NOT NULL,
-  net_tx_max INTEGER NOT NULL, tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
-  disk_read INTEGER NOT NULL DEFAULT 0, disk_write INTEGER NOT NULL DEFAULT 0,
-  temp REAL NOT NULL DEFAULT 0, cpu_steal REAL NOT NULL DEFAULT 0, PRIMARY KEY (node_id, ts)
-) WITHOUT ROWID;
-
+const HOURLY: &str = concat!(metrics!(metric_hour, "
+    minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL,
+    mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL,
+    net_rx INTEGER NOT NULL, net_tx INTEGER NOT NULL, net_rx_max INTEGER NOT NULL,
+    net_tx_max INTEGER NOT NULL, tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL, "
+), r#"
 CREATE TABLE IF NOT EXISTS ping_hour (
   node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
   task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
   ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
   latency INTEGER, lo INTEGER, hi INTEGER, PRIMARY KEY (node_id, ts, task_id)
 ) WITHOUT ROWID;
-"#;
+"#);
 
 const SESSIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS session (
@@ -492,16 +519,13 @@ fn step_v1(conn: &Connection, changes: &mut Changes) -> Result<()> {
         }
     }
     if schema_contains(conn, "ping_record", "(node_id, task_id, ts)")? {
-        conn.execute_batch(
-            "CREATE TABLE ping_record_rekeyed (
-               node_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
-               ts INTEGER NOT NULL, latency INTEGER NOT NULL,
-               PRIMARY KEY (node_id, ts, task_id)
-             ) WITHOUT ROWID;
-             INSERT INTO ping_record_rekeyed SELECT * FROM ping_record;
+        conn.execute_batch(concat!(
+            ping_records!("CREATE TABLE ping_record_rekeyed"),
+            "INSERT INTO ping_record_rekeyed (node_id, task_id, ts, latency)
+                SELECT node_id, task_id, ts, latency FROM ping_record;
              DROP TABLE ping_record;
-             ALTER TABLE ping_record_rekeyed RENAME TO ping_record;",
-        )?;
+             ALTER TABLE ping_record_rekeyed RENAME TO ping_record;"
+        ))?;
         info!("rekeyed ping_record for (node_id, ts, task_id) range scans");
     }
     Ok(())
@@ -672,6 +696,20 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    #[test]
+    fn exhausted_ids_never_wrap_or_reset_the_watermark() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        initialize(&conn)?;
+        preserve_ids(&conn, "node", Some(i64::MAX))?;
+        let tx = conn.transaction()?;
+        assert!(next_id(&tx, "node").is_err());
+        assert_eq!(issued(&tx, "node")?, i64::MAX);
+        tx.rollback()?;
+        preserve_ids(&conn, "node", Some(1))?;
+        assert_eq!(issued(&conn, "node")?, i64::MAX);
+        Ok(())
+    }
 
     #[test]
     fn heartbeat_rename_preserves_tokens_samples_and_deleted_ids() -> Result<()> {

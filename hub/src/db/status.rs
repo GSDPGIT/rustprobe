@@ -114,10 +114,9 @@ impl Db {
     }
 
     fn purge_status_subscriptions(conn: &Connection, slug: &str) -> Result<()> {
-        conn.execute("DELETE FROM status_subscriber WHERE page_slug = ?1", [slug])?;
-        conn.execute("DELETE FROM webpush_subscription WHERE scope = 'status:' || ?1", [slug])?;
-        conn.execute("DELETE FROM webpush_sub WHERE scope = ?1 AND scope <> 'admin'", [slug])?;
-        Ok(())
+        apply_sql(conn, "DELETE FROM status_subscriber WHERE page_slug = ?1", [slug])?;
+        apply_sql(conn, "DELETE FROM webpush_subscription WHERE scope = 'status:' || ?1", [slug])?;
+        apply_sql(conn, "DELETE FROM webpush_sub WHERE scope = ?1 AND scope <> 'admin'", [slug])
     }
 
     pub fn incidents(&self) -> Result<Vec<IncidentRow>> {
@@ -139,13 +138,15 @@ impl Db {
         self.create_record("incident", |tx| {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM incident", [], |r| r.get(0))?;
             if count >= Self::MAX_INCIDENTS {
-                tx.execute(
+                apply_sql(
+                    tx,
                     "DELETE FROM incident WHERE id NOT IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
                     [Self::MAX_INCIDENTS - 1],
                 )?;
             }
             let id = next_id(tx, "incident")?;
-            tx.execute(
+            apply_sql(
+                tx,
                 "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
@@ -262,7 +263,8 @@ impl Db {
             |_| "全局状态页订阅数量已达上限".to_owned())?;
 
         let id = next_id(&tx, "status_subscriber")?;
-        tx.execute(
+        apply_sql(
+            &tx,
             "INSERT INTO status_subscriber (id, page_slug, kind, target_enc, target_mask, source_hash, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, page_slug, kind, sealed, mask, source_hash, Utc::now().timestamp()],
@@ -357,7 +359,8 @@ impl Db {
                 }
             }
 
-            tx.execute(
+            apply_sql(
+                tx,
                 "DELETE FROM webpush_subscription WHERE scope = 'admin' AND NOT EXISTS (
                      SELECT 1 FROM session s WHERE s.token_hash = admin_session
                        AND s.role = 'admin' AND s.expires_at > ?1 AND s.source <> ''
@@ -375,7 +378,8 @@ impl Db {
                 if !crate::auth::constant_eq(self.keyring.open(&stored_auth).as_bytes(), auth.as_bytes()) {
                     refuse!("订阅密钥与现有端点不符");
                 }
-                tx.execute(
+                apply_sql(
+                    tx,
                     "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4 WHERE id = ?1",
                     params![id, p256dh_enc, auth_enc, owner_sess],
                 )?;
@@ -401,7 +405,8 @@ impl Db {
 
             let id = next_id(tx, "webpush_subscription")?;
             let stored_src = if is_admin { "" } else { source_hash };
-            tx.execute(
+            apply_sql(
+                tx,
                 "INSERT INTO webpush_subscription (id, scope, endpoint, p256dh, auth, admin_session, source_hash, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![id, scope, endpoint, p256dh_enc, auth_enc, owner_sess, stored_src, now],
@@ -460,7 +465,7 @@ impl Db {
     ) -> Result<()> {
         self.write(TransactionBehavior::Immediate, |tx| {
             if let Some(id) = self.owned_subscription(tx, scope, endpoint, session, current_auth)? {
-                tx.execute("DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
+                apply_sql(tx, "DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
             }
             Ok(())
         })

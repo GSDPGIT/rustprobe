@@ -3,10 +3,10 @@
 use super::sql::*;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime};
 use tracing::{info, warn};
 
-use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch};
+use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, Transfer};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
@@ -71,11 +71,6 @@ fn next_reset(day: NaiveDate, reset_day: u32, reset_time: u32, zone: &Zone) -> i
 // All readers use the same seven adjacent counters. A display read skips
 // expired buckets; an accounting read keeps them for the rollover decision.
 impl Traffic {
-    // A reset on one interface must not discard growth on the other.
-    pub(crate) fn growth((rx, tx): (i64, i64), prior: (i64, i64)) -> (i64, i64) {
-        (rx.saturating_sub(prior.0).max(0), tx.saturating_sub(prior.1).max(0))
-    }
-
     fn active_period(row: &rusqlite::Row<'_>, start: usize, now: DateTime<Utc>, hub: &Zone) -> rusqlite::Result<String> {
         let tz: String = row.get(start + 2)?;
         Ok(Self::period(now, hub, row.get(start)?, row.get(start + 1)?, &tz))
@@ -143,16 +138,19 @@ struct TrafficRowState {
     hub_tz: Option<String>,
 }
 
+type LedgerEntry<'a> = Transfer<&'a str, DateTime<Utc>>;
+
 impl TrafficRowState {
-    fn delta(&self, node: i64, boot: &str, totals: (i64, i64), since: Option<i64>) -> (i64, i64) {
+    fn delta(&self, node: i64, sample: &LedgerEntry<'_>, since: Option<i64>) -> (i64, i64) {
+        let boot = sample.epoch;
         match self.prev_boot.as_str() {
             "" => (0, 0),
-            prev if prev == boot => Traffic::growth(totals, self.baseline),
+            prev if prev == boot => sample.growth(self.baseline),
             prev if prev.split('/').next() != boot.split('/').next()
                 && since.is_some_and(|t| self.last_seen > 0 && t > self.last_seen) =>
             {
                 info!("node {node} restarted while offline; booking counters since boot");
-                totals
+                sample.counters
             }
             _ => {
                 info!("node {node} boot_id changed; resetting baseline");
@@ -212,8 +210,7 @@ impl super::Batch<'_> {
         let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
                    swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
                    WHERE id = ?1";
-        self.prepare_cached(sql)?.execute((id, ts, memory, swap, disk))?;
-        Ok(())
+        apply_sql(self, sql, (id, ts, memory, swap, disk))
     }
 }
 
@@ -392,7 +389,8 @@ impl Db {
         let id = next_id(tx, "node")?;
         let generated = node.name.is_empty().then(|| format!("节点 {id}"));
         let name = generated.as_ref().unwrap_or(&node.name);
-        tx.execute(
+        apply_sql(
+            tx,
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle, \
              expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at, group_name, \
              traffic_reset_time, billing_timezone, traffic_base, mute_until, token_hash, watch_targets, probe_extra) \
@@ -407,10 +405,11 @@ impl Db {
         )?;
         if !node.group.is_empty() {
             Self::cluster_into_group(tx, &[id], &node.group)?;
-            tx.execute("UPDATE node SET group_name = ?1 WHERE id = ?2", params![node.group, id])?;
+            apply_sql(tx, "UPDATE node SET group_name = ?1 WHERE id = ?2", params![node.group, id])?;
         }
-        tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
-        tx.execute(
+        apply_sql(tx, "INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
+        apply_sql(
+            tx,
             "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
             [id],
         )?;
@@ -598,7 +597,8 @@ impl Db {
         let text = |k: &str| reported_text(facts.get(k).and_then(Value::as_str).unwrap_or(""), 128);
         let num = |k: &str| facts.get(k).and_then(Value::as_i64).unwrap_or(0);
         let conn = self.conn();
-        conn.execute(
+        apply_sql(
+            &conn,
             "UPDATE node SET hostname = ?2, os = ?3, kernel = ?4, arch = ?5, virt = ?6, \
              cpu_name = ?7, cpu_cores = ?8, agent_version = ?9, ip = ?10, ipv4 = ?11, ipv6 = ?12, country_ip = ?13, \
              country = CASE WHEN country_ip = ?13 THEN country WHEN country_prev_ip = ?13 THEN country_prev ELSE '' END, \
@@ -665,21 +665,14 @@ impl Db {
             .expect("traffic row exists")
     }
 
-    pub fn accumulate(
-        &self,
-        node_id: i64,
-        boot_id: &str,
-        (rx, tx): (i64, i64),
-        at: DateTime<impl TimeZone>,
-        booted: Option<i64>,
-    ) -> Result<Traffic> {
-        let at_utc = at.with_timezone(&Utc);
+    pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<Traffic> {
+        let at_utc = sample.arrival;
         let conn = self.batched()?;
         let st = load_or_heal_traffic_state(&conn, node_id)?;
         let hub = Zone::hub(st.hub_tz.as_deref());
         let billing_zone = Zone::billing(&st.billing_tz, &hub);
 
-        let delta = st.delta(node_id, boot_id, (rx, tx), booted);
+        let delta = st.delta(node_id, &sample, booted);
         let mut totals = st.counters;
         let now = Utc::now();
         // Delayed reports may advance a bucket, never move it back unless
@@ -698,7 +691,7 @@ impl Db {
                    total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
                    day_rx = ?10, day_tx = ?11, day_start = ?12 WHERE node_id = ?1";
         conn.prepare_cached(sql)?.execute((
-            node_id, boot_id, rx, tx, totals.total_rx, totals.total_tx,
+            node_id, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
             totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
         totals.next_reset = next_reset(sample_day, st.reset_day, st.reset_time, &billing_zone);
@@ -715,8 +708,9 @@ impl Db {
             |row| Traffic::active_period(row, 0, Utc::now(), &hub),
         )?;
         let Some(period) = schedule else { return Ok(false) };
-        conn.execute("INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
-        conn.execute(
+        apply_sql(&conn, "INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
+        apply_sql(
+            &conn,
             "UPDATE traffic
              SET total_rx = COALESCE(?2, total_rx),
                  total_tx = COALESCE(?3, total_tx),
@@ -733,7 +727,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Local;
+    use chrono::{Local, TimeZone};
 
     #[test]
     fn page_scope_unions_names_and_ids_without_exposing_private_rows() -> Result<()> {
@@ -859,20 +853,23 @@ mod tests {
         let db = Db::memory();
         let id = db.seed_node("vps", false, "tok-1");
         let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 10, 0, 0).unwrap();
-        let first = db.accumulate(id, "bootA", (1_000, 500), t0, None).unwrap();
+        let point = |epoch, counters, seconds| Transfer {
+            epoch, counters, arrival: t0 + chrono::Duration::seconds(seconds),
+        };
+        let first = db.accumulate(id, point("bootA", (1_000, 500), 0), None).unwrap();
         assert_eq!((first.total_rx, first.total_tx), (0, 0));
 
-        let second = db.accumulate(id, "bootA", (1_400, 900), t0 + chrono::Duration::seconds(60), None).unwrap();
+        let second = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
         assert_eq!((second.total_rx, second.total_tx, second.month_rx), (400, 400, 400));
 
         // Counter rollback under same boot_id adds 0 rather than decreasing.
-        let rolled = db.accumulate(id, "bootA", (200, 100), t0 + chrono::Duration::seconds(120), None).unwrap();
+        let rolled = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
         assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
 
         // Unseen reboot after last_seen books counters since boot.
         db.touch_seen(id, t0.timestamp() + 120, [None; 3]).unwrap();
         let rebooted = db
-            .accumulate(id, "bootB", (300, 150), t0 + chrono::Duration::seconds(240), Some(t0.timestamp() + 180))
+            .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
             .unwrap();
         assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
     }

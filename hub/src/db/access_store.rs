@@ -33,12 +33,12 @@ impl Db {
         role: &str,
         allowed_groups: &str,
     ) -> Result<()> {
-        self.conn().execute(
+        apply_sql(
+            &self.conn(),
             "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
             params![token_hash, expires_at, user_id, username, role, allowed_groups],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn auth_setting(&self, key: &str) -> Result<Option<String>> {
@@ -127,7 +127,8 @@ impl Db {
             if matched == 0 {
                 return Ok(false);
             }
-            tx.execute(
+            apply_sql(
+                tx,
                 "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
                  VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
                 params![token_hash, expires_at, id.to_string()],
@@ -164,8 +165,7 @@ impl Db {
     }
 
     pub fn drop_session(&self, token_hash: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM session WHERE token_hash = ?1", [token_hash])?;
-        Ok(())
+        apply_sql(&self.conn(), "DELETE FROM session WHERE token_hash = ?1", [token_hash])
     }
 
     pub fn replace_password(&self, hash: &str) -> Result<()> {
@@ -173,9 +173,7 @@ impl Db {
     }
 
     pub fn expire_sessions(&self) -> Result<()> {
-        self.conn()
-            .execute("DELETE FROM session WHERE expires_at <= ?1", [Utc::now().timestamp()])?;
-        Ok(())
+        apply_sql(&self.conn(), "DELETE FROM session WHERE expires_at <= ?1", [Utc::now().timestamp()])
     }
 
     pub fn has_passkeys(&self) -> bool {
@@ -213,7 +211,7 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
-        tx.execute("DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
+        apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
         let remaining: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM passkey)", [], |r| r.get(0))?;
         tx.commit()?;
         self.has_passkeys.store(remaining, Ordering::Relaxed);
@@ -233,11 +231,11 @@ impl Db {
             Self::MAX_API_KEYS,
             |cap| format!("API Key 最多创建 {cap} 个"),
             |tx, id| {
-                tx.execute(
+                apply_sql(
+                    tx,
                     "INSERT INTO api_key (id, name, prefix, key_hash, scopes, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
                     params![id, name, &prefix, &digest, scopes, Utc::now().timestamp()],
-                )?;
-                Ok(())
+                )
             },
         )?;
         Ok(CreatedApiKey { id, name: name.to_owned(), prefix, scopes: scopes.to_owned(), key: key_plain })
@@ -337,9 +335,10 @@ impl Db {
                 return Ok(false);
             }
             if rotating_pw {
-                tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+                apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
             } else {
-                tx.execute(
+                apply_sql(
+                    tx,
                     "UPDATE session SET username = ?2, role = ?3, allowed_groups = ?4 WHERE user_id = ?1",
                     params![id, norm, input.role, input.allowed_groups],
                 )?;
@@ -349,14 +348,12 @@ impl Db {
     }
 
     pub fn touch_panel_user_login(&self, id: i64, now: i64) -> Result<()> {
-        self.conn()
-            .execute("UPDATE panel_user SET last_login_at = ?2 WHERE id = ?1", params![id, now])?;
-        Ok(())
+        apply_sql(&self.conn(), "UPDATE panel_user SET last_login_at = ?2 WHERE id = ?1", params![id, now])
     }
 
     pub fn delete_panel_user(&self, id: i64) -> Result<bool> {
         self.write(TransactionBehavior::Deferred, |tx| {
-            tx.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+            apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
             let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
             Ok(removed > 0)
         })

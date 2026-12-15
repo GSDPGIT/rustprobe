@@ -7,15 +7,6 @@ use serde_json::{Number, Value};
 use crate::tsdb::MetricSample;
 pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
-pub(super) const MAX_DISKS: usize = 16;
-pub(super) const MAX_CONTAINERS: usize = 32;
-pub(super) const MAX_GPUS: usize = 8;
-pub(super) const MAX_SMART: usize = 16;
-pub(super) const MAX_ROUTES: usize = 16;
-pub const MAX_SERVICES: usize = 32;
-pub(super) const MAX_UNLOCKS: usize = 16;
-pub(super) const MAX_PVE_GUESTS: usize = 64;
-pub(super) const MAX_ZFS_POOLS: usize = 16;
 pub(super) const IFACE_MAX_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -28,61 +19,96 @@ pub struct OpsReply { pub req_id: String, pub ok: bool, pub error: String, pub s
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DiskMount { pub fs: String, pub mount: String, pub total: u64, pub used: u64 }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ContainerInfo {
-    #[serde(deserialize_with = "de_nonneg_f64")] pub cpu: f64,
-    pub image: String, pub mem: u64, pub name: String, pub state: String, pub status: String,
+// Optional extensions accept sparse reports from older agents. The
+// mandatory disk record above deliberately does not opt into this policy.
+macro_rules! extensions {
+    ($($(#[$extra:meta])* $kind:ident $fields:tt)+) => {
+        $(
+            #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+            #[serde(default)]
+            $(#[$extra])*
+            pub struct $kind $fields
+        )+
+    };
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct GpuInfo {
-    pub mem_total: u64, pub mem_used: u64, pub name: String,
-    #[serde(deserialize_with = "de_nonneg_f64")] pub power_w: f64,
-    #[serde(deserialize_with = "de_nonneg_f64")] pub temp: f64,
-    #[serde(deserialize_with = "de_nonneg_f64")] pub util: f64,
-}
+extensions! {
+    ContainerInfo {
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub cpu: f64,
+        pub image: String,
+        pub mem: u64,
+        pub name: String,
+        pub state: String,
+        pub status: String,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SmartInfo {
-    pub device: String, pub health: String, pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")] pub power_hours: Option<u64>,
-    #[serde(deserialize_with = "de_nonneg_f64")] pub temp: f64,
-    #[serde(deserialize_with = "de_opt_wear", skip_serializing_if = "Option::is_none")] pub wear_pct: Option<u8>,
-}
+    GpuInfo {
+        pub mem_total: u64,
+        pub mem_used: u64,
+        pub name: String,
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub power_w: f64,
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub temp: f64,
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub util: f64,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PveGuest {
-    #[serde(deserialize_with = "de_nonneg_f64")] pub cpu: f64,
-    pub kind: String, pub mem: u64, pub mem_max: u64, pub name: String, pub status: String, pub vmid: u32,
-}
+    SmartInfo {
+        pub device: String,
+        pub health: String,
+        pub model: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub power_hours: Option<u64>,
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub temp: f64,
+        #[serde(deserialize_with = "de_opt_wear", skip_serializing_if = "Option::is_none")]
+        pub wear_pct: Option<u8>,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PveInfo {
-    #[serde(deserialize_with = "de_guests", skip_serializing_if = "Vec::is_empty")]
-    pub guests: Vec<PveGuest>,
-    pub lxc_running: u32, pub lxc_total: u32, pub qemu_running: u32, pub qemu_total: u32,
-}
+    PveGuest {
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub cpu: f64,
+        pub kind: String,
+        pub mem: u64,
+        pub mem_max: u64,
+        pub name: String,
+        pub status: String,
+        pub vmid: u32,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct UpsInfo {
-    #[serde(deserialize_with = "de_nonneg_f64")] pub charge_pct: f64,
-    #[serde(deserialize_with = "de_nonneg_f64")] pub load_pct: f64,
-    #[serde(skip_serializing_if = "Option::is_none")] pub power_w: Option<f64>,
-    #[serde(alias = "runtime_s", skip_serializing_if = "Option::is_none")] pub runtime_secs: Option<u64>,
-    pub status: String,
-}
+    PveInfo {
+        #[serde(deserialize_with = "de_guests", skip_serializing_if = "Vec::is_empty")]
+        pub guests: Vec<PveGuest>,
+        pub lxc_running: u32,
+        pub lxc_total: u32,
+        pub qemu_running: u32,
+        pub qemu_total: u32,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ZfsPool {
-    pub alloc: u64, pub errors: u64, pub frag_pct: u8, pub free: u64,
-    pub health: String, pub name: String, pub size: u64,
+    UpsInfo {
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub charge_pct: f64,
+        #[serde(deserialize_with = "de_nonneg_f64")]
+        pub load_pct: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub power_w: Option<f64>,
+        #[serde(alias = "runtime_s", skip_serializing_if = "Option::is_none")]
+        pub runtime_secs: Option<u64>,
+        pub status: String,
+    }
+
+    #[derive(Eq)]
+    ZfsPool {
+        pub alloc: u64,
+        pub errors: u64,
+        pub frag_pct: u8,
+        pub free: u64,
+        pub health: String,
+        pub name: String,
+        pub size: u64,
+    }
 }
 
 fn de_nonneg_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -156,42 +182,52 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Limited<T,
     }
 }
 
-// Some lists carry an explicit empty update; optional capability lists
-// instead disappear when empty. Both still reject null and validate the tail.
+// Centralize list limits, text widths and empty/null handling. Guests
+// always yield a Vec; ZFS alone also accepts an explicit JSON null.
 macro_rules! report_lists {
-    ($($decode:ident: $kind:ident, $cap:ident, $keep_empty:literal,
-        { $($field:ident: $width:literal),+ } $(, clamp $pct:ident)? ;)+) => {
+    ($($decode:ident: $kind:ident, $vis:vis $cap:ident = $limit:literal, $mode:ident,
+        { $($field:ident: $width:literal),+ } $(, |$row:ident| $adjust:expr)? ;)+) => {
         $(
-            fn $decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<$kind>>, D::Error> {
-                let Limited(mut rows) = Limited::<$kind, $cap>::deserialize(d)?;
+            $vis const $cap: usize = $limit;
+
+            fn $decode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<report_lists!(@out $mode $kind), D::Error> {
+                let Limited(mut rows) = report_lists!(@read $mode d $kind $cap);
                 for row in &mut rows {
                     $(row.$field = crate::db::reported_text(&row.$field, $width);)+
-                    $(row.$pct = row.$pct.clamp(0.0, 100.0);)?
+                    $(let $row = row; $adjust;)?
                 }
-                Ok(($keep_empty || !rows.is_empty()).then_some(rows))
+                Ok(report_lists!(@finish $mode rows))
             }
         )+
     };
+    (@out required $kind:ident) => { Vec<$kind> };
+    (@out $mode:ident $kind:ident) => { Option<Vec<$kind>> };
+    (@read nullable $d:ident $kind:ident $cap:ident) => {
+        match Option::<Limited<$kind, $cap>>::deserialize($d)? {
+            Some(list) => list,
+            None => return Ok(None),
+        }
+    };
+    (@read $mode:ident $d:ident $kind:ident $cap:ident) => { Limited::<$kind, $cap>::deserialize($d)? };
+    (@finish required $rows:ident) => { $rows };
+    (@finish explicit $rows:ident) => { Some($rows) };
+    (@finish nullable $rows:ident) => { report_lists!(@finish optional $rows) };
+    (@finish optional $rows:ident) => { (!$rows.is_empty()).then_some($rows) };
 }
 
 report_lists! {
-    de_disks: DiskMount, MAX_DISKS, true, { mount: 256, fs: 64 };
-    de_containers: ContainerInfo, MAX_CONTAINERS, true, { name: 128, image: 256, state: 32, status: 128 };
-    de_gpus: GpuInfo, MAX_GPUS, true, { name: 128 }, clamp util;
-    de_smart: SmartInfo, MAX_SMART, true, { device: 64, model: 128, health: 16 };
-    de_routes: RouteInfo, MAX_ROUTES, false, { carrier: 16, detail: 128, line: 64 };
-    de_services: ServiceStatus, MAX_SERVICES, false, { detail: 128, kind: 16, name: 64, target: 128 };
-    de_unlocks: UnlockInfo, MAX_UNLOCKS, false, { region: 16, service: 32, status: 16 };
-}
-
-fn de_guests<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PveGuest>, D::Error> {
-    let Limited(mut guests) = Limited::<PveGuest, MAX_PVE_GUESTS>::deserialize(d)?;
-    for guest in &mut guests {
-        guest.kind = crate::db::reported_text(&guest.kind, 16);
-        guest.name = crate::db::reported_text(&guest.name, 64);
-        guest.status = crate::db::reported_text(&guest.status, 24);
-    }
-    Ok(guests)
+    de_disks: DiskMount, pub(super) MAX_DISKS = 16, explicit, { mount: 256, fs: 64 };
+    de_containers: ContainerInfo, pub(super) MAX_CONTAINERS = 32, explicit,
+        { name: 128, image: 256, state: 32, status: 128 };
+    de_gpus: GpuInfo, pub(super) MAX_GPUS = 8, explicit,
+        { name: 128 }, |gpu| gpu.util = gpu.util.clamp(0.0, 100.0);
+    de_smart: SmartInfo, pub(super) MAX_SMART = 16, explicit, { device: 64, model: 128, health: 16 };
+    de_routes: RouteInfo, pub(super) MAX_ROUTES = 16, optional, { carrier: 16, detail: 128, line: 64 };
+    de_services: ServiceStatus, pub MAX_SERVICES = 32, optional, { detail: 128, kind: 16, name: 64, target: 128 };
+    de_unlocks: UnlockInfo, pub(super) MAX_UNLOCKS = 16, optional, { region: 16, service: 32, status: 16 };
+    de_guests: PveGuest, pub(super) MAX_PVE_GUESTS = 64, required, { kind: 16, name: 64, status: 24 };
+    de_zfs: ZfsPool, pub(super) MAX_ZFS_POOLS = 16, nullable,
+        { name: 64, health: 24 }, |pool| pool.frag_pct = pool.frag_pct.min(100);
 }
 
 fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::Error> {
@@ -205,18 +241,6 @@ fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::
         ups.power_w = None;
     }
     Ok(Some(ups))
-}
-
-fn de_zfs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<ZfsPool>>, D::Error> {
-    let Some(Limited(mut pools)) = Option::<Limited<ZfsPool, MAX_ZFS_POOLS>>::deserialize(d)? else {
-        return Ok(None);
-    };
-    for pool in &mut pools {
-        pool.name = crate::db::reported_text(&pool.name, 64);
-        pool.health = crate::db::reported_text(&pool.health, 24);
-        pool.frag_pct = pool.frag_pct.min(100);
-    }
-    Ok((!pools.is_empty()).then_some(pools))
 }
 
 macro_rules! define_report {

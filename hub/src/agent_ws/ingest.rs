@@ -22,7 +22,7 @@ use super::{
     report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
 use crate::auth::node_ip;
-use crate::db::{Db, Traffic};
+use crate::db::{self, Db};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
@@ -53,14 +53,12 @@ impl Arrival {
     }
 }
 
-// Both the minute-rate baseline and the pending ledger entry describe
-// the same observation. Borrow the boot ID until a sample needs to live
-// past this frame, and reuse its allocation within an epoch.
-#[derive(Debug, Clone)]
-struct Transfer<E, Time = Arrival> {
-    epoch: E,
-    counters: (i64, i64),
-    arrival: Time,
+type Transfer<E, Time = Arrival> = db::Transfer<E, Time>;
+
+impl<E: AsRef<str>> Transfer<E> {
+    fn ledger(&self) -> Transfer<&str, DateTime<Utc>> {
+        Transfer { epoch: self.epoch.as_ref(), counters: self.counters, arrival: self.arrival.at }
+    }
 }
 
 impl Transfer<&str> {
@@ -78,7 +76,7 @@ impl Transfer<&str> {
         emit.then(|| {
             let elapsed = self.arrival.tick.saturating_duration_since(previous.arrival);
             let seconds = elapsed.as_secs_f64().max(1.0);
-            let (rx, tx) = Traffic::growth(self.counters, previous.counters);
+            let (rx, tx) = self.growth(previous.counters);
             previous.arrival = self.arrival.tick;
             previous.counters = self.counters;
             ((rx as f64 / seconds) as i64, (tx as f64 / seconds) as i64)
@@ -165,9 +163,7 @@ pub struct Reading {
 
 impl Reading {
     fn book(&self, app: &App, node: i64) -> Result<i64> {
-        let point = &self.transfer;
-        let total = app.db.accumulate(node, &point.epoch, point.counters, point.arrival.at, self.booted_at)?;
-        Ok(total.next_reset)
+        app.db.accumulate(node, self.transfer.ledger(), self.booted_at).map(|total| total.next_reset)
     }
 
     // A delayed DB result must never mark a replacement sample as written.
@@ -1316,7 +1312,7 @@ mod tests {
             let arr = arrival_sec(sec);
             let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
             record_reading(&app, held, &sample, None)?;
-            app.db.accumulate(immediate, ep, (rx, tx), arr.at, None)?;
+            app.db.accumulate(immediate, sample.ledger(), None)?;
         }
         book_held(&app, Some(held));
         assert_eq!(app.db.stored_traffic(held), app.db.stored_traffic(immediate));

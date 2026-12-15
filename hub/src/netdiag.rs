@@ -496,25 +496,11 @@ async fn fetch_rdap_days(domain: &str, now: i64) -> Option<i64> {
             None
         };
         const RDAP_MAX_BYTES: usize = 256 * 1024;
-        let Ok(Some(mut resp)) = tokio::time::timeout(Duration::from_secs(7), response).await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let body_bytes = tokio::time::timeout(Duration::from_secs(7), async {
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp.chunk().await.ok()? {
-                if chunk.len() > RDAP_MAX_BYTES - buf.len() {
-                    return None;
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Some(buf)
-        })
-        .await;
-        let Ok(Some(raw)) = body_bytes else { continue };
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
+        let timeout = Duration::from_secs(7);
+        let ready = tokio::time::timeout(timeout, response).await.ok().flatten();
+        let Some(resp) = ready.filter(|r| r.status().is_success()) else { continue };
+        let read = crate::egress::bounded_json(resp, RDAP_MAX_BYTES, "RDAP response too large");
+        let Ok(Ok(body)) = tokio::time::timeout(timeout, read).await else { continue };
         if let Some(exp_ts) = parse_rdap_expiration_ts(&body) {
             return Some((exp_ts - now).div_euclid(86_400));
         }

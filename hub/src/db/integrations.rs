@@ -94,7 +94,8 @@ impl Db {
     pub(crate) fn create_domain_watch_in(tx: &Transaction<'_>, input: &DomainWatchInput) -> Result<i64> {
         super::check_capacity(tx, "domain_watch", Self::MAX_DOMAIN_WATCHES, |cap| format!("域名监控最多创建 {cap} 个"))?;
         let id = next_id(tx, "domain_watch")?;
-        tx.execute(
+        apply_sql(
+            tx,
             "INSERT INTO domain_watch (id, name, domain, port, expect_dns, interval_secs, alert_days, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![id, input.name, input.domain, i64::from(input.port), input.expect_dns, input.interval_secs, input.alert_days, Utc::now().timestamp()],
         )?;
@@ -169,7 +170,8 @@ impl Db {
         let sealed = self.keyring.seal(&token)?;
         super::check_capacity(tx, "push_check", Self::MAX_PUSH_CHECKS, |cap| format!("被动心跳监控最多创建 {cap} 个"))?;
         let id = next_id(tx, "push_check")?;
-        tx.execute(
+        apply_sql(
+            tx,
             "INSERT INTO push_check (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![id, input.name, digest, sealed, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), Utc::now().timestamp(), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
@@ -280,7 +282,8 @@ impl Db {
             (0, 0, false)
         };
 
-        tx.execute(
+        apply_sql(
+            tx,
             "UPDATE push_check
              SET last_push_at = ?2, last_status = ?3, last_ping_ms = ?4, last_msg = ?5,
                  down_since = ?6, fail_streak = ?7, node_id = ?8, name = ?9
@@ -297,11 +300,13 @@ impl Db {
                 &row.name,
             ],
         )?;
-        tx.execute(
+        apply_sql(
+            tx,
             "INSERT OR REPLACE INTO push_sample (check_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![row.id, now, i64::from(status == "ok"), latency, &clean_msg],
         )?;
-        tx.execute(
+        apply_sql(
+            tx,
             "DELETE FROM push_sample WHERE check_id = ?1 AND ts < ?2",
             params![row.id, now.saturating_sub(7 * 86_400)],
         )?;
@@ -435,14 +440,14 @@ impl Db {
     }
 
     pub fn save_ddns_sync_result(&self, id: i64, ip: &str, synced_at: i64, error: &str) -> Result<()> {
-        self.conn().execute(
+        apply_sql(
+            &self.conn(),
             "UPDATE ddns_rule
              SET last_ip = CASE WHEN ?2 <> '' THEN ?2 ELSE last_ip END,
                  last_sync_at = ?3, last_error = ?4
              WHERE id = ?1",
             params![id, ip, synced_at, error],
-        )?;
-        Ok(())
+        )
     }
 
     pub fn delete_ddns_rule(&self, id: i64) -> Result<bool> {

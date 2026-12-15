@@ -55,7 +55,7 @@ mod sql {
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
     pub(super) use serde_json::{json, Value};
 
-    pub(super) use super::{read_optional, read_rows, Db};
+    pub(super) use super::{apply_sql, read_optional, read_rows, Db};
 }
 
 use std::{
@@ -71,7 +71,7 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
-pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, GitOpsPushCheck, StatusPageRow};
+pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, GitOpsPushCheck, StatusPageRow, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -356,6 +356,12 @@ fn covers_selection(ids: &[i64], affected: usize) -> bool {
     affected == ids.len() || ids.iter().collect::<std::collections::HashSet<_>>().len() == affected
 }
 
+// Mutations that only need success/failure share the connection's statement
+// cache. Leave affected-row checks and domain constraints to their callers.
+fn apply_sql(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<()> {
+    conn.prepare_cached(sql)?.execute(values).map(drop).map_err(Into::into)
+}
+
 // The caller chooses a read snapshot or the writer (which flushes pending
 // telemetry). Keep that decision explicit even for single-statement reads.
 fn read_rows<T>(
@@ -413,8 +419,7 @@ impl Db {
         schema::migrate(&conn, if is_fresh { schema::SCHEMA_VERSION } else { version }, &keyring)?;
 
         for table in schema::ID_TABLES {
-            let mark = schema::issued(&conn, table)?;
-            schema::put_setting(&conn, &format!("{table}_id_issued"), &mark.to_string())?;
+            schema::preserve_ids(&conn, table, None)?;
         }
 
         let pool = ReadPool::open(&conn)?;
@@ -694,7 +699,7 @@ impl Db {
             if let Some(change) = password {
                 let key = "admin_password_hash";
                 schema::put_setting(tx, key, change.digest)?;
-                tx.execute("DELETE FROM session", [])?;
+                apply_sql(tx, "DELETE FROM session", [])?;
                 if let Some((token, expires)) = change.replacement {
                     anyhow::ensure!(Self::insert_password_session(tx, token, expires, change.digest)?);
                 }
@@ -726,8 +731,7 @@ impl Db {
 
     fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {
         schema::put_setting(conn, &format!("{provider}_session_epoch"), &crate::auth::random_token())?;
-        conn.execute("DELETE FROM session WHERE source = ?1", [provider])?;
-        Ok(())
+        apply_sql(conn, "DELETE FROM session WHERE source = ?1", [provider])
     }
 
     pub fn allowed_github_account(&self, login: &str, id: &str) -> Result<Option<String>> {
