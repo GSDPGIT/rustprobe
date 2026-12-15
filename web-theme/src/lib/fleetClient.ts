@@ -1,3 +1,5 @@
+import { ApiError, responseError } from "../../../web-shared/response.ts"
+export { ApiError }
 import { whileVisible } from "../../../web-shared/viewport.ts"
 import type { MatrixCell } from "../../../web-shared/latency.ts"
 export type { MatrixCell }
@@ -99,11 +101,7 @@ export function incidentBody(inc: Incident): string {
   return (inc.message ?? inc.body ?? inc.summary ?? "").trim()
 }
 
-export function groupsOf(nodes: Pick<Node, "group">[]): string[] {
-  const seen = new Set<string>()
-  for (const n of nodes) if (n.group) seen.add(n.group)
-  return [...seen]
-}
+export { groupsOf } from "../../../web-shared/groups.ts"
 
 // Intersect the response with the page's node list, preserving both node
 // and task order. Sparse matrices need no per-column scan of every node.
@@ -134,31 +132,12 @@ export function bucketBy<T, K>(items: readonly T[], keyOf: (item: T) => K | null
   return buckets
 }
 
-export class ApiError extends Error {
-  readonly status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
-  }
-}
-
 const REQUEST_TIMEOUT_MS = 20_000
 const MAX_TIMEOUT_RETRIES = 6
 
-async function buildApiError(res: Response): Promise<ApiError> {
-  const contentType = res.headers.get("content-type") ?? ""
-  let detail = ""
-  if (contentType.startsWith("text/plain")) {
-    detail = (await res.text()).trim()
-  } else if (contentType.startsWith("application/json")) {
-    const body = await res.json().catch(() => null)
-    if (body && typeof body.error === "string") detail = body.error.trim()
-  }
-  const fallback =
-    res.status >= 500
-      ? `服务暂时无法访问（HTTP ${res.status}），稍后再试`
-      : `请求被拦截（HTTP ${res.status}），稍后再试`
-  return new ApiError(res.status, detail || fallback)
+function buildApiError(res: Response) {
+  const message = res.status >= 500 ? "服务暂时无法访问" : "请求被拦截"
+  return responseError(res, `${message}（HTTP ${res.status}），稍后再试`)
 }
 
 async function requestJson<T>(path: string, retries: number, write?: { body: unknown }): Promise<T> {

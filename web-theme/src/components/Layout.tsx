@@ -1,12 +1,12 @@
 import type { ComponentChildren, JSX } from "preact"
-import { layouts } from "../../../web-shared/layout"
+import { gaps, layouts, type Line } from "../../../web-shared/layout"
 import { cn } from "@/lib/classNames"
 
 type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "align" | "ref"> & {
   className?: string
 }
 
-export const { Columns, FlexItem, Flow, Stack, Tiles } = layouts(
+export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks } = layouts(
   ({ className, ...attrs }: Box, base) => <div className={cn(base, className)} {...attrs} />,
 )
 
@@ -37,3 +37,12 @@ type ActionProps = Omit<JSX.IntrinsicElements["button"], "type" | "className"> &
 export const Action = ({ layout, className, ...attrs }: ActionProps) => (
   <button type="button" className={layout ? cn(actionLayout[layout], className) : className} {...attrs} />
 )
+
+type InlineProps = Omit<JSX.HTMLAttributes<HTMLSpanElement>, "class" | "className" | "ref">
+  & Pick<Line, "gap" | "numeric" | "fixed" | "shrinkable">
+  & { className?: string }
+
+export function Inline({ gap = 1, numeric, fixed, shrinkable, className, ...attrs }: InlineProps) {
+  const style = cn("inline-flex items-center", gaps[gap], numeric && "tnum", fixed && "shrink-0", shrinkable && "min-w-0", className)
+  return <span className={style} {...attrs} />
+}

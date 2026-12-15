@@ -1,4 +1,4 @@
-import { Action, FlexItem, Flow, Stack } from "@/components/Layout"
+import { Inline, Tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
 import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/NodeSignals"
@@ -17,16 +17,8 @@ function proj(lon: number, lat: number): [number, number] {
   return [+x.toFixed(1), +y.toFixed(1)]
 }
 
-function polyPath(coords: [number, number][]): string {
-  return (
-    coords
-      .map(([lon, lat], idx) => {
-        const [x, y] = proj(lon, lat)
-        return `${idx === 0 ? "M" : "L"}${x},${y}`
-      })
-      .join("") + "Z"
-  )
-}
+const polyPath = (coords: [number, number][]) =>
+  `M${coords.map(([lon, lat]) => proj(lon, lat).join(",")).join("L")}Z`
 
 /** Clean simplified continental & major island outlines in `[lon, lat]` pairs. */
 const CONTINENT_POLYS: [number, number][][] = [
@@ -151,7 +143,11 @@ const COUNTRY_HUBS: Record<string, { name: string; lon: number; lat: number; reg
   KE: { name: "肯尼亚", lon: 36.8, lat: -1.3, region: "非洲" },
 }
 
-const PREBUILT_CONTINENTS = CONTINENT_POLYS.map(polyPath)
+const land = CONTINENT_POLYS.map(polyPath).map(d => ({
+  d, fill: "var(--card)", "fill-opacity": "0.82", stroke: "var(--border)", "stroke-width": "1.1",
+}))
+const cable = { fill: "none", stroke: "var(--brand)", "stroke-opacity": "0.22", "stroke-width": "1.2" }
+const pulse = { fill: "none", "stroke-linecap": "round", "stroke-dasharray": "8 28", className: "map-arc-flow" } as const
 
 const graticule = [
   ...[-30, 0, 30, 60].map(lat => {
@@ -221,6 +217,30 @@ function rankRegions(fleet: readonly Node[]) {
 }
 
 type Region = ReturnType<typeof region>
+const shift: Record<string, number> = { GB: -24, DE: 22, JP: 20, KR: -16 }
+const badge = { x: "-22", y: "-10", width: "44", height: "15", rx: "5", fill: "var(--popover)" }
+const caption = { x: "0", y: "0.5", "text-anchor": "middle", className: "tnum fill-foreground text-[9.5px] font-semibold" } as const
+
+function beacon({ code, nodes, online, maint, offline, x, y }: Region) {
+  const tone = online === nodes.length ? "online" : maint && !offline ? "maint" : online ? "warn" : "danger"
+  const radius = Math.min(9, 4.5 + Math.sqrt(nodes.length) * 1.3)
+  // Stagger neighboring country labels in Europe and East Asia.
+  const dy = code === "DE" || code === "HK" ? radius + 15 : code === "GB" ? 3 : -radius - 7
+  const transform = `translate(${x + (shift[code] ?? 0)}, ${y + dy})`
+  const dot = { cx: x, cy: y, fill: `var(--${tone})` }
+  return { code, radius, transform, dot, count: nodes.length }
+}
+
+function drawingContext(canvas: HTMLCanvasElement) {
+  try {
+    const offscreen = canvas.transferControlToOffscreen?.().getContext("2d")
+    if (offscreen) return offscreen
+  } catch { /* An already bound canvas can still have a main-thread context. */ }
+  try {
+    return canvas.getContext("2d", { desynchronized: true }) ?? canvas.getContext("2d")
+  } catch { return null }
+}
+
 function arcBetween(a: Region, b: Region) {
   const id = [a.code, b.code].sort().join("-")
   const distance = Math.hypot(b.x - a.x, b.y - a.y)
@@ -243,6 +263,7 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
   const { clusters, arcs, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
+  const markers = useMemo(() => clusters.map(beacon), [clusters])
   const activeCluster = selectedCode === null ? null : index.get(selectedCode)
 
   const { t } = useI18n()
@@ -255,26 +276,7 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    if (!ctxRef.current) {
-      let ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null
-      if (typeof canvas.transferControlToOffscreen === "function") {
-        try {
-          ctx = canvas.transferControlToOffscreen().getContext("2d")
-        } catch {
-          ctx = null
-        }
-      }
-      if (!ctx) {
-        try {
-          ctx = canvas.getContext("2d", { desynchronized: true }) ?? canvas.getContext("2d")
-        } catch {
-          ctx = null
-        }
-      }
-      ctxRef.current = ctx
-    }
-
-    const ctx = ctxRef.current
+    const ctx = ctxRef.current ??= drawingContext(canvas)
     if (!ctx) return
 
     let rafId = 0
@@ -333,24 +335,24 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   }, [])
 
   return (
-    <div className="grid gap-3.5 xl:grid-cols-[1fr_360px]">
+    <Tracks gap={3.5} className="xl:grid-cols-[1fr_360px]">
       {/* Left: Vector World Radar Canvas */}
       <Flow column split align="stretch" gap={0} className="surface relative overflow-hidden p-4">
         <Flow wrap split className="mb-2 text-xs">
           <Flow>
-            <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+            <Inline gap={1.5} className="font-semibold text-foreground">
               <IconGlobe className="size-4 text-brand" />
               {t("mapTitle")}
-            </span>
+            </Inline>
             <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">
               {clusters.length} · {arcs.length}
             </span>
           </Flow>
           <Flow gap={3} className="text-[11px] text-muted-foreground">
             {legend.map(([status, tone]) => (
-              <span key={status} className="inline-flex items-center gap-1">
+              <Inline key={status}>
                 <span className={`size-2 rounded-full ${tone}`} /> {t(status)}
-              </span>
+              </Inline>
             ))}
           </Flow>
         </Flow>
@@ -379,16 +381,10 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
 
             {/* Continents silhouette + dot-matrix tech texture */}
             <g className="text-brand/70 dark:text-brand/85">
-              {PREBUILT_CONTINENTS.map((d, idx) => (
-                <g key={idx}>
-                  <path
-                    d={d}
-                    fill="var(--card)"
-                    fill-opacity="0.82"
-                    stroke="var(--border)"
-                    stroke-width="1.1"
-                  />
-                  <path d={d} fill={`url(#${dotsPatternId})`} />
+              {land.map(shape => (
+                <g key={shape.d}>
+                  <path {...shape} />
+                  <path d={shape.d} fill={`url(#${dotsPatternId})`} />
                 </g>
               ))}
             </g>
@@ -400,92 +396,25 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
                 const dimmed = selectedCode !== null && !highlight
                 return (
                   <g key={arc.id} style={{ opacity: dimmed ? 0.18 : 1, transition: "opacity 200ms ease" }}>
-                    <path
-                      d={arc.d}
-                      fill="none"
-                      stroke="var(--brand)"
-                      stroke-opacity="0.22"
-                      stroke-width="1.2"
-                    />
-                    <path
-                      d={arc.d}
-                      fill="none"
-                      stroke={`url(#${arcGradId})`}
-                      stroke-width={highlight ? "2.2" : "1.6"}
-                      stroke-linecap="round"
-                      stroke-dasharray="8 28"
-                      className="map-arc-flow"
-                    />
+                    <path d={arc.d} {...cable} />
+                    <path d={arc.d} {...pulse} stroke={`url(#${arcGradId})`}
+                      stroke-width={highlight ? "2.2" : "1.6"} />
                   </g>
                 )
               })}
             </g>
 
             {/* Glowing Country Cluster Beacons */}
-            {clusters.map((c) => {
-              const isSelected = selectedCode === c.code
-              const color =
-                c.online === c.nodes.length
-                  ? "var(--online)"
-                  : c.maint > 0 && c.offline === 0
-                    ? "var(--maint)"
-                    : c.online === 0
-                      ? "var(--danger)"
-                      : "var(--warn)"
-              const r = Math.min(9, 4.5 + Math.sqrt(c.nodes.length) * 1.3)
-
+            {markers.map(({ code, dot, radius, count, transform }) => {
+              const selected = selectedCode === code
+              const toggle = () => setSelectedCode(prev => prev === code ? null : code)
               return (
-                <g
-                  key={c.code}
-                  className="cursor-pointer"
-                  onClick={() => setSelectedCode((prev) => (prev === c.code ? null : c.code))}
-                >
-                  <circle
-                    cx={c.x}
-                    cy={c.y}
-                    r={isSelected ? r + 9 : r + 5}
-                    fill={color}
-                    fill-opacity={isSelected ? 0.28 : 0.16}
-                  />
-                  <circle
-                    cx={c.x}
-                    cy={c.y}
-                    r={r}
-                    fill={color}
-                    stroke="var(--card)"
-                    stroke-width="1.8"
-                  />
-                  {/* Floating Country Pill (offset neighboring European/East-Asian hubs to prevent overlap) */}
-                  <g
-                    transform={`translate(${
-                      c.x + (c.code === "GB" ? -24 : c.code === "DE" ? 22 : c.code === "JP" ? 20 : c.code === "KR" ? -16 : 0)
-                    }, ${
-                      c.y +
-                      (c.code === "DE" || c.code === "HK"
-                        ? r + 15
-                        : c.code === "GB"
-                          ? 3
-                          : -r - 7)
-                    })`}
-                  >
-                    <rect
-                      x="-22"
-                      y="-10"
-                      width="44"
-                      height="15"
-                      rx="5"
-                      fill="var(--popover)"
-                      stroke={isSelected ? color : "var(--border)"}
-                      stroke-width={isSelected ? "1.4" : "0.9"}
-                    />
-                    <text
-                      x="0"
-                      y="0.5"
-                      text-anchor="middle"
-                      className="tnum fill-foreground text-[9.5px] font-semibold"
-                    >
-                      {c.code} · {c.nodes.length}
-                    </text>
+                <g key={code} className="cursor-pointer" onClick={toggle}>
+                  <circle {...dot} r={radius + (selected ? 9 : 5)} fill-opacity={selected ? 0.28 : 0.16} />
+                  <circle {...dot} r={radius} stroke="var(--card)" stroke-width="1.8" />
+                  <g transform={transform}>
+                    <rect {...badge} stroke={selected ? dot.fill : "var(--border)"} stroke-width={selected ? "1.4" : "0.9"} />
+                    <text {...caption}>{code} · {count}</text>
                   </g>
                 </g>
               )
@@ -622,6 +551,6 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
           </>
         )}
       </aside>
-    </div>
+    </Tracks>
   )
 }

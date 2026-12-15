@@ -11,6 +11,7 @@ import {
   Columns,
   Stack,
   Tiles,
+  SettingsPanel,
 } from "@/components/ui"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
@@ -240,24 +241,20 @@ export function Data() {
         </Tiles>
         <p className="truncate text-xs text-muted-foreground" title={info.path}><code>{info.path}</code></p>
       </Card>
-      <Card variant="panel">
-        <div>
-          <h3 className="text-sm font-medium">回收空间</h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。</p>
-        </div>
+      <SettingsPanel title="回收空间" relaxed
+        description="清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。"
+      >
         <div><Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => setConfirmVac(true)}>{op === "vacuum" ? "回收中…" : "立即回收"}</Button></div>
-      </Card>
-      <Card variant="panel">
-        <div>
-          <h3 className="text-sm font-medium">备份</h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</p>
-        </div>
+      </SettingsPanel>
+      <SettingsPanel title="备份" relaxed
+        description={<>导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</>}
+      >
         <Flow wrap align="stretch">
           <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
           <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => pickRef.current?.click()}><Upload /> 导入备份</Button>
           <input ref={pickRef} type="file" accept=".db,application/octet-stream" className="hidden" onChange={(e) => { setPendingDb(e.target.files?.[0] ?? null); e.target.value = "" }} />
         </Flow>
-      </Card>
+      </SettingsPanel>
       <OffsiteBackupSection />
       <GitopsSection />
       {confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={op === "vacuum" ? "回收中…" : "开始回收"} busy={Boolean(op)} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />}

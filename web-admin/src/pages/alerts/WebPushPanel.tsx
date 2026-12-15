@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useState } from "react"
 import { BellRing, Send } from "lucide-react"
-import { toast } from "sonner"
 import { AdvancedFold } from "@/components/FieldKit"
 import { Flow, Badge, Button } from "@/components/ui"
 import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/controlClient"
-import { showFailure, useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { fromBase64Url } from "@/lib/webauthn"
 
 export function WebPushFold() {
@@ -34,7 +33,7 @@ export function WebPushFold() {
       const { p256dh = "", auth = "" } = sub.toJSON().keys ?? {}
       if (!p256dh || !auth) return void showFailure("浏览器生成的推送密钥不完整")
       await subscribeWebPush({ scope: "admin", endpoint: sub.endpoint, keys: { p256dh, auth } })
-      setActive(true); toast.success("已开启此设备的浏览器原生 Web Push 锁屏推送")
+      setActive(true); savedNotice("已开启此设备的浏览器原生 Web Push 锁屏推送")
     }, { fallback: "订阅 Web Push 失败" })
   }
 
@@ -46,7 +45,7 @@ export function WebPushFold() {
 
   const sendTest = () => runTest(async () => {
     const r = await testWebPush()
-    toast.success(typeof r.sent === "number" ? `测试锁屏通知已发送（投递 ${r.sent} 台已订阅设备）` : "测试锁屏通知已发出")
+    savedNotice(typeof r.sent === "number" ? `测试锁屏通知已发送（投递 ${r.sent} 台已订阅设备）` : "测试锁屏通知已发出")
   })
 
   return (

@@ -1,4 +1,4 @@
-import { Flow, Stack } from "@/components/Layout"
+import { Inline, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useState } from "preact/hooks"
 import type { SlaStyle } from "@/lib/appearanceSchema"
@@ -28,10 +28,10 @@ export function Meter({ label, badge, pct, secondaryPct, foot, empty = "—", to
   return (
     <Stack space={1.5} className="min-w-0" title={tooltip}>
       <Flow split gap={1.5} className="text-xs">
-        <span className="inline-flex min-w-0 items-center gap-1 truncate text-muted-foreground">
+        <Inline shrinkable className="truncate text-muted-foreground">
           <span className="truncate font-medium text-foreground/85">{label}</span>
           {badge && <span className="tnum shrink-0 rounded bg-warn/15 px-1 py-px text-[10px] font-medium text-warn">{badge}</span>}
-        </span>
+        </Inline>
         <span className={cn("tnum shrink-0 font-medium", numCls)}>{pct === null ? empty : `${pct.toFixed(pct >= 100 ? 0 : 1)}%`}</span>
       </Flow>
       <div data-tone={tone} className="meter-track relative h-1.5 w-full overflow-hidden rounded-full bg-bar-track">

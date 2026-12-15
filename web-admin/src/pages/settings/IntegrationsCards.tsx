@@ -1,10 +1,9 @@
-import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { LiteralField, AdvancedFold, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
-import { FlexItem, Flow, Badge, Button, Card, Stack } from "@/components/ui"
+import { SettingsList, FlexItem, Flow, Badge, Button, Card, Stack } from "@/components/ui"
 import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem, listReader } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
@@ -64,7 +63,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
       const created = await api<{ id: number; name: string; prefix: string; scopes: string; key: string }>("/api-keys", { method: "POST", body: JSON.stringify({ name: label.trim(), scopes: picked }) })
       setIssued({ name: created.name, key: created.key, scopes: created.scopes })
       if (created.scopes.split(",").every((s) => s === "widget")) onKeyIssued?.(created.key)
-      setLabel(""); toast.success("只读 API 密钥已签发，请复制保存"); refresh()
+      setLabel(""); savedNotice("只读 API 密钥已签发，请复制保存", refresh)
     })
   }
 
@@ -128,7 +127,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
       )}
 
       {keys && keys.length > 0 && (
-        <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
+        <SettingsList>
           {keys.map((item) => (
             <Flow split key={item.id} gap={3} className="py-2.5 text-xs">
               <Stack space={0.5} className="min-w-0">
@@ -142,7 +141,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
               <Button size="icon" variant="ghost" title="吊销此密钥" aria-label="吊销此密钥" onClick={() => setPendingDelete(item)}><Trash2 className="size-4 text-destructive" /></Button>
             </Flow>
           ))}
-        </div>
+        </SettingsList>
       )}
       {pendingDelete && <ConfirmDialog title={`吊销 API 密钥「${pendingDelete.name}」？`} description="吊销后使用该密钥抓取 /api/metrics 或 /api/v1/fleet 的外部服务将立即收到 401 拒绝。" confirmLabel="确认吊销" busy={revoking} onClose={() => setPendingDelete(null)} onConfirm={() => void confirmRevoke()} />}
     </Card>

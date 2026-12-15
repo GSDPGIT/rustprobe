@@ -1,5 +1,5 @@
-import { FlexItem, Flow, Stack } from "@/components/Layout"
-import type { ComponentChildren, Ref } from "preact"
+import { Inline, FlexItem, Flow, Stack } from "@/components/Layout"
+import type { ComponentChildren, JSX, Ref } from "preact"
 import { useMemo, useState } from "preact/hooks"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
@@ -234,6 +234,34 @@ export const PlotOverlays = ({ dragRect, syncX, baseY }: { dragRect?: { x: numbe
   </>
 )
 
+type Detail = "resource" | "latency" | "check"
+const popover = {
+  resource: "top-1.5 px-2.5 py-1.5 shadow-md",
+  latency: "top-2 min-w-44 px-3 py-2 shadow-lg",
+  check: "top-2 max-w-64 px-3 py-2 shadow-lg",
+}
+
+export function PlotTip({ detail, left, ts, children }: {
+  detail: Detail; left: boolean; ts: number; children: ComponentChildren
+}) {
+  const inset = detail === "resource" ? 8 : 10
+  const position = left ? { left: `${PLOT_PAD.l + inset}px` } : { right: `${PLOT_PAD.r + inset}px` }
+  const clock = detail === "resource" ? TIME_SHORT : TIME_FULL
+  const space = detail === "latency" ? "mb-1.5" : "mb-1"
+  return (
+    <div style={position} className={`pointer-events-none absolute z-10 rounded-lg border bg-popover/95 text-[11px] backdrop-blur-xs ${popover[detail]}`}>
+      <div className={`tnum font-medium text-muted-foreground ${space}`}>{clock.format(ts)}</div>
+      {children}
+    </div>
+  )
+}
+
+type PlotProps = JSX.IntrinsicElements["svg"] & { width: number; height: number; sizing?: string }
+export const Plot = ({ width, height, sizing, ...attrs }: PlotProps) => (
+  <svg viewBox={`0 0 ${width} ${height}`} style={sizing ? undefined : { height: `${height}px` }}
+    className={`block w-full cursor-crosshair touch-pan-y overflow-hidden${sizing ? " " + sizing : ""}`} {...attrs} />
+)
+
 export interface TooltipEntry { color: string; label: string; val: string }
 
 export function SyncChartCard({
@@ -260,29 +288,26 @@ export function SyncChartCard({
       </Flow>
       <div ref={measureRef} className="relative w-full select-none">
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
-          <div style={flipLeft ? { left: `${PLOT_PAD.l + 8}px` } : { right: `${PLOT_PAD.r + 8}px` }}
-            className="pointer-events-none absolute top-1.5 z-10 rounded-lg border bg-popover/95 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-xs">
-            <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_SHORT.format(activeTs)}</div>
+          <PlotTip detail="resource" left={flipLeft} ts={activeTs}>
             <Stack space={0.5}>
               {tooltip.map((entry) => (
                 <Flow split key={entry.label} gap={3} className="tnum">
-                  <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                  <Inline gap={1.5} className="text-muted-foreground">
                     <span className="size-2 rounded-full" style={{ backgroundColor: entry.color }} />{entry.label}
-                  </span>
+                  </Inline>
                   <span className="font-semibold text-foreground">{entry.val}</span>
                 </Flow>
               ))}
             </Stack>
-          </div>
+          </PlotTip>
         )}
-        <svg viewBox={`0 0 ${panelW} ${height}`} style={{ height: `${height}px` }}
-          className="block w-full cursor-crosshair touch-pan-y overflow-hidden"
+        <Plot width={panelW} height={height}
           onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
           onPointerCancel={onPointerLeave} onPointerLeave={onPointerLeave} onDblClick={onDblClick}>
           <PlotAxes width={panelW} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yTicks} />
           {children}
           <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
-        </svg>
+        </Plot>
       </div>
     </Flow>
   )

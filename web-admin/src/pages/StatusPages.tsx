@@ -1,7 +1,6 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
 import {
   Flow,
@@ -12,7 +11,7 @@ import {
   Stack,
 } from "@/components/ui"
 import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"
 
@@ -28,8 +27,7 @@ export function StatusPages({ site }: { site: string }) {
 
   const runAction = (fn: () => Promise<void>, okMsg: string) => save(async () => {
     await fn()
-    toast.success(okMsg)
-    refresh()
+    savedNotice(okMsg, refresh)
   })
 
   const origin = site.replace(/\/$/, ""), ongoingCount = (incidents ?? []).filter((i) => i.status !== "resolved").length

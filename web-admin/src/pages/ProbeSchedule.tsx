@@ -1,3 +1,4 @@
+import { tableView } from "@/components/ui/DataGrid"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
@@ -10,15 +11,21 @@ import {
   Columns,
   Skeleton,
   Stack,
-  TableCell,
-  TableRow,
 } from "@/components/ui"
 import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
 import { useCollection, useResource } from "@/lib/useCollection"
 import { showFailure, useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
-import { CertDaysBadge, JitterBadge, PingByNode, PingForm, ProbeTable, StatusBadge } from "./probes/ProbeDialogs"
+import { CertDaysBadge, JitterBadge, PingByNode, PingForm, StatusBadge } from "./probes/ProbeDialogs"
 import { PushChecksFold } from "./probes/PushChecksPanel"
+
+const byTask = tableView({
+  name: ["名称", "w-[19%]", "font-medium whitespace-normal"],
+  target: ["协议 / 目标", "w-[29%]", "whitespace-normal"],
+  status: ["状态 / 抖动 / 证书", "w-[22%]"],
+  interval: ["间隔", "w-[9%]", "tnum text-sm"],
+  nodes: ["运行节点", "w-[13%]", "tnum text-sm whitespace-nowrap text-muted-foreground"],
+}, ["操作", "text-right", "text-right whitespace-nowrap"])
 
 const LazyPathProbes = lazy(() => import("@/pages/PathProbes").then((m) => ({ default: m.PathProbes })))
 
@@ -116,52 +123,47 @@ export function Ping({ nodes, site = "", role = "admin", initialTab = "probe", o
             </Flow>
           </Flow>
           {mode === "node" ? <PingByNode nodes={nodes} tasks={tasks} isAdmin={isAdmin} reload={() => void reload()} /> : (
-            <ProbeTable view="task" isAdmin={isAdmin} empty={tasks.length === 0 && "还没有服务拨测任务。支持各节点独立发起 TCP 端口握手或 HTTP / HTTPS 状态码、关键词与 SSL 证书到期监控。"}>
+            <byTask.Table actions={isAdmin} empty={tasks.length === 0 && "还没有服务拨测任务。支持各节点独立发起 TCP 端口握手或 HTTP / HTTPS 状态码、关键词与 SSL 证书到期监控。"}>
               {drag.order.map((t) => {
                 const http = t.kind === "http"
                 const icmp = t.kind === "icmp"
                 const rules = [http && (t.expect_code ?? 0) > 0 ? `期望 ${t.expect_code}` : "", http && t.expect_keyword ? `含「${t.expect_keyword}」` : ""].filter(Boolean)
-                return (
-                  <TableRow key={t.id} {...(isAdmin ? drag.row(t.id) : {})}>
-                    <TableCell className="font-medium whitespace-normal">
+                return byTask.row(t.id, {
+                  name: <>
+                    <Flow wrap gap={1.5}>
+                      {isAdmin && <DragHandle {...drag.handle(t.id)} name={t.name} />}
+                      <span className="text-balance break-keep">{t.name}</span>
+                      {t.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
+                    </Flow>
+                    {t.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={t.chain}>{t.chain}</div>}
+                  </>,
+                  target: <>
+                    <Flow wrap gap={1.5}>
+                      <Badge variant={http ? "secondary" : "outline"} className={`px-1.5 py-0 text-[11px] font-medium uppercase ${icmp ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300" : ""}`}>{http ? "HTTP" : icmp ? "ICMP" : "TCP"}</Badge>
+                      <span className="tnum text-sm break-all">{t.target}</span>
+                    </Flow>
+                    {rules.length > 0 && <div className="tnum mt-0.5 text-xs text-muted-foreground">{rules.join(" · ")}</div>}
+                  </>,
+                  status: <>
+                    {t.last_status != null || t.last_cert_days != null || t.last_jitter != null ? (
                       <Flow wrap gap={1.5}>
-                        {isAdmin && <DragHandle {...drag.handle(t.id)} name={t.name} />}
-                        <span className="text-balance break-keep">{t.name}</span>
-                        {t.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
+                        {http && t.last_status != null && <StatusBadge code={t.last_status} expectCode={t.expect_code} />}
+                        {http && t.last_cert_days != null && <CertDaysBadge days={t.last_cert_days} />}
+                        {t.last_jitter != null && <JitterBadge ms={t.last_jitter} />}
                       </Flow>
-                      {t.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={t.chain}>{t.chain}</div>}
-                    </TableCell>
-                    <TableCell className="whitespace-normal">
-                      <Flow wrap gap={1.5}>
-                        <Badge variant={http ? "secondary" : "outline"} className={`px-1.5 py-0 text-[11px] font-medium uppercase ${icmp ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300" : ""}`}>{http ? "HTTP" : icmp ? "ICMP" : "TCP"}</Badge>
-                        <span className="tnum text-sm break-all">{t.target}</span>
-                      </Flow>
-                      {rules.length > 0 && <div className="tnum mt-0.5 text-xs text-muted-foreground">{rules.join(" · ")}</div>}
-                    </TableCell>
-                    <TableCell>
-                      {t.last_status != null || t.last_cert_days != null || t.last_jitter != null ? (
-                        <Flow wrap gap={1.5}>
-                          {http && t.last_status != null && <StatusBadge code={t.last_status} expectCode={t.expect_code} />}
-                          {http && t.last_cert_days != null && <CertDaysBadge days={t.last_cert_days} />}
-                          {t.last_jitter != null && <JitterBadge ms={t.last_jitter} />}
-                        </Flow>
-                      ) : <span className="text-xs text-muted-foreground">{http ? "等待上报" : icmp ? "ICMP 真 Ping" : "TCP 握手测速"}</span>}
-                    </TableCell>
-                    <TableCell className="tnum text-sm">{t.interval}s</TableCell>
-                    <TableCell className="tnum text-sm whitespace-nowrap text-muted-foreground">
-                      {t.nodes.length > 0 && t.nodes.length === nodes.length ? "全部" : `${t.nodes.length} 个`}
-                      {t.auto_join && <Badge variant="outline" className="ml-1.5 font-normal">自动加入</Badge>}
-                    </TableCell>
-                    {isAdmin && (
-                      <TableCell className="text-right whitespace-nowrap">
-                        <Button variant="ghost" size="icon" onClick={() => setEditing(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
-                        <Button variant="ghost" size="icon" onClick={() => setRemoving(t)} title="删除监控" aria-label="删除监控"><Trash2 className="text-destructive" /></Button>
-                      </TableCell>
-                    )}
-                  </TableRow>
-                )
+                    ) : <span className="text-xs text-muted-foreground">{http ? "等待上报" : icmp ? "ICMP 真 Ping" : "TCP 握手测速"}</span>}
+                  </>,
+                  interval: `${t.interval}s`,
+                  nodes: <>
+                    {t.nodes.length > 0 && t.nodes.length === nodes.length ? "全部" : `${t.nodes.length} 个`}
+                    {t.auto_join && <Badge variant="outline" className="ml-1.5 font-normal">自动加入</Badge>}
+                  </>,
+                }, isAdmin && <>
+                    <Button variant="ghost" size="icon" onClick={() => setEditing(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
+                      <Button variant="ghost" size="icon" onClick={() => setRemoving(t)} title="删除监控" aria-label="删除监控"><Trash2 className="text-destructive" /></Button>
+                  </>, isAdmin ? drag.row(t.id) : undefined)
               })}
-            </ProbeTable>
+            </byTask.Table>
           )}
           {isAdmin && <DomainWatchesFold isAdmin />}
           <PushChecksFold site={site} nodes={nodes} isAdmin={isAdmin} />

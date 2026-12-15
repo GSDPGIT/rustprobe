@@ -1,3 +1,4 @@
+import { disposeTogether, onWindow } from "../../../../web-shared/viewport"
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
@@ -284,17 +285,14 @@ export function useHoverController({
       if (ctx.current.openId !== null || ctx.current.pendingId !== null) close()
     }
     const onDrop = () => close()
-    window.addEventListener("touchstart", onTouch, { passive: true })
-    window.addEventListener("scroll", onScroll, { passive: true })
-    window.addEventListener("resize", onDrop, { passive: true })
-    window.addEventListener("blur", onDrop)
-    return () => {
-      window.removeEventListener("touchstart", onTouch)
-      window.removeEventListener("scroll", onScroll)
-      window.removeEventListener("resize", onDrop)
-      window.removeEventListener("blur", onDrop)
-      clearTimers()
-    }
+    const passive = { passive: true }
+    return disposeTogether(
+      onWindow("touchstart", onTouch, passive),
+      onWindow("scroll", onScroll, passive),
+      onWindow("resize", onDrop, passive),
+      onWindow("blur", onDrop),
+      clearTimers,
+    )
   }, [close, clearTimers])
 
   return {

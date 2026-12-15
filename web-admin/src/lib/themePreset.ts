@@ -24,58 +24,41 @@ function parseStrictNumber(raw: unknown): number {
   return typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN
 }
 
-export function fits(field: ConfigField, value: unknown): boolean {
-  if (field.type === "boolean") return typeof value === "boolean"
-  if (field.type === "number") {
-    return (
-      typeof value === "number" &&
-      Number.isFinite(value) &&
-      (field.min === undefined || value >= field.min) &&
-      (field.max === undefined || value <= field.max)
-    )
+type Entry = ConfigField | ConfigTitle
+type Section = { label: string; fields: ConfigField[] }
+
+export function fits({ type, options, min, max }: ConfigField, value: unknown): boolean {
+  switch (type) {
+    case "boolean": return typeof value === "boolean"
+    case "select": return options?.some(item => item.value === value) ?? false
+    case "number":
+      return typeof value === "number" && Number.isFinite(value)
+        && (min === undefined || value >= min) && (max === undefined || value <= max)
+    default: return typeof value === "string"
   }
-  if (field.type === "select") {
-    return Boolean(field.options?.some((opt) => opt.value === value))
-  }
-  return typeof value === "string"
 }
 
-export function configForm(config: unknown): (ConfigField | ConfigTitle)[] {
-  if (!Array.isArray(config)) return []
-  const usedKeys = new Set<string>()
+const optionalNumber = (v: unknown) => v === undefined || typeof v === "number"
+const objectEntry = (item: unknown): item is Record<string, unknown> => item !== null && typeof item === "object"
+const option = (item: unknown) => objectEntry(item) && typeof item.value === "string" && item.value !== "" && isOptString(item.label)
 
-  const valid = config.filter((raw): raw is ConfigField | ConfigTitle => {
-    if (!raw || typeof raw !== "object") return false
-    const entry = raw as Record<string, unknown>
-    if (entry.type === "title") {
-      return typeof entry.label === "string" && entry.label.length > 0
-    }
-    const { key, type, label, help, options, min, max } = entry
-    if (typeof key !== "string" || !key || usedKeys.has(key)) return false
-    if (typeof type !== "string" || !ALLOWED_TYPES.has(type)) return false
-    if (!isOptString(label) || !isOptString(help)) return false
-    if ((min !== undefined && typeof min !== "number") || (max !== undefined && typeof max !== "number")) {
-      return false
-    }
-    if (type === "select") {
-      const validOpts =
-        Array.isArray(options) &&
-        options.every(
-          (opt: unknown) =>
-            Boolean(opt) &&
-            typeof opt === "object" &&
-            typeof (opt as { value?: unknown }).value === "string" &&
-            (opt as { value: string }).value !== "" &&
-            isOptString((opt as { label?: unknown }).label),
-        )
-      if (!validOpts) return false
-    }
-    const field = entry as unknown as ConfigField
-    if (!fits(field, field.default)) return false
-    usedKeys.add(key)
-    return true
-  })
+function validEntry(item: unknown, seen: Set<string>): item is Entry {
+  if (!objectEntry(item)) return false
+  const { key, type, label, help, options, min, max } = item
+  if (type === "title") return typeof label === "string" && label.length > 0
+  if (typeof key !== "string" || !key || seen.has(key)) return false
+  if (typeof type !== "string" || !ALLOWED_TYPES.has(type)) return false
+  if (!isOptString(label) || !isOptString(help) || !optionalNumber(min) || !optionalNumber(max)) return false
+  if (type === "select" && !(Array.isArray(options) && options.every(option))) return false
+  if (!fits(item as unknown as ConfigField, item.default)) return false
+  seen.add(key)
+  return true
+}
 
+export function configForm(config: unknown): Entry[] {
+  const seen = new Set<string>()
+  const entries: unknown[] = Array.isArray(config) ? config : []
+  const valid = entries.filter((item): item is Entry => validEntry(item, seen))
   return valid.filter((item, idx) => {
     if (item.type !== "title") return true
     const following = valid[idx + 1]
@@ -83,12 +66,10 @@ export function configForm(config: unknown): (ConfigField | ConfigTitle)[] {
   })
 }
 
-export function configFields(config: unknown): ConfigField[] {
-  return configForm(config).filter((item): item is ConfigField => item.type !== "title")
-}
+export const configFields = (config: unknown) => configForm(config).filter(item => item.type !== "title")
 
-export function configSections(form: (ConfigField | ConfigTitle)[]): { label: string; fields: ConfigField[] }[] {
-  const groups: { label: string; fields: ConfigField[] }[] = []
+export function configSections(form: Entry[]): Section[] {
+  const groups: Section[] = []
   for (const item of form) {
     if (item.type === "title") {
       groups.push({ label: item.label, fields: [] })

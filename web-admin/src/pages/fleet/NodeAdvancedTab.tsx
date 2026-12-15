@@ -8,6 +8,7 @@ import {
   Button,
   Columns,
   Stack,
+  SettingsList, Tracks,
 } from "@/components/ui"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
@@ -84,14 +85,14 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
       badge={<Flow gap={1.5}>{rblHits.length > 0 && <StatusPill tone="crit" className="tnum text-xs">RBL {rblHits.length}</StatusPill>}<Badge variant={activeCount > 0 || ddnsList.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{activeCount > 0 ? `已开 ${activeCount} 项` : "默认关闭"}</Badge></Flow>}>
       <Stack space={2.5}>
         <div className="text-xs font-medium text-muted-foreground">扩展网络、安全审计与宿主机遥测 (probe_extra)</div>
-        <div className="grid gap-2">
+        <Tracks gap={2}>
           {EXTRA_FLAGS.map(({ bit, title, hint }) => (
             <label key={bit} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background/80 px-3 py-2.5 text-sm transition-colors hover:bg-background">
               <input type="checkbox" checked={(probeExtra & bit) !== 0} onChange={(e) => onProbeChange(bit, e.target.checked)} className="mt-0.5 size-4 shrink-0 rounded accent-primary" />
               <span className="min-w-0 flex-1"><span className="block text-xs font-medium">{title}</span><span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">{hint}</span></span>
             </label>
           ))}
-        </div>
+        </Tracks>
       </Stack>
 
       <Stack space={2} className="border-t pt-3.5">
@@ -150,7 +151,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
           </Stack>
         )}
         {ddnsList.length > 0 ? (
-          <div className="divide-y rounded-lg border bg-background/80 px-3">
+          <SettingsList variant="bordered" className="bg-background/80 px-3">
             {ddnsList.map((rule) => {
               const active = rule.enabled === true || rule.enabled === 1
               return (
@@ -175,7 +176,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
                 </Flow>
               )
             })}
-          </div>
+          </SettingsList>
         ) : !draft && <div className="rounded-lg border border-dashed py-4 text-center text-[11px] text-muted-foreground">当前节点暂未绑定 DDNS 动态域名规则。</div>}
       </Stack>
     </AdvancedFold>

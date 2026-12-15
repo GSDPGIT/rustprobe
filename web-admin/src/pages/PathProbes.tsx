@@ -12,6 +12,7 @@ import {
   TableCell,
   TableHead,
   TableRow,
+  Tracks,
 } from "@/components/ui"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"
 import {
@@ -117,7 +118,7 @@ export function PathProbes() {
       {loading ? <Skeleton className="h-48" aria-label="加载测速节点" /> : loadError ? <p role="alert" className="rounded-xl border px-4 py-5 text-sm text-destructive">{loadError}</p>
         : !nodes.length ? <Card className="gap-2 px-4 sm:px-6"><h2 className="font-medium">没有可用测速节点</h2><p className="text-sm text-muted-foreground">请确认 Agent 在线，并在节点本机配置测速别名和相邻节点。</p></Card> : (
           <Card className="gap-5 px-4 sm:px-6">
-            <div className="grid gap-6 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+            <Tracks gap={6} className="lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
               <fieldset disabled={locked} className="min-w-0 space-y-3">
                 <legend className="mb-2 text-sm font-semibold">节点顺序</legend>
                 <p className="text-xs leading-relaxed text-muted-foreground">每一跳优先尝试节点本机配置的内网连接。内网不可达时，再按候选顺序尝试公网或 TCP 转发；认证失败后不会改走备用地址。</p>
@@ -162,7 +163,7 @@ export function PathProbes() {
                 <p className="text-xs leading-relaxed text-muted-foreground">DNS 预设向公开解析器的任播 IP 发 ICMP。自定义目标由各节点本机配置。</p>
                 {target && (latencyPlan[0]?.unsupported || downloadPlan[0]?.unsupported) && <p className="text-xs leading-relaxed text-muted-foreground">{latencyPlan[0]?.unsupported ?? downloadPlan[0]?.unsupported}。</p>}
               </fieldset>
-            </div>
+            </Tracks>
             <Stack space={3} className="border-t pt-4">
               <Flow wrap align="stretch">
                 <Button type="button" disabled={!canRun(latencyPlan)} onClick={() => void launch("latency", latencyPlan)}><Play /> 测试所选链路</Button>

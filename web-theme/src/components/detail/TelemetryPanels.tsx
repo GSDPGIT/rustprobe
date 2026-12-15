@@ -1,4 +1,4 @@
-import { FlexItem, Flow, Columns, Stack, Tiles } from "@/components/Layout"
+import { Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import type { Node } from "@/lib/fleetClient"
 import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
@@ -49,12 +49,12 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
         </Flow>
         <span className={cn("tnum text-sm font-semibold", tone)}>{sla != null ? `${sla.toFixed(2)}%` : "统计中"}</span>
       </Flow>
-      <div className="grid grid-cols-30 gap-1">
+      <Tracks gap={1} className="grid-cols-30">
         {days.map((val, idx) => {
           const day = new Date(now - (29 - idx) * 86_400_000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
           return <div key={idx} title={val === 255 ? `${day} · 未建档` : `${day} · 在线率 ${val}%`} className={cn("group relative h-7 rounded-[3px] transition-transform hover:scale-y-115", slaBarTone(val))} />
         })}
-      </div>
+      </Tracks>
       <Flow split align="stretch" gap={0} className="mt-1.5 text-[11px] text-muted-foreground"><span>29 天前</span><span>今日</span></Flow>
     </div>
   )
@@ -73,7 +73,7 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
   ] as const
 
   return (
-    <div className={cn("grid gap-3.5", showHomelab && showNetSec ? "lg:grid-cols-2" : "grid-cols-1")}>
+    <Tracks gap={3.5} className={cn(showHomelab && showNetSec ? "lg:grid-cols-2" : "grid-cols-1")}>
       {showHomelab && m && (
         <SectionFrame icon={<IconServer className="size-4 text-brand" />} title={t("homelabTitle")}
           meta={<span className="text-[11px] text-muted-foreground">{[m.pve && "Proxmox VE", m.ups && "NUT/APC UPS", m.zfs?.length && "ZFS Pool"].filter(Boolean).join(" · ")}</span>}>
@@ -173,7 +173,7 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
           )}
         </SectionFrame>
       )}
-    </div>
+    </Tracks>
   )
 }
 
@@ -184,7 +184,7 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
   const okCount = unlocks.filter((u) => u.status === "ok" || u.status === "org").length
 
   return (
-    <div className={cn("grid gap-3.5", routes.length > 0 && unlocks.length > 0 ? "lg:grid-cols-2" : "grid-cols-1")}>
+    <Tracks gap={3.5} className={cn(routes.length > 0 && unlocks.length > 0 ? "lg:grid-cols-2" : "grid-cols-1")}>
       {routes.length > 0 && (
         <SectionFrame icon={<IconRoute className="size-4 text-[oklch(0.74_0.15_80)]" />} title={`三网回程路由指纹 (${routes.length} 线路)`}
           meta={<span className="text-[11px] text-muted-foreground">回程 ASN / 下一跳指纹</span>}>
@@ -220,7 +220,7 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
               const cardCls = ok ? (cross ? "border-brand/28 bg-brand/[0.04]" : "border-online/25 bg-online/[0.04]") : org ? "border-warn/30 bg-warn/[0.04]" : "border-border/70 bg-muted/20 opacity-75"
               const tagCls = ok ? (cross ? "bg-brand/14 text-brand ring-brand/28" : "bg-online/14 text-online ring-online/28") : org ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/12 text-danger ring-danger/25"
               return (
-                <div key={`${u.service}-${idx}`} className={cn("flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs", cardCls)}>
+                <Flow key={`${u.service}-${idx}`} split className={cn("rounded-xl border px-3 py-2.5 text-xs", cardCls)}>
                   <FlexItem>
                     <div className="truncate font-semibold text-foreground">{u.service}</div>
                     <div className="mt-0.5 text-[10px] text-muted-foreground">{desc}</div>
@@ -228,13 +228,13 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
                   <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", tagCls)}>
                     {ok ? (u.region ? `✓ ${u.region}` : "✓ OK") : org ? (u.region || "ORG") : "✕ NO"}
                   </span>
-                </div>
+                </Flow>
               )
             })}
           </Tiles>
         </Stack>
       )}
-    </div>
+    </Tracks>
   )
 }
 
@@ -252,9 +252,9 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
           meta={
             <Flow wrap className="tnum text-[11px]">
               {m?.oom_kills !== undefined && (
-                <span className={cn("inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium ring-1 ring-inset", m.oom_kills > 0 ? "bg-danger/14 font-semibold text-danger ring-danger/30" : "bg-online/12 text-online ring-online/25")}>
+                <Inline className={cn("rounded-full px-2.5 py-0.5 font-medium ring-1 ring-inset", m.oom_kills > 0 ? "bg-danger/14 font-semibold text-danger ring-danger/30" : "bg-online/12 text-online ring-online/25")}>
                   {m.oom_kills > 0 ? `⚠ 累计 OOM Kill ×${m.oom_kills}` : "✓ 内核零 OOM Kill"}
-                </span>
+                </Inline>
               )}
               {services.length > 0 && <span className="rounded-full bg-muted px-2.5 py-0.5 font-medium text-foreground/85">正常 {services.filter((s) => s.ok).length} / 总计 {services.length}</span>}
             </Flow>
@@ -262,7 +262,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
           {services.length > 0 && (
             <Columns gap={2} className="lg:grid-cols-3 xl:grid-cols-4">
               {services.map((svc, idx) => (
-                <div key={`${svc.target}-${idx}`} className={cn("flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-xs", svc.ok ? "border-border/70 bg-muted/20" : "border-danger/35 bg-danger/[0.05]")}>
+                <Flow key={`${svc.target}-${idx}`} gap={2.5} split className={cn("rounded-xl border px-3 py-2.5 text-xs", svc.ok ? "border-border/70 bg-muted/20" : "border-danger/35 bg-danger/[0.05]")}>
                   <FlexItem>
                     <Flow gap={1.5}>
                       <span className={cn("size-2 shrink-0 rounded-full", svc.ok ? "bg-online dot-pulse" : "bg-danger")} />
@@ -272,7 +272,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
                     <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={svc.target}>{svc.target}</div>
                   </FlexItem>
                   <span className={cn("shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold", svc.ok ? "bg-online/12 text-online" : "bg-danger/15 text-danger")}>{svc.detail || (svc.ok ? "active" : "down")}</span>
-                </div>
+                </Flow>
               ))}
             </Columns>
           )}
@@ -280,7 +280,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
       )}
 
       {(gpus.length > 0 || smart.length > 0) && (
-        <div className={cn("grid gap-3.5", gpus.length > 0 && smart.length > 0 ? "lg:grid-cols-2" : "grid-cols-1")}>
+        <Tracks gap={3.5} className={cn(gpus.length > 0 && smart.length > 0 ? "lg:grid-cols-2" : "grid-cols-1")}>
           {gpus.length > 0 && (
             <SectionFrame icon={<IconGpu className="size-4 text-[oklch(0.64_0.20_300)]" />} title={`GPU 算力与显存监控 (${gpus.length} 卡)`}>
               <Columns gap={3}>
@@ -326,7 +326,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
               </Columns>
             </SectionFrame>
           )}
-        </div>
+        </Tracks>
       )}
 
       {containers.length > 0 && (
@@ -336,7 +336,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
             {containers.map((item) => {
               const up = item.state === "running"
               return (
-                <div key={item.name} className={cn("flex flex-col justify-between gap-2 rounded-xl border p-3 text-xs transition-colors", up ? "border-border/70 bg-muted/20 hover:bg-muted/35" : "border-warn/35 bg-warn/[0.04]")}>
+                <Flow key={item.name} column split align="stretch" className={cn("rounded-xl border p-3 text-xs transition-colors", up ? "border-border/70 bg-muted/20 hover:bg-muted/35" : "border-warn/35 bg-warn/[0.04]")}>
                   <Flow split align="start">
                     <FlexItem>
                       <Flow gap={1.5}>
@@ -351,7 +351,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
                     <span className="truncate">{item.status || "—"}</span>
                     <span className="shrink-0 font-medium text-foreground/90">CPU {item.cpu.toFixed(1)}% · {bytes(item.mem)}</span>
                   </Flow>
-                </div>
+                </Flow>
               )
             })}
           </Columns>

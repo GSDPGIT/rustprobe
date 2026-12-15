@@ -7,7 +7,7 @@ import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
-  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, TIME_FULL, useContainerWidth, useTimePlot, type TimeWindow,
+  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, useContainerWidth, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -186,7 +186,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
 
   return (
     <div className={cn(embedded ? "rounded-lg border border-border/70 bg-card/85 p-3" : "surface space-y-3 p-4")}>
-      <div className={cn("flex flex-wrap items-start justify-between gap-2.5", compact && "mb-2")}>
+      <Flow gap={2.5} wrap split align="start" className={cn(compact && "mb-2")}>
         <Stack space={1} className="min-w-0">
           <h4 className="text-xs font-semibold text-foreground">多线路 TCP / HTTP 延迟与丢包监测</h4>
           {!compact && (
@@ -217,7 +217,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
             </>
           )}
         </Flow>
-      </div>
+      </Flow>
 
       {!compact && chains.length > 0 && (
         <Flow wrap className="rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
@@ -271,9 +271,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         ) : (
           <>
             {activePoint && syncX !== null && !drag && (
-              <div style={flipLeft ? { left: `${PLOT_PAD.l + 10}px` } : { right: `${PLOT_PAD.r + 10}px` }}
-                className="pointer-events-none absolute top-2 z-10 min-w-44 rounded-lg border bg-popover/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur-xs">
-                <div className="tnum mb-1.5 font-medium text-muted-foreground">{TIME_FULL.format(activePoint.ts)}</div>
+              <PlotTip detail="latency" left={flipLeft} ts={activePoint.ts}>
                 <Stack space={1}>
                   {visible.map((s) => {
                     const cell = activePoint.values[s.id]
@@ -288,9 +286,9 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                     )
                   })}
                 </Stack>
-              </div>
+              </PlotTip>
             )}
-            <svg viewBox={`0 0 ${width} ${height}`} className={cn("block w-full cursor-crosshair touch-pan-y overflow-hidden", compact ? "h-[206px]" : "h-[278px]")} {...handlers}>
+            <Plot width={width} height={height} sizing={compact ? "h-[206px]" : "h-[278px]"} {...handlers}>
               <defs>{geos.map((s) => <AreaGradient key={s.id} id={`grad-probe-${uid}-${s.id}`} color={s.color} topOpacity={0.22} baseY={baseY} />)}</defs>
               {axes}
               {losses.map(row => {
@@ -314,7 +312,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                 const ms = activePoint.values[s.id]?.ms
                 return ms != null ? <circle key={s.id} cx={syncX} cy={yOf(ms)} r={3.5} fill={s.color} stroke="var(--card)" stroke-width={1.5} /> : null
               })}
-            </svg>
+            </Plot>
           </>
         )}
       </div>
@@ -390,9 +388,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
       </Flow>
       <div ref={boxRef} className="relative w-full select-none">
         {activePoint && syncX !== null && !drag && (
-          <div style={flipLeft ? { left: `${PLOT_PAD.l + 10}px` } : { right: `${PLOT_PAD.r + 10}px` }}
-            className="pointer-events-none absolute top-2 z-10 max-w-64 rounded-lg border bg-popover/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur-xs">
-            <div className="tnum mb-1 font-medium text-muted-foreground">{TIME_FULL.format(activePoint.ts)}</div>
+          <PlotTip detail="check" left={flipLeft} ts={activePoint.ts}>
             <Flow split gap={3} className="tnum">
               <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
               <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
@@ -400,9 +396,9 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
               </span>
             </Flow>
             {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
-          </div>
+          </PlotTip>
         )}
-        <svg viewBox={`0 0 ${width} ${height}`} className="block h-[256px] w-full cursor-crosshair touch-pan-y overflow-hidden" {...handlers}>
+        <Plot width={width} height={height} sizing="h-[256px]" {...handlers}>
           <defs><AreaGradient id={`grad-e2e-${uid}`} color={color} topOpacity={0.26} baseY={baseY} /></defs>
           {axes}
           {geo.area && <path d={geo.area} fill={`url(#grad-e2e-${uid})`} />}
@@ -415,7 +411,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
               ? <circle cx={syncX} cy={activePoint.val !== null ? yOf(activePoint.val) : baseY - 6} r={activePoint.val !== null ? 3.8 : 3.5} fill={activePoint.val !== null ? color : "var(--online)"} stroke="var(--card)" stroke-width={1.6} />
               : <circle cx={syncX} cy={baseY - 6} r={4} fill="var(--danger)" fill-opacity={0.25} stroke="var(--danger)" stroke-width={1.4} />
           )}
-        </svg>
+        </Plot>
       </div>
     </Stack>
   )

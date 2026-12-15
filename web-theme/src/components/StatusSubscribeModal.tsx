@@ -1,3 +1,4 @@
+import { useEscape } from "@/lib/lifetime"
 import { Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { useEffect, useState } from "preact/hooks"
 import { api, apiPost } from "@/lib/fleetClient"
@@ -22,10 +23,7 @@ export function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: Statu
   const fullRssUrl = `${location.origin}${rssUrl}`
   const pushSupported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose() }
-    addEventListener("keydown", onKey); return () => removeEventListener("keydown", onKey)
-  }, [onClose])
+  useEscape(onClose)
 
   useEffect(() => {
     if (!pushSupported || tab !== "webpush") return

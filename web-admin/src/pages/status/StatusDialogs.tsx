@@ -10,7 +10,8 @@ import {
   Columns,
   SelectItem,
   Stack,
-  } from "@/components/ui"
+    SettingsList, SettingsSection,
+} from "@/components/ui"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
 import { useConfirmDelete, useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
@@ -80,11 +81,11 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
           placeholder="status.example.com"
         />
       </Columns>
-      <section className="space-y-2.5">
+      <SettingsSection space={2.5}>
         <Flow split align="baseline"><span className="text-sm font-medium">包含的节点</span><span className="tnum text-xs text-muted-foreground">已选 {chosen.size} / {nodes.length} 台</span></Flow>
         <NodePicker nodes={nodes} chosen={chosen} onPick={toggle} />
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
-      </section>
+      </SettingsSection>
       <Columns gap={3}>
         <OptionRow title="隐藏账单与硬件配置（纯客户视图）" hint="开启后在接口层彻底剥离价格、到期日、CPU 型号、系统内核、磁盘分区与容器明细" checked={!showHardware} onChange={(hide) => setShowHardware(!hide)} />
         <OptionRow title="展示三网与服务拨测矩阵" hint="在该分身状态页展示关联节点的延迟与丢包矩阵" checked={showMatrix} onChange={setShowMatrix} />
@@ -154,7 +155,7 @@ export function StatusSubscribersFold() {
     <AdvancedFold title="访客故障订阅列表" summary="查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）"
       badge={<Badge variant={items.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{items.length} 个活跃订阅</Badge>} onOpen={refresh}>
       {items.length > 0 ? (
-        <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
+        <SettingsList>
           {items.map((sub) => (
             <Flow wrap split key={sub.id} gap={3} className="py-2.5 text-xs">
               <Stack space={0.5} className="min-w-0">
@@ -169,7 +170,7 @@ export function StatusSubscribersFold() {
               <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
             </Flow>
           ))}
-        </div>
+        </SettingsList>
       ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
       {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" busy={removing} onClose={() => setPending(null)} onConfirm={doRemove} />}
     </AdvancedFold>

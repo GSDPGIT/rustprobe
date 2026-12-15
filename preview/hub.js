@@ -26,28 +26,31 @@
   const unixNow = () => Math.floor(Date.now() / 1000)
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
 
+  const machine = (os, kernel, arch = "x86_64", virt = "kvm") => ({ os, kernel, arch, virt })
   const OS_PROFILES = [
-    ["Debian GNU/Linux 13 (trixie)", "6.12.6-amd64", "x86_64", "kvm"],
-    ["Ubuntu 24.04.2 LTS (Noble Numbat)", "6.8.0-51-generic", "x86_64", "kvm"],
-    ["Alpine Linux v3.21", "6.12.4-lts", "aarch64", "lxc"],
-    ["Rocky Linux 9.5 (Blue Onyx)", "5.14.0-503.el9", "x86_64", "kvm"],
-    ["Arch Linux", "6.12.7-arch1-1", "x86_64", "kvm"],
-    ["AlmaLinux 9.5 (Teal Serval)", "5.14.0-503.el9", "x86_64", "dedicated"],
+    machine("Debian GNU/Linux 13 (trixie)", "6.12.6-amd64"),
+    machine("Ubuntu 24.04.2 LTS (Noble Numbat)", "6.8.0-51-generic"),
+    machine("Alpine Linux v3.21", "6.12.4-lts", "aarch64", "lxc"),
+    machine("Rocky Linux 9.5 (Blue Onyx)", "5.14.0-503.el9"),
+    machine("Arch Linux", "6.12.7-arch1-1"),
+    machine("AlmaLinux 9.5 (Teal Serval)", "5.14.0-503.el9", "x86_64", "dedicated"),
   ]
 
+  const site = (name, country, group, cycle, currency, price, expires, remark, state = "ok") =>
+    ({ name, country, group, cycle, currency, price, expires, remark, state })
   const FLEET_BLUEPRINT = [
-    ["东京 · 软银 AI 旗舰", "JP", "亚太主力", "monthly", "CNY", 89.9, 18, "SoftBank | RTX 4090 · 2.5Gbps", "ok"],
-    ["香港 · CMI 直连", "HK", "亚太主力", "quarterly", "HKD", 120, 3, "CMI 优化 | BGP · 即将到期", "ok"],
-    ["新加坡 · BGP", "SG", "亚太主力", "yearly", "USD", 49.99, -3, "Equinix SG1 | 三网直连", "offline"],
-    ["首尔 · KT 原生", "KR", "亚太主力", "60m", "KRW", 150000, 900, "KT 独享 | 原生解锁", "ok"],
-    ["洛杉矶 · CN2 GIA", "US", "北美核心", "yearly", "USD", 39.9, 285, "CN2 GIA | DMIT · 晚高峰零丢包", "ok"],
-    ["圣何塞 · 9929", "US", "北美核心", "once", "USD", 120, null, "CUII 9929 | 买断传家宝", "ok"],
-    ["达拉斯 · GPU 存储节点", "US", "北美核心", "monthly", "USD", 24, 22, "Dual T4 | RAID10 · 10Gbps", "ok"],
-    ["法兰克福 · 欧洲互联", "DE", "欧洲互联", "biennial", "EUR", 79, 500, "9929 回程 | DE-CIX · 维护演练", "maint"],
-    ["阿姆斯特丹 · 新上架", "NL", "欧洲互联", "semiannual", "EUR", 18, 160, "AMS-IX | 待接入", "fresh"],
-    ["伦敦 · 金融专线", "GB", "欧洲互联", "triennial", "GBP", 99, 820, "LINX | 超低抖动", "ok"],
-    ["悉尼 · 南太节点", "AU", "", "monthly", "AUD", 8.5, 20, "Telstra 直连", "ok"],
-    ["家里 NAS 存储池", "CN", "", "once", "CNY", 0, null, "ZFS 存储池 | Docker 全家桶", "ok"],
+    site("东京 · 软银 AI 旗舰", "JP", "亚太主力", "monthly", "CNY", 89.9, 18, "SoftBank | RTX 4090 · 2.5Gbps"),
+    site("香港 · CMI 直连", "HK", "亚太主力", "quarterly", "HKD", 120, 3, "CMI 优化 | BGP · 即将到期"),
+    site("新加坡 · BGP", "SG", "亚太主力", "yearly", "USD", 49.99, -3, "Equinix SG1 | 三网直连", "offline"),
+    site("首尔 · KT 原生", "KR", "亚太主力", "60m", "KRW", 150000, 900, "KT 独享 | 原生解锁"),
+    site("洛杉矶 · CN2 GIA", "US", "北美核心", "yearly", "USD", 39.9, 285, "CN2 GIA | DMIT · 晚高峰零丢包"),
+    site("圣何塞 · 9929", "US", "北美核心", "once", "USD", 120, null, "CUII 9929 | 买断传家宝"),
+    site("达拉斯 · GPU 存储节点", "US", "北美核心", "monthly", "USD", 24, 22, "Dual T4 | RAID10 · 10Gbps"),
+    site("法兰克福 · 欧洲互联", "DE", "欧洲互联", "biennial", "EUR", 79, 500, "9929 回程 | DE-CIX · 维护演练", "maint"),
+    site("阿姆斯特丹 · 新上架", "NL", "欧洲互联", "semiannual", "EUR", 18, 160, "AMS-IX | 待接入", "fresh"),
+    site("伦敦 · 金融专线", "GB", "欧洲互联", "triennial", "GBP", 99, 820, "LINX | 超低抖动"),
+    site("悉尼 · 南太节点", "AU", "", "monthly", "AUD", 8.5, 20, "Telstra 直连"),
+    site("家里 NAS 存储池", "CN", "", "once", "CNY", 0, null, "ZFS 存储池 | Docker 全家桶"),
   ]
 
   const PROBES = [
@@ -57,12 +60,6 @@
     { id: 4, name: "主站 HTTPS", kind: "http", cert_days: 58, last_status: 200, last_jitter: 4 },
     { id: 5, name: "API 网关", kind: "http", cert_days: 9, last_status: 200, last_jitter: 5 },
   ]
-
-  const FLEET = Array.from({ length: 30 }, (_, idx) => {
-    const spec = FLEET_BLUEPRINT[idx % FLEET_BLUEPRINT.length]
-    const wave = Math.floor(idx / FLEET_BLUEPRINT.length) + 1
-    return { id: idx + 1, spec, name: idx < FLEET_BLUEPRINT.length ? spec[0] : `${spec[0]} #${wave}` }
-  })
 
   const CONTAINER_PRESETS = {
     1: [
@@ -139,7 +136,6 @@
   })
 
   const slaSeriesOf = (id, state) => {
-    if (state === "fresh") return { sla_30d: null, uptime_bars: null }
     const blankDays = id === 4 || id === 16 ? 8 : 0
     const bars = Array.from({ length: 30 }, (_, d) => {
       if (d < blankDays) return 255
@@ -151,6 +147,18 @@
     const mean = active.reduce((s, v) => s + v, 0) / Math.max(active.length, 1)
     return { sla_30d: +Math.min(100, mean - prng(id, 91) * 0.06).toFixed(2), uptime_bars: bars }
   }
+
+  // Stable metadata and uptime bars are shared by history, matrix and live frames.
+  const FLEET = Array.from({ length: 30 }, (_, idx) => {
+    const id = idx + 1
+    const spec = FLEET_BLUEPRINT[idx % FLEET_BLUEPRINT.length]
+    const wave = Math.floor(idx / FLEET_BLUEPRINT.length) + 1
+    const name = wave === 1 ? spec.name : `${spec.name} #${wave}`
+    const maint = spec.state === "maint" && id === 8
+    const up = spec.state === "ok" || (spec.state === "maint" && !maint)
+    const sla = spec.state === "fresh" ? { sla_30d: null, uptime_bars: null } : slaSeriesOf(id, spec.state)
+    return { ...spec, id, name, maint, up, sla, host: OS_PROFILES[idx % OS_PROFILES.length], ...capacityOf(id) }
+  })
 
   const extrasForNode = (id, now) => {
     const slot = Math.floor(now / 2)
@@ -211,16 +219,11 @@
   }
 
   const renderNode = (entry, now) => {
-    const [, country, group, cycle, currency, price, expires, remark, state] = entry.spec
-    const [os, kernel, arch, virt] = OS_PROFILES[(entry.id - 1) % OS_PROFILES.length]
+    const { country, group, cycle, currency, price, expires, remark, state, up, maint, sla, memCap, diskCap } = entry
     const base = entry.id % 3 === 0 ? 1000 : 1024
-    const { memCap, diskCap } = capacityOf(entry.id)
     const monthRx = 2 * Math.round(prng(entry.id, 8) * 400) * GB
     const totalRx = monthRx * 6
     const smp = synthSample(entry.id, now)
-    const maint = state === "maint" && entry.id === 8
-    const up = state === "ok" || (state === "maint" && entry.id !== 8)
-    const sla = slaSeriesOf(entry.id, state)
     const memUsed = Math.round(memCap * (0.22 + 0.48 * prng(entry.id, 9)))
     const memCached = Math.round((memCap - memUsed) * (0.35 + 0.35 * prng(entry.id, 31)))
     const diskUsed = Math.round(diskCap * (0.14 + 0.78 * prng(entry.id, 10)))
@@ -250,7 +253,7 @@
       id: entry.id, name: entry.name, sort: entry.id, public: true, online: up, mute_until: maint ? now + 7200 : 0,
       ...(entry.id === 2 ? { net_diag: "port_blocked", rbl_hits: ["bl.spamcop.net"] } : {}),
       ...(entry.id === 3 ? { net_diag: "ip_blocked" } : {}),
-      metrics, country, group, public_remark: remark, ...sla, os, kernel, arch, virt,
+      metrics, country, group, public_remark: remark, ...sla, ...entry.host,
       cpu_name: entry.id % 2 === 0 ? "AMD EPYC 9654 96-Core Processor" : "Intel(R) Xeon(R) Gold 6430",
       cpu_cores: 2 + (entry.id % 8), mem_total: memCap, swap_total: GB, disk_total: diskCap, agent_version: "0.1.0",
       ...(state === "fresh" ? { last_seen: 0, last_seen_ago: null } : { last_seen: up ? now : now - DOWN_SEC, last_seen_ago: up ? 0 : DOWN_SEC }),
@@ -283,30 +286,24 @@
     return { ...row, rbl_hits: undefined, price: 0, currency: "", expires_at: null, expires_in: null, billing_months: 0, cpu_name: "", os: "", kernel: "", virt: "", metrics: cleanMetrics }
   }
 
-  const matrixPayload = (url) => {
-    const hours = clamp(Number(url.searchParams.get("hours")) || 24, 1, DAYS_CAP * 24)
+  const rangeHours = (params) => clamp(Number(params.get("hours")) || 24, 1, DAYS_CAP * 24)
+  const matrixPayload = ({ searchParams }) => {
     const bucket = Math.floor(Date.now() / 10000)
-    const nodes = FLEET.map((entry) => {
-      const [, cc, , , , , , , state] = entry.spec
-      const up = state === "ok" || (state === "maint" && entry.id !== 8)
-      const cells = {}
-      for (const p of PROBES) {
-        if (!up) {
-          cells[p.id] = { latest: -1, avg: null, loss: 100, jitter: null }
-          continue
-        }
-        const base = baseRtt(cc, p.id)
-        const rawLoss = prng(entry.id, p.id, 77)
-        cells[p.id] = {
-          latest: Math.max(4, Math.round(base + Math.round(16 * prng(entry.id, p.id, bucket) - 5) + 20 * prng(entry.id, p.id))),
-          avg: Math.max(4, Math.round(base + 18 * prng(entry.id, p.id))),
+    const nodes = FLEET.map(({ id, up, country }) => {
+      const cells = Object.fromEntries(PROBES.map(p => {
+        if (!up) return [p.id, { latest: -1, avg: null, loss: 100, jitter: null }]
+        const base = baseRtt(country, p.id)
+        const rawLoss = prng(id, p.id, 77)
+        return [p.id, {
+          latest: Math.max(4, Math.round(base + Math.round(16 * prng(id, p.id, bucket) - 5) + 20 * prng(id, p.id))),
+          avg: Math.max(4, Math.round(base + 18 * prng(id, p.id))),
           loss: rawLoss > 0.84 ? +((rawLoss - 0.82) * 24).toFixed(1) : 0,
-          jitter: 1 + Math.round(5 * prng(entry.id, p.id, 66)),
-        }
-      }
-      return { node_id: entry.id, cells }
+          jitter: 1 + Math.round(5 * prng(id, p.id, 66)),
+        }]
+      }))
+      return { node_id: id, cells }
     })
-    return { hours, tasks: PROBES, nodes }
+    return { hours: rangeHours(searchParams), tasks: PROBES, nodes }
   }
 
   const statusPageData = (slug, url) => {
@@ -368,28 +365,25 @@
 
   const historyPayload = (entry, url) => {
     const qp = url.searchParams
-    const hours = clamp(Number(qp.get("hours")) || 24, 1, DAYS_CAP * 24)
+    const seconds = rangeHours(qp) * 3600
     const budget = clamp(Number(qp.get("points")) || 1440, 60, 1440)
-    const unit = hours > 168 ? 3600 : 60
-    const step = unit * Math.max(1, Math.ceil((hours * 3600) / unit / budget))
+    const unit = seconds > 168 * 3600 ? 3600 : 60
+    const step = unit * Math.max(1, Math.ceil(seconds / unit / budget))
     const now = unixNow()
-    const since = Math.floor((now - hours * 3600) / step) * step
-    const [, cc, , , , , , , state] = entry.spec
-    const off = state === "offline" || (state === "maint" && entry.id === 8)
-    const until = state === "fresh" ? since - 1 : off ? now - DOWN_SEC : now
-    const { memCap, diskCap } = capacityOf(entry.id)
-    const kind = qp.get("series")
-    const metrics = []
-    const ping = []
-    const loss = {}
-
-    if (kind !== "ping") {
+    const since = Math.floor((now - seconds) / step) * step
+    const { country, state, up, memCap, diskCap } = entry
+    const until = up ? now : now - DOWN_SEC
+    const count = state === "fresh" ? 0 : Math.max(0, Math.floor((until - since) / step) + 1)
+    const series = qp.get("series")
+    const result = { metrics: [], ping: [], step, probes: {}, probe_meta: {}, loss: {} }
+    if (series !== "ping") {
       const baseRatio = 0.14 + 0.78 * prng(entry.id, 10)
-      for (let ts = since; ts <= until; ts += step) {
+      result.metrics = Array.from({ length: count }, (_, index) => {
+        const ts = since + index * step
         const smp = synthSample(entry.id, ts)
         const peak = 1 + 1.8 * prng(entry.id, ts, 11)
         const diskRatio = Math.max(0.05, baseRatio - Math.min(0.18, Math.max(0, (now - ts) / 86400) * 0.0004))
-        metrics.push({
+        return {
           ts, minutes: ts + step > until ? Math.max(1, Math.floor((until - ts) / 60)) : step / 60,
           cpu: smp.cpu, cpu_max: +Math.min(100, smp.cpu * peak).toFixed(2), cpu_steal: smp.cpu_steal,
           mem_used: Math.round(memCap * (0.3 + 0.22 * prng(entry.id, ts, 12))),
@@ -399,51 +393,40 @@
           tcp: Math.round(18 + entry.id + 4 * prng(entry.id, ts, 14)),
           udp: Math.round(4 + 2 * prng(entry.id, ts, 15)),
           procs: Math.round(88 + entry.id + 4 * prng(entry.id, ts, 16)), temp: smp.temp,
-        })
-      }
-    }
-
-    if (kind !== "metrics") {
-      for (const task of PROBES.slice(0, 4)) {
-        let dropped = 0
-        let totalRows = 0
-        const rtt0 = baseRtt(cc, task.id)
-        for (let ts = since; ts <= until; ts += step, totalRows++) {
-          const roll = prng(entry.id, ts, task.id)
-          if (roll < 0.022) {
-            dropped++
-            ping.push({ ts, task_id: task.id, latency: null, loss: 100 })
-            continue
-          }
-          const spike = roll > 0.988 ? 160 + Math.round(180 * prng(entry.id, ts, 99)) : 0
-          const latency = Math.round(rtt0 + 22 * prng(entry.id, task.id) + 12 * prng(entry.id, ts, task.id, 1) + spike)
-          const row = { ts, task_id: task.id, latency }
-          if (roll < 0.05) row.loss = Math.round(10 + 35 * prng(entry.id, ts, 71))
-          if (step > 60) {
-            const spread = Math.round(3 + 14 * prng(entry.id, ts, task.id, 2))
-            row.band = [Math.max(2, latency - spread), latency + spread]
-          }
-          ping.push(row)
         }
-        if (dropped) loss[task.id] = +((100 * dropped) / totalRows).toFixed(2)
-      }
+      })
     }
+    if (series === "metrics") return result
 
-    const headProbes = PROBES.slice(0, 4)
-    const probes = kind === "metrics" ? {} : Object.fromEntries(headProbes.map((t) => [t.id, t.name]))
-    const probe_meta =
-      kind === "metrics"
-        ? {}
-        : Object.fromEntries(
-            headProbes.map((t) => [
-              String(t.id),
-              {
-                kind: t.kind, interval: 60, card_pin: t.id === 4,
-                chain: t.id === 4 ? "完整线路从节点发起，经核心骨干网探测主站 HTTPS 与 OpenAI API，每 60 秒采样并校验状态码。" : "",
-              },
-            ]),
-          )
-    return { metrics, ping, step, probes, probe_meta, loss }
+    for (const { id, name, kind } of PROBES.slice(0, 4)) {
+      result.probes[id] = name
+      result.probe_meta[id] = {
+        kind, interval: 60, card_pin: id === 4,
+        chain: id === 4 ? "完整线路从节点发起，经核心骨干网探测主站 HTTPS 与 OpenAI API，每 60 秒采样并校验状态码。" : "",
+      }
+      let dropped = 0
+      const baseline = baseRtt(country, id) + 22 * prng(entry.id, id)
+      for (let i = 0; i < count; i++) {
+        const ts = since + i * step
+        const roll = prng(entry.id, ts, id)
+        if (roll < 0.022) {
+          dropped++
+          result.ping.push({ ts, task_id: id, latency: null, loss: 100 })
+          continue
+        }
+        const spike = roll > 0.988 ? 160 + Math.round(180 * prng(entry.id, ts, 99)) : 0
+        const latency = Math.round(baseline + 12 * prng(entry.id, ts, id, 1) + spike)
+        const row = { ts, task_id: id, latency }
+        if (roll < 0.05) row.loss = Math.round(10 + 35 * prng(entry.id, ts, 71))
+        if (step > 60) {
+          const spread = Math.round(3 + 14 * prng(entry.id, ts, id, 2))
+          row.band = [Math.max(2, latency - spread), latency + spread]
+        }
+        result.ping.push(row)
+      }
+      if (dropped) result.loss[id] = +((100 * dropped) / count).toFixed(2)
+    }
+    return result
   }
 
   const statsFromSamples = (rows) => {
@@ -632,12 +615,17 @@
       this._gz = gzip
       this._delta = delta
       this._seq = 0
-      setTimeout(() => {
-        if (this.readyState !== 0) return
-        this.readyState = 1
-        this._fire(new Event("open"))
+      this._transition(this.CONNECTING, this.OPEN, new Event("open"), () => {
         this._tick()
         this._iv = setInterval(() => this._tick(), 2000)
+      })
+    }
+    _transition(from, to, event, onReady) {
+      setTimeout(() => {
+        if (this.readyState !== from) return
+        this.readyState = to
+        this._fire(event)
+        if (this.readyState === to) onReady?.()
       })
     }
     _fire(ev) {
@@ -655,19 +643,19 @@
         const gzRes = new Response(new Blob([wire]).stream().pipeThrough(new CompressionStream("gzip")))
         wire = this.binaryType === "arraybuffer" ? await gzRes.arrayBuffer() : await gzRes.blob()
       }
-      if (this.readyState === 1) this._fire(new MessageEvent("message", { data: wire, origin: new URL(this.url).origin }))
+      if (this.readyState === this.OPEN) this._fire(new MessageEvent("message", { data: wire, origin: new URL(this.url).origin }))
     }
     send() {
-      if (this.readyState === 0) throw new DOMException("Still in CONNECTING state.", "InvalidStateError")
+      if (this.readyState === this.CONNECTING) {
+        throw new DOMException("Still in CONNECTING state.", "InvalidStateError")
+      }
     }
     close(code = 1000, reason = "") {
-      if (this.readyState >= 2) return
-      this.readyState = 2
+      if (this.readyState >= this.CLOSING) return
+      this.readyState = this.CLOSING
       clearInterval(this._iv)
-      setTimeout(() => {
-        this.readyState = 3
-        this._fire(new CloseEvent("close", { code, reason, wasClean: true }))
-      })
+      const event = new CloseEvent("close", { code, reason, wasClean: true })
+      this._transition(this.CLOSING, this.CLOSED, event)
     }
   }
   ;["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach((k, idx) => { MockStreamSocket.prototype[k] = idx })

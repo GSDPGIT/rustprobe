@@ -1,4 +1,4 @@
-import { Action, Flow, Stack } from "@/components/Layout"
+import { Tracks, Action, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/fleetClient"
@@ -136,7 +136,7 @@ export function ResourceCharts({
         </Flow>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <Tracks gap={4} className="lg:grid-cols-2">
         <SyncChartCard {...panelProps("cpu")} measureRef={measureRef} title="处理器负载 (CPU)"
           readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.cpu.toFixed(1)}%${activeRow.cpu_max ? ` (峰 ${activeRow.cpu_max.toFixed(1)}%)` : ""}${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}` : "均值曲线 · 峰值波段 · Steal 监测"}
           yTicks={scales.cpu.ticks.map((t) => ({ y: yLin(t, scales.cpu.top), label: `${Math.round(t)}%` }))}
@@ -211,7 +211,7 @@ export function ResourceCharts({
             </>
           )}
         </SyncChartCard>
-      </div>
+      </Tracks>
     </Stack>
   )
   return <>{panels}{hasExtended && renderExtended?.(shared)}</>
@@ -264,7 +264,7 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
 
   const thirdStroke = thirdMode === "temp" ? C.hot : C.amber
   return (
-    <div className="grid gap-4 lg:grid-cols-3">
+    <Tracks gap={4} className="lg:grid-cols-3">
       <SyncChartCard {...panelProps("conn")} measureRef={measureRef} title="网络连接数 (TCP / UDP)"
         readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
         yTicks={scales.conn.ticks.map((t) => ({ y: yLin(t, scales.conn.top), label: `${Math.round(t)}` }))}
@@ -308,6 +308,6 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
           <FocusDot x={syncX} y={thirdMode === "swap" ? yLin(activeRow.swap_used ?? 0, scales.swap.top) : thirdMode === "temp" ? yLin(activeRow.temp ?? 0, scales.temp.top) : yLin(activeRow.cpu_max ?? activeRow.cpu, scales.steal.top)} fill={thirdStroke} r={3.2} />
         )}
       </SyncChartCard>
-    </div>
+    </Tracks>
   )
 }

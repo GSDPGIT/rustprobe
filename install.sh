@@ -268,12 +268,10 @@ fi
 case "$OPT_INTERVAL" in "" | *[!0-9]*) fail "interval must be an integer 1..3600" 2 ;; esac
 [ "$OPT_INTERVAL" -ge 1 ] && [ "$OPT_INTERVAL" -le 3600 ] || fail "interval must be 1..3600" 2
 
-if [ -z "$OPT_IFACE_SET" ]; then
-	OPT_IFACE=$(read_env_key RUSTPROBE_IFACE)
-	validate_iface "$OPT_IFACE"
-	[ -z "$OPT_IFACE" ] || echo "keeping --iface $OPT_IFACE from previous install"
-else
-	validate_iface "$OPT_IFACE"
+[ -n "$OPT_IFACE_SET" ] || OPT_IFACE=$(read_env_key RUSTPROBE_IFACE)
+validate_iface "$OPT_IFACE"
+if [ -z "$OPT_IFACE_SET" ] && [ -n "$OPT_IFACE" ]; then
+	echo "keeping --iface $OPT_IFACE from previous install"
 fi
 
 if [ -z "$OPT_ALLOW_PRIV" ] && [ "$(read_env_key RUSTPROBE_ALLOW_PRIVATE_PING)" = "1" ]; then
@@ -289,12 +287,10 @@ if [ -z "$OPT_NO_CBOR" ]; then
 	esac
 fi
 
-if [ -z "$OPT_PUBKEY_SET" ]; then
-	OPT_PUBKEY=$(read_env_key RUSTPROBE_ADMIN_PUBKEY)
-	validate_pubkey "$OPT_PUBKEY"
-	[ -z "$OPT_PUBKEY" ] || echo "keeping --admin-pubkey from previous install"
-else
-	validate_pubkey "$OPT_PUBKEY"
+[ -n "$OPT_PUBKEY_SET" ] || OPT_PUBKEY=$(read_env_key RUSTPROBE_ADMIN_PUBKEY)
+validate_pubkey "$OPT_PUBKEY"
+if [ -z "$OPT_PUBKEY_SET" ] && [ -n "$OPT_PUBKEY" ]; then
+	echo "keeping --admin-pubkey from previous install"
 fi
 
 if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$(read_env_key RUSTPROBE_INSECURE)" = "1" ]; then
@@ -707,26 +703,20 @@ UNIT
 	chmod 0644 "$NEW_SVC_FILE" ;;
 esac
 
-svc_stop() {
+svc_transition() {
 	case "$INIT_SYS" in
 	launchd)
-		launchctl bootout system/com.rustprobe.agent 2>/dev/null ||
-			launchctl unload "$MAC_PLIST" 2>/dev/null ||
-			! launchctl print system/com.rustprobe.agent >/dev/null 2>&1 ;;
-	freebsd_rc) service rustprobe_agent onestop ;;
-	openrc) rc-service rustprobe-agent stop ;;
-	procd) "$INITD_SCRIPT" stop ;;
-	systemd) systemctl stop rustprobe-agent ;;
-	esac
-}
-
-svc_start() {
-	case "$INIT_SYS" in
-	launchd) launchctl bootstrap system "$MAC_PLIST" 2>/dev/null || launchctl load -w "$MAC_PLIST" ;;
-	freebsd_rc) service rustprobe_agent onestart ;;
-	openrc) rc-service rustprobe-agent start ;;
-	procd) "$INITD_SCRIPT" start ;;
-	systemd) systemctl start rustprobe-agent ;;
+		if [ "$1" = start ]; then
+			launchctl bootstrap system "$MAC_PLIST" 2>/dev/null || launchctl load -w "$MAC_PLIST"
+		else
+			launchctl bootout system/com.rustprobe.agent 2>/dev/null ||
+				launchctl unload "$MAC_PLIST" 2>/dev/null ||
+				! launchctl print system/com.rustprobe.agent >/dev/null 2>&1
+		fi ;;
+	freebsd_rc) service rustprobe_agent "one$1" ;;
+	openrc) rc-service rustprobe-agent "$1" ;;
+	procd) "$INITD_SCRIPT" "$1" ;;
+	systemd) systemctl "$1" rustprobe-agent ;;
 	esac
 }
 
@@ -758,9 +748,9 @@ restore_if_present() {
 
 rollback_agent() {
 	if [ "$INIT_SYS" = systemd ] && [ -f "$SVC_TARGET" ]; then
-		svc_stop || return 1
+		svc_transition stop || return 1
 	elif svc_running; then
-		svc_stop || return 1
+		svc_transition stop || return 1
 	fi
 	restore_if_present "$STAGE_DIR/prev/binary" "$AGENT_BIN" &&
 		restore_if_present "$STAGE_DIR/prev/env" "$ENV_PATH" &&
@@ -769,7 +759,7 @@ rollback_agent() {
 	[ "$INIT_SYS" != systemd ] || systemctl daemon-reload || return 1
 	if [ -n "$PREV_RUNNING" ]; then
 		[ "$INIT_SYS" != systemd ] || systemctl reset-failed rustprobe-agent 2>/dev/null || true
-		svc_start || return 1
+		svc_transition start || return 1
 	fi
 	echo "restored previous agent binary, env, and service file" >&2
 }
@@ -805,10 +795,10 @@ if [ "$INIT_SYS" = systemd ] && [ -f "$SVC_TARGET" ]; then
 	case "$(systemctl show -p ActiveState --value rustprobe-agent)" in
 	active | activating | reloading) PREV_RUNNING=1 ;;
 	esac
-	svc_stop
+	svc_transition stop
 elif svc_running; then
 	PREV_RUNNING=1
-	svc_stop
+	svc_transition stop
 fi
 
 TX_SWAPPED=1
@@ -823,7 +813,7 @@ if [ "$INIT_SYS" = launchd ]; then
 fi
 [ "$INIT_SYS" != systemd ] || systemctl daemon-reload
 rm -f "$STATE_PATH/ready.pid"
-svc_start
+svc_transition start
 
 ticks=0
 while :; do

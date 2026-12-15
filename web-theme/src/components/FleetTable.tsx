@@ -1,4 +1,4 @@
-import { Action, Flow, MatrixTable, Columns, Stack } from "@/components/Layout"
+import { Inline, Action, Flow, MatrixTable, Columns, Stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
@@ -194,11 +194,11 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
       {live?.disks && live.disks.length > 0 && (
         <Flow wrap align="stretch" className="pt-1">
           {live.disks.map((part) => (
-            <span key={part.mount} className="tnum inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 text-[11px]">
+            <Inline key={part.mount} numeric gap={1.5} className="rounded-md border bg-card px-2 py-0.5 text-[11px]">
               <span className="font-medium text-foreground">{part.mount}</span>
               <span className="text-muted-foreground">({part.fs})</span>
               <span>{pair(part.used, part.total)}</span>
-            </span>
+            </Inline>
           ))}
         </Flow>
       )}

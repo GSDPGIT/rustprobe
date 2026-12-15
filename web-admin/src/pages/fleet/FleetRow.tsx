@@ -1,6 +1,6 @@
 import { createContext, memo, useCallback, useContext, useRef, useState } from "react"
 import { flushSync } from "react-dom"
-import { slotObserver } from "../../../../web-shared/viewport"
+import { onWindow, slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
 import { cellProps, rowProps } from "@/components/ui/DataGrid"
@@ -287,7 +287,6 @@ function widthAnchors(rows: Node[]) {
 function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver> {
   type Visit = Parameters<ReturnType<typeof slotObserver>>[1]
   const pendingRows = new Map<Element, Visit>()
-  const observe = slotObserver(top, flushSync, bottom, pendingRows)
   const visibleRows = new Map<Element, Visit>()
   let previousY: number | undefined
   function revealJump() {
@@ -321,13 +320,13 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
     })
   }
 
+  const observe = slotObserver(top, flushSync, bottom, pendingRows, () => {
+    // Don't read scrollY while mounting the table; the first scroll locates it.
+    previousY = undefined
+    return onWindow("scroll", revealJump, { passive: true })
+  }, row => visibleRows.delete(row))
+
   return (row, visit) => {
-    if (!pendingRows.size) {
-      // Reading scrollY here forces layout of the entire newly inserted
-      // table. Let the first scroll (including history restoration) locate it.
-      previousY = undefined
-      addEventListener("scroll", revealJump, { passive: true })
-    }
     const update: Visit = (active, height) => {
       // Re-observation after print, search or a change of row type may
       // start with cells already mounted even for an offscreen row.
@@ -336,12 +335,7 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       else visibleRows.delete(row)
       visit(active, height)
     }
-    const stop = observe(row, update)
-    return () => {
-      stop()
-      visibleRows.delete(row)
-      if (!pendingRows.size) removeEventListener("scroll", revealJump)
-    }
+    return observe(row, update)
   }
 }
 

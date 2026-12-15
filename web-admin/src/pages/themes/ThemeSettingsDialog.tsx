@@ -1,7 +1,6 @@
 import { useRef, useState } from "react"
-import { showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useDraft, useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
-import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { Flow, Button, Choice, DialogFooter, Input, Modal, SelectItem } from "@/components/ui"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
@@ -59,7 +58,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
 
   function handleExport() {
     downloadBlobFile(`rustprobe-theme-${theme.short}.json`, JSON.stringify(buildSanitizedThemePreset(theme.short, fields, draft), null, 2), "application/json;charset=utf-8")
-    toast.success("已导出脱敏主题外观 JSON（不含任何密钥）")
+    savedNotice("已导出脱敏主题外观 JSON（不含任何密钥）")
   }
   function handleImport(file: File) {
     if (file.size > 64 * 1024) return void showFailure("配置文件体积超过 64 KiB 上限")
@@ -68,7 +67,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       if (!parsed.ok) return void showFailure(parsed.error)
       setDraft(normalizeDefaults(fields, parsed.values))
       if (parsed.fullReset) setBaseline({})
-      toast.success(`已载入 ${parsed.appliedCount} 项外观配置${parsed.ignoredKeys.length > 0 ? `（已自动忽略 ${parsed.ignoredKeys.length} 个未声明字段）` : ""}，点击「保存」生效`)
+      savedNotice(`已载入 ${parsed.appliedCount} 项外观配置${parsed.ignoredKeys.length > 0 ? `（已自动忽略 ${parsed.ignoredKeys.length} 个未声明字段）` : ""}，点击「保存」生效`)
     }).catch(() => showFailure("读取配置文件失败"))
   }
 

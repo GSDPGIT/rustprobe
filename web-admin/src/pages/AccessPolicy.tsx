@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
 import { copy, TextField } from "@/components/FieldKit"
-import { Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
+import { SettingsPanel, Flow, Badge, Button, Card, Columns, Stack } from "@/components/ui"
 import { useSettings } from "@/lib/siteOptions"
 import { PasskeysCard, SessionsCard, TotpCard, useSessions } from "./security/AuthFactors"
 import { RbacUsersFold } from "./security/RbacPanel"
@@ -105,14 +105,12 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
         <div><Button size="sm" onClick={commitGithub}>保存 GitHub 设置</Button></div>
       </Card>
 
-      <Card variant="panel">
-        <div>
-          <h3 className="text-sm font-medium">应急密码</h3>
-          <p className="mt-1 text-xs text-muted-foreground">单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。</p>
-        </div>
+      <SettingsPanel title="应急密码"
+        description="单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。"
+      >
         <TextField label="新密码" hint="至少 12 位" type="password" value={pwd} onValue={setPwd} autoComplete="new-password" />
         <div><Button size="sm" disabled={pwd.length < 12} onClick={() => void save({ admin_password: pwd }, "密码已修改").then((ok) => { if (ok) { setPwd(""); sessions.load() } })}>修改密码</Button></div>
-      </Card>
+      </SettingsPanel>
     </Stack>
   )
 }

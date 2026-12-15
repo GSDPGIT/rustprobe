@@ -13,6 +13,7 @@ import {
   SelectItem,
   Stack,
   Tiles,
+  SettingsSection, Tracks,
 } from "@/components/ui"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
 import { useAssignment } from "@/lib/useAssignment"
@@ -177,16 +178,16 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                 <TextField label="公开备注" {...field("public_remark")} placeholder="公开页可见，最多 100 字" />
                 <TextField label="私有备注" {...field("remark")} placeholder="仅管理员可见" />
               </Columns>
-              <section className="space-y-3">
-                <div className="grid gap-4 sm:grid-cols-[1fr_1fr_11rem]">
+              <SettingsSection>
+                <Tracks gap={4} className="sm:grid-cols-[1fr_1fr_11rem]">
                   <TextField label="IPv4" {...field("ipv4_pin")} placeholder={`自动：${node.ipv4_auto || "无"}`} />
                   <TextField label="IPv6" {...field("ipv6_pin")} placeholder={`自动：${node.ipv6_auto || "无"}`} />
                   <Field label="国旗 / 国家地区" className="w-44 sm:w-auto" helpWidth="max-w-72" help={<><p>用于手动指定首页卡片显示的国旗与归属地区；适合广播 IP、中转机或 GeoIP 识别不准的机器。留空则按 IP 自动识别。</p><ExampleLine list={ISO_HINTS} /></>}>
                     <CountryPicker value={form.country_pin ?? ""} auto={node.country_auto} onChange={(v) => setField("country_pin", v)} />
                   </Field>
-                </div>
+                </Tracks>
                 <p className="text-xs leading-relaxed text-muted-foreground">留空按 IP 自动识别；若服务器实际地区与 IP 识别不符，点开「国旗 / 国家地区」即可搜索中文或代码强制修改国旗。</p>
-              </section>
+              </SettingsSection>
               <Columns gap={3}>
                 <OptionRow title="公开显示" hint="关闭后只在管理后台可见" checked={form.public} onChange={(v) => setField("public", v)} />
                 <OptionRow title="离线与负载告警" hint="掉线、高负载或硬件异常时推送通知" checked={Boolean(form.notify)} onChange={(v) => setField("notify", v)} />

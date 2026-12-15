@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { ConfirmDialog, copy, Field, TextField } from "@/components/FieldKit"
 import {
   Flow,
@@ -13,9 +12,11 @@ import {
   Modal,
   Stack,
   Tiles,
+  SettingsPanel,
+  SettingsList,
 } from "@/components/ui"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
-import { showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
 import { defaultPasskeyName, passkeySupported, registerDevicePasskey } from "@/lib/webauthn"
 
@@ -33,13 +34,13 @@ export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: 
   const [revokingId, runRevoke] = usePendingAction("")
   const revoke = (id: string) => runRevoke(id, async () => {
     await api(`/sessions/${id}`, { method: "DELETE" })
-    toast.success("已删除会话")
-    reload()
+    savedNotice("已删除会话", reload)
   })
   return (
-    <Card variant="panel">
-      <div><h3 className="text-sm font-medium">登录会话</h3><p className="mt-1 text-xs text-muted-foreground">每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。</p></div>
-      <div className="divide-y">
+    <SettingsPanel title="登录会话"
+      description="每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。"
+    >
+      <SettingsList variant="plain">
         {rows.map((sess) => (
           <Flow split key={sess.id} gap={3} className="py-2.5 first:pt-0 last:pb-0">
             <Flow shrinkable className="text-sm">
@@ -49,8 +50,8 @@ export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: 
             {!sess.current && <Button size="icon" variant="ghost" title="删除会话" aria-label="删除会话" disabled={Boolean(revokingId)} onClick={() => revoke(sess.id)}><Trash2 /></Button>}
           </Flow>
         ))}
-      </div>
-    </Card>
+      </SettingsList>
+    </SettingsPanel>
   )
 }
 
@@ -75,8 +76,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
     e.preventDefault()
     return register(async () => {
       await registerDevicePasskey(label)
-      toast.success("Passkey 已绑定，下次可直接面容或指纹登录")
-      refresh()
+      savedNotice("Passkey 已绑定，下次可直接面容或指纹登录", refresh)
       onChanged()
     })
   }
@@ -93,7 +93,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。</p>
       </div>
       {keys.length > 0 && (
-        <div className="divide-y rounded-lg border bg-muted/20 px-3.5">
+        <SettingsList variant="bordered" className="bg-muted/20 px-3.5">
           {keys.map((item) => (
             <Flow split key={item.id} gap={3} className="py-2.5 text-sm">
               <Stack space={0.5} className="min-w-0">
@@ -103,7 +103,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
               <Button size="icon" variant="ghost" title="删除此 Passkey" aria-label="删除此 Passkey" onClick={() => setToRemove(item)}><Trash2 className="text-destructive" /></Button>
             </Flow>
           ))}
-        </div>
+        </SettingsList>
       )}
       {passkeySupported() ? (
         <form onSubmit={bindDevice} className="flex flex-wrap items-end gap-2">
@@ -139,13 +139,13 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
     if (!/^\d{6}$/.test(digits)) return void showFailure("请输入验证器 App 生成的 6 位数字验证码")
     return save(async () => {
       const res = await api<{ recovery_codes: string[] }>("/auth/totp/enable", { method: "POST", body: JSON.stringify({ secret: enroll.secret, code: digits }) })
-      setEnroll(null); setOtp(""); setBackupCodes(res.recovery_codes ?? []); toast.success("两步验证 (TOTP 2FA) 已启用"); onChanged()
+      setEnroll(null); setOtp(""); setBackupCodes(res.recovery_codes ?? []); savedNotice("两步验证 (TOTP 2FA) 已启用"); onChanged()
     })
   }
   const turnOffTotp = () => save(async () => {
     await api("/auth/totp/disable", { method: "POST", body: "{}" })
     setConfirmTurnOff(false)
-    toast.success("两步验证已关闭")
+    savedNotice("两步验证已关闭")
     onChanged()
   })
 

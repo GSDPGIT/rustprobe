@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { toast } from "sonner"
 import { AdvancedFold, Field, OptionRow, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import {
@@ -12,9 +11,11 @@ import {
   Input,
   Stack,
   Switch,
+  SettingsPanel,
+  Tracks,
 } from "@/components/ui"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
-import { showFailure, useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notificationSelection, useSettings, type ThresholdRule } from "@/lib/siteOptions"
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
 import { MultiChannelMatrix, splitCsvList } from "./alerts/ChannelMatrixPanel"
@@ -80,26 +81,22 @@ function NodeNotifyMatrix() {
   const commit = () => save(async () => {
     if (onIds.length) await batchNodes({ ids: onIds, action: "set_notify", notify: true })
     if (offIds.length) await batchNodes({ ids: offIds, action: "set_notify", notify: false })
-    toast.success("节点告警开关已保存")
+    savedNotice("节点告警开关已保存")
   }, { onSettled: refresh })
 
   const diffNotes = [onIds.length && `打开 ${onIds.length} 台`, offIds.length && `关闭 ${offIds.length} 台`].filter(Boolean)
 
   return (
-    <Card variant="panel">
-      <div>
-        <h3 className="text-sm font-medium">启用告警的节点</h3>
-        <p className="tnum mt-1 text-xs text-muted-foreground">
-          离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {enabled} / {nodes.length} 台
-          {diffNotes.length > 0 && <span className="text-foreground">，待保存：{diffNotes.join("、")}</span>}
-        </p>
-      </div>
+    <SettingsPanel title="启用告警的节点" numeric
+      description={<>离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {enabled} / {nodes.length} 台
+          {diffNotes.length > 0 && <span className="text-foreground">，待保存：{diffNotes.join("、")}</span>}</>}
+    >
       <NodePicker nodes={nodes} chosen={chosen} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />
       <Flow align="stretch" className="justify-end">
         <Button size="sm" variant="ghost" disabled={!dirty || saving} onClick={() => setEdits(new Map())}>撤销</Button>
         <Button size="sm" disabled={!dirty || saving} onClick={commit}>保存节点开关</Button>
       </Flow>
-    </Card>
+    </SettingsPanel>
   )
 }
 
@@ -118,11 +115,11 @@ export function Notify() {
 
   const sendDigestTest = () => testDigest(async () => {
     await api("/notify/digest-test", { method: "POST", body: "{}" })
-    toast.success("测试简报已触发投递，可在「投递审计日志」查看详情")
+    savedNotice("测试简报已触发投递，可在「投递审计日志」查看详情")
   })
   const sendNotificationTest = () => testNotification(async () => {
     const result = await api<{ sent: string[] }>("/notify/test", { method: "POST" })
-    toast.success(`全站测试通知已发送：${result.sent.join("、")}`)
+    savedNotice(`全站测试通知已发送：${result.sent.join("、")}`)
   })
 
   const saveDigest = () => {
@@ -177,7 +174,7 @@ export function Notify() {
                 <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
               </Button>
             </Flow>
-            <div className="grid items-end gap-4 sm:grid-cols-[auto_10rem_1fr]">
+            <Tracks gap={4} align="end" className="sm:grid-cols-[auto_10rem_1fr]">
               <Field label="简报推送频率"><Segments label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} /></Field>
               <TextField
                 label="推送整点（0–23 时）"
@@ -189,16 +186,14 @@ export function Notify() {
                 placeholder="9"
               />
               <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
-            </div>
+            </Tracks>
           </Card>
 
           <NodeNotifyMatrix />
 
-          <Card variant="panel">
-            <div>
-              <h3 className="text-sm font-medium">节点离线、流量与账单提醒</h3>
-              <p className="mt-1 text-xs text-muted-foreground">控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</p>
-            </div>
+          <SettingsPanel title="节点离线、流量与账单提醒"
+            description={<>控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</>}
+          >
             <Columns columns={3}>
               {fields(NOTIFY_BASE_RULES)}
             </Columns>
@@ -207,13 +202,11 @@ export function Notify() {
               <span id="notify-login-label">登录管理后台时发送安全提醒</span>
             </Flow>
             <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
-          </Card>
+          </SettingsPanel>
 
-          <Card variant="panel">
-            <div>
-              <h3 className="text-sm font-medium">系统负载、网络质量与容器 / 硬盘健康告警</h3>
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</p>
-            </div>
+          <SettingsPanel title="系统负载、网络质量与容器 / 硬盘健康告警" relaxed
+            description={<>数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</>}
+          >
             <Columns className="lg:grid-cols-3">
               {fields(NOTIFY_RESOURCE_RULES, true)}
             </Columns>
@@ -244,7 +237,7 @@ export function Notify() {
               </Columns>
             </AdvancedFold>
             <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>
-          </Card>
+          </SettingsPanel>
 
           <Stack space={3} className="pt-2">
             <Flow wrap split className="px-1">

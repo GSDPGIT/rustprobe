@@ -1,4 +1,4 @@
-import { Flow, Tiles } from "@/components/Layout"
+import { Tracks, Flow, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -65,12 +65,12 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
         </Flow>
       </Flow>
 
-      <div className={cn("grid grid-cols-4 gap-1.5", offline && "opacity-45")}>
+      <Tracks gap={1.5} className={cn("grid-cols-4", offline && "opacity-45")}>
         {bars.cpu}
         {bars.memory}
         {bars.disk}
         {bars.traffic}
-      </div>
+      </Tracks>
 
       <div className="tnum hidden grid-cols-2 items-center gap-1.5 text-right text-xs font-medium lg:grid">
         <span className="inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-foreground"><IconArrowDown className="size-3 shrink-0 text-online" />{live ? compactRate(live.net_rx) : "—"}</span>

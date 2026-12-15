@@ -1,3 +1,4 @@
+import { tableView } from "@/components/ui/DataGrid"
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
 import { Field, OptionRow, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
@@ -7,12 +8,8 @@ import {
   Flow,
   Badge,
   Button,
-  Card,
   Stack,
-  DataGrid,
-  TableCell,
-  TableHead,
-  TableRow,
+  SettingsSection,
 } from "@/components/ui"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
@@ -164,7 +161,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
           placeholder: "OVH → PROWEE → ATT5 → OpenAI API",
         })}
 
-        <section className="space-y-3 border-t pt-4">
+        <SettingsSection className="border-t pt-4">
           <Flow split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Flow>
           <Stack space={1.5}>
             <Flow wrap gap={1.5}>
@@ -180,7 +177,7 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
           <NodePicker nodes={nodes} chosen={chosen} onPick={selection.toggle} />
           <OptionRow title="新节点自动加入" hint="以后添加的节点自动运行此探测任务" checked={draft.auto_join} onChange={(auto_join) => update({ auto_join })} />
           <OptionRow title="置顶到首页卡片" hint="开启后，在对应节点首页卡片底部直接展示该任务的近期响应微柱（如 OpenAI 响应、三网主线路）" checked={draft.card_pin} onChange={(card_pin) => update({ card_pin })} />
-        </section>
+        </SettingsSection>
       </Stack>
     </DialogFormShell>
   )
@@ -207,42 +204,10 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
   )
 }
 
-const TABLE_COLUMNS = {
-  node: [["节点", "w-[32%]"], ["探测任务", undefined]],
-  task: [
-    ["名称", "w-[19%]"], ["协议 / 目标", "w-[29%]"], ["状态 / 抖动 / 证书", "w-[22%]"],
-    ["间隔", "w-[9%]"], ["运行节点", "w-[13%]"],
-  ],
-} as const
-
-export function ProbeTable({ view, isAdmin, empty, children }: {
-  view: keyof typeof TABLE_COLUMNS
-  isAdmin: boolean
-  empty: string | false
-  children: React.ReactNode
-}) {
-  const columns = TABLE_COLUMNS[view]
-  const actions = view === "node" ? "w-13 text-right" : "text-right"
-  return (
-    <Card variant="table">
-      <DataGrid columns={
-        <>
-          {columns.map(([label, width]) => <TableHead key={label} className={width}>{label}</TableHead>)}
-          {isAdmin && <TableHead className={actions}>操作</TableHead>}
-        </>
-      }>
-        {children}
-        {empty && (
-          <TableRow>
-            <TableCell colSpan={columns.length + Number(isAdmin)} className="py-10 text-center text-sm text-muted-foreground">
-              {empty}
-            </TableCell>
-          </TableRow>
-        )}
-      </DataGrid>
-    </Card>
-  )
-}
+const byHost = tableView({
+  host: ["节点", "w-[32%]", "whitespace-normal"],
+  tasks: ["探测任务", undefined, "max-w-0 text-sm"],
+}, ["操作", "w-13 text-right", "text-right"])
 
 export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; tasks: PingTask[]; isAdmin: boolean; reload: () => void }) {
   const [activeNode, setActiveNode] = useState<Node | null>(null)
@@ -265,23 +230,18 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
       <Flow align="stretch">
         <ScopeFields scope={scope} className="min-w-0 flex-1 sm:w-64 sm:flex-none" />
       </Flow>
-      <ProbeTable view="node" isAdmin={isAdmin} empty={!filtered.length && (nodes.length ? "没有匹配的节点" : "还没有节点")}>
+      <byHost.Table actions={isAdmin} empty={!filtered.length && (nodes.length ? "没有匹配的节点" : "还没有节点")}>
         {filtered.map((node) => {
           const assigned = byNode.get(node.id) ?? [], labelList = assigned.join("、")
-          return (
-            <TableRow key={node.id}>
-              <TableCell className="whitespace-normal">
-                <div className="font-medium text-balance break-keep">{nameText(node.name)}{node.country && "\u2007"}{node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}</div>
-                {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
-              </TableCell>
-              <TableCell className="max-w-0 text-sm">
-                {assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>}
-              </TableCell>
-              {isAdmin && <TableCell className="text-right"><Button variant="ghost" size="icon" onClick={() => setActiveNode(node)} title="选择监控" aria-label="选择监控"><Pencil /></Button></TableCell>}
-            </TableRow>
-          )
+          return byHost.row(node.id, {
+            host: <>
+              <div className="font-medium text-balance break-keep">{nameText(node.name)}{node.country && "\u2007"}{node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}</div>
+              {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
+            </>,
+            tasks: assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>,
+          }, isAdmin && <Button variant="ghost" size="icon" onClick={() => setActiveNode(node)} title="选择监控" aria-label="选择监控"><Pencil /></Button>)
         })}
-      </ProbeTable>
+      </byHost.Table>
       {isAdmin && activeNode && <NodeProbesDialog node={activeNode} tasks={tasks} onClose={() => setActiveNode(null)} onSaved={reload} />}
     </>
   )

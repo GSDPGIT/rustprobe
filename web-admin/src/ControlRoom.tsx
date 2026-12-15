@@ -1,3 +1,4 @@
+import { onWindow } from "../../web-shared/viewport"
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
@@ -41,11 +42,7 @@ function useRouteState() {
     if (fixed !== location.pathname) history.replaceState({}, "", fixed + location.search)
     return fixed
   })
-  useEffect(() => {
-    const sync = () => setCur(canonicalPath(location.pathname))
-    addEventListener("popstate", sync)
-    return () => removeEventListener("popstate", sync)
-  }, [])
+  useEffect(() => onWindow("popstate", () => setCur(canonicalPath(location.pathname))), [])
   const push = useCallback((to: string) => {
     const fixed = canonicalPath(to)
     history.pushState({}, "", fixed)

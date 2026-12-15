@@ -1,6 +1,6 @@
 // Both renderers use the same Tailwind vocabulary. Keep the strings static:
 // this module is scanned at build time and has no React or Preact dependency.
-const gaps = {
+export const gaps = {
   0: "",
   0.5: "gap-0.5",
   1: "gap-1",
@@ -14,7 +14,7 @@ const gaps = {
   6: "gap-6",
 }
 
-const spaces = {
+export const spaces = {
   0.5: "space-y-0.5",
   1: "space-y-1",
   1.5: "space-y-1.5",
@@ -36,6 +36,7 @@ const items = {
 }
 
 export type Line = {
+  numeric?: boolean
   gap?: keyof typeof gaps
   align?: keyof typeof items
   inline?: boolean
@@ -55,9 +56,10 @@ const small = { 2: "sm:grid-cols-2", 3: "sm:grid-cols-3", 4: "sm:grid-cols-4" }
 // children, event handlers and accessibility attributes, pass through untouched.
 export function layouts<Native, Output>(render: (props: Native, classes: string) => Output) {
   function Flow({
-    gap = 2, align = "center", inline, column, wrap, split, shrinkable, fixed, ...attrs
+    gap = 2, align = "center", numeric, inline, column, wrap, split, shrinkable, fixed, ...attrs
   }: Native & Line) {
     let classes = inline ? "inline-flex" : "flex"
+    if (numeric) classes += " tnum"
     if (column) classes += " flex-col"
     if (wrap) classes += " flex-wrap"
     if (items[align]) classes += " " + items[align]
@@ -66,6 +68,15 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
     if (shrinkable) classes += " min-w-0"
     if (fixed) classes += " shrink-0"
     return render(attrs as Native, classes)
+  }
+
+  // Unequal column tracks and nested charts still need the same gap scale.
+  function Tracks({ gap, align = "stretch", numeric, ...attrs }: Native & Pick<Line, "gap" | "align" | "numeric">) {
+    let base = "grid"
+    if (numeric) base += " tnum"
+    if (gap) base += " " + gaps[gap]
+    if (items[align]) base += " " + items[align]
+    return render(attrs as Native, base)
   }
 
   // A text or chart cell must be allowed to shrink inside a flex/grid line.
@@ -91,5 +102,6 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
     Stack,
     Columns: grid(true),
     Tiles: grid(false),
+    Tracks,
   }
 }

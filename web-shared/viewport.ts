@@ -1,3 +1,14 @@
+export function onWindow<K extends keyof WindowEventMap>(
+  name: K, handle: (event: WindowEventMap[K]) => void, options?: AddEventListenerOptions,
+) {
+  window.addEventListener(name, handle, options)
+  return () => window.removeEventListener(name, handle, options)
+}
+
+export function disposeTogether(...cleanups: (() => void)[]) {
+  return () => cleanups.forEach(stop => stop())
+}
+
 // Keep a small positive lead for incremental scrolling. A full extra row
 // on both edges can mean two more rows of charts on a jump.
 type Listener = (visible: boolean, height: number) => void
@@ -6,8 +17,11 @@ export function slotObserver(
   batch: (apply: () => void) => void = apply => apply(),
   bottom = top,
   targets = new Map<Element, Listener>(),
+  start?: () => () => void,
+  forget?: (row: Element) => void,
 ) {
   let observer: IntersectionObserver | undefined
+  let detach: (() => void) | undefined
 
   return (element: Element, visit: Listener) => {
     observer ??= new IntersectionObserver(entries => batch(() => {
@@ -15,14 +29,18 @@ export function slotObserver(
         targets.get(target)?.(isIntersecting, boundingClientRect.height)
       }
     }), { rootMargin: `${top}px 0px ${bottom}px` })
+    if (!targets.size) detach = start?.()
     targets.set(element, visit)
     observer.observe(element)
     return () => {
       targets.delete(element)
+      forget?.(element)
       observer?.unobserve(element)
       if (!targets.size) {
         observer?.disconnect()
         observer = undefined
+        detach?.()
+        detach = undefined
       }
     }
   }
@@ -40,14 +58,11 @@ export function watchFullDocument(render: (full: boolean) => void) {
   }
   const before = () => { printing = true; render(true) }
   const after = () => { printing = false; render(finding) }
-  window.addEventListener("keydown", key)
-  window.addEventListener("beforeprint", before)
-  window.addEventListener("afterprint", after)
-  return () => {
-    window.removeEventListener("keydown", key)
-    window.removeEventListener("beforeprint", before)
-    window.removeEventListener("afterprint", after)
-  }
+  return disposeTogether(
+    onWindow("keydown", key),
+    onWindow("beforeprint", before),
+    onWindow("afterprint", after),
+  )
 }
 
 // Install one clock or transport for the current foreground interval.

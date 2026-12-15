@@ -1,6 +1,6 @@
 import { useResource } from "@/lib/useCollection"
 import { flushSync } from "react-dom"
-import { watchFullDocument } from "../../../../web-shared/viewport"
+import { onWindow, watchFullDocument } from "../../../../web-shared/viewport"
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
@@ -12,7 +12,7 @@ import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { Flow, Button, Card, DataGrid, TableHead } from "@/components/ui"
 import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
-import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, orderSaved, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
 import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetRows, fleetWindow, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
@@ -166,9 +166,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   useEffect(() => {
     if (!frozenCols) return
     const w0 = innerWidth
-    const onResize = () => innerWidth !== w0 && setColSnap(null)
-    addEventListener("resize", onResize)
-    return () => removeEventListener("resize", onResize)
+    return onWindow("resize", () => { if (innerWidth !== w0) setColSnap(null) })
   }, [frozenCols])
 
   const colW = (i: number) => (frozenCols?.ratios[i] ? { width: `${frozenCols.ratios[i] * 100}%` } : undefined)
@@ -185,8 +183,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       if (!isAdmin && "mute_until" in change) {
         await batchNodes({ ids: [id], action: "set_mute", ...change }).catch(put)
       } else await put()
-      toast.success(notice)
-      refresh()
+      savedNotice(notice, refresh)
     } catch (e) { showFailure(e) }
   }
 
@@ -205,7 +202,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         const next = moveIdToRank(ids, id, rank)
         if (!next) return
         const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
-        void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && toast.success(`默认排序已更新（第 ${Math.max(1, Math.min(ids.length, Math.round(rank)))} 位）`, { id: "order-saved", duration: 2000 }))
+        void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && orderSaved(Math.max(1, Math.min(ids.length, Math.round(rank)))))
       },
       triggerAction: (kind, id) => {
         const node = ctxRef.current.nodes.find(n => n.id === id)

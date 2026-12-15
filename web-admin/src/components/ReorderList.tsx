@@ -1,8 +1,7 @@
-import { showFailure } from "@/lib/useDialogSave"
+import { orderSaved, showFailure } from "@/lib/useDialogSave"
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
-import { toast } from "sonner"
 import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/controlClient"
 
 function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
@@ -75,7 +74,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     let cursor = 0
     const changed = nextIds.some(id => original.has(id) && id !== before[cursor++])
     if (!changed && cursor === before.length) return
-    void persistOrder(nextIds).then((ok) => ok && toast.success("默认排序已更新", { id: "order-saved", duration: 2000 }))
+    void persistOrder(nextIds).then((ok) => ok && orderSaved())
   }
 
   function arrange(nextIds: number[], tbody: HTMLTableSectionElement | null) {

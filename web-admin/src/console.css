@@ -4,6 +4,8 @@
 @source "../../web-shared";
 @import "tw-animate-css";
 
+@import "../../web-shared/foundation.css";
+
 @custom-variant dark (&:is(.dark *));
 
 :root {
@@ -37,29 +39,14 @@
 @theme inline {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
-  --radius-sm: calc(var(--radius) - 4px); --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius); --radius-xl: calc(var(--radius) + 4px);
-  --color-background: var(--background); --color-foreground: var(--foreground);
-  --color-card: var(--card); --color-card-foreground: var(--card-foreground);
-  --color-popover: var(--popover); --color-popover-foreground: var(--popover-foreground);
-  --color-primary: var(--primary); --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary); --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted); --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent); --color-accent-foreground: var(--accent-foreground);
+  --color-popover-foreground: var(--popover-foreground);
   --color-destructive: var(--destructive);
-  --color-border: var(--border); --color-input: var(--input); --color-ring: var(--ring);
-  --color-near: var(--near); --color-over: var(--over);
+  --color-input: var(--input);
+  --color-near: var(--near);
+  --color-over: var(--over);
 }
 
 @layer base {
-  * {
-    @apply border-border outline-ring/50;
-  }
-  html {
-    font-family: var(--font-sans);
-    scrollbar-gutter: stable;
-    -webkit-font-smoothing: antialiased;
-  }
   html body[data-scroll-locked] { margin-right: 0 !important; overflow: visible !important; }
   body {
     @apply bg-background text-foreground;
@@ -84,10 +71,6 @@
 
 [data-slot="switch"][data-state="unchecked"] {
   background-color: var(--switch-off);
-}
-
-.tnum {
-  font-variant-numeric: tabular-nums;
 }
 
 @keyframes renewed {

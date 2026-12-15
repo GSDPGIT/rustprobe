@@ -1,7 +1,6 @@
-import { showFailure } from "@/lib/useDialogSave"
+import { savedNotice, showFailure } from "@/lib/useDialogSave"
 import { type ReactNode, useEffect, useState } from "react"
 import { Copy } from "lucide-react"
-import { toast } from "sonner"
 import { ConfirmDialog, copy, Field, OptionRow, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import {
@@ -11,7 +10,8 @@ import {
   Input,
   Modal,
   Stack,
-  } from "@/components/ui"
+    SettingsSection,
+} from "@/components/ui"
 import { api, compileIfaces, currentIface, type IfaceChoice, ifaceChoice, type Node } from "@/lib/controlClient"
 import { type CommandPlatform, installCommand, registerCommand } from "@/lib/agentCommands"
 import { type Registration, useSettings } from "@/lib/siteOptions"
@@ -55,7 +55,7 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
   const { interval, iface, pubkey } = opts
   const ifNote = iface.on ? (batch ? "每台机器都按这里的设置统计" : "覆盖这台机器原有的设置") : (batch ? "关闭时各台机器沿用原有设置，新机器按默认规则" : "关闭时沿用机器上原有的设置，转发流量的机器才需要指定")
   return (
-    <section className="space-y-3">
+    <SettingsSection>
       <h3 className="text-sm font-medium">安装选项</h3>
       {extra}
       <OptionRow title="上报间隔" hint={batch ? "1–3600 秒，默认 1 秒。这一批机器都按这个间隔上报，机器多时可以调大" : <>1–3600 秒，默认 1 秒。不改动时沿用机器上原有的间隔{interval.current && <span className="tnum mt-0.5 block">当前：{interval.current} 秒</span>}</>}>
@@ -85,7 +85,7 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
             {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
           </Stack>
         )} checked={pubkey.on} onChange={pubkey.setOn} />
-    </section>
+    </SettingsSection>
   )
 }
 
@@ -132,7 +132,7 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
         />
       } />
       {reg.left > 0 ? (
-        <section className="space-y-2.5 border-t pt-5">
+        <SettingsSection space={2.5} divided>
           <CommandPanel title="安装命令" platform={plat} onPlatformChange={setPlat} platformOptions={OS_MODES} hint={OS_NOTES[plat]} command={cmd} placeholder={placeholder} commandClass="max-h-40 min-h-24" />
           <p className="text-xs leading-relaxed text-muted-foreground">
             如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
@@ -141,7 +141,7 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
           <OptionRow title={<span className="tnum">窗口 {remainText} 后自动关闭</span>} hint="到点自动失效，装完了也可以现在就关">
             <Button variant="outline" size="sm" onClick={reg.close}>立即关闭</Button>
           </OptionRow>
-        </section>
+        </SettingsSection>
       ) : <Button onClick={reg.open}>开启一小时窗口</Button>}
     </DeploymentDialog>
   )
@@ -168,7 +168,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
     setBusy(true)
     try {
       const r = await api<{ token: string }>(`/nodes/${node.id}/token`, { method: "POST" })
-      setTok(r.token); setErr(""); setAskRot(false); toast.success("凭证已换发，需用新命令重装"); onRotated()
+      setTok(r.token); setErr(""); setAskRot(false); savedNotice("凭证已换发，需用新命令重装"); onRotated()
     } catch (e) {
       showFailure(e)
       api<{ token: string }>(`/nodes/${node.id}/token`).then((r) => setTok(r.token)).catch(() => {})

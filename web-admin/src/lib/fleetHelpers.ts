@@ -22,15 +22,7 @@ const DOTTED_NUM = /^\d+(\.\d+)*$/
 
 const clamp = (value: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, value))
 
-export function groupCounts(nodes: Pick<Node, "group">[]) {
-  const counts = new Map<string, number>()
-  for (const { group } of nodes) {
-    if (group) counts.set(group, (counts.get(group) ?? 0) + 1)
-  }
-  return counts
-}
-
-export const groupsOf = (nodes: Pick<Node, "group">[]) => [...groupCounts(nodes).keys()]
+export { groupCounts, groupsOf } from "../../../web-shared/groups.ts"
 
 const compareName = new Intl.Collator("zh-CN", { numeric: true }).compare
 

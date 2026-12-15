@@ -1,7 +1,6 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { LiteralField, CatalogField, ConfirmDialog, Field, OptionRow, TEXTAREA, DialogFormShell, TextField } from "@/components/FieldKit"
 import {
   FlexItem,
@@ -15,7 +14,7 @@ import {
   Switch,
 } from "@/components/ui"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
-import { useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
+import { savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
   label: string; badgeCls: string; targetLbl: string; targetPh: string; targetHint: string
@@ -136,13 +135,13 @@ export function MultiChannelMatrix() {
   })
   const sendProbe = (ch: NotifyChannel) => runTest(ch.id, async () => {
     await api(`/notify-channels/${ch.id}/test`, { method: "POST", body: "{}" })
-    toast.success(`测试通知已发往「${ch.name}」`)
+    savedNotice(`测试通知已发往「${ch.name}」`)
   })
   function confirmDelete() {
     if (!toDelete) return
     return mutateChannel(toDelete.id, async () => {
       await api(`/notify-channels/${toDelete.id}`, { method: "DELETE" })
-      toast.success(`已删除通道「${toDelete.name}」`)
+      savedNotice(`已删除通道「${toDelete.name}」`)
       setToDelete(null)
       refresh()
     })

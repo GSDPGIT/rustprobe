@@ -1,7 +1,8 @@
-import { Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
+import { useEscape, useSeries } from "@/lib/lifetime"
+import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
-import { useEffect, useState } from "preact/hooks"
-import { fetchNodeHistory, peekNodeHistory, type HistoryResponse, type Node } from "@/lib/fleetClient"
+import { useState } from "preact/hooks"
+import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import type { HoverPanoramaConfig, TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
 import { carrierName, CountryFlag, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, RemarkPills, routePillClass, StatusBadge, unlockShortLabel } from "@/components/NodeSignals"
@@ -90,29 +91,11 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
   const historySeries: "all" | "metrics" | "ping" = hoverConfig.hover_show_latency && hoverConfig.hover_show_resources ? "all" : hoverConfig.hover_show_latency ? "ping" : "metrics"
   const [hours, setHours] = useState(24)
   const key = `${node.id}:${hours}:${historySeries}`
-  const cachedData = needsHistory ? peekNodeHistory(node.id, hours, historySeries, 480) : null
-  const [state, setState] = useState<{ key: string; data: HistoryResponse | null; err: string }>(() => ({ key: cachedData ? key : "", data: cachedData, err: "" }))
-
-  useEffect(() => {
-    if (!needsHistory) return
-    const warm = peekNodeHistory(node.id, hours, historySeries, 480)
-    if (warm) { setState({ key, data: warm, err: "" }); return }
-    let active = true
-    fetchNodeHistory(node.id, hours, historySeries, 480)
-      .then((res) => { if (active) setState({ key, data: res, err: "" }) })
-      .catch((e: Error) => { if (active) setState({ key, data: null, err: e.message }) })
-    return () => { active = false }
-  }, [node.id, hours, historySeries, key, needsHistory])
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose() }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [onClose])
-
-  const resolvedData = state.key === key ? state.data : cachedData
-  const resolvedErr = state.key === key ? state.err : ""
-  const loading = needsHistory && resolvedData === null && !resolvedErr && state.key !== key
+  const { data: resolvedData, err: resolvedErr, loading } = useSeries(
+    key, () => fetchNodeHistory(node.id, hours, historySeries, 480), needsHistory,
+    () => peekNodeHistory(node.id, hours, historySeries, 480),
+  )
+  useEscape(onClose)
   const m = liveMetrics(node), base = baseOf(node), routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
   const alerts = hoverConfig.hover_show_alerts ? collectAlerts(node) : []
   const mUsed = monthUsage(node), resetDays = trafficResetCountdown(node.traffic_reset_day)
@@ -156,7 +139,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
 
         <Stack space={3} className="overflow-y-auto p-3.5">
           {(hoverConfig.hover_show_routes || hoverConfig.hover_show_unlocks) && (
-            <div className={cn("grid gap-2.5", hoverConfig.hover_show_routes && hoverConfig.hover_show_unlocks && "md:grid-cols-2")}>
+            <Tracks gap={2.5} className={cn(hoverConfig.hover_show_routes && hoverConfig.hover_show_unlocks && "md:grid-cols-2")}>
               {hoverConfig.hover_show_routes && (
                 <Block title="三网回程路由" badge={routes.length ? `${routes.length} 条线路` : null}>
                   {routes.length ? (
@@ -187,23 +170,23 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                         const tip = isOk ? (cross ? "跨区 / DNS 解锁" : isNative ? "原生全量解锁" : "全量解锁") : isOrg ? "仅自制剧解锁" : "未解锁"
                         const cls = isOk ? (cross ? "bg-brand/12 text-brand ring-brand/28" : "bg-online/12 text-online ring-online/28") : isOrg ? "bg-warn/12 text-warn ring-warn/28" : "bg-muted/70 text-muted-foreground line-through opacity-75 ring-border"
                         return (
-                          <span key={`${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${tip}`} className={cn("inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", cls)}>
+                          <Inline key={`${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${tip}`} className={cn("rounded-md px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", cls)}>
                             <span>{unlockShortLabel(u)}</span>{isOrg && <span className="text-[9px] opacity-85">自制</span>}
-                          </span>
+                          </Inline>
                         )
                       })}
                     </Flow>
                   ) : <p className="text-[11px] text-muted-foreground">暂无流媒体 / AI 解锁数据</p>}
                 </Block>
               )}
-            </div>
+            </Tracks>
           )}
 
           {needsHistory && (loading ? (
-            <div className="grid gap-3 md:grid-cols-2">
+            <Tracks gap={3} className="md:grid-cols-2">
               {hoverConfig.hover_show_resources && [0, 1, 2, 3].map((i) => <div key={i} className="h-36 animate-pulse rounded-lg border border-border/60 bg-muted/40" />)}
               {hoverConfig.hover_show_latency && <div className="h-52 animate-pulse rounded-lg border border-border/60 bg-muted/40 md:col-span-2" />}
-            </div>
+            </Tracks>
           ) : resolvedErr ? (
             <div className="rounded-lg border border-danger/25 bg-danger/5 py-6 text-center text-xs text-danger">读取历史监控数据失败：{resolvedErr}</div>
           ) : resolvedData ? (
@@ -265,10 +248,10 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
                 <Columns gap={1.5}>
                   {m.containers.slice(0, 8).map((c, idx) => (
                     <Flow split key={`${c.name}-${idx}`} className="tnum rounded-md border border-border/60 bg-background/50 px-2.5 py-1 text-[11px]">
-                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <Inline shrinkable gap={1.5}>
                         <span className={cn("size-1.5 shrink-0 rounded-full", c.state === "running" ? "bg-online" : "bg-danger")} />
                         <span className="truncate font-medium text-foreground">{c.name}</span>
-                      </span>
+                      </Inline>
                       <span className="shrink-0 text-[10px] text-muted-foreground">{(c.cpu ?? 0).toFixed(1)}% · {bytes(c.mem ?? 0)}</span>
                     </Flow>
                   ))}
@@ -283,9 +266,9 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
               {alerts.length ? (
                 <Stack space={1.5}>
                   {alerts.map((a, idx) => (
-                    <div key={idx} className={cn("flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px]", a.tone === "danger" ? "border-danger/30 bg-danger/8 text-danger" : "border-warn/30 bg-warn/8 text-warn")}>
+                    <Flow key={idx} split className={cn("rounded-md border px-2.5 py-1.5 text-[11px]", a.tone === "danger" ? "border-danger/30 bg-danger/8 text-danger" : "border-warn/30 bg-warn/8 text-warn")}>
                       <span className="font-semibold">{a.title}</span><span className="truncate text-[10px] opacity-90">{a.detail}</span>
-                    </div>
+                    </Flow>
                   ))}
                 </Stack>
               ) : <Flow inline gap={1.5} className="rounded-md bg-online/10 px-2.5 py-1 text-[11px] font-medium text-online"><span className="size-1.5 rounded-full bg-online" />全部健康指标正常 · 无活跃告警</Flow>}

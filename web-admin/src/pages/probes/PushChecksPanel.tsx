@@ -11,6 +11,7 @@ import {
   SelectItem,
   Stack,
   Tiles,
+  SettingsList, Tracks,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
 import { useConfirmDelete, useDraft, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
@@ -178,7 +179,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
       badge={<Flow gap={1.5}>{downTotal > 0 && <StatusPill tone="crit" className="tnum text-xs">{downTotal} 项失联</StatusPill>}<Badge variant={rows.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{rows.length} 个看门狗</Badge></Flow>}>
       <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.04] p-3.5 text-xs leading-relaxed">
         <Flow gap={1.5} className="mb-2 font-semibold text-foreground"><Sparkles className="size-3.5 text-sky-600 dark:text-sky-400" /><span>配置指南：如何自助添加「顶部关键链路监控」与「节点卡片专属监控」</span></Flow>
-        <div className="grid gap-2.5 md:grid-cols-2">
+        <Tracks gap={2.5} className="md:grid-cols-2">
           <Stack space={1} className="rounded-lg border bg-background/70 p-2.5">
             <div className="font-medium text-foreground">① 添加首页顶部「关键链路监控」</div>
             <p className="text-muted-foreground">点击右上角「新建心跳看门狗」→ 开启<strong>公开展示到首页</strong> → 展示位置选<strong>常驻顶部关键链路栏</strong>（不绑节点）。复制生成的 Webhook 地址，在软路由/本机用 Cron 每分钟执行：</p>
@@ -190,7 +191,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
             <p className="text-muted-foreground">新建看门狗 → 开启<strong>公开展示到首页</strong> → 展示位置选<strong>仅显示在关联节点卡片</strong> → 在「关联节点」选择目标 VPS（如 <code>PO0-HK</code>）。</p>
             <p className="text-muted-foreground"><strong>免脚本节点互测玩法（如中转机 → 落地机）</strong>：建好卡片监控后记住左侧编号（如 <code>#12</code>），回到上方「新建探测任务」选择 ICMP/TCP、目标填落地机 IP、勾选来源中转机、在「链路路径」填 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">push:12</code>，主控端会自动把实测延迟同步到目标卡片且不污染三网矩阵。</p>
           </Stack>
-        </div>
+        </Tracks>
       </div>
 
       <Flow wrap split>
@@ -209,7 +210,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
       )}
 
       {rows.length > 0 ? (
-        <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
+        <SettingsList>
           {rows.map((raw) => {
             const cached = issuedCache[raw.id], item: PushCheck = { ...cached, ...raw, token: raw.token || cached?.token, push_url: raw.push_url || cached?.push_url }
             const ok = item.last_status === "ok" || item.last_status === "up", down = item.last_status === "down" || item.last_status === "fail"
@@ -249,7 +250,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
               </Stack>
             )
           })}
-        </div>
+        </SettingsList>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建被动心跳看门狗。点击「新建心跳看门狗」可获取一行式 curl 打卡命令与家庭→中转→落地 E2E 探测脚本。</div>}
 
       {isAdmin && draft && <PushCheckFormDialog initial={draft} nodes={nodes} onClose={() => setDraft(null)} onSaved={(created) => { if (created) { setFreshIssued(created); if (typeof created.id === "number") setIssuedCache((p) => ({ ...p, [created.id]: created })) } refresh() }} />}

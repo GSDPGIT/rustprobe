@@ -1,4 +1,4 @@
-import { whileVisible } from "../../web-shared/viewport"
+import { onWindow, whileVisible } from "../../web-shared/viewport"
 import { Action, Flow, Columns, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType, CSSProperties } from "preact"
@@ -45,7 +45,7 @@ export function readStatusSlug(pathname = location.pathname, doc: Pick<Document,
 function useDetailRoute() {
   const parse = () => { const m = location.pathname.match(/^\/node\/(\d+)/); return m ? Number(m[1]) : null }
   const [id, setId] = useState<number | null>(parse)
-  useEffect(() => { const onPop = () => setId(parse()); addEventListener("popstate", onPop); return () => removeEventListener("popstate", onPop) }, [])
+  useEffect(() => onWindow("popstate", () => setId(parse())), [])
   const nav = useCallback((next: number | null) => {
     const url = next === null ? "/" : `/node/${next}`
     if (location.pathname !== url) history.pushState({}, "", url)
@@ -94,7 +94,7 @@ export function App() {
   const [meErr, setMeErr] = useState("")
   const [cfg, setCfg] = useState<ThemeConfig | null>(null)
 
-  useEffect(() => { const onPop = () => setSlug(readStatusSlug()); addEventListener("popstate", onPop); return () => removeEventListener("popstate", onPop) }, [])
+  useEffect(() => onWindow("popstate", () => setSlug(readStatusSlug())), [])
   useEffect(() => { if (slug) void fetchStatus().then((C) => setStatusView(() => C)) }, [slug])
 
   const defaultLayout: LayoutId = cfg?.layout ?? "s317"
@@ -204,7 +204,7 @@ export function App() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
       e.preventDefault(); searchEl.current?.focus()
     }
-    addEventListener("keydown", onKey); return () => removeEventListener("keydown", onKey)
+    return onWindow("keydown", onKey)
   }, [nodeId, shareNode, slug])
 
   const fetchMe = useCallback(() => api<MeResponse>("/me").then((r) => { setMe(r); setMeErr("") }).catch((e: Error) => setMeErr(e.message)), [])

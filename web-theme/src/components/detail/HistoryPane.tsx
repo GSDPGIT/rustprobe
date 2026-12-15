@@ -1,7 +1,8 @@
+import { useSeries } from "@/lib/lifetime"
 import { Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useEffect, useMemo, useState } from "preact/hooks"
-import { fetchNodeHistory, fetchPushCheckHistory, type HistoryResponse, type PublicPushCheck, type PushCheckSample } from "@/lib/fleetClient"
+import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
 import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconActivity, IconChevronDown, IconChevronRight, IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -21,17 +22,8 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
   const [selectedId, setSelectedId] = useState<number>(() => checks[0]?.id ?? 0)
   const target = useMemo(() => checks.find((m) => m.id === selectedId) ?? checks[0] ?? null, [checks, selectedId])
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
-  const [reply, setReply] = useState<{ key: string; rows: PushCheckSample[] | null }>({ key: "", rows: null })
-
-  useEffect(() => {
-    if (!target) return
-    let live = true
-    fetchPushCheckHistory(target.id, hours).then((rows) => { if (live) setReply({ key, rows }) }).catch(() => { if (live) setReply({ key, rows: null }) })
-    return () => { live = false }
-  }, [key, target?.id, hours])
-
-  const loading = reply.key !== key
-  const samples = target ? (reply.key === key && reply.rows !== null ? reply.rows : Array.isArray(target.samples) ? target.samples : []) : []
+  const { data: rows, loading } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
+  const samples = target ? rows ?? (Array.isArray(target.samples) ? target.samples : []) : []
   const summary = useMemo(() => {
     const okMs: number[] = []
     let fails = 0
@@ -102,19 +94,10 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
 
   const seriesKind = tab === "system" ? "metrics" : tab === "ping" ? "ping" : "all"
   const reqKey = `${nodeId}/${hours}/${seriesKind}/${reloadTick}`
-  const [resp, setResp] = useState<{ key: string; data: HistoryResponse | null; err: string }>({ key: "", data: null, err: "" })
-
-  useEffect(() => {
-    if (tab === "e2e") return
-    let mounted = true
+  const { data, err, loading } = useSeries(reqKey, () => {
     const budget = Math.min(1440, Math.max(360, Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))))
-    fetchNodeHistory(nodeId, hours, seriesKind, budget, reloadTick > 0)
-      .then((data) => { if (mounted) setResp({ key: reqKey, data, err: "" }) })
-      .catch((e: Error) => { if (mounted) setResp({ key: reqKey, data: null, err: e.message }) })
-    return () => { mounted = false }
-  }, [reqKey, nodeId, hours, seriesKind, tab])
-
-  const loading = tab !== "e2e" && resp.key !== reqKey, data = resp.key === reqKey ? resp.data : null, err = resp.key === reqKey ? resp.err : ""
+    return fetchNodeHistory(nodeId, hours, seriesKind, budget, reloadTick > 0)
+  }, tab !== "e2e")
   const tabItems: { key: DetailTab; label: string }[] = [
     { key: "all", label: "全景视图" }, { key: "system", label: "系统遥测 (4图联动)" }, { key: "ping", label: "三网延迟与丢包" },
     ...(nodePushChecks.length ? [{ key: "e2e" as const, label: "端到端响应 (E2E)" }] : []),

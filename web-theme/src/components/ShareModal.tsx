@@ -1,3 +1,4 @@
+import { useEscape } from "@/lib/lifetime"
 import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
 import { Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
@@ -157,10 +158,7 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => { setPosterNode(node) }, [node?.id])
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose() }
-    addEventListener("keydown", onKey); return () => removeEventListener("keydown", onKey)
-  }, [onClose])
+  useEscape(onClose)
 
   useEffect(() => {
     if (!node) return

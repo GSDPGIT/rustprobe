@@ -1,11 +1,10 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { LiteralField, AdvancedFold, ConfirmDialog, DialogFormShell, TextField } from "@/components/FieldKit"
-import { Flow, Badge, Button, Columns, Stack } from "@/components/ui"
+import { SettingsList, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
-import { useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
+import { savedNotice, useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
@@ -74,8 +73,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
 
   const probe = (item: DomainWatch) => runProbe(item.id, async () => {
     await checkDomainWatch(item.id)
-    toast.success(`已完成「${item.domain}」即时巡检`)
-    refresh()
+    savedNotice(`已完成「${item.domain}」即时巡检`, refresh)
   })
   const [toDelete, setToDelete, deleteBusy, confirmDelete] = useConfirmDelete<DomainWatch>(
     deleteDomainWatch,
@@ -92,7 +90,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
         {isAdmin && <Button size="sm" onClick={() => setDraft({})}><Plus className="size-4" /> 添加域名监控</Button>}
       </Flow>
       {rows.length > 0 ? (
-        <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
+        <SettingsList>
           {rows.map((item) => {
             const hasDom = typeof item.domain_days === "number", hasCert = typeof item.cert_days === "number"
             return (
@@ -127,7 +125,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
               </Flow>
             )
           })}
-        </div>
+        </SettingsList>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未配置域名监控。点击「添加域名监控」即可开启 RDAP 注册期、SSL 证书链与权威 DNS 巡检。</div>}
       {isAdmin && draft && <DomainWatchFormDialog initial={draft} onClose={() => setDraft(null)} onSaved={refresh} />}
       {isAdmin && toDelete && <ConfirmDialog title={`删除域名监控「${toDelete.name}」？`} description={`将停止对 ${toDelete.domain} 的 RDAP、DNS 与证书链巡检。`} confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}

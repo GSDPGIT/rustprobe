@@ -1,5 +1,6 @@
+import { useRefresh } from "@/lib/lifetime"
 import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Action, FlexItem, Flow, MatrixTable, Stack, Tiles } from "@/components/Layout"
+import { Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ComponentType } from "preact"
 import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
@@ -170,15 +171,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
     })
   }, [slug])
 
-  useEffect(() => {
-    setLogoFailed(false)
-    fetchStatus()
-    const timer = setInterval(() => fetchStatus(true), 15_000)
-    return () => {
-      inFlight.current = null
-      clearInterval(timer)
-    }
-  }, [fetchStatus])
+  useRefresh(15_000, quiet => {
+    if (!quiet) setLogoFailed(false)
+    fetchStatus(quiet)
+  }, () => { inFlight.current = null }, [fetchStatus])
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
 
   const nodes = useMemo(() => data?.nodes ?? [], [data])
@@ -428,10 +424,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                               <span>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核`}</span>
                               {node.mem_total > 0 && <span>内存 {bytes(node.mem_total)}</span>}
                               {m && (
-                                <span className="inline-flex items-center gap-2 text-foreground/85">
+                                <Inline gap={2} className="text-foreground/85">
                                   <span className="inline-flex items-center gap-0.5"><IconArrowDown className="size-3 text-online" />{compactRate(m.net_rx)}</span>
                                   <span className="inline-flex items-center gap-0.5"><IconArrowUp className="size-3 text-brand" />{compactRate(m.net_tx)}</span>
-                                </span>
+                                </Inline>
                               )}
                             </Flow>
                           )}
@@ -486,10 +482,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                             return (
                               <td key={task.id} className="p-1.5 text-center">
                                 {c ? (
-                                  <span className={cn("tnum inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 font-medium ring-1 ring-inset", matrixCellTone(c))}>
+                                  <Inline numeric className={cn("justify-center rounded-md px-2 py-1 font-medium ring-1 ring-inset", matrixCellTone(c))}>
                                     <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
                                     {ok && c.jitter != null && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
-                                  </span>
+                                  </Inline>
                                 ) : <span className="text-muted-foreground/45">—</span>}
                               </td>
                             )

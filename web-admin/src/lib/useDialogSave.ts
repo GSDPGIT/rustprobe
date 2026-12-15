@@ -8,6 +8,17 @@ export function showFailure(reason: unknown, fallback = "操作失败") {
   return toast.error(typeof text === "string" && text ? text : fallback)
 }
 
+// Keep notification before refresh, even if refresh unmounts the editor.
+export function savedNotice(message: string, refresh?: () => void) {
+  toast.success(message)
+  refresh?.()
+}
+
+export function orderSaved(rank?: number) {
+  const position = rank === undefined ? "" : `（第 ${rank} 位）`
+  toast.success("默认排序已更新" + position, { id: "order-saved", duration: 2000 })
+}
+
 type Action = () => Promise<void>
 type SaveOptions = {
   onError?: () => void
@@ -96,8 +107,7 @@ function useCommit(close: () => void) {
     writing.current = true
     return save(async () => {
       const result = await write()
-      toast.success(typeof notice === "string" ? notice : notice(result))
-      close()
+      savedNotice(typeof notice === "string" ? notice : notice(result), close)
       saved?.(result)
     }, { onError, onSettled: () => { writing.current = false } })
   }

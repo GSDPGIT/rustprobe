@@ -1,4 +1,5 @@
 import type { ComponentProps, ReactNode } from "react"
+import { Card } from "./PanelCard"
 import { cn } from "@/lib/mergeClasses"
 
 const CELL_CHECKBOX_CLS = "[&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]"
@@ -50,4 +51,37 @@ export function cellProps(className?: string, checkbox = false) {
 
 export function TableCell({ className, ...rest }: ComponentProps<"td">) {
   return <td {...cellProps(className, true)} {...rest} />
+}
+
+// One descriptor determines header order, cell styling and the empty span.
+// Cell classes are resolved once, not for every node on every refresh.
+type Column = [label: string, header?: string, cell?: string]
+
+export function tableView<K extends string>(columns: Record<K, Column>, action: Column) {
+  const compile = (key: string, [label, width, style]: Column) => {
+    const attributes = cellProps(style, true)
+    return {
+      header: <TableHead key={key} className={width}>{label}</TableHead>,
+      cell: (value: ReactNode) => <td key={key} {...attributes}>{value}</td>,
+    }
+  }
+  const fields = (Object.keys(columns) as K[]).map(key => ({ key, ...compile(key, columns[key]) }))
+  const controls = compile("actions", action)
+  const headers = fields.map(field => field.header)
+  const all = [...headers, controls.header]
+  const Table = ({ actions, empty, children }: { actions: boolean; empty: ReactNode; children: ReactNode }) => (
+    <Card variant="table">
+      <DataGrid columns={actions ? all : headers}>
+        {children}
+        {empty && <TableRow><TableCell colSpan={actions ? all.length : headers.length} className="py-10 text-center text-sm text-muted-foreground">{empty}</TableCell></TableRow>}
+      </DataGrid>
+    </Card>
+  )
+  const row = (id: number, values: Record<K, ReactNode>, actions: ReactNode, attrs?: ComponentProps<"tr">) => (
+    <TableRow key={id} {...attrs}>
+      {fields.map(field => field.cell(values[field.key]))}
+      {actions && controls.cell(actions)}
+    </TableRow>
+  )
+  return { Table, row }
 }

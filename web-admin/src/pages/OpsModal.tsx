@@ -17,6 +17,7 @@ import {
   TableCell,
   TableHead,
   TableRow,
+  SettingsList, Tracks,
 } from "@/components/ui"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
 import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnvelope } from "@/lib/ed25519"
@@ -159,7 +160,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                 </Flow>
               </Stack>
             )}
-            <div className="grid gap-3 sm:grid-cols-[11rem_1fr]">
+            <Tracks gap={3} className="sm:grid-cols-[11rem_1fr]">
               <ChoiceField label="服务类型"
                 triggerClass="w-full bg-background"
                 value={svcKind}
@@ -175,7 +176,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                 placeholder={svcKind === "docker" ? "nginx-proxy" : svcKind === "systemd" ? "nginx" : "Spooler"}
                 className="bg-background font-mono text-xs"
               />
-            </div>
+            </Tracks>
             <div>
               <Button size="sm" disabled={!canRun || !svcName.trim()} onClick={() => {
                 const clean = svcName.trim()
@@ -272,7 +273,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
       description={<>已选中 {nodes.length} 台节点，每次并发 2 台滚动升级。每台 Agent 会独立校验管理员签名与内置 Release 公钥后原子替换重启。</>}
     >
       <Stack space={3} className="min-h-0 flex-1 overflow-y-auto pr-1 text-xs">
-        <div className="divide-y rounded-lg border">
+        <SettingsList variant="bordered">
           {nodes.map((node) => {
             const id = identities[node.id], st = rowStates[node.id]
             return (
@@ -290,7 +291,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
               </Flow>
             )
           })}
-        </div>
+        </SettingsList>
         <Field label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。">
           <textarea rows={5} className={TEXTAREA} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onChange={(e) => setBatchText(e.target.value)} />
         </Field>

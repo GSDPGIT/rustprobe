@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/FieldKit"
-import { FlexItem, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
+import { SettingsSection, FlexItem, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar } from "./fleetUi"
@@ -30,10 +30,10 @@ export function UptimeStrip({ sla, bars }: { sla?: number | null; bars?: number[
 type GridProps = React.ComponentProps<typeof SectionHeader> & React.PropsWithChildren<{ gap?: 2 | 2.5 }>
 
 const MetricGrid = ({ gap = 2, children, ...header }: GridProps) => (
-  <section className="space-y-2.5">
+  <SettingsSection space={2.5}>
     <SectionHeader {...header} />
     <Columns gap={gap}>{children}</Columns>
-  </section>
+  </SettingsSection>
 )
 
 export function ServicesSection({ services }: { services?: ServiceStatus[] }) {
@@ -58,14 +58,14 @@ export function SecurityPostureSection({ netDiag, rblHits, sshFailed, sshStatus 
   const showDiag = Boolean(netDiag && netDiag !== "ok"), showRbl = Boolean(rblHits?.length), showSsh = Boolean(sshStatus) || (typeof sshFailed === "number" && sshFailed > 0)
   if (!showDiag && !showRbl && !showSsh) return null
   return (
-    <section className="space-y-2">
+    <SettingsSection space={2}>
       <SectionHeader icon={<ShieldAlert className="size-3.5" />} title="网络安全态势与审计" />
       <InfoCard className="flex flex-wrap items-center gap-2">
         {showDiag && <StatusPill tone="warn" className="text-xs">网络诊断：{DIAG_ZH[netDiag!] ?? netDiag}</StatusPill>}
         {showSsh && <Badge variant="outline" className="tnum font-normal">{sshStatus === "unavailable" ? "SSH 日志读取不可用" : `SSH 日志中观察到的失败登录：${(sshFailed ?? 0).toLocaleString()} 次`}</Badge>}
         {showRbl && rblHits!.map((hit) => <StatusPill key={hit} tone="crit" mono className="text-[11px]">RBL: {hit}</StatusPill>)}
       </InfoCard>
-    </section>
+    </SettingsSection>
   )
 }
 
@@ -103,7 +103,7 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
 export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInfo[]; unlocks?: UnlockInfo[] }) {
   if (!routes?.length && !unlocks?.length) return null
   return (
-    <section className="space-y-3">
+    <SettingsSection>
       {routes && routes.length > 0 && (
         <Stack space={2}>
           <SectionHeader icon={<Route className="size-3.5" />} title="三网回程路由指纹" />
@@ -133,7 +133,7 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
           </Flow>
         </Stack>
       )}
-    </section>
+    </SettingsSection>
   )
 }
 
@@ -228,7 +228,7 @@ export function ContainersSection({ containers, running, total }: { containers?:
   const rows = containers ?? [], totalCnt = total ?? rows.length, runningCnt = running ?? rows.filter((c) => c.state === "running").length
   if (!rows.length && !totalCnt) return null
   return (
-    <section className="space-y-2.5">
+    <SettingsSection space={2.5}>
       <SectionHeader icon={<Box className="size-3.5" />} title="Docker / Podman 容器" right={<span className="tnum text-xs text-muted-foreground">运行中 <span className="font-medium text-foreground">{runningCnt}</span> / {totalCnt}</span>} />
       {rows.length > 0 && (
         <div className="max-h-56 divide-y overflow-y-auto rounded-lg border bg-muted/20 px-3 [scrollbar-gutter:stable]">
@@ -246,7 +246,7 @@ export function ContainersSection({ containers, running, total }: { containers?:
           })}
         </div>
       )}
-    </section>
+    </SettingsSection>
   )
 }
 
@@ -254,7 +254,7 @@ export function NodeBadgeSection({ node, site }: { node: Node; site: string }) {
   const [scheme, setScheme] = useState<"dark" | "light">("dark")
   const svgUrl = `${site.replace(/\/$/, "")}/api/badge/node/${node.id}.svg?theme=${scheme}`
   return (
-    <section className="space-y-2.5 rounded-xl border bg-muted/20 p-3.5">
+    <SettingsSection space={2.5} className="rounded-xl border bg-muted/20 p-3.5">
       <Flow wrap split>
         <span className="flex items-center gap-1.5 text-xs font-medium"><Share2 className="size-3.5 text-muted-foreground" /> 单节点公开状态 SVG 徽章</span>
         {node.public && <Segments label="徽章配色" value={scheme} onPick={setScheme} options={[{ key: "dark", label: "暗色" }, { key: "light", label: "亮色" }]} />}
@@ -268,6 +268,6 @@ export function NodeBadgeSection({ node, site }: { node: Node; site: string }) {
           </Flow>
         </Stack>
       ) : <p className="text-xs text-muted-foreground">当前为私有节点（外部访问返回 404）。将节点设为「公开显示」并开放公开页后，可在此一键复制实时 SVG 状态徽章嵌入 README 或监控页。</p>}
-    </section>
+    </SettingsSection>
   )
 }

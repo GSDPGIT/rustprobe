@@ -1,3 +1,4 @@
+import { Flow } from "./layout"
 import type { ComponentProps, ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
@@ -54,7 +55,8 @@ export function Modal({
           className={cn(CONTENT_CLS, className)}
           onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
         >
-          <div data-slot="dialog-header" className={cn("flex flex-col gap-2 text-center sm:text-left", tabs && "gap-3 border-b px-6 pt-6 pb-4")}>
+          <Flow data-slot="dialog-header" column align="stretch" gap={tabs ? 3 : 2}
+            className={cn("text-center sm:text-left", tabs && "border-b px-6 pt-6 pb-4")}>
             <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>
               {title}
             </RadixDialog.Title>
@@ -64,7 +66,7 @@ export function Modal({
               </RadixDialog.Description>
             )}
             {tabs}
-          </div>
+          </Flow>
           {children}
           <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
             <XIcon />

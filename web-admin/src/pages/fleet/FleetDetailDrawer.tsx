@@ -1,14 +1,13 @@
 import { memo, useEffect, useState } from "react"
 import { Activity, Cpu, Lock, MemoryStick, Network, RefreshCw, ShieldAlert, Sparkles, Terminal, Thermometer, XIcon } from "lucide-react"
 import { Dialog as DialogPrimitive } from "radix-ui"
-import { toast } from "sonner"
 import { Segments } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText } from "@/components/ScopePickers"
 import { TrendChart } from "@/components/TrendChart"
-import { Flow, Badge, Button, Columns, Stack } from "@/components/ui"
+import { SettingsSection, Flow, Badge, Button, Columns, Stack } from "@/components/ui"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/controlClient"
-import { useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, useDialogSave } from "@/lib/useDialogSave"
 import { bytes, rate, uptime } from "@/lib/displayUnits"
 import { ContainersSection, DiskList, GpuSection, HomelabSection, NodeBadgeSection, RoutesAndUnlocksSection, SecurityPostureSection, ServicesSection, SmartSection, UptimeStrip } from "./DrawerSections"
 import { levelTextClass, StatusPill, UsageBar } from "./fleetUi"
@@ -52,7 +51,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
 
   const doReprobe = () => probe(async () => {
     const r = await reprobeNode(node.id)
-    toast.success(`重测已触发：${[r.ip_rir_country ? `归属 ${r.ip_rir_country}` : "已刷新归属", r.agent_notified ? "已通知 Agent 立即重测路由与解锁" : "节点离线或未推送"].join(" · ")}`)
+    savedNotice(`重测已触发：${[r.ip_rir_country ? `归属 ${r.ip_rir_country}` : "已刷新归属", r.agent_notified ? "已通知 Agent 立即重测路由与解锁" : "节点离线或未推送"].join(" · ")}`)
     p.onRefresh?.()
   })
 
@@ -187,7 +186,7 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
   const matRow = mat?.nodes.find(r => r.node_id === nodeId)
   const matTasks = (mat?.tasks ?? []).filter(t => matRow?.cells[String(t.id)] !== undefined)
   return (
-    <section className="space-y-3 border-t pt-5">
+    <SettingsSection divided>
       <Flow wrap split>
         <h3 className="text-sm font-medium">历史趋势曲线</h3>
         <Flow>
@@ -231,6 +230,6 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
           </div>
         )}
       </Stack>
-    </section>
+    </SettingsSection>
   )
 })

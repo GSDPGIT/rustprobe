@@ -133,49 +133,36 @@ validate_site() {
 	esac
 }
 
-read_unit_exec() {
-	sed -n '/^ExecStart=/{:a;/\\$/{N;s/\\\n[[:space:]]*/ /;ba;};s/^ExecStart=//p;}' "$UNIT_PATH" 2>/dev/null | tail -n 1
-}
-
+# Interpret the last ExecStart only. Split on whitespace as before, without
+# letting the shell expand service arguments as globs.
 read_unit_flag() {
-	flag_name="$1"
-	set -f
-	# shellcheck disable=SC2046
-	set -- $(read_unit_exec)
-	set +f
-	while [ $# -ge 2 ]; do
-		if [ "$1" = "$flag_name" ]; then
-			printf '%s' "$2"
-			return 0
-		fi
-		shift
-	done
+	sed -n '/^ExecStart=/{:a;/\\$/{N;s/\\\n[[:space:]]*/ /;ba;};s/^ExecStart=//p;}' "$UNIT_PATH" 2>/dev/null |
+		awk -v flag="$1" -v db="$DATA_DIR/rustprobe.db" '
+			{ command = $0 }
+			END {
+				n = split(command, word, " ")
+				if (flag != "extras") {
+					for (i = 1; i < n; ++i)
+						if (word[i] == flag) { printf "%s", word[i+1]; break }
+					exit
+				}
+				for (i = 2; i <= n; ++i) {
+					key = word[i]; value = word[i+1]
+					if (i < n && (key == "--site" ||
+						(key == "--listen" && value ~ /^127[.]0[.]0[.]1:/) ||
+						(key == "--db" && value == db))) {
+						++i
+					} else {
+						printf "%s%s", sep, key
+						sep = " "
+					}
+				}
+			}'
 }
 
 read_prev_port() {
 	listen_val=$(read_unit_flag --listen)
 	case "$listen_val" in *:[0-9]*) printf '%s' "${listen_val##*:}" ;; esac
-}
-
-find_dropped_flags() {
-	set -f
-	# shellcheck disable=SC2046
-	set -- $(read_unit_exec)
-	set +f
-	[ $# -gt 0 ] || return 0
-	shift
-	kept=""
-	while [ $# -gt 0 ]; do
-		if [ $# -ge 2 ] && { [ "$1" = --site ] ||
-			{ [ "$1" = --listen ] && case "$2" in 127.0.0.1:*) true ;; *) false ;; esac; } ||
-			{ [ "$1" = --db ] && [ "$2" = "$DATA_DIR/rustprobe.db" ]; }; }; then
-			shift 2
-		else
-			kept="$kept $1"
-			shift
-		fi
-	done
-	printf '%s' "${kept# }"
 }
 
 copy_or_remove() {
@@ -322,7 +309,7 @@ do_install() {
 	prev_db=$(read_unit_flag --db)
 	[ -z "$prev_db" ] || [ "$prev_db" = "$DATA_DIR/rustprobe.db" ] ||
 		abort "当前单元使用 $prev_db，与 $DATA_DIR/rustprobe.db 不一致，请先迁移数据库"
-	extra=$(find_dropped_flags)
+	extra=$(read_unit_flag extras)
 	[ -z "$extra" ] || log_warn "旧单元中的 $extra 不会保留，如需自定义请使用 systemctl edit $SVC_NAME"
 	for dropin in "$UNIT_PATH.d"/*.conf; do
 		if [ -f "$dropin" ] && grep -q '^ExecStart=' "$dropin"; then

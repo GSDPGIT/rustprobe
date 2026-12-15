@@ -1,4 +1,4 @@
-import { Action, Flow } from "@/components/Layout"
+import { Inline, Action, Flow } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -116,19 +116,19 @@ export function WorkloadBadges({ node, compact = false }: { node: Node; compact?
     <>
       {ooms > 0 && <span title={`内核/容器自启动以来累计触发 ${ooms} 次 OOM Kill`} className="tnum inline-flex shrink-0 items-center gap-0.5 rounded bg-danger/14 px-1.5 py-0.5 text-[10px] font-semibold text-danger ring-1 ring-inset ring-danger/32">OOM ×{ooms}</span>}
       {svcs.length > 0 && (
-        <span title={svcs.map((s) => `${s.ok ? "✓" : "✕"} ${s.name} (${s.target}): ${s.detail}`).join("\n")} className={cn("tnum inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", badSvcs.length ? "bg-danger/14 font-semibold text-danger ring-danger/32" : "bg-online/11 text-online ring-online/25")}>
+        <Inline title={svcs.map((s) => `${s.ok ? "✓" : "✕"} ${s.name} (${s.target}): ${s.detail}`).join("\n")} numeric fixed className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", badSvcs.length ? "bg-danger/14 font-semibold text-danger ring-danger/32" : "bg-online/11 text-online ring-online/25")}>
           <span>{badSvcs.length ? (compact ? `⚠${badSvcs.length}异常` : `${badSvcs.length} 服务异常`) : (compact ? `✓${svcs.length}` : `${svcs.length}/${svcs.length} 守护正常`)}</span>
-        </span>
+        </Inline>
       )}
       {gpus.length > 0 && (
-        <span title={gpus.map((g) => `${g.name}: ${g.util.toFixed(1)}% · ${Math.round(g.temp)}°C`).join("\n")} className="tnum inline-flex shrink-0 items-center gap-1 rounded bg-[oklch(0.62_0.20_300/0.13)] px-1.5 py-0.5 text-[10px] font-medium text-[oklch(0.48_0.19_300)] ring-1 ring-inset ring-[oklch(0.62_0.20_300/0.28)] dark:text-[oklch(0.78_0.16_300)]">
+        <Inline title={gpus.map((g) => `${g.name}: ${g.util.toFixed(1)}% · ${Math.round(g.temp)}°C`).join("\n")} numeric fixed className="rounded bg-[oklch(0.62_0.20_300/0.13)] px-1.5 py-0.5 text-[10px] font-medium text-[oklch(0.48_0.19_300)] ring-1 ring-inset ring-[oklch(0.62_0.20_300/0.28)] dark:text-[oklch(0.78_0.16_300)]">
           <span>{gpus.length > 1 && !compact ? `${gpus.length}×GPU` : "GPU"}</span><span>{Math.round(Math.max(...gpus.map((g) => g.util)))}%</span>
-        </span>
+        </Inline>
       )}
       {hasC && (
-        <span title={`容器运行中 ${cRun} / 总计 ${cTot || cRun}`} className={cn("tnum inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", cTot > 0 && cRun < cTot ? "bg-warn/14 text-warn ring-warn/30" : "bg-[oklch(0.68_0.14_205/0.13)] text-[oklch(0.46_0.13_210)] ring-[oklch(0.68_0.14_205/0.28)] dark:text-[oklch(0.78_0.13_205)]")}>
+        <Inline title={`容器运行中 ${cRun} / 总计 ${cTot || cRun}`} numeric fixed gap={0.5} className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", cTot > 0 && cRun < cTot ? "bg-warn/14 text-warn ring-warn/30" : "bg-[oklch(0.68_0.14_205/0.13)] text-[oklch(0.46_0.13_210)] ring-[oklch(0.68_0.14_205/0.28)] dark:text-[oklch(0.78_0.13_205)]")}>
           <span className="text-[9px] leading-none">🐳</span><span>{cTot > 0 ? `${cRun}/${cTot}` : cRun}</span>
-        </span>
+        </Inline>
       )}
     </>
   )
@@ -163,9 +163,9 @@ export function IpNativeBadge({ node, compact = false }: { node: Pick<Node, "cou
   if (!info) return null
   const st = NATIVE_STYLE[info.kind]
   return (
-    <span title={info.detail} className={cn("inline-flex items-center gap-1 rounded-full font-semibold ring-1 ring-inset", compact ? "px-1.5 py-px text-[10px]" : "px-2 py-0.5 text-[10.5px]", st.pill)}>
+    <Inline title={info.detail} className={cn("rounded-full font-semibold ring-1 ring-inset", compact ? "px-1.5 py-px text-[10px]" : "px-2 py-0.5 text-[10.5px]", st.pill)}>
       <span className={cn("size-1.5 shrink-0 rounded-full", st.dot)} />{compact ? info.shortLabel : info.label}
-    </span>
+    </Inline>
   )
 }
 
@@ -185,16 +185,16 @@ export function RouteUnlockPills({ routes, unlocks, compact = false }: { routes?
   return (
     <Flow wrap gap={1}>
       {rShow.map((r, i) => (
-        <span key={`r-${r.carrier}-${i}`} title={`${carrierName(r.carrier)}回程: ${r.line} (${r.detail})${r.rtt_ms != null ? ` · ${r.rtt_ms}ms` : ""}`} className={cn("tnum inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>
+        <Inline key={`r-${r.carrier}-${i}`} title={`${carrierName(r.carrier)}回程: ${r.line} (${r.detail})${r.rtt_ms != null ? ` · ${r.rtt_ms}ms` : ""}`} numeric className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>
           {compact ? r.line : `${carrierName(r.carrier)} ${r.line}`}
-        </span>
+        </Inline>
       ))}
       {uShow.map((u, i) => {
         const org = u.status === "org"
         return (
-          <span key={`u-${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${org ? "仅解锁自制剧" : "原生全量解锁"}`} className={cn("inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", org ? "bg-warn/12 text-warn ring-warn/28" : "bg-[oklch(0.66_0.16_165/0.12)] text-[oklch(0.44_0.14_165)] ring-[oklch(0.66_0.16_165/0.26)] dark:text-[oklch(0.80_0.14_165)]")}>
+          <Inline key={`u-${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${org ? "仅解锁自制剧" : "原生全量解锁"}`} gap={0.5} className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", org ? "bg-warn/12 text-warn ring-warn/28" : "bg-[oklch(0.66_0.16_165/0.12)] text-[oklch(0.44_0.14_165)] ring-[oklch(0.66_0.16_165/0.26)] dark:text-[oklch(0.80_0.14_165)]")}>
             <span>{unlockShortLabel(u)}</span>{org && <span className="text-[9px] opacity-80">自制</span>}
-          </span>
+          </Inline>
         )
       })}
       {extra > 0 && <span className="tnum text-[10px] text-muted-foreground">+{extra}</span>}

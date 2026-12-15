@@ -1,3 +1,4 @@
+import { useRefresh } from "@/lib/lifetime"
 import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
@@ -190,11 +191,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
     })
   }, [])
 
-  useEffect(() => {
-    load(hours, false)
-    const iv = setInterval(() => load(hours, true), 30_000)
-    return () => { seqRef.current++; clearInterval(iv) }
-  }, [hours, load])
+  useRefresh(30_000, quiet => load(hours, quiet), () => { seqRef.current++ }, [hours, load])
 
   const { cellMap, tracked: allTracked, tasks: allTasks } = useMemo(() => matrixScope(nodes, data), [nodes, data])
   const families = useMemo(() => {
@@ -371,11 +368,11 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                       return (
                         <td key={t.id} className="p-1.5 text-center">
                           {c ? (
-                            <div onClick={() => onOpen(node.id)} title={ok ? `${node.name} → ${t.name} (${t.kind.toUpperCase()})\n最新: ${c.latest} ms · 均值: ${c.avg ?? "—"} ms${c.jitter != null ? ` · 抖动: ±${c.jitter} ms` : ""} · 丢包: ${c.loss.toFixed(1)}%` : `${node.name} → ${t.name}\n探测超时或节点离线 (丢包 ${c.loss.toFixed(0)}%)`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-medium ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(c))}>
+                            <Flow onClick={() => onOpen(node.id)} title={ok ? `${node.name} → ${t.name} (${t.kind.toUpperCase()})\n最新: ${c.latest} ms · 均值: ${c.avg ?? "—"} ms${c.jitter != null ? ` · 抖动: ±${c.jitter} ms` : ""} · 丢包: ${c.loss.toFixed(1)}%` : `${node.name} → ${t.name}\n探测超时或节点离线 (丢包 ${c.loss.toFixed(0)}%)`} numeric gap={1} className={cn("mx-auto cursor-pointer justify-center rounded-md px-2 py-1.5 font-medium ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(c))}>
                               <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
                               {ok && c.jitter != null && c.jitter >= 0 && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
                               {c.loss >= 0.05 && ok && <span className="text-[10px] font-semibold opacity-90">· {c.loss.toFixed(1)}%</span>}
-                            </div>
+                            </Flow>
                           ) : <span className="text-muted-foreground/45">—</span>}
                         </td>
                       )

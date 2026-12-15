@@ -1,6 +1,6 @@
 import { useMemo } from "preact/hooks"
 import type { ComponentChildren } from "preact"
-import { Action, FlexItem, Flow, Tiles } from "@/components/Layout"
+import { Tracks, Action, FlexItem, Flow, Tiles } from "@/components/Layout"
 import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
@@ -361,7 +361,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow fixed gap={1}>{shareEl}<span className="tnum inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[10.5px] font-semibold" style={{ borderRadius: skin.sharp ? "4px" : "999px", backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.3)` }}><span className="size-1.5 rounded-full" style={{ backgroundColor: stHex }} />{upTxt}</span></Flow>
       </Flow>
       {notes}
-      <div className={cn("grid grid-cols-1 gap-4 md:grid-cols-[1fr_1.42fr]", dimCls)}>
+      <Tracks gap={4} className={cn("grid-cols-1 md:grid-cols-[1fr_1.42fr]", dimCls)}>
         <Flow column split align="stretch" gap={2.5} className="p-3" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, borderRadius: skin.sharp ? "4px" : "12px" }}>
           <div>
             <Flow split align="stretch" gap={0} className="text-[10px]" style={{ color: skin.muted }}><span>{node.traffic_limit > 0 ? (en ? "Monthly Quota" : "月流量余量") : (en ? "CPU Headroom" : "算力余量")}</span><span className="tnum">{node.traffic_limit > 0 ? resetText : `${node.cpu_cores}${en ? "C" : " 核"}`}</span></Flow>
@@ -374,7 +374,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           <Flow split gap={0} className="tnum pt-1.5 text-[10.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}` }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span style={{ color: skin.accent }}>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
         </Flow>
         <Flow column align="stretch" gap={0} className="justify-center">{telemetryBlock()}</Flow>
-      </div>
+      </Tracks>
       {footBilling}{downMask}
     </>)
   }
@@ -386,25 +386,25 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-semibold" style={{ color: stHex }}>[{node.online ? `OK ${upTxt}` : upTxt}]</span></Flow>
       </Flow>
       {notes}
-      <div className={cn("tnum flex flex-col gap-2 rounded-[4px] p-2.5 text-[10px]", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}>
+      <Flow numeric column align="stretch" className={cn("rounded-[4px] p-2.5 text-[10px]", dimCls)} style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}>
         <Tiles gap={0} className="gap-x-3 gap-y-2">
           {([["CPU", cpu, false], ["MEM", mem, false], ["DSK", disk, false], ["REM", remPct, true]] as [string, number | null, boolean][]).map(([k, v, isRem]) => {
             const c = clampPct(v), crit = !isRem && c >= 90, warn = !isRem && c >= 75
             const bg = crit ? "linear-gradient(90deg, rgba(251,113,133,0.42) 0%, #fb7185 68%, #ffe4e6 100%)" : warn ? "linear-gradient(90deg, rgba(251,191,36,0.40) 0%, #fbbf24 68%, #fef3c7 100%)" : isRem ? (skin.dark ? `linear-gradient(90deg, rgba(${skin.okRgb},0.30) 0%, rgba(${skin.okRgb},0.86) 68%, #ecfdf5 100%)` : `linear-gradient(90deg, rgba(${skin.okRgb},0.55) 0%, ${skin.okHex} 100%)`) : (skin.dark ? `linear-gradient(90deg, rgba(${skin.barBotRgb},0.30) 0%, rgba(${skin.barTopRgb},0.88) 68%, #ffffff 100%)` : `linear-gradient(90deg, rgba(${skin.barBotRgb},0.55) 0%, rgb(${skin.barTopRgb}) 100%)`)
             const glow = !skin.dark ? "none" : crit ? "0 0 10px rgba(251,113,133,0.52)" : warn ? "0 0 10px rgba(251,191,36,0.45)" : `0 0 10px rgba(${isRem ? skin.okRgb : skin.barTopRgb},0.46)`
             return (
-              <div key={k} className="grid grid-cols-[26px_1fr_28px] items-center gap-1.5">
+              <Tracks key={k} gap={1.5} align="center" className="grid-cols-[26px_1fr_28px]">
                 <span className="font-semibold tracking-wider" style={{ color: skin.muted }}>{k}</span>
                 <div className="relative h-[6px] overflow-hidden rounded-[2px]" style={{ backgroundColor: skin.trackBg, boxShadow: skin.dark ? "inset 0 1px 2px rgba(0,0,0,0.55)" : "inset 0 1px 2px rgba(15,23,42,0.12)" }}>
                   {c > 0 && <div className="relative h-full rounded-[2px] transition-all duration-300" style={{ width: `${Math.max(5, c)}%`, background: bg, boxShadow: glow }}>{skin.dark && <span aria-hidden="true" className="absolute inset-y-0 right-0 w-[2px]" style={{ backgroundColor: "#ffffff", boxShadow: "0 0 6px #ffffff" }} />}</div>}
                 </div>
                 <span className="text-right font-bold" style={{ color: skin.fg }}>{v !== null ? `${c}%` : "—"}</span>
-              </div>
+              </Tracks>
             )
           })}
         </Tiles>
         <Flow split gap={0} className="pt-1.5 text-[10px]" style={{ borderTop: `1px dashed ${skin.rowBorder}`, color: skin.muted }}><span>RX {m ? rate(m.net_rx) : "—"} · TX {m ? rate(m.net_tx) : "—"}</span><span>MO {compactBytes(mUsed, base)}</span></Flow>
-      </div>
+      </Flow>
       <div className={dimCls}>{telemetryBlock()}</div>
       {footBilling}{downMask}
     </>)
@@ -417,10 +417,10 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow fixed gap={0.5}>{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>● {upTxt}</span></Flow>
       </Flow>
       {routesBlock}
-      <div className={cn("tnum flex items-baseline justify-between gap-2 rounded-[9px] px-2.5 py-1.5", dimCls)} style={{ backgroundColor: skin.subBg }}>
+      <Flow numeric split align="baseline" className={cn("rounded-[9px] px-2.5 py-1.5", dimCls)} style={{ backgroundColor: skin.subBg }}>
         <Flow align="baseline" gap={1}><span className="text-[18px] font-bold leading-none" style={{ color: skin.fg }}>{pctText(remPct)}</span><span className="text-[9.5px]" style={{ color: skin.muted }}>{en ? "REM" : "余量"}</span></Flow>
         <div className="text-[10px]" style={{ color: skin.muted }}>C{cpu !== null ? Math.round(cpu) : "—"} M{mem !== null ? Math.round(mem) : "—"} D{disk !== null ? Math.round(disk) : "—"}</div>
-      </div>
+      </Flow>
       <div className={dimCls}>{telemetryBlock()}</div>
       <Flow split gap={0} className="tnum mt-auto pt-1.5 text-[9.5px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}>
         <span>↓{m ? rate(m.net_rx) : "—"}</span>
@@ -442,20 +442,20 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow fixed gap={1}>{shareEl}<span className="tnum text-[10px] font-bold" style={{ color: stHex }}>● {upTxt}</span></Flow>
       </Flow>
       {notes}
-      <div className={cn("tnum flex flex-col gap-2", dimCls)}>
+      <Flow numeric column align="stretch" className={dimCls}>
         {gauges("short", "#0284c7", ["REM", remPct, skin.accent]).map(([k, v, col]) => {
           const lit = v === null ? 0 : Math.round((clampPct(v) / 100) * 16)
           return (
-            <div key={k} className="grid grid-cols-[30px_1fr_34px] items-center gap-2 text-[10px]">
+            <Tracks key={k} gap={2} align="center" className="grid-cols-[30px_1fr_34px] text-[10px]">
               <span className="font-semibold" style={{ color: skin.muted }}>{k}</span>
               <div className="grid grid-cols-16 gap-[2px]" style={{ color: col }}>
                 {ticks.map((style, idx) => <span key={idx} className="h-[7px]" style={idx < lit ? style : unlit} />)}
               </div>
               <span className="text-right font-bold" style={{ color: skin.fg }}>{pctText(v)}</span>
-            </div>
+            </Tracks>
           )
         })}
-      </div>
+      </Flow>
       <Flow split gap={0} className="tnum py-1 text-[10px]" style={{ borderTop: `1px solid ${skin.rowBorder}`, color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
       <div className={dimCls}>{telemetryBlock()}</div>
       {footBilling}{downMask}
@@ -498,7 +498,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow wrap className="tnum text-[10.5px]" style={{ color: skin.muted }}><span>{node.os ? distroShort(node.os) : "等待上报"} · {node.cpu_cores}C</span>{priceTag && <span>{priceTag}</span>}{remTag && <strong style={{ color: skin.okHex }}>{remTag}</strong>}{showBilling && <span>{expTag}</span>}</Flow>
         {notes}
       </Flow>
-      <div className={cn("tnum flex flex-col gap-2", dimCls)}>
+      <Flow numeric column align="stretch" className={dimCls}>
         <Tiles columns={4}>
           {gauges("short", "#94a3b8", ["REM", remPct, skin.accent]).map(([k, v, c]) => (
             <div key={k} className="px-2 py-1.5" style={{ backgroundColor: skin.subBg, borderRadius: skin.sharp ? "3px" : "8px", border: `1px solid ${skin.rowBorder}` }}>
@@ -509,7 +509,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           ))}
         </Tiles>
         <Flow split gap={0} className="text-[10.5px]" style={{ color: skin.muted }}><span>↓ {m ? rate(m.net_rx) : "—"} · ↑ {m ? rate(m.net_tx) : "—"}</span><span>{en ? "Mo" : "月用"} {compactBytes(mUsed, base)}</span></Flow>
-      </div>
+      </Flow>
       {sideTelemetry("min-w-0 lg:border-l lg:pl-4")}
       {downMask}
     </>, { ...baseStyle, ...rail })
@@ -533,7 +533,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         </Flow>
         <Flow split className="mt-1.5">{heading("truncate text-[13.5px] font-bold")}<span className="tnum shrink-0 text-[9.5px]" style={{ color: skin.muted }}>{upTxt}</span></Flow>
       </div>
-      <div className={cn("flex flex-col gap-2.5 px-4 pt-3 pb-2", dimCls)}>
+      <Flow gap={2.5} column align="stretch" className={cn("px-4 pt-3 pb-2", dimCls)}>
         {notes}
         <Flow gap={3}>
           <div><div className="tnum text-[8.5px] tracking-widest" style={{ color: skin.muted }}>RESERVE</div><div className="tnum text-[23px] font-extrabold leading-tight" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</div></div>
@@ -545,7 +545,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Tiles columns={4} gap={1.5} className="tnum text-[9.8px]" style={{ color: skin.muted }}>
           <div>CPU <strong style={{ color: skin.fg }}>{pctText(cpu)}</strong></div><div>MEM <strong style={{ color: skin.fg }}>{pctText(mem)}</strong></div><div>DSK <strong style={{ color: skin.fg }}>{pctText(disk)}</strong></div><div className="text-right">{compactBytes(mUsed, base)}</div>
         </Tiles>
-      </div>
+      </Flow>
       <Flow gap={0} className="relative h-[14px]">
         <span className="absolute -left-[7px] h-[14px] w-[14px] rounded-full" style={{ backgroundColor: skin.pageBg, borderRight: `1px solid ${skin.border}` }} />
         <div className="mx-3 w-full border-t border-dashed" style={{ borderColor: skin.rowBorder }} />
@@ -569,15 +569,15 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
             <Flow align="baseline" gap={1.5}><span className="tnum text-[28px] font-bold leading-none" style={{ backgroundImage: heroGrad, WebkitBackgroundClip: "text", backgroundClip: "text", color: "transparent" }}>{pctText(remPct)}</span><span className="tnum text-[9.5px]" style={{ color: skin.muted }}>QUOTA</span></Flow>
             <span className="tnum text-[10px]" style={{ color: skin.muted }}>{en ? "Mo" : "月"} {compactBytes(mUsed, base)}</span>
           </div>
-          <div className={cn("tnum flex flex-col gap-1.5", dimCls)}>
+          <Flow numeric gap={1.5} column align="stretch" className={dimCls}>
             {gauges().map(([k, v]) => (
-              <div key={k} className="grid grid-cols-[30px_1fr_32px] items-center gap-2 text-[9.8px]">
+              <Tracks key={k} gap={2} align="center" className="grid-cols-[30px_1fr_32px] text-[9.8px]">
                 <span style={{ color: skin.muted }}>{k}</span>
                 <div className="h-[2.5px] overflow-hidden rounded-full" style={{ backgroundColor: skin.trackBg }}><div className="h-full" style={{ width: `${Math.max(4, v ?? 0)}%`, background: skin.dark ? "linear-gradient(90deg,#94a3b8,#f8fafc)" : barGrad }} /></div>
                 <span className="text-right font-semibold" style={{ color: skin.fg }}>{pctText(v)}</span>
-              </div>
+              </Tracks>
             ))}
-          </div>
+          </Flow>
           {quietFoot}
         </Flow>
         {sideTelemetry()}
@@ -597,15 +597,15 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           <Flow fixed gap={1}>{shareEl}<span className="tnum text-[9.5px] font-semibold" style={{ color: stHex }}>{upTxt}</span></Flow>
         </Flow>
         {notes}
-        <div className={cn("tnum flex flex-col gap-1.5 text-[9.8px]", dimCls)}>
+        <Flow numeric gap={1.5} column align="stretch" className={cn("text-[9.8px]", dimCls)}>
           {gauges().map(([k, v, c]) => (
-            <div key={k} className="grid grid-cols-[28px_1fr_30px] items-center gap-2">
+            <Tracks key={k} gap={2} align="center" className="grid-cols-[28px_1fr_30px]">
               <span style={{ color: skin.muted }}>{k}</span>
               {meter(v, c, "h-[2.5px] overflow-hidden rounded-full")}
               <strong className="text-right" style={{ color: skin.fg }}>{pctText(v)}</strong>
-            </div>
+            </Tracks>
           ))}
-        </div>
+        </Flow>
         {quietFoot}
       </Flow>
       {sideTelemetry()}
@@ -635,14 +635,14 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
           </div>
           <Flow column align="end" gap={0.5} className="tnum text-[10.5px] font-medium" style={{ color: skin.muted }}><span style={{ color: skin.okHex }}>↓ {m ? rate(m.net_rx) : "—"}</span><span>↑ {m ? rate(m.net_tx) : "—"}</span></Flow>
         </Flow>
-        <div className={cn("tnum grid grid-cols-3 gap-2", dimCls)}>
+        <Tracks numeric gap={2} className={cn("grid-cols-3", dimCls)}>
           {gauges("local", skin.dark ? "#a78bfa" : "#6366f1").map(([lbl, v, col]) => (
             <div key={lbl} className="rounded-[12px] px-2.5 py-2" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}` }}>
               <Flow split align="baseline" gap={1}><span className="font-mono text-[9.5px] font-medium" style={{ color: skin.muted }}>{lbl}</span><strong className="text-[12.5px] font-semibold tracking-[-0.02em]" style={{ color: skin.fg }}>{pctText(v)}</strong></Flow>
               {meter(v, col, "mt-1.5 h-[3.5px] w-full overflow-hidden rounded-full", "h-full rounded-full transition-all duration-300")}
             </div>
           ))}
-        </div>
+        </Tracks>
         {notes}{quietFoot}
       </Flow>
       {sideTelemetry("relative z-10 min-w-0 md:border-l md:pl-5")}
@@ -660,7 +660,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
       <Flow fixed gap={1}>{shareEl}<span className="tnum inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold" style={{ backgroundColor: `rgba(${stRgb},0.13)`, color: stHex, border: `1px solid rgba(${stRgb},0.28)` }}>● {upTxt}</span></Flow>
     </Flow>
     {notes}
-    <div className={cn("flex flex-col gap-2.5", dimCls)}>
+    <Flow gap={2.5} column align="stretch" className={dimCls}>
       {skin.arch === "capsule-rings" ? (
         <Tiles columns={4} gap={1.5}>
           {gauges("local", "#8b5cf6", [en ? "NET" : "流量", tPct, "#f59e0b"]).map(([lbl, v, fill]) => (
@@ -682,7 +682,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: {
         <Flow split gap={0} className="rounded-full px-2.5 py-1" style={{ backgroundColor: skin.subBg, border: `1px solid ${skin.rowBorder}`, color: skin.fg }}><span>↑</span><span className="truncate">{m ? rate(m.net_tx) : "—"}</span></Flow>
       </Tiles>
       {telemetryBlock()}
-    </div>
+    </Flow>
     {footBilling}{downMask}
   </>)
 })

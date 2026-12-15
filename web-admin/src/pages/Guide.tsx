@@ -1,3 +1,4 @@
+import { onWindow } from "../../../web-shared/viewport"
 import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, Search, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
@@ -14,6 +15,7 @@ import {
   TableCell,
   TableHead,
   TableRow,
+  Tracks,
 } from "@/components/ui"
 import type { UserRole } from "@/lib/controlClient"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
@@ -63,11 +65,7 @@ function CalloutBlock({ tone, title, text }: { tone: "tip" | "warning" | "info";
 export function Guide({ site, role, go }: { site: string; role: UserRole; go: (to: string) => void }) {
   const isAdmin = role === "admin"
   const [query, setQuery] = useState(""), [activeId, setActiveId] = useState<string>(hashSectionId)
-  useEffect(() => {
-    const sync = () => setActiveId(hashSectionId())
-    addEventListener("hashchange", sync)
-    return () => removeEventListener("hashchange", sync)
-  }, [])
+  useEffect(() => onWindow("hashchange", () => setActiveId(hashSectionId())), [])
 
   const filtered = useMemo(() => filterGuideSections(query), [query])
   const section = useMemo(() => filtered.find((s) => s.id === activeId) ?? filtered[0] ?? GUIDE_SECTIONS[0], [filtered, activeId])
@@ -109,7 +107,7 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
       </Stack>
     )
     return (
-      <div key={idx} className="grid gap-2.5">
+      <Tracks key={idx} gap={2.5}>
         {b.items.map((item, i) => (
           <Flow column split align="stretch" gap={2.5} key={i} className="rounded-lg border bg-card/70 p-3.5 transition-colors hover:bg-muted/30 sm:flex-row sm:items-center">
             <Stack space={1} className="min-w-0">
@@ -120,7 +118,7 @@ export function Guide({ site, role, go }: { site: string; role: UserRole; go: (t
             {(!item.adminOnly || isAdmin) && <Button variant="secondary" size="sm" className="h-8 shrink-0 gap-1 self-start sm:self-center" onClick={() => go(item.path)}>直达设置<ArrowRight className="size-3.5" /></Button>}
           </Flow>
         ))}
-      </div>
+      </Tracks>
     )
   }
 

@@ -1,11 +1,10 @@
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
-import { toast } from "sonner"
 import { LiteralField, AdvancedFold, ConfirmDialog, Field, Segments, DialogFormShell, TextField } from "@/components/FieldKit"
-import { Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
+import { SettingsList, Flow, Badge, Button, Columns, Input, Stack } from "@/components/ui"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
-import { showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
   { key: "admin", label: "Admin", desc: "全权管理员：拥有面板完整管理、安全设置与节点增删权限", cls: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300" },
@@ -32,8 +31,8 @@ function UserEditorDialog({ initial, knownGroups, onClose, onSaved }: { initial:
     if (editing && password !== "" && password.length < 10) return void showFailure("新密码至少需要 10 位（留空则保持不变）")
     const allowed_groups = role === "admin" ? "" : normalizeGroupsCsv(groupText)
     return save(async () => {
-      if (editing) { await updateUser(initial.id!, { username: clean, role, allowed_groups, ...(password ? { password } : {}) }); toast.success(`子账号「${clean}」已更新`) }
-      else { await createUser({ username: clean, password, role, allowed_groups }); toast.success(`子账号「${clean}」已创建`) }
+      if (editing) { await updateUser(initial.id!, { username: clean, role, allowed_groups, ...(password ? { password } : {}) }); savedNotice(`子账号「${clean}」已更新`) }
+      else { await createUser({ username: clean, password, role, allowed_groups }); savedNotice(`子账号「${clean}」已创建`) }
       onClose(); onSaved()
     })
   }
@@ -98,7 +97,7 @@ export function RbacUsersFold() {
         <Button size="sm" onClick={() => setDraft({ role: "viewer", allowed_groups: "" })}><Plus className="size-4" /> 添加子账号</Button>
       </Flow>
       {accounts.length > 0 ? (
-        <div className="divide-y rounded-xl border bg-muted/15 px-3.5">
+        <SettingsList>
           {accounts.map((acct) => {
             const meta = ROLES.find((r) => r.key === acct.role) ?? ROLES[2], grps = normalizeGroupsCsv(acct.allowed_groups).split(",").filter(Boolean)
             return (
@@ -118,7 +117,7 @@ export function RbacUsersFold() {
               </Flow>
             )
           })}
-        </div>
+        </SettingsList>
       ) : <div className="rounded-xl border border-dashed py-6 text-center text-xs text-muted-foreground">暂未创建子账号。单人自用无需配置，保持极简主控登录即可。</div>}
       {draft && <UserEditorDialog initial={draft} knownGroups={knownGroups} onClose={() => setDraft(null)} onSaved={refresh} />}
       {toDelete && <ConfirmDialog title={`删除子账号「${toDelete.username}」？`} description="删除后该子账号将无法再登录后台，已建立的会话也会失效。" confirmLabel="确认删除" busy={deleteBusy} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}

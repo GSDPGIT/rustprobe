@@ -1,4 +1,4 @@
-import { Action, Flow, Stack, Tiles } from "@/components/Layout"
+import { Tracks, Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { useMemo } from "preact/hooks"
 import type { Node, PublicPushCheck } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -57,7 +57,7 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
 
       <DetailedUptimeStrip bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
 
-      <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-4">
+      <Tracks gap={3.5} className="md:grid-cols-2 xl:grid-cols-4">
         <Stack space={3} className="surface flex flex-col justify-between p-4">
           <Stack space={1}>
             <Flow split gap={0} className="text-xs text-muted-foreground">
@@ -115,7 +115,7 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
             {showBilling && <Flow wrap split gap={1} className="pt-0.5"><span className="text-muted-foreground">{node.price > 0 ? `${money(node.price, node.currency)}/${cycle(node.billing_cycle)}` : "免费节点"}</span><span className="font-semibold text-online">{billNote}</span></Flow>}
           </Stack>
         </Stack>
-      </div>
+      </Tracks>
 
       <HomelabAndSecurityGrid node={node} />
       <RouteUnlockGrid node={node} />

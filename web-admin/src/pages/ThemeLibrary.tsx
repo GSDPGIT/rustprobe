@@ -1,8 +1,7 @@
-import { showFailure, usePendingAction } from "@/lib/useDialogSave"
+import { savedNotice, showFailure, usePendingAction } from "@/lib/useDialogSave"
 import { useRef, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
-import { toast } from "sonner"
 import { ConfirmDialog, Help } from "@/components/FieldKit"
 import {
   FlexItem,
@@ -33,14 +32,14 @@ export function Themes() {
     try {
       await api("/settings", { method: "PUT", body: JSON.stringify({ theme: short }) })
       setItems((cur) => cur?.map((it) => ({ ...it, selected: it.short === short })) ?? cur)
-      toast.success("主题已切换")
+      savedNotice("主题已切换")
     } catch (e) { showFailure(e) }
   }
 
   const installFrom = (tag: "upload" | "github", task: () => Promise<{ theme: ThemeItem }>) =>
     void withJob(tag, async () => {
       const { theme } = await task()
-      toast.success(`已安装 ${theme.name} ${theme.version}`)
+      savedNotice(`已安装 ${theme.name} ${theme.version}`)
       if (tag === "github") setRepoUrl("")
       loadList()
     })
@@ -48,7 +47,7 @@ export function Themes() {
   const checkUpgrade = (it: ThemeItem) =>
     void withJob(`update:${it.short}`, async () => {
       const r = await api<{ updated: boolean; version: string }>(`/themes/${it.short}/update`, { method: "POST" })
-      toast.success(r.updated ? `${it.name} 已更新到 ${r.version}` : `${it.name} 已是最新版本 ${r.version}`)
+      savedNotice(r.updated ? `${it.name} 已更新到 ${r.version}` : `${it.name} 已是最新版本 ${r.version}`)
       if (r.updated) loadList()
     })
 
@@ -58,7 +57,7 @@ export function Themes() {
 
   const deleteTheme = (it: ThemeItem) =>
     void withJob("delete", async () => {
-      try { await api(`/themes/${it.short}`, { method: "DELETE" }); toast.success(`已删除 ${it.name}`); loadList() } finally { setRemoving(null) }
+      try { await api(`/themes/${it.short}`, { method: "DELETE" }); savedNotice(`已删除 ${it.name}`, loadList) } finally { setRemoving(null) }
     })
 
   if (!items) return null
