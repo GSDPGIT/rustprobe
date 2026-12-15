@@ -80,7 +80,7 @@ pub(crate) type Shared = Arc<App>;
 
 /// Persisted seconds only; deadlines and backoff always use a monotonic clock.
 pub(crate) fn unix_now() -> i64 {
-    Utc::now().timestamp()
+    chrono::Utc::now().timestamp()
 }
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:28080";
