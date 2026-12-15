@@ -405,11 +405,10 @@ try {
     }
 
     if ($Interval -eq 0) {
+        $Interval = 1
         if ($prevEnv.ContainsKey("RUSTPROBE_INTERVAL") -and $prevEnv["RUSTPROBE_INTERVAL"] -match '^\d+$') {
             $Interval = [int]$prevEnv["RUSTPROBE_INTERVAL"]
             Write-Host "keeping -Interval $Interval from previous install"
-        } else {
-            $Interval = 1
         }
     }
     if ($Interval -lt 1 -or $Interval -gt 3600) {
@@ -460,11 +459,7 @@ try {
     if ($uri.Scheme -ne "https" -and $uri.Scheme -ne "http") {
         Fail "server URL scheme must be https:// or http://"
     }
-    if ($Token) {
-        Assert-ValidToken $Token
-    } else {
-        Assert-ValidToken $Register
-    }
+    Assert-ValidToken $(if ($Token) { $Token } else { $Register })
 
     $archRaw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     $Arch = switch ($archRaw.ToUpperInvariant()) {
@@ -520,21 +515,24 @@ try {
         } catch {
             Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
         }
-        if ($download) {
-            foreach ($proof in @(
-                @("x-rustprobe-signature", $SigFile),
-                @("x-rustprobe-release", $ManifestFile),
-                @("x-rustprobe-release-signature", $ManifestSig)
-            )) {
-                $encoded = [string]($download.Headers[$proof[0]] | Select-Object -First 1)
-                if (-not $encoded) { throw "hub omitted $($proof[0]); upgrade the hub first" }
-                [IO.File]::WriteAllBytes($proof[1], [Convert]::FromBase64String($encoded))
-            }
-        } else {
+        # Both distribution channels stage exactly the same signed files.
+        $proofs = @(
+            @("x-rustprobe-signature", ".sig", $SigFile),
+            @("x-rustprobe-release", ".release", $ManifestFile),
+            @("x-rustprobe-release-signature", ".release.sig", $ManifestSig)
+        )
+        if (-not $download) {
             Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300
-            Invoke-WebRequest -Uri "$GhDownloadUrl.sig" -OutFile $SigFile -UseBasicParsing -TimeoutSec 30
-            Invoke-WebRequest -Uri "$GhDownloadUrl.release" -OutFile $ManifestFile -UseBasicParsing -TimeoutSec 30
-            Invoke-WebRequest -Uri "$GhDownloadUrl.release.sig" -OutFile $ManifestSig -UseBasicParsing -TimeoutSec 30
+        }
+        foreach ($proof in $proofs) {
+            $header, $suffix, $proofPath = $proof
+            if (-not $download) {
+                Invoke-WebRequest -Uri "$GhDownloadUrl$suffix" -OutFile $proofPath -UseBasicParsing -TimeoutSec 30
+                continue
+            }
+            $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
+            if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
+            [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
         }
         foreach ($proof in @(@($StageExe, $SigFile), @($ManifestFile, $ManifestSig))) {
             if ((Get-Item -LiteralPath $proof[1]).Length -ne 64) { throw "invalid Ed25519 release signature length" }

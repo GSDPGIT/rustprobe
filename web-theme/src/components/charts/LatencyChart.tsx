@@ -1,13 +1,13 @@
 import { Action, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
-import { useEffect, useId, useMemo, useState } from "preact/hooks"
+import { useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
-  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, useContainerWidth, useTimePlot, type TimeWindow,
+  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -26,24 +26,10 @@ const FailCross = ({ x, y, half, strokeW }: { x: number; y: number; half: number
   </g>
 )
 
-const ToggleChip = ({ checked, label, compactPadding = false, onChange }: {
-  checked: boolean; label: string; compactPadding?: boolean; onChange: (next: boolean) => void
-}) => (
-  <label className={cn("inline-flex cursor-pointer items-center gap-1.5 rounded-lg border bg-muted/50 py-1 text-xs font-medium text-foreground select-none hover:bg-muted", compactPadding ? "px-2" : "px-2.5")}>
-    <input type="checkbox" checked={checked} onChange={(e) => onChange((e.target as HTMLInputElement).checked)} className="accent-brand" />{label}
-  </label>
-)
-
 function useLatencyView(data: readonly unknown[], hours: number, fallback: number) {
-  const uid = useId()
-  const [boxRef, width] = useContainerWidth(fallback)
+  const frame = useChartFrame(data, hours, fallback)
   const [smooth, setSmooth] = useState(true)
-  const [connectGaps, setConnectGaps] = useState(false)
-  const [syncTs, setSyncTs] = useState<number | null>(null)
-  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null)
-  useEffect(() => { setZoomRange(null) }, [hours, data])
-  const view = { hours, syncTs, setSyncTs, zoomRange, setZoomRange }
-  return { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view }
+  return { ...frame, smooth, setSmooth }
 }
 
 type MillisScale = ReturnType<typeof computeMsScale>
@@ -265,7 +251,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         </Columns>
       )}
 
-      <div ref={boxRef} className="relative w-full select-none">
+      <PlotBox measure={boxRef}>
         {!visible.length ? (
           <div className={cn("grid place-items-center text-sm text-muted-foreground", compact ? "h-[206px]" : "h-[278px]")}>请点击上方卡片开启至少一条探测线路</div>
         ) : (
@@ -315,7 +301,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
             </Plot>
           </>
         )}
-      </div>
+      </PlotBox>
 
       {compact && (
         <Flow wrap className="mt-3 justify-center border-t pt-3">
@@ -386,7 +372,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
           <ToggleChip checked={connectGaps} label="断点连线" compactPadding onChange={setConnectGaps} />
         </Flow>
       </Flow>
-      <div ref={boxRef} className="relative w-full select-none">
+      <PlotBox measure={boxRef}>
         {activePoint && syncX !== null && !drag && (
           <PlotTip detail="check" left={flipLeft} ts={activePoint.ts}>
             <Flow split gap={3} className="tnum">
@@ -412,7 +398,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
               : <circle cx={syncX} cy={baseY - 6} r={4} fill="var(--danger)" fill-opacity={0.25} stroke="var(--danger)" stroke-width={1.4} />
           )}
         </Plot>
-      </div>
+      </PlotBox>
     </Stack>
   )
 }

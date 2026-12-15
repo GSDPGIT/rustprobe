@@ -1,23 +1,21 @@
-import { useRefresh } from "@/lib/lifetime"
+import { matrixCells, Refresh } from "./MatrixCells"
+import { type ThemePref } from "./shell/appearance"
+import { lazyWidget, usePolling } from "@/lib/lifetime"
 import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles } from "@/components/Layout"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
-import type { ComponentType } from "preact"
-import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type MatrixCell, type Node, type StatusPageData } from "@/lib/fleetClient"
-import { CountryFlag, EdgeTelemetryPills, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
+import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles } from "@/components/Layout"
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks"
+import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
+import { CountryFlag, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
 import {
   IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
-  IconMoon, IconRefresh, IconRss, IconShield, IconSun, IconSystem, OsIcon,
+  IconRss, IconShield, OsIcon,
 } from "@/components/Glyphs"
-import { Meter, UptimeBars } from "@/components/UsageGauge"
-import type { StatusSubscribeModalProps } from "@/components/StatusSubscribeModal"
+import { Meter, nodeUptime } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
 import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
-type ThemePref = "light" | "dark" | "system"
-let subModalPromise: Promise<ComponentType<StatusSubscribeModalProps>> | null = null
-const fetchSubModal = () => (subModalPromise ??= import("@/components/StatusSubscribeModal").then((m) => m.StatusSubscribeModal))
+const useSubscription = lazyWidget(() => import("@/components/StatusSubscribeModal").then(m => m.StatusSubscribeModal))
 
 const STATUS_MAP: Record<string, { label: string; cls: string; dot: string }> = {
   investigating: { label: "正在排查", cls: "bg-danger/14 text-danger ring-danger/30", dot: "bg-danger" },
@@ -49,14 +47,6 @@ export const incidentStatusMeta = (status: string) =>
   STATUS_MAP[(status || "").toLowerCase()] ?? { label: status || "公告", cls: "bg-muted text-foreground/85 ring-border", dot: "bg-brand" }
 
 export const incidentSeverityMeta = (severity?: string) => SEVERITY_MAP[(severity || "").toLowerCase()] ?? null
-
-function matrixCellTone(cell?: MatrixCell): string {
-  if (!cell || cell.latest === null || cell.latest < 0 || cell.loss >= 100) return "bg-danger/16 text-danger ring-danger/30"
-  if (cell.latest >= 220 || cell.loss >= 10) return "bg-danger/14 text-danger ring-danger/28"
-  if (cell.latest >= 120 || cell.loss >= 3) return "bg-warn/15 text-warn ring-warn/30"
-  if (cell.latest >= 50) return "bg-[oklch(0.68_0.14_205/0.14)] text-[oklch(0.46_0.13_210)] dark:text-[oklch(0.78_0.13_205)] ring-[oklch(0.68_0.14_205/0.28)]"
-  return "bg-online/14 text-online ring-online/28"
-}
 
 function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | null) {
   const stamp = new Date().toISOString(), csvRow = (cols: string[]) => cols.map(escapeCsvCell).join(",")
@@ -140,41 +130,20 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
 
 export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
   const { t } = useI18n()
-  const [{ data, loading, err, lastSuccess }, setStatus] = useState({
-    data: null as StatusPageData | null,
-    lastSuccess: null as Date | null,
-    loading: true,
-    err: "",
-  })
-  const inFlight = useRef<Promise<StatusPageData> | null>(null)
   const [logoFailed, setLogoFailed] = useState(false)
   const [exportedKind, setExportedKind] = useState<"png" | "csv" | "">("")
   const [subOpen, setSubOpen] = useState(false)
-  const [SubModal, setSubModal] = useState<ComponentType<StatusSubscribeModalProps> | null>(null)
+  const [SubModal, warmSubscription] = useSubscription()
 
-  const openSubscribe = useCallback(() => { setSubOpen(true); void fetchSubModal().then((Comp) => setSubModal(() => Comp)) }, [])
-  const fetchStatus = useCallback((quiet = false) => {
-    if (inFlight.current) return
-    if (!quiet) setStatus(previous => ({ ...previous, loading: true }))
-    const request = api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
-    inFlight.current = request
-    void request.then(response => {
-      if (inFlight.current !== request) return
-      const nodes = safeNodes(response.nodes ?? []).sort((a, b) => a.sort - b.sort || a.id - b.id)
-      setStatus({ data: { ...response, nodes }, lastSuccess: new Date(), loading: false, err: "" })
-    }).catch(reason => {
-      if (inFlight.current !== request) return
-      const err = reason instanceof Error && reason.message ? reason.message : "刷新失败"
-      setStatus(previous => ({ ...previous, loading: false, err }))
-    }).finally(() => {
-      if (inFlight.current === request) inFlight.current = null
-    })
-  }, [slug])
-
-  useRefresh(15_000, quiet => {
-    if (!quiet) setLogoFailed(false)
-    fetchStatus(quiet)
-  }, () => { inFlight.current = null }, [fetchStatus])
+  const openSubscribe = useCallback(() => {
+    setSubOpen(true)
+    warmSubscription()
+  }, [warmSubscription])
+  const [{ data, err, loading, lastSuccess }, fetchStatus] = usePolling(15_000, async () => {
+    const response = await api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
+    const nodes = safeNodes(response.nodes ?? []).sort((a, b) => a.sort - b.sort || a.id - b.id)
+    return { ...response, nodes }
+  }, [slug], { singleFlight: true, reset: () => setLogoFailed(false) })
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
 
   const nodes = useMemo(() => data?.nodes ?? [], [data])
@@ -234,7 +203,6 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
   }
 
   const rssUrl = `/api/status-pages/${encodeURIComponent(slug)}/rss.xml`
-  const themeButtons = [["light", t("themeLight"), IconSun], ["dark", t("themeDark"), IconMoon], ["system", t("themeSystem"), IconSystem]] as const
 
   return (
     <div className="min-h-svh pb-14">
@@ -277,18 +245,8 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
               <IconRss className="size-3.5 text-warn" /><span className="hidden sm:inline">{t("spRss")}</span>
             </a>
             <LangSwitcher />
-            <Action layout="icon" onClick={() => fetchStatus(false)} title="立即刷新状态数据"
-              className="rounded-lg border bg-card text-muted-foreground transition-colors hover:text-foreground">
-              <IconRefresh className={cn("size-3.5", loading && "animate-spin")} />
-            </Action>
-            <Flow inline gap={0} role="group" aria-label="Theme" className="rounded-lg border bg-muted/60 p-0.5">
-              {themeButtons.map(([mode, tip, Icon]) => (
-                <Action key={mode} title={tip} aria-pressed={themePref === mode} onClick={() => onThemeChange(mode)}
-                  className={cn("inline-flex size-7 items-center justify-center rounded-md transition-all", themePref === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
-                  <Icon className="size-3.5" />
-                </Action>
-              ))}
-            </Flow>
+            <Refresh title="立即刷新状态数据" loading={loading} onClick={() => fetchStatus()} />
+            <ThemeSwitch value={themePref} onChange={onThemeChange} />
           </Flow>
         </Flow>
       </header>
@@ -300,18 +258,18 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
             <Action onClick={() => fetchStatus(false)} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">重试加载</Action>
           </Stack>
         ) : !data ? (
-          <Stack><div className="surface h-28 animate-pulse bg-muted/40" /><div className="surface h-72 animate-pulse bg-muted/40" /></Stack>
+          <Stack><Skeleton height="h-28" /><Skeleton height="h-72" /></Stack>
         ) : (
           <>
             {err ? (
-              <section role="alert" className="surface space-y-2 border-warn/35 p-5 sm:p-6">
+              <Surface section role="alert" className="space-y-2 border-warn/35 p-5 sm:p-6">
                 <h2 className="font-semibold text-warn">{t("spStale")}</h2>
                 <p className="tnum text-xs text-muted-foreground">
                   {t("spLastSuccess")} {lastSuccess?.toLocaleString()} · {err}
                 </p>
-              </section>
+              </Surface>
             ) : (
-            <section className={cn("surface relative overflow-hidden p-5 sm:p-6", hero.border)}>
+            <Surface section className={cn("relative overflow-hidden p-5 sm:p-6", hero.border)}>
               <Flow column split align="stretch" gap={4} className="sm:flex-row sm:items-center">
                 <Stack space={1.5}>
                   <Flow wrap gap={2.5}>
@@ -333,10 +291,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                   </div>
                 </Flow>
               </Flow>
-            </section>
+            </Surface>
             )}
 
-            <section className="surface space-y-3.5 p-5">
+            <Surface section className="space-y-3.5 p-5">
               <Flow wrap split>
                 <Flow><IconAlert className="size-4 text-brand" /><h2 className="text-sm font-semibold text-foreground">{t("spTimeline")}</h2></Flow>
                 {!err && <span className="tnum text-xs text-muted-foreground">{activeIncidents.length > 0 ? `${activeIncidents.length}` : t("spNoActive")}</span>}
@@ -367,10 +325,10 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                   })}
                 </Stack>
               )}
-            </section>
+            </Surface>
 
             {Array.isArray(data.domain_watches) && data.domain_watches.length > 0 && (
-              <section className="surface divide-y divide-border/70 overflow-hidden">
+              <Surface section divided>
                 <Flow split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
                   <Flow><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">HTTPS / SSL 拨测与证书监测</span></Flow>
                   <span className="tnum text-[11px] text-muted-foreground">正常 {data.domain_watches.filter((w) => w.ok).length} / {data.domain_watches.length}</span>
@@ -391,11 +349,11 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                     </Flow>
                   ))}
                 </div>
-              </section>
+              </Surface>
             )}
 
             {groupedNodes.map(([groupName, groupList]) => (
-              <section key={groupName} className="surface divide-y divide-border/70 overflow-hidden">
+              <Surface section key={groupName} divided>
                 <Flow split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
                   <span className="font-semibold text-foreground">{groupName}</span>
                   <span className="tnum text-[11px] text-muted-foreground">在线 {groupList.filter((n) => n.online).length} / {groupList.length}</span>
@@ -433,7 +391,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                           )}
                         </Stack>
                         <Flow wrap split gap={3} className="sm:justify-end">
-                          <UptimeBars bars={node.uptime_bars} sla={node.sla_30d} online={node.online} />
+                          {nodeUptime(node)}
                           <StatusBadge node={node} compact />
                         </Flow>
                       </Flow>
@@ -447,7 +405,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                     </Stack>
                   )
                 })}
-              </section>
+              </Surface>
             ))}
 
             {data.page.show_matrix && matrixNodes.length > 0 && matrixTasks.length > 0 && (
@@ -456,7 +414,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                   <span className="font-semibold text-foreground">{t("spMatrixTitle")}</span>
                   <span className="text-[11px] text-muted-foreground">24h RTT / Jitter</span>
                 </Flow>
-                <div className="surface overflow-x-auto">
+                <Surface className="overflow-x-auto">
                   <MatrixTable columns={
                     <>
                       <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
@@ -470,31 +428,16 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                       ))}
                     </>
                   }>
-                    {matrixNodes.map((node) => {
-                      const cells = matrixCellMap.get(node.id) ?? {}
-                      return (
-                        <tr key={node.id} className="hover:bg-accent/30">
-                          <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
-                            <Flow><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Flow>
-                          </td>
-                          {matrixTasks.map((task) => {
-                            const c = cells[String(task.id)], ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
-                            return (
-                              <td key={task.id} className="p-1.5 text-center">
-                                {c ? (
-                                  <Inline numeric className={cn("justify-center rounded-md px-2 py-1 font-medium ring-1 ring-inset", matrixCellTone(c))}>
-                                    <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
-                                    {ok && c.jitter != null && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
-                                  </Inline>
-                                ) : <span className="text-muted-foreground/45">—</span>}
-                              </td>
-                            )
-                          })}
-                        </tr>
-                      )
-                    })}
+                    {matrixNodes.map(node => (
+                      <tr key={node.id} className="hover:bg-accent/30">
+                        <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
+                          <Flow><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Flow>
+                        </td>
+                        {matrixCells(node, matrixTasks, matrixCellMap.get(node.id))}
+                      </tr>
+                    ))}
                   </MatrixTable>
-                </div>
+                </Surface>
               </section>
             )}
 

@@ -1,9 +1,11 @@
+import { IconSun, IconMoon, IconSystem } from "./Glyphs"
+import { type ThemePref } from "./shell/appearance"
 import { Inline, Action, Flow } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, cycleShort, deployed, expiresIn, FOREVER, isInMaintenance, money, monthlyCost, muteRemainingText, pair, remainingValue, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
+import { liveMetrics, compactRate, cycleShort, deployed, expiresIn, FOREVER, isInMaintenance, money, monthlyCost, muteRemainingText, pair, remainingValue, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
 import { getLang, t as translate, useI18n, type LangCode } from "@/lib/i18n"
 
 const FLAG_PAT = /^[A-Z]{2}(?:-[A-Z]{2,3})?$/
@@ -23,13 +25,31 @@ const NATIVE_STYLE = {
   non_native: { pill: "bg-warn/12 text-warn ring-warn/30", dot: "bg-warn" },
 } as const
 
-export function CountryFlag({ code, className }: { code?: string; className?: string }) {
+type FlagProps = { code?: string; className?: string }
+export function CountryFlag({ code, className }: FlagProps) {
   const [err, setErr] = useState(false)
   const cc = (code ?? "").trim().toUpperCase()
   if (!cc) return null
   if (err || !FLAG_PAT.test(cc)) return <span className="inline-flex shrink-0 items-center rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">{cc}</span>
   return <img src={`/assets/flags/${cc}.svg`} alt={cc} title={cc} loading="lazy" decoding="async" onError={() => setErr(true)} className={cn("h-3.5 w-[21px] shrink-0 rounded-[3px] object-cover ring-1 ring-black/10 dark:ring-white/15", className)} />
 }
+
+const modes = [
+  ["light", "themeLight", IconSun], ["dark", "themeDark", IconMoon], ["system", "themeSystem", IconSystem],
+] as const
+
+type Preference = { value: ThemePref; onChange: (value: ThemePref) => void; desktop?: boolean }
+export const ThemeSwitch = ({ value, onChange, desktop }: Preference) => (
+  <div role="group" aria-label="Theme" className={cn(desktop ? "hidden h-8 sm:inline-flex" : "inline-flex", "items-center rounded-lg border bg-muted/60 p-0.5")}>
+    {modes.map(([mode, tip, Icon]) => (
+      <Action key={mode} title={translate(tip)} aria-pressed={value === mode} onClick={() => onChange(mode)}
+        className={cn("inline-flex items-center justify-center rounded-md transition-all", desktop ? "h-full w-7" : "size-7",
+          value === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
+        <Icon className="size-3.5" />
+      </Action>
+    ))}
+  </div>
+)
 
 export function LangSwitcher() {
   const { lang, setLang } = useI18n()
@@ -44,7 +64,8 @@ export function LangSwitcher() {
   )
 }
 
-export function StatusBadge({ node, compact = false }: { node: Node; compact?: boolean }) {
+type BadgeProps = { node: Node; compact?: boolean }
+export function StatusBadge({ node, compact = false }: BadgeProps) {
   const { t, lang } = useI18n()
   if (isInMaintenance(node)) {
     return <span title={muteRemainingText(node.mute_until)} className="tnum inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-maint/14 px-2 text-[11px] leading-none font-medium text-maint ring-1 ring-inset ring-maint/30"><span className="text-[10px] leading-none">🛠️</span><span>{t("maint")}</span></span>
@@ -88,20 +109,20 @@ export function collectEdgePills(node: Node, compact = false): EdgePillItem[] {
   return [...pills, ...lab.slice(0, 2).map((x) => x.pill)]
 }
 
-export function EdgeTelemetryPills({ node, compact = false }: { node: Node; compact?: boolean }) {
+export function EdgeTelemetryPills({ node, compact = false }: BadgeProps) {
   useI18n()
   const list = collectEdgePills(node, compact)
   if (!list.length) return null
   return <>{list.map((it) => <span key={it.key} title={it.title} className={cn("tnum inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", PILL_CLS[it.tone])}>{it.label}</span>)}</>
 }
 
-export function TempBadge({ temp }: { temp?: number }) {
-  if (!temp || temp <= 0) return null
+export function TempBadge({ temp }: { temp?: number | null }) {
+  if (!(temp && temp > 0)) return null
   const tone = temp >= 80 ? "bg-danger/12 text-danger ring-danger/30" : temp >= 65 ? "bg-warn/12 text-warn ring-warn/30" : "bg-muted/80 text-muted-foreground ring-border/70"
   return <span title={`处理器温度 ${temp.toFixed(1)}°C`} className={cn("tnum inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", tone)}>{Math.round(temp)}°C</span>
 }
 
-export function WorkloadBadges({ node, compact = false }: { node: Node; compact?: boolean }) {
+export function WorkloadBadges({ node, compact = false }: BadgeProps) {
   const m = liveMetrics(node)
   if (!m) return null
   const gpus = m.gpus ?? []
@@ -202,16 +223,28 @@ export function RouteUnlockPills({ routes, unlocks, compact = false }: { routes?
   )
 }
 
-export function RemarkPills({ node, max }: { node: Pick<Node, "public_remark" | "remark">; max?: number }) {
-  const tags = splitRemarks(node.public_remark || node.remark)
-  if (!tags.length) return null
-  return (
+type Remarks = Pick<Node, "public_remark" | "remark">
+export const remarks = (node: Remarks) => splitRemarks(node.public_remark || node.remark)
+export function RemarkPills({ node, max }: { node: Remarks; max?: number }) {
+  const tags = remarks(node)
+  return !tags.length ? null : (
     <Flow wrap gap={1}>
       {(max ? tags.slice(0, max) : tags).map((tag, i) => <span key={`${tag}-${i}`} title={tag} className="inline-flex max-w-44 truncate rounded-md bg-brand/8 px-1.5 py-0.5 text-[10px] font-medium text-brand ring-1 ring-inset ring-brand/18 dark:bg-brand/12 dark:ring-brand/25">{tag}</span>)}
       {max && tags.length > max && <span className="tnum text-[10px] text-muted-foreground">+{tags.length - max}</span>}
     </Flow>
   )
 }
+
+export const compactSignals = (node: Node, temp?: number) => <>
+  <WorkloadBadges node={node} compact />
+  <EdgeTelemetryPills node={node} compact />
+  {temp && <TempBadge temp={temp} />}
+</>
+
+export const linkRates = (metrics: Node["metrics"]) => <>
+  <span className="text-online">↓{metrics ? compactRate(metrics.net_rx) : "—"}</span>
+  <span className="text-brand">↑{metrics ? compactRate(metrics.net_tx) : "—"}</span>
+</>
 
 export function BillingBadges({ node, targetCurrency, compact = false, showFreeBadge = false, fullRow = false }: { node: Node; targetCurrency: TargetCurrency; compact?: boolean; showFreeBadge?: boolean; fullRow?: boolean }) {
   useLiveRates()

@@ -1,16 +1,7 @@
 import { short as THEME_SHORT } from "../../theme.json"
 import { api } from "@/lib/fleetClient"
-import {
-  getStudioSkin,
-  isStudioSkin,
-  resolveStudioSkin,
-  STUDIO_SKIN_IDS,
-  STUDIO_SKINS,
-  type StudioSkinDef,
-  type StudioSkinId,
-} from "@/lib/studioSkins"
-
-export { getStudioSkin, isStudioSkin, resolveStudioSkin, STUDIO_SKIN_IDS, STUDIO_SKINS, type StudioSkinDef, type StudioSkinId }
+import { STUDIO_SKIN_IDS, type StudioSkinId } from "@/lib/studioSkins"
+export { getStudioSkin, isStudioSkin, resolveStudioSkin, STUDIO_SKIN_IDS, STUDIO_SKINS, type StudioSkinDef, type StudioSkinId } from "@/lib/studioSkins"
 
 const viewModes = ["grid", "compact", "table", "matrix", "map"] as const
 export type ViewMode = typeof viewModes[number]
@@ -26,23 +17,11 @@ export type PlaceholderColor = typeof placeholderColors[number]
 const slaStyles = ["probe_match", "classic", "pill_bar", "dots", "heatmap", "badge_only"] as const
 export type SlaStyle = typeof slaStyles[number]
 
-export type LayoutMeta = {
-  id: LegacyLayoutId
-  name: string
-  enName: string
-  desc: string
-}
-
-export type PaletteMeta = {
-  id: PaletteId
-  name: string
-  swatch: [string, string, string]
-}
-
-export type SkinMeta = {
-  id: SkinId
-  swatch: [string, string, string]
-}
+type Named<T> = { id: T; name: string }
+type Swatch = { swatch: [string, string, string] }
+export type LayoutMeta = Named<LegacyLayoutId> & { enName: string; desc: string }
+export type PaletteMeta = Named<PaletteId> & Swatch
+export type SkinMeta = { id: SkinId } & Swatch
 
 export const LAYOUTS: readonly LayoutMeta[] = [
   { id: "bento", name: "极光便当", enName: "Bento Grid", desc: "2×2 分段仪表 · 均衡圆角卡片" },
@@ -238,146 +217,80 @@ function stripCssEscapes(s: string): string {
     .replace(/\\([\s\S])/g, "$1")
 }
 
-function readCssIdent(s: string, start: number): number {
-  let i = start
-  while (i < s.length) {
-    const ch = s[i]
-    if (ch === "\\") {
-      i++
-      if (i >= s.length) break
-      const hexStart = i
-      while (i < s.length && i - hexStart < 6 && /[0-9a-fA-F]/.test(s[i])) i++
-      if (i > hexStart) {
-        if (s[i] === "\r" && s[i + 1] === "\n") i += 2
-        else if (i < s.length && /[ \t\r\n\f]/.test(s[i])) i++
-      } else {
-        if (s[i] === "\r" && s[i + 1] === "\n") i += 2
-        else i++
-      }
-      continue
-    }
-    if (/[a-zA-Z0-9_-]/.test(ch)) {
-      i++
-      continue
-    }
-    break
+// A hex escape consumes up to six digits and one optional whitespace
+// terminator. A non-hex escape consumes one character (CRLF counts as one).
+function escapeEnd(css: string, start: number) {
+  let end = start
+  while (end < css.length && end - start < 6 && /[0-9a-fA-F]/.test(css[end])) end++
+  if (end === css.length || (end !== start && !/[ \t\r\n\f]/.test(css[end]))) return end
+  return end + (css.startsWith("\r\n", end) ? 2 : 1)
+}
+
+function readCssIdent(css: string, at: number) {
+  while (at < css.length) {
+    const ch = css[at]
+    if (ch === "\\") at = escapeEnd(css, at + 1)
+    else if (/[a-zA-Z0-9_-]/.test(ch)) at++
+    else break
   }
-  return i
+  return at
 }
 
-function skipWs(s: string, start: number): number {
-  let i = start
-  while (i < s.length && /[ \t\r\n\f]/.test(s[i])) i++
-  return i
-}
-
-function findMatchingParen(s: string, openIdx: number): { endIdx: number; closed: boolean } {
-  let j = openIdx + 1
-  let depth = 1
-  let quote: string | null = null
-  while (j < s.length) {
-    const c = s[j]
+// Stop at the outer ')' or the first unquoted declaration boundary.
+function argumentEnd(css: string, open: number) {
+  let depth = 1, quote = "", at = open + 1
+  for (; at < css.length; at++) {
+    const ch = css[at]
     if (quote) {
-      if (c === "\\") {
-        j += 2
-        continue
-      }
-      if (c === quote) quote = null
-      j++
-      continue
-    }
-    if (c === '"' || c === "'") {
-      quote = c
-      j++
-      continue
-    }
-    if (c === "(") {
-      depth++
-      j++
-      continue
-    }
-    if (c === ")") {
-      depth--
-      if (depth === 0) return { endIdx: j, closed: true }
-      j++
-      continue
-    }
-    if (c === ";" || c === "}") {
-      return { endIdx: j, closed: false }
-    }
-    j++
+      if (ch === "\\") at++
+      else if (ch === quote) quote = ""
+    } else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === "(") depth++
+    else if (ch === ")" && --depth === 0) break
+    else if (ch === ";" || ch === "}") break
   }
-  return { endIdx: j, closed: false }
+  return at
+}
+
+function wallpaperToken(arg: string, token: string, plain: boolean) {
+  const quoted = arg.length >= 2 && (arg[0] === '"' || arg[0] === "'") && arg.at(-1) === arg[0]
+  const url = quoted ? arg.slice(1, -1).trim() : arg
+  if (url !== stripCssEscapes(url).trim() || !isValidWallpaperUrl(url)) return "none"
+  return plain ? token : `url("${url}")`
 }
 
 function sanitizeCssTokens(css: string): string {
-  let out = ""
-  let i = 0
-  while (i < css.length) {
-    const ch = css[i]
-    if (/[a-zA-Z_-]/.test(ch) || ch === "\\") {
-      const identEnd = readCssIdent(css, i)
-      if (identEnd > i) {
-        const rawIdent = css.slice(i, identEnd)
-        const decoded = stripCssEscapes(rawIdent).toLowerCase()
-        const afterWs = skipWs(css, identEnd)
-
-        if (decoded === "url" && css[afterWs] === "(") {
-          const { endIdx, closed } = findMatchingParen(css, afterWs)
-          const rawArg = css.slice(afterWs + 1, endIdx).trim()
-          let unwrapped = rawArg
-          if (
-            rawArg.length >= 2 &&
-            ((rawArg[0] === '"' && rawArg[rawArg.length - 1] === '"') ||
-              (rawArg[0] === "'" && rawArg[rawArg.length - 1] === "'"))
-          ) {
-            unwrapped = rawArg.slice(1, -1).trim()
-          }
-          const unescapedArg = stripCssEscapes(unwrapped).trim()
-          const safe = closed && unwrapped === unescapedArg && isValidWallpaperUrl(unescapedArg)
-          if (safe) {
-            out += rawIdent.toLowerCase() === "url" ? css.slice(i, endIdx + 1) : `url("${unescapedArg}")`
-          } else {
-            out += "none"
-          }
-          i = closed ? endIdx + 1 : endIdx
-          continue
-        }
-
-        if (decoded === "expression" && css[afterWs] === "(") {
-          const { endIdx, closed } = findMatchingParen(css, afterWs)
-          i = closed ? endIdx + 1 : endIdx
-          continue
-        }
-
-        if (decoded === "-moz-binding" || decoded === "behavior") {
-          if (css[afterWs] === ":") {
-            let j = afterWs + 1
-            while (j < css.length && css[j] !== ";" && css[j] !== "}" && css[j] !== "\n" && css[j] !== "\r") j++
-            if (css[j] === ";") j++
-            i = j
-            continue
-          }
-          if (decoded === "-moz-binding") {
-            i = identEnd
-            continue
-          }
-        }
-
-        if ((decoded === "javascript" || decoded === "vbscript") && css[afterWs] === ":") {
-          i = afterWs + 1
-          continue
-        }
-
-        out += rawIdent
-        i = identEnd
-        continue
-      }
+  let result = "", cursor = 0
+  while (cursor < css.length) {
+    const start = cursor
+    if (!/[a-zA-Z_\\-]/.test(css[start])) {
+      result += css[cursor++]
+      continue
     }
-    out += ch
-    i++
+    cursor = readCssIdent(css, start)
+    const ident = css.slice(start, cursor)
+    const key = stripCssEscapes(ident).toLowerCase()
+    let next = cursor
+    while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
+
+    if ((key === "url" || key === "expression") && css[next] === "(") {
+      const end = argumentEnd(css, next)
+      const closed = css[end] === ")"
+      cursor = closed ? end + 1 : end
+      if (key === "url") {
+        result += closed
+          ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
+          : "none"
+      }
+    } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {
+      cursor = next + 1
+      while (cursor < css.length && !/[;}\n\r]/.test(css[cursor])) cursor++
+      if (css[cursor] === ";") cursor++
+    } else if (css[next] === ":" && (key === "javascript" || key === "vbscript")) {
+      cursor = next + 1
+    } else if (key !== "-moz-binding") result += ident
   }
-  return out
+  return result
 }
 
 /**
@@ -408,6 +321,13 @@ export function sanitizeCustomCss(raw: string): string {
   }
 
   return css.trim().slice(0, MAX_CUSTOM_CSS_LEN)
+}
+
+export function hoverHistory(config: HoverPanoramaConfig | null) {
+  const ping = config?.hover_show_latency
+  const resources = config?.hover_show_resources
+  const series = ping ? resources ? "all" : "ping" : "metrics"
+  return { needsHistory: Boolean(ping || resources), series } as const
 }
 
 export function hasAnyHoverSection(cfg: HoverPanoramaConfig): boolean {
@@ -472,8 +392,9 @@ export function normalizeConfig(saved: Record<string, unknown>): ThemeConfig {
   return cfg
 }
 
-export function loadConfig(): Promise<ThemeConfig> {
-  return api<Record<string, unknown>>(`/themes/${THEME_SHORT}/config`)
-    .then(normalizeConfig)
-    .catch(() => DEFAULT_CONFIG)
+export const loadConfig = async (): Promise<ThemeConfig> => {
+  try {
+    const settings = await api<Record<string, unknown>>(`/themes/${THEME_SHORT}/config`)
+    return normalizeConfig(settings)
+  } catch { return DEFAULT_CONFIG }
 }

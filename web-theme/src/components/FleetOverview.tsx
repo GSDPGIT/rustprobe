@@ -1,6 +1,5 @@
-import { Flow, Columns, Stack } from "@/components/Layout"
-import type { ComponentChildren } from "preact"
-import { useId } from "preact/hooks"
+import { Inline, drawing, spark, Flow, Columns, Stack } from "@/components/Layout"
+import { useId, useMemo } from "preact/hooks"
 import { speedHistory, type Node } from "@/lib/fleetClient"
 import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/appearanceSchema"
 import { IconActivity, IconArrowDown, IconArrowUp, IconCpu, IconGauge, IconServer, IconWallet } from "@/components/Glyphs"
@@ -16,66 +15,72 @@ function BandwidthSpark({ samples }: { samples: { rx: number; tx: number }[] }) 
   const trace = (get: (pt: { rx: number; tx: number }) => number) =>
     pts.map((pt, i) => `${i ? "L" : "M"}${((i / span) * W).toFixed(1)},${(H - 2 - (get(pt) / peak) * (H - 5)).toFixed(1)}`).join("")
   const rxPath = trace((s) => s.rx), txPath = trace((s) => s.tx)
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-8 w-full overflow-hidden" aria-hidden="true">
+  return spark(W, H, { className: "h-8 w-full overflow-hidden" }, <>
       <defs><linearGradient id={fillId} x1="0" y1="0" x2="0" y2={H} gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="var(--online)" stop-opacity="0.32" /><stop offset="100%" stop-color="var(--online)" stop-opacity="0" /></linearGradient></defs>
       <path d={`${rxPath}L${W},${H}L0,${H}Z`} fill={`url(#${fillId})`} />
       <path d={txPath} fill="none" stroke="var(--brand)" stroke-width={1.3} stroke-opacity={0.75} vector-effect="non-scaling-stroke" />
       <path d={rxPath} fill="none" stroke="var(--online)" stroke-width={1.6} vector-effect="non-scaling-stroke" />
-    </svg>
-  )
+  </>)
 }
 
 const HealthGauge = ({ pct }: { pct: number }) => (
   <div className="relative grid size-10 shrink-0 place-items-center">
-    <svg viewBox="0 0 36 36" className="size-10 -rotate-90">
+    {drawing(36, 36, { className: "size-10 -rotate-90" }, <>
       <circle cx="18" cy="18" r={GAUGE_R} fill="none" stroke="var(--bar-track)" stroke-width="3.2" />
       <circle cx="18" cy="18" r={GAUGE_R} fill="none" stroke={pct >= 95 ? "var(--online)" : pct >= 70 ? "var(--warn)" : "var(--danger)"}
         stroke-opacity={pct > 0 ? 1 : 0} stroke-width="3.2" stroke-linecap="round" stroke-dasharray={GAUGE_C}
         stroke-dashoffset={GAUGE_C * (1 - pct / 100)} className="transition-[stroke-dashoffset,stroke-opacity] duration-500" />
-    </svg>
+    </>)}
     <span className="tnum absolute text-[10px] font-semibold text-foreground">{Math.round(pct)}%</span>
   </div>
 )
 
-const KpiTile = ({ shellClass, icon, title, badge, editorial, children }: {
-  shellClass: string; icon: ComponentChildren; title: string; badge?: ComponentChildren; editorial: boolean; children: ComponentChildren
+const KpiTile = ({ shellClass, icon, title, badge, editorial, wide, children }: {
+  shellClass: string; icon: preact.ComponentChildren; title: string; badge?: preact.ComponentChildren; editorial: boolean; wide?: boolean; children: preact.ComponentChildren
 }) => (
-  <div className={shellClass}>
+  <Flow column split align="stretch" gap={0} className={cn(shellClass, wide && "col-span-2 lg:col-span-1")}>
     <Flow split className="text-xs text-muted-foreground">
-      <span className={cn("inline-flex items-center gap-1.5 font-medium", editorial && "text-[10.5px] uppercase tracking-wider")}>{!editorial && icon}{title}</span>
+      <Inline gap={1.5} className={cn("font-medium", editorial && "text-[10.5px] uppercase tracking-wider")}>{!editorial && icon}{title}</Inline>
       {badge}
     </Flow>
     {children}
-  </div>
+  </Flow>
 )
 
-export function FleetOverview({ nodes, group, layout = "s317", showBilling, targetCurrency }: {
-  nodes: Node[]; group: string | null; layout?: LayoutId; showBilling: boolean; targetCurrency: TargetCurrency
-}) {
-  const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
+function summarize(fleet: Node[]) {
   let online = 0
   const fallbackIo = { rx: 0, tx: 0 }
   let coresTotal = 0, memTotal = 0, memUsed = 0, diskTotal = 0, diskUsed = 0, dayBytes = 0, monthRx = 0, monthTx = 0, allTimeBytes = 0, slaSum = 0, slaCount = 0
   let peakNode: Node | null = null
 
-  for (const n of nodes) {
+  for (const n of fleet) {
     coresTotal += n.cpu_cores; memTotal += n.mem_total; diskTotal += n.disk_total
     dayBytes += n.day_rx + n.day_tx; monthRx += n.month_rx; monthTx += n.month_tx; allTimeBytes += n.total_rx + n.total_tx
     if (typeof n.sla_30d === "number") { slaSum += n.sla_30d; slaCount++ }
-    if (n.online) {
-      online++
-      if (n.metrics) {
-        fallbackIo.rx += n.metrics.net_rx ?? 0
-        fallbackIo.tx += n.metrics.net_tx ?? 0
-        memUsed += n.metrics.mem_used; diskUsed += n.metrics.disk_used
-        if (!peakNode || n.metrics.cpu > (peakNode.metrics?.cpu ?? -1)) peakNode = n
-      }
+    if (!n.online) continue
+    online++
+    const live = n.metrics
+    if (live) {
+      fallbackIo.rx += live.net_rx ?? 0
+      fallbackIo.tx += live.net_tx ?? 0
+      memUsed += live.mem_used
+      diskUsed += live.disk_used
+      if (!peakNode || live.cpu > (peakNode.metrics?.cpu ?? -1)) peakNode = n
     }
   }
 
-  const onlineRatio = nodes.length ? (online / nodes.length) * 100 : 0
+  const onlineRatio = fleet.length ? (online / fleet.length) * 100 : 0
   const meanSla = slaCount ? slaSum / slaCount : null
+  return { online, coresTotal, memTotal, memUsed, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
+    allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla }
+}
+
+export function FleetOverview({ nodes, group, layout = "s317", showBilling, targetCurrency }: {
+  nodes: Node[]; group: string | null; layout?: LayoutId; showBilling: boolean; targetCurrency: TargetCurrency
+}) {
+  const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
+  const { online, coresTotal, memTotal, memUsed, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
+    allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla } = useMemo(() => summarize(nodes), [nodes])
   const samples = speedHistory.get(group) ?? []
   const currentIo = samples.at(-1) ?? fallbackIo
   const costSummary = showBilling ? fleetBilling(nodes, targetCurrency) : null
@@ -84,7 +89,8 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
   const isEditorial = layout === "editorial", isTerminal = layout === "terminal" || skin?.arch === "terminal-hud"
   const isBlade = layout === "quitaview" || skin?.arch === "blade-wide"
   const isCapsule = layout === "komari" || layout === "glass" || skin?.arch === "capsule-rings" || skin?.arch === "capsule-bars"
-  const tileShell = (extra?: string) => cn("flex flex-col justify-between p-3.5", isEditorial ? "editorial-grid-cell bg-card" : cn("surface", isBlade && "rounded-[16px]", isCapsule && "rounded-2xl", isTerminal && "rounded-md font-mono"), extra)
+  const tileShell = cn("p-3.5", isEditorial ? "editorial-grid-cell bg-card" : cn("surface", isBlade && "rounded-[16px]", isCapsule && "rounded-2xl", isTerminal && "rounded-md font-mono"))
+  const shell = { shellClass: tileShell, editorial: isEditorial }
   const statusChips = lang === "zh-CN" ? fleetParts(nodes) : [online === nodes.length ? t("online") : `${nodes.length - online} ${t("offline")}`]
   const isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
 
@@ -96,7 +102,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
   return (
     <section aria-label={isEn ? "Fleet Overview" : isJa ? "フリート概要" : "全局状态汇总"}
       className={cn("rp-overview", isEditorial ? "grid grid-cols-2 gap-px overflow-hidden rounded-[4px] border border-border bg-border" : "grid grid-cols-2 gap-3", hasCostTile ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
-      <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconServer className="size-3.5 text-brand" />} title={isTerminal ? "[HEALTH]" : t("healthTitle")}
+      <KpiTile {...shell} icon={<IconServer className="size-3.5 text-brand" />} title={isTerminal ? "[HEALTH]" : t("healthTitle")}
         badge={meanSla !== null && <span className="tnum rounded-full bg-online/10 px-1.5 py-0.5 text-[10px] font-medium text-online">SLA {meanSla.toFixed(2)}%</span>}>
         <Flow split className="mt-2">
           <div>
@@ -107,7 +113,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
         </Flow>
       </KpiTile>
 
-      <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconGauge className="size-3.5 text-online" />} title={isTerminal ? "[NET·IO]" : t("bandwidthTitle")}>
+      <KpiTile {...shell} icon={<IconGauge className="size-3.5 text-online" />} title={isTerminal ? "[NET·IO]" : t("bandwidthTitle")}>
         <Columns gap={0.5} className="tnum mt-1.5 grid-cols-1 text-xs font-semibold">
           <span className="inline-flex items-center gap-1 text-foreground"><IconArrowDown className="size-3 text-online" />{rate(currentIo.rx)}</span>
           <span className="inline-flex items-center gap-1 text-foreground/85"><IconArrowUp className="size-3 text-brand" />{rate(currentIo.tx)}</span>
@@ -115,7 +121,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
         <div className="mt-1.5"><BandwidthSpark samples={samples} /></div>
       </KpiTile>
 
-      <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconActivity className="size-3.5 text-brand" />} title={isTerminal ? "[TRAFFIC]" : t("trafficTitle")}
+      <KpiTile {...shell} icon={<IconActivity className="size-3.5 text-brand" />} title={isTerminal ? "[TRAFFIC]" : t("trafficTitle")}
         badge={<span className="tnum text-[10px] text-muted-foreground">{t("todayPrefix")} {bytes(dayBytes)}</span>}>
         <div className="tnum mt-1.5 text-lg font-semibold tracking-tight text-foreground">{bytes(monthRx + monthTx)}</div>
         <Flow wrap split gap={1} className="tnum mt-1.5 text-[11px] text-muted-foreground">
@@ -123,7 +129,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
         </Flow>
       </KpiTile>
 
-      <KpiTile shellClass={tileShell()} editorial={isEditorial} icon={<IconCpu className="size-3.5 text-brand" />} title={isTerminal ? "[COMPUTE]" : t("computeTitle")}
+      <KpiTile {...shell} icon={<IconCpu className="size-3.5 text-brand" />} title={isTerminal ? "[COMPUTE]" : t("computeTitle")}
         badge={<span className="tnum font-medium text-foreground">{coresTotal} {t("coresUnit")}</span>}>
         <Stack space={1} className="tnum mt-1.5 text-xs">
           <Flow split><span className="text-muted-foreground">{t("mem")}</span><span className="font-medium text-foreground">{pair(memUsed, memTotal)}</span></Flow>
@@ -135,7 +141,7 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
       </KpiTile>
 
       {hasCostTile && costSummary && (
-        <KpiTile shellClass={tileShell("col-span-2 lg:col-span-1")} editorial={isEditorial} icon={<IconWallet className="size-3.5 text-online" />} title={isTerminal ? "[ASSETS]" : t("billingTitle")}
+        <KpiTile {...shell} wide icon={<IconWallet className="size-3.5 text-online" />} title={isTerminal ? "[ASSETS]" : t("billingTitle")}
           badge={<span title={fxHint} className="inline-flex cursor-help items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{fxState.source === "live" && <span className="size-1.5 rounded-full bg-online" />}{targetCurrency}</span>}>
           <Flow split align="baseline" className="mt-1.5">
             <div className="tnum text-lg font-semibold tracking-tight text-online">{t("remPrefix")} {shortMoney(costSummary.remaining, targetCurrency)}</div>

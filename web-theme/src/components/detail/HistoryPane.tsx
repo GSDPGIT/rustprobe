@@ -1,5 +1,5 @@
 import { useSeries } from "@/lib/lifetime"
-import { Action, Flow, Stack, Tiles } from "@/components/Layout"
+import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useEffect, useMemo, useState } from "preact/hooks"
 import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
@@ -125,8 +125,8 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
       </Flow>
 
       {tab === "e2e" ? <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
-        : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="surface h-52 animate-pulse bg-muted/40" />)}</div>
-        : err ? <div className="surface py-12 text-center text-sm text-danger">读取历史监控数据失败：{err}<Action onClick={refresh} className="ml-2 underline">重试</Action></div>
+        : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <Skeleton key={i} height="h-52" />)}</div>
+        : err ? <EmptyPanel size="small" error>读取历史监控数据失败：{err}<Action onClick={refresh} className="ml-2 underline">重试</Action></EmptyPanel>
         : data ? (
           <Stack>
             {tab === "all" && nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />}
@@ -146,7 +146,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
                   )}
                 />
               </Stack>
-            ) : <div className="surface py-12 text-center text-sm text-muted-foreground">该时间窗口暂无系统资源采样记录</div>)}
+            ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
             {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
           </Stack>
         ) : null}

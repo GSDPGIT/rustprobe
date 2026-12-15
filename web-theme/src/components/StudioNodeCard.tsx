@@ -1,6 +1,6 @@
 import { useMemo } from "preact/hooks"
 import type { ComponentChildren } from "preact"
-import { Tracks, Action, FlexItem, Flow, Tiles } from "@/components/Layout"
+import { spark, Tracks, Action, FlexItem, Flow, Tiles } from "@/components/Layout"
 import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
@@ -22,28 +22,48 @@ const pctText = (v: number | null) => (v !== null ? `${Math.round(v)}%` : "—")
 const clampPct = (v: number | null) => (v === null ? 0 : Math.min(100, Math.max(0, Math.round(v))))
 
 function BarSeries(p: { samples: Sample[]; rgbTop: string; rgbBot: string; glowRgb: string | null; h: number; mode: "needle" | "bold"; wPx?: number; sharp?: boolean; latColor?: boolean }) {
-  const n = Math.max(1, p.samples.length)
   const needle = p.mode === "needle"
+  const width = needle ? `${p.wPx ?? 3}px` : undefined
+  const borderRadius = p.sharp ? "1px" : needle ? "999px" : "3px 3px 1.5px 1.5px"
+  const mark = cn(needle ? "shrink-0" : "flex-1", "transition-transform duration-150 hover:scale-y-110")
+  const steps = opacitySteps(p.mode, p.samples.length)
   return (
     <div className={needle ? "flex w-full items-end justify-between gap-[2px]" : "flex w-full items-end gap-[2.5px]"} style={{ height: `${p.h}px` }}>
       {p.samples.map((b, i) => {
-        const t = n > 1 ? i / (n - 1) : 1
-        const ease = Math.pow(t, needle ? 1.35 : 1.3)
-        const a1 = ((needle ? 0.2 : 0.22) + (needle ? 0.8 : 0.78) * ease).toFixed(2)
-        const a2 = ((needle ? 0.08 : 0.1) + (needle ? 0.48 : 0.54) * ease).toFixed(2)
+        const { t, a1, a2 } = steps[i]
         const lat = p.latColor ? latencyGradientFor(b.ms, b.ok, p.rgbTop, p.rgbBot, ERR_RGB) : null
         const top = lat ? lat.topRgb : b.ok ? p.rgbTop : ERR_RGB
         const bot = lat ? lat.botRgb : b.ok ? p.rgbBot : ERR_RGB
-        const glow = b.ok && p.glowRgb && t > (needle ? 0.62 : 0.68) && b.pct > (needle ? 44 : 48)
-          ? `0 0 ${needle ? Math.round(5 + t * 8) : 8}px rgba(${lat ? lat.topRgb : p.glowRgb},${((needle ? 0.22 : 0.2) + t * (needle ? 0.42 : 0.34)).toFixed(2)})`
-          : undefined
-        return (
-          <div key={i} title={b.tip} className={needle ? "shrink-0 transition-transform duration-150 hover:scale-y-110" : "flex-1 transition-transform duration-150 hover:scale-y-110"} style={{ width: needle ? `${p.wPx ?? 3}px` : undefined, height: `${b.pct}%`, borderRadius: p.sharp ? "1px" : needle ? "999px" : "3px 3px 1.5px 1.5px", background: gradient(top, bot, a1, a2), boxShadow: glow }} />
-        )
+        const bright = b.ok && p.glowRgb && t > (needle ? 0.62 : 0.68) && b.pct > (needle ? 44 : 48)
+        const boxShadow = bright ? `0 0 ${steps[i].blur}px rgba(${lat?.topRgb ?? p.glowRgb},${steps[i].alpha})` : undefined
+        const style = { width, height: `${b.pct}%`, borderRadius, background: gradient(top, bot, a1, a2), boxShadow }
+        return <div key={i} title={b.tip} className={mark} style={style} />
       })}
     </div>
   )
 }
+
+// Only the mark shape and sample count affect this ramp, not the node.
+// Bound it to the two most recent widths for each mark type.
+function opacitySteps(mode: "needle" | "bold", length: number) {
+  const ramps = opacityCache[mode]
+  const hit = ramps.find(series => series.length === length)
+  if (hit) return hit
+  const steps = Array.from({ length }, (_, i) => opacityStep(length > 1 ? i / (length - 1) : 1, mode === "needle"))
+  if (ramps.length === 2) ramps.shift()
+  ramps.push(steps)
+  return steps
+}
+
+function opacityStep(t: number, needle: boolean) {
+  const ease = Math.pow(t, needle ? 1.35 : 1.3)
+  const a1 = ((needle ? 0.2 : 0.22) + (needle ? 0.8 : 0.78) * ease).toFixed(2)
+  const a2 = ((needle ? 0.08 : 0.1) + (needle ? 0.48 : 0.54) * ease).toFixed(2)
+  const alpha = ((needle ? 0.22 : 0.2) + t * (needle ? 0.42 : 0.34)).toFixed(2)
+  return { t, a1, a2, alpha, blur: needle ? Math.round(5 + t * 8) : 8 }
+}
+type Ramp = ReturnType<typeof opacityStep>[]
+const opacityCache: Record<"needle" | "bold", Ramp[]> = { needle: [], bold: [] }
 
 // Adjacent cards use the same palette and day count. Keep just the current
 // ramp, not a per-node cache or any user data.
@@ -103,12 +123,10 @@ const ticks = Array.from({ length: 16 }, (_, i) => ({
 function SparkArea({ samples, stroke, fillRgb, h = 28 }: { samples: Sample[]; stroke: string; fillRgb: string; h?: number }) {
   const w = 240, n = Math.max(2, samples.length)
   const pts = samples.map((b, i) => `${((i / (n - 1)) * w).toFixed(1)},${(h - (b.pct / 100) * (h - 4) - 2).toFixed(1)}`).join(" ")
-  return (
-    <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} preserveAspectRatio="none" className="block" aria-hidden="true">
+  return spark(w, h, { width: "100%", height: h, className: "block" }, <>
       <polygon points={`0,${h} ${pts} ${w},${h}`} fill={`rgba(${fillRgb},0.14)`} />
       <polyline points={pts} fill="none" stroke={stroke} stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-    </svg>
-  )
+  </>)
 }
 
 function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: { pctVal: number | null; size?: number; stroke?: number; track: string; fill: string; fg: string; label: string }) {
@@ -127,17 +145,19 @@ function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: {
   )
 }
 
-export const StudioNodeCard = memo(function StudioNodeCard(p: {
+export type Card = {
   node: Node; skin: StudioSkinDef; showBilling: boolean; showCardRoutes?: boolean; showCardUnlocks?: boolean; showSla?: boolean; slaStripBars?: number
   targetCurrency: TargetCurrency; focusProbes?: FocusProbeItem[]; pushChecks?: PublicPushCheck[]; probeStripBars?: number; pushStripBars?: number
   probePlaceholder?: ProbePlaceholderConfig; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
   onHoverEnter?: (node: Node, el: HTMLElement, clientY: number) => void
   onHoverLeave?: (nodeId: number, clientX: number, clientY: number, relatedTarget: EventTarget | null) => void
-}) {
+}
+
+export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const { node, skin, showBilling, showCardRoutes = false, showCardUnlocks = false, showSla = true, slaStripBars = 30, targetCurrency, focusProbes, pushChecks, probeStripBars = 24, pushStripBars = 24, probePlaceholder, onOpen, onShare, onWarmDetail, onHoverEnter, onHoverLeave } = p
   const { lang } = useI18n()
   const en = lang.startsWith("en"), ja = lang.startsWith("ja")
-  const m = node.metrics
+  const { metrics: m } = node
   const dep = deployed(node), maint = isInMaintenance(node), down = dep && !node.online
   const base = baseOf(node), mUsed = monthUsage(node)
   const dimCls = down ? "opacity-35 blur-[2px]" : ""

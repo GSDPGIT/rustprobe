@@ -1,5 +1,43 @@
-import { useEffect, useState } from "preact/hooks"
+import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import { onWindow } from "../../../web-shared/viewport"
+
+// Cache the module, not component state. Each consumer can also warm it on intent.
+export function lazyWidget<T>(load: () => Promise<T>) {
+  let request: Promise<T> | undefined
+  return function useWidget(visible = false) {
+    const [widget, setWidget] = useState<T | null>(null)
+    const warm = useCallback(() => {
+      void (request ??= load()).then(view => setWidget(() => view))
+    }, [])
+    useEffect(() => { if (visible) warm() }, [visible, warm])
+    return [widget, warm] as const
+  }
+}
+
+export function observable<T>(initial: T) {
+  let value = initial
+  const current = () => value
+  const listeners = new Set<() => void>()
+  function subscribe(refresh: () => void) {
+    listeners.add(refresh)
+    return () => { listeners.delete(refresh) }
+  }
+  function publish(next: T) {
+    value = next
+    listeners.forEach(refresh => refresh())
+    return next
+  }
+  function useSnapshot() {
+    const [snapshot, update] = useState(current)
+    useEffect(() => {
+      const sync = () => update(() => value)
+      sync()
+      return subscribe(sync)
+    }, [])
+    return snapshot
+  }
+  return { current, subscribe, publish, useSnapshot }
+}
 
 export function useEscape(close: () => void) {
   useEffect(() => onWindow("keydown", e => {
@@ -7,13 +45,58 @@ export function useEscape(close: () => void) {
   }), [close])
 }
 
-export function useRefresh(period: number, read: (background: boolean) => void, invalidate: () => void, deps: unknown[]) {
+export function poll(period: number, read: (background: boolean) => void, invalidate: () => void) {
+  read(false)
+  const timer = window.setInterval(() => read(true), period)
+  return () => {
+    invalidate()
+    window.clearInterval(timer)
+  }
+}
+
+// Status coalesces outstanding reads, whereas changing a matrix window
+// supersedes the previous result. Neither may publish after disposal.
+export function usePolling<T>(period: number, read: () => Promise<T>, deps: unknown[], options?: {
+  singleFlight?: boolean
+  reset?: () => void
+}) {
+  const flight = useRef<Promise<T> | null>(null)
+  const [state, set] = useState({ data: null as T | null, lastSuccess: null as Date | null, loading: true, err: "" })
+  const refresh = useCallback((quiet = false) => {
+    if (options?.singleFlight && flight.current) return
+    if (!quiet || !options?.singleFlight) {
+      set(previous => ({
+        ...previous,
+        loading: !quiet || previous.loading,
+        err: options?.singleFlight ? previous.err : "",
+      }))
+    }
+    const request = flight.current = read()
+    void request.then(data => {
+      if (flight.current === request) set({ data, lastSuccess: new Date(), loading: false, err: "" })
+    }).catch(reason => {
+      if (flight.current !== request) return
+      const err = reason instanceof Error && reason.message ? reason.message : "刷新失败"
+      set(previous => ({ ...previous, loading: false, err }))
+    }).finally(() => {
+      if (flight.current === request) flight.current = null
+    })
+  }, deps)
   useEffect(() => {
-    read(false)
-    const timer = window.setInterval(() => read(true), period)
+    options?.reset?.()
+    return poll(period, refresh, () => { flight.current = null })
+  }, [refresh, period])
+  return [state, refresh] as const
+}
+
+// A completed request belongs only to the render that started it.
+export function useCurrent(start: (live: () => boolean) => void | (() => void), deps: unknown[]) {
+  useEffect(() => {
+    let stale = false
+    const release = start(() => !stale)
     return () => {
-      invalidate()
-      window.clearInterval(timer)
+      stale = true
+      release?.()
     }
   }, deps)
 }
@@ -23,20 +106,14 @@ export function useRefresh(period: number, read: (background: boolean) => void, 
 export function useSeries<T>(key: string, read: () => Promise<T>, active: boolean, warm?: () => T | null) {
   const cached = active && warm ? warm() : null
   const [result, update] = useState(() => ({ key: cached ? key : "", data: cached, err: "" }))
-  useEffect(() => {
+  useCurrent(live => {
     if (!active) return
     const snapshot = warm?.()
-    if (snapshot) {
-      update({ key, data: snapshot, err: "" })
-      return
-    }
-    let current = true
-    read().then(data => {
-      if (current) update({ key, data, err: "" })
-    }, (error: Error) => {
-      if (current) update({ key, data: null, err: error?.message ?? "" })
-    })
-    return () => { current = false }
+    if (snapshot) update({ key, data: snapshot, err: "" })
+    else read().then(
+      data => live() && update({ key, data, err: "" }),
+      error => live() && update({ key, data: null, err: error?.message ?? "" }),
+    )
   }, [key, active])
   const pending = key !== result.key
   return { data: pending ? cached : result.data, err: pending ? "" : result.err, loading: active && pending && cached === null }

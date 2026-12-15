@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks"
+import { observable } from "./lifetime"
 
 export type LangCode = "zh-CN" | "en-US" | "ja-JP"
 
@@ -128,97 +128,39 @@ export function normalizeLang(raw?: string | null): LangCode {
   return "zh-CN"
 }
 
-let currentLang: LangCode = "zh-CN"
-let activeDict: I18nDict = ZH_DICT
+const locale = observable<{ lang: LangCode; dict: I18nDict }>({ lang: "zh-CN", dict: ZH_DICT })
 const dictCache: Partial<Record<LangCode, I18nDict>> = { "zh-CN": ZH_DICT }
-const listeners = new Set<() => void>()
-
-function notify() {
-  for (const fn of listeners) fn()
-}
-
-export function getLang(): LangCode {
-  return currentLang
-}
-
-export function t(key: I18nKey): string {
-  return activeDict[key] ?? ZH_DICT[key]
-}
+export const getLang = () => locale.current().lang
+export const t = (key: I18nKey): string => locale.current().dict[key] ?? ZH_DICT[key]
 
 let loadSeq = 0
-
-export async function setLang(input: LangCode | "zh" | "en" | "ja" | "jp"): Promise<I18nDict> {
-  const next = normalizeLang(input)
+async function activate(lang: LangCode) {
   const seq = ++loadSeq
-  try {
-    localStorage.setItem("rustprobe_lang", next)
-  } catch {}
-  if (typeof document !== "undefined") {
-    document.documentElement.lang = next
-  }
-
-  const cached = dictCache[next]
-  if (cached) {
-    currentLang = next
-    activeDict = cached
-    notify()
-    return cached
-  }
-
-  const loaded =
-    next === "en-US"
-      ? (await import("./locales/en")).EN_DICT
-      : (await import("./locales/ja")).JA_DICT
-
-  dictCache[next] = loaded
-  if (seq === loadSeq) {
-    currentLang = next
-    activeDict = loaded
-    notify()
-  }
-  return loaded
+  if (typeof document !== "undefined") document.documentElement.lang = lang
+  const dict = dictCache[lang] ??= lang === "en-US"
+    ? (await import("./locales/en")).EN_DICT
+    : (await import("./locales/ja")).JA_DICT
+  if (seq === loadSeq) locale.publish({ lang, dict })
+  return dict
 }
 
-// Restore visitor language preference on startup (?lang=en|zh|ja takes session priority)
-;(() => {
+export async function setLang(input: LangCode | "zh" | "en" | "ja" | "jp"): Promise<I18nDict> {
+  const lang = normalizeLang(input)
+  try { localStorage.setItem("rustprobe_lang", lang) } catch { /* storage is optional */ }
+  return activate(lang)
+}
+
+// URL preferences last for this visit only.
+function restoreLanguage() {
   try {
-    const urlLang = typeof location !== "undefined" ? new URLSearchParams(location.search).get("lang") : null
-    if (urlLang) {
-      const code = normalizeLang(urlLang)
-      if (code !== "zh-CN") {
-        const seq = ++loadSeq
-        if (typeof document !== "undefined") document.documentElement.lang = code
-        const loader =
-          code === "en-US"
-            ? import("./locales/en").then((m) => m.EN_DICT)
-            : import("./locales/ja").then((m) => m.JA_DICT)
-        void loader.then((loaded) => {
-          dictCache[code] = loaded
-          if (seq === loadSeq) {
-            currentLang = code
-            activeDict = loaded
-            notify()
-          }
-        })
-      }
-      return
-    }
-    const saved = localStorage.getItem("rustprobe_lang")
-    if (saved) {
-      const code = normalizeLang(saved)
-      if (code !== "zh-CN") void setLang(code)
-    }
-  } catch {}
-})()
+    const override = typeof location !== "undefined" && new URLSearchParams(location.search).get("lang")
+    const lang = normalizeLang(override || localStorage.getItem("rustprobe_lang") || "zh-CN")
+    if (lang !== "zh-CN") void (override ? activate(lang) : setLang(lang))
+  } catch { /* storage is optional */ }
+}
+restoreLanguage()
 
 export function useI18n() {
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    const onUpdate = () => setTick((v) => v + 1)
-    listeners.add(onUpdate)
-    return () => {
-      listeners.delete(onUpdate)
-    }
-  }, [])
-  return { lang: currentLang, t, setLang }
+  const { lang } = locale.useSnapshot()
+  return { lang, t, setLang }
 }

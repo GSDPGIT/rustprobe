@@ -1,10 +1,10 @@
 import { Inline, Tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
 import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
-import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/NodeSignals"
+import { CountryFlag, compactSignals, linkRates, StatusBadge } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
 import { liveMetrics, compactRate, isInMaintenance, percent, rate } from "@/lib/readings"
-import { useI18n } from "@/lib/i18n"
+import { t as translate, useI18n } from "@/lib/i18n"
 
 const W = 1000
 const H = 480
@@ -256,10 +256,62 @@ export type MapProps = {
   onShare: (node: Node) => void; onWarmDetail: () => void
 }
 
+const regionNode = (
+  node: Node, metrics: Node["metrics"], warm: MapProps["onWarmDetail"], open: MapProps["onOpen"], share: MapProps["onShare"],
+) => (
+  <div key={node.id} onPointerEnter={warm} onClick={() => open(node.id)}
+    className="group cursor-pointer rounded-xl border border-border/70 bg-muted/25 p-2.5 transition-colors hover:border-brand/45 hover:bg-accent/50">
+    <Flow split>
+      <span className="truncate text-xs font-semibold text-foreground group-hover:text-brand">{node.name}</span>
+      <Flow fixed gap={1}>
+        <Action title={translate("sharePoster")} onClick={event => { event.stopPropagation(); share(node) }}
+          className="rounded p-1 text-muted-foreground hover:bg-card hover:text-brand">
+          <IconShare className="size-3" />
+        </Action>
+        <StatusBadge node={node} compact />
+      </Flow>
+    </Flow>
+    <Flow wrap split className="mt-1.5 text-[11px] text-muted-foreground">
+      <Flow wrap gap={1.5} className="tnum">
+        <span>CPU {metrics ? `${metrics.cpu.toFixed(0)}%` : "—"}</span>
+        <span>MEM {metrics ? `${percent(metrics.mem_used, metrics.mem_total).toFixed(0)}%` : "—"}</span>
+        {compactSignals(node)}
+      </Flow>
+      <Flow gap={1.5} className="tnum font-medium text-foreground">{linkRates(metrics)}</Flow>
+    </Flow>
+  </div>
+)
+
 export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   const uid = useId()
   const dotsPatternId = `map-dots-${uid}`
   const arcGradId = `arc-pulse-${uid}`
+  const geography = useMemo(() => (
+    <>
+      <defs>
+        <pattern id={dotsPatternId} width="8" height="8" patternUnits="userSpaceOnUse">
+          <circle cx="2" cy="2" r="1" fill="currentColor" fill-opacity="0.22" />
+        </pattern>
+        <linearGradient id={arcGradId} x1="0" y1="0" x2={W} y2="0" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="var(--brand)" stop-opacity="0.85" />
+          <stop offset="50%" stop-color="var(--online)" stop-opacity="0.95" />
+          <stop offset="100%" stop-color="var(--brand)" stop-opacity="0.85" />
+        </linearGradient>
+      </defs>
+
+      {graticule}
+
+      {/* Continents silhouette + dot-matrix tech texture */}
+      <g className="text-brand/70 dark:text-brand/85">
+        {land.map(shape => (
+          <g key={shape.d}>
+            <path {...shape} />
+            <path d={shape.d} fill={`url(#${dotsPatternId})`} />
+          </g>
+        ))}
+      </g>
+    </>
+  ), [dotsPatternId, arcGradId])
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
   const { clusters, arcs, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
@@ -366,28 +418,7 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
             className="pointer-events-none absolute inset-0 z-10 h-full w-full"
           />
           <svg viewBox={`0 0 ${W} ${H}`} className="relative z-20 block h-auto w-full select-none">
-            <defs>
-              <pattern id={dotsPatternId} width="8" height="8" patternUnits="userSpaceOnUse">
-                <circle cx="2" cy="2" r="1" fill="currentColor" fill-opacity="0.22" />
-              </pattern>
-              <linearGradient id={arcGradId} x1="0" y1="0" x2={W} y2="0" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="var(--brand)" stop-opacity="0.85" />
-                <stop offset="50%" stop-color="var(--online)" stop-opacity="0.95" />
-                <stop offset="100%" stop-color="var(--brand)" stop-opacity="0.85" />
-              </linearGradient>
-            </defs>
-
-            {graticule}
-
-            {/* Continents silhouette + dot-matrix tech texture */}
-            <g className="text-brand/70 dark:text-brand/85">
-              {land.map(shape => (
-                <g key={shape.d}>
-                  <path {...shape} />
-                  <path d={shape.d} fill={`url(#${dotsPatternId})`} />
-                </g>
-              ))}
-            </g>
+            {geography}
 
             {/* Submarine / Cross-region animated pulse arcs */}
             <g>
@@ -458,48 +489,9 @@ export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
             </Flow>
 
             <Stack space={2} className="mt-3 flex-1 overflow-y-auto pr-1">
-              {activeCluster.nodes.map((n) => {
-                const m = liveMetrics(n)
-                return (
-                  <div
-                    key={n.id}
-                    onPointerEnter={onWarmDetail}
-                    onClick={() => onOpen(n.id)}
-                    className="group cursor-pointer rounded-xl border border-border/70 bg-muted/25 p-2.5 transition-colors hover:border-brand/45 hover:bg-accent/50"
-                  >
-                    <Flow split>
-                      <span className="truncate text-xs font-semibold text-foreground group-hover:text-brand">
-                        {n.name}
-                      </span>
-                      <Flow fixed gap={1}>
-                        <Action
-                          title={t("sharePoster")}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onShare(n)
-                          }}
-                          className="rounded p-1 text-muted-foreground hover:bg-card hover:text-brand"
-                        >
-                          <IconShare className="size-3" />
-                        </Action>
-                        <StatusBadge node={n} compact />
-                      </Flow>
-                    </Flow>
-                    <Flow wrap split className="mt-1.5 text-[11px] text-muted-foreground">
-                      <Flow wrap gap={1.5} className="tnum">
-                        <span>CPU {m ? `${m.cpu.toFixed(0)}%` : "—"}</span>
-                        <span>MEM {m ? `${percent(m.mem_used, m.mem_total).toFixed(0)}%` : "—"}</span>
-                        <WorkloadBadges node={n} compact />
-                        <EdgeTelemetryPills node={n} compact />
-                      </Flow>
-                      <Flow gap={1.5} className="tnum font-medium text-foreground">
-                        <span className="text-online">↓{m ? compactRate(m.net_rx) : "—"}</span>
-                        <span className="text-brand">↑{m ? compactRate(m.net_tx) : "—"}</span>
-                      </Flow>
-                    </Flow>
-                  </div>
-                )
-              })}
+              {activeCluster.nodes.map(node =>
+                regionNode(node, liveMetrics(node), onWarmDetail, onOpen, onShare),
+              )}
             </Stack>
           </>
         ) : (

@@ -8,6 +8,7 @@
 @custom-variant dark (&:is(.dark:not([data-studio-tone="light"]) *, [data-studio-tone="dark"] *));
 
 :root {
+  --panel-day: 0 1px 2px #00000008, 0 4px 12px #00000005;
   --radius: 0.875rem;
   --background: oklch(0.982 0.004 260);
   --foreground: oklch(0.165 0.014 260);
@@ -50,8 +51,9 @@
   --accent: oklch(0.238 0.016 262);
   --accent-foreground: oklch(0.965 0.005 262);
   --border: oklch(1 0 0 / 0.088);
-  --ring: oklch(0.66 0.18 258);
-  --brand: oklch(0.66 0.18 258);
+  --focus-blue: oklch(0.66 0.18 258);
+  --ring: var(--focus-blue);
+  --brand: var(--focus-blue);
   --online: oklch(0.72 0.18 152);
   --maint: oklch(0.74 0.145 215);
   --offline: oklch(0.52 0.014 262);
@@ -87,31 +89,31 @@
 
 /* Signature card surface */
 .surface {
-  background-color: var(--card);
-  color: var(--card-foreground);
-  border: 1px solid var(--border);
+  @apply bg-card text-card-foreground border-border;
+  border-width: 1px;
+  border-style: solid;
   border-radius: var(--radius-lg);
-  box-shadow: 0 1px 2px oklch(0 0 0 / 0.03), 0 4px 12px oklch(0 0 0 / 0.02);
-}
+  box-shadow: var(--panel-day);
 
-.dark .surface {
-  background-color: color-mix(in oklab, var(--card) 94%, transparent);
-  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.06), 0 4px 16px oklch(0 0 0 / 0.22);
+  .dark & {
+    background-color: color-mix(in oklab, var(--card) 94%, transparent);
+    box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.06), 0 4px 16px oklch(0 0 0 / 0.22);
+  }
 }
 
 .surface-hover {
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
-}
 
-.surface-hover:hover {
-  transform: translateY(-1px);
-  border-color: color-mix(in oklab, var(--foreground) 14%, var(--border));
-  box-shadow: 0 4px 14px oklch(0 0 0 / 0.045), 0 1px 3px oklch(0 0 0 / 0.035);
-}
+  &:hover {
+    transform: translateY(-1px);
+    border-color: color-mix(in oklab, var(--foreground) 14%, var(--border));
+    box-shadow: 0 4px 14px oklch(0 0 0 / 0.045), 0 1px 3px oklch(0 0 0 / 0.035);
 
-.dark .surface-hover:hover {
-  border-color: oklch(1 0 0 / 0.16);
-  box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.08), 0 8px 22px oklch(0 0 0 / 0.34);
+    .dark & {
+      border-color: oklch(1 0 0 / 0.16);
+      box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.08), 0 8px 22px oklch(0 0 0 / 0.34);
+    }
+  }
 }
 
 /* Subtle emerald breathing indicator for online nodes */
@@ -741,9 +743,9 @@
   background-size: 24px 24px;
 }
 
-[data-layout="terminal"] .surface,
-.dark[data-layout="terminal"] .surface {
-  background-color: var(--card);
+:is([data-layout="terminal"], [data-layout="editorial"]) .surface,
+.dark:is([data-layout="terminal"], [data-layout="editorial"]) .surface {
+  @apply bg-card;
   box-shadow: none;
 }
 
@@ -979,7 +981,7 @@
 }
 
 .dark[data-layout="glass"] .surface {
-  background-color: var(--card);
+  @apply bg-card;
   box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.18), 0 12px 32px oklch(0.04 0.02 270 / 0.48);
 }
 
@@ -1180,12 +1182,6 @@
   --radius: 0.25rem;
 }
 
-[data-layout="editorial"] .surface,
-.dark[data-layout="editorial"] .surface {
-  background-color: var(--card);
-  box-shadow: none;
-}
-
 [data-layout="editorial"] .surface-hover:hover,
 .dark[data-layout="editorial"] .surface-hover:hover {
   transform: none;
@@ -1382,16 +1378,17 @@
   --radius: 1.25rem;
   color-scheme: dark;
   --background: oklch(0.095 0.006 270);
-  --foreground: oklch(0.965 0.004 265);
+  --quitaview-ink: oklch(0.965 0.004 265);
+  --foreground: var(--quitaview-ink);
   --card: oklch(0.145 0.008 272);
-  --card-foreground: oklch(0.965 0.004 265);
+  --card-foreground: var(--quitaview-ink);
   --popover: oklch(0.155 0.009 272 / 0.98);
   --secondary: oklch(0.20 0.009 272);
   --secondary-foreground: oklch(0.96 0.004 265);
   --muted: oklch(0.195 0.009 272);
   --muted-foreground: oklch(0.62 0.010 268);
   --accent: oklch(0.235 0.012 272);
-  --accent-foreground: oklch(0.965 0.004 265);
+  --accent-foreground: var(--quitaview-ink);
   --border: oklch(1 0 0 / 0.085);
   --brand: oklch(0.92 0.005 265);
   --ring: oklch(0.76 0.21 148);
@@ -1701,7 +1698,7 @@
 }
 [data-studio="1"][data-studio-tone="light"] .surface,
 .dark[data-studio="1"][data-studio-tone="light"] .surface {
-  box-shadow: 0 1px 2px oklch(0 0 0 / 0.03), 0 4px 12px oklch(0 0 0 / 0.02);
+  box-shadow: var(--panel-day);
 }
 [data-studio="1"][data-studio-tone="dark"] [aria-label="关键链路监控"] .rounded-full.border {
   background-color: var(--studio-sub, rgba(255, 255, 255, 0.05)) !important;

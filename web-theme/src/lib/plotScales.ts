@@ -152,8 +152,8 @@ export function rateAxis(minVal: number, maxVal: number): { domain: [number, num
   let hi = lo + 1
   while (rateRung(hi) < maxVal) hi++
   const stride = Math.ceil((hi - lo) / 5)
-  const ticks: number[] = []
-  for (let idx = hi; idx >= lo; idx -= stride) ticks.unshift(rateRung(idx))
+  const count = Math.floor((hi - lo) / stride) + 1
+  const ticks = Array.from({ length: count }, (_, index) => rateRung(hi - (count - 1 - index) * stride))
   return { domain: [rateRung(lo), rateRung(hi)], ticks }
 }
 

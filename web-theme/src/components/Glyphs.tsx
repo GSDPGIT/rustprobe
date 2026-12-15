@@ -1,3 +1,4 @@
+import { drawing } from "./Layout"
 import type { CSSProperties, JSX } from "preact"
 import { cn } from "@/lib/classNames"
 import { lookupDistroGlyph } from "@/lib/distroGlyphs"
@@ -10,9 +11,7 @@ type ShapeSpec =
   | ["c", number, number, number, boolean?]
   | ["r", number, number, number, number, number]
 
-const viewBox = "0 0 24 24"
 const strokeProps = {
-  viewBox,
   fill: "none",
   stroke: "currentColor",
   "stroke-width": 1.65,
@@ -39,13 +38,8 @@ function draw(shape: ShapeSpec, key: number) {
 // Static geometry belongs to the icon, not each mounted node.
 function makeGlyph(shapes: ShapeSpec[]) {
   const paths = shapes.map(draw)
-  return function Glyph({ className, ...rest }: GlyphProps) {
-    return (
-      <svg {...strokeProps} className={cn("size-4 shrink-0", className)} {...rest}>
-        {paths}
-      </svg>
-    )
-  }
+  return ({ className, ...rest }: GlyphProps) =>
+    drawing(24, 24, { ...strokeProps, className: cn("size-4 shrink-0", className), ...rest }, paths)
 }
 
 export const IconSun = makeGlyph([["c", 12, 12, 4], ["p", "M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"]])
@@ -90,23 +84,14 @@ export const IconRss = makeGlyph([["p", "M4 11a9 9 0 0 1 9 9"], ["p", "M4 4a16 1
 export const IconBell = makeGlyph([["p", "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"], ["p", "M10.3 21a1.94 1.94 0 0 0 3.4 0"]])
 export const IconAlert = makeGlyph([["p", "M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"], ["p", "M12 9v4M12 16.5h.01"]])
 
-export function OsIcon({ os, className }: { os: string; className?: string }) {
+type OsProps = { os: string; className?: string }
+const osStyle = "size-3.5 shrink-0 fill-(--os-brand) dark:fill-[color-mix(in_oklab,var(--os-brand)_68%,white)]"
+
+export function OsIcon({ os, className }: OsProps) {
   if (!os) return null
-  const glyph = lookupDistroGlyph(os)
+  const { hex, d } = lookupDistroGlyph(os)
   const label = osName(os)
-  return (
-    <svg
-      viewBox={viewBox}
-      role="img"
-      aria-label={label}
-      style={{ "--os-brand": `#${glyph.hex}` } as CSSProperties}
-      className={cn(
-        "size-3.5 shrink-0 fill-(--os-brand) dark:fill-[color-mix(in_oklab,var(--os-brand)_68%,white)]",
-        className,
-      )}
-    >
-      <title>{label}</title>
-      <path d={glyph.d} />
-    </svg>
-  )
+  const style = { "--os-brand": `#${hex}` } as CSSProperties
+  const attrs = { role: "img" as const, "aria-label": label, style, className: cn(osStyle, className) }
+  return drawing(24, 24, attrs, <><title>{label}</title><path d={d} /></>)
 }

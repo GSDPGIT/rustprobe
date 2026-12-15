@@ -1,11 +1,11 @@
-import { Action, Flow, Stack } from "@/components/Layout"
+import { Surface, Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { incidentBody, type Incident, type MeResponse } from "@/lib/fleetClient"
 import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/appearanceSchema"
-import { LangSwitcher } from "@/components/NodeSignals"
+import { ThemeSwitch, LangSwitcher } from "@/components/NodeSignals"
 import {
   IconAlert, IconChevronDown, IconChevronRight, IconGlobe, IconGrid, IconMatrix, IconMegaphone,
-  IconMoon, IconRefresh, IconRows, IconSettings, IconShare, IconSun, IconSystem, IconTable, IconX,
+  IconMoon, IconRefresh, IconRows, IconSettings, IconShare, IconSun, IconTable, IconX,
 } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
@@ -61,7 +61,6 @@ export function AppHeader({
   }, [menuOpen])
 
   const views = [["grid", t("viewGrid"), IconGrid], ["compact", t("viewCompact"), IconRows], ["table", t("viewTable"), IconTable], ["matrix", t("viewMatrix"), IconMatrix], ["map", t("viewMap"), IconGlobe]] as const
-  const themes = [["light", t("themeLight"), IconSun], ["dark", t("themeDark"), IconMoon], ["system", t("themeSystem"), IconSystem]] as const
 
   return (
     <header className="skin-header sticky top-0 z-30 border-b border-border/80 bg-background/80 backdrop-blur-md">
@@ -95,14 +94,7 @@ export function AppHeader({
           )}
           <div className="hidden sm:inline-flex"><LangSwitcher /></div>
           <SkinDrawerTrigger activeLayout={activeLayout} open={skinDrawerOpen} onToggle={onToggleSkinDrawer} />
-          <div role="group" aria-label="Theme" className="hidden h-8 items-center rounded-lg border bg-muted/60 p-0.5 sm:inline-flex">
-            {themes.map(([mode, tip, Icon]) => (
-              <Action key={mode} title={tip} aria-pressed={themePref === mode} onClick={() => onThemeToggle(mode)}
-                className={cn("inline-flex h-full w-7 items-center justify-center rounded-md transition-all", themePref === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
-                <Icon className="size-3.5" />
-              </Action>
-            ))}
-          </div>
+          <ThemeSwitch desktop value={themePref} onChange={onThemeToggle} />
           <Action layout="icon" title={isDarkTheme ? t("themeLight") : t("themeDark")} aria-label={isDarkTheme ? t("themeLight") : t("themeDark")}
             onClick={() => onThemeToggle(isDarkTheme ? "light" : "dark")}
             className="rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent sm:hidden">
@@ -173,7 +165,7 @@ export function SystemBanners({
       )}
 
       {head && theme && activeIncKey !== dismissedIncKey && (
-        <div className={cn("surface overflow-hidden px-4 py-2.5 text-xs", theme.wrap)}>
+        <Surface className={cn("overflow-hidden px-4 py-2.5 text-xs", theme.wrap)}>
           <Flow split gap={3}>
             <Action onClick={() => setCollapsed((c) => !c)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
               <IconAlert className={cn("size-4 shrink-0", theme.icon)} />
@@ -194,7 +186,7 @@ export function SystemBanners({
               ))}
             </Stack>
           )}
-        </div>
+        </Surface>
       )}
 
       {showNotice && notice && (

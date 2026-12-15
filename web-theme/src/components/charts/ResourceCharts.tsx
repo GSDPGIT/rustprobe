@@ -1,19 +1,21 @@
 import { Tracks, Action, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
-import { useEffect, useId, useMemo, useState } from "preact/hooks"
+import { useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"
 import { bytes, rate } from "@/lib/readings"
 import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatRange,
-  linearY, logY, SyncChartCard, TIME_SHORT, useContainerWidth, useTimePlot, type TimeWindow,
+  linearY, logY, SyncChartCard, TIME_SHORT, ToggleChip, type ChartControls, useChartFrame, useContainerWidth, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
 interface ResourceWindow extends TimeWindow<ResourceRow> {
   gapped: ReturnType<typeof withGaps<ResourceRow>>
   connectGaps: boolean
 }
+
+const linearScale = (top: number) => ({ top, ticks: quarters(top) })
 
 const C = {
   cpu: "oklch(0.62 0.19 258)", cpuBand: "oklch(0.62 0.19 258 / 0.14)", steal: "oklch(0.72 0.17 65)",
@@ -38,62 +40,50 @@ const FocusDot = ({ x, y, fill, r = 3.5 }: { x: number; y: number; fill: string;
   <circle cx={x} cy={y} r={r} fill={fill} stroke="var(--card)" stroke-width={1.5} />
 )
 
-export interface ResourceChartsProps {
+export interface ResourceChartsProps extends ChartControls {
   points: MetricPoint[]; hours: number; memTotal: number; diskTotal: number; compact?: boolean
-  syncTs?: number | null; onSyncTsChange?: (ts: number | null) => void
-  zoomRange?: [number, number] | null; onZoomRangeChange?: (range: [number, number] | null) => void
-  connectGaps?: boolean; onConnectGapsChange?: (v: boolean) => void; showControls?: boolean
+  showControls?: boolean
   renderExtended?: (window: ResourceWindow) => ComponentChildren
 }
 
-export function ResourceCharts({
-  points, hours, memTotal, diskTotal, compact = false, syncTs: extSyncTs, onSyncTsChange,
-  zoomRange: extZoom, onZoomRangeChange, connectGaps: extGaps, onConnectGapsChange, showControls = !compact, renderExtended,
-}: ResourceChartsProps) {
-  const uid = useId()
-  const [measureRef, panelW] = useContainerWidth(compact ? 380 : 520)
-  const [localSync, setLocalSync] = useState<number | null>(null)
-  const [localZoom, setLocalZoom] = useState<[number, number] | null>(null)
-  const [localGaps, setLocalGaps] = useState(false)
+export function ResourceCharts(props: ResourceChartsProps) {
+  const { points, hours, memTotal, diskTotal, compact = false, showControls = !compact, renderExtended } = props
+  const { uid, boxRef: measureRef, width: panelW, view, connectGaps, setConnectGaps } =
+    useChartFrame(points, hours, compact ? 380 : 520, props)
+  const { zoomRange, setZoomRange } = view
   const [diskView, setDiskView] = useState<"io" | "usage">("io")
-
-  const syncTs = extSyncTs !== undefined ? extSyncTs : localSync, setSyncTs = onSyncTsChange ?? setLocalSync
-  const zoomRange = extZoom !== undefined ? extZoom : localZoom, setZoomRange = onZoomRangeChange ?? setLocalZoom
-  const connectGaps = extGaps !== undefined ? extGaps : localGaps, setConnectGaps = onConnectGapsChange ?? setLocalGaps
-
-  useEffect(() => { setZoomRange(null) }, [hours, points])
 
   const { rows: allRows, hasDiskIo, hasExtended } = useMemo(() => prepareResources(points), [points])
   const diskMode = hasDiskIo ? diskView : "usage"
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const gapped = useMemo(() => connectGaps ? rows : withGaps(rows), [rows, connectGaps])
-  const shared = { rows, gapped, hours, zoomRange, setZoomRange, syncTs, setSyncTs, connectGaps }
+  const shared = { ...view, rows, gapped, connectGaps }
   const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
     useTimePlot(shared, panelW, compact ? 128 : 172, { minWidth: 90, ticks: panelW < 420 ? 4 : 6 })
   const yLin = (v: number, top: number) => linearY(v, top, baseY, plotH)
   const yLog = (v: number, dom: [number, number]) => logY(v, dom, baseY, plotH)
 
-  const scales = useMemo(() => {
+  const { scales, peakNet } = useMemo(() => {
+    let peak = false, rx = 0, tx = 0
     let maxCpu = 0, maxMem = memTotal, maxDisk = diskTotal, loNet = Infinity, hiNet = RATE_FLOOR, loIo = Infinity, hiIo = RATE_FLOOR
     for (const r of rows) {
+      peak ||= r.net_rx_max !== undefined
+      rx = Math.max(rx, r.net_rx_max ?? 0)
+      tx = Math.max(tx, r.net_tx_max ?? 0)
       maxCpu = Math.max(maxCpu, r.cpu_max ?? r.cpu, r.cpu_steal ?? 0)
       maxMem = Math.max(maxMem, r.mem_used); maxDisk = Math.max(maxDisk, r.disk_used)
       loNet = Math.min(loNet, r.rxLift, r.txLift); hiNet = Math.max(hiNet, r.rxMaxLift, r.txMaxLift)
       loIo = Math.min(loIo, r.drLift, r.dwLift); hiIo = Math.max(hiIo, r.drLift, r.dwLift)
     }
-    const cpuTop = axisTop(maxCpu, 4, 100), memCap = Math.max(maxMem, 1), diskCap = Math.max(maxDisk, 1)
-    return {
-      cpu: { top: cpuTop, ticks: quarters(cpuTop) }, mem: { top: memCap, ticks: quarters(memCap) },
-      net: rateAxis(loNet, hiNet), io: rateAxis(loIo, hiIo), disk: { top: diskCap, ticks: quarters(diskCap) },
+    const scales = {
+      cpu: linearScale(axisTop(maxCpu, 4, 100)),
+      mem: linearScale(Math.max(maxMem, 1)),
+      disk: linearScale(Math.max(maxDisk, 1)),
+      net: rateAxis(loNet, hiNet),
+      io: rateAxis(loIo, hiIo),
     }
+    return { scales, peakNet: peak ? { rx, tx } : null }
   }, [rows, memTotal, diskTotal])
-
-  const peakNet = useMemo(() => {
-    if (!rows.some((r) => r.net_rx_max !== undefined)) return null
-    let rx = 0, tx = 0
-    for (const r of rows) { rx = Math.max(rx, r.net_rx_max ?? 0); tx = Math.max(tx, r.net_tx_max ?? 0) }
-    return { rx, tx }
-  }, [rows])
 
   const geos = useMemo(() => {
     const curve = (fn: (r: (typeof gapped)[number]) => number | null) => buildCurveAndArea(gapped, xOf, fn, baseY, true, connectGaps)
@@ -130,9 +120,7 @@ export function ResourceCharts({
             <span className="hidden sm:inline">· 框选缩放 · 双击还原</span>
             {zoomRange && <Action onClick={() => setZoomRange(null)} className="rounded-md border border-brand/35 bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/18">还原缩放</Action>}
           </Flow>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border bg-muted/45 px-2.5 py-1 text-xs font-medium text-foreground select-none hover:bg-muted">
-            <input type="checkbox" checked={connectGaps} onChange={(e) => setConnectGaps((e.target as HTMLInputElement).checked)} className="accent-brand" />断点连线
-          </label>
+          <ToggleChip resource label="断点连线" checked={connectGaps} onChange={setConnectGaps} />
         </Flow>
       )}
 
@@ -237,13 +225,12 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
       maxSwap = Math.max(maxSwap, r.swap_used ?? 0); maxTemp = Math.max(maxTemp, r.temp ?? 0)
       maxSteal = Math.max(maxSteal, r.cpu_max ?? r.cpu, r.cpu_steal ?? 0)
     }
-    const mk = (top: number) => ({ top, ticks: quarters(top) })
     return {
-      conn: mk(axisTop(maxConn, 8, Math.max(maxConn * 1.25, 16))),
-      procs: mk(axisTop(maxProcs, 20, Math.max(maxProcs * 1.25, 40))),
-      swap: mk(Math.max(swapTotal, maxSwap, 1024 ** 2)),
-      temp: mk(axisTop(maxTemp, 40, Math.max(100, Math.ceil(maxTemp / 10) * 10))),
-      steal: mk(axisTop(maxSteal, 8, 100)),
+      conn: linearScale(axisTop(maxConn, 8, Math.max(maxConn * 1.25, 16))),
+      procs: linearScale(axisTop(maxProcs, 20, Math.max(maxProcs * 1.25, 40))),
+      swap: linearScale(Math.max(swapTotal, maxSwap, 1024 ** 2)),
+      temp: linearScale(axisTop(maxTemp, 40, Math.max(100, Math.ceil(maxTemp / 10) * 10))),
+      steal: linearScale(axisTop(maxSteal, 8, 100)),
     }
   }, [rows, swapTotal])
 

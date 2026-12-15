@@ -1,4 +1,4 @@
-import { Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles } from "@/components/Layout"
+import { Surface, Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import type { Node } from "@/lib/fleetClient"
 import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
@@ -41,7 +41,7 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
   const now = Date.now()
   const tone = sla == null ? "text-muted-foreground" : sla >= 99 ? "text-online" : sla >= 95 ? "text-warn" : "text-danger"
   return (
-    <div className="surface p-4">
+    <Surface className="p-4">
       <Flow split className="mb-2.5">
         <Flow>
           <span className="text-xs font-medium text-foreground">{t("sla30dTitle")}</span>
@@ -56,7 +56,7 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
         })}
       </Tracks>
       <Flow split align="stretch" gap={0} className="mt-1.5 text-[11px] text-muted-foreground"><span>29 天前</span><span>今日</span></Flow>
-    </div>
+    </Surface>
   )
 }
 

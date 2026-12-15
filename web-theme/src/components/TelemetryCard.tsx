@@ -1,7 +1,7 @@
 import type { FocusProbesMap, PublicPushCheck } from "@/lib/fleetClient"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
-import { StudioNodeCard } from "@/components/StudioNodeCard"
+import { StudioNodeCard, type Card } from "@/components/StudioNodeCard"
 
 const observeSlot = slotObserver(84)
 
@@ -21,7 +21,6 @@ export function useCardWindow(count: number) {
   return large && !full
 }
 
-type Card = Parameters<typeof StudioNodeCard>[0]
 type GridOptions = {
   view: Omit<Card, "node" | "focusProbes" | "pushChecks">
   windowed: boolean

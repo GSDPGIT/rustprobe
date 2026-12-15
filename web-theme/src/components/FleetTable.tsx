@@ -1,36 +1,21 @@
-import { Inline, Action, Flow, MatrixTable, Columns, Stack } from "@/components/Layout"
+import { Surface, Inline, Action, Flow, MatrixTable, Columns, Stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useMemo, useState } from "preact/hooks"
+import { useCallback, useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
-import { BillingBadges, CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
+import { BillingBadges, CountryFlag, compactSignals, RemarkPills, RouteUnlockPills } from "@/components/NodeSignals"
 import { IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "@/components/Glyphs"
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
 import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
 import {
   liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn,
-  isInMaintenance, money, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates,
+  isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates,
+  sortFleet, type FleetOrder,
 } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
-type SortField = "default" | "name" | "uptime" | "load" | "speed" | "cpu" | "mem" | "disk" | "traffic" | "sla" | "value"
-
-function sortScore(node: Node, field: SortField, currency: TargetCurrency): number {
-  const m = liveMetrics(node)
-  switch (field) {
-    case "uptime": return m?.uptime ?? -1
-    case "load": return m?.load[0] ?? -1
-    case "speed": return m ? m.net_rx + m.net_tx : -1
-    case "cpu": return m?.cpu ?? -1
-    case "mem": return m ? percent(m.mem_used, m.mem_total) : -1
-    case "disk": return m ? percent(m.disk_used, m.disk_total) : -1
-    case "traffic": return node.traffic_limit > 0 ? percent(monthUsage(node), node.traffic_limit) : monthUsage(node) / 1e12
-    case "sla": return node.sla_30d ?? -1
-    case "value": return remainingValue(node, currency) ?? -1
-    default: return 0
-  }
-}
+type SortField = Exclude<FleetOrder, "expiry">
 
 export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency
@@ -47,104 +32,94 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
     else { setSortCol(col); setDescending(col !== "name") }
   }
 
-  const ordered = useMemo(() => {
-    if (sortCol === "default") return nodes
-    const dir = descending ? -1 : 1
-    if (sortCol === "name") return [...nodes].sort((a, b) => a.name.localeCompare(b.name, "zh-CN") * dir)
-    return nodes.map((node) => ({ node, score: sortScore(node, sortCol, targetCurrency) }))
-      .sort((a, b) => (a.score - b.score) * dir)
-      .map(({ node }) => node)
-  }, [nodes, sortCol, descending, targetCurrency, fx.updatedAt])
-
-  const th = (col: SortField, label: string, cls?: string) => (
-    <th scope="col" onClick={() => toggleSort(col)}
-      className={cn("cursor-pointer px-2.5 py-2.5 text-left text-[11px] font-semibold tracking-wide text-muted-foreground select-none hover:text-foreground", cls)}>
-      <span className="inline-flex items-center gap-1">{label}<IconSort className={cn("size-3 opacity-45", sortCol === col && "text-brand opacity-100")} /></span>
-    </th>
+  const ordered = useMemo(
+    () => sortFleet(nodes, sortCol, descending ? -1 : 1, targetCurrency),
+    [nodes, sortCol, descending, targetCurrency, fx.updatedAt],
   )
 
-  const spanCount = showBilling ? 11 : 10
+  const columns: [SortField | null, string, string?][] = [
+    ["name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5"],
+    [null, "OS", "max-lg:hidden"],
+    ["uptime", t("online"), "max-md:hidden"],
+    ["load", t("loadLabel"), "max-xl:hidden"],
+    ["speed", `${t("sortSpeed")} ↓|↑`],
+    ["cpu", "CPU", "w-24"],
+    ["mem", t("mem"), "w-24"],
+    ["disk", t("storage"), "w-24 max-sm:hidden"],
+    ["traffic", t("monthTraffic"), "w-32"],
+    ["sla", "30d SLA", "max-lg:hidden"],
+  ]
+  if (showBilling) columns.push(["value", t("sortValue"), "pr-3.5 text-right"])
+  const headers = columns.map(([col, label, cls]) => col === null
+    ? <th key="os" className={cn("px-2 py-2.5 text-left text-[11px] font-semibold text-muted-foreground", cls)}>{label}</th>
+    : <th key={col} scope="col" onClick={() => toggleSort(col)}
+        className={cn("cursor-pointer px-2.5 py-2.5 text-left text-[11px] font-semibold tracking-wide text-muted-foreground select-none hover:text-foreground", cls)}>
+        <Inline>{label}<IconSort className={cn("size-3 opacity-45", sortCol === col && "text-brand opacity-100")} /></Inline>
+      </th>)
+
   return (
-    <div className="surface overflow-x-auto">
-      <MatrixTable wide columns={
-        <>
-          {th("name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5")}
-          <th className="px-2 py-2.5 text-left text-[11px] font-semibold text-muted-foreground max-lg:hidden">OS</th>
-          {th("uptime", t("online"), "max-md:hidden")}
-          {th("load", t("loadLabel"), "max-xl:hidden")}
-          {th("speed", `${t("sortSpeed")} ↓|↑`)}
-          {th("cpu", "CPU", "w-24")}
-          {th("mem", t("mem"), "w-24")}
-          {th("disk", t("storage"), "w-24 max-sm:hidden")}
-          {th("traffic", t("monthTraffic"), "w-32")}
-          {th("sla", "30d SLA", "max-lg:hidden")}
-          {showBilling && th("value", t("sortValue"), "pr-3.5 text-right")}
-        </>
-      }>
+    <Surface className="overflow-x-auto">
+      <MatrixTable wide columns={headers}>
         {ordered.map((node) => (
-          <FleetTableRow key={node.id} node={node} spanCount={spanCount} showBilling={showBilling} targetCurrency={targetCurrency}
+          <FleetTableRow key={node.id} node={node} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
             isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
         ))}
       </MatrixTable>
-    </div>
+    </Surface>
   )
 }
+
+const cellSpacing = { os: "px-2 py-2 text-muted-foreground max-lg:hidden", first: "py-2 pr-2 pl-3.5", last: "py-2 pr-3.5 pl-2 text-right" }
+const reading = (className: string, value: preact.ComponentChildren) =>
+  <td className={cn("tnum px-2.5 py-2", className)}>{value}</td>
 
 const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling, targetCurrency, isEn, isJa, onOpen, onShare, onWarmDetail }: {
   node: Node; spanCount: number; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
-  const [open, setOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const toggle = useCallback(() => setExpanded(previous => !previous), [])
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
   const bars = resourceBars(node, live)
-  const toggle = () => setOpen((v) => !v)
 
   return (
     <>
-      <tr tabIndex={0} aria-expanded={open} onPointerEnter={onWarmDetail} onClick={toggle}
+      <tr tabIndex={0} aria-expanded={expanded} onPointerEnter={onWarmDetail} onClick={toggle}
         onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), toggle())}
-        className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), open && "bg-accent/40")}>
-        <td className="py-2 pr-2 pl-3.5">
+        className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), expanded && "bg-accent/40")}>
+        <td className={cellSpacing.first}>
           <Flow>
-            <span className="text-muted-foreground">{open ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}</span>
+            <span className="text-muted-foreground">{expanded ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}</span>
             <span className={cn("size-2 shrink-0 rounded-full", muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40")} />
             <CountryFlag code={node.country} />
             <span className="max-w-44 truncate font-medium text-foreground" title={node.name}>{node.name}</span>
-            <WorkloadBadges node={node} compact /><EdgeTelemetryPills node={node} compact />
-            {live?.temp && <TempBadge temp={live.temp} />}
+            {compactSignals(node, live?.temp)}
           </Flow>
         </td>
-        <td className="px-2 py-2 text-muted-foreground max-lg:hidden">
-          <span className="inline-flex items-center gap-1.5"><OsIcon os={node.os} /><span className="max-w-24 truncate">{distroShort(node.os) || "—"}</span></span>
+        <td className={cellSpacing.os}>
+          <Inline gap={1.5}><OsIcon os={node.os} /><span className="max-w-24 truncate">{distroShort(node.os) || "—"}</span></Inline>
         </td>
-        <td className="tnum px-2.5 py-2 text-muted-foreground max-md:hidden">
-          {muted ? <span className="font-medium text-maint">{isEn ? "Maint" : isJa ? "保守" : "维护中"}</span>
+        {reading("text-muted-foreground max-md:hidden", muted ? <span className="font-medium text-maint">{isEn ? "Maint" : isJa ? "保守" : "维护中"}</span>
             : node.online ? (live ? shortUptime(live.uptime) : "—")
-            : <span className="text-danger">{isEn ? "Offline" : isJa ? "オフライン" : "离线"}</span>}
-        </td>
-        <td className="tnum px-2.5 py-2 text-muted-foreground max-xl:hidden">{live ? live.load[0].toFixed(2) : "—"}</td>
-        <td className="tnum px-2.5 py-2 font-medium whitespace-nowrap">
-          {live ? <span><span className="text-online">{compactRate(live.net_rx)}</span><span className="mx-1 text-muted-foreground/50">|</span><span className="text-brand">{compactRate(live.net_tx)}</span></span>
-            : <span className="text-muted-foreground">— | —</span>}
-        </td>
+            : <span className="text-danger">{isEn ? "Offline" : isJa ? "オフライン" : "离线"}</span>)}
+        {reading("text-muted-foreground max-xl:hidden", live ? live.load[0].toFixed(2) : "—")}
+        {reading("font-medium whitespace-nowrap", live ? <span><span className="text-online">{compactRate(live.net_rx)}</span><span className="mx-1 text-muted-foreground/50">|</span><span className="text-brand">{compactRate(live.net_tx)}</span></span>
+            : <span className="text-muted-foreground">— | —</span>)}
         <td className="px-2 py-2">{bars.cpu}</td>
         <td className="px-2 py-2">{bars.memory}</td>
         <td className="px-2 py-2 max-sm:hidden">{bars.disk}</td>
         <td className="px-2 py-2">{bars.traffic}</td>
-        <td className="tnum px-2.5 py-2 max-lg:hidden">
-          {node.sla_30d != null
+        {reading("max-lg:hidden", node.sla_30d != null
             ? <span className={cn("font-medium", node.sla_30d >= 99 ? "text-online" : node.sla_30d >= 95 ? "text-warn" : "text-danger")}>{node.sla_30d.toFixed(2)}%</span>
-            : <span className="text-muted-foreground">—</span>}
-        </td>
-        {showBilling && <td className="py-2 pr-3.5 pl-2 text-right"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></td>}
+            : <span className="text-muted-foreground">—</span>)}
+        {showBilling && <td className={cellSpacing.last}><BillingBadges node={node} targetCurrency={targetCurrency} compact /></td>}
       </tr>
-      {open && (
-        <tr className="bg-muted/25">
-          <td colSpan={spanCount} className="px-5 py-3.5">
-            <ExpandedFleetDrawer node={node} showBilling={showBilling} targetCurrency={targetCurrency} isEn={isEn} isJa={isJa} onOpen={() => onOpen(node.id)} onShare={() => onShare(node)} />
-          </td>
-        </tr>
-      )}
+      {expanded && <tr className="bg-muted/25">
+        <td colSpan={spanCount} className="px-5 py-3.5">
+          <ExpandedFleetDrawer node={node} showBilling={showBilling} targetCurrency={targetCurrency}
+            isEn={isEn} isJa={isJa} onOpen={() => onOpen(node.id)} onShare={() => onShare(node)} />
+        </td>
+      </tr>}
     </>
   )
 })

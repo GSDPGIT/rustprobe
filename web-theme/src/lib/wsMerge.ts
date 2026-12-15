@@ -10,28 +10,33 @@ export type PveInfo = { lxc_running: number; lxc_total: number; qemu_running: nu
 export type UpsInfo = { status: string; charge_pct?: number; runtime_secs?: number; load_pct?: number; power_w?: number }
 export type ZfsPool = { name: string; health: string; size: number; alloc: number }
 
-export type Metrics = {
-  uptime: number; cpu: number; cpu_steal?: number; cpu_iowait?: number
-  load: [number, number, number]; mem_total: number; mem_used: number; mem_cached?: number
-  swap_total: number; swap_used: number; disk_total: number; disk_used: number
-  disk_read?: number; disk_write?: number; disks?: DiskMount[]
-  net_rx: number; net_tx: number; total_rx: number; total_tx: number
-  month_rx: number; month_tx: number; tcp: number; udp: number; procs: number
-  temp?: number; oom_kills?: number; containers_running?: number; containers_total?: number
+type Traffic = { total_rx: number; total_tx: number; month_rx: number; month_tx: number }
+type Capacity = { mem_total: number; swap_total: number; disk_total: number }
+type Load = [number, number, number]
+export type FastMetrics = {
+  uptime: number; cpu: number; cpu_steal?: number; cpu_iowait?: number; load?: Load
+  mem_used: number; mem_cached?: number; net_rx: number; net_tx: number; disk_used: number
+  disk_read?: number; disk_write?: number; swap_used: number; tcp: number; udp: number; procs: number
+  temp?: number; oom_kills?: number
+}
+
+export type Metrics = FastMetrics & Capacity & Traffic & {
+  load: Load
+  disks?: DiskMount[]; containers_running?: number; containers_total?: number
   containers?: ContainerInfo[]; gpus?: GpuInfo[]; routes?: RouteInfo[]; services?: ServiceStatus[]
   smart?: SmartInfo[]; unlocks?: UnlockInfo[]; ssh_failed?: number; pve?: PveInfo; ups?: UpsInfo; zfs?: ZfsPool[]
 }
 
-export type Node = {
+export type Node = Capacity & Traffic & {
   id: number; name: string; sort: number; public: boolean; online: boolean; country: string
   ip_rir_country?: string; group?: string; public_remark?: string; remark?: string; mute_until?: number
   sla_30d?: number | null; uptime_bars?: number[] | null; net_diag?: NetDiagState; rbl_hits?: string[]
   last_seen: number; last_seen_ago?: number | null; metrics: Metrics | null
   os: string; kernel: string; arch: string; virt: string; cpu_name: string; cpu_cores: number
-  mem_total: number; swap_total: number; disk_total: number; agent_version: string
+  agent_version: string
   price: number; currency: string; billing_cycle: string; expires_at: string | null; expires_in?: number | null
   traffic_limit: number; traffic_base?: number; traffic_mode: string; traffic_reset_day: number
-  total_rx: number; total_tx: number; month_rx: number; month_tx: number; month_used?: number
+  month_used?: number
   month_start: string; day_rx: number; day_tx: number
 }
 
@@ -45,17 +50,10 @@ export type Incident = {
   created_at: number | string; updated_at?: number | string | null; resolved_at?: number | string | null; active?: boolean
 }
 
-export type FastMetrics = {
-  uptime: number; cpu: number; cpu_steal?: number; cpu_iowait?: number; load?: [number, number, number]
-  mem_used: number; mem_cached?: number; net_rx: number; net_tx: number; disk_used: number
-  disk_read?: number; disk_write?: number; swap_used: number; tcp: number; udp: number; procs: number
-  temp?: number; oom_kills?: number
-}
-
-export type NodeDelta = {
-  id: number; online: boolean; last_seen: number; last_seen_ago?: number | null; mute_until?: number
-  net_diag?: NetDiagState; rbl_hits?: string[]; day_rx: number; day_tx: number
-  month_rx: number; month_tx: number; month_used?: number; total_rx: number; total_tx: number
+export type NodeDelta = Pick<Node,
+  "id" | "online" | "last_seen" | "last_seen_ago" | "mute_until" | "net_diag" | "rbl_hits" |
+  "day_rx" | "day_tx" | "month_used"
+> & Traffic & {
   fast?: FastMetrics | null; node?: Node
 }
 
@@ -82,19 +80,17 @@ export function frameText(chunk: string | Blob | ArrayBuffer): Promise<string> {
 const REQUIRED_METRIC_KEYS = [
   "uptime", "cpu", "mem_total", "mem_used", "swap_total", "swap_used", "disk_total", "disk_used",
   "net_rx", "net_tx", "total_rx", "total_tx", "month_rx", "month_tx", "tcp", "udp", "procs",
-] as const
+] as const satisfies readonly (keyof Metrics)[]
 
 const isNonNegNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
 
 function sanitizeNode(node: Node): Node {
-  const m = node.metrics
-  if (!m) return node
-  const { load } = m
-  if (Array.isArray(load) && load.length === 3 && load.every(isNonNegNumber)) {
-    for (const key of REQUIRED_METRIC_KEYS) if (!isNonNegNumber(m[key])) return { ...node, metrics: null }
-    return node
-  }
-  return { ...node, metrics: null }
+  const { metrics } = node
+  if (!metrics) return node
+  const { load } = metrics
+  const valid = Array.isArray(load) && load.length === 3 && load.every(isNonNegNumber)
+    && REQUIRED_METRIC_KEYS.every(key => isNonNegNumber(metrics[key]))
+  return valid ? node : { ...node, metrics: null }
 }
 
 export const safeNodes = (nodes: Node[]): Node[] => nodes.map(sanitizeNode)

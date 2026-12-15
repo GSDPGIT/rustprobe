@@ -1,6 +1,7 @@
+import { cn } from "@/lib/classNames"
 import { Inline, FlexItem, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
-import { useMemo, useState } from "preact/hooks"
+import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
@@ -38,6 +39,19 @@ export const formatMs = (v: number | null): string =>
 
 export const formatRange = (lo: number, hi: number): string =>
   lo && hi && hi > lo ? `${TIME_SHORT.format(lo)} - ${TIME_SHORT.format(hi)}` : ""
+
+export const ToggleChip = ({ checked, label, resource, compactPadding = false, onChange }: {
+  checked: boolean; label: string; resource?: boolean; compactPadding?: boolean; onChange: (next: boolean) => void
+}) => (
+  <label className={cn("inline-flex cursor-pointer items-center gap-1.5 rounded-lg border py-1 text-xs font-medium text-foreground select-none hover:bg-muted", resource ? "bg-muted/45" : "bg-muted/50", compactPadding ? "px-2" : "px-2.5")}>
+    <input type="checkbox" checked={checked} onChange={(e) => onChange((e.target as HTMLInputElement).checked)} className="accent-brand" />{label}
+  </label>
+)
+
+type BoxProps = { measure?: Ref<HTMLDivElement>; children: ComponentChildren }
+export const PlotBox = ({ measure, children }: BoxProps) => (
+  <div ref={measure} className="relative w-full select-none">{children}</div>
+)
 
 export function useContainerWidth(fallback = 520) {
   const [width, setWidth] = useState(fallback)
@@ -286,7 +300,7 @@ export function SyncChartCard({
         </FlexItem>
         {headerExtra}
       </Flow>
-      <div ref={measureRef} className="relative w-full select-none">
+      <PlotBox measure={measureRef}>
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
           <PlotTip detail="resource" left={flipLeft} ts={activeTs}>
             <Stack space={0.5}>
@@ -308,19 +322,32 @@ export function SyncChartCard({
           {children}
           <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
         </Plot>
-      </div>
+      </PlotBox>
     </Flow>
   )
 }
 
-export interface TimeWindow<T> {
-  rows: T[]
-  hours: number
-  zoomRange: [number, number] | null
-  setZoomRange: (range: [number, number] | null) => void
-  syncTs: number | null
-  setSyncTs: (ts: number | null) => void
+type Range = [number, number] | null
+export interface ChartControls {
+  syncTs?: number | null; onSyncTsChange?: (ts: number | null) => void
+  zoomRange?: Range; onZoomRangeChange?: (range: Range) => void
+  connectGaps?: boolean; onConnectGapsChange?: (v: boolean) => void
 }
+
+export function useChartFrame(data: readonly unknown[], hours: number, fallback: number, controls: ChartControls = {}) {
+  const uid = useId()
+  const [boxRef, width] = useContainerWidth(fallback)
+  const [cursor, move] = useState<number | null>(null)
+  const [range, zoom] = useState<Range>(null)
+  const [bridged, bridge] = useState(false)
+  const { syncTs = cursor, onSyncTsChange: setSyncTs = move, zoomRange = range, onZoomRangeChange: setZoomRange = zoom,
+    connectGaps = bridged, onConnectGapsChange: setConnectGaps = bridge } = controls
+  useEffect(() => { setZoomRange(null) }, [hours, data])
+  const view = { hours, syncTs, setSyncTs, zoomRange, setZoomRange }
+  return { uid, boxRef, width, view, connectGaps, setConnectGaps }
+}
+
+export type TimeWindow<T> = ReturnType<typeof useChartFrame>["view"] & { rows: T[] }
 
 // Each panel owns its geometry and drag state; only time is synchronized.
 export function useTimePlot<T extends { ts: number }>(

@@ -1,13 +1,14 @@
-import { useRefresh } from "@/lib/lifetime"
+import { cellStyle, CYAN_PILL, matrixCells, quality, Refresh } from "./MatrixCells"
+import { usePolling } from "@/lib/lifetime"
 import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
-import { Action, Flow, MatrixTable, Stack } from "@/components/Layout"
+import { Surface, EmptyPanel, Skeleton, Action, Flow, MatrixTable, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, bucketBy, matrixScope, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
 import { buildDemoLatencyMatrix, isDemoShowcaseHost } from "@/lib/demoPreviewNodes"
 import { CountryFlag } from "@/components/NodeSignals"
-import { IconDownload, IconLock, IconRefresh } from "@/components/Glyphs"
+import { IconDownload, IconLock } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { isInMaintenance } from "@/lib/readings"
 
@@ -30,8 +31,6 @@ export function classifyMatrixTask(task: { name: string; target?: string; kind?:
   return "other"
 }
 
-const CYAN_PILL = "bg-[oklch(0.68_0.14_205/0.14)] text-[oklch(0.46_0.13_210)] dark:text-[oklch(0.78_0.13_205)] ring-[oklch(0.68_0.14_205/0.28)]"
-const cellStyle = (c?: MatrixCell) => (!c || c.latest === null || c.latest < 0 || c.loss >= 100) ? "bg-danger/16 text-danger ring-danger/30" : (c.latest >= 220 || c.loss >= 10) ? "bg-danger/14 text-danger ring-danger/28" : (c.latest >= 120 || c.loss >= 3) ? "bg-warn/15 text-warn ring-warn/30" : c.latest >= 50 ? CYAN_PILL : "bg-online/14 text-online ring-online/28"
 const httpStyle = (code: number) => (code >= 200 && code < 300 ? "bg-online/14 text-online ring-online/25" : code >= 300 && code < 400 ? "bg-brand/14 text-brand ring-brand/25" : "bg-danger/14 text-danger ring-danger/25")
 const protoStyle = (k: string) => (k === "icmp" ? "bg-[oklch(0.68_0.16_165/0.14)] text-online ring-1 ring-inset ring-online/25" : k === "http" ? "bg-brand/12 text-brand ring-1 ring-inset ring-brand/25" : "bg-muted text-muted-foreground")
 export const healthTone = (s: number) => (s >= 85 ? "bg-online/14 text-online ring-online/28" : s >= 65 ? CYAN_PILL : s >= 45 ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/16 text-danger ring-danger/30")
@@ -116,7 +115,8 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
     ctx.fillStyle = p.mut; ctx.font = `500 10px ${mono}`; ctx.fillText(String(t.kind ?? "tcp").toUpperCase(), cx, tTop + 30)
   })
 
-  const cPal = (c?: MatrixCell) => (!c || c.latest === null || c.latest < 0 || c.loss >= 100 || c.latest >= 220 || c.loss >= 10) ? p.r : (c.latest >= 120 || c.loss >= 3) ? p.a : c.latest >= 50 ? p.c : p.g
+  const colors = { timeout: p.r, bad: p.r, warn: p.a, fair: p.c, good: p.g }
+  const cPal = (cell?: MatrixCell) => colors[quality(cell)]
   const sPal = (s: number) => (s >= 85 ? p.g : s >= 65 ? p.c : s >= 45 ? p.a : p.r)
   const pill = (x: number, y: number, w: number, h: number, [bg, fg]: string[], txt: string, bold = false) => {
     traceRounded(ctx, x, y, w, h, Math.min(6, w / 2, h / 2)); ctx.fillStyle = bg; ctx.fill(); ctx.fillStyle = fg; ctx.font = `${bold ? 700 : 600} 11px ${mono}`; ctx.textAlign = "center"; ctx.fillText(txt, x + w / 2, y + h / 2 + 0.5)
@@ -167,31 +167,20 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
 export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; onOpen: (id: number) => void; onWarmDetail: () => void }) {
   const [hours, setHours] = useState(24)
   const [carrier, setCarrier] = useState<MatrixCarrierCategory>("all")
-  const [data, setData] = useState<LatencyMatrixResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState("")
   const [sortKey, setSortKey] = useState<MatrixSortKey>("default")
   const [sortDir, setSortDir] = useState<MatrixSortDir>("asc")
   const [overflow, setOverflow] = useState(false)
   const [moreRight, setMoreRight] = useState(false)
-  const seqRef = useRef(0)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
-
-  const load = useCallback((h: number, silent = false) => {
-    const seq = ++seqRef.current
-    if (!silent) setLoading(true)
-    setErr("")
-    api<LatencyMatrixResponse>(`/latency-matrix?hours=${h}`).then((r) => {
-      if (seq !== seqRef.current) return
-      setData((!r.tasks?.length && isDemoShowcaseHost()) ? buildDemoLatencyMatrix(h) : r); setLoading(false)
-    }).catch((e: Error) => {
-      if (seq !== seqRef.current) return
-      if (isDemoShowcaseHost()) { setData(buildDemoLatencyMatrix(h)); setLoading(false); return }
-      setErr(e.message); setLoading(false)
-    })
-  }, [])
-
-  useRefresh(30_000, quiet => load(hours, quiet), () => { seqRef.current++ }, [hours, load])
+  const [{ data, err, loading }, load] = usePolling(30_000, async () => {
+    try {
+      const response = await api<LatencyMatrixResponse>(`/latency-matrix?hours=${hours}`)
+      return !response.tasks?.length && isDemoShowcaseHost() ? buildDemoLatencyMatrix(hours) : response
+    } catch (error) {
+      if (!isDemoShowcaseHost()) throw error
+      return buildDemoLatencyMatrix(hours)
+    }
+  }, [hours])
 
   const { cellMap, tracked: allTracked, tasks: allTasks } = useMemo(() => matrixScope(nodes, data), [nodes, data])
   const families = useMemo(() => {
@@ -261,9 +250,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
           <Flow inline align="stretch" gap={0} role="group" aria-label="统计时间窗口" className="rounded-lg bg-muted p-0.5">
             {WINDOWS.map((w) => <Action key={w.hours} aria-pressed={hours === w.hours} onClick={() => setHours(w.hours)} className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === w.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{w.label}</Action>)}
           </Flow>
-          <Action layout="iconSm" onClick={() => load(hours)} title="刷新矩阵" className="rounded-lg border bg-card text-muted-foreground transition-colors hover:text-foreground">
-            <IconRefresh className={cn("size-3.5", loading && "animate-spin")} />
-          </Action>
+          <Refresh compact title="刷新矩阵" loading={loading} onClick={() => load()} />
         </Flow>
       </Flow>
 
@@ -305,12 +292,12 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
       )}
 
       {err ? (
-        <div className="surface py-12 text-center text-sm text-danger">获取延迟矩阵失败：{err}<Action onClick={() => load(hours)} className="ml-2 underline">重试</Action></div>
-      ) : !data && loading ? <div className="surface h-64 animate-pulse bg-muted/40" />
-      : !data || !data.tasks.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">暂未配置探测任务，可在管理后台「探测任务」中添加三网 TCP / ICMP 或 HTTPS 服务监控。</div>
-      : !tracked.length || !tasks.length ? <div className="surface py-14 text-center text-sm text-muted-foreground">当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</div>
+        <EmptyPanel size="small" error>获取延迟矩阵失败：{err}<Action onClick={() => load()} className="ml-2 underline">重试</Action></EmptyPanel>
+      ) : !data && loading ? <Skeleton height="h-64" />
+      : !data || !data.tasks.length ? <EmptyPanel>暂未配置探测任务，可在管理后台「探测任务」中添加三网 TCP / ICMP 或 HTTPS 服务监控。</EmptyPanel>
+      : !tracked.length || !tasks.length ? <EmptyPanel>当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</EmptyPanel>
       : (
-        <div className="surface relative overflow-hidden">
+        <Surface className="relative overflow-hidden">
           {overflow && <Flow split gap={0} className="border-b border-border/60 bg-muted/25 px-3 py-1.5 text-[11px] text-muted-foreground sm:hidden"><span>共 {tasks.length} 条线路 · 点击列头可排序</span><span className="font-medium text-brand">{moreRight ? "左右滑动 →" : "已滑到底"}</span></Flow>}
           <div ref={scrollerRef} onScroll={syncScroll} className="overflow-x-auto">
             <MatrixTable columns={
@@ -362,28 +349,14 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                     <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
                       {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
                     </td>
-                    {tasks.map((t) => {
-                      const c = cells[String(t.id)]
-                      const ok = c && c.latest !== null && c.latest >= 0 && c.loss < 100
-                      return (
-                        <td key={t.id} className="p-1.5 text-center">
-                          {c ? (
-                            <Flow onClick={() => onOpen(node.id)} title={ok ? `${node.name} → ${t.name} (${t.kind.toUpperCase()})\n最新: ${c.latest} ms · 均值: ${c.avg ?? "—"} ms${c.jitter != null ? ` · 抖动: ±${c.jitter} ms` : ""} · 丢包: ${c.loss.toFixed(1)}%` : `${node.name} → ${t.name}\n探测超时或节点离线 (丢包 ${c.loss.toFixed(0)}%)`} numeric gap={1} className={cn("mx-auto cursor-pointer justify-center rounded-md px-2 py-1.5 font-medium ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(c))}>
-                              <span>{ok ? `${Math.round(c.latest!)} ms` : "超时"}</span>
-                              {ok && c.jitter != null && c.jitter >= 0 && <span className="text-[10px] opacity-75">±{Math.round(c.jitter)}</span>}
-                              {c.loss >= 0.05 && ok && <span className="text-[10px] font-semibold opacity-90">· {c.loss.toFixed(1)}%</span>}
-                            </Flow>
-                          ) : <span className="text-muted-foreground/45">—</span>}
-                        </td>
-                      )
-                    })}
+                    {matrixCells(node, tasks, cells, onOpen)}
                   </tr>
                 )
               })}
             </MatrixTable>
           </div>
           {moreRight && <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card/90 to-transparent sm:hidden" />}
-        </div>
+        </Surface>
       )}
     </Stack>
   )

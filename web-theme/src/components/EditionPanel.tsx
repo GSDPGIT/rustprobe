@@ -1,3 +1,4 @@
+import { drawing } from "./Layout"
 import type { ComponentChildren } from "preact"
 import type { EditionStyle } from "@/lib/collection"
 import type { Node } from "@/lib/fleetClient"
@@ -24,11 +25,10 @@ type PanelProps = {
 }
 
 // All decoration is independent of the data marks below it.
-function Etching({ design }: { design: EditionStyle }) {
-  if (design === "folio") return null
-  const strokes = Array.from({ length: 9 }, (_, index) => index)
-  return (
-    <svg className="rp-etching" viewBox="0 0 200 88" fill="none" aria-hidden="true">
+const strokes = Array.from({ length: 9 }, (_, index) => index)
+const decoration = { fill: "none", "aria-hidden": "true" } as const
+const Etching = ({ design }: { design: EditionStyle }) => design === "folio" ? null :
+  drawing(200, 88, { ...decoration, className: "rp-etching" },
       <g stroke="currentColor" stroke-width=".85">
         {design === "estuary" && strokes.map(i =>
           <path key={i} transform={`translate(0 ${i * 5})`} d="M0 45C32 53 38 5 85 22S145 35 169 6Q185-11 208 4" />
@@ -47,9 +47,7 @@ function Etching({ design }: { design: EditionStyle }) {
           <path key={i} transform={`rotate(${i * 9} 144 82)`} d="M144 82Q67 85 60 19Q124 14 144 82Z" />
         )}
       </g>
-    </svg>
   )
-}
 
 function ratio(value: number | null) {
   return value == null ? "—" : Math.round(value) + "%"
@@ -57,14 +55,12 @@ function ratio(value: number | null) {
 
 function Dial({ value, arc }: { value: number; arc: boolean }) {
   const track = arc ? "M5 46 A41 41 0 0 1 87 46" : "M46 5 A41 41 0 1 1 45.99 5"
-  return (
-    <svg aria-hidden="true" viewBox={arc ? "0 0 92 51" : "0 0 92 92"} className="rp-dial" fill="none">
+  return drawing(92, arc ? 51 : 92, { ...decoration, className: "rp-dial" }, <>
       <path d={track} stroke="var(--bar-track)" stroke-width="6" />
       <path d={track} stroke="currentColor" stroke-width="6" pathLength="100"
         stroke-dasharray={value + " 100"} stroke-linecap={value ? "round" : "butt"} />
       {arc && <path d="M12 46 A34 34 0 0 1 80 46" pathLength="100" stroke="currentColor" stroke-dasharray="1 9" stroke-width="3" />}
-    </svg>
-  )
+  </>)
 }
 
 function Readouts({ design, metrics }: Pick<PanelProps, "design" | "metrics">) {

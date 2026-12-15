@@ -4,6 +4,8 @@ set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+available() { command -v "$1" >/dev/null 2>&1; }
+
 REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
 INSTALL_ROOT="/opt/rustprobe"
@@ -51,7 +53,6 @@ validate_server() {
 }
 
 validate_iface() {
-	[ -n "$1" ] || return 0
 	case ",$1," in
 	*[!A-Za-z0-9._,-]* | *,-,* | *,--*)
 		fail "--iface expects comma-separated full interface names (optional leading -): $1" 2 ;;
@@ -59,7 +60,6 @@ validate_iface() {
 }
 
 validate_pubkey() {
-	[ -n "$1" ] || return 0
 	case "$1" in
 	*"$CH_NL"* | *"$CH_CR"* | *[!A-Za-z0-9+/=_-]*)
 		fail "--admin-pubkey must be 64-char hex or Base64URL Ed25519 public key" 2 ;;
@@ -138,32 +138,36 @@ Uninstall: install.sh --uninstall
 HELP
 }
 
-while [ $# -gt 0 ]; do
-	case "$1" in
-	--server | --token | --register | --name | --iface | --interval | --binary | --bundle | --admin-pubkey | --openssl | --curl)
-		[ $# -ge 2 ] || fail "$1 requires a value" 2 ;;
-	esac
-	case "$1" in
-	--server) OPT_SERVER="$2"; shift 2 ;;
-	--token) OPT_TOKEN="$2"; validate_token "$OPT_TOKEN"; shift 2 ;;
-	--register) OPT_REGISTER="$2"; shift 2 ;;
-	--name) OPT_NAME="$2"; shift 2 ;;
-	--iface) OPT_IFACE="$2"; OPT_IFACE_SET=1; shift 2 ;;
-	--interval) OPT_INTERVAL="$2"; shift 2 ;;
-	--binary) OPT_BINARY="$2"; shift 2 ;;
-	--bundle) OPT_BUNDLE="$2"; shift 2 ;;
-	--openssl) BIN_OPENSSL="$2"; BIN_OPENSSL_SET=1; shift 2 ;;
-	--curl) BIN_CURL="$2"; BIN_CURL_SET=1; shift 2 ;;
-	--admin-pubkey) OPT_PUBKEY="$2"; OPT_PUBKEY_SET=1; shift 2 ;;
-	--insecure) OPT_INSECURE=1; OPT_INSECURE_SET=1; shift ;;
-	--secure) OPT_INSECURE=""; OPT_INSECURE_SET=1; shift ;;
-	--allow-private-ping) OPT_ALLOW_PRIV=1; shift ;;
-	--no-cbor) OPT_NO_CBOR=1; shift ;;
-	--uninstall) OPT_UNINSTALL=1; shift ;;
-	--upgrade) OPT_UPGRADE=1; shift ;;
+while [ "$#" -ne 0 ]; do
+	option=$1
+	shift
+	case "$option" in
+	--insecure) OPT_INSECURE=1; OPT_INSECURE_SET=1; continue ;;
+	--secure) OPT_INSECURE=""; OPT_INSECURE_SET=1; continue ;;
+	--allow-private-ping) OPT_ALLOW_PRIV=1; continue ;;
+	--no-cbor) OPT_NO_CBOR=1; continue ;;
+	--uninstall) OPT_UNINSTALL=1; continue ;;
+	--upgrade) OPT_UPGRADE=1; continue ;;
 	-h | --help) print_help; exit 0 ;;
-	*) fail "unknown option: $1" 2 ;;
 	esac
+	value=${1-}
+	case "$option" in
+	--server) OPT_SERVER="$value" ;;
+	--token) OPT_TOKEN="$value" ;;
+	--register) OPT_REGISTER="$value" ;;
+	--name) OPT_NAME="$value" ;;
+	--iface) OPT_IFACE="$value"; OPT_IFACE_SET=1 ;;
+	--interval) OPT_INTERVAL="$value" ;;
+	--binary) OPT_BINARY="$value" ;;
+	--bundle) OPT_BUNDLE="$value" ;;
+	--openssl) BIN_OPENSSL="$value"; BIN_OPENSSL_SET=1 ;;
+	--curl) BIN_CURL="$value"; BIN_CURL_SET=1 ;;
+	--admin-pubkey) OPT_PUBKEY="$value"; OPT_PUBKEY_SET=1 ;;
+	*) fail "unknown option: $option" 2 ;;
+	esac
+	[ "$#" -ne 0 ] || fail "$option requires a value" 2
+	if [ "$option" = --token ]; then validate_token "$OPT_TOKEN"; fi
+	shift
 done
 
 [ -z "$BIN_OPENSSL_SET" ] || validate_exec_flag --openssl "$BIN_OPENSSL"
@@ -176,7 +180,7 @@ mkdir -p "$INSTALL_ROOT"
 
 STAGE_DIR="" NEW_SVC_FILE="" USED_MKDIR_LOCK=""
 LOCK_DIR="$INSTALL_ROOT/.agent-install.lock"
-if command -v flock >/dev/null 2>&1; then
+if available flock; then
 	LOCK_FD="$LOCK_DIR.fd"
 	[ ! -L "$LOCK_FD" ] && { [ ! -e "$LOCK_FD" ] || [ -f "$LOCK_FD" ]; } || fail "unsafe lock file"
 	exec 9>"$LOCK_FD"
@@ -254,10 +258,9 @@ fi
 if [ -z "$OPT_INTERVAL" ]; then
 	OPT_INTERVAL=$(read_env_key RUSTPROBE_INTERVAL)
 	if [ -z "$OPT_INTERVAL" ]; then
-		OPT_INTERVAL=$(cat "$SYSTEMD_UNIT" "$INITD_SCRIPT" "$BSD_SCRIPT" 2>/dev/null | sed -n \
-			-e 's/^ExecStart=.* --interval \([0-9][0-9]*\).*/\1/p' \
-			-e 's/^command_args="--interval \([0-9][0-9]*\).*/\1/p' \
-			-e 's/.*--interval \([0-9][0-9]*\).*/\1/p' | tail -n 1 || true)
+		# All supported unit formats use the same numeric --interval argument.
+		OPT_INTERVAL=$(cat "$SYSTEMD_UNIT" "$INITD_SCRIPT" "$BSD_SCRIPT" 2>/dev/null |\
+			sed -n 's/.*--interval \([0-9][0-9]*\).*/\1/p' | tail -n 1 || true)
 	fi
 	if [ -n "$OPT_INTERVAL" ]; then
 		echo "keeping --interval $OPT_INTERVAL from previous install"
@@ -340,7 +343,7 @@ Darwin) INIT_SYS=launchd ;;
 FreeBSD) INIT_SYS=freebsd_rc ;;
 Linux)
 	if [ -d /run/systemd/system ]; then INIT_SYS=systemd
-	elif [ -e /run/openrc/softlevel ] && command -v rc-update >/dev/null 2>&1; then INIT_SYS=openrc
+	elif [ -e /run/openrc/softlevel ] && available rc-update; then INIT_SYS=openrc
 	elif [ -f /etc/rc.common ] && [ -x /sbin/procd ]; then INIT_SYS=procd
 	else fail "requires running systemd, OpenRC, or OpenWrt procd"
 	fi ;;
@@ -348,11 +351,11 @@ Linux)
 esac
 
 ensure_service_user() {
-	if [ "$KERNEL_OS" = "FreeBSD" ] && command -v pw >/dev/null 2>&1; then
+	if [ "$KERNEL_OS" = "FreeBSD" ] && available pw; then
 		pw useradd rustprobe-agent -d /nonexistent -s /usr/sbin/nologin -c "RustProbe Agent"
-	elif command -v useradd >/dev/null 2>&1; then
+	elif available useradd; then
 		useradd --system --no-create-home --shell /usr/sbin/nologin rustprobe-agent
-	elif command -v adduser >/dev/null 2>&1; then
+	elif available adduser; then
 		adduser -S -D -H -s /sbin/nologin rustprobe-agent
 	else
 		return 1
@@ -368,11 +371,13 @@ if [ "$INIT_SYS" != launchd ]; then
 	fi
 fi
 
-case "$(uname -m)" in
-x86_64 | amd64) CPU_ARCH=x86_64 ;;
-aarch64 | arm64) CPU_ARCH=aarch64 ;;
+CPU_ARCH=$(uname -m)
+case "$CPU_ARCH" in
+amd64) CPU_ARCH=x86_64 ;;
+arm64) CPU_ARCH=aarch64 ;;
+x86_64 | aarch64) ;;
 armv7l | armv7) [ "$KERNEL_OS" = Linux ] || exit 2; CPU_ARCH=armv7 ;;
-*) fail "unsupported architecture: $(uname -m)" ;;
+*) fail "unsupported architecture: $CPU_ARCH" ;;
 esac
 
 case "$KERNEL_OS" in
@@ -424,9 +429,9 @@ if [ -n "$OPT_BINARY" ]; then
 	cp "$OPT_BINARY" "$STAGED_BIN"
 else
 	if [ -z "$OPT_BUNDLE" ]; then
-		command -v "$BIN_CURL" >/dev/null 2>&1 || fail "curl is required to download the agent"
+		available "$BIN_CURL" || fail "curl is required to download the agent"
 	fi
-	command -v "$BIN_OPENSSL" >/dev/null 2>&1 || fail "OpenSSL 3+ is required to verify release signatures"
+	available "$BIN_OPENSSL" || fail "OpenSSL 3+ is required to verify release signatures"
 	case "$("$BIN_OPENSSL" version 2>/dev/null || true)" in
 	"OpenSSL "[3-9].* | "OpenSSL "[1-9][0-9].*) ;;
 	*) fail "OpenSSL 3+ is required; pass --openssl /path/to/openssl" ;;
@@ -491,9 +496,9 @@ if [ "$KERNEL_OS" = "Darwin" ]; then
 else
 	[ "$(head -c 4 "$STAGED_BIN")" = "$(printf '\177ELF')" ] || fail "${OPT_BINARY:-downloaded file} is not an ELF binary"
 	elf_mach=""
-	if command -v od >/dev/null 2>&1; then
+	if available od; then
 		elf_mach=$(od -An -tx1 -j18 -N2 "$STAGED_BIN" | tr -d '[:space:]')
-	elif command -v hexdump >/dev/null 2>&1; then
+	elif available hexdump; then
 		elf_mach=$(hexdump -v -s 18 -n 2 -e '2/1 "%02x"' "$STAGED_BIN")
 	fi
 	if [ -n "$elf_mach" ]; then
@@ -506,7 +511,7 @@ fi
 chmod 0755 "$STAGED_BIN"
 
 if [ -z "$OPT_TOKEN" ]; then
-	command -v "$BIN_CURL" >/dev/null 2>&1 || fail "curl is required for registration"
+	available "$BIN_CURL" || fail "curl is required for registration"
 	PREV_TOKEN=""
 	PREV_SRV=$(read_env_key RUSTPROBE_SERVER)
 	if [ -n "$PREV_SRV" ] && [ "$(normalize_scheme "${PREV_SRV%/}")" = "${OPT_SERVER%/}" ]; then
@@ -734,7 +739,7 @@ svc_enable() {
 	case "$INIT_SYS" in
 	launchd) : ;;
 	freebsd_rc)
-		command -v sysrc >/dev/null 2>&1 || fail "sysrc is required to enable rustprobe_agent"
+		available sysrc || fail "sysrc is required to enable rustprobe_agent"
 		sysrc rustprobe_agent_enable=YES >/dev/null ;;
 	openrc) rc-update add rustprobe-agent default >/dev/null ;;
 	procd) "$INITD_SCRIPT" enable ;;

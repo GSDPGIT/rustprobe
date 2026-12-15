@@ -108,10 +108,14 @@ describe("chart math, gap detection & despike filter", () => {
 
   it("filters single-point spikes via Hampel while keeping sustained jumps and nulls", () => {
     const flat = [20, 21, 20, 22, 21, 20, 21]
-    expect(despike(flat)).toEqual(flat)
+    const series = [
+      { samples: flat, expected: flat },
+      { samples: [20, null, 900, null, 21], expected: [20, null, 21, null, 21] },
+    ]
+    for (const { samples, expected } of series) expect(despike(samples)).toEqual(expected)
     expect([despike([20, 21, 20, 900, 21, 20, 21])[3], despike([180, 180, 181, 180, 2000, 180, 180, 181, 180])[4]]).toEqual([21, 180])
-    expect(despike([20, 21, 300, 310, 305, 300, 21, 20]).slice(2, 6)).toEqual([300, 310, 305, 300])
-    expect(despike([20, null, 900, null, 21])).toEqual([20, null, 21, null, 21])
+    const sustained = [20, 21, 300, 310, 305, 300, 21, 20]
+    expect(despike(sustained).slice(2, 6)).toEqual([300, 310, 305, 300])
   })
 })
 
@@ -313,32 +317,11 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     const afterFullAndPrune = applyWsFrame(afterFast.nodes, {
       type: "delta",
       ts: 1764615004,
-      upserts: [
-        {
-          id: 2,
-          online: true,
-          last_seen: 1764615004,
-          day_rx: 0,
-          day_tx: 0,
-          month_rx: 0,
-          month_tx: 0,
-          total_rx: 0,
-          total_tx: 0,
-          node: n2Updated,
-        },
-        {
-          id: 3,
-          online: true,
-          last_seen: 1764615004,
-          day_rx: 0,
-          day_tx: 0,
-          month_rx: 0,
-          month_tx: 0,
-          total_rx: 0,
-          total_tx: 0,
-          node: n3New,
-        },
-      ],
+      upserts: [n2Updated, n3New].map(node => ({
+        id: node.id, online: true, last_seen: 1764615004,
+        day_rx: 0, day_tx: 0, month_rx: 0, month_tx: 0,
+        total_rx: 0, total_tx: 0, node,
+      })),
       removed: [1],
     })
 
@@ -1087,24 +1070,21 @@ describe("Native vs Non-Native IP & DNS cross-region unlock classification", () 
   })
 
   it("detects cross-region DNS unlocks while ignoring Bilibili HKTW", () => {
-    expect(
-      isCrossRegionUnlock({ country: "HK" }, { service: "ChatGPT", status: "ok", region: "TW" }),
-    ).toBe(true)
-    expect(
-      isCrossRegionUnlock({ country: "HK" }, { service: "Bilibili 港澳台", status: "ok", region: "HKTW" }),
-    ).toBe(false)
-    expect(
-      hasDnsCrossRegionUnlock({ country: "HK" }, [
-        { service: "YouTube", status: "ok", region: "HK" },
-        { service: "Netflix", status: "ok", region: "SG" },
-      ]),
-    ).toBe(true)
-    expect(
-      hasDnsCrossRegionUnlock({ country: "JP" }, [
-        { service: "Netflix", status: "ok", region: "JP" },
-        { service: "ChatGPT", status: "ok", region: "JP" },
-      ]),
-    ).toBe(false)
+    const destinations = [
+      { service: "ChatGPT", status: "ok", region: "TW" },
+      { service: "Bilibili 港澳台", status: "ok", region: "HKTW" },
+    ]
+    const hk = { country: "HK" }
+    expect(isCrossRegionUnlock(hk, destinations[0])).toBe(true)
+    expect(isCrossRegionUnlock(hk, destinations[1])).toBe(false)
+    const groups = [
+      { country: "HK", cross: true, services: [["YouTube", "HK"], ["Netflix", "SG"]] },
+      { country: "JP", cross: false, services: [["Netflix", "JP"], ["ChatGPT", "JP"]] },
+    ]
+    for (const { country, cross, services } of groups) {
+      const unlocks = services.map(([service, region]) => ({ service, region, status: "ok" }))
+      expect(hasDnsCrossRegionUnlock({ country }, unlocks)).toBe(cross)
+    }
   })
 })
 

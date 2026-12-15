@@ -3,6 +3,8 @@
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+
+available() { command -v "$1" >/dev/null 2>&1; }
 trap 'exit 1' HUP INT TERM
 
 REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
@@ -31,12 +33,11 @@ else
 	C_BOLD="" C_DIM="" C_RST="" C_GRN="" C_RED="" C_YLW=""
 fi
 
-hr() { printf '  %s────────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"; }
+hr() { printf '  %s────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RST"; }
 show_banner() {
 	[ ! -t 1 ] || printf '\033[H\033[2J'
 	printf '\n  %sRustProbe Hub%s  %s·%s  安装器\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
 	hr
-	printf '\n'
 }
 log_ok() { printf '  %s✓%s  %s    %s%s%s\n' "$C_GRN" "$C_RST" "$1" "$C_DIM" "${2-}" "$C_RST"; }
 log_kv() { printf '  %s%s%s    %s\n' "$C_DIM" "$1" "$C_RST" "$2"; }
@@ -44,9 +45,11 @@ log_warn() { printf '  %s!%s  %s\n' "$C_YLW" "$C_RST" "$1"; }
 abort() { printf '  %s✗%s  %s\n' "$C_RED" "$C_RST" "$1" >&2; exit 1; }
 
 prompt_val() {
-	if [ ! -t 0 ]; then printf '%s' "$2"; return; fi
-	printf '  %s?%s  %s %s[%s]%s ' "$C_YLW" "$C_RST" "$1" "$C_DIM" "$2" "$C_RST" >&2
-	read -r ans || ans=""
+	ans=""
+	if [ -t 0 ]; then
+		printf '  %s?%s  %s %s[%s]%s ' "$C_YLW" "$C_RST" "$1" "$C_DIM" "$2" "$C_RST" >&2
+		read -r ans || ans=""
+	fi
 	printf '%s' "${ans:-$2}"
 }
 
@@ -277,16 +280,18 @@ finish_tx() {
 }
 
 issue_emergency_pw() {
-	command -v runuser >/dev/null 2>&1 || abort "需要 runuser（请安装 util-linux）"
+	available runuser || abort "需要 runuser（请安装 util-linux）"
 	out=$(runuser -u "$SVC_USER" -- "$HUB_BIN" --db "$DATA_DIR/rustprobe.db" --reset-password) || return 1
 	printf '%s\n' "$out" | sed -n 's/^Emergency password: //p'
 }
 
 do_install() {
-	case "$(uname -m)" in
-	x86_64 | amd64) arch=x86_64 ;;
-	aarch64 | arm64) arch=aarch64 ;;
-	*) abort "不支持的架构：$(uname -m)" ;;
+	arch=$(uname -m)
+	case "$arch" in
+	amd64) arch=x86_64 ;;
+	arm64) arch=aarch64 ;;
+	x86_64 | aarch64) ;;
+	*) abort "不支持的架构：$arch" ;;
 	esac
 	asset="rustprobe-hub-$arch-unknown-linux-musl"
 	acquire_hub_lock
@@ -317,7 +322,7 @@ do_install() {
 		fi
 	done
 
-	if command -v ss >/dev/null 2>&1; then
+	if available ss; then
 		owner_pid=$(ss -ltnpH "sport = :$OPT_PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
 		if [ -n "$owner_pid" ] && [ "$owner_pid" != "$(systemctl show -p MainPID --value "$SVC_NAME" 2>/dev/null)" ]; then
 			abort "端口 $OPT_PORT 已被其它进程占用，请使用 --port 指定新端口"
@@ -441,7 +446,6 @@ UNIT
 	[ -z "$is_fresh" ] || title="安装完成"
 	printf '\n  %s%s%s\n' "$C_BOLD" "$title" "$C_RST"
 	hr
-	printf '\n'
 	log_kv "面板" "${OPT_SITE:-http://127.0.0.1:$OPT_PORT}/admin"
 	if [ -n "$is_fresh" ]; then
 		log_kv "密码" "$init_pw"
@@ -514,11 +518,10 @@ do_uninstall() {
 }
 
 interactive_menu() {
-	while :; do
-		show_banner
+	while show_banner; do
 		printf '    1  安装 / 升级\n    2  卸载\n    3  状态\n    4  日志\n    5  重置密码\n    6  回滚检查点\n    q  退出\n\n  %s›%s ' "$C_BOLD" "$C_RST"
-		read -r pick || exit 0
-		printf '\n'
+		read -r pick || return 0
+		echo
 		case "$pick" in
 		1)
 			prev_p=$(read_prev_port)
@@ -526,15 +529,16 @@ interactive_menu() {
 			validate_port "$OPT_PORT"
 			OPT_PORT_SET=1
 			printf '\n'
-			do_install
-			wait_enter ;;
-		2) (acquire_hub_lock; do_uninstall); wait_enter ;;
-		3) systemctl status "$SVC_NAME" --no-pager || true; wait_enter ;;
-		4) journalctl -u "$SVC_NAME" -f --no-pager ;;
-		5) (acquire_hub_lock; do_reset_pw); wait_enter ;;
-		6) do_rollback; wait_enter ;;
-		q | Q | exit | "") exit 0 ;;
+			do_install ;;
+		2) (acquire_hub_lock; do_uninstall) ;;
+		3) systemctl status "$SVC_NAME" --no-pager || true ;;
+		4) journalctl -u "$SVC_NAME" -f --no-pager; continue ;;
+		5) (acquire_hub_lock; do_reset_pw) ;;
+		6) do_rollback ;;
+		q | Q | exit | "") return 0 ;;
+		*) continue ;;
 		esac
+		wait_enter
 	done
 }
 
@@ -553,19 +557,21 @@ RustProbe Hub 安装器
 USAGE
 }
 
-while [ $# -gt 0 ]; do
-	case "$1" in
-	--port) [ $# -ge 2 ] || abort "--port 需要端口号"; OPT_PORT="$2"; OPT_PORT_SET=1; shift 2 ;;
-	--site) [ $# -ge 2 ] || abort "--site 需要域名地址"; OPT_SITE="$2"; OPT_SITE_SET=1; shift 2 ;;
-	--version) [ $# -ge 2 ] && is_semver_tag "$2" || abort "--version 需要 vX.Y.Z 格式"; OPT_VERSION="$2"; shift 2 ;;
-	--bundle) [ $# -ge 2 ] && [ -d "$2" ] || abort "--bundle 需要有效目录"; OPT_BUNDLE="$2"; shift 2 ;;
-	--rollback) OPT_ACTION=rollback; shift ;;
-	--uninstall) OPT_ACTION=uninstall; shift ;;
-	--purge) OPT_ACTION=uninstall; OPT_PURGE=1; shift ;;
-	--reset-password) OPT_ACTION=reset; shift ;;
-	--yes | -y) OPT_YES=1; shift ;;
+while [ "$#" -ne 0 ]; do
+	option=$1
+	shift
+	case "$option" in
+	--port) [ "$#" -ne 0 ] || abort "--port 需要端口号"; OPT_PORT="$1"; OPT_PORT_SET=1; shift ;;
+	--site) [ "$#" -ne 0 ] || abort "--site 需要域名地址"; OPT_SITE="$1"; OPT_SITE_SET=1; shift ;;
+	--version) [ "$#" -ne 0 ] && is_semver_tag "$1" || abort "--version 需要 vX.Y.Z 格式"; OPT_VERSION="$1"; shift ;;
+	--bundle) [ "$#" -ne 0 ] && [ -d "$1" ] || abort "--bundle 需要有效目录"; OPT_BUNDLE="$1"; shift ;;
+	--rollback) OPT_ACTION=rollback ;;
+	--uninstall) OPT_ACTION=uninstall ;;
+	--purge) OPT_ACTION=uninstall; OPT_PURGE=1 ;;
+	--reset-password) OPT_ACTION=reset ;;
+	--yes | -y) OPT_YES=1 ;;
 	-h | --help) show_usage; exit 0 ;;
-	*) abort "未知参数：$1（使用 --help 查看用法）" ;;
+	*) abort "未知参数：$option（使用 --help 查看用法）" ;;
 	esac
 done
 
@@ -576,12 +582,12 @@ if [ -n "$OPT_SITE" ]; then
 fi
 [ "$(id -u)" = 0 ] || abort "需要 root 权限：sudo sh $0"
 for tool in curl sha256sum flock; do
-	command -v "$tool" >/dev/null 2>&1 || abort "缺少必要工具：$tool"
+	available "$tool" || abort "缺少必要工具：$tool"
 done
 
 require_systemd() {
 	[ ! -d /run/systemd/system ] || return 0
-	! command -v systemctl >/dev/null 2>&1 || log_warn "systemd 已安装但未运行"
+	! available systemctl || log_warn "systemd 已安装但未运行"
 	abort "此安装器仅支持运行中的 systemd 环境"
 }
 
@@ -591,7 +597,7 @@ reset) show_banner; (acquire_hub_lock; do_reset_pw) ;;
 rollback) require_systemd; show_banner; do_rollback ;;
 *)
 	require_systemd
-	command -v openssl >/dev/null 2>&1 || abort "需要 OpenSSL 3+ 以验证发行签名"
+	available openssl || abort "需要 OpenSSL 3+ 以验证发行签名"
 	if [ -t 0 ] && [ -z "$OPT_YES$OPT_VERSION$OPT_BUNDLE" ]; then
 		interactive_menu
 	else

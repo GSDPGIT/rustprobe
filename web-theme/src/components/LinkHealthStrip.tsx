@@ -1,49 +1,29 @@
-import { Action, FlexItem, Flow } from "@/components/Layout"
+import { Surface, Action, FlexItem, Flow } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
-const HHMM = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false,
-})
+const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
+const formatPushClock = (ts: number) => ts > 0 ? clock.format(ts < 1e12 ? ts * 1000 : ts) : ""
 
-function formatPushClock(ts: number): string {
-  if (!ts || ts <= 0) return ""
-  const ms = ts < 1e12 ? ts * 1000 : ts
-  return HHMM.format(ms)
+const tones = {
+  fail: ["bg-danger", "border-danger/35 bg-danger/[0.06] text-danger", "text-danger"],
+  warn: ["bg-warn", "border-warn/35 bg-warn/[0.06] text-warn", "text-warn"],
+  ok: ["bg-online dot-pulse", "border-online/30 bg-online/[0.05] text-online", "text-online"],
 }
 
-function checkStatus(m: PublicPushCheck, isEn: boolean, isJa: boolean) {
-  if (m.last_status === "fail" || m.last_status === "down") {
-    return {
-      tone: "fail" as const,
-      dotClass: "bg-danger",
-      badgeClass: "border-danger/35 bg-danger/[0.06] text-danger",
-      statusText: m.last_status === "down"
-        ? (isEn ? "Timeout" : isJa ? "タイムアウト" : "超时下线")
-        : (isEn ? "Error" : isJa ? "異常" : "异常"),
-    }
+function checkStatus(m: PublicPushCheck, en: boolean, ja: boolean) {
+  const label = (tone: keyof typeof tones, text: string) => {
+    const [dotClass, badgeClass, ink] = tones[tone]
+    return { dotClass, badgeClass, ink, text }
   }
-  if (m.stale || m.last_status === "pending" || !m.last_push_at) {
-    return {
-      tone: "warn" as const,
-      dotClass: "bg-warn",
-      badgeClass: "border-warn/35 bg-warn/[0.06] text-warn",
-      statusText: m.stale
-        ? (isEn ? "Stale" : isJa ? "期限切れ" : "已过期")
-        : (isEn ? "Pending" : isJa ? "待機中" : "等待上报"),
-    }
-  }
-  return {
-    tone: "ok" as const,
-    dotClass: "bg-online dot-pulse",
-    badgeClass: "border-online/30 bg-online/[0.05] text-online",
-    statusText: m.last_ping_ms != null ? `${Math.round(m.last_ping_ms)} ms` : (isEn ? "OK" : isJa ? "正常" : "正常"),
-  }
+  if (m.last_status === "down") return label("fail", en ? "Timeout" : ja ? "タイムアウト" : "超时下线")
+  if (m.last_status === "fail") return label("fail", en ? "Error" : ja ? "異常" : "异常")
+  if (m.stale) return label("warn", en ? "Stale" : ja ? "期限切れ" : "已过期")
+  if (m.last_status === "pending" || !m.last_push_at) return label("warn", en ? "Pending" : ja ? "待機中" : "等待上报")
+  return label("ok", m.last_ping_ms != null ? `${Math.round(m.last_ping_ms)} ms` : en ? "OK" : "正常")
 }
 
 /**
@@ -54,21 +34,12 @@ function checkStatus(m: PublicPushCheck, isEn: boolean, isJa: boolean) {
  *    only once in slot #1 while the remaining standby exits fill the other slots cleanly.
  */
 export function selectTopStripChecks(checks: PublicPushCheck[]): PublicPushCheck[] {
-  const activeCheck = checks.find((m) => (m.group_name || "").trim().toLowerCase() === "active")
-  let activeExitKey = ""
-  if (activeCheck) {
-    const match = activeCheck.name.match(/[（(]([^()（）]+)[）)]/)
-    if (match && match[1]) activeExitKey = match[1].trim().toLowerCase()
-  }
-
-  return checks.filter((m) => {
-    const grp = (m.group_name || "").trim().toLowerCase()
-    if (grp === "card") return false
-    if (activeExitKey && grp.startsWith("exit:")) {
-      const exitKey = grp.slice(5).trim()
-      if (exitKey && exitKey === activeExitKey) return false
-    }
-    return true
+  const group = (m: PublicPushCheck) => m.group_name?.trim().toLowerCase() || ""
+  const active = checks.find(m => group(m) === "active")
+  const exit = active?.name.match(/[（(]([^()（）]+)[）)]/)?.[1].trim().toLowerCase()
+  return checks.filter(check => {
+    const name = group(check)
+    return name !== "card" && !(exit && name.startsWith("exit:") && name.slice(5).trim() === exit)
   })
 }
 
@@ -88,18 +59,17 @@ export function LinkHealthStrip({
   const isEn = lang.startsWith("en")
   const isJa = lang.startsWith("ja")
 
+  const title = isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"
   const visible = selectTopStripChecks(checks)
   if (visible.length === 0) return null
 
   return (
-    <section
-      aria-label={isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}
-      className="surface px-2.5 py-2"
-    >
+    <Surface section aria-label={title}
+      className="px-2.5 py-2">
       <Flow wrap gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
         <Flow fixed inline gap={1.5} className="whitespace-nowrap text-xs font-semibold text-foreground">
           <IconActivity className="size-3.5 text-brand" />
-          <span>{isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"}</span>
+          <span>{title}</span>
         </Flow>
 
         <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 md:block" />
@@ -110,11 +80,15 @@ export function LinkHealthStrip({
             const clockText = formatPushClock(m.last_push_at)
             const clickable = m.node_id !== null && m.node_id > 0
 
+            const pillClass = cn(
+              "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none",
+              clickable && "transition-all hover:ring-1 hover:ring-brand/40", st.badgeClass,
+            )
             const pillContent = (
               <>
                 <span className={cn("size-2 shrink-0 rounded-full", st.dotClass)} />
                 <span className="min-w-0 truncate font-medium text-foreground">{m.name}</span>
-                <span className="tnum shrink-0 font-semibold">{st.statusText}</span>
+                <span className="tnum shrink-0 font-semibold">{st.text}</span>
                 {clockText && (
                   <span className="tnum hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
                     {clockText}
@@ -141,27 +115,9 @@ export function LinkHealthStrip({
                 onPointerEnter={() => setHoveredId(m.id)}
                 onPointerLeave={() => setHoveredId((prev) => (prev === m.id ? null : prev))}
               >
-                {clickable ? (
-                  <Action
-                    aria-label={`${m.name} ${st.statusText}`}
-                    onClick={() => onOpenNode(m.node_id!, "e2e")}
-                    className={cn(
-                      "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none transition-all hover:ring-1 hover:ring-brand/40",
-                      st.badgeClass,
-                    )}
-                  >
-                    {pillContent}
-                  </Action>
-                ) : (
-                  <div
-                    className={cn(
-                      "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none",
-                      st.badgeClass,
-                    )}
-                  >
-                    {pillContent}
-                  </div>
-                )}
+                {clickable
+                  ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(m.node_id!, "e2e")} className={pillClass}>{pillContent}</Action>
+                  : <div className={pillClass}>{pillContent}</div>}
 
                 {hoveredId === m.id && (
                   <div
@@ -172,8 +128,8 @@ export function LinkHealthStrip({
                   >
                     <Flow split>
                       <span className="truncate font-semibold text-foreground">{m.name}</span>
-                      <span className={cn("tnum shrink-0 font-semibold", st.tone === "ok" ? "text-online" : st.tone === "warn" ? "text-warn" : "text-danger")}>
-                        {st.statusText}
+                      <span className={cn("tnum shrink-0 font-semibold", st.ink)}>
+                        {st.text}
                       </span>
                     </Flow>
                     {clockText && (
@@ -202,6 +158,6 @@ export function LinkHealthStrip({
           })}
         </Flow>
       </Flow>
-    </section>
+    </Surface>
   )
 }

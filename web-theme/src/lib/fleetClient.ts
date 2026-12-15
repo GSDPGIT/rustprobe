@@ -4,47 +4,13 @@ import { whileVisible } from "../../../web-shared/viewport.ts"
 import type { MatrixCell } from "../../../web-shared/latency.ts"
 export type { MatrixCell }
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
-import {
-  applyWsFrame,
-  frameReader,
-  watchStream,
-  isStreamFrame,
-  WS_QUERY,
-  type Incident,
-  type Node,
-} from "./wsMerge"
+import * as frames from "./wsMerge"
+import type { Incident, Node } from "./wsMerge"
 import type { WorkerCmd, WorkerMsg } from "./wsWorker"
-import {
-  buildDemoFocusProbes,
-  buildDemoNodeHistory,
-  buildDemoPreviewNodes,
-  buildDemoPublicPushChecks,
-  buildDemoPushCheckHistory,
-  isDemoShowcaseHost,
-} from "./demoPreviewNodes"
+import * as demo from "./demoPreviewNodes"
 
-export {
-  applyWsFrame,
-  safeNodes,
-  type ContainerInfo,
-  type DiskMount,
-  type FastMetrics,
-  type GpuInfo,
-  type Incident,
-  type Metrics,
-  type NetDiagState,
-  type Node,
-  type NodeData,
-  type NodeDelta,
-  type PveInfo,
-  type RouteInfo,
-  type ServiceStatus,
-  type SmartInfo,
-  type UnlockInfo,
-  type UpsInfo,
-  type WsFrame,
-  type ZfsPool,
-} from "./wsMerge"
+export type * from "./wsMerge"
+export { applyWsFrame, safeNodes } from "./wsMerge"
 
 export interface MetricPoint {
   ts: number; minutes?: number; cpu: number; cpu_max?: number; cpu_steal?: number
@@ -214,7 +180,7 @@ export async function fetchNodeHistory(
   const suffix = series === "all" ? "" : `&series=${series}`
   const task = api<HistoryResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}${suffix}`)
     .catch((err) => {
-      if (isDemoShowcaseHost()) return buildDemoNodeHistory(nodeId, hours) as HistoryResponse
+      if (demo.isDemoShowcaseHost()) return demo.buildDemoNodeHistory(nodeId, hours) as HistoryResponse
       throw err
     })
     .then((payload) => {
@@ -255,28 +221,28 @@ export function normalizeFocusProbes(raw: unknown): FocusProbesMap {
 
 // Live strips retain the last good values on a failed request. An empty
 // successful response only uses sample data on the showcase site.
-async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, demo: () => T) {
+async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, fallback: () => T) {
   const values = await api<unknown>(path).then(read).catch(() => null)
-  return (values === null || empty(values)) && isDemoShowcaseHost() ? demo() : values
+  return (values === null || empty(values)) && demo.isDemoShowcaseHost() ? fallback() : values
 }
 
 export const fetchFocusProbes = (limit = 24) => stripSnapshot(
   `/nodes/focus-probes?limit=${limit}`, normalizeFocusProbes,
-  entries => !Object.keys(entries).length, () => buildDemoFocusProbes(limit),
+  entries => !Object.keys(entries).length, () => demo.buildDemoFocusProbes(limit),
 )
 
 export const fetchPublicPushChecks = () => stripSnapshot(
   "/push-checks/public", raw => unwrapArray<PublicPushCheck>(raw, "checks", "items"),
-  rows => !rows.length, buildDemoPublicPushChecks,
+  rows => !rows.length, demo.buildDemoPublicPushChecks,
 )
 
 export async function fetchPushCheckHistory(id: number, hours: number): Promise<PushCheckSample[]> {
   try {
     const raw = await api<unknown>(`/push-checks/${id}/history?hours=${hours}`)
     const rows = unwrapArray<PushCheckSample>(raw, "samples", "history")
-    return !rows.length && isDemoShowcaseHost() ? buildDemoPushCheckHistory(id, hours) : rows
+    return !rows.length && demo.isDemoShowcaseHost() ? demo.buildDemoPushCheckHistory(id, hours) : rows
   } catch (err) {
-    if (isDemoShowcaseHost()) return buildDemoPushCheckHistory(id, hours)
+    if (demo.isDemoShowcaseHost()) return demo.buildDemoPushCheckHistory(id, hours)
     throw err
   }
 }
@@ -334,11 +300,11 @@ export function useNodes(enabled = true) {
   useEffect(() => {
     if (!enabled) return
 
-    const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${WS_QUERY}`
+    const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${frames.WS_QUERY}`
     const previewMock = Boolean((globalThis as { __RUSTPROBE_PREVIEW_HUB__?: boolean }).__RUSTPROBE_PREVIEW_HUB__)
 
     const state = {
-      ws: undefined as ReturnType<typeof watchStream> | undefined,
+      ws: undefined as ReturnType<typeof frames.watchStream> | undefined,
       worker: null as Worker | null,
       workerOwnsWs: false,
       workerFailures: 0,
@@ -375,7 +341,7 @@ export function useNodes(enabled = true) {
     }
 
     const commitSnapshot = (merged: { nodes: Node[]; incidents?: Incident[] }) => {
-      const list = !merged.nodes.length && isDemoShowcaseHost() ? buildDemoPreviewNodes() : merged.nodes
+      const list = !merged.nodes.length && demo.isDemoShowcaseHost() ? demo.buildDemoPreviewNodes() : merged.nodes
       state.latest = list
       if (state.hadGap) {
         speedHistory.clear()
@@ -389,7 +355,7 @@ export function useNodes(enabled = true) {
       }))
     }
 
-    const acceptStream = (snapshot: ReturnType<typeof applyWsFrame>) => {
+    const acceptStream = (snapshot: ReturnType<typeof frames.applyWsFrame>) => {
       state.workerFailures = state.backoffStep = 0
       state.liveStream = true
       state.streamSeq++
@@ -405,10 +371,10 @@ export function useNodes(enabled = true) {
         if (current() && Array.isArray(incidents)) update(prev => ({ ...prev, incidents }))
       }).catch(() => {})
 
-      return api<ReturnType<typeof applyWsFrame>>("/nodes").then(frame => {
+      return api<ReturnType<typeof frames.applyWsFrame>>("/nodes").then(frame => {
         if (!current()) return
         if (state.worker) sendWorker({ cmd: "seed", frame })
-        else commitSnapshot(applyWsFrame(state.latest, frame))
+        else commitSnapshot(frames.applyWsFrame(state.latest, frame))
       }).catch((error: Error) => {
         if (!current() || (error instanceof ApiError && error.status === 0 && state.ws?.online())) return
         markDegraded(error)
@@ -431,15 +397,15 @@ export function useNodes(enabled = true) {
     }
 
     const openMainSocket = () => {
-      const read = frameReader(cause => console.warn("live frame dropped:", cause))
+      const read = frames.frameReader(cause => console.warn("live frame dropped:", cause))
       try {
-        const stream = watchStream(wsUrl, {
+        const stream = frames.watchStream(wsUrl, {
           silent: onSilence,
           data(chunk) {
             if (state.worker) sendWorker({ cmd: "ingest", data: chunk })
             else read(chunk, frame => {
-              if (state.ws === stream && stream.online() && isStreamFrame(frame, state.liveStream)) {
-                acceptStream(applyWsFrame(state.latest, frame))
+              if (state.ws === stream && stream.online() && frames.isStreamFrame(frame, state.liveStream)) {
+                acceptStream(frames.applyWsFrame(state.latest, frame))
               }
             })
           },

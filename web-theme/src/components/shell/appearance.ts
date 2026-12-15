@@ -17,69 +17,68 @@ export type ThemePref = "light" | "dark" | "system"
 
 const SYSTEM_DARK_MQ = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null
 
-function readQueryParam(keys: readonly string[]): string {
-  try {
-    const sp = new URLSearchParams(window.location.search)
-    for (const k of keys) {
-      const val = (sp.get(k) ?? "").trim()
-      if (val) return val
-    }
-  } catch {}
-  return ""
+// Storage access itself can throw in a private or embedded browsing context.
+type PreferenceStore = "localStorage" | "sessionStorage"
+function optional<T>(read: () => T) {
+  try { return read() } catch { return undefined }
 }
 
-function urlLayoutOverride(): LayoutId | undefined {
-  const raw = readQueryParam(["layout", "skin"])
-  return raw && LAYOUT_IDS.has(raw) ? (raw as LayoutId) : undefined
+export const readPref = (store: PreferenceStore, key: string) =>
+  optional(() => globalThis[store].getItem(key)) ?? ""
+
+export function savePref(store: PreferenceStore, key: string, value: string) {
+  optional(() => globalThis[store].setItem(key, value))
 }
 
-function urlModeOverride(): ThemePref | undefined {
-  const raw = readQueryParam(["mode"]).toLowerCase()
-  return raw === "light" || raw === "dark" || raw === "system" ? raw : undefined
+function readQueryParam(...keys: string[]) {
+  return optional(() => {
+    const query = new URLSearchParams(window.location.search)
+    return keys.map(key => query.get(key)?.trim()).find(Boolean)
+  }) ?? ""
+}
+
+function urlLayoutOverride() {
+  const raw = readQueryParam("layout", "skin")
+  return LAYOUT_IDS.has(raw) ? raw as LayoutId : undefined
+}
+
+function initialTheme(): ThemePref {
+  const mode = readQueryParam("mode").toLowerCase()
+  if (mode === "light" || mode === "dark" || mode === "system") return mode
+  const query = getStudioSkin(urlLayoutOverride())
+  if (query) return query.defaultDark ? "dark" : "light"
+  const theme = readPref("localStorage", "theme")
+  if (theme === "light" || theme === "dark") return theme
+  return getStudioSkin(readPref("localStorage", "rustprobe_layout"))?.defaultDark ? "dark" : "light"
+}
+
+function followSystem(change: (dark: boolean) => void) {
+  const media = SYSTEM_DARK_MQ
+  if (!media) return
+  const sync = (event: MediaQueryListEvent) => change(event.matches)
+  media.addEventListener("change", sync)
+  return () => media.removeEventListener("change", sync)
+}
+
+const night = (mode: ThemePref, system = SYSTEM_DARK_MQ?.matches ?? false) =>
+  mode === "dark" || (mode === "system" && system)
+
+function setDark(dark: boolean) {
+  document.documentElement.classList.toggle("dark", dark)
 }
 
 export function useThemePreference() {
-  const [pref, setPref] = useState<ThemePref>(() => {
-    const queryMode = urlModeOverride()
-    if (queryMode) return queryMode
-    const queryLayout = urlLayoutOverride()
-    const querySkin = queryLayout ? getStudioSkin(queryLayout) : null
-    if (querySkin) return querySkin.defaultDark ? "dark" : "light"
-    try {
-      const stored = localStorage.getItem("theme")
-      if (stored === "light" || stored === "dark") return stored
-      const savedLayout = localStorage.getItem("rustprobe_layout")
-      const savedSkin = savedLayout ? getStudioSkin(savedLayout) : null
-      if (savedSkin) return savedSkin.defaultDark ? "dark" : "light"
-    } catch {}
-    return "light"
-  })
-
-  const [systemDark, setSystemDark] = useState(() => SYSTEM_DARK_MQ?.matches ?? false)
-
-  useEffect(() => {
-    if (!SYSTEM_DARK_MQ) return
-    const onChange = (ev: MediaQueryListEvent) => setSystemDark(ev.matches)
-    SYSTEM_DARK_MQ.addEventListener("change", onChange)
-    return () => SYSTEM_DARK_MQ.removeEventListener("change", onChange)
-  }, [])
-
-  const isDark = pref === "dark" || (pref === "system" && systemDark)
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", isDark)
-  }, [isDark])
+  const [pref, choose] = useState(initialTheme)
+  const [system, change] = useState(() => SYSTEM_DARK_MQ?.matches ?? false)
+  const isDark = night(pref, system)
+  useEffect(() => followSystem(change), [])
+  useEffect(() => setDark(isDark), [isDark])
 
   const updatePref = useCallback((next: ThemePref) => {
-    try {
-      if (next === "system") localStorage.removeItem("theme")
-      else localStorage.setItem("theme", next)
-    } catch {}
-    const darkNow = next === "dark" || (next === "system" && (SYSTEM_DARK_MQ?.matches ?? false))
-    document.documentElement.classList.toggle("dark", darkNow)
-    setPref(next)
+    optional(() => next === "system" ? localStorage.removeItem("theme") : localStorage.setItem("theme", next))
+    setDark(night(next))
+    choose(next)
   }, [])
-
   return [pref, updatePref, isDark] as const
 }
 
@@ -129,49 +128,51 @@ export function syncAppearanceDom(layout: LayoutId, palette: PaletteId, isDark: 
 
   el.dataset.studio = "1"
   el.dataset.studioTone = skin.dark ? "dark" : "light"
-  el.classList.toggle("dark", skin.dark)
+  setDark(skin.dark)
   for (const [key, value] of STUDIO_TOKENS) el.style.setProperty(key, value(skin))
 }
 
-export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId, isDark: boolean) {
-  const [override, setOverride] = useState<{ layout?: LayoutId; palette?: PaletteId }>(() => {
-    const fromUrl = urlLayoutOverride()
-    if (fromUrl) return { layout: fromUrl }
-    try {
-      const savedLayout = localStorage.getItem("rustprobe_layout")
-      const savedPalette = localStorage.getItem("rustprobe_palette")
-      const validPalette = savedPalette && PALETTE_IDS.has(savedPalette) ? (savedPalette as PaletteId) : undefined
-      if (savedLayout && LAYOUT_IDS.has(savedLayout)) {
-        return { layout: savedLayout as LayoutId, palette: validPalette }
-      }
-      if (validPalette) return { palette: validPalette }
-      const legacy = localStorage.getItem("skin")
-      if (legacy) return LEGACY_SKIN_MAP[SKIN_IDS.has(legacy) ? legacy as SkinId : "rustprobe"]
-    } catch {}
-    return {}
-  })
+type CustomStyle = { layout?: LayoutId; palette?: PaletteId }
+function restoreStyle(): CustomStyle {
+  const layout = urlLayoutOverride()
+  if (layout) return { layout }
+  return optional(() => {
+    const saved = localStorage.getItem("rustprobe_layout")
+    const color = localStorage.getItem("rustprobe_palette")
+    const palette = color && PALETTE_IDS.has(color) ? color as PaletteId : undefined
+    if (saved && LAYOUT_IDS.has(saved)) return { layout: saved as LayoutId, palette }
+    if (palette) return { palette }
+    const legacy = localStorage.getItem("skin")
+    if (legacy) return LEGACY_SKIN_MAP[SKIN_IDS.has(legacy) ? legacy as SkinId : "rustprobe"]
+  }) ?? {}
+}
 
+function updateLayoutUrl(layout?: LayoutId) {
+  const url = new URL(location.href)
+  const params = url.searchParams
+  if (!params.has("layout") && !params.has("skin")) return
+  params.delete("skin")
+  if (layout) params.set("layout", layout)
+  else params.delete("layout")
+  history.replaceState(layout ? {} : history.state, "", url.pathname + url.search + url.hash)
+}
+
+export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId, isDark: boolean) {
+  const [override, setOverride] = useState(restoreStyle)
   const activeLayout: LayoutId = override.layout ?? siteLayout
   const activePalette: PaletteId = override.palette ?? sitePalette
   const isCustom = override.layout !== undefined || override.palette !== undefined
 
-  useEffect(() => {
-    syncAppearanceDom(activeLayout, activePalette, isDark)
-  }, [activeLayout, activePalette, isDark])
+  useEffect(() => syncAppearanceDom(activeLayout, activePalette, isDark), [activeLayout, activePalette, isDark])
 
   const selectLayout = useCallback(
     (next: LayoutId) => {
-      try {
+      optional(() => {
         localStorage.setItem("rustprobe_layout", next)
         if (override.palette) localStorage.setItem("rustprobe_palette", override.palette)
         localStorage.removeItem("skin")
-        const cur = new URL(window.location.href)
-        if (cur.searchParams.has("layout") || cur.searchParams.has("skin")) {
-          cur.searchParams.delete("skin")
-          cur.searchParams.set("layout", next)
-          history.replaceState({}, "", cur.pathname + cur.search + cur.hash)
-        }
-      } catch {}
+        updateLayoutUrl(next)
+      })
       syncAppearanceDom(next, activePalette, isDark)
       setOverride((prev) => ({ ...prev, layout: next }))
     },
@@ -179,17 +180,12 @@ export function useAppearanceState(siteLayout: LayoutId, sitePalette: PaletteId,
   )
 
   const resetAppearance = useCallback(() => {
-    try {
+    optional(() => {
       for (const k of ["rustprobe_layout", "rustprobe_layout_light", "rustprobe_layout_dark", "rustprobe_palette", "skin"]) {
         localStorage.removeItem(k)
       }
-      const url = new URL(location.href)
-      if (url.searchParams.has("layout") || url.searchParams.has("skin")) {
-        url.searchParams.delete("layout")
-        url.searchParams.delete("skin")
-        history.replaceState(history.state, "", url.pathname + url.search + url.hash)
-      }
-    } catch {}
+      updateLayoutUrl()
+    })
     syncAppearanceDom(siteLayout, sitePalette, isDark)
     setOverride({})
   }, [siteLayout, sitePalette, isDark])

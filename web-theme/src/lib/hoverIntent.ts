@@ -1,14 +1,7 @@
 export const HOVER_OPEN_DELAY_MS = 240
 export const HOVER_BRIDGE_GRACE_MS = 180
 
-export type CardRectSnapshot = {
-  top: number
-  bottom: number
-  left: number
-  right: number
-  width: number
-  height: number
-}
+export type CardRectSnapshot = Pick<DOMRect, "top" | "bottom" | "left" | "right" | "width" | "height">
 
 export type HoverPopoverPlacement = "below" | "above"
 
@@ -24,16 +17,8 @@ export type HoverPopoverLayout = {
   bridgeHeight: number
 }
 
-export function snapshotRect(rect: DOMRect | CardRectSnapshot): CardRectSnapshot {
-  return {
-    top: rect.top,
-    bottom: rect.bottom,
-    left: rect.left,
-    right: rect.right,
-    width: rect.width,
-    height: rect.height,
-  }
-}
+export const snapshotRect = ({ top, bottom, left, right, width, height }: CardRectSnapshot): CardRectSnapshot =>
+  ({ top, bottom, left, right, width, height })
 
 /**
  * Places HoverPanorama directly adjacent to the hovered card so moving from card -> popup
@@ -66,66 +51,19 @@ export function computeHoverPopoverLayout(
   const spaceBelow = viewportH - cardRect.bottom - gap - edgeBottom
   const spaceAbove = cardRect.top - gap - headerClear
 
-  if (spaceBelow >= minComfortH && (spaceBelow >= spaceAbove || spaceBelow >= 420)) {
-    const top = Math.max(headerClear, Math.round(cardRect.bottom + gap))
-    return {
-      placement: "below",
-      left,
-      width,
-      top,
-      maxHeight: Math.min(maxPopH, Math.max(220, viewportH - top - edgeBottom)),
-      bridgeLeft,
-      bridgeWidth,
-      bridgeHeight: gap + 4,
-    }
-  }
+  const cardBelow = spaceBelow >= minComfortH && (spaceBelow >= spaceAbove || spaceBelow >= 420)
+  const followPointer = !cardBelow && spaceAbove < minComfortH
+  const cursor = Math.max(headerClear, Math.min(viewportH - edgeBottom, pointerY))
+  const below = followPointer ? viewportH - cursor - edgeBottom >= cursor - headerClear : cardBelow
 
-  if (spaceAbove >= minComfortH) {
-    const bottom = Math.max(edgeBottom, Math.round(viewportH - cardRect.top + gap))
-    return {
-      placement: "above",
-      left,
-      width,
-      bottom,
-      maxHeight: Math.min(maxPopH, Math.max(220, viewportH - bottom - headerClear)),
-      bridgeLeft,
-      bridgeWidth,
-      bridgeHeight: gap + 4,
-    }
-  }
-
-  const clampedPointerY = Math.max(headerClear, Math.min(viewportH - edgeBottom, pointerY))
-  const belowCursor = viewportH - clampedPointerY - 14 - edgeBottom
-  const aboveCursor = clampedPointerY - 14 - headerClear
-
-  if (belowCursor >= aboveCursor) {
-    const top = Math.max(headerClear, Math.min(viewportH - 320 - edgeBottom, Math.round(clampedPointerY + 14)))
-    return {
-      placement: "below",
-      left,
-      width,
-      top,
-      maxHeight: Math.min(maxPopH, Math.max(240, viewportH - top - edgeBottom)),
-      bridgeLeft,
-      bridgeWidth,
-      bridgeHeight: 12,
-    }
-  }
-
-  const bottom = Math.max(
-    edgeBottom,
-    Math.min(viewportH - 320 - headerClear, Math.round(viewportH - clampedPointerY + 14)),
-  )
-  return {
-    placement: "above",
-    left,
-    width,
-    bottom,
-    maxHeight: Math.min(maxPopH, Math.max(240, viewportH - bottom - headerClear)),
-    bridgeLeft,
-    bridgeWidth,
-    bridgeHeight: 12,
-  }
+  const origin = below ? headerClear : edgeBottom
+  const farEdge = viewportH - (below ? edgeBottom : headerClear)
+  const pointerOffset = Math.round((below ? cursor : viewportH - cursor) + 14)
+  const cardOffset = Math.round((below ? cardRect.bottom : viewportH - cardRect.top) + gap)
+  const offset = Math.max(origin, followPointer ? Math.min(farEdge - 320, pointerOffset) : cardOffset)
+  const maxHeight = Math.min(maxPopH, Math.max(followPointer ? 240 : 220, farEdge - offset))
+  const box = { left, width, maxHeight, bridgeLeft, bridgeWidth, bridgeHeight: gap + 4 }
+  return below ? { ...box, placement: "below", top: offset } : { ...box, placement: "above", bottom: offset }
 }
 
 /**

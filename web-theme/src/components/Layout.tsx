@@ -10,6 +10,23 @@ export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks } = layouts(
   ({ className, ...attrs }: Box, base) => <div className={cn(base, className)} {...attrs} />,
 )
 
+type SurfaceProps = Box & { section?: boolean; divided?: boolean }
+
+export function Surface({ section, divided, className, ...attrs }: SurfaceProps) {
+  const panel = cn("surface", divided && "divide-y divide-border/70 overflow-hidden", className)
+  return section ? <section className={panel} {...attrs} /> : <div className={panel} {...attrs} />
+}
+
+const paddings = { normal: "py-14", large: "py-16", small: "py-12" }
+type Notice = { size?: keyof typeof paddings; error?: boolean; children: ComponentChildren }
+export const EmptyPanel = ({ size = "normal", error, children }: Notice) => (
+  <Surface className={cn(paddings[size], "text-center text-sm", error ? "text-danger" : "text-muted-foreground")}>{children}</Surface>
+)
+
+export const Skeleton = ({ height }: { height: string }) => (
+  <Surface className={cn(height, "animate-pulse bg-muted/40")} />
+)
+
 type MatrixProps = { columns: ComponentChildren; children: ComponentChildren; wide?: boolean }
 
 export const MatrixTable = ({ columns, children, wide }: MatrixProps) => (
@@ -46,3 +63,13 @@ export function Inline({ gap = 1, numeric, fixed, shrinkable, className, ...attr
   const style = cn("inline-flex items-center", gaps[gap], numeric && "tnum", fixed && "shrink-0", shrinkable && "min-w-0", className)
   return <span className={style} {...attrs} />
 }
+
+// Share the SVG coordinate space and a11y contract, without mounting an
+// extra component for every sparkline in a virtualized fleet row.
+type Drawing = Omit<JSX.IntrinsicElements["svg"], "viewBox" | "ref">
+export const drawing = (width: number, height: number, attrs: Drawing, children: ComponentChildren) => (
+  <svg viewBox={`0 0 ${width} ${height}`} {...attrs}>{children}</svg>
+)
+
+export const spark = (width: number, height: number, attrs: Drawing, children: ComponentChildren) =>
+  drawing(width, height, { preserveAspectRatio: "none", "aria-hidden": "true", ...attrs }, children)

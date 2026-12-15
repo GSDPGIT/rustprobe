@@ -1,4 +1,5 @@
-import { Inline, Flow, Stack } from "@/components/Layout"
+import { type Node } from "@/lib/fleetClient"
+import { drawing, Inline, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren } from "preact"
 import { useState } from "preact/hooks"
 import type { SlaStyle } from "@/lib/appearanceSchema"
@@ -74,17 +75,15 @@ const StripFrame = (p: { cls: string; tip: string; hover: SlotPoint | null; hove
   </div>
 )
 
+export const nodeUptime = ({ uptime_bars, sla_30d, online }: Node) =>
+  <UptimeBars bars={uptime_bars} sla={sla_30d} online={online} />
+
 export function UptimeBars({ bars, sla, online, spread = false, styleVariant, slots = DAYS }: UptimeBarsProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
-  const raw30 = bars && bars.length === DAYS ? bars : Array.from({ length: DAYS }, (_, i) => (i === DAYS - 1 ? (online ? 100 : 0) : 255))
-  const list = pickSlots(raw30, slots)
-  const count = list.length
   const mode: SlaStyle = styleVariant ?? (spread ? "probe_match" : "classic")
   const pal = summaryPalette(sla, online)
   const pctLbl = sla != null ? `${sla.toFixed(2)}%` : "—"
   const tip = sla != null ? `近 30 天在线率 ${sla.toFixed(2)}%` : "近 30 天可用性状态"
-  const hovered = hoverIdx !== null && hoverIdx < count ? list[hoverIdx] : null
-  const reset = () => setHoverIdx(null)
 
   if (mode === "pill_bar") {
     const ratio = sla != null ? clamp(sla, 0, 100) : online ? 100 : 0
@@ -104,50 +103,55 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
       </Flow>
     )
   }
-  if (mode === "classic") {
-    const step = NARROW_W / count
-    const gap = step * 0.32
-    return (
-      <StripFrame cls={spread ? "flex w-full items-center justify-between gap-2" : "inline-flex items-center gap-1.5"} tip={tip} hover={hovered} hoverIdx={hoverIdx} total={count} onLeave={reset}>
-        <svg viewBox={`0 0 ${NARROW_W} 12`} preserveAspectRatio="none" shape-rendering="geometricPrecision" className={cn("block h-[12px] shrink-0", spread ? "w-[126px]" : "w-[114px]")} role="img" aria-label={tip}>
-          {list.map((it, i) => (
-            <g key={i} onPointerEnter={() => setHoverIdx(i)}>
-              <rect x={i * step} y={0} width={step} height={12} fill="transparent" />
-              <rect x={i * step + gap / 2} y={0} width={step - gap} height={12} rx={count >= 45 ? 0.45 : 0.9} className={cn("transition-opacity duration-100", SVG_MAP[bucketOf(it.val)], hoverIdx === i ? "opacity-100" : it.val === 255 ? "opacity-75" : "opacity-90")} />
-            </g>
-          ))}
-        </svg>
-        <span className={cn("tnum shrink-0 text-[11px] leading-none font-medium", pal.text)}>{pctLbl}</span>
-      </StripFrame>
-    )
-  }
-
-  const step = WIDE_W / count
-  const probeMode = mode === "probe_match"
-  const vbH = probeMode ? 16 : clamp(step, 5, 12)
+  const raw30 = bars && bars.length === DAYS ? bars : Array.from({ length: DAYS }, (_, i) => (i === DAYS - 1 ? (online ? 100 : 0) : 255))
+  const list = pickSlots(raw30, slots)
+  const count = list.length
+  const classic = mode === "classic"
+  const probe = mode === "probe_match"
+  const width = classic ? NARROW_W : WIDE_W
+  const step = width / count
+  const height = classic ? 12 : probe ? 16 : clamp(step, 5, 12)
+  const gap = step * (classic ? 0.32 : 0.3)
+  const side = Math.min(step * 0.78, height * 0.82)
+  const radius = Math.min(step * 0.32, height * 0.34)
   const title = `${Math.min(DAYS, count)} 天${mode === "heatmap" ? "热力格" : "在线率"}`
-
-  return (
-    <StripFrame cls={probeMode ? "w-full space-y-1" : "w-full space-y-1.5"} tip={tip} hover={hovered} hoverIdx={hoverIdx} total={count} onLeave={reset} head={<Flow split className="tnum text-[10.5px]"><Flow shrinkable gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="truncate font-medium text-foreground/90">{title}</span></Flow><span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span></Flow>}>
-      <svg viewBox={`0 0 ${WIDE_W} ${vbH}`} preserveAspectRatio={probeMode ? "none" : undefined} shape-rendering="geometricPrecision" className={probeMode ? "block h-[16px] w-full" : "block w-full"} style={probeMode ? undefined : { aspectRatio: `${WIDE_W} / ${vbH}` }} role="img" aria-label={tip}>
-        {list.map((it, i) => {
-          const empty = it.val === 255
-          const active = hoverIdx === i
-          const fill = SVG_MAP[bucketOf(it.val)]
-          const op = active ? "opacity-100" : empty ? (mode === "heatmap" ? "opacity-60" : "opacity-65") : probeMode ? "opacity-88" : "opacity-90"
-          if (mode === "dots") {
-            const r = Math.min(step * 0.32, vbH * 0.34)
-            return <g key={i} onPointerEnter={() => setHoverIdx(i)}><rect x={i * step} y={0} width={step} height={vbH} fill="transparent" /><circle cx={i * step + step / 2} cy={vbH / 2} r={active ? r * 1.2 : empty ? r * 0.8 : r} className={cn("transition-opacity duration-100", fill, op)} /></g>
-          }
-          if (mode === "heatmap") {
-            const side = Math.min(step * 0.78, vbH * 0.82)
-            return <g key={i} onPointerEnter={() => setHoverIdx(i)}><rect x={i * step} y={0} width={step} height={vbH} fill="transparent" /><rect x={i * step + (step - side) / 2} y={(vbH - side) / 2} width={side} height={side} rx={Math.max(0.8, side * 0.24)} className={cn("transition-opacity duration-100", fill, op)} /></g>
-          }
-          const gap = step * 0.3
-          const h = vbH * (empty ? 0.36 : it.val === 0 ? 1 : 0.56 + 0.44 * (clamp(it.val, 0, 100) / 100))
-          return <g key={i} onPointerEnter={() => setHoverIdx(i)}><rect x={i * step} y={0} width={step} height={vbH} fill="transparent" /><rect x={i * step + gap / 2} y={vbH - h} width={step - gap} height={h} rx={count >= 45 ? 0.85 : 1.3} className={cn("transition-opacity duration-100", fill, op)} /></g>
-        })}
-      </svg>
-    </StripFrame>
-  )
+  const cls = classic
+    ? spread ? "flex w-full items-center justify-between gap-2" : "inline-flex items-center gap-1.5"
+    : probe ? "w-full space-y-1" : "w-full space-y-1.5"
+  const head = !classic && <Flow split className="tnum text-[10.5px]">
+    <Flow shrinkable gap={1.5}>
+      <span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} />
+      <span className="truncate font-medium text-foreground/90">{title}</span>
+    </Flow>
+    <span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span>
+  </Flow>
+  const marks = list.map(({ val }, i) => {
+    const empty = val === 255, active = hoverIdx === i
+    const muted = classic ? "opacity-75" : mode === "heatmap" ? "opacity-60" : "opacity-65"
+    const tone = active ? "opacity-100" : empty ? muted : probe ? "opacity-88" : "opacity-90"
+    const className = cn("transition-opacity duration-100", SVG_MAP[bucketOf(val)], tone)
+    const x = i * step
+    const bar = classic ? height : height * (empty ? 0.36 : val === 0 ? 1 : 0.56 + 0.44 * (clamp(val, 0, 100) / 100))
+    const corner = classic ? count >= 45 ? 0.45 : 0.9 : count >= 45 ? 0.85 : 1.3
+    return <g key={i} onPointerEnter={() => setHoverIdx(i)}>
+      <rect x={x} y={0} width={step} height={height} fill="transparent" />
+      {mode === "dots"
+        ? <circle cx={x + step / 2} cy={height / 2} r={active ? radius * 1.2 : empty ? radius * 0.8 : radius} className={className} />
+        : mode === "heatmap"
+          ? <rect x={x + (step - side) / 2} y={(height - side) / 2} width={side} height={side} rx={Math.max(0.8, side * 0.24)} className={className} />
+          : <rect x={x + gap / 2} y={height - bar} width={step - gap} height={bar} rx={corner} className={className} />}
+    </g>
+  })
+  const className = classic
+    ? cn("block h-[12px] shrink-0", spread ? "w-[126px]" : "w-[114px]")
+    : probe ? "block h-[16px] w-full" : "block w-full"
+  const hover = hoverIdx !== null && hoverIdx < count ? list[hoverIdx] : null
+  return <StripFrame {...{ cls, tip, hover, hoverIdx, head }} total={count} onLeave={() => setHoverIdx(null)}>
+    {drawing(width, height, {
+      className, role: "img", "aria-label": tip, "shape-rendering": "geometricPrecision",
+      preserveAspectRatio: classic || probe ? "none" : undefined,
+      style: classic || probe ? undefined : { aspectRatio: `${width} / ${height}` },
+    }, marks)}
+    {classic && <span className={cn("tnum shrink-0 text-[11px] leading-none font-medium", pal.text)}>{pctLbl}</span>}
+  </StripFrame>
 }

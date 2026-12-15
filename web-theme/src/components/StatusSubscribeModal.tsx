@@ -1,6 +1,6 @@
-import { useEscape } from "@/lib/lifetime"
+import { useCurrent, useEscape } from "@/lib/lifetime"
 import { Action, Flow, Stack, Tiles } from "@/components/Layout"
-import { useEffect, useState } from "preact/hooks"
+import { useState } from "preact/hooks"
 import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -25,17 +25,15 @@ export function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: Statu
 
   useEscape(onClose)
 
-  useEffect(() => {
+  useCurrent(live => {
     if (!pushSupported || tab !== "webpush") return
-    let cancelled = false
     setPushActive(false)
     navigator.serviceWorker.getRegistration().then((r) => r?.pushManager.getSubscription()).then(async (sub) => {
       const auth = sub?.toJSON().keys?.auth
       if (!sub || !auth) return
       const { active } = await apiPost<{ active: boolean }>("/webpush/subscription", { scope: `status:${slug}`, endpoint: sub.endpoint, auth })
-      if (!cancelled) setPushActive(active)
+      if (live()) setPushActive(active)
     }).catch(() => {})
-    return () => { cancelled = true }
   }, [pushSupported, slug, tab])
 
   const submitWebhook = async (e: Event) => {

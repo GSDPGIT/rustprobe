@@ -3,7 +3,7 @@ import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles } from "@/component
 import type { ComponentChildren } from "preact"
 import { useState } from "preact/hooks"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
-import type { HoverPanoramaConfig, TargetCurrency } from "@/lib/appearanceSchema"
+import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
 import { carrierName, CountryFlag, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, RemarkPills, routePillClass, StatusBadge, unlockShortLabel } from "@/components/NodeSignals"
 import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
@@ -87,8 +87,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
   popoverRef?: { current: HTMLDivElement | null }; onEnter: () => void; onLeave: (relatedTarget: EventTarget | null) => void
   onClose: () => void; onOpenDetail: (id: number) => void
 }) {
-  const needsHistory = hoverConfig.hover_show_latency || hoverConfig.hover_show_resources
-  const historySeries: "all" | "metrics" | "ping" = hoverConfig.hover_show_latency && hoverConfig.hover_show_resources ? "all" : hoverConfig.hover_show_latency ? "ping" : "metrics"
+  const { needsHistory, series: historySeries } = hoverHistory(hoverConfig)
   const [hours, setHours] = useState(24)
   const key = `${node.id}:${hours}:${historySeries}`
   const { data: resolvedData, err: resolvedErr, loading } = useSeries(

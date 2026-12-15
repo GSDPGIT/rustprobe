@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks"
+import { observable } from "./lifetime"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 
@@ -21,13 +21,44 @@ export function liveMetrics(node: Pick<Node, "online" | "metrics">) {
   return node.online ? node.metrics : null
 }
 
-export function monthUsage(node: Pick<Node, "month_used" | "month_rx" | "month_tx" | "traffic_mode">): number {
-  if (typeof node.month_used === "number") return node.month_used
-  const mode = node.traffic_mode
-  if (mode === "up") return node.month_tx
-  if (mode === "down") return node.month_rx
-  if (mode === "max") return Math.max(node.month_rx, node.month_tx)
-  return node.month_rx + node.month_tx
+type Counters = Pick<Node, "month_used" | "month_rx" | "month_tx" | "traffic_mode">
+
+export function monthUsage({ month_used, month_rx, month_tx, traffic_mode }: Counters) {
+  if (typeof month_used === "number") return month_used
+  switch (traffic_mode) {
+    case "up": return month_tx
+    case "down": return month_rx
+    case "max": return Math.max(month_rx, month_tx)
+    default: return month_rx + month_tx
+  }
+}
+
+export type FleetOrder = "expiry" | "default" | "name" | "uptime" | "load" | "speed" | "cpu" | "mem" | "disk" | "traffic" | "sla" | "value"
+
+function sortScore(node: Node, field: FleetOrder, currency: TargetCurrency): number {
+  const m = liveMetrics(node)
+  switch (field) {
+    case "expiry": return expiresIn(node) ?? 999999
+    case "uptime": return m?.uptime ?? -1
+    case "load": return m?.load[0] ?? -1
+    case "speed": return m ? m.net_rx + m.net_tx : -1
+    case "cpu": return m?.cpu ?? -1
+    case "mem": return m ? percent(m.mem_used, m.mem_total) : -1
+    case "disk": return m ? percent(m.disk_used, m.disk_total) : -1
+    case "traffic": return node.traffic_limit > 0 ? percent(monthUsage(node), node.traffic_limit) : monthUsage(node) / 1e12
+    case "sla": return node.sla_30d ?? -1
+    case "value": return remainingValue(node, currency) ?? -1
+    default: return 0
+  }
+}
+
+// Compute currency, uptime, and usage once per row, never in a comparator.
+export function sortFleet(nodes: Node[], field: FleetOrder, direction: number, currency: TargetCurrency) {
+  if (field === "default") return nodes
+  if (field === "name") return [...nodes].sort((a, b) => a.name.localeCompare(b.name, "zh-CN") * direction)
+  return nodes.map(node => ({ node, score: sortScore(node, field, currency) }))
+    .sort((a, b) => (a.score - b.score) * direction)
+    .map(entry => entry.node)
 }
 
 export const uptime = (secs: number) => duration(secs, "full")
@@ -74,8 +105,10 @@ const SYMBOLS: Record<string, string> = {
   KRW: "₩", AUD: "A$", CAD: "C$", SGD: "S$", TWD: "NT$",
 }
 
-export function shortMoney(amount: number, currency: string): string {
-  const code = (currency || "CNY").toUpperCase()
+const currencyCode = (input: string) => (input || "CNY").toUpperCase()
+
+export function shortMoney(amount: number, currency: string) {
+  const code = currencyCode(currency)
   const symbol = SYMBOLS[code]
   const mag = Math.abs(amount)
   const maxFrac = code === "JPY" || code === "KRW" || mag >= 1000 ? 0 : mag >= 100 ? 1 : 2
@@ -90,27 +123,11 @@ export const FX_TO_CNY: Record<string, number> = {
 
 export type RatesMeta = { updatedAt: number; source: "live" | "fallback"; rates: Record<string, number> }
 
-let currentRates: RatesMeta = { updatedAt: 0, source: "fallback", rates: { ...FX_TO_CNY } }
-const listeners = new Set<() => void>()
-
-export const getRatesMeta = (): RatesMeta => currentRates
-
-export function subscribeRates(cb: () => void): () => void {
-  listeners.add(cb)
-  return () => listeners.delete(cb)
-}
-
-export function useLiveRates(): RatesMeta {
-  const [snap, setSnap] = useState<RatesMeta>(() => currentRates)
-  useEffect(() => {
-    setSnap(currentRates)
-    return subscribeRates(() => setSnap(currentRates))
-  }, [])
-  return snap
-}
+const exchange = observable<RatesMeta>({ updatedAt: 0, source: "fallback", rates: { ...FX_TO_CNY } })
+export const { current: getRatesMeta, subscribe: subscribeRates, useSnapshot: useLiveRates } = exchange
 
 export function applyRatesPayload(raw: unknown): RatesMeta {
-  if (!raw || typeof raw !== "object") return currentRates
+  if (!raw || typeof raw !== "object") return getRatesMeta()
   const body = raw as Record<string, unknown>
   const table = (body.rates && typeof body.rates === "object" ? body.rates : body) as Record<string, unknown>
   const baseCode = typeof body.base === "string" ? body.base.toUpperCase() : ""
@@ -122,7 +139,7 @@ export function applyRatesPayload(raw: unknown): RatesMeta {
     const rate = Number(value)
     if (Number.isFinite(rate) && rate > 0) quotes.set(code, rate)
   }
-  if (!quotes.size) return currentRates
+  if (!quotes.size) return getRatesMeta()
 
   // A quote table can be either already normalized or units per base.
   const usd = quotes.get("CNY") ?? 0
@@ -138,28 +155,24 @@ export function applyRatesPayload(raw: unknown): RatesMeta {
 
   const tsRaw = typeof body.updated_at === "number" ? body.updated_at : typeof body.updatedAt === "number" ? body.updatedAt : Date.now()
   const updatedAt = tsRaw > 0 && tsRaw < 1e12 ? tsRaw * 1000 : tsRaw
-  currentRates = { updatedAt, source: body.source === "fallback" ? "fallback" : "live", rates: { ...FX_TO_CNY } }
-  listeners.forEach((fn) => fn())
-  return currentRates
+  return exchange.publish({ updatedAt, source: body.source === "fallback" ? "fallback" : "live", rates: { ...FX_TO_CNY } })
 }
 
 export async function fetchLiveRates(): Promise<RatesMeta> {
   try {
     const resp = await fetch("/api/rates", { signal: AbortSignal.timeout(10_000) })
-    return resp.ok ? applyRatesPayload(await resp.json().catch(() => null)) : currentRates
-  } catch {
-    return currentRates
-  }
+    if (resp.ok) return applyRatesPayload(await resp.json())
+  } catch { /* keep the previous rates on a failed refresh */ }
+  return getRatesMeta()
 }
 
-export function convertCurrency(amount: number, from: string, to: string): number {
-  if (!Number.isFinite(amount) || amount === 0) return 0
-  const src = (from || "CNY").toUpperCase()
-  const dst = (to || "CNY").toUpperCase()
-  if (src === dst) return amount
-  const rFrom = FX_TO_CNY[src]
-  const rTo = FX_TO_CNY[dst]
-  return rFrom && rTo ? (amount * rFrom) / rTo : amount
+export function convertCurrency(amount: number, from: string, to: string) {
+  if (!amount || !Number.isFinite(amount)) return 0
+  const source = currencyCode(from)
+  const target = currencyCode(to)
+  const price = FX_TO_CNY[source]
+  const unit = FX_TO_CNY[target]
+  return source !== target && price && unit ? amount * price / unit : amount
 }
 
 const CYCLE_LEN: Record<string, number> = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12, biennial: 24, triennial: 36 }

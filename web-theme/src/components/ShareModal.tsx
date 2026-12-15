@@ -1,4 +1,4 @@
-import { useEscape } from "@/lib/lifetime"
+import { useCurrent, useEscape } from "@/lib/lifetime"
 import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
 import { Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
@@ -160,11 +160,10 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
   useEffect(() => { setPosterNode(node) }, [node?.id])
   useEscape(onClose)
 
-  useEffect(() => {
+  useCurrent(live => {
     if (!node) return
-    let active = true
     api<LatencyMatrixResponse>("/latency-matrix?hours=24").then((res) => {
-      if (!active) return
+      if (!live()) return
       const row = res.nodes.find((r) => r.node_id === node.id)
       if (!row) return
       setProbes(res.tasks.slice(0, 4).map((t) => {
@@ -172,32 +171,29 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
         return { name: t.name, ms: c && c.latest !== null && c.latest >= 0 && c.loss < 100 ? Math.round(c.latest) : null, jitter: c?.jitter ?? null, loss: c?.loss ?? 0 }
       }))
     }).catch(() => {})
-    return () => { active = false }
   }, [node?.id])
 
   const badgePath = node ? `/api/badge/node/${node.id}.svg?theme=${badgeTheme}` : `/api/badge/summary.svg?theme=${badgeTheme}`
   const fullBadgeUrl = `${location.origin}${badgePath}`
 
-  useEffect(() => {
+  useCurrent(live => {
     if (tab !== "badge") return
-    let active = true, objectUrl = ""
+    let objectUrl = ""
     fetch(badgePath).then((r) => (r.ok ? r.text() : Promise.reject())).then((svgText) => {
-      if (!active) return
+      if (!live()) return
       objectUrl = URL.createObjectURL(new Blob([svgText], { type: "image/svg+xml" })); setSvgPreviewUrl(objectUrl)
-    }).catch(() => { if (active) setSvgPreviewUrl("") })
-    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl) }
+    }).catch(() => { if (live()) setSvgPreviewUrl("") })
+    return () => { if (objectUrl) URL.revokeObjectURL(objectUrl) }
   }, [tab, badgePath])
 
-  useEffect(() => {
+  useCurrent(live => {
     const target = posterNode, canvas = canvasRef.current
     if (!target || tab !== "poster" || !canvas) return
-    let cancelled = false
-    const render = (img: HTMLImageElement | null) => { if (!cancelled) drawPoster(canvas, target, currency, probes, siteName, includeWatermark, img) }
+    const render = (img: HTMLImageElement | null) => { if (live()) drawPoster(canvas, target, currency, probes, siteName, includeWatermark, img) }
     if (target.country && /^[A-Za-z]{2}$/.test(target.country.trim())) {
       const img = new Image(); img.crossOrigin = "anonymous"; img.onload = () => render(img); img.onerror = () => render(null)
       img.src = `/assets/flags/${target.country.trim().toUpperCase()}.svg`
     } else render(null)
-    return () => { cancelled = true }
   }, [posterNode, tab, currency, probes, siteName, includeWatermark, ratesMeta.updatedAt])
 
   const flashCopied = (key: string, ms = 2000) => { setCopiedKey(key); setTimeout(() => setCopiedKey((k) => (k === key ? "" : k)), ms) }
