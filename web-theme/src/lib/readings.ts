@@ -17,6 +17,10 @@ export const rate = (val: number): string => `${bytes(val, 1)}/s`
 export const compactRate = (val: number): string => `${compactBytes(val)}/s`
 export const percent = (part: number, whole: number): number => (whole > 0 ? (part / whole) * 100 : 0)
 
+export function liveMetrics(node: Pick<Node, "online" | "metrics">) {
+  return node.online ? node.metrics : null
+}
+
 export function monthUsage(node: Pick<Node, "month_used" | "month_rx" | "month_tx" | "traffic_mode">): number {
   if (typeof node.month_used === "number") return node.month_used
   const mode = node.traffic_mode

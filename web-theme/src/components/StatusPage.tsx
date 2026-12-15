@@ -11,7 +11,7 @@ import {
 import { Meter, UptimeBars } from "@/components/UsageGauge"
 import type { StatusSubscribeModalProps } from "@/components/StatusSubscribeModal"
 import { cn } from "@/lib/classNames"
-import { bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
+import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 type ThemePref = "light" | "dark" | "system"
@@ -389,7 +389,7 @@ export function StatusPage({ slug, themePref, onThemeChange }: { slug: string; t
                   <span className="tnum text-[11px] text-muted-foreground">在线 {groupList.filter((n) => n.online).length} / {groupList.length}</span>
                 </Flow>
                 {groupList.map((node) => {
-                  const m = node.online ? node.metrics : null, services = m?.services ?? [], downSvc = services.filter((s) => !s.ok).length, showHw = data.page.show_hardware
+                  const m = liveMetrics(node), services = m?.services ?? [], downSvc = services.filter((s) => !s.ok).length, showHw = data.page.show_hardware
                   return (
                     <Stack key={node.id} space={2.5} className="px-4 py-3.5 transition-colors hover:bg-accent/35">
                       <Flow column split align="stretch" gap={2.5} className="sm:flex-row sm:items-center">

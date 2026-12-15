@@ -3,7 +3,7 @@ import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
-import { cycleShort, deployed, expiresIn, FOREVER, isInMaintenance, money, monthlyCost, muteRemainingText, pair, remainingValue, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
+import { liveMetrics, cycleShort, deployed, expiresIn, FOREVER, isInMaintenance, money, monthlyCost, muteRemainingText, pair, remainingValue, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
 import { getLang, t as translate, useI18n, type LangCode } from "@/lib/i18n"
 
 const FLAG_PAT = /^[A-Z]{2}(?:-[A-Z]{2,3})?$/
@@ -66,7 +66,7 @@ export function collectEdgePills(node: Node, compact = false): EdgePillItem[] {
   else if (node.net_diag === "port_blocked") pills.push({ key: "diag-port", label: translate("portBlocked"), title: `${translate("portBlocked")} (ICMP reachable, service TCP port blocked)`, tone: "warn" })
   if (node.rbl_hits?.length) pills.push({ key: "rbl", label: `RBL ×${node.rbl_hits.length}`, title: `RBL DNSBL: ${node.rbl_hits.join(", ")}`, tone: "danger" })
 
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   if (!m) return pills
   const lab: { prio: number; pill: EdgePillItem }[] = []
   if (m.zfs?.length) {
@@ -102,7 +102,7 @@ export function TempBadge({ temp }: { temp?: number }) {
 }
 
 export function WorkloadBadges({ node, compact = false }: { node: Node; compact?: boolean }) {
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   if (!m) return null
   const gpus = m.gpus ?? []
   const svcs = m.services ?? []

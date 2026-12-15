@@ -187,3 +187,48 @@ export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: N
   }
   return { nodes: nextList, incidents }
 }
+
+type WireData = Parameters<typeof frameText>[0]
+
+// Both the worker and the fallback reader must decode blobs in arrival order.
+// A delayed decode must never update a replacement socket.
+export function frameReader(onDrop?: (cause: unknown) => void) {
+  let pending = Promise.resolve()
+  return (data: WireData, apply: (frame: unknown) => void) => {
+    pending = pending.then(async () => apply(JSON.parse(await frameText(data))))
+      .catch(cause => { onDrop?.(cause) })
+    return pending
+  }
+}
+
+export function watchStream(url: string, events: {
+  data: (chunk: WireData) => void
+  silent: () => void
+  closed: (opened: boolean) => void
+  resetOnOpen?: boolean
+}) {
+  const transport = new WebSocket(url)
+  let opened = false
+  let deadline: ReturnType<typeof setTimeout>
+  const arm = () => {
+    clearTimeout(deadline)
+    deadline = setTimeout(events.silent, 10_000)
+  }
+  const online = () => transport.readyState === WebSocket.OPEN
+  const stop = () => {
+    clearTimeout(deadline)
+    transport.onopen = transport.onmessage = transport.onerror = transport.onclose = null
+  }
+  transport.onopen = () => {
+    opened = true
+    if (events.resetOnOpen) arm()
+  }
+  transport.onmessage = event => { if (online()) events.data(event.data) }
+  transport.onerror = () => transport.close()
+  transport.onclose = () => {
+    stop()
+    events.closed(opened)
+  }
+  arm()
+  return { arm, online, dispose() { stop(); transport.close() } }
+}

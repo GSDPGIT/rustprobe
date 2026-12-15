@@ -1,6 +1,6 @@
 import { FlexItem, Flow, Stack } from "@/components/Layout"
-import type { ComponentChildren, RefObject } from "preact"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
+import type { ComponentChildren, Ref } from "preact"
+import { useMemo, useState } from "preact/hooks"
 import { clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
@@ -40,18 +40,23 @@ export const formatRange = (lo: number, hi: number): string =>
   lo && hi && hi > lo ? `${TIME_SHORT.format(lo)} - ${TIME_SHORT.format(hi)}` : ""
 
 export function useContainerWidth(fallback = 520) {
-  const ref = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(fallback)
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    const measure = () => { if (el.clientWidth > 40) setWidth(el.clientWidth) }
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
+  // Empty charts may mount a plotting surface long after their enclosing component.
+  const measure = useMemo(() => {
+    let observer: ResizeObserver | undefined
+    return (panel: HTMLDivElement | null) => {
+      observer?.disconnect()
+      if (!panel) return
+      const sync = () => {
+        const next = panel.clientWidth
+        if (next > 40) setWidth(next)
+      }
+      sync()
+      observer = new ResizeObserver(sync)
+      observer.observe(panel)
+    }
   }, [])
-  return [ref, width] as const
+  return [measure, width] as const
 }
 
 export function findNearest<T extends { ts: number }>(rows: T[], target: number): T | null {
@@ -241,7 +246,7 @@ export function SyncChartCard({
   measureRef, title, readout, headerExtra, panelW, height, xTicks, fmtX, xOf, yTicks,
   syncX, dragRect, tooltip, activeTs, onPointerDown, onPointerMove, onPointerUp, onPointerLeave, onDblClick, children,
 }: {
-  measureRef?: RefObject<HTMLDivElement>; title: string; readout: string; headerExtra?: ComponentChildren
+  measureRef?: Ref<HTMLDivElement>; title: string; readout: string; headerExtra?: ComponentChildren
   panelW: number; height: number; xTicks: number[]; fmtX: (ms: number) => string; xOf: (ts: number) => number
   yTicks: { y: number; label: string }[]; syncX: number | null; dragRect?: { x: number; w: number } | null
   tooltip: TooltipEntry[] | null; activeTs?: number

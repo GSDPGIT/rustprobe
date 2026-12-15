@@ -7,7 +7,7 @@ import { cn } from "@/lib/classNames"
 import { clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
   AreaGradient, buildBand, buildCurveAndArea, formatMs, formatRange,
-  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, TIME_FULL, useContainerWidth, useTimePlot,
+  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, TIME_FULL, useContainerWidth, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -45,6 +45,22 @@ function useLatencyView(data: readonly unknown[], hours: number, fallback: numbe
   const view = { hours, syncTs, setSyncTs, zoomRange, setZoomRange }
   return { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view }
 }
+
+type MillisScale = ReturnType<typeof computeMsScale>
+
+function useMillisPlot<T extends { ts: number }>(
+  window: TimeWindow<T>, width: number, height: number, scale: MillisScale, capture = false,
+) {
+  const plot = useTimePlot(window, width, height, { capture })
+  const { baseY, plotH, xOf, xTicks, fmtX } = plot
+  const range = Math.max(scale.domainMax - scale.domainMin, 1)
+  const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - scale.domainMin) / range)) * plotH
+  const yTicks = scale.ticks.map(ms => ({ y: yOf(ms), label: `${ms} ms` }))
+  const axes = <PlotAxes {...{ width, height, xTicks, fmtX, xOf, yTicks }} />
+  return { ...plot, ...plot.controls(), yOf, axes }
+}
+
+type ProbeSlice = { ts: number; maxLoss: number; values: Record<number, { ms: number | null; loss: number }> }
 
 export interface LatencyChartProps {
   ping: PingPoint[]; probes: Record<string, string>; loss?: Record<string, number>
@@ -103,42 +119,48 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }, [seriesAll, zoomRange, hiddenSet])
 
   const visible = useMemo(() => seriesZoomed.filter((s) => !hiddenSet.has(s.id)), [seriesZoomed, hiddenSet])
-  const timeline = useMemo(() => {
-    const map = new Map<number, { ts: number; maxLoss: number; hasFailure: boolean; values: Record<number, { ms: number | null; loss: number }> }>()
-    for (const s of visible) {
-      for (const pt of s.visiblePoints) {
-        let row = map.get(pt.ts)
-        if (!row) { row = { ts: pt.ts, maxLoss: 0, hasFailure: false, values: {} }; map.set(pt.ts, row) }
-        row.values[s.id] = { ms: smooth ? pt.smooth : pt.raw, loss: pt.loss }
-        if (pt.loss > row.maxLoss) row.maxLoss = pt.loss
-        if (pt.raw === null) row.hasFailure = true
+  const { timeline, losses, bands, min, max } = useMemo(() => {
+    const byTime = new Map<number, ProbeSlice>()
+    const bands = new Map<number, [number, number]>()
+    let min = Infinity, max = -Infinity
+    for (const series of visible) {
+      let low = Infinity, high = -Infinity
+      for (const point of series.visiblePoints) {
+        const { ts, loss } = point
+        const ms = smooth ? point.smooth : point.raw
+        let row = byTime.get(ts)
+        if (!row) {
+          row = { ts, maxLoss: 0, values: {} }
+          byTime.set(ts, row)
+        }
+        row.values[series.id] = { ms, loss }
+        if (loss > row.maxLoss) row.maxLoss = loss
+        if (ms !== null) {
+          min = Math.min(min, ms)
+          max = Math.max(max, ms)
+        }
+        const band = smooth ? point.smoothBand : point.rawBand
+        if (band) {
+          low = Math.min(low, band[0])
+          high = Math.max(high, band[1])
+        }
       }
+      bands.set(series.id, [low, high])
     }
-    return [...map.values()].sort((a, b) => a.ts - b.ts)
+    const timeline = Array.from(byTime.values()).sort((a, b) => a.ts - b.ts)
+    return { timeline, losses: timeline.filter(row => row.maxLoss > 0), min, max, bands }
   }, [visible, smooth])
 
+  // Pointer focus only changes the highlighted envelope, not the underlying sample set.
+  const spotlight = visible.length === 1 ? visible[0].id : focusedId
+  const limits = spotlight === null ? undefined : bands.get(spotlight)
+  const yScale = useMemo(() => computeMsScale(
+    Math.min(min, limits?.[0] ?? Infinity), Math.max(max, limits?.[1] ?? -Infinity), 100, 4, 5,
+  ), [min, max, limits])
   const height = compact ? 206 : 278
   const {
-    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
-  } = useTimePlot({ rows: timeline, ...view },
-    width, height, { capture: true })
-  const { dragRect, handlers } = controls()
-
-  const spotlight = visible.length === 1 ? visible[0].id : focusedId
-  const yScale = useMemo(() => {
-    let lo = Infinity, hi = -Infinity
-    for (const s of visible) for (const p of s.visiblePoints) {
-      const v = smooth ? p.smooth : p.raw
-      if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
-      if (s.id === spotlight) {
-        const b = smooth ? p.smoothBand : p.rawBand
-        if (b) { lo = Math.min(lo, b[0]); hi = Math.max(hi, b[1]) }
-      }
-    }
-    return computeMsScale(lo, hi, 100, 4, 5)
-  }, [visible, smooth, spotlight])
-
-  const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - yScale.domainMin) / Math.max(yScale.domainMax - yScale.domainMin, 1))) * plotH
+    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
+  } = useMillisPlot({ rows: timeline, ...view }, width, height, yScale, true)
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
 
   const geos = useMemo(() => {
@@ -270,9 +292,8 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
             )}
             <svg viewBox={`0 0 ${width} ${height}`} className={cn("block w-full cursor-crosshair touch-pan-y overflow-hidden", compact ? "h-[206px]" : "h-[278px]")} {...handlers}>
               <defs>{geos.map((s) => <AreaGradient key={s.id} id={`grad-probe-${uid}-${s.id}`} color={s.color} topOpacity={0.22} baseY={baseY} />)}</defs>
-              <PlotAxes width={width} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yScale.ticks.map((t) => ({ y: yOf(t), label: `${t} ms` }))} />
-              {timeline.map((row) => {
-                if (row.maxLoss <= 0) return null
+              {axes}
+              {losses.map(row => {
                 const barH = Math.max(3, (row.maxLoss / 100) * (plotH * 0.28))
                 return <rect key={row.ts} x={Math.max(PLOT_PAD.l, xOf(row.ts) - lossBarW / 2)} y={baseY - barH} width={lossBarW} height={barH} rx={1} fill="oklch(0.63 0.21 25 / 0.42)" />
               })}
@@ -331,20 +352,23 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   )
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const height = 256
-  const {
-    minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft, drag, controls,
-  } = useTimePlot({ rows, ...view }, width, height)
-  const { dragRect, handlers } = controls()
-
-  const yScale = useMemo(() => {
-    let lo = Infinity, hi = -Infinity
-    for (const r of rows) if (r.val !== null) { lo = Math.min(lo, r.val); hi = Math.max(hi, r.val) }
-    return computeMsScale(lo, hi, 200, 10, 10)
+  const { yScale, failures } = useMemo(() => {
+    const failures: number[] = []
+    let min = Infinity, max = -Infinity
+    for (const { ts, ok, val } of rows) {
+      if (!ok) failures.push(ts)
+      if (val !== null) {
+        min = Math.min(min, val)
+        max = Math.max(max, val)
+      }
+    }
+    return { yScale: computeMsScale(min, max, 200, 10, 10), failures }
   }, [rows])
-
-  const yOf = (ms: number) => baseY - Math.max(0, Math.min(1, (ms - yScale.domainMin) / Math.max(yScale.domainMax - yScale.domainMin, 1))) * plotH
+  const {
+    minTs, maxTs, spanTs, plotW, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
+  } = useMillisPlot({ rows, ...view }, width, height, yScale)
   const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, smooth, connectGaps, plotW, yScale, minTs, spanTs])
-  const failedXs = useMemo(() => rows.filter((r) => !r.ok).map((r) => xOf(r.ts)), [rows, minTs, spanTs, plotW])
+  const failedXs = useMemo(() => failures.map(xOf), [failures, minTs, spanTs, plotW])
 
   if (!rows.length) {
     return <div className="rounded-xl border border-border/60 bg-muted/20 py-10 text-center text-xs text-muted-foreground">该时间窗口暂无端到端响应采样记录</div>
@@ -380,7 +404,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
         )}
         <svg viewBox={`0 0 ${width} ${height}`} className="block h-[256px] w-full cursor-crosshair touch-pan-y overflow-hidden" {...handlers}>
           <defs><AreaGradient id={`grad-e2e-${uid}`} color={color} topOpacity={0.26} baseY={baseY} /></defs>
-          <PlotAxes width={width} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yScale.ticks.map((t) => ({ y: yOf(t), label: `${t} ms` }))} />
+          {axes}
           {geo.area && <path d={geo.area} fill={`url(#grad-e2e-${uid})`} />}
           {geo.line && <path d={geo.line} fill="none" stroke={color} stroke-width={1.85} stroke-linecap="round" stroke-linejoin="round" />}
           {geo.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2.2} fill={color} />)}

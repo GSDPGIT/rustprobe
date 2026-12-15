@@ -6,10 +6,10 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { BillingBadges, CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
 import { IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "@/components/Glyphs"
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
-import { MiniBar } from "@/components/MiniBar"
+import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
 import {
-  baseOf, bytes, compactBytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, FOREVER,
+  liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn,
   isInMaintenance, money, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates,
 } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
@@ -17,7 +17,7 @@ import { useI18n } from "@/lib/i18n"
 type SortField = "default" | "name" | "uptime" | "load" | "speed" | "cpu" | "mem" | "disk" | "traffic" | "sla" | "value"
 
 function sortScore(node: Node, field: SortField, currency: TargetCurrency): number {
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   switch (field) {
     case "uptime": return m?.uptime ?? -1
     case "load": return m?.load[0] ?? -1
@@ -95,10 +95,8 @@ const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const live = node.online ? node.metrics : null, active = deployed(node), muted = isInMaintenance(node)
-  const unitBase = baseOf(node), usedTraffic = monthUsage(node)
-  const memRatio = live ? percent(live.mem_used, live.mem_total) : null
-  const cacheRatio = live?.mem_cached ? percent(live.mem_cached, live.mem_total) : null
+  const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
+  const bars = resourceBars(node, live)
   const toggle = () => setOpen((v) => !v)
 
   return (
@@ -129,10 +127,10 @@ const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling
           {live ? <span><span className="text-online">{compactRate(live.net_rx)}</span><span className="mx-1 text-muted-foreground/50">|</span><span className="text-brand">{compactRate(live.net_tx)}</span></span>
             : <span className="text-muted-foreground">— | —</span>}
         </td>
-        <td className="px-2 py-2"><MiniBar pct={live ? live.cpu : null} /></td>
-        <td className="px-2 py-2"><MiniBar pct={memRatio} secondaryPct={cacheRatio} tooltip={live ? `${bytes(live.mem_used)}${live.mem_cached ? ` (+${bytes(live.mem_cached)})` : ""} / ${bytes(live.mem_total)}` : undefined} /></td>
-        <td className="px-2 py-2 max-sm:hidden"><MiniBar pct={live ? percent(live.disk_used, live.disk_total) : null} /></td>
-        <td className="px-2 py-2"><MiniBar pct={node.traffic_limit > 0 ? percent(usedTraffic, node.traffic_limit) : null} label={`${compactBytes(usedTraffic, unitBase)} / ${node.traffic_limit > 0 ? compactBytes(node.traffic_limit, unitBase) : FOREVER}`} /></td>
+        <td className="px-2 py-2">{bars.cpu}</td>
+        <td className="px-2 py-2">{bars.memory}</td>
+        <td className="px-2 py-2 max-sm:hidden">{bars.disk}</td>
+        <td className="px-2 py-2">{bars.traffic}</td>
         <td className="tnum px-2.5 py-2 max-lg:hidden">
           {node.sla_30d != null
             ? <span className={cn("font-medium", node.sla_30d >= 99 ? "text-online" : node.sla_30d >= 95 ? "text-warn" : "text-danger")}>{node.sla_30d.toFixed(2)}%</span>
@@ -154,7 +152,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling
 function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, onOpen, onShare }: {
   node: Node; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean; onOpen: () => void; onShare: () => void
 }) {
-  const live = node.online ? node.metrics : null, unitBase = baseOf(node), expiryDays = expiresIn(node)
+  const live = liveMetrics(node), unitBase = baseOf(node), expiryDays = expiresIn(node)
   const residual = remainingValue(node, targetCurrency), offlineSecs = sinceSeen(node)
   const pick = (en: string, ja: string, zh: string) => (isEn ? en : isJa ? ja : zh)
 

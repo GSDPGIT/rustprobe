@@ -7,7 +7,7 @@ import { carrierName, ipNativeStatus, unlockShortLabel } from "@/components/Node
 import { IconCheck, IconCopy, IconDownload, IconShare, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import {
-  baseOf, bytes, compactRate, cpuName, cycle, expiresIn, FOREVER, isInMaintenance,
+  liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, expiresIn, FOREVER, isInMaintenance,
   money, monthlyCost, monthUsage, osName, pair, remainingValue, shortMoney, splitRemarks, useLiveRates,
 } from "@/lib/readings"
 
@@ -20,7 +20,7 @@ function drawPoster(
 ) {
   const ctx = canvas.getContext("2d")
   if (!ctx) return
-  const m = node.online ? node.metrics : null, routes = m?.routes ?? []
+  const m = liveMetrics(node), routes = m?.routes ?? []
   const unlocks = (m?.unlocks ?? []).filter((u) => u.status === "ok" || u.status === "org")
   const hasRibbon = routes.length > 0 || unlocks.length > 0
   const scale = 2, W = 660, H = hasRibbon ? 444 : 400, padX = 26
@@ -218,7 +218,7 @@ export function ShareModal({ node, siteName, defaultCurrency, onClose }: { node:
   }
   const copyNodeMarkdown = () => {
     if (!posterNode) return
-    const m = posterNode.online ? posterNode.metrics : null, safe = (v: string | number) => String(v).replace(/[\r\n]+/g, " ").trim()
+    const m = liveMetrics(posterNode), safe = (v: string | number) => String(v).replace(/[\r\n]+/g, " ").trim()
     const days = expiresIn(posterNode), rem = remainingValue(posterNode, currency)
     const unlocks = (m?.unlocks ?? []).map((u) => `- ${safe(unlockShortLabel(u))}: ${u.status === "ok" ? "解锁" : u.status === "org" ? "仅自制内容" : "未解锁"}`)
     const latency = probes.map((p) => p.ms !== null ? `- ${safe(p.name)}: ${p.ms} ms · 丢包 ${p.loss}%${p.jitter != null ? ` · 抖动 ${Math.round(p.jitter)} ms` : ""}` : `- ${safe(p.name)}: 超时 · 丢包 ${p.loss}%`)

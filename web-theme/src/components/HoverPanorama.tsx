@@ -9,7 +9,7 @@ import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconArrowDown, IconArrowUp, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import {
-  baseOf, bytes, cpuName, cycle, distroShort, expiresIn, FOREVER, isInMaintenance,
+  liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, expiresIn, FOREVER, isInMaintenance,
   money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, splitRemarks, trafficResetCountdown,
 } from "@/lib/readings"
 
@@ -61,7 +61,7 @@ const Block = ({ title, badge, extra, children, className }: { title: string; ba
 
 function collectAlerts(node: Node): { tone: "danger" | "warn"; title: string; detail: string }[] {
   const out: { tone: "danger" | "warn"; title: string; detail: string }[] = []
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   if (!node.online) out.push({ tone: isInMaintenance(node) ? "warn" : "danger", title: isInMaintenance(node) ? "节点维护中" : "节点离线", detail: isInMaintenance(node) ? "处于计划维护静音窗口" : "心跳超时，暂未收到实时上报" })
   if (node.net_diag === "ip_blocked") out.push({ tone: "danger", title: "跨境 IP 疑似被墙", detail: "ICMP/TCP 跨境不可达，节点本身仍在线" })
   else if (node.net_diag === "port_blocked") out.push({ tone: "warn", title: "服务端口阻断", detail: "ICMP 可达但目标服务端口不可连接" })
@@ -113,7 +113,7 @@ export function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popov
   const resolvedData = state.key === key ? state.data : cachedData
   const resolvedErr = state.key === key ? state.err : ""
   const loading = needsHistory && resolvedData === null && !resolvedErr && state.key !== key
-  const m = node.online ? node.metrics : null, base = baseOf(node), routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
+  const m = liveMetrics(node), base = baseOf(node), routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
   const alerts = hoverConfig.hover_show_alerts ? collectAlerts(node) : []
   const mUsed = monthUsage(node), resetDays = trafficResetCountdown(node.traffic_reset_day)
   const remVal = remainingValue(node, targetCurrency), moCost = monthlyCost(node, targetCurrency), expDays = expiresIn(node)

@@ -1,5 +1,6 @@
 import { createElement } from "preact"
 import { describe, expect, it } from "vitest"
+import { frameReader, type Metrics } from "./wsMerge"
 import { classifyMatrixTask, computeDegradationHighlights, computeNodeHealth, computeRowAverage, sortMatrixNodes } from "@/components/ProbeMatrix"
 import { readStatusSlug } from "../PublicDashboard"
 import { carrierName, collectEdgePills, hasDnsCrossRegionUnlock, ipNativeStatus, isCrossRegionUnlock, routePillClass, unlockShortLabel } from "../components/NodeSignals"
@@ -60,6 +61,15 @@ describe("remark tags & hardware formatters", () => {
   })
 })
 
+const annualPlan = { price: 120, currency: "CNY", billing_cycle: "yearly" }
+function twoSubscriptions() {
+  const annual = { ...annualPlan, expires_at: "2027-06-01", expires_in: 182.5 }
+  const monthly = { price: 30, currency: "CNY", billing_cycle: "monthly", expires_at: "2026-12-05", expires_in: 5 }
+  const charges = fleetBilling([annual as Node, monthly as Node], "CNY")
+  expect(charges.monthly).toBeCloseTo(40, 2)
+  return charges
+}
+
 describe("FX conversion, monthly cost & residual value", () => {
   it("converts major currencies and renders compact amounts", () => {
     expect(convertCurrency(100, "CNY", "CNY")).toBe(100)
@@ -73,14 +83,10 @@ describe("FX conversion, monthly cost & residual value", () => {
     expect(remainingValue({ price: 36.5, currency: "USD", billing_cycle: "yearly", expires_at: "2027-06-01", expires_in: 182.5 }, "USD")).toBeCloseTo(18.25, 2)
     expect(remainingValue({ price: 49.99, currency: "USD", billing_cycle: "yearly", expires_at: "2026-01-01", expires_in: -3 }, "CNY")).toBe(0)
     expect(remainingValue({ price: 120, currency: "USD", billing_cycle: "once", expires_at: null, expires_in: null }, "CNY")).toBeNull()
-    expect(monthlyCost({ price: 120, currency: "CNY", billing_cycle: "yearly" }, "CNY")).toBe(10)
+    expect(monthlyCost(annualPlan, "CNY")).toBe(10)
 
-    const summary = fleetBilling([
-      { price: 120, currency: "CNY", billing_cycle: "yearly", expires_at: "2027-06-01", expires_in: 182.5 } as Node,
-      { price: 30, currency: "CNY", billing_cycle: "monthly", expires_at: "2026-12-05", expires_in: 5 } as Node,
-    ], "CNY")
+    const summary = twoSubscriptions()
     expect([summary.paidCount, summary.expiringSoon]).toEqual([2, 1])
-    expect(summary.monthly).toBeCloseTo(40, 2)
     expect(summary.remaining).toBeCloseTo(65, 2)
   })
 })
@@ -109,56 +115,59 @@ describe("chart math, gap detection & despike filter", () => {
   })
 })
 
+function sampleHost(changes: Partial<Metrics>, fields: Partial<Node>) {
+  const readings: Metrics = {
+    uptime: 100, cpu: 12, load: [0.1, 0.2, 0.3],
+    mem_total: 1024, mem_used: 512, swap_total: 0, swap_used: 0,
+    disk_total: 2048, disk_used: 1024, net_rx: 500, net_tx: 200,
+    total_rx: 1000, total_tx: 2000, month_rx: 500, month_tx: 200,
+    tcp: 5, udp: 2, procs: 40,
+    ...changes,
+  }
+  return { id: 1, online: true, cpu_cores: 2, mem_total: readings.mem_total, ...fields, metrics: readings } as Node
+}
+
 describe("api safety, fleet status & theme config validation", () => {
-  it("isolates malformed node metrics and tracks per-group speed history", () => {
-    const valid = {
-      id: 1,
-      group: "亚太",
-      online: true,
-      cpu_cores: 2,
-      mem_total: 1024,
-      last_seen: 10,
-      last_seen_ago: 90,
-      metrics: {
-        uptime: 100, cpu: 12, load: [0.1, 0.2, 0.3],
-        mem_total: 1024, mem_used: 512, swap_total: 0, swap_used: 0,
-        disk_total: 2048, disk_used: 1024, net_rx: 500, net_tx: 200,
-        total_rx: 1000, total_tx: 2000, month_rx: 500, month_tx: 200,
-        tcp: 5, udp: 2, procs: 40,
-      },
-    } as Node
-    const broken = { ...valid, id: 2, metrics: { ...valid.metrics!, cpu: Number.NaN } } as Node
-    const res = safeNodes([broken, valid])
-    expect(res[0].metrics).toBeNull()
-    expect(res[1].metrics).not.toBeNull()
-    expect(groupsOf([valid, { group: "" }])).toEqual(["亚太"])
-    sample([valid])
-    expect(speedHistory.get("亚太")?.at(-1)?.rx).toBe(500)
-    expect(sinceSeen(valid)).toBe(90)
-    expect(deployed(valid)).toBe(true)
-    expect(fleetParts([valid])).toEqual(["全部在线"])
+  const host = { group: "亚太", last_seen: 10, last_seen_ago: 90 }
+
+  it.each([{ cpu: Number.NaN }, { net_tx: -1 }, { mem_used: Infinity }])(
+    "isolates malformed node metrics and tracks per-group speed history: %j",
+    invalid => {
+      const [bad, good] = safeNodes([sampleHost(invalid, { ...host, id: 2 }), sampleHost({}, host)])
+      expect(bad.metrics).toBeNull()
+      expect(good.metrics).not.toBeNull()
+      expect(groupsOf([good, { group: "" }])).toEqual(["亚太"])
+      const history = new Map(speedHistory)
+      speedHistory.clear()
+      try {
+        sample([good])
+        expect(speedHistory.get(host.group)?.at(-1)?.rx).toBe(500)
+      } finally {
+        speedHistory.clear()
+        history.forEach((points, key) => speedHistory.set(key, points))
+      }
+      expect(sinceSeen(good)).toBe(90)
+      expect(deployed(good)).toBe(true)
+      expect(fleetParts([good])).toEqual(["全部在线"])
+    },
+  )
+
+  it("keeps ordered frame delivery after a malformed message", async () => {
+    const seen: unknown[] = []
+    const read = frameReader(() => { seen.push("dropped") })
+    const receive = (frame: unknown) => { seen.push(frame) }
+    read("1", receive)
+    read("{", receive)
+    await read("2", receive)
+    expect(seen).toEqual([1, "dropped", 2])
   })
 
   it("validates theme.json config values against select options", () => {
-    const cfg = normalizeConfig({
-      show_summary: false,
-      default_view: "matrix",
-      show_billing: true,
-      target_currency: "USD",
-      notice: "  系统升级维护中  ",
-    })
-    expect(cfg).toEqual({
-      ...DEFAULT_CONFIG,
-      show_summary: false,
-      default_view: "matrix",
-      show_billing: true,
-      target_currency: "USD",
-      notice: "系统升级维护中",
-    })
+    const preferences = { show_summary: false, default_view: "matrix", show_billing: true, target_currency: "USD" }
+    const clean = normalizeConfig({ ...preferences, notice: "  系统升级维护中  " })
+    expect(clean).toEqual({ ...DEFAULT_CONFIG, ...preferences, notice: "系统升级维护中" })
     const fallback = normalizeConfig({ default_view: "invalid", target_currency: "BTC", probe_strip_bars: 999 })
-    expect(fallback.default_view).toBe("grid")
-    expect(fallback.target_currency).toBe("CNY")
-    expect(fallback.probe_strip_bars).toBe(60)
+    expect(fallback).toMatchObject({ default_view: "grid", target_currency: "CNY", probe_strip_bars: 60 })
     expect(normalizeConfig({ probe_strip_bars: 4 }).probe_strip_bars).toBe(12)
     expect(normalizeConfig({ probe_strip_bars: 36 }).probe_strip_bars).toBe(36)
   })
@@ -433,33 +442,20 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
 
   it("enforces UI Iron Rule #1: zero extra pills/panels on ordinary VPS, crisp pills on Homelab & NetDiag nodes", async () => {
     await setLang("zh-CN")
-    const baseVps = {
-      id: 1,
-      name: "Clean Cloud VPS",
-      online: true,
-      cpu_cores: 2,
+    const baseVps = sampleHost({
+      uptime: 1000,
+      cpu: 8,
+      load: [0.1, 0.1, 0.1],
       mem_total: 2048,
-      metrics: {
-        uptime: 1000,
-        cpu: 8,
-        load: [0.1, 0.1, 0.1],
-        mem_total: 2048,
-        mem_used: 512,
-        swap_total: 0,
-        swap_used: 0,
-        disk_total: 40960,
-        disk_used: 8192,
-        net_rx: 100,
-        net_tx: 100,
-        total_rx: 1000,
-        total_tx: 1000,
-        month_rx: 500,
-        month_tx: 500,
-        tcp: 10,
-        udp: 2,
-        procs: 50,
-      },
-    } as Node
+      disk_total: 40960,
+      disk_used: 8192,
+      net_rx: 100,
+      net_tx: 100,
+      total_tx: 1000,
+      month_tx: 500,
+      tcp: 10,
+      procs: 50,
+    }, { name: "Clean Cloud VPS" })
 
     // Ordinary healthy VPS -> ZERO extra pills and ZERO extra detail sections!
     expect(collectEdgePills(baseVps)).toEqual([])
@@ -571,14 +567,7 @@ describe("v5.2.0 live FX, annual/daily billing, traffic reset countdown & chart 
   })
 
   it("returns annual and daily costs on fleetBilling and applies live FX payloads", () => {
-    const summary = fleetBilling(
-      [
-        { price: 120, currency: "CNY", billing_cycle: "yearly", expires_at: "2027-06-01", expires_in: 182.5 } as Node,
-        { price: 30, currency: "CNY", billing_cycle: "monthly", expires_at: "2026-12-05", expires_in: 5 } as Node,
-      ],
-      "CNY",
-    )
-    expect(summary.monthly).toBeCloseTo(40, 2)
+    const summary = twoSubscriptions()
     expect(summary.annual).toBeCloseTo(480, 2)
     expect(summary.daily).toBeCloseTo(480 / 365, 4)
 

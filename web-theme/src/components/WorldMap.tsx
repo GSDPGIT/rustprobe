@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, StatusBadge, WorkloadBadges } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
-import { compactRate, isInMaintenance, percent, rate } from "@/lib/readings"
+import { liveMetrics, compactRate, isInMaintenance, percent, rate } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const W = 1000
@@ -153,80 +153,71 @@ const COUNTRY_HUBS: Record<string, { name: string; lon: number; lat: number; reg
 
 const PREBUILT_CONTINENTS = CONTINENT_POLYS.map(polyPath)
 
-type CountryCluster = {
-  code: string
-  name: string
-  region: string
-  x: number
-  y: number
-  nodes: Node[]
-  online: number
-  maint: number
-  offline: number
-  rx: number
-  tx: number
+const graticule = [
+  ...[-30, 0, 30, 60].map(lat => {
+    const y = proj(0, lat)[1]
+    return { coords: { x1: 0, x2: W, y1: y, y2: y }, opacity: lat ? 0.4 : 0.7, dashed: !!lat }
+  }),
+  ...[-120, -60, 0, 60, 120].map(lon => {
+    const x = proj(lon, 0)[0]
+    return { coords: { x1: x, x2: x, y1: 0, y2: H }, opacity: 0.35, dashed: true }
+  }),
+].map(({ coords, opacity, dashed }) => (
+  <line {...coords} stroke="var(--border)" stroke-opacity={opacity} stroke-dasharray={dashed ? "4 4" : undefined} />
+))
+
+const legend = [
+  ["online", "bg-online"],
+  ["maint", "bg-maint"],
+  ["offline", "bg-danger"],
+] as const
+
+function region(code: string, offset: number) {
+  const hub = COUNTRY_HUBS[code]
+  const [x, y] = hub ? proj(hub.lon, hub.lat) : [80 + offset % 6 * 42, H - 34]
+  return {
+    code, x, y, name: hub?.name ?? (code === "UN" ? "未定位区域" : code),
+    region: hub?.region ?? "其他",
+    nodes: [] as Node[],
+    online: 0, maint: 0, offline: 0,
+    rx: 0, tx: 0,
+  }
 }
 
-export function WorldMap({
-  nodes,
-  onOpen,
-  onShare,
-  onWarmDetail,
-}: {
-  nodes: Node[]
-  onOpen: (id: number) => void
-  onShare: (node: Node) => void
-  onWarmDetail: () => void
-}) {
+function rankRegions(fleet: readonly Node[]) {
+  const index = new Map<string, ReturnType<typeof region>>()
+  let unmapped = 0
+  for (const node of fleet) {
+    const code = (node.country || "UN").toUpperCase()
+    let entry = index.get(code)
+    if (!entry) {
+      entry = region(code, unmapped)
+      if (!COUNTRY_HUBS[code]) unmapped++
+      index.set(code, entry)
+    }
+    entry.nodes.push(node)
+    entry[isInMaintenance(node) ? "maint" : node.online ? "online" : "offline"]++
+    const live = liveMetrics(node)
+    if (live) {
+      entry.rx += live.net_rx
+      entry.tx += live.net_tx
+    }
+  }
+  return [...index.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
+}
+
+export type MapProps = {
+  nodes: Node[]; onOpen: (id: number) => void
+  onShare: (node: Node) => void; onWarmDetail: () => void
+}
+
+export function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
   const uid = useId()
   const dotsPatternId = `map-dots-${uid}`
   const arcGradId = `arc-pulse-${uid}`
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
-  const clusters = useMemo<CountryCluster[]>(() => {
-    const map = new Map<string, Node[]>()
-    for (const n of nodes) {
-      const code = (n.country || "UN").toUpperCase()
-      const arr = map.get(code) ?? []
-      arr.push(n)
-      map.set(code, arr)
-    }
-
-    const out: CountryCluster[] = []
-    let unlocatedIdx = 0
-    for (const [code, list] of map.entries()) {
-      const hub = COUNTRY_HUBS[code]
-      const [x, y] = hub ? proj(hub.lon, hub.lat) : [80 + (unlocatedIdx++ % 6) * 42, H - 34]
-      let online = 0
-      let maint = 0
-      let offline = 0
-      let rx = 0
-      let tx = 0
-      for (const n of list) {
-        if (isInMaintenance(n)) maint++
-        else if (n.online) online++
-        else offline++
-        if (n.online && n.metrics) {
-          rx += n.metrics.net_rx
-          tx += n.metrics.net_tx
-        }
-      }
-      out.push({
-        code,
-        name: hub?.name ?? (code === "UN" ? "未定位区域" : code),
-        region: hub?.region ?? "其他",
-        x,
-        y,
-        nodes: list,
-        online,
-        maint,
-        offline,
-        rx,
-        tx,
-      })
-    }
-    return out.sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
-  }, [nodes])
+  const clusters = useMemo(() => rankRegions(nodes), [nodes])
 
   // Build clean backbone pulse arcs connecting active online clusters
   const arcs = useMemo(() => {
@@ -243,16 +234,12 @@ export function WorldMap({
       x1: number
       y1: number
     }[] = []
-    // Star-mesh from top 3 busiest hubs to remaining hubs for realistic submarine cable topology
-    const anchors = active.slice(0, Math.min(3, active.length))
-    const seen = new Set<string>()
-
-    for (const a of anchors) {
-      for (const b of active) {
-        if (a.code === b.code) continue
+    // Anchor pairs already visited have a lower index. Stop at the visible arc budget.
+    for (let i = 0; i < Math.min(3, active.length); i++) {
+      const a = active[i]
+      for (let j = i + 1; j < active.length && pairs.length < 16; j++) {
+        const b = active[j]
         const key = a.code < b.code ? `${a.code}-${b.code}` : `${b.code}-${a.code}`
-        if (seen.has(key) || pairs.length >= 16) continue
-        seen.add(key)
         const dx = b.x - a.x
         const dy = b.y - a.y
         const dist = Math.hypot(dx, dy)
@@ -376,15 +363,11 @@ export function WorldMap({
             </span>
           </Flow>
           <Flow gap={3} className="text-[11px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <span className="size-2 rounded-full bg-online" /> {t("online")}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="size-2 rounded-full bg-maint" /> {t("maint")}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="size-2 rounded-full bg-danger" /> {t("offline")}
-            </span>
+            {legend.map(([status, tone]) => (
+              <span key={status} className="inline-flex items-center gap-1">
+                <span className={`size-2 rounded-full ${tone}`} /> {t(status)}
+              </span>
+            ))}
           </Flow>
         </Flow>
 
@@ -408,37 +391,7 @@ export function WorldMap({
               </linearGradient>
             </defs>
 
-            {/* Subtle latitude & longitude graticule lines */}
-            {[-30, 0, 30, 60].map((lat) => {
-              const [, y] = proj(0, lat)
-              return (
-                <line
-                  key={`lat-${lat}`}
-                  x1="0"
-                  x2={W}
-                  y1={y}
-                  y2={y}
-                  stroke="var(--border)"
-                  stroke-opacity={lat === 0 ? 0.7 : 0.4}
-                  stroke-dasharray={lat === 0 ? undefined : "4 4"}
-                />
-              )
-            })}
-            {[-120, -60, 0, 60, 120].map((lon) => {
-              const [x] = proj(lon, 0)
-              return (
-                <line
-                  key={`lon-${lon}`}
-                  x1={x}
-                  x2={x}
-                  y1="0"
-                  y2={H}
-                  stroke="var(--border)"
-                  stroke-opacity="0.35"
-                  stroke-dasharray="4 4"
-                />
-              )
-            })}
+            {graticule}
 
             {/* Continents silhouette + dot-matrix tech texture */}
             <g className="text-brand/70 dark:text-brand/85">
@@ -592,7 +545,7 @@ export function WorldMap({
 
             <Stack space={2} className="mt-3 flex-1 overflow-y-auto pr-1">
               {activeCluster.nodes.map((n) => {
-                const m = n.online ? n.metrics : null
+                const m = liveMetrics(n)
                 return (
                   <div
                     key={n.id}

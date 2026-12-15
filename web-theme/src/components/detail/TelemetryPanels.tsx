@@ -5,16 +5,16 @@ import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, is
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"
 import { Meter, slaBarTone } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
-import { bytes, pair, percent, powerHoursText, uptime } from "@/lib/readings"
+import { liveMetrics, bytes, pair, percent, powerHoursText, uptime } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 export const hasHomelabTelemetry = (node: Node): boolean => {
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   return Boolean(m && (m.pve || m.ups || (m.zfs && m.zfs.length > 0)))
 }
 
 export const hasNetSecurityTelemetry = (node: Node): boolean => {
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   return Boolean((node.net_diag && node.net_diag !== "ok") || (node.rbl_hits && node.rbl_hits.length > 0) || (m?.ssh_failed && m.ssh_failed > 0))
 }
 
@@ -62,7 +62,7 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
 
 export function HomelabAndSecurityGrid({ node }: { node: Node }) {
   const { t } = useI18n()
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   const showHomelab = hasHomelabTelemetry(node), showNetSec = hasNetSecurityTelemetry(node)
   if (!showHomelab && !showNetSec) return null
 
@@ -178,7 +178,7 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
 }
 
 export function RouteUnlockGrid({ node }: { node: Node }) {
-  const m = node.online ? node.metrics : null, routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
+  const m = liveMetrics(node), routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
   if (!routes.length && !unlocks.length) return null
   const ipNative = ipNativeStatus(node), hasCross = hasDnsCrossRegionUnlock(node, unlocks)
   const okCount = unlocks.filter((u) => u.status === "ok" || u.status === "org").length
@@ -239,7 +239,7 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
 }
 
 export function ServiceAndHardwarePanels({ node }: { node: Node }) {
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   const services = m?.services ?? [], gpus = m?.gpus ?? [], smart = m?.smart ?? [], containers = m?.containers ?? []
   const cRunning = m?.containers_running ?? containers.filter((c) => c.state === "running").length
   const cTotal = m?.containers_total ?? containers.length

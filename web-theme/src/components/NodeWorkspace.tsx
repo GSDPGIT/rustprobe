@@ -6,7 +6,7 @@ import { CountryFlag, EdgeTelemetryPills, IpNativeBadge, RemarkPills, StatusBadg
 import { IconActivity, IconArrowLeft, IconCpu, IconGpu, IconHardDrive, IconServer, IconShare, OsIcon } from "@/components/Glyphs"
 import { Meter } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
-import { baseOf, bytes, cpuName, cycle, expiresIn, FOREVER, money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, useLiveRates } from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, cpuName, cycle, expiresIn, FOREVER, money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 import { NodeHistoryPane, type DetailTab } from "./detail/HistoryPane"
 import { DetailedUptimeStrip, hasHomelabTelemetry, hasNetSecurityTelemetry, HomelabAndSecurityGrid, RouteUnlockGrid, ServiceAndHardwarePanels } from "./detail/TelemetryPanels"
@@ -25,7 +25,7 @@ export function NodeDetail(p: { node: Node; historyDays: number; showBilling: bo
   const { t } = useI18n()
   useLiveRates()
 
-  const m = node.online ? node.metrics : null
+  const m = liveMetrics(node)
   const base = baseOf(node)
   const used = monthUsage(node)
   const leftDays = expiresIn(node)

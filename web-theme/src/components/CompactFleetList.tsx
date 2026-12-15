@@ -5,9 +5,9 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { BillingBadges, CountryFlag, EdgeTelemetryPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, OsIcon } from "@/components/Glyphs"
 import { UptimeBars } from "@/components/UsageGauge"
-import { MiniBar } from "@/components/MiniBar"
+import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
-import { baseOf, bytes, compactBytes, compactRate, deployed, FOREVER, isInMaintenance, monthUsage, percent, splitRemarks } from "@/lib/readings"
+import { liveMetrics, compactRate, deployed, isInMaintenance, splitRemarks } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const COLS_BILL = "lg:grid-cols-[minmax(188px,1.4fr)_minmax(216px,1.8fr)_154px_172px_162px]"
@@ -34,13 +34,10 @@ export function CompactFleetList({ nodes, showBilling, targetCurrency, onOpen, o
 const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBilling, targetCurrency, isEn, isJa, onOpen, onWarmDetail }: {
   node: Node; cols: string; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean; onOpen: (id: number) => void; onWarmDetail: () => void
 }) {
-  const live = node.online ? node.metrics : null, active = deployed(node), muted = isInMaintenance(node), offline = !node.online && active
-  const unitBase = baseOf(node), monthlyUsed = monthUsage(node)
-  const memRatio = live ? percent(live.mem_used, live.mem_total) : null
-  const cacheRatio = live?.mem_cached ? percent(live.mem_cached, live.mem_total) : null
-  const diskRatio = live ? percent(live.disk_used, live.disk_total) : null
+  const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node), offline = !node.online && active
   const leadRemark = splitRemarks(node.public_remark || node.remark)[0]
   const pick = (en: string, ja: string, zh: string) => (isEn ? en : isJa ? ja : zh)
+  const bars = resourceBars(node, live, pick("Monthly traffic", "月間トラフィック", "当月计费流量"))
   const dotTitle = muted ? pick("Maintenance", "メンテナンス", "维护中") : node.online ? pick("Online", "オンライン", "在线") : active ? pick("Offline", "オフライン", "离线") : pick("Pending", "未接続", "未接入")
   const dotCls = muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40"
   const openNode = () => onOpen(node.id)
@@ -69,10 +66,10 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, cols, showBillin
       </Flow>
 
       <div className={cn("grid grid-cols-4 gap-1.5", offline && "opacity-45")}>
-        <MiniBar pct={live ? live.cpu : null} label={live ? `${live.cpu.toFixed(0)}%` : "—"} tooltip={`CPU (${node.cpu_cores}C)`} />
-        <MiniBar pct={memRatio} secondaryPct={cacheRatio} label={memRatio !== null ? `${memRatio.toFixed(0)}%` : "—"} tooltip={live ? `${bytes(live.mem_used)}${live.mem_cached ? ` (+${bytes(live.mem_cached)})` : ""} / ${bytes(live.mem_total)}` : undefined} />
-        <MiniBar pct={diskRatio} label={diskRatio !== null ? `${diskRatio.toFixed(0)}%` : "—"} tooltip={live ? `${bytes(live.disk_used)} / ${bytes(live.disk_total)}` : undefined} />
-        <MiniBar pct={node.traffic_limit > 0 ? percent(monthlyUsed, node.traffic_limit) : null} label={`${compactBytes(monthlyUsed, unitBase)}/${node.traffic_limit > 0 ? compactBytes(node.traffic_limit, unitBase) : FOREVER}`} tooltip={pick("Monthly traffic", "月間トラフィック", "当月计费流量")} />
+        {bars.cpu}
+        {bars.memory}
+        {bars.disk}
+        {bars.traffic}
       </div>
 
       <div className="tnum hidden grid-cols-2 items-center gap-1.5 text-right text-xs font-medium lg:grid">

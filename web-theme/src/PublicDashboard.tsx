@@ -9,7 +9,7 @@ import { LinkHealthStrip } from "@/components/LinkHealthStrip"
 import { densityOf, TelemetryCard, useCardWindow, type Density } from "@/components/TelemetryCard"
 import { FleetOverview } from "@/components/FleetOverview"
 import { cn } from "@/lib/classNames"
-import { countryDisplayName, expiresIn, fetchLiveRates, monthUsage, normalizeRegionCode, percent, remainingValue, useLiveRates } from "@/lib/readings"
+import { liveMetrics, countryDisplayName, expiresIn, fetchLiveRates, monthUsage, normalizeRegionCode, percent, remainingValue, useLiveRates } from "@/lib/readings"
 import { isDemoShowcaseHost, localizeDemoNodes } from "@/lib/demoPreviewNodes"
 import { useI18n } from "@/lib/i18n"
 import { useAppearanceState, useThemePreference, type ThemePref } from "@/components/shell/appearance"
@@ -20,7 +20,7 @@ import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/s
 
 type DetailTab = "all" | "system" | "ping" | "e2e"
 type DetailProps = { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }
-type MapProps = { nodes: Node[]; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void }
+type MapProps = import("@/components/WorldMap").MapProps
 type ShareProps = { node: Node | null; siteName: string; defaultCurrency: TargetCurrency; onClose: () => void }
 type StatusProps = { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }
 
@@ -73,7 +73,7 @@ function gridSpec(layout: LayoutId) {
 }
 
 function sortScore(n: Node, key: SortOption, cur: TargetCurrency): number {
-  const m = n.online ? n.metrics : null
+  const m = liveMetrics(n)
   if (key === "speed") return m ? m.net_rx + m.net_tx : -1
   if (key === "cpu") return m?.cpu ?? -1
   if (key === "mem") return m ? percent(m.mem_used, m.mem_total) : -1
