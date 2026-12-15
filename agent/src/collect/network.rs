@@ -62,10 +62,7 @@ impl Ifaces {
     }
 }
 
-#[inline]
-pub fn is_public(addr: IpAddr) -> bool {
-    net_policy::is_public(addr)
-}
+pub use net_policy::is_public;
 
 pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
     if iface.eq_ignore_ascii_case("meta") {

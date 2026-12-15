@@ -37,13 +37,6 @@ pub(in crate::collect) fn read_small_str(path: impl AsRef<Path>, scratch: &mut [
 
 pub(in crate::collect) use hw_parsers::read_trimmed as read_trim;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::collect) struct CpuCounters {
-    ticks: CpuSample,
-    pub iowait: u64,
-    pub steal: Option<u64>,
-}
-
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MemSnapshot {
     total: u64,
@@ -189,12 +182,12 @@ pub(super) fn parse_cgroup_cpu_quota(raw: &str, host_cores: u32) -> u32 {
     capped.min(host_cores.max(1))
 }
 
-pub(super) fn read_cpu_counters() -> Option<CpuCounters> {
+pub(super) fn read_cpu_counters() -> Option<CpuSample> {
     let mut scratch = [0u8; 512];
     parse_cpu_line(read_small_str("/proc/stat", &mut scratch)?)
 }
 
-pub(super) fn parse_cpu_line(content: &str) -> Option<CpuCounters> {
+pub(super) fn parse_cpu_line(content: &str) -> Option<CpuSample> {
     let tail = content.lines().next()?.strip_prefix("cpu ")?;
     let mut slots = [0u64; 8];
     let mut len = 0usize;
@@ -209,24 +202,7 @@ pub(super) fn parse_cpu_line(content: &str) -> Option<CpuCounters> {
     let iowait = slots[4];
     let idle = slots[3].saturating_add(iowait);
     let steal = (len >= 8).then_some(slots[7]);
-    Some(CpuCounters { ticks: CpuSample { total, idle }, iowait, steal })
-}
-
-pub(super) fn compute_cpu_deltas(
-    prev: CpuCounters,
-    cur: CpuCounters,
-) -> (f32, Option<f32>, Option<f32>) {
-    let ticks = cur.ticks.total.saturating_sub(prev.ticks.total);
-    let percent = |new: u64, old| {
-        if ticks == 0 {
-            return 0.0;
-        }
-        (new.saturating_sub(old) as f32 / ticks as f32 * 100.0).clamp(0.0, 100.0)
-    };
-    let busy = cur.ticks.busy_since(prev.ticks);
-    let iowait = percent(cur.iowait, prev.iowait);
-    let steal = cur.steal.map(|n| percent(n, prev.steal.unwrap_or(n)));
-    (busy, Some(iowait), steal)
+    Some(CpuSample { total, idle, wait: Some(iowait), stolen: steal })
 }
 
 pub(super) fn collect_host_addresses() -> (String, String) {
@@ -363,47 +339,48 @@ pub(super) fn is_physical_disk(
         })
 }
 
-pub(super) fn scan_temp_sensors(sys_thermal: &Path, sys_hwmon: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (mut primary, mut fallback) = (Vec::new(), Vec::new());
-    let mut scratch = [0u8; 64];
-    for (root, prefix, label) in [(sys_thermal, "thermal_zone", "type"), (sys_hwmon, "hwmon", "name")] {
-        let thermal = label == "type";
-        let sources = hw_parsers::children(root)
-            .filter(|e| e.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()));
-        for dir in sources.map(|e| e.path()) {
-            let Some(raw) = read_small_str(dir.join(label), &mut scratch) else { continue };
-            let name = raw.trim().to_ascii_lowercase();
-            let cpu = if thermal {
-                ["cpu", "pkg", "soc"].into_iter().any(|part| name.contains(part))
-            } else {
-                ["coretemp", "k10temp", "zenpower", "zenergy", "cpu_thermal", "cpu-thermal", "soc_thermal", "soc-thermal"]
-                    .contains(&name.as_str())
-            };
-            let target = match (cpu, name.as_str()) {
-                (true, _) => &mut primary,
-                (_, "acpitz") => &mut fallback,
-                _ => continue,
-            };
-            if thermal {
-                let input = dir.join("temp");
-                if input.exists() {
-                    target.push(input);
-                }
-            } else {
-                let sensors = hw_parsers::children(&dir).filter(|entry| {
-                    let file = entry.file_name();
-                    let bytes = file.as_encoded_bytes();
-                    bytes.starts_with(b"temp") && bytes.ends_with(b"_input")
-                });
-                target.extend(sensors.map(|entry| entry.path()));
-            }
-        }
-    }
-    (primary, fallback)
+pub(super) struct TemperatureSources {
+    primary: Vec<PathBuf>,
+    fallback: Vec<PathBuf>,
 }
 
-pub(super) fn sample_temperature(primary: &[PathBuf], secondary: &[PathBuf]) -> Option<f32> {
-    peak_celsius(primary).or_else(|| peak_celsius(secondary))
+impl TemperatureSources {
+    pub(super) fn scan(thermal: &Path, hwmon: &Path) -> Self {
+        let mut sources = Self { primary: Vec::new(), fallback: Vec::new() };
+        for (base, prefix, label) in [(thermal, "thermal_zone", "type"), (hwmon, "hwmon", "name")] {
+            let dirs = hw_parsers::children(base)
+                .filter(|e| e.file_name().as_encoded_bytes().starts_with(prefix.as_bytes()));
+            for dir in dirs.map(|e| e.path()) {
+                sources.inspect(&dir, label);
+            }
+        }
+        sources
+    }
+
+    fn inspect(&mut self, dir: &Path, label: &str) {
+        let mut buf = [0u8; 64];
+        let Some(value) = read_small_str(dir.join(label), &mut buf) else { return };
+        let name = value.trim().to_ascii_lowercase();
+        let inputs = match name.as_str() {
+            "acpitz" => &mut self.fallback,
+            n if label == "type" && ["cpu", "pkg", "soc"].into_iter().any(|tag| n.contains(tag)) => &mut self.primary,
+            "coretemp" | "k10temp" | "zenpower" | "zenergy" | "cpu_thermal" | "cpu-thermal"
+                | "soc_thermal" | "soc-thermal" if label == "name" => &mut self.primary,
+            _ => return,
+        };
+        match label {
+            "type" => inputs.extend(Some(dir.join("temp")).filter(|path| path.exists())),
+            _ => inputs.extend(hw_parsers::children(dir).filter_map(|entry| {
+                let file = entry.file_name();
+                let key = file.as_encoded_bytes();
+                (key.starts_with(b"temp") && key.ends_with(b"_input")).then(|| entry.path())
+            })),
+        }
+    }
+
+    pub(super) fn peak(&self) -> Option<f32> {
+        peak_celsius(&self.primary).or_else(|| peak_celsius(&self.fallback))
+    }
 }
 
 fn peak_celsius(paths: &[PathBuf]) -> Option<f32> {

@@ -18,21 +18,23 @@ mod linux_ext;
 #[cfg(any(target_os = "linux", windows))]
 mod native_gpu;
 #[cfg(target_os = "linux")]
-pub use linux::{hidden_mounts, shadowed_mounts, unreadable_mounts, Collector};
+pub use linux::{hidden_mounts, shadowed_mounts, unreadable_mounts};
+#[cfg(target_os = "linux")]
+use linux::Driver;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod windows_ext;
 #[cfg(windows)]
-pub use windows::Collector;
+use windows::Driver;
 
 #[cfg(target_os = "macos")]
 mod macos_ext;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 mod unix;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub use unix::Collector;
+use unix::Driver;
 
 pub use network::{is_public, Ifaces};
 pub use crate::sticky::Metrics;
@@ -42,19 +44,11 @@ pub use schema::{
 };
 
 use network::{lends_address, Addresses, NetRateTracker};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 #[cfg(test)]
 use network::epoch;
 #[cfg(target_os = "linux")]
 use network::skip_iface;
-
-/// Disk mount size threshold for inclusion in per-mount `disks` payloads (64 MiB).
-const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Maximum per-mount rows included in a single telemetry snapshot.
-const MAX_DISK_MOUNTS: usize = 16;
 
 impl Default for Collector {
     fn default() -> Self {
@@ -62,12 +56,7 @@ impl Default for Collector {
     }
 }
 
-#[derive(serde::Serialize)]
-pub struct Capacities {
-    pub mem_total: u64,
-    pub swap_total: u64,
-    pub disk_total: u64,
-}
+pub use schema::{Capacities, PingResult};
 
 // Every eligible mount contributes to the totals. Keep the same stable
 // lexical prefix as sort + truncate, without retaining the entire table.
@@ -79,6 +68,12 @@ struct DiskInventory {
 }
 
 impl DiskInventory {
+    /// Disk mount size threshold for inclusion in per-mount `disks` payloads (64 MiB).
+    const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Maximum per-mount rows included in a single telemetry snapshot.
+    const MAX_DISK_MOUNTS: usize = 16;
+
     fn record(
         &mut self,
         mount: impl AsRef<str> + Into<String>,
@@ -88,12 +83,12 @@ impl DiskInventory {
     ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
-        if total <= MIN_DISK_MOUNT_BYTES {
+        if total <= DiskInventory::MIN_DISK_MOUNT_BYTES {
             return;
         }
         let index = self.visible.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
-        if index < MAX_DISK_MOUNTS {
-            if self.visible.len() == MAX_DISK_MOUNTS {
+        if index < DiskInventory::MAX_DISK_MOUNTS {
+            if self.visible.len() == DiskInventory::MAX_DISK_MOUNTS {
                 self.visible.pop();
             }
             let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
@@ -159,17 +154,22 @@ struct Storage {
     disks: (u64, u64, Vec<DiskMount>),
 }
 
-// Keep the CPU baseline, network epoch and immutable host identity together.
-// Linux and the other drivers differ only in the native CPU counter type.
-struct Host<C> {
+// The OS driver owns native resources. A sample failure must never
+// replace either the network baseline or the most recent good CPU read.
+pub struct Collector {
+    host: Host,
+    driver: Driver,
+}
+
+struct Host {
     ifaces: Ifaces,
     identity: Arc<Facts>,
     boot: String,
     network: NetRateTracker,
-    cpu: Option<C>,
+    cpu: Option<CpuSample>,
 }
 
-impl<C> Host<C> {
+impl Host {
     fn new(ifaces: Ifaces, boot: String, identity: Facts) -> Self {
         Self { ifaces, identity: Arc::new(identity), boot, network: NetRateTracker::default(), cpu: None }
     }
@@ -197,8 +197,27 @@ impl<C> Host<C> {
 }
 
 impl Collector {
+    pub fn new(ifaces: Ifaces) -> Self {
+        let (driver, boot, identity) = Driver::init();
+        Self { driver, host: Host::new(ifaces, boot, identity) }
+    }
+
+    pub fn facts(&mut self) -> Arc<Facts> {
+        let (addresses, hostname) = Driver::local_identity();
+        self.host.facts(addresses, hostname)
+    }
+
+    pub fn counted_ifaces(&self) -> Vec<String> {
+        Driver::interface_names(&self.host.ifaces)
+    }
+
+    #[cfg(windows)]
+    pub fn disk_metrics_ready(&self) -> bool {
+        self.driver.disk_metrics_ready()
+    }
+
     pub fn capacities(&mut self) -> Capacities {
-        let sample = self.capacity_sample();
+        let sample = self.driver.capacity_sample();
         Capacities {
             mem_total: sample.memory.0,
             swap_total: sample.swap.0,
@@ -211,9 +230,14 @@ impl Collector {
     pub fn collect(&mut self) -> Metrics {
         let now = Instant::now();
         let mut frame = Metrics { iface: self.host.ifaces.spec.clone(), ..Metrics::default() };
-        self.sample_into(now, &mut frame);
+        self.driver.sample_into(&mut self.host, now, &mut frame);
         frame
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn link_names(rows: Vec<(String, u64, u64)>) -> Vec<String> {
+    rows.into_iter().map(|row| row.0).collect()
 }
 
 impl Metrics {
@@ -224,27 +248,40 @@ impl Metrics {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 struct CpuSample {
     total: u64,
     idle: u64,
+    wait: Option<u64>,
+    stolen: Option<u64>,
 }
 
+type CpuLoad = (f32, Option<f32>, Option<f32>);
+
 impl CpuSample {
-    fn busy_since(self, prev: Self) -> f32 {
-        let ticks = self.total.saturating_sub(prev.total) as f32;
-        if ticks == 0.0 {
-            return 0.0;
-        }
-        let idle = self.idle.saturating_sub(prev.idle) as f32;
-        ((ticks - idle) / ticks * 100.0).clamp(0.0, 100.0)
+    fn delta(self, before: Self) -> CpuLoad {
+        let ticks = self.total.saturating_sub(before.total) as f32;
+        let percent = |amount: f32| {
+            if ticks == 0.0 { 0.0 } else { (amount / ticks * 100.0).clamp(0.0, 100.0) }
+        };
+        let extra = |current: Option<u64>, old: Option<u64>| {
+            current.map(|n| percent(n.saturating_sub(old.unwrap_or(n)) as f32))
+        };
+        let idle = self.idle.saturating_sub(before.idle) as f32;
+        (percent(ticks - idle), extra(self.wait, before.wait), extra(self.stolen, before.stolen))
+    }
+
+    fn advance(baseline: &mut Option<Self>, reading: Option<Self>) -> CpuLoad {
+        reading.map_or((0.0, None, None), |now| {
+            now.delta(baseline.replace(now).unwrap_or(now))
+        })
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "freebsd", test))]
-fn cpu_percent(previous: &mut Option<CpuSample>, sample: Option<CpuSample>) -> f32 {
-    let Some(now) = sample else { return 0.0 };
-    previous.replace(now).map_or(0.0, |prev| now.busy_since(prev))
+impl Host {
+    fn report_cpu(&mut self, frame: &mut Metrics, reading: Option<CpuSample>) {
+        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = CpuSample::advance(&mut self.cpu, reading);
+    }
 }
 
 #[cfg(test)]
@@ -257,7 +294,7 @@ mod tests {
     use super::*;
     #[test]
     fn hello_reuses_unchanged_facts_and_preserves_the_previous_snapshot() {
-        let mut host = Host::<CpuSample>::new(Ifaces::default(), String::new(), Facts::default());
+        let mut host = Host::new(Ifaces::default(), String::new(), Facts::default());
         let first = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
         let same = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
         assert!(Arc::ptr_eq(&first, &same));
@@ -273,35 +310,40 @@ mod tests {
     #[test]
     fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
         let mut previous = None;
-        let sample = |total, idle| Some(CpuSample { total, idle });
-        assert_eq!(cpu_percent(&mut previous, sample(100, 25)), 0.0);
-        assert_eq!(cpu_percent(&mut previous, None), 0.0);
-        assert_eq!(cpu_percent(&mut previous, sample(200, 50)), 75.0);
-        assert_eq!(cpu_percent(&mut previous, sample(10, 5)), 0.0);
-        assert_eq!(cpu_percent(&mut previous, sample(110, 55)), 50.0);
-        assert_eq!(cpu_percent(&mut previous, sample(210, 205)), 0.0);
+        let sample = |total, idle| Some(CpuSample { total, idle, ..CpuSample::default() });
+        for (reading, busy) in [
+            (sample(100, 25), 0.0),
+            (None, 0.0),
+            (sample(200, 50), 75.0),
+            (sample(10, 5), 0.0),
+            (sample(110, 55), 50.0),
+            (sample(210, 205), 0.0),
+        ] {
+            assert_eq!(CpuSample::advance(&mut previous, reading), (busy, None, None));
+        }
     }
 
     #[test]
     fn metrics_json_rounds_floats_and_skips_absent_keys() {
-        let mut base = Metrics {
-            cpu: 1.995,
-            cpu_steal: Some(0.456),
-            cpu_iowait: Some(2.104),
-            load: [0.15, 0.12, 7.0],
-            mem_total: 1024,
-            mem_used: 512,
-            mem_cached: Some(256),
-            ..Metrics::default()
-        };
+        let mut base = Metrics::default();
+        base.set_storage(Storage {
+            memory: (1024, 512, Some(256)),
+            ..Storage::default()
+        });
+        (base.cpu, base.cpu_iowait, base.cpu_steal) = (1.995, Some(2.104), Some(0.456));
+        base.load = [0.15, 0.12, 7.0];
 
         let serialized = serde_json::to_value(&base).unwrap().to_string();
         for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {
             assert!(serialized.contains(expected), "missing {expected} in {serialized}");
         }
-        for absent in ["temp", "disk_read", "disks", "containers", "gpus", "smart", "pve", "ssh_failed", "ssh_alert_ip", "ups", "zfs", "null"] {
-            assert!(!serialized.contains(absent), "unexpected {absent} in {serialized}");
-        }
+        let omitted = |json: &str, keys: &[&str]| {
+            for &key in keys {
+                assert!(!json.contains(key), "unexpected {key} in {json}");
+            }
+            assert!(!json.contains("null"), "{json}");
+        };
+        omitted(&serialized, &["temp", "disk_read", "disks", "containers", "gpus", "smart", "pve", "ssh_failed", "ssh_alert_ip", "ups", "zfs"]);
 
         base.containers_running = Some(1);
         base.containers_total = Some(2);
@@ -333,9 +375,7 @@ mod tests {
         for expected in [r#""containers_running":1"#, r#""cpu":1.26"#, r#""util":78.54"#, r#""temp":64.13"#] {
             assert!(rich.contains(expected), "{rich}");
         }
-        for absent in ["power_w", "power_hours", "null"] {
-            assert!(!rich.contains(absent), "{rich}");
-        }
+        omitted(&rich, &["power_w", "power_hours"]);
     }
 
     #[test]
@@ -400,27 +440,61 @@ mod tests {
     }
 
     #[test]
-    fn public_ip_classification_boundaries() {
-        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
-        let non_public = [
-            "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "100.127.255.1",
-            "127.0.0.1", "169.254.1.1", "0.0.0.1", "192.0.0.4", "192.0.2.1",
-            "192.88.99.1", "198.18.0.1", "198.19.255.1", "198.51.100.1", "203.0.113.1",
-            "224.0.0.1", "fd42::1", "fc00::1", "fe80::1", "::1", "2001:0::1",
-            "2001:2::1", "2001:10::1", "2001:20::1", "2001:30::1", "2001:db8::1",
-            "2002::1", "2d00::1", "3000::1", "3fff::1", "3fff:1000::1", "::ffff:127.0.0.1",
-        ];
-        for addr in non_public {
-            assert!(!is_public(parse(addr)), "expected private/special: {addr}");
+    fn public_ip_classification_boundaries() -> Result<(), std::net::AddrParseError> {
+        for (raw, expected) in [
+            ("10.0.0.1", false),
+            ("172.16.0.1", false),
+            ("192.168.1.1", false),
+            ("100.64.0.1", false),
+            ("100.127.255.1", false),
+            ("127.0.0.1", false),
+            ("169.254.1.1", false),
+            ("0.0.0.1", false),
+            ("192.0.0.4", false),
+            ("192.0.2.1", false),
+            ("192.88.99.1", false),
+            ("198.18.0.1", false),
+            ("198.19.255.1", false),
+            ("198.51.100.1", false),
+            ("203.0.113.1", false),
+            ("224.0.0.1", false),
+            ("fd42::1", false),
+            ("fc00::1", false),
+            ("fe80::1", false),
+            ("::1", false),
+            ("2001:0::1", false),
+            ("2001:2::1", false),
+            ("2001:10::1", false),
+            ("2001:20::1", false),
+            ("2001:30::1", false),
+            ("2001:db8::1", false),
+            ("2002::1", false),
+            ("2d00::1", false),
+            ("3000::1", false),
+            ("3fff::1", false),
+            ("3fff:1000::1", false),
+            ("::ffff:127.0.0.1", false),
+            ("1.1.1.1", true),
+            ("100.128.0.1", true),
+            ("198.20.0.1", true),
+            ("192.0.1.1", true),
+            ("192.0.192.1", true),
+            ("223.5.5.5", true),
+            ("192.0.0.9", true),
+            ("192.0.0.10", true),
+            ("192.175.48.1", true),
+            ("2401:b60:1c::5", true),
+            ("2001:1::1", true),
+            ("2001:3::1", true),
+        ] {
+            let addr = raw.parse::<IpAddr>()?;
+            assert_eq!(is_public(addr), expected, "{addr}");
+            if let IpAddr::V4(v4) = addr {
+                let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+                assert_eq!(is_public(mapped), expected, "{mapped}");
+            }
         }
-        let global = [
-            "1.1.1.1", "100.128.0.1", "198.20.0.1", "192.0.1.1", "192.0.192.1",
-            "223.5.5.5", "192.0.0.9", "192.0.0.10", "192.175.48.1",
-            "2401:b60:1c::5", "2001:1::1", "2001:3::1",
-        ];
-        for addr in global {
-            assert!(is_public(parse(addr)), "expected public: {addr}");
-        }
+        Ok(())
     }
 
     #[test]
@@ -511,10 +585,10 @@ mod tests {
     #[test]
     fn mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes() {
         let mut inventory = DiskInventory::default();
-        let size = MIN_DISK_MOUNT_BYTES + 1;
+        let size = DiskInventory::MIN_DISK_MOUNT_BYTES + 1;
         for id in (0..32).rev() {
             inventory.record(format!("/{id:02}"), size, 3, || "test".into());
-            assert!(inventory.visible.len() <= MAX_DISK_MOUNTS);
+            assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
         }
         inventory.record("/", size - 1, 1, || unreachable!());
         let (total, used, volumes) = inventory.finish();

@@ -5,10 +5,7 @@ mod arm_cpus;
 mod mounts;
 mod sysfs;
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::{collections::HashMap, fs, path::Path, time::Instant};
 
 use super::linux_ext::{collect_in_background, ExtSnapshot};
 use super::refresh::Background;
@@ -19,13 +16,13 @@ pub(super) use sysfs::{read_into, read_small_str, read_trim};
 
 use mounts::scan_disks;
 use sysfs::{
-    apply_cgroup_memory, collect_host_addresses, compute_cpu_deltas,
+    apply_cgroup_memory, collect_host_addresses,
     count_running_procs, detect_container, is_counted_elsewhere,
     is_counted_elsewhere_cached, is_physical_disk, is_stacked_iface, iter_diskstats, iter_net_dev,
     locate_cgroup_dir, parse_cgroup_cpu_quota, parse_meminfo, parse_oom_kills,
     parse_zfs_arc_shrinkable, read_cpu_counters, read_cpu_model_and_cores, read_loadavg,
     read_os_pretty_name, read_socket_totals, read_uptime_secs, resolve_virtualization,
-    sample_temperature, scan_temp_sensors, CpuCounters, READ_BUF_CAP, SYS_BLOCK,
+    TemperatureSources, READ_BUF_CAP, SYS_BLOCK,
     SYS_BTRFS, SYS_HWMON, SYS_NET, SYS_THERMAL,
 };
 
@@ -48,11 +45,9 @@ impl Ifaces {
     }
 }
 
-pub struct Collector {
-    pub(super) host: Host<CpuCounters>,
+pub(super) struct Driver {
     in_container: bool,
-    temp_primary: Vec<PathBuf>,
-    temp_secondary: Vec<PathBuf>,
+    sensors: TemperatureSources,
     scratch: String,
     iface_skip_cache: HashMap<String, (u32, bool)>,
     disk_io: CounterWindow,
@@ -60,8 +55,8 @@ pub struct Collector {
     ext: Background<ExtSnapshot>,
 }
 
-impl Collector {
-    pub fn new(ifaces: Ifaces) -> Self {
+impl Driver {
+    pub(super) fn init() -> (Self, String, Facts) {
         let mut scratch = String::with_capacity(READ_BUF_CAP);
         let boot_uuid = read_trim("/proc/sys/kernel/random/boot_id").unwrap_or_default();
         let os_label = read_os_pretty_name();
@@ -79,29 +74,27 @@ impl Collector {
                 cpu_cores = parse_cgroup_cpu_quota(limit, cpu_cores);
             }
         }
-        let (temp_primary, temp_secondary) =
-            scan_temp_sensors(Path::new(SYS_THERMAL), Path::new(SYS_HWMON));
+        let sensors = TemperatureSources::scan(Path::new(SYS_THERMAL), Path::new(SYS_HWMON));
         scratch.clear();
 
         let identity = Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores);
-        Self {
-            host: Host::new(ifaces, boot_uuid, identity),
+        let driver = Self {
             in_container,
-            temp_primary,
-            temp_secondary,
+            sensors,
             scratch,
             iface_skip_cache: HashMap::new(),
             disk_io: CounterWindow::default(),
             phys_disk_cache: HashMap::new(),
             ext: collect_in_background(raw_cores),
-        }
+        };
+        (driver, boot_uuid, identity)
     }
 
-    pub fn counted_ifaces(&self) -> Vec<String> {
+    pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
         let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let sys_net = Path::new(SYS_NET);
         iter_net_dev(&content)
-            .filter(|(iface, ..)| self.host.ifaces.includes_linux(sys_net, iface, None))
+            .filter(|(iface, ..)| ifaces.includes_linux(sys_net, iface, None))
             .map(|(iface, ..)| iface.to_string())
             .collect()
     }
@@ -135,19 +128,19 @@ impl Collector {
         }
     }
 
-    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
-        self.host.facts(
+    pub(super) fn local_identity() -> ((String, String), String) {
+        (
             collect_host_addresses(),
             read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string()),
         )
     }
 
-    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
+    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
         frame.set_storage(self.capacity_sample());
         (frame.disk_read, frame.disk_write) = self.sample_disk_io(now);
-        self.sample_network(frame, now);
+        self.sample_network(host, frame, now);
         (frame.tcp, frame.udp) = read_socket_totals();
-        (frame.cpu, frame.cpu_iowait, frame.cpu_steal) = self.sample_cpu();
+        host.report_cpu(frame, read_cpu_counters());
 
         let devices = self.ext.read();
         frame.containers_running = devices.containers_running;
@@ -159,49 +152,33 @@ impl Collector {
         frame.uptime = read_uptime_secs();
         frame.load = read_loadavg();
         frame.procs = count_running_procs();
-        frame.temp = sample_temperature(&self.temp_primary, &self.temp_secondary);
+        frame.temp = self.sensors.peak();
     }
 
-    fn sample_network(&mut self, frame: &mut Metrics, now: Instant) {
+    fn sample_network(&mut self, host: &mut Host, frame: &mut Metrics, now: Instant) {
         let sys_net = Path::new(SYS_NET);
         let rows = read_into("/proc/net/dev", &mut self.scratch).map(|table| {
             iter_net_dev(table)
-                .filter(|(name, ..)| self.host.ifaces.includes_linux(sys_net, name, Some(&mut self.iface_skip_cache)))
+                .filter(|(name, ..)| host.ifaces.includes_linux(sys_net, name, Some(&mut self.iface_skip_cache)))
                 .collect::<Vec<_>>()
         });
-        self.host.report_links(frame, rows.as_deref(), now);
-    }
-
-    fn sample_cpu(&mut self) -> (f32, Option<f32>, Option<f32>) {
-        let Some(cur) = read_cpu_counters() else {
-            return (0.0, None, None);
-        };
-        match self.host.cpu.replace(cur) {
-            Some(prev) => compute_cpu_deltas(prev, cur),
-            None => (0.0, Some(0.0), cur.steal.map(|_| 0.0)),
-        }
+        host.report_links(frame, rows.as_deref(), now);
     }
 
     fn sample_disk_io(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
-        let Some(table) = read_into("/proc/diskstats", &mut self.scratch) else {
-            return (None, None);
-        };
+        let table = read_into("/proc/diskstats", &mut self.scratch);
+        let Some(rows) = table.map(iter_diskstats) else { return (None, None) };
         let mut delta = [0, 0];
-        for (dev, read, write) in iter_diskstats(table) {
-            if !is_physical_disk(Path::new(SYS_BLOCK), dev, &mut self.phys_disk_cache) {
-                continue;
-            }
+        let cache = &mut self.phys_disk_cache;
+        for (dev, read, write) in rows.filter(|(dev, ..)| is_physical_disk(Path::new(SYS_BLOCK), dev, cache)) {
             let sectors = [read, write];
             if let Some(prior) = self.disk_io.record(dev, sectors) {
                 accumulate(&mut delta, sectors, prior);
             }
         }
         let [read, write] = self.disk_io.rates(now, delta, 512);
-        if self.disk_io.devices.is_empty() {
-            (None, None)
-        } else {
-            (Some(read), Some(write))
-        }
+        let active = !self.disk_io.devices.is_empty();
+        (active.then_some(read), active.then_some(write))
     }
 }
 
@@ -211,7 +188,7 @@ mod tests {
     use std::io::Read;
     use std::net::{IpAddr, Ipv6Addr};
 
-    use super::super::{round2, Addresses, DiskMount};
+    use super::super::{round2, Addresses, Collector, DiskMount};
     use super::arm_cpus::decode_arm_cpu;
     use super::mounts::{list_real_mountpoints, scan_disks_with, sum_mount_usage, VolumeStat};
     use super::sysfs::{
@@ -221,18 +198,18 @@ mod tests {
 
     use crate::scratch::TempDir;
 
-    fn mem_pair(snap: &MemSnapshot) -> (u64, u64) {
-        let (tot, used, _) = snap.usage(0);
-        (tot, used)
+    fn meminfo(rows: &[(&str, u64)]) -> MemSnapshot {
+        let text: String = rows.iter().map(|(field, kb)| format!("{field}: {kb} kB\n")).collect();
+        parse_meminfo(&text)
     }
 
     #[test]
     fn meminfo_and_swap_match_free_semantics() {
-        let snap = parse_meminfo(
-            "MemTotal: 4008884 kB\nMemFree: 602756 kB\nMemAvailable: 2947484 kB\n\
-             Buffers: 129100 kB\nCached: 2351560 kB\nSReclaimable: 154008 kB\n\
-             Shmem: 2176 kB\nSwapTotal: 1048572 kB\nSwapFree: 987264 kB\n",
-        );
+        let snap = meminfo(&[
+            ("MemTotal", 4_008_884), ("MemFree", 602_756), ("MemAvailable", 2_947_484),
+            ("Buffers", 129_100), ("Cached", 2_351_560), ("SReclaimable", 154_008),
+            ("Shmem", 2_176), ("SwapTotal", 1_048_572), ("SwapFree", 987_264),
+        ]);
         let (tot, used, cached) = snap.usage(0);
         assert_eq!(tot, 4_008_884 * 1024);
         assert_eq!(used, (4_008_884 - 2_947_484) * 1024);
@@ -240,15 +217,15 @@ mod tests {
         assert!(used + cached <= tot);
         assert_eq!(snap.swap, (1_048_572 * 1024, (1_048_572 - 987_264) * 1024));
 
-        let no_avail = parse_meminfo("MemTotal: 1000 kB\nMemFree: 200 kB\nBuffers: 100 kB\nCached: 300 kB\n");
-        assert_eq!(mem_pair(&no_avail), (1000 * 1024, 400 * 1024));
-        assert_eq!(mem_pair(&MemSnapshot::default()), (0, 0));
-
-        let zero_avail = parse_meminfo("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 0 kB\nCached: 200 kB\n");
-        assert_eq!(mem_pair(&zero_avail), (1000 * 1024, 1000 * 1024));
-
-        let bogus_avail = parse_meminfo("MemTotal: 1000000 kB\nMemFree: 300000 kB\nMemAvailable: 1200000 kB\n");
-        assert_eq!(mem_pair(&bogus_avail), (1_000_000 * 1024, 700_000 * 1024));
+        for (sample, expected) in [
+            (meminfo(&[("MemTotal", 1000), ("MemFree", 200), ("Buffers", 100), ("Cached", 300)]), (1000, 400)),
+            (MemSnapshot::default(), (0, 0)),
+            (meminfo(&[("MemTotal", 1000), ("MemFree", 10), ("MemAvailable", 0), ("Cached", 200)]), (1000, 1000)),
+            (meminfo(&[("MemTotal", 1_000_000), ("MemFree", 300_000), ("MemAvailable", 1_200_000)]), (1_000_000, 700_000)),
+        ] {
+            let (total, used, _) = sample.usage(0);
+            assert_eq!((total, used), (expected.0 * 1024, expected.1 * 1024));
+        }
     }
 
     #[test]
@@ -257,33 +234,29 @@ mod tests {
         let arc = parse_zfs_arc_shrinkable(arc_raw);
         assert_eq!(arc, 15 * 1024 * 1024 * 1024);
 
-        let gib_kib = 1024 * 1024u64;
-        let snap = parse_meminfo(&format!(
-            "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nBuffers: 0 kB\nCached: {} kB\nSReclaimable: 0 kB\nShmem: 0 kB\n",
-            32 * gib_kib,
-            8 * gib_kib,
-            9 * gib_kib + 512 * 1024,
-            2 * gib_kib
-        ));
-        let (tot, used, cached) = snap.usage(arc);
-        assert_eq!(tot, 32 * 1024 * 1024 * 1024);
-        assert_eq!(used, (7 * 1024 + 512) * 1024 * 1024);
-        assert_eq!(cached, 17 * 1024 * 1024 * 1024);
+        let mib = 1u64 << 20;
+        let gib = mib * 1024;
+        let snap = meminfo(&[
+            ("MemTotal", 32 * gib / 1024), ("MemFree", 8 * gib / 1024),
+            ("MemAvailable", (9 * gib + 512 * mib) / 1024), ("Buffers", 0),
+            ("Cached", 2 * gib / 1024), ("SReclaimable", 0), ("Shmem", 0),
+        ]);
+        assert_eq!(snap.usage(arc), (32 * gib, 7 * gib + 512 * mib, 17 * gib));
 
         let host = (64u64 << 30, 16u64 << 30, 8u64 << 30);
         assert_eq!(apply_cgroup_memory(host, "max\n", "1048576\n", ""), host);
         assert_eq!(apply_cgroup_memory(host, "9223372036854771712\n", "1048576\n", ""), host);
-        let mib = 1u64 << 20;
-        let stat = format!("anon {}\nfile {}\nslab_reclaimable {}\nshmem {}\n", 460 * mib, 200 * mib, 50 * mib, 10 * mib);
-        assert_eq!(
-            apply_cgroup_memory(host, &format!("{}\n", 2048 * mib), &format!("{}\n", 700 * mib), &stat),
-            (2048 * mib, 460 * mib, 240 * mib)
-        );
-        assert_eq!(parse_cgroup_cpu_quota("max 100000\n", 16), 16);
-        assert_eq!(parse_cgroup_cpu_quota("200000 100000\n", 16), 2);
-        assert_eq!(parse_cgroup_cpu_quota("50000 100000\n", 16), 1);
-        assert_eq!(parse_cgroup_cpu_quota("250000 100000\n", 16), 3);
-        assert_eq!(parse_cgroup_cpu_quota("6400000 100000\n", 8), 8);
+        let mut stat = String::new();
+        for (key, units) in [("anon", 460u64), ("file", 200), ("slab_reclaimable", 50), ("shmem", 10)] {
+            stat.push_str(&format!("{key} {}\n", units * mib));
+        }
+        let field = |n: u64| format!("{}\n", n * mib);
+        let limited = apply_cgroup_memory(host, &field(2048), &field(700), &stat);
+        assert_eq!(limited, (2048 * mib, 460 * mib, 240 * mib));
+        for (quota, cores, expected) in [("max", 16, 16), ("200000", 16, 2), ("50000", 16, 1), ("250000", 16, 3), ("6400000", 8, 8)] {
+            let max = format!("{quota} 100000\n");
+            assert_eq!(parse_cgroup_cpu_quota(&max, cores), expected, "{quota}");
+        }
     }
 
     #[test]
@@ -291,53 +264,67 @@ mod tests {
         let a = parse_cpu_line("cpu  100 0 50 800 30 0 0 20 0 0\n").unwrap();
         let b = parse_cpu_line("cpu  160 0 60 890 50 0 0 40 0 0\n").unwrap();
         assert!(parse_cpu_line("bad").is_none());
-        let (busy, iow, stl) = compute_cpu_deltas(a, b);
+        let (busy, iow, stl) = b.delta(a);
         assert_eq!((round2(busy), iow.map(round2), stl.map(round2)), (45.0, Some(10.0), Some(10.0)));
-        assert_eq!(compute_cpu_deltas(b, a).0, 0.0);
-        assert_eq!(Collector::default().sample_cpu().0, 0.0);
+        assert_eq!(a.delta(b).0, 0.0);
+        let mut collector = Collector::default();
+        let mut frame = Metrics::default();
+        collector.host.report_cpu(&mut frame, read_cpu_counters());
+        assert_eq!(frame.cpu, 0.0);
+        let mut baseline = None;
+        assert_eq!(super::super::CpuSample::advance(&mut baseline, Some(a)), (0.0, Some(0.0), Some(0.0)));
+        assert_eq!(super::super::CpuSample::advance(&mut baseline, None), (0.0, None, None));
+        assert_eq!(super::super::CpuSample::advance(&mut baseline, Some(b)), (busy, iow, stl));
     }
 
     #[test]
-    fn physical_disks_and_temp_sensors_filter_correctly() {
+    fn physical_disks_and_temp_sensors_filter_correctly() -> std::io::Result<()> {
         let dir = TempDir::new("blk-temp");
         let blk = dir.0.join("block");
-        for whole in ["sda", "nvme0n1"] {
-            fs::create_dir_all(blk.join(whole).join("device")).unwrap();
+        // Each row models both sysfs topology and the associated diskstats entry.
+        let mut sample = String::new();
+        for (major, minor, name, physical, partition, reads, writes) in [
+            (7, 0, "loop0", false, false, 8000, 0),
+            (253, 0, "dm-0", false, false, 8000, 8000),
+            (8, 0, "sda", true, false, 200, 400),
+            (8, 1, "sda1", true, true, 200, 400),
+            (259, 0, "nvme0n1", true, false, 300, 600),
+            (259, 1, "nvme0n1p1", true, true, 300, 600),
+        ] {
+            let path = blk.join(name);
+            if physical {
+                fs::create_dir_all(path.join("device"))?;
+            }
+            if partition {
+                fs::write(path.join("partition"), "1\n")?;
+            }
+            sample.push_str(&format!("{major} {minor} {name} 100 0 {reads} 10 50 0 {writes} 20 0 0 0\n"));
         }
-        for part in ["sda1", "nvme0n1p1"] {
-            fs::create_dir_all(blk.join(part).join("device")).unwrap();
-            fs::write(blk.join(part).join("partition"), "1\n").unwrap();
-        }
-        let sample = "\
-   7 0 loop0 10 0 8000 1 0 0 0 0 0 0 0\n\
- 253 0 dm-0 10 0 8000 1 10 0 8000 1 0 0 0\n\
-   8 0 sda 100 0 200 10 50 0 400 20 0 0 0\n\
-   8 1 sda1 100 0 200 10 50 0 400 20 0 0 0\n\
- 259 0 nvme0n1 100 0 300 10 50 0 600 20 0 0 0\n";
-        let mut cache = HashMap::new();
-        let got: Vec<_> = iter_diskstats(sample)
-            .filter(|(n, ..)| is_physical_disk(&blk, n, &mut cache))
+        let mut devices = HashMap::new();
+        let got: Vec<_> = iter_diskstats(&sample)
+            .filter(|(n, ..)| is_physical_disk(&blk, n, &mut devices))
             .collect();
         assert_eq!(got, vec![("sda", 200, 400), ("nvme0n1", 300, 600)]);
 
         let thermal = dir.0.join("thermal");
         let hwmon = dir.0.join("hwmon");
-        fs::create_dir_all(thermal.join("thermal_zone0")).unwrap();
-        fs::write(thermal.join("thermal_zone0/type"), "acpitz\n").unwrap();
-        fs::write(thermal.join("thermal_zone0/temp"), "35000\n").unwrap();
-        fs::create_dir_all(thermal.join("thermal_zone1")).unwrap();
-        fs::write(thermal.join("thermal_zone1/type"), "x86_pkg_temp\n").unwrap();
-        fs::write(thermal.join("thermal_zone1/temp"), "250000\n").unwrap();
-        let (p1, p2) = scan_temp_sensors(&thermal, &hwmon);
-        assert_eq!(sample_temperature(&p1, &p2).map(round2), Some(35.0));
+        let sample = || TemperatureSources::scan(&thermal, &hwmon).peak().map(round2);
+        for (index, kind, value) in [(0, "acpitz", "35000"), (1, "x86_pkg_temp", "250000")] {
+            let zone = thermal.join(format!("thermal_zone{index}"));
+            fs::create_dir_all(&zone)?;
+            fs::write(zone.join("type"), format!("{kind}\n"))?;
+            fs::write(zone.join("temp"), format!("{value}\n"))?;
+        }
+        assert_eq!(sample(), Some(35.0));
 
-        fs::create_dir_all(hwmon.join("hwmon0")).unwrap();
-        fs::write(hwmon.join("hwmon0/name"), "k10temp\n").unwrap();
-        fs::write(hwmon.join("hwmon0/temp1_input"), "58250\n").unwrap();
-        fs::write(hwmon.join("hwmon0/temp2_input"), "64750\n").unwrap();
-        fs::write(hwmon.join("hwmon0/temp3_input"), "-50000\n").unwrap();
-        let (p1, p2) = scan_temp_sensors(&thermal, &hwmon);
-        assert_eq!(sample_temperature(&p1, &p2).map(round2), Some(64.75));
+        let chip = hwmon.join("hwmon0");
+        fs::create_dir_all(&chip)?;
+        fs::write(chip.join("name"), "k10temp\n")?;
+        for (i, milli) in [58250, 64750, -50000].into_iter().enumerate() {
+            fs::write(chip.join(format!("temp{}_input", i + 1)), format!("{milli}\n"))?;
+        }
+        assert_eq!(sample(), Some(64.75));
+        Ok(())
     }
 
     #[test]

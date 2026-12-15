@@ -48,19 +48,7 @@ impl PingTask {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct PingResult {
-    pub task_id: i64,
-    pub latency_ms: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub jitter_ms: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_code: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cert_days: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chain_ok: Option<bool>,
-}
+pub use crate::collect::PingResult;
 
 impl PingResult {
     fn failed(task_id: i64) -> Self {

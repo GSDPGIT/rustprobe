@@ -189,7 +189,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
                 "0x8086" => "Intel GPU",
                 _ => return None,
             };
-            let counter = |key: &str| read_u64(&dev.join(key));
+            let counter = |key: &str| number::<u64>(&dev.join(key));
             let busy = counter("gpu_busy_percent").or_else(|| {
                 let act = counter("gt/gt0/rps_act_freq_mhz")?;
                 let max = counter("gt/gt0/rps_max_freq_mhz")?;
@@ -238,7 +238,7 @@ fn watts(w: f64) -> Option<f64> {
 }
 
 fn temperature(dir: &Path) -> Option<f64> {
-    celsius(read_i64(&dir.join("temp1_input"))? as f64 / 1000.0)
+    celsius(number::<i64>(&dir.join("temp1_input"))? as f64 / 1000.0)
 }
 
 fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
@@ -248,7 +248,7 @@ fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
         temp = temp.or_else(|| temperature(&dir));
         power = power.or_else(|| {
             let raw =
-                read_u64(&dir.join("power1_average")).or_else(|| read_u64(&dir.join("power1_input")))?;
+                number::<u64>(&dir.join("power1_average")).or_else(|| number::<u64>(&dir.join("power1_input")))?;
             watts(raw as f64 / 1_000_000.0)
         });
         if temp.is_some() && power.is_some() {
@@ -340,27 +340,28 @@ struct SmartctlDoc {
     ata_smart_attributes: Option<AtaAttributes>,
 }
 
-#[derive(Deserialize)]
-struct SmartStatusNode {
-    passed: Option<bool>,
+macro_rules! smart_readings {
+    ($($node:ident { $($key:ident: $kind:ty,)+ })+) => {
+        $(
+            #[derive(Default, Deserialize)]
+            struct $node {
+                $($key: Option<$kind>,)+
+            }
+        )+
+    };
 }
 
-#[derive(Deserialize)]
-struct SmartTempNode {
-    current: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct SmartPowerTimeNode {
-    hours: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-struct NvmeHealthLog {
-    critical_warning: Option<u64>,
-    temperature: Option<f64>,
-    percentage_used: Option<u64>,
-    power_on_hours: Option<u64>,
+smart_readings! {
+    SmartStatusNode { passed: bool, }
+    SmartTempNode { current: f64, }
+    SmartPowerTimeNode { hours: u64, }
+    AtaRawVal { value: u64, }
+    NvmeHealthLog {
+        critical_warning: u64,
+        temperature: f64,
+        percentage_used: u64,
+        power_on_hours: u64,
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,11 +375,6 @@ struct AtaAttrRow {
     id: u32,
     value: Option<u64>,
     raw: Option<AtaRawVal>,
-}
-
-#[derive(Deserialize)]
-struct AtaRawVal {
-    value: Option<u64>,
 }
 
 /// Parses `smartctl -j -A -H -n standby /dev/<device>` JSON into `SmartInfo`.
@@ -437,12 +433,8 @@ pub(super) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
 
-fn read_u64(path: &Path) -> Option<u64> {
-    read_trimmed(path)?.parse::<u64>().ok()
-}
-
-fn read_i64(path: &Path) -> Option<i64> {
-    read_trimmed(path)?.parse::<i64>().ok()
+fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use super::macos_ext::collect_in_background;
 use super::{
-    cpu_percent, lends_address, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    lends_address, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -57,8 +57,7 @@ const BSD_SKIP_FSTYPES: &[&str] = &[
     "fusefs",
 ];
 
-pub struct Collector {
-    pub(super) host: Host<CpuSample>,
+pub(super) struct Driver {
     boot_sec: u64,
     page_size: u64,
     /// Cached Mach host port so `mach_host_self()` is acquired once instead of leaking send rights.
@@ -72,8 +71,8 @@ pub struct Collector {
     ext: super::refresh::DeviceFeed,
 }
 
-impl Collector {
-    pub fn new(ifaces: Ifaces) -> Self {
+impl Driver {
+    pub(super) fn init() -> (Self, String, Facts) {
         let boot_sec = read_boottime_sec();
         let raw_boot_id = format!("bsd-{boot_sec}");
         let (os, kernel) = unix_os_and_kernel();
@@ -85,8 +84,7 @@ impl Collector {
         let mach_host = unsafe { libc::mach_host_self() };
 
         let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
-        Self {
-            host: Host::new(ifaces, raw_boot_id, identity),
+        let driver = Self {
             boot_sec,
             page_size,
             #[cfg(target_os = "macos")]
@@ -95,11 +93,12 @@ impl Collector {
             wrap_counters: HashMap::new(),
             #[cfg(target_os = "macos")]
             ext: collect_in_background(),
-        }
+        };
+        (driver, raw_boot_id, identity)
     }
 
-    pub fn counted_ifaces(&self) -> Vec<String> {
-        raw_link_counters(&self.host.ifaces).into_iter().map(|(name, _, _)| name).collect()
+    pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
+        super::link_names(raw_link_counters(ifaces))
     }
 
     pub(super) fn capacity_sample(&self) -> Storage {
@@ -110,20 +109,20 @@ impl Collector {
         Storage { memory, swap: read_swap(), disks: scan_bsd_mounts() }
     }
 
-    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
-        self.host.facts(bsd_addresses(), bsd_hostname())
+    pub(super) fn local_identity() -> ((String, String), String) {
+        (bsd_addresses(), bsd_hostname())
     }
 
-    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
+    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
         #[cfg(target_os = "macos")]
         let ticks = read_cpu_ticks(self.mach_host);
         #[cfg(target_os = "freebsd")]
         let ticks = read_cpu_ticks();
-        frame.cpu = cpu_percent(&mut self.host.cpu, ticks);
+        host.report_cpu(frame, ticks);
         frame.load = read_loadavg();
         frame.set_storage(self.capacity_sample());
-        let rows = self.monotonic_link_counters();
-        self.host.report_links(frame, Some(&rows), now);
+        let rows = self.monotonic_link_counters(&host.ifaces);
+        host.report_links(frame, Some(&rows), now);
         (frame.tcp, frame.udp) = bsd_socket_counts();
         frame.procs = bsd_proc_count();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -136,8 +135,8 @@ impl Collector {
     }
 
     #[cfg(target_os = "macos")]
-    fn monotonic_link_counters(&mut self) -> Vec<(String, u64, u64)> {
-        let mut rows = raw_link_counters(&self.host.ifaces);
+    fn monotonic_link_counters(&mut self, ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
+        let mut rows = raw_link_counters(ifaces);
         for (name, rx, tx) in &mut rows {
             let (rx32, tx32) = (*rx as u32, *tx as u32);
             if let Some(prev) = self.wrap_counters.get_mut(name) {
@@ -154,8 +153,8 @@ impl Collector {
     }
 
     #[cfg(target_os = "freebsd")]
-    fn monotonic_link_counters(&mut self) -> Vec<(String, u64, u64)> {
-        raw_link_counters(&self.host.ifaces)
+    fn monotonic_link_counters(&mut self, ifaces: &Ifaces) -> Vec<(String, u64, u64)> {
+        raw_link_counters(ifaces)
     }
 }
 
@@ -235,7 +234,7 @@ fn read_loadavg() -> [f32; 3] {
 }
 
 #[cfg(target_os = "macos")]
-impl Drop for Collector {
+impl Drop for Driver {
     #[allow(deprecated)]
     fn drop(&mut self) {
         extern "C" {
@@ -308,7 +307,7 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
                     .saturating_add(nice);
                 idle = idle.saturating_add(cpu_idle);
             }
-            Some(CpuSample { total, idle })
+            Some(CpuSample { total, idle, ..CpuSample::default() })
         } else {
             None
         };
@@ -340,7 +339,7 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
     let idle = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_IDLE as usize]);
     let nice = u64::from(cpu_load.cpu_ticks[libc::CPU_STATE_NICE as usize]);
     let total = user.saturating_add(sys).saturating_add(idle).saturating_add(nice);
-    Some(CpuSample { total, idle })
+    Some(CpuSample { total, idle, ..CpuSample::default() })
 }
 
 #[cfg(target_os = "freebsd")]
@@ -362,7 +361,7 @@ fn read_cpu_ticks() -> Option<CpuSample> {
     let vals: [u64; 5] = times.map(|v| u64::try_from(v).unwrap_or(0));
     let total = vals.iter().copied().fold(0u64, u64::saturating_add);
     let idle = vals[4];
-    Some(CpuSample { total, idle })
+    Some(CpuSample { total, idle, ..CpuSample::default() })
 }
 
 #[cfg(target_os = "macos")]

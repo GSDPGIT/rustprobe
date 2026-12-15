@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 use super::refresh::{Background, DeviceFeed};
 use super::windows_ext::collect_in_background;
 use super::{
-    cpu_percent, Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
+    Addresses, CpuSample, DiskInventory, DiskMount, Facts, Host,
     Ifaces, Metrics, Storage,
 };
 
@@ -46,14 +46,13 @@ const FILTER_INTERFACE_BIT: u8 = 0x02;
 
 type Drives = (u64, u64, Vec<DiskMount>);
 
-pub struct Collector {
-    pub(super) host: Host<CpuSample>,
+pub(super) struct Driver {
     devices: DeviceFeed,
     drives: Background<Option<Drives>>,
 }
 
-impl Collector {
-    pub fn new(ifaces: Ifaces) -> Self {
+impl Driver {
+    pub(super) fn init() -> (Self, String, Facts) {
         let (os, kernel) = windows_version_info();
         let cpu_name = registry_cpu_name().unwrap_or_else(|| "unknown".into());
         let cpu_cores = native_cpu_cores();
@@ -61,17 +60,17 @@ impl Collector {
         let raw_boot_id = compute_boot_id();
 
         let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
-        Self {
-            host: Host::new(ifaces, raw_boot_id, identity),
+        let driver = Self {
             devices: collect_in_background(),
             drives: Background::start("windows-disks", Duration::from_secs(30), |_| {
                 Some(scan_fixed_drives())
             }),
-        }
+        };
+        (driver, raw_boot_id, identity)
     }
 
-    pub fn counted_ifaces(&self) -> Vec<String> {
-        query_net_interfaces(&self.host.ifaces).unwrap_or_default().into_iter().map(|(name, _, _)| name).collect()
+    pub(super) fn interface_names(ifaces: &Ifaces) -> Vec<String> {
+        super::link_names(query_net_interfaces(ifaces).unwrap_or_default())
     }
 
     // A hello only needs an aggregate; avoid cloning cached mount rows.
@@ -85,20 +84,20 @@ impl Collector {
         self.drives.inspect(Option::is_some)
     }
 
-    pub fn facts(&mut self) -> std::sync::Arc<Facts> {
-        self.host.facts(windows_addresses(), windows_hostname())
+    pub(super) fn local_identity() -> ((String, String), String) {
+        (windows_addresses(), windows_hostname())
     }
 
-    pub(super) fn sample_into(&mut self, now: Instant, frame: &mut Metrics) {
-        frame.cpu = cpu_percent(&mut self.host.cpu, read_system_times());
+    pub(super) fn sample_into(&mut self, host: &mut Host, now: Instant, frame: &mut Metrics) {
+        host.report_cpu(frame, read_system_times());
         let (mut storage, processes) = memory_and_procs();
         frame.procs = processes;
         (frame.gpus, frame.smart, frame.temp) = self.devices.read();
         storage.disks = self.drives.read().unwrap_or_default();
         frame.set_storage(storage);
 
-        let rows = query_net_interfaces(&self.host.ifaces);
-        self.host.report_links(frame, rows.as_deref(), now);
+        let rows = query_net_interfaces(&host.ifaces);
+        host.report_links(frame, rows.as_deref(), now);
         (frame.tcp, frame.udp) = socket_counts();
         frame.uptime = (unsafe { GetTickCount64() } / 1000).max(1);
     }
@@ -119,7 +118,7 @@ fn read_system_times() -> Option<CpuSample> {
     // On Windows, `lpKernelTime` includes `lpIdleTime`.
     let idle_ticks = filetime_u64(idle);
     let total_ticks = filetime_u64(kernel).saturating_add(filetime_u64(user));
-    Some(CpuSample { total: total_ticks, idle: idle_ticks })
+    Some(CpuSample { total: total_ticks, idle: idle_ticks, ..CpuSample::default() })
 }
 
 fn memory_and_procs() -> (Storage, u32) {

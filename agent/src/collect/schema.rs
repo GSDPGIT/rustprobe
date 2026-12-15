@@ -31,18 +31,114 @@ fn ser_opt_f64_2dp<S: Serializer>(val: &Option<f64>, ser: S) -> Result<S::Ok, S:
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
-pub struct Facts {
-    pub hostname: String,
-    pub os: String,
-    pub kernel: String,
-    pub arch: &'static str,
-    pub virt: String,
-    pub cpu_name: String,
-    pub cpu_cores: u32,
-    pub agent_version: &'static str,
-    pub ipv4: String,
-    pub ipv6: String,
+// A missing reading is absent on the wire, never a JSON null. Keep
+// field order explicit for both hello and subsequent telemetry frames.
+macro_rules! payloads {
+    ($($name:ident $(+ $trait:ident)* {
+        $($key:ident: $ty:ty $(=> $ser:literal)?,)*
+        $(@optional { $($opt:ident: $inner:ty $(=> $format:literal)?,)+ } $($tail:ident: $last:ty,)*)?
+    })+) => {
+        $(
+            #[derive(Debug, Clone, PartialEq, Serialize $(, $trait)*)]
+            pub struct $name {
+                $(
+                    $(#[serde(serialize_with = $ser)])?
+                    pub $key: $ty,
+                )*
+                $($(
+                    #[serde(skip_serializing_if = "Option::is_none" $(, serialize_with = $format)?)]
+                    pub $opt: Option<$inner>,
+                )+
+                $(pub $tail: $last,)*
+                )?
+            }
+        )+
+    };
+}
+
+payloads! {
+    Facts + Default + Eq {
+        hostname: String,
+        os: String,
+        kernel: String,
+        arch: &'static str,
+        virt: String,
+        cpu_name: String,
+        cpu_cores: u32,
+        agent_version: &'static str,
+        ipv4: String,
+        ipv6: String,
+    }
+    DiskMount + Eq {
+        mount: String,
+        fs: String,
+        total: u64,
+        used: u64,
+    }
+    ContainerInfo {
+        name: String,
+        image: String,
+        state: String,
+        status: String,
+        cpu: f64 => "ser_f64_2dp",
+        mem: u64,
+    }
+    GpuInfo {
+        name: String,
+        util: f64 => "ser_f64_2dp",
+        mem_used: u64,
+        mem_total: u64,
+        @optional {
+            temp: f64 => "ser_opt_f64_2dp",
+            power_w: f64 => "ser_opt_f64_2dp",
+        }
+    }
+    SmartInfo {
+        device: String,
+        model: String,
+        health: String,
+        @optional {
+            temp: f64 => "ser_opt_f64_2dp",
+            wear_pct: u8,
+            power_hours: u64,
+        }
+    }
+    PveInfo + Eq {
+        lxc_running: u32,
+        lxc_total: u32,
+        qemu_running: u32,
+        qemu_total: u32,
+    }
+    UpsInfo + Eq {
+        @optional {
+            charge_pct: u8,
+            load_pct: u8,
+            power_w: u32,
+            runtime_secs: u64,
+        }
+        status: String,
+    }
+    ZfsPool + Eq {
+        alloc: u64,
+        health: String,
+        name: String,
+        size: u64,
+    }
+    Capacities + Eq {
+        mem_total: u64,
+        swap_total: u64,
+        disk_total: u64,
+    }
+    PingResult + Default + Eq {
+        task_id: i64,
+        latency_ms: i32,
+        @optional {
+            jitter_ms: i32,
+            status_code: u16,
+            cert_days: i64,
+            chain_ok: bool,
+        }
+    }
 }
 
 impl Facts {
@@ -58,78 +154,4 @@ impl Facts {
             ..Self::default()
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DiskMount {
-    pub mount: String,
-    pub fs: String,
-    pub total: u64,
-    pub used: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ContainerInfo {
-    pub name: String,
-    pub image: String,
-    pub state: String,
-    pub status: String,
-    #[serde(serialize_with = "ser_f64_2dp")]
-    pub cpu: f64,
-    pub mem: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GpuInfo {
-    pub name: String,
-    #[serde(serialize_with = "ser_f64_2dp")]
-    pub util: f64,
-    pub mem_used: u64,
-    pub mem_total: u64,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f64_2dp")]
-    pub temp: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f64_2dp")]
-    pub power_w: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SmartInfo {
-    pub device: String,
-    pub model: String,
-    pub health: String,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_f64_2dp")]
-    pub temp: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wear_pct: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub power_hours: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PveInfo {
-    pub lxc_running: u32,
-    pub lxc_total: u32,
-    pub qemu_running: u32,
-    pub qemu_total: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UpsInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub charge_pct: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub load_pct: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub power_w: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_secs: Option<u64>,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ZfsPool {
-    pub alloc: u64,
-    pub health: String,
-    pub name: String,
-    pub size: u64,
 }
