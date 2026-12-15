@@ -1,7 +1,6 @@
 //! External domain watches, passive push checks with history downsampling, and native DDNS bindings.
 
 use super::sql::*;
-use std::collections::HashSet;
 
 use super::models::{
     PushStats,
@@ -12,24 +11,90 @@ use super::schema::{next_id, sha256_hex};
 use super::reported_text;
 
 #[derive(serde::Serialize)]
-struct Heartbeat {
+pub(crate) struct Heartbeat {
     ts: i64,
     ok: bool,
     ping_ms: Option<i64>,
     msg: String,
 }
 
-impl Heartbeat {
-    fn recent(conn: &Connection, id: i64, since: i64, cap: i64) -> Result<Vec<Self>> {
-        let mut samples = read_rows(
-            conn,
+enum Window {
+    Card(i64),
+    History(i64),
+}
+
+impl Window {
+    // A card always displays the latest 60 samples, even across a quiet hour.
+    // Only fetch the message for points that will actually reach the client.
+    fn read(self, conn: &Connection, id: i64) -> Result<(Vec<Heartbeat>, PushStats)> {
+        let (floor, since, limit, keep) = match self {
+            Self::Card(now) => (i64::MIN, now.saturating_sub(3600), 3600, 60),
+            Self::History(start) => (start, start, 15_000, 15_000),
+        };
+        let mut query = conn.prepare_cached(
             "SELECT ts, ok, ping_ms, msg FROM push_sample
              WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
-            (id, since, cap),
-            |row| Ok(Self { ts: row.get(0)?, ok: row.get(1)?, ping_ms: row.get(2)?, msg: row.get(3)? }),
         )?;
-        samples.reverse();
-        Ok(samples)
+        let mut rows = query.query([id, floor, limit])?;
+        let (mut points, mut timings) = (Vec::new(), Vec::new());
+        let (mut count, mut failures) = (0, 0);
+        while let Some(row) = rows.next()? {
+            let ts = row.get(0)?;
+            if ts < since && points.len() == keep {
+                break;
+            }
+            let ok: bool = row.get(1)?;
+            let ping_ms: Option<i64> = row.get(2)?;
+            if ts >= since {
+                count += 1;
+                if !ok {
+                    failures += 1;
+                } else if let Some(ms) = ping_ms.filter(|&ms| ms >= 0) {
+                    timings.push(ms);
+                }
+            }
+            if points.len() < keep {
+                points.push(Heartbeat { ts, ok, ping_ms, msg: row.get(3)? });
+            }
+        }
+        points.reverse();
+        Ok((points, PushStats::from_window(count, failures, &mut timings)))
+    }
+}
+
+impl Heartbeat {
+    pub(crate) fn new(ts: i64, ok: bool, ping_ms: Option<i64>, msg: &str) -> Self {
+        Self { ts, ok, ping_ms, msg: reported_text(msg, 240) }
+    }
+
+    pub(super) fn persist(self, tx: &Connection, mut row: PushCheckRow) -> Result<PushChange> {
+        let previous_down = row.down_since;
+        let status = if self.ok { "ok" } else { "fail" };
+        row.fail_streak = if self.ok { 0 } else { row.fail_streak.saturating_add(1) };
+        row.down_since = match previous_down {
+            _ if self.ok => 0,
+            active if active > 0 => active,
+            _ if row.fail_streak >= row.alert_after.max(1) => self.ts,
+            _ => 0,
+        };
+        row.last_push_at = self.ts;
+        status.clone_into(&mut row.last_status);
+        row.last_ping_ms = self.ping_ms;
+        row.last_msg = self.msg;
+        apply_sql(
+            tx,
+            "UPDATE push_check SET last_push_at = ?2, last_status = ?3, last_ping_ms = ?4,
+             last_msg = ?5, down_since = ?6, fail_streak = ?7, node_id = ?8, name = ?9 WHERE id = ?1",
+            (row.id, self.ts, status, self.ping_ms, &row.last_msg, row.down_since, row.fail_streak, row.node_id, &row.name),
+        )?;
+        apply_sql(
+            tx,
+            "INSERT OR REPLACE INTO push_sample (check_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (row.id, self.ts, self.ok, self.ping_ms, &row.last_msg),
+        )?;
+        apply_sql(tx, "DELETE FROM push_sample WHERE check_id = ?1 AND ts < ?2",
+            [row.id, self.ts.saturating_sub(7 * 86_400)])?;
+        Ok(PushChange { row, previous_down })
     }
 
     // Retain the first failure, otherwise use the last timestamp and
@@ -80,9 +145,17 @@ impl PushCheckRow {
             "fail_streak": self.fail_streak, "alert_after": self.alert_after, "stale": stale,
         })
     }
+}
 
-    pub(crate) fn changed_state(&self, previous_down: i64) -> bool {
-        (self.down_since > 0) != (previous_down > 0)
+// Both ingestion paths announce only committed down/recovery edges.
+pub(crate) struct PushChange {
+    row: PushCheckRow,
+    previous_down: i64,
+}
+
+impl PushChange {
+    pub(crate) fn transition(self) -> Option<PushCheckRow> {
+        ((self.row.down_since > 0) != (self.previous_down > 0)).then_some(self.row)
     }
 }
 
@@ -203,42 +276,13 @@ impl Db {
         Ok(changed > 0)
     }
 
-    #[cfg(test)]
-    pub fn record_push_ping(
+    pub(crate) fn record_push_ping(
         &self,
         token: &str,
-        status: &str,
-        latency: Option<i64>,
-        msg: &str,
-        now: i64,
-    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
-        self.record_push_ping_with_options(token, status, latency, msg, None, None, now)
-    }
-
-    #[cfg(test)]
-    pub fn record_push_ping_with_node(
-        &self,
-        token: &str,
-        status: &str,
-        latency: Option<i64>,
-        msg: &str,
-        node_name: Option<&str>,
-        now: i64,
-    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
-        self.record_push_ping_with_options(token, status, latency, msg, node_name, None, now)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_push_ping_with_options(
-        &self,
-        token: &str,
-        status: &str,
-        latency: Option<i64>,
-        msg: &str,
+        sample: Heartbeat,
         node_name: Option<&str>,
         title: Option<&str>,
-        now: i64,
-    ) -> Result<Option<(PushCheckRow, i64, bool)>> {
+    ) -> Result<Option<PushChange>> {
         if token.is_empty() || token.len() > 128 {
             return Ok(None);
         }
@@ -256,79 +300,15 @@ impl Db {
 
             row.node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(n) if n.eq_ignore_ascii_case("none") || n == "-" => None,
-                Some(n) => tx
-                    .prepare_cached("SELECT id FROM node WHERE lower(name) = lower(?1) ORDER BY id ASC LIMIT 1")?
-                    .query_row([n], |r| r.get(0))
-                    .optional()?
-                    .or(row.node_id),
+                Some(n) => read_optional(tx, "SELECT id FROM node WHERE lower(name) = lower(?1) ORDER BY id LIMIT 1",
+                    [n], |r| r.get(0))?.or(row.node_id),
                 None => row.node_id,
             };
             if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
                 row.name = reported_text(t, 80);
             }
-            Self::record_push_sample(tx, row, status, latency, msg, now).map(Some)
+            sample.persist(tx, row).map(Some)
         })
-    }
-
-    pub(super) fn record_push_sample(
-        tx: &Connection,
-        mut row: PushCheckRow,
-        status: &str,
-        latency: Option<i64>,
-        msg: &str,
-        now: i64,
-    ) -> Result<(PushCheckRow, i64, bool)> {
-        let prev_down = row.down_since;
-        let clean_msg = reported_text(msg, 240);
-        let (next_streak, next_down, should_alert) = if status == "fail" {
-            let streak = row.fail_streak.saturating_add(1);
-            let down = if prev_down > 0 {
-                prev_down
-            } else if streak >= row.alert_after.max(1) {
-                now
-            } else {
-                0
-            };
-            (streak, down, prev_down == 0 && down > 0)
-        } else {
-            (0, 0, false)
-        };
-
-        apply_sql(
-            tx,
-            "UPDATE push_check
-             SET last_push_at = ?2, last_status = ?3, last_ping_ms = ?4, last_msg = ?5,
-                 down_since = ?6, fail_streak = ?7, node_id = ?8, name = ?9
-             WHERE id = ?1",
-            params![
-                row.id,
-                now,
-                status,
-                latency,
-                &clean_msg,
-                next_down,
-                next_streak,
-                row.node_id,
-                &row.name,
-            ],
-        )?;
-        apply_sql(
-            tx,
-            "INSERT OR REPLACE INTO push_sample (check_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![row.id, now, i64::from(status == "ok"), latency, &clean_msg],
-        )?;
-        apply_sql(
-            tx,
-            "DELETE FROM push_sample WHERE check_id = ?1 AND ts < ?2",
-            params![row.id, now.saturating_sub(7 * 86_400)],
-        )?;
-        row.last_push_at = now;
-        row.last_status = status.to_owned();
-        row.last_ping_ms = latency;
-        row.last_msg = clean_msg;
-        row.down_since = next_down;
-        row.fail_streak = next_streak;
-        Ok((row, prev_down, should_alert))
     }
 
     pub fn public_push_checks(
@@ -338,38 +318,23 @@ impl Db {
         allowed_groups: Option<&SessionMeta>,
     ) -> Result<Vec<Value>> {
         self.snapshot(|conn| {
-            let public_nodes: HashSet<i64> = if full {
-                HashSet::new()
-            } else {
-                conn.prepare_cached("SELECT id FROM node WHERE public != 0")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            let checks = read_rows(conn, PushCheckRow::PUBLIC, [], |row| {
-                PushCheckRow::decode(row, &self.keyring, false)
+            let mut cards = Vec::new();
+            visit_rows(conn, PushCheckRow::PUBLIC, [full], |row| {
+                let check = PushCheckRow::decode(row, &self.keyring, false)?;
+                if allowed_groups.is_some_and(|meta| !meta.allows_group(&check.group_name)) {
+                    return Ok(());
+                }
+                let visible = if row.get("linked")? { check.node_id } else { None };
+                let mut card = check.card(now, visible);
+                let (recent, stats) = Window::Card(now).read(conn, check.id)?;
+                card["samples"] = json!(recent);
+                card["fail_rate_1h"] = json!(stats.fail_rate);
+                card["avg_ms_1h"] = json!(stats.avg_ms);
+                card["p99_ms_1h"] = json!(stats.p99_ms);
+                cards.push(card);
+                Ok(())
             })?;
-
-            let since = now.saturating_sub(3_600);
-            checks.into_iter()
-                .filter(|m| allowed_groups.is_none_or(|meta| meta.allows_group(&m.group_name)))
-                .map(|check| {
-                    let visible = check.node_id.filter(|nid| full || public_nodes.contains(nid));
-                    let mut card = check.card(now, visible);
-                    let recent = Heartbeat::recent(conn, check.id, i64::MIN, 60)?;
-                    let hour = read_rows(
-                        conn,
-                        "SELECT ok, ping_ms FROM push_sample WHERE check_id = ?1 AND ts >= ?2
-                         ORDER BY ts DESC LIMIT 3600",
-                        (check.id, since),
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
-                    let stats = PushStats::summarize(hour.into_iter().rev());
-                    card["samples"] = json!(recent);
-                    card["fail_rate_1h"] = json!(stats.fail_rate);
-                    card["avg_ms_1h"] = json!(stats.avg_ms);
-                    card["p99_ms_1h"] = json!(stats.p99_ms);
-                    Ok(card)
-                }).collect()
+            Ok(cards)
         })
     }
 
@@ -393,8 +358,7 @@ impl Db {
             });
             let mut card = check.card(now, visible);
             card["public"] = json!(check.public);
-            let samples = Heartbeat::recent(conn, id, now.saturating_sub(hours * 3_600), 15_000)?;
-            let stats = PushStats::summarize(samples.iter().map(|p| (p.ok, p.ping_ms)));
+            let (samples, stats) = Window::History(now.saturating_sub(hours * 3600)).read(conn, id)?;
             Ok(Some(json!({
                 "check": card,
                 "hours": hours,
@@ -502,16 +466,18 @@ mod tests {
             .unwrap();
         let t0 = 1_770_000_000i64;
 
-        let (r1, _, alert1) = db.record_push_ping(&tok, "fail", None, "timeout", t0).unwrap().unwrap();
-        assert!(!alert1 && r1.fail_streak == 1 && r1.down_since == 0);
-        let (r2, _, alert2) = db.record_push_ping(&tok, "fail", None, "timeout", t0 + 60).unwrap().unwrap();
-        assert!(alert2 && r2.fail_streak == 2 && r2.down_since == t0 + 60);
+        let failure = |at| db.record_push_ping(&tok, Heartbeat::new(at, false, None, "timeout"), None, None)
+            .unwrap().unwrap();
+        let first = failure(t0);
+        assert_eq!((first.row.fail_streak, first.row.down_since), (1, 0));
+        assert!(first.transition().is_none());
+        let second = failure(t0 + 60).transition().expect("new outage");
+        assert_eq!((second.fail_streak, second.down_since), (2, t0 + 60));
 
-        let (r3, prev_down, _) = db
-            .record_push_ping_with_options(&tok, "ok", Some(50), "ok", Some("po0-jp"), Some("Home→JP"), t0 + 120)
-            .unwrap()
-            .unwrap();
-        assert_eq!(prev_down, t0 + 60);
+        let sample = Heartbeat::new(t0 + 120, true, Some(50), "ok");
+        let restored = db.record_push_ping(&tok, sample, Some("po0-jp"), Some("Home→JP")).unwrap().unwrap();
+        assert_eq!(restored.previous_down, t0 + 60);
+        let r3 = restored.transition().expect("recovery");
         assert_eq!(r3.node_id, Some(b));
         assert_eq!(r3.name, "Home→JP");
 
@@ -527,5 +493,16 @@ mod tests {
         assert!(scoped(&viewer).is_none());
         viewer.allowed_groups = "*".into();
         assert_eq!(scoped(&viewer).unwrap()["stats"], hist["stats"]);
+
+        let cards = db.public_push_checks(t0 + 3660, false, None).unwrap();
+        assert_eq!(cards[0]["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(cards[0]["fail_rate_1h"], 50.0);
+        assert_eq!(cards[0]["avg_ms_1h"], 50.0);
+        db.execute_for_test("UPDATE node SET public = 0");
+        let quiet = db.public_push_checks(t0 + 4000, false, None).unwrap();
+        assert_eq!(quiet[0]["samples"], cards[0]["samples"]);
+        assert!(quiet[0]["avg_ms_1h"].is_null());
+        assert!(quiet[0]["node_id"].is_null());
+        assert_eq!(db.public_push_checks(t0 + 4000, true, None).unwrap()[0]["node_id"], b);
     }
 }

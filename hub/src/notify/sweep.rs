@@ -338,19 +338,18 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
     let nodes = app.db.watch_nodes()?;
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
-    let total = nodes.len();
-    let online = {
+    let mut totals = crate::db::FleetTotals::default();
+    {
         let connected = app.agents();
-        nodes.iter().filter(|n| connected.contains_key(&n.id)).count()
-    };
+        for host in &nodes {
+            totals.include(connected.contains_key(&host.id), sla.get(&host.id).and_then(|row| row.0));
+        }
+    }
+    let (total, online) = (totals.total, totals.online);
     let offline = total - online;
     let mut costs = BTreeMap::<String, f64>::new();
-    let (mut sum, mut count, mut soon) = (0.0, 0usize, 0usize);
+    let mut soon = 0usize;
     for node in &nodes {
-        if let Some((Some(value), _)) = sla.get(&node.id) {
-            sum += *value;
-            count += 1;
-        }
         soon += usize::from(due_within(node, &hub_tz, utc, 14).is_some());
         if node.price > 0.0 && node.price.is_finite() {
             let code = match node.currency.trim() {
@@ -360,10 +359,10 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
             *costs.entry(code).or_default() += crate::runtime::monthly_equivalent(node.price, &node.billing_cycle);
         }
     }
-    let sla_row = match count {
-        0 => "近 30 天可用率：暂无足够历史数据".to_owned(),
-        _ => format!("近 30 天平均 SLA：{:.2}%", sum / count as f64),
-    };
+    let sla_row = totals.mean().map_or_else(
+        || "近 30 天可用率：暂无足够历史数据".to_owned(),
+        |value| format!("近 30 天平均 SLA：{value:.2}%"),
+    );
     let mut cost_row = String::from("折算月度成本：");
     if costs.is_empty() {
         cost_row.push_str("未配置账单");
@@ -375,10 +374,7 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
         }
         write!(cost_row, "{code} {value:.2}")?;
     }
-    let bytes: i128 = app.db.all_traffic().values().map(|meter| {
-        i128::from(meter.month_rx.max(0)) + i128::from(meter.month_tx.max(0))
-    }).sum();
-    let gib = bytes as f64 / (1u64 << 30) as f64;
+    let gib = app.db.month_bytes() as f64 / (1u64 << 30) as f64;
     let flow = match gib >= 1024.0 {
         true => format!("{:.2} TiB", gib / 1024.0),
         false => format!("{gib:.2} GiB"),

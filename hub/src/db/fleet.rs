@@ -625,6 +625,16 @@ impl Db {
     }
 
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
+        self.traffic_projection(|map: &mut HashMap<_, _>, id, meter| { map.insert(id, meter); })
+    }
+
+    pub(crate) fn month_bytes(&self) -> i128 {
+        self.traffic_projection(|sum: &mut i128, _, meter| {
+            *sum += i128::from(meter.month_rx.max(0)) + i128::from(meter.month_tx.max(0));
+        })
+    }
+
+    fn traffic_projection<T: Default>(&self, mut include: impl FnMut(&mut T, i64, Traffic)) -> T {
         const LIST: &str = concat!(
             "SELECT t.node_id, ", counter_columns!(),
             ", t.day_start = ?1, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
@@ -643,7 +653,11 @@ impl Db {
                 }
                 Ok((row.get(0)?, Traffic::read(row, 1, Some(&period))?))
             }).ok()?;
-            Some(rows.flatten().collect())
+            let mut result = T::default();
+            for (id, counters) in rows.flatten() {
+                include(&mut result, id, counters);
+            }
+            Some(result)
         }).unwrap_or_default()
     }
 

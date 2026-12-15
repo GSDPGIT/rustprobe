@@ -12,7 +12,7 @@ use super::guard::{
     json_answer, no_such_node, with_public_cors, Admin,
 };
 use crate::db::deser_string_or_csv;
-use super::views::{cached_sla, export_fleet, with_visible_nodes, FleetTotals};
+use super::views::{cached_sla, export_fleet, with_visible_nodes};
 use crate::agent_ws;
 use crate::auth::authed;
 use crate::db::{self, Traffic};
@@ -119,10 +119,10 @@ pub async fn badge_summary(State(app): State<Shared>, Query(query): Query<BadgeQ
     }
     let site = app.db.get("site_name").filter(|s| !s.trim().is_empty());
     let summary = with_visible_nodes(&app, false, None, |views| {
-        let mut counts = FleetTotals::default();
+        let mut counts = db::FleetTotals::default();
         let (mut rx, mut tx) = (0.0, 0.0);
         for view in views.iter() {
-            counts.include(&view);
+            counts.include(view.presence.online, view.sla_30d);
             if let Some(metrics) = view.metrics {
                 rx += metrics.report.net_rx().and_then(|n| n.as_f64()).unwrap_or_default();
                 tx += metrics.report.net_tx().and_then(|n| n.as_f64()).unwrap_or_default();
@@ -411,7 +411,7 @@ pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
         "total": nodes.len(),
         "online": fleet.totals.online,
         "offline": nodes.len() - fleet.totals.online,
-        "fleet_sla_30d": fleet.sla(),
+        "fleet_sla_30d": fleet.totals.rounded_sla(),
     });
     with_public_cors((
         [(header::CACHE_CONTROL, "no-store")],

@@ -3,7 +3,7 @@
 use crate::api::endpoint::*;
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
-use crate::db::PushCheckInput;
+use crate::db::{Heartbeat, PushCheckInput};
 
 fn validate_push_check(raw: PushCheckInput) -> Result<PushCheckInput, Response> {
     let name = raw.name.trim().to_owned();
@@ -104,21 +104,18 @@ pub async fn push_heartbeat(
         _ => return with_public_cors(bad("status 仅支持 ok / fail")),
     };
     let ping_ms = query.ping.map(|v| v.clamp(0, 600_000));
-    let clean_msg: String = query.msg.trim().chars().filter(|c| !c.is_control()).take(200).collect();
-    let clean_node: String = query.node.trim().chars().filter(|c| !c.is_control()).take(64).collect();
-    let clean_title: String = query.title.trim().chars().filter(|c| !c.is_control()).take(80).collect();
-    let now_ts = Utc::now().timestamp();
-
-    let tok = token.trim().to_owned();
+    let clean = |s: &str, limit| s.trim().chars().filter(|c| !c.is_control()).take(limit).collect::<String>();
+    let message = clean(&query.msg, 200);
+    let node = clean(&query.node, 64);
+    let title = clean(&query.title, 80);
+    let sample = Heartbeat::new(Utc::now().timestamp(), status == "ok", ping_ms, &message);
     let outcome = app.db_task(move |db| {
-        let node = (!clean_node.is_empty()).then_some(clean_node.as_str());
-        let title = (!clean_title.is_empty()).then_some(clean_title.as_str());
-        db.record_push_ping_with_options(&tok, status, ping_ms, &clean_msg, node, title, now_ts)
+        db.record_push_ping(token.trim(), sample, Some(&node), Some(&title))
     }).await;
 
     match outcome {
-        Ok(Some((mon, prev_down, _))) => {
-            if mon.changed_state(prev_down) {
+        Ok(Some(receipt)) => {
+            if let Some(mon) = receipt.transition() {
                 crate::notify::push_transition(&app, &mon);
             }
             with_public_cors(Json(json!({ "ok": true, "status": status })))

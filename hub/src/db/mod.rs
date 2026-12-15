@@ -45,6 +45,7 @@ macro_rules! sealed_resource {
 
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
+pub(crate) use integrations::Heartbeat;
 pub(crate) use probes::ProbePoint;
 
 // Shared storage vocabulary for domain queries. Keep individual models and
@@ -71,7 +72,7 @@ use tokio::runtime::RuntimeFlavor;
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use fleet::MuteResult;
-pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, GitOpsPushCheck, StatusPageRow, Transfer};
+pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, FleetTotals, GitOpsPushCheck, StatusPageRow, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,

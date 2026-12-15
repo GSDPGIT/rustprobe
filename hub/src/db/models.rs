@@ -18,6 +18,35 @@ pub enum Registration {
 /// 30-day uptime percentage (`0.0..=100.0`) and 30 daily health bars (`0..=100`, or `255` pre-creation).
 pub type NodeSla = (Option<f64>, Option<[u8; 30]>);
 
+// Badges, exported pages and the scheduled digest omit unknown SLA
+// values from the mean, but never from the population.
+#[derive(Default)]
+pub(crate) struct FleetTotals {
+    pub total: usize,
+    pub online: usize,
+    sum: f64,
+    samples: usize,
+}
+
+impl FleetTotals {
+    pub fn include(&mut self, online: bool, sla: Option<f64>) {
+        self.total += 1;
+        self.online += usize::from(online);
+        if let Some(percent) = sla {
+            self.sum += percent;
+            self.samples += 1;
+        }
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.samples != 0).then(|| self.sum / self.samples as f64)
+    }
+
+    pub fn rounded_sla(&self) -> Option<f64> {
+        (self.samples > 0).then(|| (self.sum * 100.0 / self.samples as f64).round() / 100.0)
+    }
+}
+
 /// Chart query window boundaries and resolution tier.
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
@@ -727,7 +756,8 @@ read_model! {
     exposed PushCheckRow with name from push_check (row, keyring: &Keyring, reveal: bool) {
         ORDERED: "ORDER BY id",
         BY_ID: "WHERE id = ?1",
-        PUBLIC: "WHERE public != 0 ORDER BY id",
+        PUBLIC [", (?1 OR EXISTS(SELECT 1 FROM node n WHERE n.id = push_check.node_id AND n.public != 0)) AS linked"]:
+            "WHERE public != 0 ORDER BY id",
         BY_HASH [", token_hash"]: "WHERE token_hash = ?1",
     } {
         #[serde(skip_serializing_if = "String::is_empty")]
@@ -910,32 +940,21 @@ pub(super) struct PushStats {
 }
 
 impl PushStats {
-    // Input is chronological. A successful heartbeat need not have a latency.
-    pub fn summarize(samples: impl Iterator<Item = (bool, Option<i64>)>) -> Self {
-        let mut stats = Self::default();
-        let mut failures = 0usize;
-        let mut total = 0i64;
-        let mut values = Vec::new();
-        for (ok, latency) in samples {
-            stats.count += 1;
-            if !ok {
-                failures += 1;
-            } else if let Some(ms) = latency.filter(|&v| v >= 0) {
-                stats.latest_ms = Some(ms);
-                total = total.saturating_add(ms);
-                values.push(ms);
-            }
+    // The cursor is newest first. Keep the most recent valid latency
+    // before selection permutes the scratch values. Untimed hits still count.
+    pub(super) fn from_window(count: usize, failures: usize, timings: &mut [i64]) -> Self {
+        let mut stats = Self { count, ..Self::default() };
+        if count != 0 {
+            stats.fail_rate = (failures as f64 * 1000.0 / count as f64).round() / 10.0;
         }
-        if stats.count > 0 {
-            stats.fail_rate = (failures as f64 * 1000.0 / stats.count as f64).round() / 10.0;
-        }
-        let hits = values.len();
-        if hits > 0 {
+        if let Some(&latest) = timings.first() {
+            let hits = timings.len();
+            let total = timings.iter().copied().fold(0i64, i64::saturating_add);
+            stats.latest_ms = Some(latest);
             stats.avg_ms = Some((total as f64 * 10.0 / hits as f64).round() / 10.0);
-            stats.min_ms = values.iter().min().copied();
-            stats.max_ms = values.iter().max().copied();
-            let rank = (hits * 99).div_ceil(100) - 1;
-            stats.p99_ms = Some(*values.select_nth_unstable(rank).1);
+            stats.min_ms = timings.iter().min().copied();
+            stats.max_ms = timings.iter().max().copied();
+            stats.p99_ms = Some(*timings.select_nth_unstable((hits * 99).div_ceil(100) - 1).1);
         }
         stats
     }

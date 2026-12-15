@@ -497,45 +497,15 @@ impl FleetReadings {
     }
 }
 
-#[derive(Default)]
-pub(super) struct FleetTotals {
-    pub total: usize,
-    pub online: usize,
-    sum: f64,
-    samples: usize,
-}
-
-impl FleetTotals {
-    pub fn include(&mut self, node: &NodeView<'_>) {
-        self.total += 1;
-        self.online += usize::from(node.presence.online);
-        if let Some(percent) = node.sla_30d {
-            self.sum += percent;
-            self.samples += 1;
-        }
-    }
-
-    pub fn mean(&self) -> Option<f64> {
-        (self.samples != 0).then(|| self.sum / self.samples as f64)
-    }
-}
-
 pub(super) struct FleetExport {
     pub nodes: Vec<Box<RawValue>>,
-    pub totals: FleetTotals,
-}
-
-impl FleetExport {
-    pub fn sla(&self) -> Option<f64> {
-        let stats = &self.totals;
-        (stats.samples > 0).then(|| (stats.sum * 100.0 / stats.samples as f64).round() / 100.0)
-    }
+    pub totals: db::FleetTotals,
 }
 
 // Release the agent lock before any matrix query or network write. Keep
 // serialized rows instead of building and cloning a JSON tree per node.
 pub(super) fn export_fleet(app: &App, now: DateTime<Utc>, selected: &[Node], show_hardware: bool) -> FleetExport {
-    let mut export = FleetExport { nodes: Vec::with_capacity(selected.len()), totals: FleetTotals::default() };
+    let mut export = FleetExport { nodes: Vec::with_capacity(selected.len()), totals: db::FleetTotals::default() };
     if selected.is_empty() {
         return export;
     }
@@ -544,7 +514,7 @@ pub(super) fn export_fleet(app: &App, now: DateTime<Utc>, selected: &[Node], sho
     let agents = app.agents();
     for node in selected {
         let view = readings.project(node, agents.get(&node.id), audience);
-        export.totals.include(&view);
+        export.totals.include(view.presence.online, view.sla_30d);
         if let Ok(row) = serde_json::value::to_raw_value(&view) {
             export.nodes.push(row);
         }

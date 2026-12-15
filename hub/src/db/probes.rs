@@ -607,14 +607,10 @@ impl Db {
                 let Some(row) = self.push_check_in(&packet, id, false)? else {
                     continue;
                 };
-                let (status, ping, msg) = if latency >= 0 {
-                    ("ok", Some(latency), "AGENT_PROBE_OK")
-                } else {
-                    ("fail", None, "AGENT_PROBE_TIMEOUT")
-                };
-                let (check, previous, _) =
-                    Self::record_push_sample(&packet, row, status, ping, msg, ts)?;
-                if check.changed_state(previous) {
+                let ok = latency >= 0;
+                let message = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
+                let sample = super::Heartbeat::new(ts, ok, ok.then_some(latency), message);
+                if let Some(check) = sample.persist(&packet, row)?.transition() {
                     changes.push(check);
                 }
             }
