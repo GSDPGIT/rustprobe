@@ -77,12 +77,16 @@ impl Traffic {
     }
 
     fn active_period(row: &rusqlite::Row<'_>, start: usize, now: DateTime<Utc>, hub: &Zone) -> rusqlite::Result<String> {
-        let zone = Zone::billing(&row.get::<_, String>(start + 2)?, hub);
-        let day = billing_date(now, row.get(start + 1)?, &zone);
-        Ok(period_start(day, row.get(start)?).to_string())
+        let tz: String = row.get(start + 2)?;
+        Ok(Self::period(now, hub, row.get(start)?, row.get(start + 1)?, &tz))
     }
 
-    fn read(row: &rusqlite::Row<'_>, base: usize, active: Option<(String, &str)>) -> rusqlite::Result<Self> {
+    fn period(now: DateTime<Utc>, hub: &Zone, day: u32, time: u32, tz: &str) -> String {
+        let date = billing_date(now, time, &Zone::billing(tz, hub));
+        period_start(date, day).to_string()
+    }
+
+    fn read(row: &rusqlite::Row<'_>, base: usize, active: Option<(&str, &str)>) -> rusqlite::Result<Self> {
         let stored: String = row.get(base + 4)?;
         let pair = |index: usize, current: bool| -> rusqlite::Result<(i64, i64)> {
             if current {
@@ -95,7 +99,8 @@ impl Traffic {
             None => (stored, true, true),
             Some((period, today)) => {
                 let same = period == stored;
-                (period, same, row.get::<_, String>(base + 7)? == today)
+                let current = if same { stored } else { period.to_owned() };
+                (current, same, row.get::<_, String>(base + 7)? == today)
             }
         };
         let (month_rx, month_tx) = pair(base + 2, same_month)?;
@@ -220,7 +225,27 @@ pub(crate) enum MuteResult {
     NegativeTime,
 }
 
+// Single-row updates share the same binding order. The SQL, optional
+// compare-and-set condition and parameter types stay together.
+macro_rules! node_writes {
+    ($($op:ident ($($arg:ident: $ty:ty),*) => $set:literal $(if $guard:literal)?;)+) => {
+        $(pub fn $op(&self, id: i64, $($arg: $ty),*) -> Result<()> {
+            let sql = concat!("UPDATE node SET ", $set, " WHERE id = ?1", $(" AND ", $guard)?);
+            self.write_node(sql, (id, $($arg,)*)).map(drop)
+        })+
+    };
+}
+
 impl Db {
+    node_writes! {
+        set_expiry(date: &str) => "expires_at = ?2";
+        set_down_since(ts: i64) => "down_since = ?2";
+        set_ip_other(ip: &str) => "ip_other = ?2" if "ip_other <> ?2";
+        set_country(cc: &str, source: &str) => "country = ?2" if "country_ip = ?3";
+        set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2" if "(country_ip = ?3 OR country_ip = '')";
+        clear_ip_rir_country() => "ip_rir_country = ''";
+    }
+
     /// Resolve the current group under the same writer lock as the mutation.
     /// Operators can only change mute_until; no general NodePatch enters this path.
     pub(crate) fn mute_as_operator(
@@ -287,8 +312,26 @@ impl Db {
         Ok(self.conn().prepare_cached(sql)?.query_row([id], |row| row.get(0))?)
     }
 
+    fn inventory(&self, query: &'static str, args: impl rusqlite::Params) -> Result<Vec<Node>> {
+        read_rows(&self.conn(), query, args, |row| Ok(map_node_row(row, &self.keyring)))
+    }
+
     pub fn nodes(&self) -> Result<Vec<Node>> {
-        read_rows(&self.conn(), Node::ORDERED, [], |row| Ok(map_node_row(row, &self.keyring)))
+        self.inventory(Node::ORDERED, [])
+    }
+
+    // Alerts include private nodes but do not use credentials or addresses.
+    pub(crate) fn watch_nodes(&self) -> Result<Vec<Node>> {
+        self.inventory(Node::WATCH, [])
+    }
+
+    // Both selectors are inclusive. An empty scope publishes every public
+    // node, not an empty page. SQLite lower() and the API fold ASCII only.
+    pub(crate) fn page_nodes(&self, ids: &[i64], groups: &str) -> Result<Vec<Node>> {
+        let names: Vec<_> = groups.split(',').map(str::trim)
+            .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
+        let scope = (ids.is_empty() && names.is_empty(), serde_json::to_string(ids)?, serde_json::to_string(&names)?);
+        self.inventory(Node::PAGE, scope)
     }
 
     /// The heartbeat only needs probe options, not the node token or host facts.
@@ -307,17 +350,22 @@ impl Db {
         self.create_record("node", |tx| self.insert_node(tx, node, token))
     }
 
-    pub(crate) fn insert_node(&self, tx: &Transaction<'_>, node: &Node, token: &str) -> Result<i64> {
-        let sealed = self.keyring.seal(token)?;
-        let digest = if token.is_empty() { String::new() } else { sha256_hex(token) };
-        if !digest.is_empty() {
-            let duplicate: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM node WHERE token_hash = ?1)",
-                [&digest],
-                |r| r.get(0),
-            )?;
-            anyhow::ensure!(!duplicate, "duplicate node token");
+    fn check_unique(conn: &Connection, digest: &str, owner: Option<i64>) -> Result<()> {
+        const DUPLICATE: &str = "SELECT 1 FROM node WHERE token_hash = ?1 AND (?2 IS NULL OR id <> ?2)";
+        if !digest.is_empty() && conn.prepare_cached(DUPLICATE)?.exists((digest, owner))? {
+            anyhow::bail!("duplicate node token");
         }
+        Ok(())
+    }
+
+    fn sealed_pair(&self, raw: &str) -> Result<(String, String)> {
+        let hash = if raw.is_empty() { String::new() } else { sha256_hex(raw) };
+        Ok((self.keyring.seal(raw)?, hash))
+    }
+
+    pub(crate) fn insert_node(&self, tx: &Transaction<'_>, node: &Node, token: &str) -> Result<i64> {
+        let (sealed, digest) = self.sealed_pair(token)?;
+        Self::check_unique(tx, &digest, None)?;
         let id = next_id(tx, "node")?;
         let generated = node.name.is_empty().then(|| format!("节点 {id}"));
         let name = generated.as_ref().unwrap_or(&node.name);
@@ -347,8 +395,7 @@ impl Db {
     }
 
     pub fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
-        let sealed = self.keyring.seal(key)?;
-        let digest = if key.is_empty() { String::new() } else { sha256_hex(key) };
+        let (sealed, digest) = self.sealed_pair(key)?;
         self.publish_settings(|tx, updates| {
             let deadline = until.to_string();
             put_setting(tx, "register_key", &sealed)?;
@@ -406,42 +453,44 @@ impl Db {
     fn cluster_into_group(tx: &Transaction<'_>, ids: &[i64], target_group: &str) -> Result<()> {
         let selected: HashSet<_> = ids.iter().copied().collect();
         let mut ordered = tx.prepare_cached("SELECT id, group_name FROM node ORDER BY sort, id")?;
-        let mut moving = Vec::new();
         let mut kept = Vec::new();
+        let mut moving = Vec::with_capacity(selected.len());
+        let mut target_end = None;
+        let mut origin = None::<String>;
         let mut rows = ordered.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            let group: String = row.get(1)?;
-            let bucket = if selected.contains(&id) && group != target_group { &mut moving } else { &mut kept };
-            bucket.push((id, group));
+            let group = row.get_ref(1)?.as_str()?;
+            if selected.contains(&id) && group != target_group {
+                let common = origin.get_or_insert_with(|| group.to_owned());
+                if common != group {
+                    common.clear();
+                }
+                moving.push(id);
+            } else {
+                kept.push(id);
+                if group == target_group {
+                    target_end = Some(kept.len());
+                }
+            }
         }
-        let Some((_, from)) = moving.first() else { return Ok(()) };
-        let target_end = kept.iter().rposition(|(_, group)| group == target_group);
-        // Renaming an entire group in place must not shift its position.
-        if target_end.is_none() && !from.is_empty()
-            && moving.iter().all(|(_, group)| group == from)
-            && kept.iter().all(|(_, group)| group != from)
-        {
-            return Ok(());
+        let Some(origin) = origin else { return Ok(()) };
+        // Only the potential whole-group rename needs a second lookup.
+        // The ordinary move keeps two ID lists and one shared name.
+        if target_end.is_none() && !origin.is_empty() {
+            let count: i64 = tx.query_row("SELECT count(*) FROM node WHERE group_name = ?1", [origin], |r| r.get(0))?;
+            if count == moving.len() as i64 {
+                return Ok(());
+            }
         }
-        let at = target_end.map_or(kept.len(), |last| last + 1);
+        let at = target_end.unwrap_or(kept.len());
         kept.splice(at..at, moving);
-        let ids: Vec<_> = kept.into_iter().map(|(id, _)| id).collect();
-        Self::store_order(tx, "node", &ids)
+        Self::store_order(tx, "node", &kept)
     }
 
     fn write_node(&self, sql: &'static str, values: impl rusqlite::Params) -> Result<bool> {
-        let conn = self.conn();
-        let changed = conn.prepare_cached(sql)?.execute(values)?;
-        Ok(changed > 0)
-    }
-
-    pub fn set_expiry(&self, id: i64, date: &str) -> Result<()> {
-        self.write_node("UPDATE node SET expires_at = ?2 WHERE id = ?1", (id, date)).map(|_| ())
-    }
-
-    pub fn set_down_since(&self, id: i64, ts: i64) -> Result<()> {
-        self.write_node("UPDATE node SET down_since = ?2 WHERE id = ?1", [id, ts]).map(|_| ())
+        let affected = self.conn().prepare_cached(sql)?.execute(values)?;
+        Ok(affected != 0)
     }
 
     pub fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
@@ -500,21 +549,11 @@ impl Db {
     }
 
     pub fn reset_token(&self, id: i64, token: &str) -> Result<bool> {
-        let sealed = self.keyring.seal(token)?;
-        let digest = if token.is_empty() { String::new() } else { sha256_hex(token) };
-        let conn = self.conn();
-        if !digest.is_empty() {
-            let duplicate: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM node WHERE token_hash = ?1 AND id <> ?2)",
-                params![&digest, id],
-                |r| r.get(0),
-            )?;
-            anyhow::ensure!(!duplicate, "duplicate node token");
-        }
-        Ok(conn.execute(
-            "UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1",
-            params![id, sealed, digest],
-        )? > 0)
+        let (sealed, digest) = self.sealed_pair(token)?;
+        let writer = self.conn();
+        Self::check_unique(&writer, &digest, Some(id))?;
+        let sql = "UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1";
+        Ok(writer.execute(sql, (id, sealed, digest))? > 0)
     }
 
     pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
@@ -552,27 +591,9 @@ impl Db {
         Ok(empty && !source.is_empty())
     }
 
-    pub fn set_ip_other(&self, id: i64, ip: &str) -> Result<()> {
-        self.write_node("UPDATE node SET ip_other = ?2 WHERE id = ?1 AND ip_other <> ?2", (id, ip)).map(|_| ())
-    }
-
     pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
         let sql = "SELECT country = '' FROM node WHERE id = ?1 AND country_ip = ?2";
         Ok(read_optional(&self.current(), sql, (id, source), |row| row.get(0))?.unwrap_or(false))
-    }
-
-    pub fn set_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        let sql = "UPDATE node SET country = ?2 WHERE id = ?1 AND country_ip = ?3";
-        self.write_node(sql, (id, cc, source)).map(|_| ())
-    }
-
-    pub fn set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        let sql = "UPDATE node SET ip_rir_country = ?2 WHERE id = ?1 AND (country_ip = ?3 OR country_ip = '')";
-        self.write_node(sql, (id, cc, source)).map(|_| ())
-    }
-
-    pub fn clear_ip_rir_country(&self, id: i64) -> Result<()> {
-        self.write_node("UPDATE node SET ip_rir_country = '' WHERE id = ?1", [id]).map(|_| ())
     }
 
     pub fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
@@ -590,9 +611,17 @@ impl Db {
                           t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
                           n.billing_timezone FROM traffic t JOIN node n ON n.id = t.node_id";
         if let Ok(mut query) = conn.prepare_cached(sql) {
+            // Consecutive nodes usually share a calendar. Keep one result for
+            // this read only, never across a time-zone change or a rollover.
+            let mut last = None;
+            let mut period = String::new();
             let rows = query.query_map([], |row| {
-                let period = Traffic::active_period(row, 9, now, &hub)?;
-                Ok((row.get(0)?, Traffic::read(row, 1, Some((period, &today)))?))
+                let calendar: (u32, u32, String) = (row.get(9)?, row.get(10)?, row.get(11)?);
+                if last.as_ref() != Some(&calendar) {
+                    period = Traffic::period(now, &hub, calendar.0, calendar.1, &calendar.2);
+                    last = Some(calendar);
+                }
+                Ok((row.get(0)?, Traffic::read(row, 1, Some((&period, &today)))?))
             });
             if let Ok(rows) = rows {
                 counters.extend(rows.flatten());
@@ -682,6 +711,29 @@ impl Db {
 mod tests {
     use super::*;
     use chrono::Local;
+
+    #[test]
+    fn page_scope_unions_names_and_ids_without_exposing_private_rows() -> Result<()> {
+        let db = Db::memory();
+        let add = |group: &str, public| db.create_node(&Node {
+            group: group.into(), public, name: group.into(), ..Node::default()
+        }, &format!("key-{group}"));
+        let east = add("East", true)?;
+        let west = add("West", true)?;
+        let hidden = add("east", false)?;
+        let north = add("Ä", true)?;
+        db.reorder_nodes(&[north, west, hidden, east])?;
+        let select = |ids: &[i64], groups| -> Result<Vec<i64>> {
+            let rows = db.page_nodes(ids, groups)?;
+            assert!(rows.iter().all(|node| node.public && node.token.is_empty()));
+            Ok(rows.into_iter().map(|row| row.id).collect())
+        };
+        assert_eq!(select(&[hidden, west, east, west], " EAST , east, ä ")?, [west, east]);
+        assert_eq!(select(&[west], "eAst")?, [west, east]);
+        assert_eq!(select(&[], " , ")?, [north, west, east]);
+        assert!(select(&[hidden], "none")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn missing_batch_member_rolls_back_earlier_edits() -> Result<()> {

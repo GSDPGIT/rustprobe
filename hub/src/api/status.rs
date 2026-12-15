@@ -75,33 +75,13 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         Ok(rows) => rows,
         Err(err) => return with_public_cors(fail(err)),
     };
-    let all_nodes = match app.db.nodes() {
-        Ok(list) => list,
+    let selected = match app.db.page_nodes(&page.node_ids, &page.groups) {
+        Ok(nodes) => nodes,
         Err(err) => return with_public_cors(fail(err)),
     };
-
-    let target_groups: Vec<&str> = page
-        .groups
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let target_ids: HashSet<i64> = page.node_ids.iter().copied().collect();
-    let include_all_public = target_groups.is_empty() && target_ids.is_empty();
-
-    let selected = all_nodes.iter().filter(|node| {
-        node.public && (include_all_public
-            || target_ids.contains(&node.id)
-            || target_groups.iter().any(|group| group.eq_ignore_ascii_case(&node.group)))
-    });
-    let mut selected_ids = HashSet::new();
-    let rows = selected.inspect(|node| {
-        if page.show_matrix {
-            selected_ids.insert(node.id);
-        }
-    });
-    let fleet = export_fleet(&app, now, rows, page.show_hardware);
-    let matrix = if !selected_ids.is_empty() {
+    let fleet = export_fleet(&app, now, &selected, page.show_hardware);
+    let matrix = if page.show_matrix && !selected.is_empty() {
+        let selected_ids: HashSet<_> = selected.iter().map(|node| node.id).collect();
         if let Ok(_permit) = HISTORY_GATE.try_acquire() {
             let hub = app.clone();
             tokio::task::spawn_blocking(move || {

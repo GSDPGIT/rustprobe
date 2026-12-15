@@ -13,8 +13,7 @@ use std::{
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use chrono::DateTime;
-use serde_json::value::RawValue;
-use serde_json::Number;
+use serde_json::{value::RawValue, Number};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -137,19 +136,11 @@ impl Agent {
     ) -> Option<crate::tsdb::MetricSample> {
         let slot = arrival.minute_slot();
         let tick = arrival.tick;
-        let previous = self.last_seen;
-        self.last_seen = arrival.at.timestamp();
-        let emit = match &mut self.cadence {
-            Some((_, latest, gaps)) => {
-                *latest = tick;
-                *gaps += 1;
-                previous.div_euclid(60) != slot
-            }
-            None => {
-                self.cadence = Some((tick, tick, 0));
-                false
-            }
-        };
+        let previous = std::mem::replace(&mut self.last_seen, arrival.at.timestamp());
+        let emit = self.cadence.is_some() && previous.div_euclid(60) != slot;
+        let (_, latest, count) = self.cadence.get_or_insert((tick, tick, 0));
+        *latest = tick;
+        *count = count.saturating_add(1);
         self.rollup.fold(report);
         let rates = transfer.and_then(|sample| sample.rate(&mut self.anchor, emit));
         emit.then(|| std::mem::take(&mut self.rollup).finish(
@@ -159,8 +150,8 @@ impl Agent {
     }
 
     pub fn interval(&self) -> Option<u64> {
-        let (first, latest, gaps) = self.cadence?;
-        (gaps > 0).then(|| (latest.duration_since(first).as_secs_f64() / f64::from(gaps)).round() as u64)
+        let (first, latest, count) = self.cadence?;
+        (count > 1).then(|| (latest.duration_since(first).as_secs_f64() / f64::from(count - 1)).round() as u64)
     }
 }
 
@@ -190,44 +181,40 @@ impl Reading {
     }
 }
 
+// A rejected frame never moves the next eligible time. Each stream
+// keeps an independent clock, including deferred hello retries.
+#[derive(Debug, Default)]
+struct Spacing(Option<Instant>);
+
+impl Spacing {
+    fn admit(&mut self, now: Instant, gap: Duration) -> bool {
+        let ready = self.0.is_none_or(|last| now.saturating_duration_since(last) >= gap);
+        if ready {
+            self.0 = Some(now);
+        }
+        ready
+    }
+}
+
 #[derive(Debug, Default)]
 struct ConnState {
-    last_hello: Option<Instant>,
+    hello: Spacing,
+    reports: Spacing,
+    ssh: Spacing,
     deferred_hello: Option<Value>,
-    last_report: Option<Instant>,
     probe_budget: Option<(Instant, u32)>,
     warned_bad: bool,
     session_id: Option<u64>,
     acked_rev: String,
     pending_ssh_ack: Option<String>,
-    last_ssh_at: Option<Instant>,
     buffered_pings: Vec<(i64, i64, i64)>,
     sticky: Sticky,
 }
 
-fn check_spacing(prev: &mut Option<Instant>, now: Instant, min_gap: Duration) -> bool {
-    if prev.is_some_and(|t| now.saturating_duration_since(t) < min_gap) {
-        return false;
-    }
-    *prev = Some(now);
-    true
-}
-
 impl ConnState {
-    fn allow_report(&mut self, tick: Instant) -> bool {
-        check_spacing(&mut self.last_report, tick, REPORT_MIN_GAP)
-    }
-
-    fn allow_hello(&mut self, tick: Instant) -> bool {
-        check_spacing(&mut self.last_hello, tick, HELLO_MIN_GAP)
-    }
-
     fn take_due_hello(&mut self, tick: Instant) -> Option<Value> {
-        if self.deferred_hello.is_some() && self.allow_hello(tick) {
-            self.deferred_hello.take()
-        } else {
-            None
-        }
+        self.deferred_hello.as_ref()?;
+        self.hello.admit(tick, HELLO_MIN_GAP).then(|| self.deferred_hello.take()).flatten()
     }
 
     fn allow_probe(&mut self, tick: Instant) -> bool {
@@ -235,7 +222,7 @@ impl ConnState {
         if tick.saturating_duration_since(*win_start) >= PROBE_WINDOW {
             (*win_start, *count) = (tick, 0);
         }
-        *count += 1;
+        *count = count.saturating_add(1);
         *count <= PROBE_CAP
     }
 
@@ -416,8 +403,7 @@ async fn run_session(
         let mut hb = tokio::time::interval(HEARTBEAT_EVERY);
         hb.tick().await;
         let mut last_activity = Instant::now();
-        let mut pending_geo: Option<String> = None;
-        let mut updates = SessionUpdates { app: &app, node_id, retry_tasks: false };
+        let mut updates = SessionUpdates { app: &app, node_id, retry_tasks: false, location: None };
 
         ws.send(Message::Text(capabilities_frame().into())).await?;
         updates.tasks(&mut ws).await?;
@@ -443,20 +429,7 @@ async fn run_session(
                     if idle > SILENCE_LIMIT {
                         break Err(anyhow::anyhow!("silent for {}s", idle.as_secs()));
                     }
-                    if let Some(facts) = state.take_due_hello(Instant::now()) {
-                        match run_blocking(|| persist_facts(&app, node_id, &conn_ip, &facts)) {
-                            Ok(Some(addr)) => pending_geo = Some(addr),
-                            Ok(None) => {}
-                            Err(err) => state.note_issue(node_id, format_args!("storing held facts failed: {err:#}")),
-                        }
-                    }
-                    if let Some(addr) = &pending_geo {
-                        match run_blocking(|| app.db.country_owed(node_id, addr)) {
-                            Ok(true) => schedule_locate(app.clone(), node_id, addr.clone()),
-                            Ok(false) => pending_geo = None,
-                            Err(err) => debug!("node {node_id}: country check failed: {err:#}"),
-                        }
-                    }
+                    updates.refresh_location(&mut state, &conn_ip);
                     if updates.retry_tasks {
                         updates.tasks(&mut ws).await?;
                     }
@@ -467,32 +440,13 @@ async fn run_session(
                     ws.send(Message::Ping(Vec::new().into())).await?;
                 },
                 msg = ws.recv() => {
-                    last_activity = Instant::now();
-                    let Some(message) = msg.transpose()? else { break Ok(()) };
-                    let arrival = Arrival::now();
-                    let binary = matches!(message, Message::Binary(_));
-                    let received = match message {
-                        Message::Close(_) => break Ok(()),
-                        Message::Text(text) => handle_frame(&app, node_id, &conn_ip, &text, &mut state, arrival),
-                        Message::Binary(bin) if bin.len() > crate::api::MAX_FRAME => {
-                            state.note_issue(node_id, format_args!("oversized CBOR frame ({} bytes)", bin.len()));
-                            Ok(None)
-                        }
-                        Message::Binary(bin) => crate::cbor_wire::decode_to_json_string(&bin)
-                            .and_then(|text| handle_frame(&app, node_id, &conn_ip, &text, &mut state, arrival)),
-                        _ => Ok(None),
-                    };
-                    match received {
-                        Ok(Some(addr)) => {
-                            schedule_locate(app.clone(), node_id, addr.clone());
-                            pending_geo = Some(addr);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let kind = if binary { "CBOR " } else { "" };
-                            state.note_issue(node_id, format_args!("unusable {kind}message: {err:#}"));
-                        }
+                    let Some(frame) = msg.transpose()? else { break Ok(()) };
+                    let stamp = Arrival::now();
+                    last_activity = stamp.tick;
+                    if matches!(frame, Message::Close(_)) {
+                        break Ok(());
                     }
+                    updates.receive(&mut state, &conn_ip, frame, stamp);
                 },
             }
             if let Some(ev_id) = state.pending_ssh_ack.take() {
@@ -512,6 +466,10 @@ async fn run_session(
     result
 }
 
+fn url_id(text: &str, size: usize) -> bool {
+    text.len() == size && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 fn handle_frame(
     app: &App,
     node_id: i64,
@@ -523,20 +481,16 @@ fn handle_frame(
     let env: RpcEnvelope = serde_json::from_str(raw)?;
     let params = env.params.map_or("null", RawValue::get);
 
-    match env.method.as_ref() {
-        "path_capability" => {
-            if let Some(sid) = state.session_id {
-                crate::path_probe::advertise(app, (node_id, sid), serde_json::from_str(params)?);
+    let method = env.method.as_ref();
+    if matches!(method, "path_capability" | "path_result") {
+        if let Some(session) = state.session_id {
+            let peer = (node_id, session);
+            match method {
+                "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
+                _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
             }
-            return Ok(None);
         }
-        "path_result" => {
-            if let Some(sid) = state.session_id {
-                app.path_probes.complete((node_id, sid), serde_json::from_str(params)?);
-            }
-            return Ok(None);
-        }
-        _ => {}
+        return Ok(None);
     }
 
     if state
@@ -551,8 +505,8 @@ fn handle_frame(
 
     let parse_val = || serde_json::from_str::<Value>(params);
 
-    match env.method.as_ref() {
-        "hello" if !state.allow_hello(arrival.tick) => {
+    match method {
+        "hello" if !state.hello.admit(arrival.tick, HELLO_MIN_GAP) => {
             debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
             state.deferred_hello = Some(parse_val()?);
         }
@@ -561,7 +515,7 @@ fn handle_frame(
             let facts = parse_val()?;
             return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
         }
-        "report" if !state.allow_report(arrival.tick) => {
+        "report" if !state.reports.admit(arrival.tick, REPORT_MIN_GAP) => {
             state.sticky.remember(params);
             debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
         }
@@ -578,13 +532,11 @@ fn handle_frame(
             handle_ping_result(app, node_id, parse_val()?, state, arrival)?;
         }
         "ssh_event" => {
-            if !check_spacing(&mut state.last_ssh_at, arrival.tick, Duration::from_millis(500)) {
+            if !state.ssh.admit(arrival.tick, Duration::from_millis(500)) {
                 return Ok(None);
             }
             let ev = parse_val()?;
-            let id_ok = ev["id"].as_str().filter(|s| {
-                s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            });
+            let id_ok = ev["id"].as_str().filter(|s| url_id(s, 22));
             let ip_ok = ev["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
             if let (Some(id), Some(ip)) = (id_ok, ip_ok) {
                 let ip_s = ip.to_string();
@@ -607,10 +559,7 @@ fn handle_frame(
         }
         "ops_identity" => {
             let ident: OpsIdentity = serde_json::from_str(params)?;
-            let valid_b64 = |s: &str| {
-                s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            };
-            if valid_b64(&ident.node) && valid_b64(&ident.deployment) {
+            if url_id(&ident.node, 43) && url_id(&ident.deployment, 43) {
                 let mut agents = app.agents_mut();
                 if let Some(a) = agents
                     .get_mut(&node_id)
@@ -875,12 +824,52 @@ fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
 }
 
 struct SessionUpdates<'a> {
-    app: &'a App,
+    app: &'a Shared,
     node_id: i64,
     retry_tasks: bool,
+    location: Option<String>,
 }
 
 impl SessionUpdates<'_> {
+    fn receive(&mut self, state: &mut ConnState, ip: &str, frame: Message, at: Arrival) {
+        let id = self.node_id;
+        let mut dispatch = |raw: &str| handle_frame(self.app, id, ip, raw, state, at);
+        let (kind, outcome) = match frame {
+            Message::Text(text) => ("", dispatch(&text)),
+            Message::Binary(bytes) if bytes.len() > crate::api::MAX_FRAME => {
+                return state.note_issue(id, format_args!("oversized CBOR frame ({} bytes)", bytes.len()));
+            }
+            Message::Binary(bytes) => ("CBOR ", crate::cbor_wire::decode_to_json_string(&bytes)
+                .and_then(|text| dispatch(&text))),
+            _ => return,
+        };
+        match outcome {
+            Ok(Some(addr)) => {
+                schedule_locate(self.app.clone(), id, addr.clone());
+                self.location = Some(addr);
+            }
+            Err(err) => state.note_issue(id, format_args!("unusable {kind}message: {err:#}")),
+            _ => {}
+        }
+    }
+
+    fn refresh_location(&mut self, state: &mut ConnState, ip: &str) {
+        let id = self.node_id;
+        if let Some(facts) = state.take_due_hello(Instant::now()) {
+            match run_blocking(|| persist_facts(self.app, id, ip, &facts)) {
+                Ok(addr) => self.location = addr.or_else(|| self.location.take()),
+                Err(err) => state.note_issue(id, format_args!("storing held facts failed: {err:#}")),
+            }
+        }
+        if let Some(addr) = &self.location {
+            match run_blocking(|| self.app.db.country_owed(id, addr)) {
+                Ok(true) => schedule_locate(self.app.clone(), id, addr.clone()),
+                Ok(false) => self.location = None,
+                Err(err) => debug!("node {id}: country check failed: {err:#}"),
+            }
+        }
+    }
+
     async fn tasks(&mut self, ws: &mut WebSocket) -> Result<()> {
         let node_id = self.node_id;
         let result = run_blocking(|| {
@@ -932,23 +921,22 @@ fn rpc(method: &str, params: Value) -> Value {
 }
 
 fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Option<String>> {
-    let Some((raw_targets, flags)) = app.db.probe_config(node_id)? else {
-        return Ok(None);
-    };
-    let targets: Vec<_> = raw_targets.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let mut params = json!({
-        "watch_targets": targets,
-        "enable_route_check": (flags & 1) != 0,
-        "enable_unlock_check": (flags & 2) != 0,
-        "enable_ssh_audit": (flags & 4) != 0,
-        "enable_homelab": (flags & 8) != 0,
-    });
-    let rev = crate::auth::sha256(&params.to_string());
-    if rev == acknowledged {
-        return Ok(None);
-    }
-    params["revision"] = Value::String(rev);
-    Ok(Some(rpc("node_config", params).to_string()))
+    let config = app.db.probe_config(node_id)?;
+    Ok(config.and_then(|(raw_targets, flags)| {
+        let targets: Vec<_> = raw_targets.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut params = json!({
+            "watch_targets": targets,
+            "enable_route_check": (flags & 1) != 0,
+            "enable_unlock_check": (flags & 2) != 0,
+            "enable_ssh_audit": (flags & 4) != 0,
+            "enable_homelab": (flags & 8) != 0,
+        });
+        let rev = crate::auth::sha256(&params.to_string());
+        (rev != acknowledged).then(|| {
+            params["revision"] = Value::String(rev);
+            rpc("node_config", params).to_string()
+        })
+    }))
 }
 
 fn enqueue_commands(app: &App, ids: &[i64], message: &str) -> usize {
@@ -1265,27 +1253,28 @@ mod tests {
     }
 
     #[test]
-    fn minute_aggregation_traffic_booking_and_teardown() {
+    fn minute_aggregation_traffic_booking_and_teardown() -> Result<()> {
         let (app, id, _rx, mut st) = connected();
         let task = add_probe(&app, id, "p1");
 
         for sec in 0..60 {
-            feed(&app, id, &mut st, sec, &mk_report("b1", 1_000 + sec as i64 * 100, 0)).unwrap();
+            feed(&app, id, &mut st, sec, &mk_report("b1", 1_000 + sec as i64 * 100, 0))?;
         }
         assert_eq!(rx_total(&app, id), 0);
-        assert!(app.db.metrics(id, Span::minutes(0, 60)).unwrap().is_empty());
+        assert!(app.db.metrics(id, Span::minutes(0, 60))?.is_empty());
 
-        feed(&app, id, &mut st, 60, &mk_report("b1", 7_000, 0)).unwrap();
+        feed(&app, id, &mut st, 60, &mk_report("b1", 7_000, 0))?;
         assert_eq!(rx_total(&app, id), 5_900);
-        assert_eq!(app.db.metrics(id, Span::minutes(0, 60)).unwrap().len(), 1);
+        assert_eq!(app.db.metrics(id, Span::minutes(0, 60))?.len(), 1);
 
         // Held reading & pings flush on teardown
-        feed(&app, id, &mut st, 70, &mk_report("b1", 9_000, 0)).unwrap();
-        feed(&app, id, &mut st, 71, &mk_ping(task, 33)).unwrap();
-        let ended = unregister_session(&app, id, 1).unwrap();
+        feed(&app, id, &mut st, 70, &mk_report("b1", 9_000, 0))?;
+        feed(&app, id, &mut st, 71, &mk_ping(task, 33))?;
+        let ended = unregister_session(&app, id, 1).expect("session was live");
         teardown_session(&app, id, Some(&ended), &mut st);
         assert_eq!(rx_total(&app, id), 8_000);
         assert_eq!(recorded_pings(&app, id), vec![(task, 33)]);
+        Ok(())
     }
 
     #[test]
@@ -1310,15 +1299,14 @@ mod tests {
     }
 
     #[test]
-    fn holding_readings_matches_immediate_booking_and_recovers_on_rollback() {
+    fn holding_readings_matches_immediate_booking_and_recovers_on_rollback() -> Result<()> {
         let app = test_app();
         let (held, immediate) = (add_node(&app), add_node(&app));
         app.db
             .update_nodes(
                 &[held, immediate],
                 &NodePatch { traffic_reset_time: Some(17), ..Default::default() },
-            )
-            .unwrap();
+            )?;
         for sec in 0..200u64 {
             let (ep, rx, tx) = if sec < 150 {
                 ("a", 10_000 + sec as i64 * 1000, 5_000 + sec as i64 * 300)
@@ -1327,8 +1315,8 @@ mod tests {
             };
             let arr = arrival_sec(sec);
             let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
-            record_reading(&app, held, &sample, None).unwrap();
-            app.db.accumulate(immediate, ep, (rx, tx), arr.at, None).unwrap();
+            record_reading(&app, held, &sample, None)?;
+            app.db.accumulate(immediate, ep, (rx, tx), arr.at, None)?;
         }
         book_held(&app, Some(held));
         assert_eq!(app.db.stored_traffic(held), app.db.stored_traffic(immediate));
@@ -1336,14 +1324,15 @@ mod tests {
         // Rollback recovery
         let (rb_id, _rx) = connect_node(&app);
         let mut st = ConnState::default();
-        feed(&app, rb_id, &mut st, 0, &mk_report("rb-a", 1_000, 0)).unwrap();
+        feed(&app, rb_id, &mut st, 0, &mk_report("rb-a", 1_000, 0))?;
         app.db.execute_for_test(
             "CREATE TRIGGER fail_m BEFORE INSERT ON metric BEGIN SELECT RAISE(ROLLBACK, 'full'); END",
         );
         assert!(feed(&app, rb_id, &mut st, 60, &mk_report("rb-a", 5_000, 0)).is_err());
         app.db.execute_for_test("DROP TRIGGER fail_m");
-        feed(&app, rb_id, &mut st, 70, &mk_report("rb-b", 100, 0)).unwrap();
+        feed(&app, rb_id, &mut st, 70, &mk_report("rb-b", 100, 0))?;
         assert_eq!(rx_total(&app, rb_id), 4_000);
+        Ok(())
     }
 
     #[test]

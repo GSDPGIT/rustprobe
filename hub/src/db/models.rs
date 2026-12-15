@@ -57,6 +57,19 @@ fn decode_optional_expiry<'de, D: serde::Deserializer<'de>>(
 // Generate the SELECT list and positional decoder from the JSON model. An
 // explicit column name handles aliases; custom expressions consume one cell.
 macro_rules! column {
+    // Keep the positional decoder, but never fetch credentials or local
+    // addresses for a published page.
+    (published token) => { "''" };
+    (published remark) => { "''" };
+    (published ip) => { "''" };
+    (published ip_other) => { "''" };
+    (published ipv4) => { "''" };
+    (published ipv6) => { "''" };
+    (published ipv4_pin) => { "''" };
+    (published ipv6_pin) => { "''" };
+    (published hostname) => { "''" };
+    (published watch_targets) => { "''" };
+    (published $field:ident $(as $sql:ident)?) => { column!($field $(as $sql)?) };
     ($field:ident) => { stringify!($field) };
     ($field:ident as $sql:ident) => { stringify!($sql) };
 }
@@ -90,6 +103,12 @@ macro_rules! node_projection {
         projections!(Node, concat!("id", $(", ", column!($name $(as $col)?)),+), node, {
             ORDERED: "ORDER BY sort, id",
             BY_ID: "WHERE id = ?1",
+        });
+
+        projections!(Node, concat!("id", $(", ", column!(published $name $(as $col)?)),+), node, {
+            WATCH: "ORDER BY sort, id",
+            PAGE: "WHERE public <> 0 AND (?1 OR id IN (SELECT value FROM json_each(?2))
+                     OR lower(group_name) IN (SELECT value FROM json_each(?3))) ORDER BY sort, id",
         });
 
         pub(super) fn map_node_row(row: &Row<'_>, $keys: &Keyring) -> Node {

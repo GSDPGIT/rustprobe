@@ -56,7 +56,18 @@ impl Frame {
     }
 
     fn ready(&self, now_ms: i64, gzip: bool) -> bool {
-        self.fresh(now_ms) && (!gzip || self.gzip.is_some())
+        self.fresh(now_ms) && !self.json.is_empty() && (!gzip || self.gzip.is_some())
+    }
+
+    // Compression is a derivative of an existing frame, not a new TTL.
+    fn render(&self, at: i64, compress: bool, build: impl FnOnce() -> Utf8Bytes) -> Self {
+        let (at, json) = if self.ready(at, false) {
+            (self.at, self.json.clone())
+        } else {
+            (at, build())
+        };
+        let gzip = compress.then(|| gzip_bytes(json.as_bytes())).flatten();
+        Self { at, json, gzip, delta: None }
     }
 }
 
@@ -432,32 +443,28 @@ pub(super) struct FleetExport {
 
 // Release the agent lock before any matrix query or network write. Keep
 // serialized rows instead of building and cloning a JSON tree per node.
-pub(super) fn export_fleet<'a>(
-    app: &App,
-    now: DateTime<Utc>,
-    selected: impl Iterator<Item = &'a Node>,
-    show_hardware: bool,
-) -> FleetExport {
-    let audience = if show_hardware { Audience::Public } else { Audience::Compact };
+pub(super) fn export_fleet(app: &App, now: DateTime<Utc>, selected: &[Node], show_hardware: bool) -> FleetExport {
+    let mut export = FleetExport { nodes: Vec::with_capacity(selected.len()), online: 0, sla: None };
+    if selected.is_empty() {
+        return export;
+    }
     let readings = FleetReadings::load(app, now, false);
+    let audience = if show_hardware { Audience::Public } else { Audience::Compact };
     let agents = app.agents();
-    let mut nodes = Vec::with_capacity(selected.size_hint().0);
-    let mut online = 0;
-    let mut total = 0.0;
-    let mut samples = 0_usize;
+    let (mut total, mut samples) = (0.0, 0_usize);
     for node in selected {
         let view = readings.project(node, agents.get(&node.id), audience);
-        online += usize::from(view.online);
+        export.online += usize::from(view.online);
         if let Some(value) = view.sla_30d {
             total += value;
             samples += 1;
         }
         if let Ok(row) = serde_json::value::to_raw_value(&view) {
-            nodes.push(row);
+            export.nodes.push(row);
         }
     }
-    let sla = (samples > 0).then(|| (total * 100.0 / samples as f64).round() / 100.0);
-    FleetExport { nodes, online, sla }
+    export.sla = (samples > 0).then(|| (total * 100.0 / samples as f64).round() / 100.0);
+    export
 }
 
 // Readers keep an immutable map across serialization without holding the
@@ -529,7 +536,11 @@ pub(super) fn with_visible_nodes<T>(
     scope: Option<&SessionMeta>,
     visit: impl FnOnce(FleetRows<'_>) -> T,
 ) -> anyhow::Result<T> {
-    let nodes = app.db.nodes()?;
+    let nodes = match (full, scope) {
+        (true, _) => app.db.nodes()?,
+        (false, Some(_)) => app.db.watch_nodes()?,
+        (false, None) => app.db.page_nodes(&[], "")?,
+    };
     let readings = FleetReadings::load(app, Utc::now(), true);
     let keep = |node: &Node| scope.map_or(full || node.public, |meta| meta.allows_group(&node.group));
     Ok(visit(FleetRows {
@@ -611,12 +622,12 @@ pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) ->
         }
     }
     let slot = map.entry(cache_key).or_default();
-    if !slot.fresh(now_ms) || slot.json.is_empty() {
-        let json = encode_snapshot(app, false, Some(meta));
-        *slot = Frame { at: now_ms, json, ..Frame::default() };
-    }
-    if want_gzip && slot.gzip.is_none() {
-        slot.gzip = gzip_bytes(slot.json.as_bytes());
+    if !slot.ready(now_ms, want_gzip) {
+        let mut next = slot.render(now_ms, want_gzip, || encode_snapshot(app, false, Some(meta)));
+        if slot.ready(now_ms, false) {
+            next.delta = slot.delta.take();
+        }
+        *slot = next;
     }
     slot.clone()
 }
@@ -624,49 +635,36 @@ pub(crate) fn scoped_snapshot(app: &App, meta: &SessionMeta, want_gzip: bool) ->
 fn ensure_fresh_frame<T>(app: &App, full: bool, want_gzip: bool, project: impl FnOnce(&Frame) -> T) -> T {
     static BUILD_LOCKS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
     let idx = usize::from(full);
-    let now_ms = Utc::now().timestamp_millis();
     {
-        let cache = read_snapshot(app);
-        let frame = &cache[idx];
-        if frame.ready(now_ms, want_gzip) {
-            return project(frame);
-        }
-    }
-    let _build_guard = db::lock(&BUILD_LOCKS[idx]);
-    let mut retried = false;
-    loop {
-        let gen_mark = SNAPSHOT_GEN.load(Ordering::Acquire);
-        let now_ms = Utc::now().timestamp_millis();
-        let reuse_json = {
-            let cache = read_snapshot(app);
-            let frame = &cache[idx];
-            if frame.ready(now_ms, want_gzip) {
-                return project(frame);
-            }
-            frame.fresh(now_ms).then(|| frame.json.clone())
-        };
-        let rebuilt = reuse_json.is_none();
-        let json = reuse_json.unwrap_or_else(|| encode_snapshot(app, full, None));
-        let gzip = want_gzip.then(|| gzip_bytes(json.as_bytes())).flatten();
-        let mut cache = write_snapshot(app);
-        if SNAPSHOT_GEN.load(Ordering::Acquire) == gen_mark {
-            let slot = &mut cache[idx];
-            if rebuilt {
-                slot.at = now_ms;
-                slot.json = json;
-            }
-            if rebuilt || gzip.is_some() {
-                slot.gzip = gzip;
-            }
+        let slot = &read_snapshot(app)[idx];
+        if slot.ready(Utc::now().timestamp_millis(), want_gzip) {
             return project(slot);
         }
-        // Retry once after invalidation. A second race can serve the caller
-        // directly but must not publish the superseded frame.
-        drop(cache);
-        if retried {
-            return project(&Frame { json, gzip, ..Frame::default() });
+    }
+    let _writer = db::lock(&BUILD_LOCKS[idx]);
+    let mut retry = true;
+    loop {
+        let generation = SNAPSHOT_GEN.load(Ordering::Acquire);
+        let at = Utc::now().timestamp_millis();
+        let frame = read_snapshot(app)[idx].clone();
+        if frame.ready(at, want_gzip) {
+            return project(&frame);
         }
-        retried = true;
+        // Render and compress without a snapshot lock. A concurrent WS
+        // update owns the delta slot even while we are rebuilding JSON.
+        let mut next = frame.render(at, want_gzip, || encode_snapshot(app, full, None));
+        {
+            let mut slots = write_snapshot(app);
+            if SNAPSHOT_GEN.load(Ordering::Acquire) == generation {
+                next.delta = slots[idx].delta.take();
+                slots[idx] = next;
+                return project(&slots[idx]);
+            }
+        }
+        if !retry {
+            return project(&next);
+        }
+        retry = false;
     }
 }
 

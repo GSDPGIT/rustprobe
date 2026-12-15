@@ -98,88 +98,68 @@ impl Lane {
 
 const DEFAULT_LOSS_WINDOW: i64 = 180;
 
+// Counts serve both consumers. The node/time key bounds the outer scan;
+// join the assigned tasks inside it so a dense node is still scanned once.
+// No-sample tasks contribute to neither alerting nor diagnosis.
+const PROBE_WINDOWS: &str = "
+    SELECT t.name, t.kind = 'icmp', count(*), count(*) FILTER (WHERE r.latency < 0)
+    FROM ping_record r
+    CROSS JOIN ping_task t ON t.id = r.task_id
+    WHERE r.node_id = ?1 AND r.ts >= ?2
+      AND r.task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1)
+      AND r.ts >= max(-9223372036854775808, ?3 - min(?5, max(?4, 3 * t.interval)))
+    GROUP BY r.task_id ORDER BY r.task_id";
+
 struct ProbeWindow {
-    task: i64,
     name: String,
     icmp: bool,
-    since: i64,
     samples: i64,
     losses: i64,
 }
 
-impl ProbeWindow {
-    fn count(conn: &Transaction<'_>, node: i64, tasks: &mut [Self]) -> Result<()> {
-        // The record key is (node_id, ts, task_id). SQLite counts sparse
-        // assignments without sending every sample across the FFI boundary.
-        // Dense nodes instead scan their shared time range just once.
-        const SPARSE_LIMIT: usize = 24;
-        if tasks.len() <= SPARSE_LIMIT {
-            let mut count = conn.prepare_cached(
-                "SELECT count(*), count(*) FILTER (WHERE latency < 0) FROM ping_record
-                 WHERE node_id = ?1 AND ts >= ?2 AND task_id = ?3",
-            )?;
-            for task in tasks {
-                (task.samples, task.losses) = count.query_row(
-                    params![node, task.since, task.task],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-            }
+const TASK_REMOVED: &str = "有监控已被删除，刷新后重试";
+
+// An edit owns one side of the relation. Apply only the two set differences;
+// links added by a concurrent editor are not part of the original selection.
+enum Assignment {
+    Task(i64),
+    Node(i64),
+}
+
+impl Assignment {
+    fn reconcile(self, tx: &Transaction<'_>, base: &[i64], selected: &[i64]) -> Result<()> {
+        if base == selected {
             return Ok(());
         }
-
-        let mut oldest = i64::MAX;
-        let mut assigned = HashMap::with_capacity(tasks.len());
-        for task in tasks {
-            oldest = oldest.min(task.since);
-            assigned.insert(task.task, task);
+        let (id, remove, add, missing) = match self {
+            Self::Task(id) => (id,
+                "DELETE FROM ping_node WHERE task_id = ?1 AND node_id IN
+                    (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
+                "INSERT OR IGNORE INTO ping_node(task_id, node_id)
+                    SELECT ?1, value FROM json_each(?3) EXCEPT SELECT ?1, value FROM json_each(?2)",
+                Db::DELETED_TICKED),
+            Self::Node(id) => (id,
+                "DELETE FROM ping_node WHERE node_id = ?1 AND task_id IN
+                    (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
+                "INSERT OR IGNORE INTO ping_node(task_id, node_id)
+                    SELECT value, ?1 FROM json_each(?3) EXCEPT SELECT value, ?1 FROM json_each(?2)",
+                TASK_REMOVED),
+        };
+        let old = serde_json::to_string(base)?;
+        let new = serde_json::to_string(selected)?;
+        let args = (id, &old, &new);
+        if !base.is_empty() {
+            tx.prepare_cached(remove)?.execute(args)?;
         }
-        let mut select = conn.prepare_cached(
-            "SELECT task_id, ts, latency FROM ping_record WHERE node_id = ?1 AND ts >= ?2",
-        )?;
-        let mut records = select.query([node, oldest])?;
-        while let Some(row) = records.next()? {
-            let id = row.get::<_, i64>(0)?;
-            if let Some(task) = assigned.get_mut(&id) {
-                if row.get::<_, i64>(1)? >= task.since {
-                    task.samples += 1;
-                    task.losses += i64::from(row.get::<_, i64>(2)? < 0);
-                }
-            }
+        if !selected.is_empty() {
+            tx.prepare_cached(add)?.execute(args).map_err(|err| match err.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                    anyhow::Error::from(err).context(crate::Shown(missing.to_owned())),
+                _ => err.into(),
+            })?;
         }
         Ok(())
     }
-}
-
-const LINK: &str = "INSERT OR IGNORE INTO ping_node (task_id, node_id) VALUES (?1, ?2)";
-const UNLINK: &str = "DELETE FROM ping_node WHERE task_id = ?1 AND node_id = ?2";
-const TASK_REMOVED: &str = "有监控已被删除，刷新后重试";
-
-// Apply only the changes made since the editor opened. Assignments added by
-// another editor in the meantime must survive a save from either perspective.
-fn reconcile_assignments(
-    tx: &Transaction<'_>,
-    base: &[i64],
-    selected: &[i64],
-    pair: impl Fn(i64) -> [i64; 2],
-    missing: &str,
-) -> Result<()> {
-    let difference = |statement: &str, source: &[i64], exclude: &[i64]| -> Result<()> {
-        let exclude: HashSet<_> = exclude.iter().copied().collect();
-        let mut query = tx.prepare_cached(statement)?;
-        for &id in source {
-            if !exclude.contains(&id) {
-                query.execute(pair(id))?;
-            }
-        }
-        Ok(())
-    };
-    difference(UNLINK, base, selected)?;
-    difference(LINK, selected, base).map_err(|error| {
-        match error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code) {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => error.context(crate::Shown(missing.to_owned())),
-            _ => error,
-        }
-    })
 }
 
 impl Db {
@@ -208,14 +188,10 @@ impl Db {
     }
 
     pub fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id = Self::save_ping_task_in(&tx, task)?;
-        if task.id <= 0 {
-            self.commit_issued(tx, "ping_task", id)
-        } else {
-            tx.commit()?;
-            Ok(id)
+        let save = |tx: &Transaction<'_>| Self::save_ping_task_in(tx, task);
+        match task.id {
+            ..=0 => self.create_record("ping_task", save),
+            _ => self.write(TransactionBehavior::Deferred, save),
         }
     }
 
@@ -249,7 +225,7 @@ impl Db {
                 &[]
             }
         };
-        reconcile_assignments(tx, base, &task.nodes, |node| [id, node], Self::DELETED_TICKED)?;
+        Assignment::Task(id).reconcile(tx, base, &task.nodes)?;
         Self::check_node_probe_cap(tx, None)?;
         let auto_count: i64 = tx.query_row("SELECT COUNT(*) FROM ping_task WHERE auto_join", [], |r| r.get(0))?;
         if auto_count > Self::MAX_PROBES_PER_NODE {
@@ -289,7 +265,7 @@ impl Db {
             if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
                 return Ok(false);
             }
-            reconcile_assignments(tx, base, tasks, |task| [task, node], TASK_REMOVED)?;
+            Assignment::Node(node).reconcile(tx, base, tasks)?;
             Self::check_node_probe_cap(tx, Some(node))?;
             Ok(true)
         })
@@ -455,45 +431,28 @@ impl Db {
         let lim = limit.clamp(12, 60) as i64;
         let mut reader = self.reader();
         let conn = reader.transaction()?;
-        let node_sql = if full || only_nodes.is_some() {
-            "SELECT id FROM node ORDER BY sort, id"
-        } else {
-            "SELECT id FROM node WHERE public != 0 ORDER BY sort, id"
-        };
-        let mut node_ids: Vec<i64> = read_rows(&conn, node_sql, [], |r| r.get(0))?;
-        if let Some(allowed) = only_nodes {
-            node_ids.retain(|id| allowed.contains(id));
-        }
-
-        let visible: HashSet<i64> = node_ids.iter().copied().collect();
-        let mut pinned: HashMap<i64, (i64, String, String, String, i64)> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT pn.node_id, t.id, t.name, t.kind, t.chain, t.interval
-                 FROM ping_task t JOIN ping_node pn ON pn.task_id = t.id
-                 WHERE t.card_pin != 0 ORDER BY t.sort, t.id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let nid: i64 = r.get(0)?;
-                if visible.contains(&nid) {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = pinned.entry(nid) {
-                        slot.insert((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?));
-                    }
-                }
-            }
-        }
-
+        // Rows arrive grouped by node in fleet order, best pin first.
+        // A scoped viewer may include private nodes; an empty scope sees none.
+        let mut choices = conn.prepare_cached(
+            "SELECT n.id, t.id, t.name, t.kind, t.chain, t.interval
+             FROM ping_node p JOIN node n ON n.id = p.node_id JOIN ping_task t ON t.id = p.task_id
+             WHERE t.card_pin <> 0 AND (?1 OR n.public <> 0)
+             ORDER BY n.sort, n.id, t.sort, t.id",
+        )?;
+        let mut candidates = choices.query([full || only_nodes.is_some()])?;
         let mut sample_q = conn.prepare_cached(
             "SELECT ts, latency FROM ping_record WHERE node_id = ?1 AND task_id = ?2 ORDER BY ts DESC LIMIT ?3",
         )?;
         let mut probes = Map::new();
-        for nid in node_ids {
-            let Some((tid, name, kind, chain, interval)) = pinned.remove(&nid) else {
+        let mut previous = None;
+        while let Some(pin) = candidates.next()? {
+            let nid: i64 = pin.get(0)?;
+            if previous.replace(nid) == Some(nid) || only_nodes.is_some_and(|ids| !ids.contains(&nid)) {
                 continue;
-            };
-            let mut samples = sample_q.query(params![nid, tid, lim])?;
-            let mut bars = Vec::new();
+            }
+            let tid: i64 = pin.get(1)?;
+            let mut samples = sample_q.query([nid, tid, lim])?;
+            let mut bars = Vec::with_capacity(lim as usize);
             let mut failed = 0;
             let mut latest_ms = None;
             while let Some(row) = samples.next()? {
@@ -512,10 +471,10 @@ impl Db {
                 json!({
                     "source": "ping",
                     "task_id": tid,
-                    "name": name,
-                    "kind": kind,
-                    "chain": chain,
-                    "interval": interval,
+                    "name": pin.get::<_, String>(2)?,
+                    "kind": pin.get::<_, String>(3)?,
+                    "chain": pin.get::<_, String>(4)?,
+                    "interval": pin.get::<_, i64>(5)?,
                     "latest_ms": latest_ms,
                     "fail_rate": fail_rate,
                     "bars": bars,
@@ -652,45 +611,32 @@ impl Db {
     ) -> Result<()> {
         let low = minimum.clamp(60, 1_800);
         let high = low.max(900);
+        let since = now.saturating_sub(high);
         self.snapshot(|snapshot| {
-            let all;
-            let nodes = match selection {
-                Some(ids) => ids,
-                None => {
-                    all = snapshot
-                        .prepare_cached("SELECT DISTINCT node_id FROM ping_node")?
-                        .query_map([], |r| r.get::<_, i64>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    &all
-                }
-            };
-            let mut query = snapshot.prepare_cached(
-                "SELECT t.id, t.name, t.kind = 'icmp', t.interval FROM ping_node pn
-                 JOIN ping_task t ON t.id = pn.task_id WHERE pn.node_id = ?1 ORDER BY pn.task_id",
-            )?;
-            let mut tasks = Vec::new();
-            for &node in nodes {
-                let mut assignments = query.query([node])?;
-                while let Some(row) = assignments.next()? {
-                    let interval = row.get::<_, i64>(3)?;
-                    let window = interval.saturating_mul(3).clamp(low, high);
-                    tasks.push(ProbeWindow {
-                        task: row.get(0)?,
-                        name: row.get(1)?,
-                        icmp: row.get(2)?,
-                        since: now.saturating_sub(window),
-                        samples: 0,
-                        losses: 0,
+            let mut query = snapshot.prepare_cached(PROBE_WINDOWS)?;
+            let mut scan = |node| -> Result<()> {
+                let mut rows = query.query([node, since, now, low, high])?;
+                while let Some(row) = rows.next()? {
+                    visit(node, ProbeWindow {
+                        name: row.get(0)?,
+                        icmp: row.get(1)?,
+                        samples: row.get(2)?,
+                        losses: row.get(3)?,
                     });
                 }
-                if !tasks.is_empty() {
-                    ProbeWindow::count(snapshot, node, &mut tasks)?;
-                    for task in tasks.drain(..) {
-                        visit(node, task);
+                Ok(())
+            };
+            match selection {
+                Some(ids) => ids.iter().copied().try_for_each(scan),
+                None => {
+                    let mut all = snapshot.prepare_cached("SELECT DISTINCT node_id FROM ping_node")?;
+                    let mut rows = all.query([])?;
+                    while let Some(row) = rows.next()? {
+                        scan(row.get(0)?)?;
                     }
+                    Ok(())
                 }
             }
-            Ok(())
         })
     }
 
@@ -705,15 +651,10 @@ impl Db {
         min_window_secs: i64,
     ) -> Result<HashMap<i64, (String, f64)>> {
         let mut worst = HashMap::new();
-        if node_ids.is_empty() {
-            return Ok(worst);
-        }
         self.visit_probe_windows(Some(node_ids), now, min_window_secs, |node, task| {
-            if task.samples > 0 {
-                let pct = 100.0 * task.losses as f64 / task.samples as f64;
-                if worst.get(&node).is_none_or(|(_, cur)| pct > *cur) {
-                    worst.insert(node, (task.name, pct));
-                }
+            let pct = 100.0 * task.losses as f64 / task.samples as f64;
+            if worst.get(&node).is_none_or(|(_, cur)| pct > *cur) {
+                worst.insert(node, (task.name, pct));
             }
         })?;
         Ok(worst)
@@ -778,6 +719,15 @@ mod tests {
         let tasks = db.ping_tasks()?;
         assert!(tasks[0].nodes.is_empty());
         assert_eq!(tasks[1].nodes, [b]);
+
+        task.nodes = vec![a, b, b];
+        task.base = Some(Vec::new());
+        db.save_ping_task(&task)?;
+        assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
+        task.base = Some(task.nodes.clone());
+        task.nodes = vec![a, 999];
+        assert!(db.save_ping_task(&task).is_err());
+        assert_eq!(db.ping_tasks()?[0].nodes, [a, b]);
         Ok(())
     }
 

@@ -116,6 +116,13 @@ impl Failures {
         true
     }
 
+    fn inventory<'a, T: 'a>(&mut self, items: impl IntoIterator<Item = &'a T>, mut check: impl FnMut(&mut Self, &'a T)) {
+        for item in items {
+            check(self, item);
+        }
+        self.finish();
+    }
+
     fn finish(&mut self) {
         self.0.retain(|_, seen| std::mem::take(seen));
     }
@@ -152,6 +159,7 @@ impl Health {
 
 #[derive(Default)]
 struct NodeWatch {
+    present: bool,
     presence: Presence,
     health: Option<Box<Health>>,
 }
@@ -277,26 +285,48 @@ fn due_within(node: &Node, hub: &Zone, utc: DateTime<Utc>, days: i64) -> Option<
     (0..=days).contains(&left).then_some((end, left))
 }
 
+fn scheduled_note(
+    app: &App,
+    utc: DateTime<Utc>,
+    key: &str,
+    hour: u32,
+    weekly: bool,
+    build: impl FnOnce(&Zone) -> Result<Option<Note>>,
+) -> Result<Option<Note>> {
+    let zone = app.db.hub_zone();
+    let local = zone.local(utc);
+    let day = local.date_naive().to_string();
+    let due = local.hour() >= hour && (!weekly || local.weekday() == chrono::Weekday::Mon);
+    if due && app.db.get(key).as_ref() != Some(&day) && has_any_channel(app) {
+        let result = build(&zone)?;
+        // An empty expiry list counts as a completed run, a failed read does not.
+        app.db.set(key, &day)?;
+        Ok(result)
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
     let utc = now.with_timezone(&Utc);
-    let window = app.db.read_settings(AlertPolicy::notify_expiry);
-    let hub_tz = app.db.hub_zone();
-    let local = hub_tz.local(utc);
-    let today = local.date_naive().to_string();
-    const SENT: &str = "notify_expiry_sent";
-    if window == 0 || local.hour() < 9 || app.db.get(SENT).as_ref() == Some(&today) || !has_any_channel(app) {
-        return Ok(None);
+    match app.db.read_settings(AlertPolicy::notify_expiry) {
+        0 => Ok(None),
+        days => scheduled_note(app, utc, "notify_expiry_sent", 9, false, |zone| {
+            upcoming_note(app, utc, zone, days)
+        }),
     }
+}
+
+fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
     let allowed = group_filter(app);
-    let mut upcoming: Vec<_> = app.db.nodes()?.into_iter()
+    let mut upcoming: Vec<_> = app.db.watch_nodes()?.into_iter()
         .filter(|n| allowed(&n.group))
         .filter_map(|n| {
-            let (end, left) = due_within(&n, &hub_tz, utc, window)?;
+            let (end, left) = due_within(&n, zone, utc, window)?;
             Some((end, left, n.name, n.group))
         })
         .collect();
     upcoming.sort();
-    app.db.set(SENT, &today)?;
     let rows = upcoming.iter().map(|(exp, left, name, group)| {
         let detail = match left {
             0 => format!("{exp} 今天到期"),
@@ -319,7 +349,7 @@ fn monthly_equivalent(price: f64, cycle: &str) -> f64 {
 }
 
 pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> {
-    let nodes = app.db.nodes()?;
+    let nodes = app.db.watch_nodes()?;
     let traffic = app.db.all_traffic();
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
@@ -383,23 +413,15 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
 
 pub fn fleet_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
     let utc = now.with_timezone(&Utc);
-    let sched = app.db.get("digest_schedule").unwrap_or_default();
-    if !matches!(sched.as_str(), "daily" | "weekly") {
-        return Ok(None);
+    match app.db.get("digest_schedule").as_deref() {
+        Some(schedule @ ("daily" | "weekly")) => {
+            let hour = app.db.read_settings(AlertPolicy::digest_hour) as u32;
+            scheduled_note(app, utc, DIGEST_SENT, hour, schedule == "weekly", |_| {
+                build_fleet_digest(app, utc).map(Some)
+            })
+        }
+        _ => Ok(None),
     }
-    let target_hr = app.db.read_settings(AlertPolicy::digest_hour) as u32;
-    let local = app.db.hub_zone().local(utc);
-    let today = local.date_naive();
-    if local.hour() < target_hr || (sched == "weekly" && today.weekday() != chrono::Weekday::Mon) {
-        return Ok(None);
-    }
-    let day_key = today.to_string();
-    if app.db.get(DIGEST_SENT).as_deref() == Some(day_key.as_str()) || !has_any_channel(app) {
-        return Ok(None);
-    }
-    let note = build_fleet_digest(app, utc)?;
-    app.db.set(DIGEST_SENT, &day_key)?;
-    Ok(Some(note))
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
@@ -499,13 +521,7 @@ fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
 }
 
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
-    let nodes = app.db.nodes()?;
-    let active_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
-    st.nodes.retain(|id, _| active_ids.contains(id));
-    st.cooldowns.retain(|(id, _), ts| {
-        active_ids.contains(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
-    });
-
+    let nodes = app.db.watch_nodes()?;
     let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
     let grace = policy.notify_grace * 60;
     let armed = has_any_channel(app);
@@ -525,8 +541,8 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     let mut changes = Changes::default();
     for sample in &samples {
         let node = sample.node;
-        let presence = &mut st.nodes.entry(node.id).or_default().presence;
-        match presence.observe(sample, steady, grace, armed) {
+        let watch = st.nodes.entry(node.id).or_default();
+        match watch.presence.observe(sample, steady, grace, armed) {
             Reachability::Unchanged => {}
             Reachability::Recovered => {
                 app.db.set_down_since(node.id, 0)?;
@@ -540,70 +556,79 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
                 changes.record(node, true, format!("最后上报 {}", format_clock(since, app.db.hub_zone())));
             }
         }
+        watch.present = true;
     }
+    // Use the persistent watch index as this sweep's membership set.
+    st.nodes.retain(|_, watch| std::mem::take(&mut watch.present));
+    st.cooldowns.retain(|(id, _), ts| {
+        st.nodes.contains_key(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
+    });
     let mut notes = Vec::new();
     changes.append_to(&mut notes, ("offline", "🔴", "离线"), ("online", "恢复在线"));
-    sweep_traffic(app, st, &samples, &active_ids, armed, policy.notify_traffic, &mut notes)?;
-    sweep_metrics_and_health(app, st, &samples, armed, now, &policy, &mut notes);
+    let cycle = Cycle { app, armed, now, policy };
+    notes.extend(cycle.traffic(st, &samples)?);
+    cycle.health(st, &samples, &mut notes);
     Ok(notes)
 }
 
-fn sweep_traffic(
-    app: &App,
-    st: &mut WatchState,
-    samples: &[Sample<'_>],
-    active_ids: &HashSet<i64>,
+struct Cycle<'a> {
+    app: &'a App,
     armed: bool,
-    pct_limit: i64,
-    notes: &mut Vec<Note>,
-) -> Result<()> {
-    let raw_state = app.db.get(TRAFFIC_ALERTED);
-    let parsed: Option<BTreeMap<i64, (String, i64)>> =
-        raw_state.as_deref().and_then(|s| serde_json::from_str(s).ok());
-    let initialized = parsed.is_some();
-    let mut tracker = parsed.unwrap_or_default();
-    tracker.retain(|id, _| active_ids.contains(id));
+    now: i64,
+    policy: AlertPolicy,
+}
 
-    let mut candidates = samples.iter()
-        .filter(|s| armed && pct_limit > 0 && s.visible() && s.node.traffic_limit > 0)
-        .peekable();
-    // No quota to check: still prune and persist the tracker, but skip the fleet query.
-    let traffic = candidates.peek().map(|_| app.db.all_traffic());
-    let alerts = candidates.filter_map(|sample| {
-        let node = sample.node;
-        let t = traffic.as_ref()?.get(&node.id)?;
-        let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
-        let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
-        let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
-        let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
-        if prior != Some(tier) {
-            tracker.insert(node.id, (t.month_start.clone(), tier));
-        }
-        (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
-            (
-                node.name.as_str(),
-                node.group.as_str(),
-                format!(
-                    "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
-                    format_gb(used, node.traffic_base),
-                    format_gb(node.traffic_limit, node.traffic_base),
-                    t.month_start
-                ),
-            )
-        })
-    });
-    let note = pack_note("traffic", "⚠️", "流量提醒", alerts);
+impl Cycle<'_> {
+    fn traffic(&self, st: &mut WatchState, samples: &[Sample<'_>]) -> Result<Option<Note>> {
+        let app = self.app;
+        let pct_limit = self.policy.notify_traffic;
+        let raw_state = app.db.get(TRAFFIC_ALERTED);
+        let parsed: Option<BTreeMap<i64, (String, i64)>> =
+            raw_state.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let initialized = parsed.is_some();
+        let mut tracker = parsed.unwrap_or_default();
+        tracker.retain(|id, _| st.nodes.contains_key(id));
 
-    let serialized = serde_json::to_string(&tracker)?;
-    if raw_state.as_ref() != Some(&serialized) {
-        if let Err(err) = app.db.set(TRAFFIC_ALERTED, &serialized) {
-            st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
-            return Ok(());
+        let mut candidates = samples.iter()
+            .filter(|s| self.armed && pct_limit > 0 && s.visible() && s.node.traffic_limit > 0)
+            .peekable();
+        // No quota to check: still prune and persist the tracker, but skip the fleet query.
+        let traffic = candidates.peek().map(|_| app.db.all_traffic());
+        let alerts = candidates.filter_map(|sample| {
+            let node = sample.node;
+            let t = traffic.as_ref()?.get(&node.id)?;
+            let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
+            let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
+            let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
+            let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
+            if prior != Some(tier) {
+                tracker.insert(node.id, (t.month_start.clone(), tier));
+            }
+            (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
+                (
+                    node.name.as_str(),
+                    node.group.as_str(),
+                    format!(
+                        "已用 {share}%，{} / {}（{mode_lbl}），本期自 {} 起",
+                        format_gb(used, node.traffic_base),
+                        format_gb(node.traffic_limit, node.traffic_base),
+                        t.month_start
+                    ),
+                )
+            })
+        });
+        let note = pack_note("traffic", "⚠️", "流量提醒", alerts);
+
+        let serialized = serde_json::to_string(&tracker)?;
+        if raw_state.as_ref() != Some(&serialized) {
+            if let Err(err) = app.db.set(TRAFFIC_ALERTED, &serialized) {
+                st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
+                return Ok(None);
+            }
         }
+        st.traffic_err.succeeded();
+        Ok(note)
     }
-    st.traffic_err.succeeded();
-    notes.extend(note);
-    Ok(())
 }
 
 #[derive(Default)]
@@ -712,202 +737,185 @@ impl ItemSweep<'_> {
     }
 }
 
-fn sweep_metrics_and_health(
-    app: &App,
-    st: &mut WatchState,
-    samples: &[Sample<'_>],
-    armed: bool,
-    now: i64,
-    policy: &AlertPolicy,
-    notes: &mut Vec<Note>,
-) {
-    let cert_lim = policy.notify_cert;
-    let metric_req = required_sweeps(policy.notify_metric_mins);
-    let mut thresholds = GAUGES.map(|gauge| {
-        let (limit, required) = match gauge {
-            Gauge::Cpu => (policy.notify_cpu, metric_req),
-            Gauge::Mem => (policy.notify_mem, metric_req),
-            Gauge::Disk => (policy.notify_disk, metric_req),
-            Gauge::Loss => (policy.notify_loss, required_sweeps(policy.notify_loss_mins)),
-        };
-        Threshold { gauge, limit, required, changes: Changes::default() }
-    });
-
-    if cert_lim <= 0 {
-        st.cert_days_sent.clear();
+impl Cycle<'_> {
+    // A ping can precede the first metrics report.
+    fn losses(&self, samples: &[Sample<'_>]) -> Option<HashMap<i64, (String, f64)>> {
+        if !self.armed || self.policy.notify_loss <= 0 {
+            return None;
+        }
+        let eligible = samples.iter().filter(|s| s.online && s.visible() && s.node.notify);
+        let ids: Vec<_> = eligible.map(|s| s.node.id).collect();
+        ids.first()?;
+        self.app.db.recent_ping_loss(&ids, self.now).ok()
     }
 
-    let mut loss_nodes = Vec::new();
-    let mut containers = Vec::new();
-    let mut smart = Vec::new();
-    let mut services = Changes::default();
-    let mut oom = Vec::new();
-    let mut homelab = Changes::default();
+    fn health(&self, st: &mut WatchState, samples: &[Sample<'_>], notes: &mut Vec<Note>) {
+        let Self { app, armed, now, ref policy } = *self;
+        let cert_lim = policy.notify_cert;
+        let metric_req = required_sweeps(policy.notify_metric_mins);
+        let mut thresholds = GAUGES.map(|gauge| {
+            let (limit, required) = match gauge {
+                Gauge::Cpu => (policy.notify_cpu, metric_req),
+                Gauge::Mem => (policy.notify_mem, metric_req),
+                Gauge::Disk => (policy.notify_disk, metric_req),
+                Gauge::Loss => (policy.notify_loss, required_sweeps(policy.notify_loss_mins)),
+            };
+            Threshold { gauge, limit, required, changes: Changes::default() }
+        });
 
-    for sample in samples {
-        let node = sample.node;
-        let slot = &mut st.nodes.entry(node.id).or_default().health;
-        if armed && (!node.notify || !sample.in_group) {
-            *slot = None;
-            continue;
-        }
-        // With no previous health state there is nothing to pause or reset.
-        if slot.is_none() && (!armed || !sample.online || sample.muted) {
-            continue;
-        }
-        let health = slot.get_or_insert_with(Box::default);
-        for threshold in &thresholds {
-            if threshold.limit <= 0 {
-                health.gauges[threshold.gauge as usize] = Latch::default();
-            }
-        }
-        for (enabled, active) in [
-            (policy.notify_container, &mut health.containers),
-            (policy.notify_smart, &mut health.disks),
-            (policy.notify_service, &mut health.services),
-            (policy.notify_homelab, &mut health.homelab),
-        ] {
-            if !enabled {
-                active.0.clear();
-            }
-        }
-        if !policy.notify_oom {
-            health.oom = None;
-        }
-        if !armed {
-            continue;
-        }
-        if !sample.online || sample.muted {
-            for latch in &mut health.gauges {
-                latch.streak = 0;
-            }
-            continue;
-        }
-        // Ping results can arrive before a connected agent's first metrics report.
-        if thresholds[Gauge::Loss as usize].limit > 0 {
-            loss_nodes.push(node);
-        }
-        let Some(rep) = sample.report.as_deref() else { continue };
-        let name = node.name.as_str();
-        let group = node.group.as_str();
-
-        for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
-            threshold.read(health, node, rep);
+        if cert_lim <= 0 {
+            st.cert_days_sent.clear();
         }
 
-        let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
-        if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
-            let seen = &mut health.containers;
-            for c in list.iter().filter(|c| !c.name.is_empty() && container_unhealthy(c)) {
-                if items.transition(seen, "c", &c.name, true).is_some() {
-                    let msg = if c.status.is_empty() {
-                        format!("容器 {} 异常（{}）", c.name, c.state)
-                    } else {
-                        format!("容器 {} 异常（{} · {}）", c.name, c.state, c.status)
-                    };
-                    containers.push((name, group, msg));
+        let losses = self.losses(samples);
+        let mut containers = Vec::new();
+        let mut smart = Vec::new();
+        let mut services = Changes::default();
+        let mut oom = Vec::new();
+        let mut homelab = Changes::default();
+
+        for sample in samples {
+            let node = sample.node;
+            let slot = &mut st.nodes.entry(node.id).or_default().health;
+            if armed && (!node.notify || !sample.in_group) {
+                *slot = None;
+                continue;
+            }
+            // With no previous health state there is nothing to pause or reset.
+            if slot.is_none() && (!armed || !sample.online || sample.muted) {
+                continue;
+            }
+            let health = slot.get_or_insert_with(Box::default);
+            for threshold in &thresholds {
+                if threshold.limit <= 0 {
+                    health.gauges[threshold.gauge as usize] = Latch::default();
                 }
             }
-            seen.finish();
-        }
-
-        if let Some(list) = rep.smart().filter(|_| policy.notify_smart) {
-            let seen = &mut health.disks;
-            for d in list.iter().filter(|d| !d.device.is_empty()) {
-                if let Some(msg) = disk_alarm(seen, d) {
-                    smart.push((name, group, msg));
+            for (enabled, active) in [
+                (policy.notify_container, &mut health.containers),
+                (policy.notify_smart, &mut health.disks),
+                (policy.notify_service, &mut health.services),
+                (policy.notify_homelab, &mut health.homelab),
+            ] {
+                if !enabled {
+                    active.0.clear();
                 }
             }
-            seen.finish();
-        }
-
-        if let Some(list) = rep.services().filter(|_| policy.notify_service) {
-            let down = &mut health.services;
-            for svc in list {
-                let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
-                if key.is_empty() {
-                    continue;
+            if !policy.notify_oom {
+                health.oom = None;
+            }
+            if !armed {
+                continue;
+            }
+            if !sample.online || sample.muted {
+                for latch in &mut health.gauges {
+                    latch.streak = 0;
                 }
-                let Some(failed) = items.transition(down, "s", key, !svc.ok) else { continue };
-                let full_name;
-                let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
-                    (true, _) => key,
-                    (_, true) => &svc.name,
-                    _ => {
-                        full_name = format!("{} ({})", svc.name, svc.kind);
-                        &full_name
+                continue;
+            }
+            if let Some((probe, pct)) = losses.as_ref().and_then(|map| map.get(&node.id)) {
+                thresholds[Gauge::Loss as usize].sample(health, node, *pct, Some(probe));
+            }
+            let Some(rep) = sample.report.as_deref() else { continue };
+            let name = node.name.as_str();
+            let group = node.group.as_str();
+
+            for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
+                threshold.read(health, node, rep);
+            }
+
+            let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
+            if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
+                health.containers.inventory(list, |seen, c| {
+                    if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, "c", &c.name, true).is_some() {
+                        let msg = match c.status.as_str() {
+                            "" => format!("容器 {} 异常（{}）", c.name, c.state),
+                            status => format!("容器 {} 异常（{} · {status}）", c.name, c.state),
+                        };
+                        containers.push((name, group, msg));
                     }
-                };
-                let msg = match (failed, svc.detail.is_empty()) {
-                    (false, _) => format!("服务 {label} 已恢复正常"),
-                    (_, true) => format!("服务 {label} 异常停止"),
-                    _ => format!("服务 {label} 异常（{}）", svc.detail),
-                };
-                services.record(node, failed, msg);
+                });
             }
-            down.finish();
-        }
+            if let Some(list) = rep.smart().filter(|_| policy.notify_smart) {
+                health.disks.inventory(list, |seen, disk| {
+                    if !disk.device.is_empty() {
+                        smart.extend(disk_alarm(seen, disk).map(|msg| (name, group, msg)));
+                    }
+                });
+            }
 
-        if policy.notify_oom {
-            if let Some((delta, kills)) = health.new_kills(rep) {
-                let msg = format!("新增 {delta} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）");
-                oom.push((name, group, msg));
-            }
-        }
-
-        if policy.notify_homelab {
-            let seen = &mut health.homelab;
-            if let Some(ups) = rep.ups() {
-                let on_batt = ups.status.split_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
-                if let Some(failed) = items.transition(seen, "h", "ups", on_batt) {
-                    let action = if failed { "切换电池供电/低电量" } else { "市电已恢复" };
-                    let msg = format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct);
-                    homelab.record(node, failed, msg);
-                }
-            }
-            for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
-                let key = format!("zfs:{}", pool.name);
-                let bad = !pool.health.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
-                if let Some(failed) = items.transition(seen, "h", &key, bad) {
-                    let msg = if failed {
-                        format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors)
-                    } else {
-                        format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name)
+            if let Some(list) = rep.services().filter(|_| policy.notify_service) {
+                health.services.inventory(list, |down, svc| {
+                    let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
+                    let change = (!key.is_empty()).then(|| items.transition(down, "s", key, !svc.ok));
+                    let Some(Some(failed)) = change else { return };
+                    let full_name;
+                    let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
+                        (true, _) => key,
+                        (_, true) => &svc.name,
+                        _ => {
+                            full_name = format!("{} ({})", svc.name, svc.kind);
+                            &full_name
+                        }
                     };
-                    homelab.record(node, failed, msg);
+                    let msg = match (failed, svc.detail.is_empty()) {
+                        (false, _) => format!("服务 {label} 已恢复正常"),
+                        (_, true) => format!("服务 {label} 异常停止"),
+                        _ => format!("服务 {label} 异常（{}）", svc.detail),
+                    };
+                    services.record(node, failed, msg);
+                });
+            }
+
+            if policy.notify_oom {
+                if let Some((delta, kills)) = health.new_kills(rep) {
+                    let msg = format!("新增 {delta} 次内核 OOM 进程击杀（启动以来累计 {kills} 次）");
+                    oom.push((name, group, msg));
+                }
+            }
+
+            if policy.notify_homelab {
+                let seen = &mut health.homelab;
+                if let Some(ups) = rep.ups() {
+                    let on_batt = ups.status.split_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
+                    if let Some(failed) = items.transition(seen, "h", "ups", on_batt) {
+                        let action = if failed { "切换电池供电/低电量" } else { "市电已恢复" };
+                        let msg = format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct);
+                        homelab.record(node, failed, msg);
+                    }
+                }
+                for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
+                    let key = format!("zfs:{}", pool.name);
+                    let bad = !pool.health.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
+                    if let Some(failed) = items.transition(seen, "h", &key, bad) {
+                        let msg = if failed {
+                            format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors)
+                        } else {
+                            format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name)
+                        };
+                        homelab.record(node, failed, msg);
+                    }
                 }
             }
         }
-    }
 
-    if !armed {
-        return;
-    }
-    if !loss_nodes.is_empty() {
-        let ids: Vec<i64> = loss_nodes.iter().map(|n| n.id).collect();
-        if let Ok(losses) = app.db.recent_ping_loss(&ids, now) {
-            for node in loss_nodes {
-                let health = st.nodes.get_mut(&node.id).and_then(|state| state.health.as_deref_mut());
-                if let (Some(latches), Some((probe, pct))) = (health, losses.get(&node.id)) {
-                    thresholds[Gauge::Loss as usize].sample(latches, node, *pct, Some(probe));
-                }
-            }
+        if !armed {
+            return;
         }
-    }
-
-    let [cpu, mem, disk, loss] = thresholds;
-    cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
-    mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
-    disk.changes.append_to(notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
-    loss.changes.append_to(notes, ("loss", "📉", "探测丢包告警"), ("loss_ok", "探测丢包已恢复"));
-    notes.extend(pack_note("container", "🐳", "容器异常退出", containers));
-    notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", smart));
-    services.append_to(notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
-    notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
-    homelab.append_to(notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
-    if cert_lim > 0 {
-        notes.extend(certificate_alert(app, st, now, cert_lim));
+        let [cpu, mem, disk, loss] = thresholds;
+        cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
+        mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
+        disk.changes.append_to(notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
+        loss.changes.append_to(notes, ("loss", "📉", "探测丢包告警"), ("loss_ok", "探测丢包已恢复"));
+        notes.extend(pack_note("container", "🐳", "容器异常退出", containers));
+        notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", smart));
+        services.append_to(notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
+        notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
+        homelab.append_to(notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
+        if cert_lim > 0 {
+            notes.extend(certificate_alert(app, st, now, cert_lim));
+        }
     }
 }
 
@@ -1096,54 +1104,58 @@ mod tests {
     }
 
     #[test]
-    fn offline_flap_traffic_and_expiry_lifecycle() {
+    fn offline_flap_traffic_and_expiry_lifecycle() -> Result<()> {
         let app = test_app();
         let now = 1_000_000;
         let a = mk_node(&app, "a", true, now - 600);
         mk_node(&app, "b", true, now - 600);
         let mut st = WatchState::default();
+        let mut advance = |offset| {
+            let tick = now + offset;
+            run_sweep(&app, &mut st, tick, tick)
+        };
 
-        assert!(run_sweep(&app, &mut st, now, now).unwrap().is_empty());
-        assert!(run_sweep(&app, &mut st, now + 180, now + 180).unwrap().is_empty());
+        assert!(advance(0)?.is_empty());
+        assert!(advance(180)?.is_empty());
         arm(&app);
-        let down = run_sweep(&app, &mut st, now + 210, now + 210).unwrap();
+        let down = advance(210)?;
         assert_eq!(down.len(), 1);
         assert_eq!(down[0].event, "offline");
-        assert!(run_sweep(&app, &mut st, now + 240, now + 240).unwrap().is_empty());
+        assert!(advance(240)?.is_empty());
 
         online(&app, a);
-        let back = run_sweep(&app, &mut st, now + 900, now + 900).unwrap();
+        let back = advance(900)?;
         assert_eq!(back[0].event, "online");
 
         // Flapping requires FLAP_GRACE_SECS
         app.agents_mut().remove(&a);
-        assert!(run_sweep(&app, &mut st, now + 1_200, now + 1_200).unwrap().is_empty());
-        assert!(run_sweep(&app, &mut st, now + 1_800, now + 1_800).unwrap().is_empty());
+        assert!(advance(1_200)?.is_empty());
+        assert!(advance(1_800)?.is_empty());
         assert_eq!(
-            run_sweep(&app, &mut st, now + 1_200 + FLAP_GRACE_SECS, now + 1_200 + FLAP_GRACE_SECS)
-                .unwrap()[0]
+            advance(1_200 + FLAP_GRACE_SECS)?[0]
                 .event,
             "offline"
         );
 
         // Traffic step alerting
         let gb = 1i64 << 30;
-        app.db.update_node(a, &NodePatch { traffic_limit: Some(100 * gb), ..Default::default() }).unwrap();
-        app.db.set_traffic(a, &TrafficPatch { month_rx: Some(85 * gb), month_tx: Some(0), ..Default::default() }).unwrap();
-        app.db.set(TRAFFIC_ALERTED, "{}").unwrap();
-        let t_notes = run_sweep(&app, &mut st, now + 5_000, now + 5_000).unwrap();
+        app.db.update_node(a, &NodePatch { traffic_limit: Some(100 * gb), ..Default::default() })?;
+        app.db.set_traffic(a, &TrafficPatch { month_rx: Some(85 * gb), month_tx: Some(0), ..Default::default() })?;
+        app.db.set(TRAFFIC_ALERTED, "{}")?;
+        let t_notes = advance(5_000)?;
         assert!(t_notes.iter().any(|n| n.event == "traffic"));
 
         // Expiry digest
         let at9 = Local.with_ymd_and_hms(2026, 9, 15, 9, 0, 0).unwrap();
-        app.db.set_expiry(a, "2026-09-18").unwrap();
-        let exp = expiry_digest(&app, at9).unwrap().unwrap();
+        app.db.set_expiry(a, "2026-09-18")?;
+        let exp = expiry_digest(&app, at9)?.expect("expiry at 9");
         assert_eq!(exp.event, "expiry");
-        assert!(expiry_digest(&app, at9).unwrap().is_none());
+        assert!(expiry_digest(&app, at9)?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn hysteresis_hardware_service_oom_routing_and_digest() {
+    fn hysteresis_hardware_service_oom_routing_and_digest() -> Result<()> {
         let app = test_app();
         let ch_id = app
             .db
@@ -1156,69 +1168,62 @@ mod tests {
                 groups: "APAC".into(),
                 events: "load,hardware,service,oom".into(),
                 enabled: true,
-            })
-            .unwrap();
-        app.db.set("notify_cpu", "80").unwrap();
-        app.db.set("notify_container", "on").unwrap();
-        app.db.set("notify_cert", "14").unwrap();
+            })?;
+        app.db.set("notify_cpu", "80")?;
+        app.db.set("notify_container", "on")?;
+        app.db.set("notify_cert", "14")?;
 
         let now = 1_800_000_000;
         let id = mk_node(&app, "sg-1", true, now);
         app.db
-            .update_node(id, &NodePatch { group: Some("APAC".into()), price: Some(12.0), ..Default::default() })
-            .unwrap();
+            .update_node(id, &NodePatch { group: Some("APAC".into()), price: Some(12.0), ..Default::default() })?;
         online(&app, id);
 
         let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
-        let task = app.db.save_ping_task(&https).unwrap();
-        app.db.update_ping_task_meta(id, task, Some(200), Some(5), None).unwrap();
+        let task = app.db.save_ping_task(&https)?;
+        app.db.update_ping_task_meta(id, task, Some(200), Some(5), None)?;
 
-        let put_rep = |cpu: f64, oom: u64, ok: bool| {
+        let mut st = WatchState::default();
+        let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {
             let rep: Report = serde_json::from_value(json!({
                 "boot_id": "b1",
                 "cpu": cpu,
                 "oom_kills": oom,
                 "containers": [{"name": "app", "image": "x", "state": "dead", "status": "Dead"}],
                 "services": [{"name": "nginx", "kind": "systemd", "target": "systemd:nginx", "ok": ok, "detail": ""}]
-            }))
-            .unwrap();
-            app.agents_mut().get_mut(&id).unwrap().publish_report(rep);
+            }))?;
+            app.agents_mut().get_mut(&id).expect("connected node").publish_report(rep);
+            run_sweep(&app, &mut st, now + elapsed, elapsed)
         };
-
-        let mut st = WatchState::default();
-        put_rep(85.0, 1, false);
-        let n1 = run_sweep(&app, &mut st, now, 0).unwrap();
+        let n1 = publish(0, 85.0, 1, false)?;
         assert!(n1.iter().any(|n| n.event == "container"));
         assert!(n1.iter().any(|n| n.event == "service"));
         assert!(n1.iter().any(|n| n.event == "cert"));
-        let ch = app.db.notify_channel(ch_id).unwrap().unwrap();
-        let public = serde_json::to_value(&ch).unwrap();
+        let ch = app.db.notify_channel(ch_id)?.expect("saved channel");
+        let public = serde_json::to_value(&ch)?;
         assert_eq!(public["secret_set"], true);
         assert!(public.get("secret").is_none());
         assert_eq!(public["groups"], "APAC");
         assert!(channel_matches(&ch, n1.iter().find(|n| n.event == "container").unwrap()));
 
-        put_rep(86.0, 3, false);
-        let n2 = run_sweep(&app, &mut st, now + 30, 30).unwrap();
+        let n2 = publish(30, 86.0, 3, false)?;
         assert_eq!(n2.iter().map(|n| n.event).collect::<Vec<_>>(), ["oom"]);
 
-        put_rep(87.0, 3, true);
-        let n3 = run_sweep(&app, &mut st, now + 60, 60).unwrap();
+        let n3 = publish(60, 87.0, 3, true)?;
         assert!(n3.iter().any(|n| n.event == "cpu"));
         assert!(n3.iter().any(|n| n.event == "service" && n.title.contains("已恢复")));
 
         // Inside deadband (77 >= 75) stays alerting; below deadband (74 < 75) recovers
-        put_rep(77.0, 3, true);
-        assert!(run_sweep(&app, &mut st, now + 90, 90).unwrap().is_empty());
-        put_rep(74.0, 3, true);
-        let n4 = run_sweep(&app, &mut st, now + 120, 120).unwrap();
+        assert!(publish(90, 77.0, 3, true)?.is_empty());
+        let n4 = publish(120, 74.0, 3, true)?;
         assert_eq!(n4.iter().map(|n| n.event).collect::<Vec<_>>(), ["cpu_ok"]);
 
         // Fleet digest
-        app.db.set("digest_schedule", "daily").unwrap();
-        app.db.set("digest_hour", "8").unwrap();
-        let d = fleet_digest(&app, Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap()).unwrap().unwrap();
+        app.db.set("digest_schedule", "daily")?;
+        app.db.set("digest_hour", "8")?;
+        let d = fleet_digest(&app, Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
         assert!(d.message.contains("USD 12.00"));
+        Ok(())
     }
 
     #[test]

@@ -492,7 +492,7 @@ pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
     let now = Utc::now();
     let generated_at = now.timestamp();
     let incidents = app.db.public_incidents(None, generated_at).unwrap_or_default();
-    let fleet = export_fleet(&app, now, nodes.iter(), true);
+    let fleet = export_fleet(&app, now, &nodes, true);
     let summary = json!({
         "total": nodes.len(),
         "online": fleet.online,
