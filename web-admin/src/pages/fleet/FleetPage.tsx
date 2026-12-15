@@ -122,9 +122,10 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const [fullTable, setFullTable] = useState(false)
   const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
-  // With system fonts, resolve the wide cells before inserting the rows.
-  // A custom font still needs the browser's original layout-ready promise.
-  const [pendingFonts, setPendingFonts] = useState(() => document.fonts.size ? document.fonts.ready : null)
+  // Only front-load the width scan when addresses can widen the first
+  // layout. Preserve the compact table's paint order and wait for web fonts.
+  const [pendingFonts, setPendingFonts] = useState(() =>
+    document.fonts.size || !nodes.some(node => node.addresses?.length) ? document.fonts.ready : null)
   useEffect(() => { void pendingFonts?.then(() => setPendingFonts(null)) }, [pendingFonts])
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
