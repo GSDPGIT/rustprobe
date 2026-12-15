@@ -7,7 +7,28 @@ use axum::{
 use serde::Serialize;
 use serde_json::json;
 
-use super::guard::fail;
+use super::guard::{answer, fail, BodyResult};
+
+pub(crate) fn validated<T>(
+    body: BodyResult<T>, validate: impl FnOnce(T) -> Result<T, Response>,
+) -> Result<T, Response> {
+    let Json(input) = body.map_err(|error| answer(axum::http::StatusCode::BAD_REQUEST, error.body_text()))?;
+    validate(input)
+}
+
+// A successful insert stays successful if the subsequent optional read
+// fails. Schedule the first refresh after taking the response snapshot.
+pub(crate) fn inserted<T: Serialize>(
+    result: anyhow::Result<i64>,
+    read: impl FnOnce(i64) -> anyhow::Result<Option<T>>,
+    schedule: impl FnOnce(i64),
+) -> Response {
+    result.map_or_else(fail, |id| {
+        let data = read(id).ok().flatten();
+        schedule(id);
+        data.map_or_else(|| record(id), |row| Json(row).into_response())
+    })
+}
 
 pub(crate) fn ok() -> Response {
     Json(json!({ "ok": true })).into_response()

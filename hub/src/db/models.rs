@@ -99,6 +99,11 @@ pub(crate) mod defaults {
     pub fn reset_day() -> u32 { 1 }
     pub fn base() -> u32 { 1024 }
     pub fn protocol() -> String { "tcp".to_owned() }
+    pub fn watch_port() -> u16 { 443 }
+    pub fn watch_interval() -> i64 { 3600 }
+    pub fn alert_days() -> i64 { 14 }
+    pub fn provider() -> String { "cloudflare".into() }
+    pub fn address_mode() -> String { "ipv4".into() }
     pub fn push_interval() -> i64 { 300 }
     pub fn push_grace() -> i64 { 60 }
     pub fn alert_after() -> i64 { 3 }
@@ -346,34 +351,51 @@ impl<E, Clock> Transfer<E, Clock> {
     }
 }
 
-// The four manually adjustable counters have the same names as their
-// published values. Day totals and the next reset are server-owned.
+// The declaration controls wire order, editable columns and parameter
+// binding. Monthly counters may only carry over within the same period.
+// Day counters and reset times are never deserialized as manual inputs.
 macro_rules! traffic_model {
-    ($($field:ident),+) => {
+    (total: $($total:ident),+; period: $($month:ident),+; day: $($day:ident),+) => {
         #[derive(Deserialize, Default)]
         pub struct TrafficPatch {
-            $(pub $field: Option<i64>,)+
+            $(pub $total: Option<i64>,)+
+            $(pub $month: Option<i64>,)+
         }
 
         impl TrafficPatch {
-            pub fn has_negative(&self) -> bool {
-                $(self.$field.is_some_and(|n| n < 0))||+
+            pub(crate) fn has_negative(&self) -> bool {
+                [$(self.$total,)+ $(self.$month,)+].into_iter().flatten().any(|n| n < 0)
+            }
+
+            pub(super) fn apply(&self, conn: &rusqlite::Connection, id: i64, period: &str) -> anyhow::Result<()> {
+                let sql = concat!(
+                    "UPDATE traffic SET month_start = ?2",
+                    $(", ", stringify!($total), " = COALESCE(?, ", stringify!($total), ")",)+
+                    $(", ", stringify!($month), " = COALESCE(?, CASE WHEN month_start = ?2 THEN ",
+                        stringify!($month), " ELSE 0 END)",)+
+                    " WHERE node_id = ?1"
+                );
+                super::apply_sql(conn, sql, (id, period, $(self.$total,)+ $(self.$month,)+))
             }
         }
 
         #[derive(Serialize, Debug, Clone, Default, PartialEq)]
         pub struct Traffic {
-            $(pub $field: i64,)+
+            $(pub $total: i64,)+
+            $(pub $month: i64,)+
             pub month_start: String,
-            pub day_rx: i64,
-            pub day_tx: i64,
+            $(pub $day: i64,)+
             #[serde(skip)]
             pub next_reset: i64,
         }
     };
 }
 
-traffic_model!(total_rx, total_tx, month_rx, month_tx);
+traffic_model! {
+    total: total_rx, total_tx;
+    period: month_rx, month_tx;
+    day: day_rx, day_tx
+}
 
 impl Traffic {
     /// Keep the billed amount and the corresponding alert label in sync.
@@ -415,6 +437,30 @@ macro_rules! editor_input {
     };
     (@init) => { Default::default() };
     (@init $init:path) => { $init() };
+}
+
+pub(crate) use editor_input;
+
+// Both arrays are required. Omitting the editor's baseline must not
+// overwrite concurrent changes to a node's assignments.
+#[derive(Debug, Deserialize)]
+pub struct TaskSelection {
+    pub(super) tasks: Vec<i64>,
+    pub(super) base: Vec<i64>,
+}
+
+editor_input! {
+    IncidentBody {
+        required { title: String, }
+        optional {
+            body: String,
+            message: String,
+            severity: String,
+            status: String,
+            page_slug: String,
+            node_ids: Option<Vec<i64>> [deserialize_with = "deser_id_list"],
+        }
+    }
 }
 
 editor_input! {
@@ -742,8 +788,19 @@ pub struct IncidentInput {
 #[derive(Serialize, Debug, Clone)]
 pub struct CreatedApiKey { pub id: i64, pub name: String, pub prefix: String, pub scopes: String, pub key: String }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionMeta { pub expires_at: i64, pub user_id: i64, pub username: String, pub role: String, pub allowed_groups: String }
+read_model! {
+    #[derive(PartialEq, Eq)]
+    SessionMeta from session (row) {
+        ISSUED: "WHERE token_hash = ?1",
+        ACTIVE: "WHERE token_hash = ?1 AND expires_at > ?2 AND source <> ''",
+    } {
+        expires_at: i64,
+        user_id: i64,
+        username: String,
+        role: String,
+        allowed_groups: String,
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PanelUserInput { pub username: String, pub password_hash: Option<String>, pub role: String, pub allowed_groups: String }
@@ -776,8 +833,20 @@ impl DomainWatchRow {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct DomainWatchInput { pub name: String, pub domain: String, pub port: u16, pub expect_dns: String, pub interval_secs: i64, pub alert_days: i64 }
+editor_input! {
+    DomainWatchInput + Serialize {
+        required {
+            name: String,
+            domain: String,
+        }
+        optional {
+            port: u16 = "defaults::watch_port",
+            expect_dns: String,
+            interval_secs: i64 = "defaults::watch_interval" [alias = "check_interval"],
+            alert_days: i64 = "defaults::alert_days",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DomainWatchCheckResult {
@@ -877,11 +946,18 @@ impl PushCheckInput {
     }
 }
 
-#[derive(Serialize, Debug, Clone)]
-pub struct StatusSubscriberRow {
-    pub id: i64, pub page_slug: String, pub kind: String,
-    #[serde(skip_serializing)] pub target: String,
-    pub target_mask: String, pub created_at: i64,
+read_model! {
+    exposed StatusSubscriberRow from status_subscriber (row, key: &Keyring) {
+        ORDERED: "ORDER BY id DESC",
+        FOR_PAGE: "WHERE page_slug = ?1 OR page_slug = '' ORDER BY id DESC",
+    } {
+        page_slug: String,
+        kind: String,
+        #[serde(skip_serializing)]
+        target: String as target_enc => key.open(&row.next::<String>()?),
+        target_mask: String,
+        created_at: i64,
+    }
 }
 
 read_model! {
@@ -906,11 +982,36 @@ read_model! {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct DdnsRuleInput { pub node_id: i64, pub provider: String, pub zone_id: String, pub record_name: String, pub token: String, pub ip_mode: String, pub enabled: bool }
+editor_input! {
+    DdnsRuleInput {
+        required {
+            node_id: i64,
+            record_name: String,
+        }
+        optional {
+            provider: String = "defaults::provider",
+            zone_id: String,
+            token: String,
+            ip_mode: String = "defaults::address_mode",
+            enabled: bool = "defaults::enabled",
+        }
+    }
+}
 
-#[derive(Serialize, Debug, Clone)]
-pub struct WebPushSubRow { pub id: i64, pub scope: String, pub endpoint: String, pub p256dh: String, pub auth: String, pub created_at: i64 }
+read_model! {
+    exposed WebPushSubRow from webpush_subscription (row, key: &Keyring) {
+        ACTIVE: "AS w WHERE scope = ?1 AND (?1 <> 'admin' OR EXISTS (
+            SELECT 1 FROM session s WHERE s.token_hash = w.admin_session
+              AND s.role = 'admin' AND s.expires_at > ?2 AND s.source <> ''
+        )) ORDER BY id",
+    } {
+        scope: String,
+        endpoint: String,
+        p256dh: String => key.open(&row.next::<String>()?),
+        auth: String => key.open(&row.next::<String>()?),
+        created_at: i64,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProbeDiagSummary { pub icmp_ok: u32, pub tcp_http_total: u32, pub tcp_http_dead: u32, pub total: u32, pub dead: u32 }

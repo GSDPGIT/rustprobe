@@ -25,19 +25,23 @@ pub(crate) const REGISTER_LIMIT: i64 = 100;
 const HELD_TOKEN_HDR: &str = "x-node-token";
 
 pub(crate) fn zone_missing_or(fallback: &'static str) -> &'static str {
-    if Zone::missing_database() {
-        "这台机器没有时区数据，先装 tzdata 再设时区"
-    } else {
-        fallback
+    match Zone::missing_database() {
+        true => "这台机器没有时区数据，先装 tzdata 再设时区",
+        false => fallback,
     }
 }
 
-fn check_limits(day: Option<u32>, price: Option<f64>, cap: Option<i64>, base: Option<u32>) -> Option<&'static str> {
-    let bad_day = day.is_some_and(|d| !(1..=31).contains(&d));
-    let negative = price.is_some_and(|p| !p.is_finite() || p < 0.0) || cap.is_some_and(|limit| limit < 0);
-    bad_day.then_some("流量重置日要在 1 到 31 之间")
-        .or(negative.then_some("价格和流量上限不能是负数"))
-        .or(base.filter(|b| !matches!(b, 1000 | 1024)).map(|_| "流量计量只能是 1000 或 1024"))
+type Validation = Result<(), &'static str>;
+
+fn valid(condition: bool, problem: &'static str) -> Validation {
+    condition.then_some(()).ok_or(problem)
+}
+
+fn check_limits(day: Option<u32>, price: Option<f64>, cap: Option<i64>, base: Option<u32>) -> Validation {
+    valid(day.is_none_or(|d| (1..=31).contains(&d)), "流量重置日要在 1 到 31 之间")?;
+    let priced = price.is_none_or(|p| p.is_finite() && p >= 0.0);
+    valid(priced && cap.is_none_or(|n| n >= 0), "价格和流量上限不能是负数")?;
+    valid(matches!(base, None | Some(1000 | 1024)), "流量计量只能是 1000 或 1024")
 }
 
 pub(super) fn trim(text: &mut String) {
@@ -45,123 +49,115 @@ pub(super) fn trim(text: &mut String) {
     if value.len() != text.len() { *text = value.to_owned(); }
 }
 
-fn clean_group(group: &mut String) -> Option<&'static str> {
-    trim(group);
-    (group.chars().count() > MAX_GROUP_CHARS || group.chars().any(char::is_control))
-        .then_some("分组名最多 13 个字，不能含控制字符")
+fn clean_label(text: &mut String, limit: usize, message: &'static str) -> Validation {
+    trim(text);
+    valid(text.chars().enumerate().all(|(i, c)| i < limit && !c.is_control()), message)
 }
 
-fn clean_name(name: &mut String) -> Option<&'static str> {
-    trim(name);
-    match name.chars().take(MAX_NAME_CHARS + 1).count() {
-        0 => Some("请填写节点名称"),
-        n if n > MAX_NAME_CHARS => Some("节点名称最多 64 个字"),
-        _ => None,
-    }
+fn clean_group(text: &mut String) -> Validation {
+    clean_label(text, MAX_GROUP_CHARS, "分组名最多 13 个字，不能含控制字符")
 }
 
-fn normalize_code(value: &mut String, len: usize, allow_blank: bool) -> bool {
+fn clean_name(text: &mut String) -> Validation {
+    trim(text);
+    valid(!text.is_empty(), "请填写节点名称")?;
+    valid(text.chars().nth(MAX_NAME_CHARS).is_none(), "节点名称最多 64 个字")
+}
+
+fn code(value: &mut String, len: usize, blank: bool, message: &'static str) -> Validation {
     trim(value);
     value.make_ascii_uppercase();
-    (allow_blank && value.is_empty()) || (value.len() == len && value.bytes().all(|b| b.is_ascii_uppercase()))
+    let letters = value.len() == len && value.bytes().all(|b| b.is_ascii_uppercase());
+    valid(letters || (blank && value.is_empty()), message)
 }
 
-fn clean_billing(currency: Option<&mut String>, cycle: Option<&mut String>) -> Option<&'static str> {
-    if currency.is_some_and(|code| !normalize_code(code, 3, false)) {
-        return Some("货币要填三个字母的代码，如 USD、CNY、HKD");
+fn clean_billing(currency: Option<&mut String>, cycle: Option<&mut String>,
+                 reset: Option<u32>, zone: Option<&mut String>) -> Validation {
+    if let Some(unit) = currency {
+        code(unit, 3, false, "货币要填三个字母的代码，如 USD、CNY、HKD")?;
     }
-    if let Some(cyc) = cycle.filter(|c| *c != "once") {
-        let Some(label) = crate::runtime::canonical_cycle(cyc) else {
-            return Some("付款周期要是整月，在 1 个月到 100 年之间");
-        };
-        *cyc = label;
+    if let Some(period) = cycle.filter(|c| *c != "once") {
+        *period = crate::runtime::canonical_cycle(period)
+            .ok_or("付款周期要是整月，在 1 个月到 100 年之间")?;
     }
-    None
+    valid(reset.is_none_or(|secs| secs < 86_400), "重置时刻要在 00:00:00 到 23:59:59 之间")?;
+    if let Some(tz) = zone {
+        trim(tz);
+        Zone::parse(tz).ok_or_else(|| zone_missing_or("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"))?;
+    }
+    Ok(())
 }
 
-fn clean_reset_schedule(reset_time: Option<u32>, tz: Option<&mut String>) -> Option<&'static str> {
-    if reset_time.is_some_and(|secs| secs >= 86_400) {
-        return Some("重置时刻要在 00:00:00 到 23:59:59 之间");
+fn service_target(raw: &str) -> bool {
+    let Some((kind, value)) = raw.split_once(':') else { return false };
+    if kind == "port" {
+        return value.parse::<std::num::NonZeroU16>().is_ok();
     }
-    if let Some(name) = tz {
-        trim(name);
-        if Zone::parse(name).is_none() {
-            return Some(zone_missing_or("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"));
+    (1..=64).contains(&value.len()) && match kind {
+        "proc" => !value.contains(['/', '\\']),
+        "systemd" | "win_svc" => {
+            let extra = if kind == "systemd" { b'@' } else { b' ' };
+            value.bytes().all(|ch| ch == extra || ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
         }
+        _ => false,
     }
-    None
 }
 
-fn clean_probe_settings(watch_targets: Option<&mut String>, probe_extra: Option<i64>) -> Option<&'static str> {
-    if probe_extra.is_some_and(|v| !(0..=15).contains(&v)) {
-        return Some("扩展探测开关取值只能在 0 到 15 之间");
-    }
-    let targets = watch_targets?;
-    if targets.len() > 1024 || targets.chars().any(char::is_control) {
-        return Some("服务监控目标总长度最多 1024 字节，不能含控制字符");
-    }
-    let mut normalized = Vec::new();
-    for item in targets.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if normalized.len() >= agent_ws::MAX_SERVICES {
-            return Some("单个节点最多配置 32 个服务监控目标");
+fn clean_probes(list: Option<&mut String>, flags: Option<i64>) -> Validation {
+    valid(flags.is_none_or(|v| (0..=15).contains(&v)), "扩展探测开关取值只能在 0 到 15 之间")?;
+    if let Some(text) = list {
+        valid(text.len() <= 1024 && !text.chars().any(char::is_control),
+            "服务监控目标总长度最多 1024 字节，不能含控制字符")?;
+        let mut normalized = Vec::new();
+        for target in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            valid(normalized.len() < agent_ws::MAX_SERVICES, "单个节点最多配置 32 个服务监控目标")?;
+            valid(service_target(target), "服务监控目标格式应为 systemd:<单元>、proc:<进程名>、port:<端口> 或 win_svc:<服务名>")?;
+            normalized.push(target);
         }
-        let ok = match item.split_once(':') {
-            Some(("port", port)) => port.parse::<u16>().is_ok_and(|p| p > 0),
-            Some((kind, value)) if (1..=64).contains(&value.len()) => match kind {
-                "proc" => !value.contains(['/', '\\']),
-                "win_svc" | "systemd" => {
-                    let extra = if kind == "systemd" { b'@' } else { b' ' };
-                    value.bytes().all(|ch| ch == extra || ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        if !ok {
-            return Some("服务监控目标格式应为 systemd:<单元>、proc:<进程名>、port:<端口> 或 win_svc:<服务名>");
-        }
-        normalized.push(item);
+        *text = normalized.join(",");
     }
-    *targets = normalized.join(",");
-    None
+    Ok(())
 }
 
-fn clean_manual_pins(patch: &mut NodePatch) -> Option<&'static str> {
-    if patch.country_pin.as_mut().is_some_and(|cc| !normalize_code(cc, 2, true)) {
-        return Some("国家要填两个字母的代码，留空则自动识别");
+fn validate_patch(patch: &mut NodePatch) -> Validation {
+    if let Some(name) = &mut patch.name { clean_name(name)?; }
+    if let Some(group) = &mut patch.group { clean_group(group)?; }
+    if let Some(remark) = &mut patch.public_remark {
+        clean_label(remark, MAX_PUBLIC_REMARK_CHARS, "公开备注最多 100 个字，不能含控制字符")?;
     }
-    fn canonical(pin: &mut Option<String>, v6: bool, error: &'static str) -> Option<&'static str> {
-        let value = pin.as_mut()?;
-        trim(value);
-        match value.parse::<IpAddr>() {
-            Ok(addr) if addr.is_ipv6() == v6 => *value = addr.to_string(),
-            _ if value.is_empty() => (),
-            _ => return Some(error),
+    valid(patch.mute_until.is_none_or(|ts| ts >= 0), "维护截止时间不能是负数")?;
+    check_limits(patch.traffic_reset_day, patch.price, patch.traffic_limit, patch.traffic_base)?;
+    clean_billing(patch.currency.as_mut(), patch.billing_cycle.as_mut(),
+                  patch.traffic_reset_time, patch.billing_timezone.as_mut())?;
+    if let Some(cc) = &mut patch.country_pin {
+        code(cc, 2, true, "国家要填两个字母的代码，留空则自动识别")?;
+    }
+    for (value, ipv6, message) in [
+        (&mut patch.ipv4_pin, false, "IPv4 要填一个 IPv4 地址，或者留空"),
+        (&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"),
+    ] {
+        if let Some(pin) = value {
+            trim(pin);
+            if !pin.is_empty() {
+                let addr = pin.parse::<IpAddr>().ok().filter(|a| a.is_ipv6() == ipv6).ok_or(message)?;
+                *pin = addr.to_string();
+            }
         }
-        None
     }
-    canonical(&mut patch.ipv4_pin, false, "IPv4 要填一个 IPv4 地址，或者留空")
-        .or_else(|| canonical(&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"))
+    clean_probes(patch.watch_targets.as_mut(), patch.probe_extra)
 }
 
 pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
-    let invalid = patch.name.as_mut().and_then(clean_name)
-        .or_else(|| patch.group.as_mut().and_then(clean_group));
-    if invalid.is_some() { return invalid; }
-    if let Some(remark) = &mut patch.public_remark {
-        trim(remark);
-        if remark.chars().count() > MAX_PUBLIC_REMARK_CHARS || remark.chars().any(char::is_control) {
-            return Some("公开备注最多 100 个字，不能含控制字符");
-        }
-    }
-    if patch.mute_until.is_some_and(|ts| ts < 0) {
-        return Some("维护截止时间不能是负数");
-    }
-    check_limits(patch.traffic_reset_day, patch.price, patch.traffic_limit, patch.traffic_base)
-        .or_else(|| clean_billing(patch.currency.as_mut(), patch.billing_cycle.as_mut()))
-        .or_else(|| clean_reset_schedule(patch.traffic_reset_time, patch.billing_timezone.as_mut()))
-        .or_else(|| clean_manual_pins(patch))
-        .or_else(|| clean_probe_settings(patch.watch_targets.as_mut(), patch.probe_extra))
+    validate_patch(patch).err()
+}
+
+fn validate_create(node: &mut Node) -> Validation {
+    clean_name(&mut node.name)?;
+    check_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit), Some(node.traffic_base))?;
+    clean_group(&mut node.group)?;
+    clean_billing(Some(&mut node.currency), Some(&mut node.billing_cycle),
+                  Some(node.traffic_reset_time), Some(&mut node.billing_timezone))?;
+    clean_probes(Some(&mut node.watch_targets), Some(node.probe_extra))
 }
 
 pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
@@ -184,16 +180,8 @@ pub async fn create_node(
     let Ok(Json(mut node)) = body else {
         return bad("节点数据格式不对");
     };
-    if let Some(msg) = clean_name(&mut node.name)
-        .or_else(|| check_limits(
-            Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit), Some(node.traffic_base),
-        ))
-        .or_else(|| clean_group(&mut node.group))
-        .or_else(|| clean_billing(Some(&mut node.currency), Some(&mut node.billing_cycle)))
-        .or_else(|| clean_reset_schedule(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
-        .or_else(|| clean_probe_settings(Some(&mut node.watch_targets), Some(node.probe_extra)))
-    {
-        return bad(msg);
+    if let Err(problem) = validate_create(&mut node) {
+        return bad(problem);
     }
     let token = random_token();
     reply::field("id", app.db.create_node(&node, &token).inspect(|_| invalidate_snapshot(&app)))
@@ -201,10 +189,9 @@ pub async fn create_node(
 
 pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
     let remaining = deadline.saturating_sub(now);
-    if remaining > REGISTER_TTL_SECS + REGISTER_CLOCK_SKEW_SECS {
-        0
-    } else {
-        remaining.clamp(0, REGISTER_TTL_SECS)
+    match remaining {
+        n if n > REGISTER_TTL_SECS + REGISTER_CLOCK_SKEW_SECS => 0,
+        n => n.clamp(0, REGISTER_TTL_SECS),
     }
 }
 
@@ -219,11 +206,10 @@ fn script_error(err: impl Into<anyhow::Error>) -> Response {
 pub async fn agent_register(peer: PeerRequest, raw_name: String) -> Response {
     let (State(app), ConnectInfo(addr), headers) = peer;
     let remote = client_ip(&app, &headers, addr.ip());
-    let gate = &app.registrations;
-    if gate.locked(remote) {
-        return answer(StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again later");
+    match app.registrations.locked(remote) {
+        true => answer(StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again later"),
+        false => register(&app, remote, &headers, &raw_name).unwrap_or_else(script_error),
     }
-    register(&app, remote, &headers, &raw_name).unwrap_or_else(script_error)
 }
 
 fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyhow::Result<Response> {
@@ -323,7 +309,7 @@ fn operator_mute(
     use db::MuteResult::*;
     match app.db.mute_as_operator(&actor.0, ids, until) {
         Ok(Updated) => reply.saved(app, ids.len()),
-        Ok(NotFound) => reply.missing(),
+        Ok(NotFound) => answer(StatusCode::NOT_FOUND, reply.reason()),
         Ok(OutsideScope) => answer(StatusCode::FORBIDDEN, match reply {
             PatchReply::Single => "无权操作未授权分组的节点",
             _ => "包含未授权分组的节点，拒绝批量操作",
@@ -345,19 +331,15 @@ enum PatchReply {
 }
 
 impl PatchReply {
-    fn changed(self, result: anyhow::Result<bool>, success: impl FnOnce(Self) -> Response) -> Response {
-        match result {
-            Ok(true) => success(self),
-            Ok(false) => self.missing(),
-            Err(error) => fail(error),
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Single => super::guard::MISSING_NODE,
+            _ => MISSING_BATCH_NODE,
         }
     }
 
-    fn missing(self) -> Response {
-        match self {
-            Self::Single => no_such_node(),
-            _ => answer(StatusCode::NOT_FOUND, MISSING_BATCH_NODE),
-        }
+    fn changed(self, result: anyhow::Result<bool>, success: impl FnOnce(Self) -> Response) -> Response {
+        super::guard::on_change(result, Some(self.reason()), || success(self))
     }
 
     fn saved(self, app: &Shared, count: usize) -> Response {
@@ -548,13 +530,13 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
     })
     .await;
     invalidate_snapshot(&app);
-    Json(json!({
+    let report = json!({
         "ok": true,
         "affected": present_ids.len(),
         "rir_updated": rir_updated,
         "agent_notified": agent_notified,
-    }))
-    .into_response()
+    });
+    Json(report).into_response()
 }
 
 pub async fn batch_nodes_as(
@@ -586,8 +568,7 @@ pub async fn batch_nodes_as(
             };
             let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await;
             changes.map_or_else(fail, |count| {
-                agent_ws::push_ping_tasks(&app, None);
-                PatchReply::Affected.saved(&app, count)
+                super::probes::distribute(&app, None, || PatchReply::Affected.saved(&app, count))
             })
         }
         "reprobe" => batch_reprobe_nodes(app, ids).await,
@@ -604,7 +585,7 @@ pub struct Order {
 }
 
 pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {
-    reply::acknowledge(app.db.reorder_nodes(&order.ids).inspect(|_| invalidate_snapshot(&app)))
+    reply::acknowledge(app.db.reorder(db::Sequence::Nodes, &order.ids).inspect(|_| invalidate_snapshot(&app)))
 }
 
 pub(super) fn node_lookup_error(app: &App, id: i64, missing: impl FnOnce() -> Response) -> Option<Response> {
@@ -615,7 +596,7 @@ pub(super) fn node_lookup_error(app: &App, id: i64, missing: impl FnOnce() -> Re
     }
 }
 
-pub async fn delete_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_node((Admin(app), Path(id)): AdminPath) -> Response {
     node_change(app.db.delete_node(id), || {
         app.fleet.discard(&[id]);
         PatchReply::Single.saved(&app, 1)
@@ -626,7 +607,7 @@ pub(super) fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -
     PatchReply::Single.changed(result, |_| success())
 }
 
-pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn reset_token((Admin(app), Path(id)): AdminPath) -> Response {
     let token = random_token();
     node_change(app.db.reset_token(id, &token), || {
         app.agents_mut().remove(&id);
@@ -635,7 +616,7 @@ pub async fn reset_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     })
 }
 
-pub async fn node_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn node_token((Admin(app), Path(id)): AdminPath) -> Response {
     let result = app.db.node(id).map(|node| node.map(|row| row.token));
     result.map_or_else(fail, |token| token.map_or_else(no_such_node, |secret| {
         let private = [(header::CACHE_CONTROL, "no-store")];
@@ -644,8 +625,7 @@ pub async fn node_token(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 }
 
 pub async fn patch_traffic(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
+    (Admin(app), Path(id)): AdminPath,
     Json(patch): Json<TrafficPatch>,
 ) -> Response {
     if patch.has_negative() {

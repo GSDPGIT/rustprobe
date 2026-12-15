@@ -18,31 +18,27 @@ fn subscription_limit(
     cap: i64,
     message: &str,
 ) -> Result<()> {
-    let total: i64 = conn.prepare_cached(count)?.query_row([filter], |row| row.get(0))?;
-    if total >= cap {
-        refuse!("{message}");
-    }
+    let total = scalar::<i64>(conn, count, [filter])?;
+    require!(total < cap, "{message}");
     Ok(())
 }
 
 impl Db {
-    pub const MAX_STATUS_PAGES: i64 = 32;
-    pub const MAX_INCIDENTS: i64 = 200;
-    pub const MAX_STATUS_SUBSCRIBERS_PER_PAGE: i64 = 100;
-    pub const MAX_STATUS_SUBSCRIBERS_GLOBAL: i64 = 1000;
-    pub const MAX_STATUS_SUBSCRIBERS_PER_SOURCE: i64 = 5;
-    pub const MAX_WEBPUSH_SUBS: i64 = 500;
-    pub const MAX_WEBPUSH_SUBS_PER_SOURCE: i64 = 10;
-
-    pub fn status_pages(&self) -> Result<Vec<StatusPageRow>> {
-        read_rows(&self.reader(), StatusPageRow::ORDERED, [], StatusPageRow::decode)
+    projections_api! {
+        reader Vec status_pages() => StatusPageRow::ORDERED;
+        reader Option status_page_by_slug(slug: &str) => StatusPageRow::BY_SLUG;
+        reader Vec incidents() => IncidentRow::RECENT;
     }
 
-    pub fn status_page_by_slug(&self, slug: &str) -> Result<Option<StatusPageRow>> {
-        read_optional(&self.reader(), StatusPageRow::BY_SLUG, [slug], StatusPageRow::decode)
-    }
+    pub(crate) const MAX_STATUS_PAGES: i64 = 32;
+    pub(crate) const MAX_INCIDENTS: i64 = 200;
+    pub(crate) const MAX_STATUS_SUBSCRIBERS_PER_PAGE: i64 = 100;
+    pub(crate) const MAX_STATUS_SUBSCRIBERS_GLOBAL: i64 = 1000;
+    pub(crate) const MAX_STATUS_SUBSCRIBERS_PER_SOURCE: i64 = 5;
+    pub(crate) const MAX_WEBPUSH_SUBS: i64 = 500;
+    pub(crate) const MAX_WEBPUSH_SUBS_PER_SOURCE: i64 = 10;
 
-    pub fn status_page_by_domain(&self, domain: &str) -> Result<Option<StatusPageRow>> {
+    pub(crate) fn status_page_by_domain(&self, domain: &str) -> Result<Option<StatusPageRow>> {
         let domain = domain.trim().to_ascii_lowercase();
         if domain.is_empty() {
             return Ok(None);
@@ -50,7 +46,7 @@ impl Db {
         read_optional(&self.reader(), StatusPageRow::BY_DOMAIN, [domain], StatusPageRow::decode)
     }
 
-    pub fn create_status_page(&self, input: &StatusPageInput) -> Result<i64> {
+    pub(crate) fn create_status_page(&self, input: &StatusPageInput) -> Result<i64> {
         self.create_record("status_page", |tx| Self::create_status_page_in(tx, input))
     }
 
@@ -69,7 +65,7 @@ impl Db {
         Ok(id)
     }
 
-    pub fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
+    pub(crate) fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
         self.write(TransactionBehavior::Immediate, |tx| Self::update_status_page_in(tx, id, input))
     }
 
@@ -105,7 +101,7 @@ impl Db {
         read_optional(conn, "SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0))
     }
 
-    pub fn delete_status_page(&self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_status_page(&self, id: i64) -> Result<bool> {
         self.write(TransactionBehavior::Immediate, |tx| {
             let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
             Self::purge_status_subscriptions(tx, &slug)?;
@@ -119,11 +115,7 @@ impl Db {
         apply_sql(conn, "DELETE FROM webpush_sub WHERE scope = ?1 AND scope <> 'admin'", [slug])
     }
 
-    pub fn incidents(&self) -> Result<Vec<IncidentRow>> {
-        read_rows(&self.reader(), IncidentRow::RECENT, [], IncidentRow::decode)
-    }
-
-    pub fn public_incidents(&self, slug: Option<&str>, now: i64) -> Result<Vec<IncidentRow>> {
+    pub(crate) fn public_incidents(&self, slug: Option<&str>, now: i64) -> Result<Vec<IncidentRow>> {
         let snapshot = self.reader();
         match slug {
             Some(page) => read_rows(&snapshot, IncidentRow::PAGE, [page], IncidentRow::decode),
@@ -131,12 +123,12 @@ impl Db {
         }
     }
 
-    pub fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
+    pub(crate) fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
         let now = Utc::now().timestamp();
         let resolved_at = if input.status == "resolved" { now } else { 0 };
         let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         self.create_record("incident", |tx| {
-            let count: i64 = tx.query_row("SELECT COUNT(*) FROM incident", [], |r| r.get(0))?;
+            let count = super::table_size(tx, "incident")?;
             if count >= Self::MAX_INCIDENTS {
                 apply_sql(
                     tx,
@@ -155,7 +147,7 @@ impl Db {
         })
     }
 
-    pub fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
+    pub(crate) fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
         let now = Utc::now().timestamp();
         let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let resolved = input.status == "resolved";
@@ -172,25 +164,13 @@ impl Db {
 
     delete_by_id!(delete_incident, incident);
 
-    pub fn status_subscribers(&self, page_slug: Option<&str>) -> Result<Vec<StatusSubscriberRow>> {
-        let conn = self.reader();
-        let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<StatusSubscriberRow> {
-            let sealed: String = r.get(3)?;
-            Ok(StatusSubscriberRow {
-                id: r.get(0)?,
-                page_slug: r.get(1)?,
-                kind: r.get(2)?,
-                target: self.keyring.open(&sealed),
-                target_mask: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        };
-        let sql = "SELECT id, page_slug, kind, target_enc, target_mask, created_at FROM status_subscriber";
-        if let Some(slug) = page_slug {
-            let filtered = format!("{sql} WHERE page_slug = ?1 OR page_slug = '' ORDER BY id DESC");
-            return read_rows(&conn, &filtered, [slug], decode);
+    pub(crate) fn status_subscribers(&self, page_slug: Option<&str>) -> Result<Vec<StatusSubscriberRow>> {
+        let reader = self.reader();
+        let open = |row: &Row<'_>| StatusSubscriberRow::decode(row, &self.keyring);
+        match page_slug {
+            Some(slug) => read_rows(&reader, StatusSubscriberRow::FOR_PAGE, [slug], open),
+            None => read_rows(&reader, StatusSubscriberRow::ORDERED, [], open),
         }
-        read_rows(&conn, &format!("{sql} ORDER BY id DESC"), [], decode)
     }
 
     fn hmac_source_bucket(&self, purpose: &str, ip: IpAddr) -> String {
@@ -203,7 +183,7 @@ impl Db {
     }
 
     #[cfg(test)]
-    pub fn create_status_subscriber(&self, page_slug: &str, kind: &str, target: &str) -> Result<i64> {
+    pub(crate) fn create_status_subscriber(&self, page_slug: &str, kind: &str, target: &str) -> Result<i64> {
         self.insert_status_subscriber(page_slug, kind, target, "")
     }
 
@@ -272,28 +252,14 @@ impl Db {
 
     delete_by_id!(delete_status_subscriber, status_subscriber);
 
-    pub fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
-        let sql = "SELECT id, scope, endpoint, p256dh, auth, created_at
-             FROM webpush_subscription w WHERE scope = ?1
-               AND (?1 <> 'admin' OR EXISTS (
-                   SELECT 1 FROM session s WHERE s.token_hash = w.admin_session
-                     AND s.role = 'admin' AND s.expires_at > ?2 AND s.source <> ''
-               )) ORDER BY id";
-        read_rows(&self.reader(), sql, params![scope, Utc::now().timestamp()], |r| {
-            let p256dh_enc: String = r.get(3)?;
-            let auth_enc: String = r.get(4)?;
-            Ok(WebPushSubRow {
-                id: r.get(0)?,
-                scope: r.get(1)?,
-                endpoint: r.get(2)?,
-                p256dh: self.keyring.open(&p256dh_enc),
-                auth: self.keyring.open(&auth_enc),
-                created_at: r.get(5)?,
-            })
+    pub(crate) fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
+        let at = Utc::now().timestamp();
+        read_rows(&self.reader(), WebPushSubRow::ACTIVE, params![scope, at], |row| {
+            WebPushSubRow::decode(row, &self.keyring)
         })
     }
 
-    pub fn upsert_webpush_sub(
+    pub(crate) fn upsert_webpush_sub(
         &self,
         scope: &str,
         endpoint: &str,
@@ -337,9 +303,7 @@ impl Db {
                 };
                 let exists: bool =
                     tx.query_row("SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug], |r| r.get(0))?;
-                if !exists {
-                    refuse!("状态页不存在");
-                }
+                require!(exists, "状态页不存在");
             }
 
             let owner_sess = session.filter(|_| is_admin).unwrap_or_default();
@@ -350,9 +314,7 @@ impl Db {
                     params![owner_sess, now],
                     |r| r.get(0),
                 )?;
-                if !valid_admin {
-                    refuse!("订阅管理端告警需要管理员会话");
-                }
+                require!(valid_admin, "订阅管理端告警需要管理员会话");
             }
 
             apply_sql(
@@ -395,9 +357,7 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let (total_cap, scope_cap) = if is_admin { (32, 32) } else { (Self::MAX_WEBPUSH_SUBS, 100) };
-            if total >= total_cap || per_scope >= scope_cap {
-                refuse!("该范围的 Web Push 订阅数量已达上限");
-            }
+            require!(total < total_cap && per_scope < scope_cap, "该范围的 Web Push 订阅数量已达上限");
 
             let id = next_id(tx, "webpush_subscription")?;
             let stored_src = if is_admin { "" } else { source_hash };
@@ -411,7 +371,7 @@ impl Db {
         })
     }
 
-    pub fn webpush_delivery_allowed(&self, id: i64) -> Result<bool> {
+    pub(crate) fn webpush_delivery_allowed(&self, id: i64) -> Result<bool> {
         Ok(self.reader().query_row(
             "SELECT EXISTS(
                SELECT 1 FROM webpush_subscription w WHERE w.id = ?1 AND (
@@ -427,7 +387,7 @@ impl Db {
         )?)
     }
 
-    pub fn webpush_subscription_active(
+    pub(crate) fn webpush_subscription_active(
         &self,
         scope: &str,
         endpoint: &str,
@@ -452,7 +412,7 @@ impl Db {
         }))
     }
 
-    pub fn unsubscribe_webpush(
+    pub(crate) fn unsubscribe_webpush(
         &self,
         scope: &str,
         endpoint: &str,
@@ -470,32 +430,27 @@ impl Db {
     delete_by_id!(delete_webpush_sub, webpush_subscription);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_page_rename_and_delete_purge_scoped_subscriptions() {
-        let db = Db::memory();
-        let sp_id = db
-            .create_status_page(&StatusPageInput {
-                slug: "vip".into(),
-                title: "VIP".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        db.create_status_subscriber("vip", "webhook", "https://hooks.example.com/a").unwrap();
-        let wp_id = db
-            .upsert_webpush_sub("status:vip", "https://push.example.com/1", "p256", "auth-secret", None)
-            .unwrap();
-        assert!(db.webpush_delivery_allowed(wp_id).unwrap());
-
-        db.update_status_page(
-            sp_id,
-            &StatusPageInput { slug: "vip2".into(), title: "VIP2".into(), ..Default::default() },
-        )
+#[test]
+fn status_page_rename_and_delete_purge_scoped_subscriptions() {
+    let db = Db::memory();
+    let sp_id = db
+        .create_status_page(&StatusPageInput {
+            slug: "vip".into(),
+            title: "VIP".into(),
+            ..Default::default()
+        })
         .unwrap();
-        assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
-        assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
-    }
+    db.create_status_subscriber("vip", "webhook", "https://hooks.example.com/a").unwrap();
+    let wp_id = db
+        .upsert_webpush_sub("status:vip", "https://push.example.com/1", "p256", "auth-secret", None)
+        .unwrap();
+    assert!(db.webpush_delivery_allowed(wp_id).unwrap());
+
+    db.update_status_page(
+        sp_id,
+        &StatusPageInput { slug: "vip2".into(), title: "VIP2".into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
+    assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
 }

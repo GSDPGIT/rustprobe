@@ -126,20 +126,8 @@ pub async fn settings(
 }
 
 fn is_valid_site_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let Ok(url) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|h| !h.is_empty())
-        && url.username().is_empty()
-        && url.password().is_none()
-        && (url.path().is_empty() || url.path() == "/")
-        && url.query().is_none()
-        && url.fragment().is_none()
+    let value = raw.trim();
+    value.is_empty() || super::guard::site_origin(value).is_some()
 }
 
 fn validate_setting(app: &App, key: &str, raw: &Value) -> Option<String> {

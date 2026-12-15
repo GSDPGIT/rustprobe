@@ -8,13 +8,9 @@ use axum::body::Body;
 
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
-use super::uploads::{
-    accept_chunk, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
-};
+use super::uploads::{apply, Permit, Upload, MAX_THEME, THEMES};
 use crate::{auth::random_token, frontend};
-use tokio::sync::SemaphorePermit;
 
-const INSTALL_BUSY: &str = "另一项主题安装正在应用";
 const THEME_ARCHIVE: &str = "theme.tar.gz";
 const RELEASE_CACHE_SECS: i64 = 6 * 3_600;
 const RELEASE_RETRY_SECS: i64 = 600;
@@ -82,7 +78,7 @@ pub async fn versions(Admin(app): Admin) -> Json<Value> {
         "hub": env!("CARGO_PKG_VERSION"),
         "hub_latest": current.hub,
         "agent_latest": current.agent,
-        "notice": app.db.get("update_notice").as_deref() != Some("off"),
+        "notice": app.db.enabled_by_default("update_notice"),
     }))
 }
 
@@ -131,12 +127,8 @@ async fn sync_theme(
         None => None,
     };
     let tag = release.tag_name.as_str();
-    if !is_safe_segment(tag) {
-        refuse!("release 的 tag {tag:?} 不能出现在下载地址里");
-    }
-    if !release.assets.iter().any(|a| a.name == THEME_ARCHIVE) {
-        refuse!("release {tag} 里没有 {THEME_ARCHIVE}");
-    }
+    require!(is_safe_segment(tag), "release 的 tag {tag:?} 不能出现在下载地址里");
+    require!(release.assets.iter().any(|a| a.name == THEME_ARCHIVE), "release {tag} 里没有 {THEME_ARCHIVE}");
     let direct_url = format!("https://github.com/{slug}/releases/download/{tag}/{THEME_ARCHIVE}");
     let fetch_url = crate::proxied(app, direct_url.clone());
     let via_proxy = fetch_url != direct_url;
@@ -170,7 +162,7 @@ async fn sync_theme(
             false => refuse!("release {tag} 里的 {THEME_ARCHIVE} 不是 gzip 格式，包本身有问题，请联系主题作者"),
         }
     }
-    let permit = THEME_APPLY.try_acquire().map_err(|_| anyhow::Error::msg(crate::Shown(INSTALL_BUSY.into())))?;
+    let permit = THEMES.acquire().map_err(|msg| anyhow::Error::msg(crate::Shown(msg.into())))?;
     let theme = apply_package(app, permit, move |root| {
         frontend::install(root, std::io::Cursor::new(archive), expected.as_deref())
     }).await?;
@@ -180,37 +172,22 @@ async fn sync_theme(
 // The blocking task must own the permit even if the HTTP request is cancelled.
 async fn apply_package(
     app: &App,
-    permit: SemaphorePermit<'static>,
+    permit: Permit,
     install: impl FnOnce(&std::path::Path) -> anyhow::Result<frontend::Theme> + Send + 'static,
 ) -> anyhow::Result<frontend::Theme> {
     let root = app.web.themes.clone();
-    tokio::task::spawn_blocking(move || {
-        let _hold = permit;
-        install(&root)
-    }).await?
+    apply(permit, move || install(&root)).await
 }
 
-pub async fn upload_theme(
-    Admin(app): Admin,
-    Query(query): Query<ChunkRequest>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
-    let Ok(permit) = THEME_APPLY.try_acquire() else {
-        return answer(StatusCode::CONFLICT, INSTALL_BUSY);
+pub async fn upload_theme(request: Upload, body: Body) -> Response {
+    let paths = |app: &App| {
+        let local = |name: &str| app.web.themes.join(name).to_string_lossy().into_owned();
+        (local(".upload.tar.gz"), local(&format!(".installing-{}.tar.gz", &random_token()[..16])))
     };
-    let local_path = |name: &str| app.web.themes.join(name).to_string_lossy().into_owned();
-    let target = UploadTarget {
-        slot: &THEME_UPLOAD,
-        limit: MAX_THEME,
-        incoming: local_path(".upload.tar.gz"),
-        staged: local_path(&format!(".installing-{}.tar.gz", &random_token()[..16])),
+    let (app, staged, permit) = match THEMES.stage(request, body, paths).await {
+        Ok(upload) => upload,
+        Err(response) => return response,
     };
-    let staged = match accept_chunk(&app, &headers, query, body, target).await {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
-
     let installed = apply_package(&app, permit, move |root| {
         let result = std::fs::File::open(&staged).map_err(anyhow::Error::from)
             .and_then(|package| frontend::install(root, package, None));
@@ -220,7 +197,7 @@ pub async fn upload_theme(
     reply::field("theme", installed)
 }
 
-pub async fn update_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
+pub async fn update_theme((Admin(app), Path(short)): AdminPath<String>) -> Response {
     let installed = match frontend::installed_theme(&app, &short) {
         Ok(Some(theme)) => theme,
         Ok(None) => return bad("没有这个主题"),
@@ -240,21 +217,17 @@ pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> R
     reply::field("theme", result.map(|(_, theme)| theme))
 }
 
-pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    match frontend::preview(&app.web.themes, &short) {
-        Some(png) => {
-            let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
-            (headers, png).into_response()
-        }
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+pub async fn theme_preview((Admin(app), Path(short)): AdminPath<String>) -> Response {
+    let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
+    frontend::preview(&app.web.themes, &short)
+        .map_or_else(|| StatusCode::NOT_FOUND.into_response(), |image| (headers, image).into_response())
 }
 
-pub async fn delete_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    let Ok(_permit) = THEME_APPLY.try_acquire() else {
-        return answer(StatusCode::CONFLICT, INSTALL_BUSY);
-    };
-    reply::empty(frontend::remove(&app.web.themes, &short))
+pub async fn delete_theme((Admin(app), Path(short)): AdminPath<String>) -> Response {
+    match THEMES.acquire() {
+        Err(msg) => answer(StatusCode::CONFLICT, msg),
+        Ok(_permit) => reply::empty(frontend::remove(&app.web.themes, &short)),
+    }
 }
 
 fn config_storage_key(short: &str) -> Option<String> {
@@ -277,8 +250,7 @@ pub async fn theme_config(
 }
 
 pub async fn save_theme_config(
-    Admin(app): Admin,
-    Path(short): Path<String>,
+    (Admin(app), Path(short)): AdminPath<String>,
     Json(values): Json<serde_json::Map<String, Value>>,
 ) -> Response {
     match config_storage_key(&short) {

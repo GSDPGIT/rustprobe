@@ -39,7 +39,7 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
-use crate::db::deser_id_list;
+use crate::db::IncidentBody;
 
 pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     let authed_same_origin = !is_foreign_origin(&headers) && ViewerUser::from_headers(&app, &headers).is_some();
@@ -120,7 +120,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
 
 async fn page_matrix(hub: &Shared, at: i64, ids: HashSet<i64>) -> Value {
     let Ok(_permit) = HISTORY_GATE.try_acquire() else { return Value::Null };
-    let read = hub.db_task(move |db| db.latency_matrix_filtered(24, false, at, Some(&ids)));
+    let read = hub.db_task(move |db| db.latency_matrix(24, crate::db::ProbeScope::Selected(ids), at));
     read.await.unwrap_or(Value::Null)
 }
 
@@ -300,7 +300,7 @@ macro_rules! publication {
             reply::field($key, app.db.$query())
         }
 
-        pub async fn $delete(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+        pub async fn $delete((Admin(app), Path(id)): AdminPath) -> Response {
             super::changed(app.db.$remove(id), Some(concat!($label, "不存在")))
         }
 
@@ -340,23 +340,6 @@ publication! {
     list admin_list_status_pages => status_pages,
     delete admin_delete_status_page => delete_status_page,
     save admin_save_status_page(StatusPageBody) => validate_status_page, create_status_page, update_status_page
-}
-
-#[derive(Deserialize)]
-pub struct IncidentBody {
-    title: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    page_slug: String,
-    #[serde(default, deserialize_with = "deser_id_list")]
-    node_ids: Option<Vec<i64>>,
 }
 
 fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
@@ -471,8 +454,7 @@ pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {
 }
 
 pub async fn admin_delete_status_subscriber(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
+    (Admin(app), Path(id)): AdminPath,
 ) -> Response {
     crate::api::changed(app.db.delete_status_subscriber(id), Some("订阅记录不存在"))
 }

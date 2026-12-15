@@ -243,7 +243,7 @@ pub async fn create_api_key(
     reply::json(app.db.create_api_key(name, &scopes.join(",")))
 }
 
-pub async fn delete_api_key(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_api_key((Admin(app), Path(id)): AdminPath) -> Response {
     crate::api::changed(app.db.delete_api_key(id), Some("API Key 不存在"))
 }
 
@@ -643,7 +643,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
     }
 }
 
-pub async fn ops_identity(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn ops_identity((Admin(app), Path(id)): AdminPath) -> Response {
     let identity = app.agents()
         .get(&id)
         .and_then(|a| a.ops_identity.clone());
@@ -654,8 +654,7 @@ pub async fn ops_identity(Admin(app): Admin, Path(id): Path<i64>) -> Response {
 }
 
 pub async fn exec_node_ops(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
+    (Admin(app), Path(id)): AdminPath,
     body: super::BodyResult<OpsRequest>,
 ) -> Response {
     let Ok(Json(req)) = body else {

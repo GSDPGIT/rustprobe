@@ -12,8 +12,8 @@ use serde_json::Map;
 
 use crate::api::{answer, err, BodyResult, Shared};
 use crate::auth::Admin;
-use crate::db::{defaults, Db, GitOpsPushCheck, Node, NodePatch, PingTask, PushCheckInput, StatusPageRow};
-pub use crate::netdiag::DomainWatchBody as GitOpsDomainWatch;
+use crate::db::{defaults, editor_input, Db, GitOpsPushCheck, Node, NodePatch, PingTask, PushCheckInput, StatusPageRow};
+pub use crate::db::DomainWatchInput as GitOpsDomainWatch;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
@@ -157,17 +157,15 @@ fn default_interval() -> i64 {
 // Visibility is tri-state: an omitted flag must preserve a private node.
 macro_rules! node_settings {
     ($($field:ident: $ty:ty $(= $fallback:literal)?,)+) => {
-        #[derive(Serialize, Deserialize, Debug, Clone)]
-        pub struct GitOpsNode {
-            pub name: String,
-            #[serde(default)]
-            pub group: String,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            pub public: Option<bool>,
-            $(
-                #[serde(default $(= $fallback)?)]
-                pub $field: $ty,
-            )+
+        editor_input! {
+            GitOpsNode + Serialize {
+                required { name: String, }
+                optional {
+                    group: String,
+                    public: Option<bool> [skip_serializing_if = "Option::is_none"],
+                    $($field: $ty $(= $fallback)?,)+
+                }
+            }
         }
 
         impl From<Node> for GitOpsNode {
@@ -217,13 +215,11 @@ macro_rules! linked_config {
         required { $($key:ident: $key_ty:ty,)+ }
         $($field:ident: $kind:ty $(= $factory:literal)? $(=> $value:expr)?,)+
     }) => {
-        #[derive(Serialize, Deserialize, Debug, Clone)]
-        pub struct $name {
-            $(pub $key: $key_ty,)+
-            $(
-                #[serde(default $(= $factory)?)]
-                pub $field: $kind,
-            )+
+        editor_input! {
+            $name + Serialize {
+                required { $($key: $key_ty,)+ }
+                optional { $($field: $kind $(= $factory)?,)+ }
+            }
         }
 
         impl $name {
@@ -976,22 +972,22 @@ mod tests {
                 traffic_base: 1024,
                 traffic_mode: "sum".into(),
                 traffic_reset_day: 1,
-                notify: true,
+                notify: defaults::enabled(),
                 watch_targets: "systemd:nginx,port:443".into(),
                 probe_extra: 15,
             }],
-            ping_tasks: vec![GitOpsPingTask {
-                name: "Cloudflare Anycast".into(),
-                target: "1.1.1.1:443".into(),
-                kind: "tcp".into(),
-                interval: 60,
-                auto_join: true,
-                expect_code: 0,
-                expect_keyword: String::new(),
-                card_pin: true,
-                chain: "HK -> CF".into(),
-                nodes: vec!["HK-Edge-01".into()],
-            }],
+            ping_tasks: vec![GitOpsPingTask::export(
+                PingTask {
+                    auto_join: defaults::enabled(),
+                    chain: "HK -> CF".into(),
+                    card_pin: true,
+                    ..PingTask::fixture(1, "Cloudflare Anycast", "1.1.1.1:443", "tcp", 60)
+                },
+                |ids| {
+                    assert_eq!(ids, [1]);
+                    vec!["HK-Edge-01".into()]
+                },
+            )],
             domain_watches: vec![GitOpsDomainWatch {
                 name: "Main Domain".into(),
                 domain: "status.example.com".into(),
@@ -1005,11 +1001,7 @@ mod tests {
                 group_name: "Backup".into(),
                 interval_secs: 86400,
                 grace_secs: 600,
-                notify: true,
-                public: false,
-                node_name: String::new(),
-                chain: String::new(),
-                alert_after: 3,
+                ..GitOpsPushCheck::default()
             }],
             status_pages: vec![GitOpsStatusPage {
                 slug: "apac-core".into(),
@@ -1024,6 +1016,11 @@ mod tests {
             }],
         };
 
+        let probe = &sample.ping_tasks[0];
+        assert_eq!((probe.expect_code, probe.expect_keyword.as_str()), (0, ""));
+        let job = &sample.push_checks[0];
+        assert!(job.notify && !job.public && job.node_name.is_empty() && job.chain.is_empty());
+        assert_eq!(job.alert_after, 3);
         let yaml = to_yaml_string(&sample)?;
         let decoded = parse_yaml_or_json("yaml", &yaml)?;
         assert_eq!(decoded.nodes.len(), 1);
@@ -1104,13 +1101,9 @@ mod tests {
                 status_pages: vec![GitOpsStatusPage {
                     slug: "bad-logo".into(),
                     title: "Bad Logo".into(),
-                    subtitle: String::new(),
                     logo_url: bad_logo.into(),
-                    groups: String::new(),
-                    nodes: Vec::new(),
-                    show_hardware: false,
                     show_matrix: true,
-                    custom_domain: String::new(),
+                    ..GitOpsStatusPage::default()
                 }],
                 ..Default::default()
             };

@@ -11,6 +11,38 @@ use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
 
+// A reorder may only target a complete node list or a complete probe
+// list. The same rule checks both the inventory and the affected rows.
+#[derive(Clone, Copy)]
+pub(crate) enum Sequence {
+    Nodes,
+    Probes,
+}
+
+impl Sequence {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Nodes => "node",
+            Self::Probes => "ping_task",
+        }
+    }
+
+    fn store(self, tx: &Transaction<'_>, ids: &[i64]) -> Result<()> {
+        let table = self.table();
+        let sql = format!(
+            "UPDATE {table} SET sort = chosen.key FROM json_each(?1) AS chosen
+             WHERE {table}.id = chosen.value"
+        );
+        let count = tx.prepare_cached(&sql)?.execute([serde_json::to_string(ids)?])?;
+        Self::check_len(ids, count)
+    }
+
+    fn check_len(ids: &[i64], count: usize) -> Result<()> {
+        require!(count == ids.len(), "列表已在别处改动，刷新后再排序");
+        Ok(())
+    }
+}
+
 impl Node {
     pub(crate) fn region(&self) -> &str {
         match self.country_pin.as_str() {
@@ -201,7 +233,7 @@ fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option
 }
 
 impl super::Batch<'_> {
-    pub fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
+    pub(crate) fn touch_seen(&self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3]) -> Result<()> {
         let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
                    swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
                    WHERE id = ?1";
@@ -306,7 +338,7 @@ impl Db {
         read_rows(&self.conn(), query, args, |row| Ok(map_node_row(row, &self.keyring)))
     }
 
-    pub fn nodes(&self) -> Result<Vec<Node>> {
+    pub(crate) fn nodes(&self) -> Result<Vec<Node>> {
         self.inventory(Node::ORDERED, [])
     }
 
@@ -355,11 +387,11 @@ impl Db {
         }))
     }
 
-    pub fn node(&self, id: i64) -> Result<Option<Node>> {
+    pub(crate) fn node(&self, id: i64) -> Result<Option<Node>> {
         read_optional(&self.conn(), Node::BY_ID, [id], |row| Ok(map_node_row(row, &self.keyring)))
     }
 
-    pub fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
+    pub(crate) fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
         self.create_record("node", |tx| self.insert_node(tx, node, token))
     }
 
@@ -409,7 +441,7 @@ impl Db {
         Ok(id)
     }
 
-    pub fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
+    pub(crate) fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
         let (sealed, digest) = self.sealed_pair(key)?;
         self.publish_settings(|tx, updates| {
             let deadline = until.to_string();
@@ -423,7 +455,7 @@ impl Db {
         })
     }
 
-    pub fn register_node(&self, key: &str, node: &Node, token: &str) -> Result<Registration> {
+    pub(crate) fn register_node(&self, key: &str, node: &Node, token: &str) -> Result<Registration> {
         let digest = sha256_hex(key);
         if let Some(early) = check_registration_gate(&self.auth_reader(), &digest)? {
             return Ok(early);
@@ -443,16 +475,16 @@ impl Db {
         Ok(Registration::Created)
     }
 
-    pub fn touch_seen(&self, id: i64, ts: i64, capacities: [Option<i64>; 3]) -> Result<()> {
+    pub(crate) fn touch_seen(&self, id: i64, ts: i64, capacities: [Option<i64>; 3]) -> Result<()> {
         self.batched()?.touch_seen(id, ts, capacities)
     }
 
     #[cfg(test)]
-    pub fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
+    pub(crate) fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
         self.update_nodes(&[id], patch)
     }
 
-    pub fn update_nodes(&self, ids: &[i64], patch: &NodePatch) -> Result<bool> {
+    pub(crate) fn update_nodes(&self, ids: &[i64], patch: &NodePatch) -> Result<bool> {
         self.commit_if(TransactionBehavior::Deferred, |&changed| changed, |tx| {
             Self::update_nodes_in(tx, ids, patch)
         })
@@ -500,56 +532,30 @@ impl Db {
         }
         let at = target_end.unwrap_or(kept.len());
         kept.splice(at..at, moving);
-        Self::store_order(tx, "node", &kept)
+        Sequence::Nodes.store(tx, &kept)
     }
 
-    pub fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
+    pub(crate) fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
         self.change_one(
             "UPDATE node SET rbl_hits = ?2, rbl_checked_at = ?3 WHERE id = ?1",
             (id, rbl_hits, checked_at),
         )
     }
 
-    pub fn reorder_nodes(&self, ids: &[i64]) -> Result<()> {
-        self.reorder_table("node", ids)
-    }
-
-    pub fn reorder_ping_tasks(&self, ids: &[i64]) -> Result<()> {
-        self.reorder_table("ping_task", ids)
-    }
-
-    fn reorder_table(&self, table: &str, ids: &[i64]) -> Result<()> {
-        let distinct: HashSet<i64> = ids.iter().copied().collect();
-        if distinct.len() != ids.len() {
-            refuse!("排序里有重复的条目");
-        }
+    pub(crate) fn reorder(&self, list: Sequence, ids: &[i64]) -> Result<()> {
+        let mut seen = HashSet::with_capacity(ids.len());
+        require!(ids.iter().all(|id| seen.insert(id)), "排序里有重复的条目");
         self.write(TransactionBehavior::Deferred, |tx| {
-            Self::check_order(ids, super::table_size(tx, table)? as usize)?;
-            Self::store_order(tx, table, ids)
+            Sequence::check_len(ids, super::table_size(tx, list.table())? as usize)?;
+            list.store(tx, ids)
         })
     }
 
-    fn store_order(tx: &Transaction<'_>, table: &str, ids: &[i64]) -> Result<()> {
-        let sql = format!(
-            "UPDATE {table} SET sort = chosen.key FROM json_each(?1) AS chosen
-             WHERE {table}.id = chosen.value"
-        );
-        let count = tx.prepare_cached(&sql)?.execute([serde_json::to_string(ids)?])?;
-        Self::check_order(ids, count)
-    }
-
-    fn check_order(ids: &[i64], count: usize) -> Result<()> {
-        if count != ids.len() {
-            refuse!("列表已在别处改动，刷新后再排序");
-        }
-        Ok(())
-    }
-
-    pub fn delete_node(&self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_node(&self, id: i64) -> Result<bool> {
         Ok(self.delete_nodes(&[id])? != 0)
     }
 
-    pub fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
+    pub(crate) fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
         self.write(TransactionBehavior::Deferred, |tx| {
             let selection = serde_json::to_string(ids)?;
             let execute = |sql| tx.prepare_cached(sql)?.execute([&selection]);
@@ -559,7 +565,7 @@ impl Db {
         })
     }
 
-    pub fn reset_token(&self, id: i64, token: &str) -> Result<bool> {
+    pub(crate) fn reset_token(&self, id: i64, token: &str) -> Result<bool> {
         let (sealed, digest) = self.sealed_pair(token)?;
         let writer = self.conn();
         Self::check_unique(&writer, &digest, Some(id))?;
@@ -567,18 +573,15 @@ impl Db {
         Ok(writer.execute(sql, (id, sealed, digest))? > 0)
     }
 
-    pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
+    pub(crate) fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
         let statement = "SELECT id, token_hash FROM node WHERE token_hash = ?1";
-        match token {
-            "" => Ok(None),
-            _ => {
-                let digest = sha256_hex(token);
-                verified_lookup(&self.conn(), statement, &digest, |row| row.get(0))
-            }
+        if token.is_empty() {
+            return Ok(None);
         }
+        verified_lookup(&self.conn(), statement, "token_hash", &sha256_hex(token), |row| row.get(0))
     }
 
-    pub fn save_facts(&self, id: i64, facts: &Value, ip: &str, source: &str) -> Result<bool> {
+    pub(crate) fn save_facts(&self, id: i64, facts: &Value, ip: &str, source: &str) -> Result<bool> {
         let text = |k: &str| reported_text(facts.get(k).and_then(Value::as_str).unwrap_or(""), 128);
         let num = |k: &str| facts.get(k).and_then(Value::as_i64).unwrap_or(0);
         let conn = self.conn();
@@ -599,12 +602,12 @@ impl Db {
         Ok(empty && !source.is_empty())
     }
 
-    pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
+    pub(crate) fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
         let sql = "SELECT country = '' FROM node WHERE id = ?1 AND country_ip = ?2";
         Ok(read_optional(&self.current(), sql, (id, source), |row| row.get(0))?.unwrap_or(false))
     }
 
-    pub fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
+    pub(crate) fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
         let sql = "UPDATE node SET ip_rir_country = ?2, country_ip = ?3 WHERE id = ?1";
         self.change_one(sql, (id, cc, source))
     }
@@ -616,7 +619,7 @@ impl Db {
         read(&self.conn(), &zone, Utc::now())
     }
 
-    pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
+    pub(crate) fn all_traffic(&self) -> HashMap<i64, Traffic> {
         self.traffic_projection(|map: &mut HashMap<_, _>, id, meter| { map.insert(id, meter); })
     }
 
@@ -654,7 +657,7 @@ impl Db {
     }
 
     #[cfg(test)]
-    pub fn stored_traffic(&self, node_id: i64) -> Traffic {
+    pub(crate) fn stored_traffic(&self, node_id: i64) -> Traffic {
         let sql = concat!("SELECT ", counter_columns!(), " FROM traffic t WHERE node_id = ?1");
         let decode = |row: &Row<'_>| Traffic::read(row, 0, None);
         self.conn().query_row(sql, [node_id], decode).expect("traffic row exists")
@@ -694,24 +697,13 @@ impl Db {
         Ok(totals)
     }
 
-    pub fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {
+    pub(crate) fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {
         self.with_calendar(|conn, hub, now| {
             let sql = "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id = ?1";
             let schedule = read_optional(conn, sql, [node_id], |row| Ok(Schedule::load(row, 0)?.period(now, hub)))?;
             let Some(period) = schedule else { return Ok(false) };
             apply_sql(conn, "INSERT OR IGNORE INTO traffic (node_id) VALUES (?1)", [node_id])?;
-            apply_sql(
-                conn,
-                "UPDATE traffic
-                 SET total_rx = COALESCE(?2, total_rx),
-                     total_tx = COALESCE(?3, total_tx),
-                     month_rx = COALESCE(?4, CASE WHEN month_start = ?6 THEN month_rx ELSE 0 END),
-                     month_tx = COALESCE(?5, CASE WHEN month_start = ?6 THEN month_tx ELSE 0 END),
-                     month_start = ?6
-                 WHERE node_id = ?1",
-                params![node_id, patch.total_rx, patch.total_tx, patch.month_rx, patch.month_tx, period],
-            )?;
-            Ok(true)
+            patch.apply(conn, node_id, &period).map(|()| true)
         })
     }
 }
@@ -731,7 +723,7 @@ mod tests {
         let west = add("West", true)?;
         let hidden = add("east", false)?;
         let north = add("Ä", true)?;
-        db.reorder_nodes(&[north, west, hidden, east])?;
+        db.reorder(Sequence::Nodes, &[north, west, hidden, east])?;
         let select = |ids: &[i64], groups| -> Result<Vec<i64>> {
             let rows = db.page_nodes(ids, groups)?;
             assert!(rows.iter().all(|node| node.public && node.token.is_empty()));

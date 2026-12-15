@@ -55,7 +55,7 @@ macro_rules! session_guard {
 
             async fn from_request_parts(parts: &mut Parts, $state: &Shared) -> Result<Self, Response> {
                 let $meta = session_user($state, &parts.headers)
-                    .ok_or_else(|| answer(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"))?;
+                    .ok_or_else(|| answer(StatusCode::UNAUTHORIZED, EXPIRED))?;
                 $project
             }
         }
@@ -162,63 +162,76 @@ pub(crate) fn json_answer(status: StatusCode, payload: Value) -> Response {
 
 pub(crate) fn fail(error: impl Into<anyhow::Error>) -> Response {
     let err = error.into();
-    if let Some(shown) = err.downcast_ref::<crate::Shown>() {
-        info!("request refused: {err:#}");
-        answer(StatusCode::BAD_REQUEST, shown.0.clone())
-    } else {
-        warn!("request failed: {err:#}");
-        answer(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL)
+    match err.downcast_ref::<crate::Shown>() {
+        Some(problem) => {
+            info!("request refused: {err:#}");
+            bad(&problem.0)
+        }
+        None => {
+            warn!("request failed: {err:#}");
+            authored(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL)
+        }
     }
 }
 
 pub(crate) fn bad(message: &str) -> Response {
-    answer(StatusCode::BAD_REQUEST, message)
+    authored(StatusCode::BAD_REQUEST, message.to_owned())
 }
 
+pub(super) const MISSING_NODE: &str = "节点不存在，可能已被删除";
+
 pub(crate) fn no_such_node() -> Response {
-    answer(StatusCode::NOT_FOUND, "节点不存在，可能已被删除")
+    missing(Some(MISSING_NODE))
 }
 
 pub(crate) use super::reply::record as saved;
 
-pub(crate) fn updated(result: anyhow::Result<bool>, id: i64, missing: &str) -> Response {
-    match result {
-        Ok(true) => saved(id),
-        other => changed(other, Some(missing)),
-    }
+fn missing(reason: Option<&str>) -> Response {
+    let status = StatusCode::NOT_FOUND;
+    reason.map_or_else(|| status.into_response(), |msg| answer(status, msg))
 }
 
-/// Older endpoints rely on plain_errors to supply the text of a bare 404.
-/// Keep explicit resource-specific messages on endpoints that have them.
-pub(crate) fn changed(result: anyhow::Result<bool>, missing: Option<&str>) -> Response {
-    match result {
-        Ok(true) => super::reply::ok(),
-        Ok(false) => match missing {
-            Some(message) => answer(StatusCode::NOT_FOUND, message),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
-        Err(error) => fail(error),
-    }
+// Preserve the difference between empty legacy 404s and authored messages.
+// The callback publishes cache updates only after a committed change.
+pub(super) fn on_change(
+    result: anyhow::Result<bool>, reason: Option<&str>, success: impl FnOnce() -> Response,
+) -> Response {
+    result.map_or_else(fail, |applied| match applied {
+        true => success(),
+        false => missing(reason),
+    })
 }
 
-pub async fn plain_errors(response: Response) -> Response {
-    let code = response.status();
-    if !(code.is_client_error() || code.is_server_error())
-        || response.extensions().get::<AuthoredBody>().is_some()
-    {
-        return response;
-    }
-    let localized = match code {
-        StatusCode::UNAUTHORIZED => "登录已失效，请重新登录",
+pub(crate) fn updated(result: anyhow::Result<bool>, id: i64, reason: &str) -> Response {
+    on_change(result, Some(reason), || saved(id))
+}
+
+pub(crate) fn changed(result: anyhow::Result<bool>, reason: Option<&str>) -> Response {
+    on_change(result, reason, super::reply::ok)
+}
+
+const EXPIRED: &str = "登录已失效，请重新登录";
+
+fn error_text(code: StatusCode) -> &'static str {
+    match code {
+        StatusCode::UNAUTHORIZED => EXPIRED,
         StatusCode::NOT_FOUND => "请求的内容不存在",
         StatusCode::PAYLOAD_TOO_LARGE => "提交的内容过大",
-        s if s.is_server_error() => INTERNAL,
+        other if other.is_server_error() => INTERNAL,
         _ => "请求格式不对",
-    };
-    let (mut parts, _) = response.into_parts();
-    parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    Response::from_parts(parts, localized.into())
+    }
+}
+
+pub async fn plain_errors(mut response: Response) -> Response {
+    let status = response.status();
+    let unmarked = response.extensions().get::<AuthoredBody>().is_none();
+    if unmarked && (status.is_client_error() || status.is_server_error()) {
+        let headers = response.headers_mut();
+        headers.remove(header::CONTENT_LENGTH);
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        *response.body_mut() = error_text(status).into();
+    }
+    response
 }
 
 pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
@@ -234,21 +247,23 @@ pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
     })
 }
 
+// The site and provisioning endpoints require a bare origin. Probe
+// endpoints permit a path and query but never URL credentials.
+pub(super) fn http_url(raw: &str) -> Option<reqwest::Url> {
+    web_origin(raw).filter(|url| {
+        url.host_str().is_some_and(|host| !host.is_empty()) && url.username().is_empty() && url.password().is_none()
+    })
+}
+
+pub(super) fn site_origin(raw: &str) -> Option<reqwest::Url> {
+    http_url(raw).filter(|url| matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none())
+}
+
 pub(crate) fn https_domain(raw: &str) -> Option<reqwest::Url> {
-    let parsed = reqwest::Url::parse(raw).ok()?;
-    let domain_ok = parsed.domain().is_some_and(|d| d != "localhost" && !d.ends_with(".localhost"));
-    if parsed.scheme() == "https"
-        && domain_ok
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.path() == "/"
-        && parsed.query().is_none()
-        && parsed.fragment().is_none()
-    {
-        Some(parsed)
-    } else {
-        None
-    }
+    site_origin(raw).filter(|url| {
+        let remote = url.domain().is_some_and(|d| d != "localhost" && !d.ends_with(".localhost"));
+        remote && url.scheme() == "https" && url.path() == "/"
+    })
 }
 
 fn is_loopback_origin(origin: &str) -> bool {

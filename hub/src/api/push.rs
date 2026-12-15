@@ -77,7 +77,7 @@ pub async fn save_push_check(
     }
 }
 
-pub async fn delete_push_check(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_push_check((Admin(app), Path(id)): AdminPath) -> Response {
     crate::api::changed(app.db.delete_push_check(id), Some("被动心跳监控不存在"))
 }
 

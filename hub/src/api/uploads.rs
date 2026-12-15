@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use axum::body::Body;
 use tracing::info;
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use super::guard::{answer, bad, fail, Admin};
 use super::views::invalidate_snapshot;
@@ -15,10 +16,10 @@ use crate::auth::{current_session, random_token};
 
 pub const MAX_CHUNK: usize = 8 * 1024 * 1024;
 pub const MAX_RESTORE: u64 = 1024 * 1024 * 1024;
-pub const MAX_THEME: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_THEME: u64 = 32 * 1024 * 1024;
 
 #[derive(Deserialize)]
-pub struct Chunk {
+pub(super) struct Chunk {
     pub(crate) offset: u64,
     pub(crate) total: u64,
 }
@@ -30,24 +31,55 @@ pub struct ChunkRequest {
     pub(crate) chunk: Chunk,
 }
 
-pub(crate) struct UploadSlot {
+struct UploadSlot {
     id: String,
     session: String,
     total: u64,
     touched: Instant,
 }
 
-static RESTORE_UPLOAD: tokio::sync::Mutex<Option<UploadSlot>> = tokio::sync::Mutex::const_new(None);
-static RESTORE_APPLY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-pub(crate) static THEME_UPLOAD: tokio::sync::Mutex<Option<UploadSlot>> =
-    tokio::sync::Mutex::const_new(None);
-pub(crate) static THEME_APPLY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(super) type Upload = (Admin, Query<ChunkRequest>, HeaderMap);
+pub(super) type Permit = SemaphorePermit<'static>;
 
-pub(crate) struct UploadTarget {
-    pub(crate) slot: &'static tokio::sync::Mutex<Option<UploadSlot>>,
-    pub(crate) limit: u64,
-    pub(crate) incoming: String,
-    pub(crate) staged: String,
+// A serial lane per destination. Hold the lease through the blocking
+// operation, even when the client disconnects after the last chunk.
+pub(super) struct Lane {
+    slot: Mutex<Option<UploadSlot>>,
+    permits: Semaphore,
+    limit: u64,
+    busy: &'static str,
+}
+
+static RESTORE: Lane = Lane::new(MAX_RESTORE, "另一项恢复正在应用");
+pub(super) static THEMES: Lane = Lane::new(MAX_THEME, "另一项主题安装正在应用");
+
+impl Lane {
+    const fn new(limit: u64, busy: &'static str) -> Self {
+        Self { slot: Mutex::const_new(None), permits: Semaphore::const_new(1), limit, busy }
+    }
+
+    pub(super) fn acquire(&'static self) -> Result<Permit, &'static str> {
+        self.permits.try_acquire().map_err(|_| self.busy)
+    }
+
+    pub(super) async fn stage(
+        &'static self, (Admin(app), Query(query), headers): Upload, body: Body,
+        paths: impl FnOnce(&App) -> (String, String),
+    ) -> Result<(Shared, String, Permit), Response> {
+        let permit = self.acquire().map_err(|msg| answer(StatusCode::CONFLICT, msg))?;
+        let (incoming, staged) = paths(&app);
+        accept_chunk(&app, &headers, query, body, self, &incoming, &staged).await?;
+        Ok((app, staged, permit))
+    }
+}
+
+pub(super) async fn apply<T: Send + 'static>(
+    permit: Permit, install: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let _hold = permit;
+        install()
+    }).await?
 }
 
 async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body) -> anyhow::Result<u64> {
@@ -58,59 +90,43 @@ async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body)
     {
         let bytes = part.context(crate::Shown("上传中断了，请重新上传".to_owned()))?;
         written += bytes.len() as u64;
-        if chunk.offset + written > chunk.total {
-            refuse!("这一片超出了声明的文件大小");
-        }
+        require!(written <= chunk.total - chunk.offset, "这一片超出了声明的文件大小");
         file.write_all(&bytes)?;
     }
     Ok(written)
 }
 
 pub(crate) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: Body) -> anyhow::Result<u64> {
-    if chunk.total == 0 || chunk.total > limit {
-        refuse!("文件必须在 1 字节到 {} MiB 之间", limit / 1024 / 1024);
-    }
-    if chunk.offset > chunk.total {
-        refuse!("分片位置越过了文件末尾");
-    }
+    require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / 1024 / 1024);
+    require!(chunk.offset <= chunk.total, "分片位置越过了文件末尾");
+    let initial = chunk.offset == 0;
     let mut opts = std::fs::OpenOptions::new();
-    if chunk.offset == 0 {
-        opts.write(true).create(true).truncate(true);
-    } else {
-        opts.append(true);
-    }
+    opts.write(initial).truncate(initial).create(initial).append(!initial);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
 
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            refuse!("这次上传已经不在了，请从头开始")
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let mut file = opts.open(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow::Error::msg(crate::Shown("这次上传已经不在了，请从头开始".into())),
+        _ => err.into(),
+    })?;
     let current_len = file.metadata()?.len();
-    if current_len != chunk.offset {
-        refuse!("分片接不上：已经收到 {current_len} 字节，这一片却从 {} 开始", chunk.offset);
-    }
-    match write_stream_chunk(&mut file, chunk, body).await {
-        Ok(added) => Ok(chunk.offset + added),
-        Err(err) => {
-            let _ = file.set_len(chunk.offset);
-            Err(err)
-        }
-    }
+    require!(current_len == chunk.offset, "分片接不上：已经收到 {current_len} 字节，这一片却从 {} 开始", chunk.offset);
+    write_stream_chunk(&mut file, chunk, body).await
+        .inspect_err(|_| { let _ = file.set_len(current_len); })
+        .map(|added| current_len + added)
 }
 
 // Return a staged file only for a complete upload. Every other outcome
 // already has an HTTP response, including successful partial chunks.
-pub(crate) async fn accept_chunk(
+async fn accept_chunk(
     app: &App,
     headers: &HeaderMap,
     query: ChunkRequest,
     body: Body,
-    target: UploadTarget,
-) -> Result<String, Response> {
+    target: &Lane,
+    incoming: &str,
+    staged: &str,
+) -> Result<(), Response> {
     let Some(session) = current_session(headers) else {
         return Err(answer(StatusCode::UNAUTHORIZED, "请重新登录"));
     };
@@ -125,7 +141,7 @@ pub(crate) async fn accept_chunk(
 
     let mut guard = target.slot.lock().await;
     if guard.as_ref().is_some_and(|slot| slot.touched.elapsed() > Duration::from_secs(300)) {
-        let _ = std::fs::remove_file(&target.incoming);
+        let _ = std::fs::remove_file(incoming);
         *guard = None;
     }
     if chunk.offset == 0 && guard.as_ref().is_none_or(|slot| slot.session == session) {
@@ -136,43 +152,32 @@ pub(crate) async fn accept_chunk(
             touched: Instant::now(),
         });
     }
-    let Some(active) = guard
-        .as_mut()
+    let active = guard.as_mut()
         .filter(|slot| slot.id == *uid && slot.session == session && slot.total == chunk.total)
-    else {
-        return Err(answer(StatusCode::CONFLICT, "分片不属于当前上传会话，请重新开始"));
-    };
+        .ok_or_else(|| answer(StatusCode::CONFLICT, "分片不属于当前上传会话，请重新开始"))?;
     active.touched = Instant::now();
 
-    let received = match tokio::time::timeout(
-        Duration::from_secs(60),
-        receive_chunk(&target.incoming, chunk, target.limit, body),
-    )
-    .await
-    {
-        Ok(Ok(len)) => len,
-        Ok(Err(err)) => return Err(fail(err)),
-        Err(_) => {
-            let _ = std::fs::remove_file(&target.incoming);
-            *guard = None;
-            return Err(answer(StatusCode::REQUEST_TIMEOUT, "分片上传超时，请重新开始"));
-        }
-    };
-    if received < chunk.total {
-        return Err(Json(json!({ "received": received })).into_response());
+    let append = receive_chunk(incoming, chunk, target.limit, body);
+    let size = tokio::time::timeout(Duration::from_secs(60), append).await.map_err(|_| {
+        let _ = std::fs::remove_file(incoming);
+        *guard = None;
+        answer(StatusCode::REQUEST_TIMEOUT, "分片上传超时，请重新开始")
+    })?.map_err(fail)?;
+    if size < chunk.total {
+        return Err(Json(json!({ "received": size })).into_response());
     }
 
     if !app.db.session_meta(&session).is_some_and(|m| m.role == "admin") {
-        let _ = std::fs::remove_file(&target.incoming);
+        let _ = std::fs::remove_file(incoming);
         *guard = None;
         return Err(answer(StatusCode::UNAUTHORIZED, "应用前会话已失效"));
     }
     *guard = None;
-    if let Err(err) = std::fs::rename(&target.incoming, &target.staged) {
-        let _ = std::fs::remove_file(&target.incoming);
+    if let Err(err) = std::fs::rename(incoming, staged) {
+        let _ = std::fs::remove_file(incoming);
         return Err(fail(err));
     }
-    Ok(target.staged)
+    Ok(())
 }
 
 fn temp_beside_db(app: &App, tag: &str) -> String {
@@ -213,60 +218,36 @@ pub async fn db_backup(Admin(app): Admin) -> Response {
     }
 }
 
-async fn apply_staged_restore(
-    app: &Shared,
-    source: &str,
-    permit: tokio::sync::SemaphorePermit<'static>,
-) -> anyhow::Result<()> {
-    let hub = app.clone();
-    let src = source.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let _hold = permit;
-        let outcome = (|| -> anyhow::Result<()> {
-            hub.db.check_backup(&src)?;
-            let conn = rusqlite::Connection::open(&src)?;
-            conn.execute_batch(
-                "BEGIN; DELETE FROM session; DELETE FROM webpush_subscription WHERE scope = 'admin'; COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
-            )?;
-            drop(conn);
-            hub.db.restore_from(&src)
-        })();
-        for path in [src.clone(), format!("{src}-wal"), format!("{src}-shm")] {
-            let _ = std::fs::remove_file(path);
-        }
-        outcome?;
-        info!("database restored from an uploaded backup");
-        hub.db.set("origin_cdn_only", "off")?;
-        hub.agents_mut().clear();
-        hub.fleet.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        invalidate_snapshot(&hub);
-        Ok(())
-    })
-    .await?
+fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
+    let outcome = (|| -> anyhow::Result<()> {
+        hub.db.check_backup(&src)?;
+        let conn = rusqlite::Connection::open(&src)?;
+        conn.execute_batch(
+            "BEGIN; DELETE FROM session; DELETE FROM webpush_subscription WHERE scope = 'admin'; COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        drop(conn);
+        hub.db.restore_from(&src)
+    })();
+    for path in [src.clone(), format!("{src}-wal"), format!("{src}-shm")] {
+        let _ = std::fs::remove_file(path);
+    }
+    outcome?;
+    info!("database restored from an uploaded backup");
+    hub.db.set("origin_cdn_only", "off")?;
+    hub.agents_mut().clear();
+    hub.fleet.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    invalidate_snapshot(&hub);
+    Ok(())
 }
 
-pub async fn db_restore(
-    Admin(app): Admin,
-    Query(query): Query<ChunkRequest>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
-    let Ok(permit) = RESTORE_APPLY.try_acquire() else {
-        return answer(StatusCode::CONFLICT, "另一项恢复正在应用");
-    };
-    let target = UploadTarget {
-        slot: &RESTORE_UPLOAD,
-        limit: MAX_RESTORE,
-        incoming: format!("{}.upload", app.db.file()),
-        staged: temp_beside_db(&app, "restoring"),
-    };
-    let staged = match accept_chunk(&app, &headers, query, body, target).await {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
-    match apply_staged_restore(&app, &staged, permit).await {
-        Ok(()) => Json(json!({ "ok": true, "sign_in_required": true })).into_response(),
-        Err(err) => fail(err),
+pub async fn db_restore(request: Upload, body: Body) -> Response {
+    let paths = |app: &App| (format!("{}.upload", app.db.file()), temp_beside_db(app, "restoring"));
+    match RESTORE.stage(request, body, paths).await {
+        Err(response) => response,
+        Ok((app, file, permit)) => {
+            let result = apply(permit, move || restore(app, file)).await;
+            super::reply::json(result.map(|()| json!({ "ok": true, "sign_in_required": true })))
+        }
     }
 }
 

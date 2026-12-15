@@ -9,44 +9,24 @@ use super::models::{
 };
 use super::schema::{is_encrypted_setting, next_id, setting, sha256_hex};
 
-fn decode_session_meta(row: &Row<'_>) -> rusqlite::Result<SessionMeta> {
-    Ok(SessionMeta { expires_at: row.get(0)?, user_id: row.get(1)?, username: row.get(2)?, role: row.get(3)?, allowed_groups: row.get(4)? })
-}
-
 impl Db {
-    pub const MAX_PASSKEYS: i64 = 32;
-    pub const MAX_API_KEYS: i64 = 64;
-    pub const MAX_PANEL_USERS: i64 = 64;
-
-    #[cfg(test)]
-    pub fn create_session(&self, token_hash: &str, expires_at: i64) -> Result<()> {
-        self.create_user_session(token_hash, expires_at, 0, "admin", "admin", "")
+    projections_api! {
+        conn Vec passkeys() => PasskeyInfo::ORDERED;
+        conn Option passkey_by_cred_id(cred_id: &str) => PasskeyRecord::BY_CREDENTIAL;
+        reader Vec api_keys() => ApiKeyInfo::RECENT;
+        reader Vec panel_users() => PanelUserRow::ORDERED;
     }
 
-    #[cfg(test)]
-    pub fn create_user_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        user_id: i64,
-        username: &str,
-        role: &str,
-        allowed_groups: &str,
-    ) -> Result<()> {
-        apply_sql(
-            &self.conn(),
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
-            params![token_hash, expires_at, user_id, username, role, allowed_groups],
-        )
-    }
+    pub(crate) const MAX_PASSKEYS: i64 = 32;
+    pub(crate) const MAX_API_KEYS: i64 = 64;
+    pub(crate) const MAX_PANEL_USERS: i64 = 64;
 
-    pub fn auth_setting(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) fn auth_setting(&self, key: &str) -> Result<Option<String>> {
         Ok(setting(&self.auth_reader(), key)?
             .map(|val| if is_encrypted_setting(key) { self.keyring.open(&val) } else { val }))
     }
 
-    pub fn create_password_session(&self, token_hash: &str, expires_at: i64, expected_hash: &str) -> Result<bool> {
+    pub(crate) fn create_password_session(&self, token_hash: &str, expires_at: i64, expected_hash: &str) -> Result<bool> {
         Self::insert_password_session(&self.conn(), token_hash, expires_at, expected_hash)
     }
 
@@ -65,7 +45,7 @@ impl Db {
         Ok(inserted > 0)
     }
 
-    pub fn create_verified_user_session(
+    pub(crate) fn create_verified_user_session(
         &self,
         token_hash: &str,
         expires_at: i64,
@@ -80,20 +60,12 @@ impl Db {
                  FROM panel_user WHERE id = ?3 AND username = ?4 AND password_hash = ?5",
                 params![token_hash, expires_at, user_id, expected_name, expected_hash],
             )?;
-            let meta = if inserted > 0 {
-                Some(tx.query_row(
-                    "SELECT expires_at, user_id, username, role, allowed_groups FROM session WHERE token_hash = ?1",
-                    [token_hash],
-                    decode_session_meta,
-                )?)
-            } else {
-                None
-            };
-            Ok(meta)
+            let session = (inserted > 0).then(|| tx.query_row(SessionMeta::ISSUED, [token_hash], SessionMeta::decode));
+            Ok(session.transpose()?)
         })
     }
 
-    pub fn create_sso_session(
+    pub(crate) fn create_sso_session(
         &self,
         token_hash: &str,
         expires_at: i64,
@@ -101,16 +73,15 @@ impl Db {
         subject: &str,
         expected_epoch: &str,
     ) -> Result<bool> {
-        let inserted = self.conn().execute(
+        self.change_one(
             "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
              SELECT ?1, ?2, 0, 'admin', 'admin', ?3, ?4
              WHERE COALESCE((SELECT value FROM setting WHERE key = ?3 || '_session_epoch'), '') = ?5",
             params![token_hash, expires_at, provider, subject, expected_epoch],
-        )?;
-        Ok(inserted > 0)
+        )
     }
 
-    pub fn create_passkey_session(
+    pub(crate) fn create_passkey_session(
         &self,
         token_hash: &str,
         expires_at: i64,
@@ -137,52 +108,42 @@ impl Db {
         })
     }
 
-    pub fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
-        let active = "SELECT expires_at, user_id, username, role, allowed_groups
-                      FROM session WHERE token_hash = ?1 AND expires_at > ?2 AND source <> ''";
+    pub(crate) fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
         let identity = (token_hash, Utc::now().timestamp());
-        read_optional(&self.auth_reader(), active, identity, decode_session_meta).unwrap_or_default()
+        read_optional(&self.auth_reader(), SessionMeta::ACTIVE, identity, SessionMeta::decode).unwrap_or_default()
     }
 
-    pub fn session_valid(&self, token_hash: &str) -> bool {
+    pub(crate) fn session_valid(&self, token_hash: &str) -> bool {
         self.session_meta(token_hash).is_some()
     }
 
-    pub fn sessions(&self) -> Result<Vec<(String, i64)>> {
+    pub(crate) fn sessions(&self) -> Result<Vec<(String, i64)>> {
         let sql = "SELECT token_hash, expires_at FROM session WHERE expires_at > ?1 AND source <> ''
                    ORDER BY expires_at DESC, token_hash";
         read_rows(&self.auth_reader(), sql, [Utc::now().timestamp()], |row| Ok((row.get(0)?, row.get(1)?)))
     }
 
-    pub fn drop_session(&self, token_hash: &str) -> Result<()> {
+    pub(crate) fn drop_session(&self, token_hash: &str) -> Result<()> {
         apply_sql(&self.conn(), "DELETE FROM session WHERE token_hash = ?1", [token_hash])
     }
 
-    pub fn replace_password(&self, hash: &str) -> Result<()> {
+    pub(crate) fn replace_password(&self, hash: &str) -> Result<()> {
         self.apply_settings(&[], Some(super::PasswordChange { digest: hash, replacement: None }))
     }
 
-    pub fn expire_sessions(&self) -> Result<()> {
+    pub(crate) fn expire_sessions(&self) -> Result<()> {
         apply_sql(&self.conn(), "DELETE FROM session WHERE expires_at <= ?1", [Utc::now().timestamp()])
     }
 
-    pub fn has_passkeys(&self) -> bool {
+    pub(crate) fn has_passkeys(&self) -> bool {
         self.has_passkeys.load(Ordering::Relaxed)
     }
 
-    pub fn passkeys(&self) -> Result<Vec<PasskeyInfo>> {
-        read_rows(&self.conn(), PasskeyInfo::ORDERED, [], PasskeyInfo::decode)
-    }
-
-    pub fn passkey_cred_ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn passkey_cred_ids(&self) -> Result<Vec<String>> {
         read_rows(&self.conn(), "SELECT cred_id FROM passkey ORDER BY id", [], |row| row.get(0))
     }
 
-    pub fn passkey_by_cred_id(&self, cred_id: &str) -> Result<Option<PasskeyRecord>> {
-        read_optional(&self.conn(), PasskeyRecord::BY_CREDENTIAL, [cred_id], PasskeyRecord::decode)
-    }
-
-    pub fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
+    pub(crate) fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         super::check_capacity(&tx, "passkey", Self::MAX_PASSKEYS, |cap| format!("Passkey 最多绑定 {cap} 把"))?;
@@ -197,7 +158,7 @@ impl Db {
         Ok(id)
     }
 
-    pub fn delete_passkey(&self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_passkey(&self, id: i64) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
@@ -208,11 +169,7 @@ impl Db {
         Ok(removed > 0)
     }
 
-    pub fn api_keys(&self) -> Result<Vec<ApiKeyInfo>> {
-        read_rows(&self.reader(), ApiKeyInfo::RECENT, [], ApiKeyInfo::decode)
-    }
-
-    pub fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
+    pub(crate) fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
         let key_plain = format!("rustprobe_{}", hex::encode(rand::random::<[u8; 24]>()));
         let prefix: String = key_plain.chars().take("rustprobe_".len() + 8).collect();
         let digest = sha256_hex(&key_plain);
@@ -233,14 +190,14 @@ impl Db {
 
     delete_by_id!(delete_api_key, api_key);
 
-    pub fn verify_api_key(&self, raw_key: &str, required_scope: &str) -> Result<bool> {
+    pub(crate) fn verify_api_key(&self, raw_key: &str, required_scope: &str) -> Result<bool> {
         // Already issued credentials are matched by their full digest, never by prefix alone.
         let namespace = raw_key.split_once('_').map(|(prefix, _)| prefix);
         if raw_key.len() < 16 || !matches!(namespace, Some("rustprobe" | "lp")) {
             return Ok(false);
         }
         let sql = "SELECT id, key_hash, scopes, last_used_at FROM api_key WHERE key_hash = ?1";
-        let candidate = verified_lookup(&self.reader(), sql, &sha256_hex(raw_key), |row| {
+        let candidate = verified_lookup(&self.reader(), sql, "key_hash", &sha256_hex(raw_key), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
         })?;
         Ok(candidate.is_some_and(|(id, scopes, last)| {
@@ -256,17 +213,13 @@ impl Db {
         }))
     }
 
-    pub fn panel_users(&self) -> Result<Vec<PanelUserRow>> {
-        read_rows(&self.reader(), PanelUserRow::ORDERED, [], PanelUserRow::decode)
-    }
-
-    pub fn panel_user_by_username(&self, username: &str) -> Result<Option<PanelUserRecord>> {
+    pub(crate) fn panel_user_by_username(&self, username: &str) -> Result<Option<PanelUserRecord>> {
         let norm = username.trim().to_ascii_lowercase();
         if norm.is_empty() { return Ok(None); }
         read_optional(&self.reader(), PanelUserRecord::BY_USER, [norm], PanelUserRecord::decode)
     }
 
-    pub fn create_panel_user(
+    pub(crate) fn create_panel_user(
         &self,
         username: &str,
         password_hash: &str,
@@ -290,7 +243,7 @@ impl Db {
         )
     }
 
-    pub fn update_panel_user(&self, id: i64, input: &PanelUserInput) -> Result<bool> {
+    pub(crate) fn update_panel_user(&self, id: i64, input: &PanelUserInput) -> Result<bool> {
         let norm = input.username.trim().to_ascii_lowercase();
         let rotating_pw = input.password_hash.is_some();
         let pw_hash = input.password_hash.as_deref().unwrap_or("");
@@ -321,16 +274,40 @@ impl Db {
         })
     }
 
-    pub fn touch_panel_user_login(&self, id: i64, now: i64) -> Result<()> {
+    pub(crate) fn touch_panel_user_login(&self, id: i64, now: i64) -> Result<()> {
         apply_sql(&self.conn(), "UPDATE panel_user SET last_login_at = ?2 WHERE id = ?1", params![id, now])
     }
 
-    pub fn delete_panel_user(&self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_panel_user(&self, id: i64) -> Result<bool> {
         self.write(TransactionBehavior::Deferred, |tx| {
             apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
             let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
             Ok(removed > 0)
         })
+    }
+}
+
+#[cfg(test)]
+impl Db {
+    pub(crate) fn create_session(&self, token_hash: &str, expires_at: i64) -> Result<()> {
+        self.create_user_session(token_hash, expires_at, 0, "admin", "admin", "")
+    }
+
+    pub(crate) fn create_user_session(
+        &self,
+        token_hash: &str,
+        expires_at: i64,
+        user_id: i64,
+        username: &str,
+        role: &str,
+        allowed_groups: &str,
+    ) -> Result<()> {
+        apply_sql(
+            &self.conn(),
+            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
+            params![token_hash, expires_at, user_id, username, role, allowed_groups],
+        )
     }
 }
 

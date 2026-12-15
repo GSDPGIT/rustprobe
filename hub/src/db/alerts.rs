@@ -4,16 +4,14 @@ use super::sql::*;
 use super::models::{AlertLogInput, AlertLogRow, NotifyChannelInput, NotifyChannelRow};
 
 impl Db {
+    projections_api! {
+        conn Vec notify_channels() => NotifyChannelRow::ORDERED using keyring;
+        conn Option notify_channel(id: i64) => NotifyChannelRow::BY_ID using keyring;
+        conn Option alert_log(id: i64) => AlertLogRow::BY_ID;
+    }
+
     pub const MAX_NOTIFY_CHANNELS: i64 = 64;
     pub const MAX_ALERT_LOGS: i64 = 500;
-
-    pub fn notify_channels(&self) -> Result<Vec<NotifyChannelRow>> {
-        read_rows(&self.conn(), NotifyChannelRow::ORDERED, [], |row| NotifyChannelRow::decode(row, &self.keyring))
-    }
-
-    pub fn notify_channel(&self, id: i64) -> Result<Option<NotifyChannelRow>> {
-        read_optional(&self.conn(), NotifyChannelRow::BY_ID, [id], |row| NotifyChannelRow::decode(row, &self.keyring))
-    }
 
     sealed_resource! {
         notify_channel (self, input: NotifyChannelInput),
@@ -67,10 +65,6 @@ impl Db {
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {
         let cap = limit.clamp(1, Self::MAX_ALERT_LOGS as usize) as i64;
         read_rows(&self.reader(), AlertLogRow::RECENT, [cap], AlertLogRow::decode)
-    }
-
-    pub fn alert_log(&self, id: i64) -> Result<Option<AlertLogRow>> {
-        read_optional(&self.conn(), AlertLogRow::BY_ID, [id], AlertLogRow::decode)
     }
 
     pub fn clear_alert_logs(&self) -> Result<()> {

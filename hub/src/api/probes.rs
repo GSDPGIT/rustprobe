@@ -36,12 +36,7 @@ pub(crate) fn is_tcp_target(target: &str) -> bool {
 }
 
 fn is_http_target(target: &str) -> bool {
-    reqwest::Url::parse(target).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some_and(|host| !host.is_empty())
-            && url.username().is_empty()
-            && url.password().is_none()
-    })
+    super::guard::http_url(target).is_some()
 }
 
 fn clean_icmp_host(raw: &str) -> Option<String> {
@@ -105,7 +100,7 @@ pub async fn ping_tasks_view(viewer: ViewerUser, State(app): State<Shared>) -> R
 }
 
 pub async fn reorder_ping_tasks(Admin(app): Admin, Json(order): Json<Order>) -> Response {
-    reply::acknowledge(app.db.reorder_ping_tasks(&order.ids))
+    reply::acknowledge(app.db.reorder(crate::db::Sequence::Probes, &order.ids))
 }
 
 impl PingTask {
@@ -160,6 +155,13 @@ impl PingTask {
     }
 }
 
+// Publish only after successful persistence, to every node for a task
+// edit or to the individual node for an assignment edit.
+pub(super) fn distribute(app: &App, recipient: Option<i64>, respond: impl FnOnce() -> Response) -> Response {
+    agent_ws::push_ping_tasks(app, recipient);
+    respond()
+}
+
 fn persist_task(app: &Shared, mut task: PingTask) -> Response {
     if let Err(reason) = task.prepare_editor() {
         return bad(&reason);
@@ -173,52 +175,34 @@ pub async fn save_ping_task(Admin(app): Admin, Json(task): Json<PingTask>) -> Re
 }
 
 pub async fn update_ping_task(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
-    Json(mut task): Json<PingTask>,
+    (Admin(app), Path(id)): AdminPath,
+    Json(task): Json<PingTask>,
 ) -> Response {
-    task.id = id;
-    persist_task(&app, task)
+    persist_task(&app, PingTask { id, ..task })
 }
 
-#[derive(Deserialize)]
-pub struct NodeProbes {
-    tasks: Vec<i64>,
-    base: Vec<i64>,
-}
-
-pub async fn reprobe_node(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn reprobe_node((Admin(app), Path(id)): AdminPath) -> Response {
     if let Some(error) = super::nodes::node_lookup_error(&app, id, no_such_node) {
         return error;
     }
-    let agent_notified = agent_ws::push_reprobe(&app, &[id]) > 0;
-    let rir = agent_ws::refresh_node_rir_country(&app, id).await;
+    let notified = agent_ws::push_reprobe(&app, &[id]) != 0;
+    let country = agent_ws::refresh_node_rir_country(&app, id).await.unwrap_or_default();
     invalidate_snapshot(&app);
-    Json(json!({
-        "ok": true,
-        "ip_rir_country": rir.unwrap_or_default(),
-        "agent_notified": agent_notified,
-    }))
-    .into_response()
+    let report = json!({ "ok": true, "ip_rir_country": country, "agent_notified": notified });
+    Json(report).into_response()
 }
 
 pub async fn set_node_ping_tasks(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
-    body: super::BodyResult<NodeProbes>,
+    (Admin(app), Path(id)): AdminPath,
+    body: super::BodyResult<crate::db::TaskSelection>,
 ) -> Response {
     let Ok(Json(probes)) = body else {
         return bad("监控列表格式不对");
     };
-    node_change(app.db.set_node_ping_tasks(id, &probes.tasks, &probes.base), || {
-        agent_ws::push_ping_tasks(&app, Some(id));
-        reply::ok()
-    })
+    node_change(app.db.set_node_ping_tasks(id, &probes), || distribute(&app, Some(id), reply::ok))
 }
 
-pub async fn delete_ping_task(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_ping_task((Admin(app), Path(id)): AdminPath) -> Response {
     let result = app.db_task(move |db| db.delete_ping_task(id)).await;
-    reply::acknowledge(result.inspect(|_| {
-        agent_ws::push_ping_tasks(&app, None);
-    }))
+    result.map_or_else(super::fail, |()| distribute(&app, None, reply::ok))
 }

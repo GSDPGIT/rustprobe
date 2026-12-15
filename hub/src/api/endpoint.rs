@@ -16,6 +16,9 @@ pub(crate) use serde_json::{json, Value};
 
 pub(crate) use crate::{App, Shared};
 
+// Only for routes with the mandatory administrator check, before path
+// decoding. Optional and role-dependent extractors stay explicit.
+pub(crate) type AdminPath<T = i64> = (super::Admin, Path<T>);
 pub(crate) type SiteRequest = (State<Shared>, HeaderMap);
 pub(crate) type PeerRequest = (State<Shared>, ConnectInfo<std::net::SocketAddr>, HeaderMap);
 

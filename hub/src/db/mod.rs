@@ -10,7 +10,7 @@ macro_rules! sealed_resource {
      secret $column:ident = $plain:expr, replace $rotate:expr,
      error $error:expr,
      { $($field:ident: $value:expr,)+ }) => {
-        pub fn $create(&$db, $input: &$ty) -> Result<i64> {
+        pub(crate) fn $create(&$db, $input: &$ty) -> Result<i64> {
             let sealed = $db.keyring.seal($plain)?;
             $db.create_limited(
                 stringify!($table), Self::$limit, |cap| format!($message, cap),
@@ -27,7 +27,7 @@ macro_rules! sealed_resource {
             )
         }
 
-        pub fn $update(&$db, id: i64, $input: &$ty) -> Result<bool> {
+        pub(crate) fn $update(&$db, id: i64, $input: &$ty) -> Result<bool> {
             let sealed = ($rotate).then(|| $db.keyring.seal($plain)).transpose()?;
             let sql = concat!(
                 "UPDATE ", stringify!($table), " SET ", stringify!($column),
@@ -47,17 +47,37 @@ macro_rules! sealed_resource {
 // additional publication (sessions, passkeys and nodes use domain writes).
 macro_rules! delete_by_id {
     ($method:ident, $table:ident) => {
-        pub fn $method(&self, id: i64) -> Result<bool> {
+        pub(crate) fn $method(&self, id: i64) -> Result<bool> {
             let sql = concat!("DELETE FROM ", stringify!($table), " WHERE id = ?1");
             self.change_one(sql, [id])
         }
     };
 }
 
+// A projection declares its connection policy at the call site: conn
+// observes pending writes, reader uses the read pool. Keep transactional
+// and credential checks explicit rather than deriving them from a table.
+macro_rules! projections_api {
+    ($($lane:ident $shape:ident $method:ident($($param:ident: $ty:ty)?) => $model:ident::$query:ident $(using $context:ident)?;)+) => {
+        $(
+            pub(crate) fn $method(&self $(, $param: $ty)?) -> Result<$shape<$model>> {
+                let db = self.$lane();
+                projections_api!(@fetch $shape, &db, $model::$query, [$($param)?],
+                    projections_api!(@decoder self, $model $(, $context)?))
+            }
+        )+
+    };
+    (@decoder $db:ident, $model:ident) => { $model::decode };
+    (@decoder $db:ident, $model:ident, $field:ident) => { |row| $model::decode(row, &$db.$field) };
+    (@fetch Vec, $($args:tt)+) => { read_rows($($args)+) };
+    (@fetch Option, $($args:tt)+) => { read_optional($($args)+) };
+}
+
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
 pub(crate) use integrations::Heartbeat;
 pub(crate) use probes::NodeHistory;
+pub(crate) use latency_grid::ProbeScope;
 
 // Shared storage vocabulary for domain queries. Keep individual models and
 // domain-specific operations explicit in the owning module.
@@ -82,8 +102,8 @@ use tokio::runtime::RuntimeFlavor;
 
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
-pub(crate) use fleet::MuteResult;
-pub(crate) use models::{defaults, deser_id_list, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, StatusPageRow, Transfer};
+pub(crate) use fleet::{MuteResult, Sequence};
+pub(crate) use models::{defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, StatusPageRow, TaskSelection, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -92,10 +112,10 @@ pub use models::{
 };
 
 /// Maximum duration agent report writes stay buffered in the open batch transaction.
-pub const BATCH: Duration = Duration::from_secs(1);
+pub(crate) const BATCH: Duration = Duration::from_secs(1);
 
 /// Days in each storage tier. The UI validates against the same maximum.
-pub const MAX_RETENTION_DAYS: i64 = 365;
+pub(crate) const MAX_RETENTION_DAYS: i64 = 365;
 pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 30;
 pub(crate) const DETAIL_DAYS: i64 = 7;
 const DETAIL_SECONDS: i64 = DETAIL_DAYS * 86_400;
@@ -124,7 +144,7 @@ const PING_HOURS: &str = ping_series!("answered, lost, latency, lo, hi", ping_ho
 static HALTED: AtomicBool = AtomicBool::new(false);
 
 /// Signals long-running maintenance loops (`roll_up`, `prune`) to stop cleanly on shutdown.
-pub fn halt() {
+pub(crate) fn halt() {
     HALTED.store(true, Ordering::Relaxed);
 }
 
@@ -133,7 +153,7 @@ pub(crate) fn halted() -> bool {
 }
 
 /// Extracts the underlying SQLite error code from anywhere in an `anyhow::Error` chain.
-pub fn error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+pub(crate) fn error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
     err.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
 }
 
@@ -158,14 +178,12 @@ fn check_capacity(
     limit: i64,
     message: impl FnOnce(i64) -> String,
 ) -> Result<()> {
-    if table_size(tx, table)? >= limit {
-        refuse!("{}", message(limit));
-    }
+    require!(table_size(tx, table)? < limit, "{}", message(limit));
     Ok(())
 }
 
 /// Sanitizes untrusted agent-reported text by stripping control and HTML/attribute metacharacters.
-pub fn reported_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn reported_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '\''))
         .take(max_chars)
@@ -173,12 +191,12 @@ pub fn reported_text(raw: &str, max_chars: usize) -> String {
 }
 
 /// Points SQLite temp scratch files at the database directory so `VACUUM` works inside read-only containers.
-pub fn temp_files_beside(database: &str) -> Result<()> {
-    let Some(parent) = std::path::Path::new(database).parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    let escaped = parent.to_string_lossy().replace('\'', "''");
-    Connection::open_in_memory()?.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped}'"))?;
+pub(crate) fn temp_files_beside(database: &str) -> Result<()> {
+    let directory = std::path::Path::new(database).parent().filter(|path| !path.as_os_str().is_empty());
+    if let Some(path) = directory {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        Connection::open_in_memory()?.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped}'"))?;
+    }
     Ok(())
 }
 
@@ -276,7 +294,8 @@ impl ReadPool {
 }
 
 pub(crate) fn main_file(conn: &Connection) -> String {
-    conn.query_row("PRAGMA database_list", [], |r| r.get(2)).unwrap_or_default()
+    let filename = |row: &rusqlite::Row<'_>| row.get(2);
+    conn.query_row("PRAGMA database_list", [], filename).unwrap_or_default()
 }
 
 pub(crate) fn file_bytes(path: &str) -> i64 {
@@ -287,8 +306,10 @@ pub(crate) fn disk_usage(file: &str) -> i64 {
     file_bytes(file) + file_bytes(&format!("{file}-wal"))
 }
 
+type Settings = HashMap<String, String>;
+
 pub(crate) struct CachedState {
-    settings: HashMap<String, String>,
+    settings: Settings,
     has_passkeys: bool,
 }
 
@@ -309,17 +330,23 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
 // pending readings. Only the holder of the journal reference can report it.
 struct ReportJournal {
     writer: Mutex<Connection>,
-    lost: AtomicBool,
-    generation: AtomicU64,
+    rollback: Rollback,
     errors: Recurring,
+}
+
+// The generation guards delayed completions, while the latch is
+// consumed once by the ledger under its own lock.
+#[derive(Default)]
+struct Rollback {
+    unseen: AtomicBool,
+    generation: AtomicU64,
 }
 
 impl ReportJournal {
     fn attach(connection: Connection) -> Self {
         Self {
             writer: Mutex::new(connection),
-            lost: AtomicBool::default(),
-            generation: AtomicU64::default(),
+            rollback: Rollback::default(),
             errors: Recurring::new("committing the reports' writes"),
         }
     }
@@ -332,8 +359,8 @@ impl ReportJournal {
     }
 
     fn invalidate(&self) {
-        self.lost.store(true, Ordering::SeqCst);
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.rollback.unseen.store(true, Ordering::SeqCst);
+        self.rollback.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn commit(&self, writer: &Connection) -> Result<()> {
@@ -391,10 +418,10 @@ pub(crate) struct PasswordChange<'a> {
 /// Main database handle.
 ///
 /// Drop all readers before closing the writer and folding its WAL.
-pub struct Db {
+pub(crate) struct Db {
     pool: Option<ReadPool>,
     keyring: Keyring,
-    settings: RwLock<HashMap<String, String>>,
+    settings: RwLock<Settings>,
     has_passkeys: AtomicBool,
     reports: ReportJournal,
 }
@@ -420,15 +447,16 @@ fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, args: impl 
 }
 
 // A unique indexed digest is only a candidate: compare the entire stored
-// value before exposing its row to the caller. Columns 0 and 1 are id/hash.
+// value before exposing its row to the caller. Digest position varies by projection.
 fn verified_lookup<T>(
     db: &Connection,
     query: &'static str,
+    column: &'static str,
     digest: &str,
     project: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Option<T>> {
     let row = read_optional(db, query, [digest], |row| {
-        let hash: String = row.get(1)?;
+        let hash: String = row.get(column)?;
         Ok((hash, project(row)?))
     })?;
     Ok(row.and_then(|(hash, data)| {
@@ -505,7 +533,7 @@ impl Db {
 }
 
 impl Db {
-    pub fn open(path: &str) -> Result<Self> {
+    pub(crate) fn open(path: &str) -> Result<Self> {
         let (conn, keyring) = schema::connect(path)?;
         let pool = ReadPool::open(&conn)?;
         let CachedState { settings, has_passkeys } = load_caches(&conn, &keyring)?;
@@ -519,9 +547,9 @@ impl Db {
     }
 
     fn change_one(&self, sql: &'static str, args: impl rusqlite::Params) -> Result<bool> {
-        let db = self.conn();
-        let mut statement = db.prepare_cached(sql)?;
-        Ok(statement.execute(args)? != 0)
+        let writer = self.conn();
+        let changed = writer.prepare_cached(sql)?.execute(args)?;
+        Ok(changed != 0)
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -545,15 +573,22 @@ impl Db {
         self.publish(tx, [issued]).map(|()| id)
     }
 
-    fn create_record(
-        &self,
-        table: &str,
-        insert: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<i64>,
-    ) -> Result<i64> {
+    // Some creates also return a value generated once inside the transaction.
+    // The watermark must be published before the writer becomes available.
+    fn issue<T>(
+        &self, table: &str, save: impl FnOnce(&Transaction<'_>) -> Result<(i64, T)>,
+    ) -> Result<(i64, T)> {
         let mut writer = self.conn();
         let tx = writer.transaction()?;
-        let id = insert(&tx)?;
-        self.commit_issued(tx, table, id)
+        let created = save(&tx)?;
+        self.commit_issued(tx, table, created.0)?;
+        Ok(created)
+    }
+
+    fn create_record(
+        &self, table: &str, insert: impl FnOnce(&Transaction<'_>) -> Result<i64>,
+    ) -> Result<i64> {
+        self.issue(table, |tx| insert(tx).map(|id| (id, ()))).map(|(id, ())| id)
     }
 
     // These inserts have no secondary cache to update after commit.
@@ -616,16 +651,16 @@ impl Db {
         self.reports.begin()
     }
 
-    pub fn commit_batch(&self) {
+    pub(crate) fn commit_batch(&self) {
         drop(self.conn());
     }
 
-    pub fn batch_lost(&self) -> bool {
-        self.reports.lost.swap(false, Ordering::SeqCst)
+    pub(crate) fn batch_lost(&self) -> bool {
+        self.reports.rollback.unseen.swap(false, Ordering::SeqCst)
     }
 
-    pub fn rollback_gen(&self) -> u64 {
-        self.reports.generation.load(Ordering::SeqCst)
+    pub(crate) fn rollback_gen(&self) -> u64 {
+        self.reports.rollback.generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -662,7 +697,7 @@ impl Db {
         Some(first)
     }
 
-    fn settings_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, String>> {
+    fn settings_mut(&self) -> std::sync::RwLockWriteGuard<'_, Settings> {
         self.settings.write().unwrap_or_else(|err| err.into_inner())
     }
 
@@ -673,26 +708,26 @@ impl Db {
         Ok(())
     }
 
-    pub fn keyring(&self) -> &Keyring {
+    pub(crate) fn keyring(&self) -> &Keyring {
         &self.keyring
     }
 
-    pub fn file(&self) -> String {
+    pub(crate) fn file(&self) -> String {
         main_file(&self.conn())
     }
 
-    pub fn retention_days(&self) -> i64 {
+    pub(crate) fn retention_days(&self) -> i64 {
         self.read_settings(Self::retention_from)
     }
 
-    pub(crate) fn retention_from(settings: &HashMap<String, String>) -> i64 {
+    pub(crate) fn retention_from(settings: &Settings) -> i64 {
         let days = settings.get("retention_days").and_then(|raw| raw.parse().ok());
         i64::clamp(days.unwrap_or(DEFAULT_RETENTION_DAYS), 1, MAX_RETENTION_DAYS)
     }
 
     // Only project owned configuration here; never take a DB connection
     // from inside this callback (writers publish while holding the writer).
-    pub(crate) fn read_settings<T>(&self, project: impl FnOnce(&HashMap<String, String>) -> T) -> T {
+    pub(crate) fn read_settings<T>(&self, project: impl FnOnce(&Settings) -> T) -> T {
         let settings = self.settings.read().unwrap_or_else(|e| e.into_inner());
         project(&settings)
     }
@@ -701,15 +736,16 @@ impl Db {
         self.read_settings(|settings| !matches!(settings.get(key), Some(value) if value == "off"))
     }
 
-    pub fn get(&self, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
         self.read_settings(|values| values.get(key).cloned())
     }
 
-    pub fn hub_zone(&self) -> Zone {
-        Zone::hub(self.get("timezone").as_deref())
+    pub(crate) fn hub_zone(&self) -> Zone {
+        let selected = self.get("timezone");
+        Zone::hub(selected.as_deref())
     }
 
-    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+    pub(crate) fn set(&self, key: &str, value: &str) -> Result<()> {
         self.apply_settings(&[(key, value)], None)
     }
 
@@ -794,7 +830,7 @@ impl Db {
         apply_sql(conn, "DELETE FROM session WHERE source = ?1", [provider])
     }
 
-    pub fn allowed_github_account(&self, login: &str, id: &str) -> Result<Option<String>> {
+    pub(crate) fn allowed_github_account(&self, login: &str, id: &str) -> Result<Option<String>> {
         let conn = self.auth_reader();
         let (list, bindings): (String, String) = conn.query_row(
             "SELECT
@@ -835,7 +871,7 @@ impl Db {
     }
 
     #[cfg(test)]
-    pub fn execute_for_test(&self, sql: &str) {
+    pub(crate) fn execute_for_test(&self, sql: &str) {
         let writer = self.conn();
         writer.execute_batch(sql).expect("execute fixture SQL");
         let _ = self.reload_caches(&writer);

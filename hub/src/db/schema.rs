@@ -16,9 +16,7 @@ pub(super) const SCHEMA_VERSION: i64 = 26;
 pub(super) fn connect(path: &str) -> Result<(Connection, Keyring)> {
     let writer = Connection::open(path)?;
     let version = super::schema_version(&writer)?;
-    if version > SCHEMA_VERSION {
-        anyhow::bail!("数据库版本 {version} 高于此 Hub 支持的 {SCHEMA_VERSION}");
-    }
+    anyhow::ensure!(version <= SCHEMA_VERSION, "数据库版本 {version} 高于此 Hub 支持的 {SCHEMA_VERSION}");
     let key = prepare_credentials(&writer, version, |store| {
         let ring = Keyring::load_or_create(path, || {
             visit_encrypted_credentials(store, |_, _| {
@@ -91,11 +89,9 @@ pub(super) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(
 // high-water mark, including when the latest row has since been deleted.
 fn watermark(conn: &Connection, table: &str) -> Result<(String, i64)> {
     let key = format!("{table}_id_issued");
-    let sql = format!(
-        "SELECT MAX(COALESCE((SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1), 0),
-                    COALESCE((SELECT MAX(id) FROM {table}), 0))"
-    );
-    let high = conn.prepare_cached(&sql)?.query_row([&key], |row| row.get(0))?;
+    let saved = "SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1";
+    let sql = format!("SELECT MAX(COALESCE(({saved}), 0), COALESCE(MAX(id), 0)) FROM {table}");
+    let high = scalar(conn, &sql, [&key])?;
     Ok((key, high))
 }
 
@@ -188,9 +184,8 @@ pub(super) fn prepare_credentials<T>(
     if columns_of(&tx, "incident")?.contains("status") {
         apply_sql(&tx,"UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
     }
-    let result = verify(&tx)?;
-    tx.commit()?;
-    Ok(result)
+    let verified = verify(&tx)?;
+    tx.commit().map(|()| verified).map_err(Into::into)
 }
 
 /// Iterates over every sealed `enc:v1:*` value stored in settings or credential tables.
@@ -242,18 +237,39 @@ pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) 
 // Each archive has one owner, a cascading reference and a composite
 // primary key. References, column order and rowid policy are part of the
 // restore contract. The raw ping record is intentionally not an archive.
+// Keep the common rowid contract in one place. Non-integer or custom
+// primary keys stay explicit and archive ownership is declared separately.
+macro_rules! table {
+    ($table:ident, $($body:expr),+) => {
+        concat!("CREATE TABLE IF NOT EXISTS ", stringify!($table), " (", $($body,)+ ");")
+    };
+}
+
+macro_rules! owner {
+    ($field:ident => $parent:ident) => { owner!($field, "NOT NULL", $parent) };
+    ($field:ident, $constraint:literal, $parent:ident) => {
+        concat!(stringify!($field), " INTEGER ", $constraint, " REFERENCES ", stringify!($parent), "(id) ON DELETE CASCADE")
+    };
+}
+
+macro_rules! tables {
+    ($($table:ident => $columns:expr),+ $(,)?) => {
+        concat!($(table!($table, "id INTEGER PRIMARY KEY, ", $columns),)+)
+    };
+}
+
 macro_rules! archive {
     ($name:ident, $owner:ident => $parent:ident, $body:expr, $key:literal) => {
         concat!(
             "CREATE TABLE IF NOT EXISTS ", stringify!($name), " (",
-            stringify!($owner), " INTEGER NOT NULL REFERENCES ", stringify!($parent), "(id) ON DELETE CASCADE, ",
+            owner!($owner => $parent), ", ",
             $body, ", PRIMARY KEY (", stringify!($owner), ", ", $key, ")) WITHOUT ROWID;"
         )
     };
 }
 
 macro_rules! metrics {
-    ($table:ident, $prefix:literal, $peaks:literal) => {
+    ($table:ident, $prefix:literal, $peaks:expr) => {
         archive!($table, node_id => node, concat!(
             "ts INTEGER NOT NULL, ", $prefix,
             "mem_used INTEGER NOT NULL, swap_used INTEGER NOT NULL, disk_used INTEGER NOT NULL, ",
@@ -261,6 +277,14 @@ macro_rules! metrics {
             "disk_read INTEGER NOT NULL DEFAULT 0, disk_write INTEGER NOT NULL DEFAULT 0, ",
             "temp REAL NOT NULL DEFAULT 0, cpu_steal REAL NOT NULL DEFAULT 0"
         ), "ts")
+    };
+}
+
+// Detail and hourly rows use the same process counters, in different positions.
+macro_rules! counters {
+    (process) => { "tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL, " };
+    (peaks $default:literal) => {
+        concat!("net_rx_max INTEGER NOT NULL", $default, ", net_tx_max INTEGER NOT NULL", $default, ", ")
     };
 }
 
@@ -282,16 +306,19 @@ macro_rules! ping_records {
     };
 }
 
+macro_rules! probe_by_node {
+    () => { "CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);" };
+}
+
 const CORE: &str = concat!(r#"
 PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 "#, connection_pragmas!(), r#"
 PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576;
 
-CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-
-CREATE TABLE IF NOT EXISTS node (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+"#, table!(setting, "key TEXT PRIMARY KEY, value TEXT NOT NULL"),
+tables!(node => r#"
+  name TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
   sort INTEGER NOT NULL DEFAULT 0, public INTEGER NOT NULL DEFAULT 1,
   price REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'USD',
   billing_cycle TEXT NOT NULL DEFAULT 'monthly', expires_at TEXT,
@@ -315,181 +342,137 @@ CREATE TABLE IF NOT EXISTS node (
   down_since INTEGER NOT NULL DEFAULT 0, mute_until INTEGER NOT NULL DEFAULT 0,
   token_hash TEXT NOT NULL DEFAULT '', watch_targets TEXT NOT NULL DEFAULT '',
   probe_extra INTEGER NOT NULL DEFAULT 0, rbl_hits TEXT NOT NULL DEFAULT '',
-  rbl_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS traffic (
-  node_id INTEGER PRIMARY KEY REFERENCES node(id) ON DELETE CASCADE,
+  rbl_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL"#),
+table!(traffic, owner!(node_id, "PRIMARY KEY", node), r#",
   boot_id TEXT NOT NULL DEFAULT '', last_rx INTEGER NOT NULL DEFAULT 0, last_tx INTEGER NOT NULL DEFAULT 0,
   total_rx INTEGER NOT NULL DEFAULT 0, total_tx INTEGER NOT NULL DEFAULT 0,
   month_rx INTEGER NOT NULL DEFAULT 0, month_tx INTEGER NOT NULL DEFAULT 0,
   month_start TEXT NOT NULL DEFAULT '', day_rx INTEGER NOT NULL DEFAULT 0,
-  day_tx INTEGER NOT NULL DEFAULT 0, day_start TEXT NOT NULL DEFAULT ''
-);
-
-"#, metrics!(metric, "cpu REAL NOT NULL, ", "
-    tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL,
-    net_rx_max INTEGER NOT NULL DEFAULT 0, net_tx_max INTEGER NOT NULL DEFAULT 0,
-    cpu_max REAL NOT NULL DEFAULT 0, "
-), r#"
-CREATE TABLE IF NOT EXISTS ping_task (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, target TEXT NOT NULL,
+  day_tx INTEGER NOT NULL DEFAULT 0, day_start TEXT NOT NULL DEFAULT ''"#),
+metrics!(metric, "cpu REAL NOT NULL, ",
+    concat!(counters!(process), counters!(peaks " DEFAULT 0"), "cpu_max REAL NOT NULL DEFAULT 0, ")
+), tables!(ping_task => r#"
+  name TEXT NOT NULL, target TEXT NOT NULL,
   interval INTEGER NOT NULL DEFAULT 60, auto_join INTEGER NOT NULL DEFAULT 0,
   sort INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'tcp',
   expect_code INTEGER NOT NULL DEFAULT 0, expect_keyword TEXT NOT NULL DEFAULT '',
   last_cert_days INTEGER, last_status INTEGER, last_jitter INTEGER,
-  card_pin INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS ping_node (
-  task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
-  node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  PRIMARY KEY (task_id, node_id)
-);
-CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);
-
-"#, ping_records!("CREATE TABLE IF NOT EXISTS ping_record"));
+  card_pin INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT ''"#),
+table!(ping_node, owner!(task_id => ping_task), ", ", owner!(node_id => node), ", PRIMARY KEY (task_id, node_id)"),
+probe_by_node!(), ping_records!("CREATE TABLE IF NOT EXISTS ping_record"));
 
 const HOURLY: &str = concat!(
-    metrics!(metric_hour, "minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL, ", "
-        net_rx_max INTEGER NOT NULL, net_tx_max INTEGER NOT NULL,
-        tcp INTEGER NOT NULL, udp INTEGER NOT NULL, procs INTEGER NOT NULL, "),
-    archive!(ping_hour, node_id => node, "
-        task_id INTEGER NOT NULL REFERENCES ping_task(id) ON DELETE CASCADE,
-        ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
-        latency INTEGER, lo INTEGER, hi INTEGER", "ts, task_id")
+    metrics!(metric_hour, "minutes INTEGER NOT NULL, cpu REAL NOT NULL, cpu_max REAL NOT NULL, ",
+        concat!(counters!(peaks ""), counters!(process))),
+    archive!(ping_hour, node_id => node, concat!(
+        owner!(task_id => ping_task),
+        ", ts INTEGER NOT NULL, answered INTEGER NOT NULL, lost INTEGER NOT NULL,
+        latency INTEGER, lo INTEGER, hi INTEGER"), "ts, task_id")
 );
 
-const SESSIONS: &str = r#"
-CREATE TABLE IF NOT EXISTS session (
+const SESSIONS: &str = table!(session, r#"
   token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL,
   user_id INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'admin', allowed_groups TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT ''
-);
-"#;
+  source TEXT NOT NULL DEFAULT '', source_id TEXT NOT NULL DEFAULT ''"#);
 
-const CHANNELS: &str = r#"
-CREATE TABLE IF NOT EXISTS notify_channel (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
-  secret TEXT NOT NULL DEFAULT '', groups TEXT NOT NULL DEFAULT '',
-  events TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS passkey (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, cred_id TEXT NOT NULL UNIQUE,
-  alg INTEGER NOT NULL, public_key BLOB NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, last_used INTEGER NOT NULL DEFAULT 0
-);
-"#;
-
-const PUBLISHING: &str = r#"
-CREATE TABLE IF NOT EXISTS alert_log (
-  id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, event TEXT NOT NULL,
-  node_name TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL DEFAULT 0,
-  channel_name TEXT NOT NULL DEFAULT '', channel_kind TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'ok', http_code INTEGER NOT NULL DEFAULT 0,
-  error_msg TEXT NOT NULL DEFAULT ''
+const CHANNELS: &str = tables!(
+    notify_channel => r#"
+        name TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+        secret TEXT NOT NULL DEFAULT '', groups TEXT NOT NULL DEFAULT '',
+        events TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL"#,
+    passkey => r#"
+        name TEXT NOT NULL, cred_id TEXT NOT NULL UNIQUE,
+        alg INTEGER NOT NULL, public_key BLOB NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, last_used INTEGER NOT NULL DEFAULT 0"#,
 );
 
-CREATE TABLE IF NOT EXISTS status_page (
-  id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
-  subtitle TEXT NOT NULL DEFAULT '', logo_url TEXT NOT NULL DEFAULT '',
-  groups TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
-  show_hardware INTEGER NOT NULL DEFAULT 0, show_matrix INTEGER NOT NULL DEFAULT 1,
-  custom_domain TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+const PUBLISHING: &str = tables!(
+    alert_log => r#"
+        created_at INTEGER NOT NULL, event TEXT NOT NULL,
+        node_name TEXT NOT NULL DEFAULT '', channel_id INTEGER NOT NULL DEFAULT 0,
+        channel_name TEXT NOT NULL DEFAULT '', channel_kind TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ok', http_code INTEGER NOT NULL DEFAULT 0,
+        error_msg TEXT NOT NULL DEFAULT ''"#,
+    status_page => r#"
+        slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '', logo_url TEXT NOT NULL DEFAULT '',
+        groups TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
+        show_hardware INTEGER NOT NULL DEFAULT 0, show_matrix INTEGER NOT NULL DEFAULT 1,
+        custom_domain TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL"#,
+    incident => r#"
+        title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+        severity TEXT NOT NULL DEFAULT 'warning', status TEXT NOT NULL DEFAULT 'investigating',
+        page_slug TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER NOT NULL DEFAULT 0"#,
+    api_key => r#"
+        name TEXT NOT NULL, prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL DEFAULT 'read',
+        created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL DEFAULT 0"#,
 );
-
-CREATE TABLE IF NOT EXISTS incident (
-  id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
-  severity TEXT NOT NULL DEFAULT 'warning', status TEXT NOT NULL DEFAULT 'investigating',
-  page_slug TEXT NOT NULL DEFAULT '', node_ids TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS api_key (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL DEFAULT 'read',
-  created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL DEFAULT 0
-);
-"#;
 
 const INTEGRATIONS: &str = concat!(
     archive!(metric_chunk, node_id => node,
         "hour_ts INTEGER NOT NULL, samples INTEGER NOT NULL, data BLOB NOT NULL", "hour_ts"),
-    r#"
-CREATE TABLE IF NOT EXISTS domain_watch (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL,
-  port INTEGER NOT NULL DEFAULT 443, expect_dns TEXT NOT NULL DEFAULT '',
-  interval_secs INTEGER NOT NULL DEFAULT 3600, domain_days INTEGER, cert_days INTEGER,
-  chain_ok INTEGER, dns_ok INTEGER, resolved_ips TEXT NOT NULL DEFAULT '',
-  last_error TEXT NOT NULL DEFAULT '', last_check_at INTEGER NOT NULL DEFAULT 0,
-  alert_days INTEGER NOT NULL DEFAULT 14, created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS push_check (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_enc TEXT NOT NULL,
-  token_hash TEXT NOT NULL UNIQUE, group_name TEXT NOT NULL DEFAULT '',
-  interval_secs INTEGER NOT NULL DEFAULT 300, grace_secs INTEGER NOT NULL DEFAULT 60,
-  last_push_at INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT 'pending',
-  last_ping_ms INTEGER, last_msg TEXT NOT NULL DEFAULT '', down_since INTEGER NOT NULL DEFAULT 0,
-  notify INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
-  public INTEGER NOT NULL DEFAULT 0, node_id INTEGER, chain TEXT NOT NULL DEFAULT '',
-  fail_streak INTEGER NOT NULL DEFAULT 0, alert_after INTEGER NOT NULL DEFAULT 3
-);
-"#);
+    tables!(
+    domain_watch => r#"
+        name TEXT NOT NULL, domain TEXT NOT NULL,
+        port INTEGER NOT NULL DEFAULT 443, expect_dns TEXT NOT NULL DEFAULT '',
+        interval_secs INTEGER NOT NULL DEFAULT 3600, domain_days INTEGER, cert_days INTEGER,
+        chain_ok INTEGER, dns_ok INTEGER, resolved_ips TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '', last_check_at INTEGER NOT NULL DEFAULT 0,
+        alert_days INTEGER NOT NULL DEFAULT 14, created_at INTEGER NOT NULL"#,
+    push_check => r#"
+        name TEXT NOT NULL, token_enc TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE, group_name TEXT NOT NULL DEFAULT '',
+        interval_secs INTEGER NOT NULL DEFAULT 300, grace_secs INTEGER NOT NULL DEFAULT 60,
+        last_push_at INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT 'pending',
+        last_ping_ms INTEGER, last_msg TEXT NOT NULL DEFAULT '', down_since INTEGER NOT NULL DEFAULT 0,
+        notify INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
+        public INTEGER NOT NULL DEFAULT 0, node_id INTEGER, chain TEXT NOT NULL DEFAULT '',
+        fail_streak INTEGER NOT NULL DEFAULT 0, alert_after INTEGER NOT NULL DEFAULT 3"#,
+));
 
 const SAMPLES: &str = archive!(push_sample, check_id => push_check,
     "ts INTEGER NOT NULL, ok INTEGER NOT NULL, ping_ms INTEGER, msg TEXT NOT NULL DEFAULT ''", "ts");
 
-const SUBSCRIPTIONS: &str = r#"
-CREATE TABLE IF NOT EXISTS panel_user (
-  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'viewer', allowed_groups TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL, last_login_at INTEGER NOT NULL DEFAULT 0
+const SUBSCRIPTIONS: &str = tables!(
+    panel_user => r#"
+        username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'viewer', allowed_groups TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL, last_login_at INTEGER NOT NULL DEFAULT 0"#,
+    status_subscriber => r#"
+        page_slug TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'webhook',
+        target_enc TEXT NOT NULL, target_mask TEXT NOT NULL,
+        source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL"#,
+    ddns_rule => concat!(owner!(node_id => node), r#",
+        provider TEXT NOT NULL DEFAULT 'cloudflare', zone_id TEXT NOT NULL DEFAULT '',
+        record_name TEXT NOT NULL, token_enc TEXT NOT NULL, ip_mode TEXT NOT NULL DEFAULT 'ipv4',
+        last_ip TEXT NOT NULL DEFAULT '', last_sync_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL"#),
+    webpush_sub => r#"
+        scope TEXT NOT NULL DEFAULT 'admin', endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL"#,
 );
 
-CREATE TABLE IF NOT EXISTS status_subscriber (
-  id INTEGER PRIMARY KEY, page_slug TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'webhook',
-  target_enc TEXT NOT NULL, target_mask TEXT NOT NULL,
-  source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+const WEB_PUSH: &str = tables!(
+    webpush_subscription => r#"
+        scope TEXT NOT NULL, endpoint TEXT NOT NULL,
+        p256dh TEXT NOT NULL, auth TEXT NOT NULL, admin_session TEXT NOT NULL DEFAULT '',
+        source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE(scope, endpoint)"#,
 );
-
-CREATE TABLE IF NOT EXISTS ddns_rule (
-  id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL DEFAULT 'cloudflare', zone_id TEXT NOT NULL DEFAULT '',
-  record_name TEXT NOT NULL, token_enc TEXT NOT NULL, ip_mode TEXT NOT NULL DEFAULT 'ipv4',
-  last_ip TEXT NOT NULL DEFAULT '', last_sync_at INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS webpush_sub (
-  id INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'admin', endpoint TEXT NOT NULL UNIQUE,
-  p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL
-);
-"#;
-
-const WEB_PUSH: &str = r#"
-CREATE TABLE IF NOT EXISTS webpush_subscription (
-  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, endpoint TEXT NOT NULL,
-  p256dh TEXT NOT NULL, auth TEXT NOT NULL, admin_session TEXT NOT NULL DEFAULT '',
-  source_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE(scope, endpoint)
-);
-"#;
 
 const EVENTS: &str = archive!(agent_event, node_id => node,
     "kind TEXT NOT NULL, event_key TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', received_at INTEGER NOT NULL",
     "kind, event_key");
 
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
-    for sql in [
-        CORE, HOURLY, SESSIONS, CHANNELS, PUBLISHING, INTEGRATIONS, SAMPLES,
-        SUBSCRIPTIONS, WEB_PUSH, EVENTS,
-    ] {
-        conn.execute_batch(sql)?;
-    }
-    Ok(())
+    let stages = [
+        CORE, HOURLY, SESSIONS, CHANNELS, PUBLISHING, INTEGRATIONS,
+        SAMPLES, SUBSCRIPTIONS, WEB_PUSH, EVENTS,
+    ];
+    stages.into_iter().try_for_each(|sql| conn.execute_batch(sql).map_err(Into::into))
 }
 
 fn seal_existing(value: &str, keyring: &Keyring) -> Result<Option<String>> {
@@ -646,7 +629,7 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                     ("expect_code", ZERO), ("expect_keyword", EMPTY),
                     ("last_cert_days", "INTEGER"), ("last_status", "INTEGER"),
                 ])?;
-                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_ping_node_node ON ping_node(node_id, task_id);")?;
+                tx.execute_batch(probe_by_node!())?;
             }
             17 => {
                 add("node", &[("mute_until", ZERO)])?;
@@ -726,6 +709,12 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
+    fn legacy(file: &std::path::Path) -> Result<Connection> {
+        let connection = Connection::open(file)?;
+        connection.execute_batch(include_str!("../testdata/schema-v1.0.0.sql"))?;
+        Ok(connection)
+    }
+
     #[test]
     fn exhausted_ids_never_wrap_or_reset_the_watermark() -> Result<()> {
         let mut conn = Connection::open_in_memory()?;
@@ -777,54 +766,51 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_v1_upgrade_preserves_schema_and_node_data() {
+    fn interrupted_v1_upgrade_preserves_schema_and_node_data() -> Result<()> {
         let dir = crate::TempDir::new("schema-rollback");
         let path = dir.0.join("legacy.db");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(include_str!("../testdata/schema-v1.0.0.sql")).unwrap();
+        let db = legacy(&path)?;
         db.execute_batch(
             "INSERT INTO node (name, token, country, created_at) VALUES ('legacy', 'test-token', 'US', 1);
              PRAGMA user_version = 3;
              CREATE TRIGGER stop_upgrade BEFORE UPDATE ON node
              BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
-        )
-        .unwrap();
-        let snapshot = |conn: &Connection| {
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            let token: String = conn.query_row("SELECT token FROM node WHERE name='legacy'", [], |r| r.get(0)).unwrap();
-            (version, columns_of(conn, "node").unwrap(), token)
+        )?;
+        let snapshot = |conn: &Connection| -> Result<_> {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let token: String = conn.query_row("SELECT token FROM node WHERE name='legacy'", [], |r| r.get(0))?;
+            Ok((version, columns_of(conn, "node")?, token))
         };
-        let original = snapshot(&db);
+        let original = snapshot(&db)?;
         drop(db);
-        assert!(Db::open(path.to_str().unwrap()).is_err());
-        let restored = Connection::open(&path).unwrap();
-        assert_eq!(snapshot(&restored), original);
-        restored.execute_batch("DROP TRIGGER stop_upgrade").unwrap();
+        assert!(Db::open(path.to_str().expect("fixture path")).is_err());
+        let restored = Connection::open(&path)?;
+        assert_eq!(snapshot(&restored)?, original);
+        restored.execute_batch("DROP TRIGGER stop_upgrade")?;
         drop(restored);
-        Db::open(path.to_str().unwrap()).unwrap();
+        Db::open(path.to_str().expect("fixture path"))?;
+        Ok(())
     }
 
     #[test]
-    fn upgraded_v1_database_matches_fresh_schema_and_is_idempotent() {
+    fn upgraded_v1_database_matches_fresh_schema_and_is_idempotent() -> Result<()> {
         let dir = crate::TempDir::new("schema-upgrade");
         let path = dir.0.join("v1.db");
-        let path_str = path.to_str().unwrap();
-        let legacy = Connection::open(&path).unwrap();
-        legacy.execute_batch(include_str!("../testdata/schema-v1.0.0.sql")).unwrap();
-        drop(legacy);
+        let path_str = path.to_str().expect("fixture path");
+        legacy(&path)?;
 
-        let upgraded = Db::open(path_str).unwrap();
+        let upgraded = Db::open(path_str)?;
         let fresh = Db::memory();
 
         let upgraded_conn = upgraded.conn();
         let fresh_conn = fresh.conn();
-        let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let ver: i64 = upgraded_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(ver, SCHEMA_VERSION);
 
         for table in managed_tables() {
             assert_eq!(
-                columns_of(&upgraded_conn, table).unwrap(),
-                columns_of(&fresh_conn, table).unwrap(),
+                columns_of(&upgraded_conn, table)?,
+                columns_of(&fresh_conn, table)?,
                 "column mismatch on {table}"
             );
         }
@@ -832,36 +818,31 @@ mod tests {
         drop(upgraded);
 
         // Downgrading user_version and reopening must remain idempotent.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 0").unwrap();
-        drop(conn);
-        let reopened = Db::open(path_str).unwrap();
+        Connection::open(&path)?.execute_batch("PRAGMA user_version = 0")?;
+        let reopened = Db::open(path_str)?;
         assert_eq!(reopened.nodes().unwrap().len(), 0);
+        Ok(())
     }
 
     #[test]
-    fn ping_record_rekey_allows_index_seek_without_temp_sorter() {
+    fn ping_record_rekey_allows_index_seek_without_temp_sorter() -> Result<()> {
         let dir = crate::TempDir::new("ping-rekey");
         let path = dir.0.join("legacy.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(include_str!("../testdata/schema-v1.0.0.sql")).unwrap();
-        conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", []).unwrap();
+        let conn = legacy(&path)?;
+        conn.execute("INSERT INTO ping_record VALUES (1, 2, 1000, 15)", [])?;
         drop(conn);
 
-        let db = Db::open(path.to_str().unwrap()).unwrap();
-        let writer = db.conn();
-        let plan: Vec<String> = writer
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS))
-            .unwrap()
-            .query_map(params![1i64, 0i64, 60i64], |r| r.get::<_, String>(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let db = Db::open(path.to_str().expect("fixture path"))?;
+        let connection = db.conn();
+        let plan: Vec<String> = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::db::PING_ROWS))?
+            .query_map(params![1i64, 0i64, 60i64], |r| r.get::<_, String>(3))?
+            .collect::<Result<_, _>>()?;
         let joined = plan.join(" | ");
         assert!(!joined.contains("USE TEMP B-TREE"), "query plan should avoid temp sort: {joined}");
-        let latency: i64 = writer
-            .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))
-            .unwrap();
+        let latency: i64 = connection
+            .query_row("SELECT latency FROM ping_record WHERE node_id=1 AND task_id=2 AND ts=1000", [], |r| r.get(0))?;
         assert_eq!(latency, 15);
+        Ok(())
     }
 }

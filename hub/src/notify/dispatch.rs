@@ -23,7 +23,7 @@ use crate::api::{reply, answer, fail, Admin};
 use crate::db::AlertLogInput;
 use crate::calendar_zone::Zone;
 
-pub const QUEUE: usize = 64;
+pub(crate) const QUEUE: usize = 64;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 
@@ -70,13 +70,13 @@ catalog! {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Note {
-    pub event: &'static str,
-    pub node: String,
-    pub groups: Vec<String>,
-    pub title: String,
-    pub message: String,
-    pub time: i64,
+pub(crate) struct Note {
+    pub(super) event: &'static str,
+    pub(super) node: String,
+    pub(super) groups: Vec<String>,
+    pub(super) title: String,
+    pub(super) message: String,
+    pub(super) time: i64,
 }
 
 struct SendErr {
@@ -109,6 +109,14 @@ impl Note {
 
     pub(super) fn compose(event: &'static str, title: impl Into<String>, message: String) -> Self {
         Self { event, title: title.into(), message, ..Self::default() }
+    }
+
+    pub(super) fn for_node(mut self, node: &str, group: &str) -> Self {
+        self.node = node.to_owned();
+        if !group.is_empty() {
+            self.groups.push(group.to_owned());
+        }
+        self
     }
 
     pub(super) fn at(mut self, timestamp: i64) -> Self {
@@ -329,20 +337,20 @@ pub(crate) fn push_transition(app: &App, mon: &crate::db::PushCheckRow) {
         return;
     }
     let name = &mon.name;
-    let (event, title, body) = if mon.down_since == 0 {
-        (
+    let (event, title, body) = match mon.down_since {
+        0 => (
             "push_ok",
             format!("🟢 被动心跳已恢复：{name}"),
             format!("监控项「{name}」已重新上报正常心跳。"),
-        )
-    } else {
-        let streak = mon.fail_streak;
-        let body = if mon.last_msg.is_empty() {
-            format!("监控项「{name}」连续 {streak} 次报告执行失败。")
-        } else {
-            format!("监控项「{name}」连续 {streak} 次报告异常：{}", mon.last_msg)
-        };
-        ("push", format!("🔴 被动心跳上报异常：{name}"), body)
+        ),
+        _ => {
+            let streak = mon.fail_streak;
+            let problem = match mon.last_msg.as_str() {
+                "" => format!("监控项「{name}」连续 {streak} 次报告执行失败。"),
+                msg => format!("监控项「{name}」连续 {streak} 次报告异常：{msg}"),
+            };
+            ("push", format!("🔴 被动心跳上报异常：{name}"), problem)
+        }
     };
     emit(app, event, name, &mon.group_name, title, body);
 }
@@ -355,13 +363,8 @@ pub fn emit(
     title: String,
     message: String,
 ) {
-    let mut note = Note::compose(event, title, message);
-    note.node = node.to_owned();
-    let group = group.trim();
-    if !group.is_empty() {
-        note.groups.push(group.to_owned());
-    }
-    send(app, note);
+    let alert = Note::compose(event, title, message).for_node(node, group.trim());
+    send(app, alert);
 }
 
 pub fn signed_in(app: &App, method: &str, ip: IpAddr) {
@@ -389,7 +392,7 @@ async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>, _work: tokio:
     }
 }
 
-pub async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
+pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     static WORK_SLOTS: Semaphore = Semaphore::const_new(64);
 
     // Keep the site name at enqueue time and share the message with every
@@ -495,10 +498,9 @@ async fn send_direct_batch(
             errs.push(format!("{}：{}", t.label, e.shown));
         }
     }
-    if errs.is_empty() {
-        success()
-    } else {
-        answer(StatusCode::BAD_GATEWAY, errs.join("；"))
+    match errs.len() {
+        0 => success(),
+        _ => answer(StatusCode::BAD_GATEWAY, errs.join("；")),
     }
 }
 

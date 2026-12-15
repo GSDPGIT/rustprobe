@@ -152,39 +152,40 @@ mod tests {
     #[tokio::test]
     async fn regression_failed_settings_rollback_cache_and_database() {
         let app = test_app();
-        app.db.set("public_page", "on").unwrap();
-        app.db.replace_password("before").unwrap();
-        app.db.create_session("existing", chrono::Utc::now().timestamp() + 300).unwrap();
-        app.db.set("retention_days", "30").unwrap();
-        app.db.execute_for_test("CREATE TEMP TRIGGER stop_test BEFORE INSERT ON setting
+        let db = &app.db;
+        db.set("public_page", "on").unwrap();
+        db.replace_password("before").unwrap();
+        db.create_session("existing", Utc::now().timestamp() + 300).unwrap();
+        db.set("retention_days", "30").unwrap();
+        let save = |values| save_settings(Admin(app.clone()), HeaderMap::new(), Json(values));
+        db.execute_for_test("CREATE TEMP TRIGGER stop_test BEFORE INSERT ON setting
           WHEN NEW.key='retention_days' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
-        let res = save_settings(Admin(app.clone()), HeaderMap::new(),
-            Json(json!({"admin_password": "test-settings-rollback", "public_page": "off", "retention_days": "7"}))).await;
-        let cached = app.db.get("public_page").unwrap();
-        app.db.execute_for_test("DROP TRIGGER stop_test");
-        let reloaded = app.db.auth_setting("public_page").unwrap().unwrap();
-        let days = app.db.get("retention_days").unwrap();
+        let res = save(json!({"admin_password": "test-settings-rollback", "public_page": "off", "retention_days": "7"})).await;
+        let cached = db.get("public_page").unwrap();
+        db.execute_for_test("DROP TRIGGER stop_test");
+        let reloaded = db.auth_setting("public_page").unwrap().unwrap();
+        let days = db.get("retention_days").unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(app.db.get("admin_password_hash").as_deref(), Some("before"));
-        assert_eq!(app.db.sessions().unwrap()[0].0, "existing");
+        assert_eq!(db.get("admin_password_hash").as_deref(), Some("before"));
+        assert_eq!(db.sessions().unwrap()[0].0, "existing");
         assert_eq!((cached.as_str(), reloaded.as_str(), days.as_str()), ("on", "on", "30"));
 
         // Even the last write (issuing the replacement session) must roll back all earlier edits.
-        app.db.execute_for_test(
+        db.execute_for_test(
             "CREATE TEMP TRIGGER stop_session BEFORE INSERT ON session
              BEGIN SELECT RAISE(ABORT, 'fixture session failure'); END;",
         );
-        let change = || Json(json!({"admin_password": "replacement-fixture", "retention_days": "7"}));
-        let failed = save_settings(Admin(app.clone()), HeaderMap::new(), change()).await;
+        let change = || save(json!({"admin_password": "replacement-fixture", "retention_days": "7"}));
+        let failed = change().await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(app.db.auth_setting("retention_days").unwrap().as_deref(), Some("30"));
-        assert_eq!(app.db.sessions().unwrap()[0].0, "existing");
-        app.db.execute_for_test("DROP TRIGGER stop_session");
-        let success = save_settings(Admin(app.clone()), HeaderMap::new(), change()).await;
+        assert_eq!(db.auth_setting("retention_days").unwrap().as_deref(), Some("30"));
+        assert_eq!(db.sessions().unwrap()[0].0, "existing");
+        db.execute_for_test("DROP TRIGGER stop_session");
+        let success = change().await;
         assert_eq!(success.status(), StatusCode::OK);
         assert!(success.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(app.db.get("retention_days").as_deref(), Some("7"));
-        let sessions = app.db.sessions().unwrap();
+        assert_eq!(db.get("retention_days").as_deref(), Some("7"));
+        let sessions = db.sessions().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_ne!(sessions[0].0, "existing");
     }
@@ -289,36 +290,21 @@ mod tests {
         }
 
         let app = test_app();
-        let ok = save_ping_task(
-            Admin(app.clone()),
-            Json(PingTask {
-                id: 0,
-                name: " Edge ".into(),
-                target: "1.1.1.1:443 ".into(),
-                interval: 60,
-                ..Default::default()
-            }),
-        )
-        .await;
-        assert_eq!(ok.status(), StatusCode::OK);
-        let saved = &app.db.ping_tasks().unwrap()[0];
-        assert_eq!(saved.name, "Edge");
-        assert_eq!(saved.target, "1.1.1.1:443");
-
-        let too_long = format!("{}:443", "a".repeat(MAX_TARGET_BYTES));
-        let bad_resp = save_ping_task(
-            Admin(app.clone()),
-            Json(PingTask { name: "x".into(), target: too_long, interval: 60, ..Default::default() }),
-        )
-        .await;
-        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
-
-        let bad_interval = save_ping_task(
-            Admin(app),
-            Json(PingTask { name: "x".into(), target: "1.1.1.1:443".into(), interval: 0, ..Default::default() }),
-        )
-        .await;
-        assert_eq!(bad_interval.status(), StatusCode::BAD_REQUEST);
+        let long = format!("{}:443", "a".repeat(MAX_TARGET_BYTES));
+        for (name, target, interval, expected) in [
+            (" Edge ", "1.1.1.1:443 ", 60, StatusCode::OK),
+            ("x", long.as_str(), 60, StatusCode::BAD_REQUEST),
+            ("x", "1.1.1.1:443", 0, StatusCode::BAD_REQUEST),
+        ] {
+            let task = PingTask { name: name.into(), target: target.into(), interval, ..PingTask::default() };
+            assert_eq!(task.id, 0);
+            let response = save_ping_task(Admin(app.clone()), Json(task)).await;
+            assert_eq!(response.status(), expected, "target={target}, interval={interval}");
+            let tasks = app.db.ping_tasks().expect("query saved probes");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].name, "Edge");
+            assert_eq!(tasks[0].target, "1.1.1.1:443");
+        }
     }
 
     #[test]
@@ -339,32 +325,40 @@ mod tests {
     async fn chunk_upload_alignment_and_truncation() {
         let dir = crate::TempDir::new("api-chunk");
         let path = dir.0.join("part.bin");
-        let p = path.to_str().unwrap();
-        assert_eq!(receive_chunk(p, &Chunk { offset: 0, total: 6 }, 1024, Body::from(&b"abc"[..])).await.unwrap(), 3);
-        assert_eq!(receive_chunk(p, &Chunk { offset: 3, total: 6 }, 1024, Body::from(&b"def"[..])).await.unwrap(), 6);
-        assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
-        assert!(receive_chunk(p, &Chunk { offset: 9, total: 12 }, 1024, Body::from(&b"x"[..])).await.is_err());
-        assert_eq!(receive_chunk(p, &Chunk { offset: 0, total: 2 }, 1024, Body::from(&b"hi"[..])).await.unwrap(), 2);
-        assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+        let file = path.to_str().expect("temporary path");
+        for (offset, total, bytes, size, content) in [
+            (0, 6, "abc", Some(3), "abc"),
+            (3, 6, "def", Some(6), "abcdef"),
+            (9, 12, "x", None, "abcdef"),
+            (0, 2, "hi", Some(2), "hi"),
+        ] {
+            let result = receive_chunk(file, &Chunk { offset, total }, 1024, Body::from(bytes)).await;
+            assert_eq!(result.ok(), size, "chunk starting at {offset}");
+            assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
+        }
     }
 
     #[tokio::test]
     async fn delta_stream_emits_snapshot_then_minimal_delta_and_removal() {
         let app = test_app();
         let id = app.db.seed_node("hk-1", true, "tok-1");
-        let mut st = DeltaState::default();
-        let snap: Value = serde_json::from_str(&next_delta_frame(&app, false, &mut st)).unwrap();
+        let mut stream = DeltaState::default();
+        let mut next = || {
+            let wire = next_delta_frame(&app, false, &mut stream);
+            serde_json::from_str::<Value>(&wire).expect("valid delta")
+        };
+        let snap = next();
         assert_eq!(snap["type"], "snapshot");
         assert_eq!(snap["nodes"].as_array().unwrap().len(), 1);
 
-        let quiet: Value = serde_json::from_str(&next_delta_frame(&app, false, &mut st)).unwrap();
+        let quiet = next();
         assert_eq!(quiet["type"], "delta");
         assert!(quiet["upserts"].as_array().unwrap().is_empty());
 
-        app.db.delete_node(id).unwrap();
-        invalidate_snapshot(&app);
-        let del: Value = serde_json::from_str(&next_delta_frame(&app, false, &mut st)).unwrap();
-        assert_eq!(del["removed"], json!([id]));
+        app.db.delete_node(id).expect("delete test node");
+        super::invalidate_snapshot(&app);
+        let removed = next();
+        assert_eq!(removed["removed"], json!([id]));
     }
 
     #[tokio::test]

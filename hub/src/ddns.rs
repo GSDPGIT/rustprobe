@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use ring::hmac;
 
-use crate::api::{answer, err, reply, App, BodyResult, Shared};
+use crate::api::{answer, reply, App, BodyResult, Shared};
 use crate::auth::Admin;
 use crate::db::{DdnsRuleInput, DdnsRuleRow, Node};
 use crate::netdiag::{is_public_ip, is_public_ipv4};
@@ -449,33 +449,7 @@ pub async fn reconcile(app: Shared) {
     }
 }
 
-fn default_provider() -> String {
-    "cloudflare".into()
-}
-fn default_ip_mode() -> String {
-    "ipv4".into()
-}
-fn default_enabled() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-pub struct DdnsRuleBody {
-    pub node_id: i64,
-    #[serde(default = "default_provider")]
-    pub provider: String,
-    #[serde(default)]
-    pub zone_id: String,
-    pub record_name: String,
-    #[serde(default)]
-    pub token: String,
-    #[serde(default = "default_ip_mode")]
-    pub ip_mode: String,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
-fn validate_ddns_body(b: DdnsRuleBody, is_create: bool) -> Result<DdnsRuleInput, Response> {
+fn validate_ddns_body(b: DdnsRuleInput, is_create: bool) -> Result<DdnsRuleInput, Response> {
     if b.node_id <= 0 {
         return Err(answer(StatusCode::BAD_REQUEST, "请选择要绑定的节点"));
     }
@@ -489,10 +463,8 @@ fn validate_ddns_body(b: DdnsRuleBody, is_create: bool) -> Result<DdnsRuleInput,
         "both" | "dual" => "both".to_owned(),
         _ => return Err(answer(StatusCode::BAD_REQUEST, "ip_mode 必须为 ipv4、ipv6 或 both")),
     };
-    let record_name = match crate::netdiag::validate_watch_domain(&b.record_name) {
-        Ok(d) => d,
-        Err(e) => return Err(answer(StatusCode::BAD_REQUEST, e.to_string())),
-    };
+    let record_name = crate::netdiag::validate_watch_domain(&b.record_name)
+        .map_err(|e| answer(StatusCode::BAD_REQUEST, e.to_string()))?;
     let zone_id = b.zone_id.trim().to_owned();
     let token = b.token.trim().to_owned();
     if zone_id.len() > 256 || token.len() > 1024 {
@@ -515,15 +487,14 @@ fn validate_ddns_body(b: DdnsRuleBody, is_create: bool) -> Result<DdnsRuleInput,
             }
         }
     }
-    Ok(DdnsRuleInput {
-        node_id: b.node_id,
-        provider,
-        zone_id,
-        record_name,
-        token,
-        ip_mode,
-        enabled: b.enabled,
-    })
+    Ok(DdnsRuleInput { provider, zone_id, record_name, token, ip_mode, ..b })
+}
+
+async fn edit_permit() -> Result<tokio::sync::SemaphorePermit<'static>, Response> {
+    match tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await {
+        Ok(Ok(guard)) => Ok(guard),
+        _ => Err(answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试")),
+    }
 }
 
 pub async fn list_ddns_rules(Admin(app): Admin) -> Response {
@@ -533,19 +504,16 @@ pub async fn list_ddns_rules(Admin(app): Admin) -> Response {
 pub async fn save_ddns_rule(
     Admin(app): Admin,
     target: Option<Path<i64>>,
-    body: BodyResult<DdnsRuleBody>,
+    body: BodyResult<DdnsRuleInput>,
 ) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
-    let input = match validate_ddns_body(b, target.is_none()) {
-        Ok(v) => v,
-        Err(r) => return r,
+    let input = match reply::validated(body, |edit| validate_ddns_body(edit, target.is_none())) {
+        Ok(rule) => rule,
+        Err(response) => return response,
     };
     if let Some(Path(id)) = target {
-        let Ok(Ok(permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
-            return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
+        let permit = match edit_permit().await {
+            Ok(permit) => permit,
+            Err(response) => return response,
         };
         let changed = app.db.update_ddns_rule(id, &input);
         drop(permit);
@@ -554,30 +522,24 @@ pub async fn save_ddns_rule(
         }
         return crate::api::changed(changed, None);
     }
-    let id = match app.db.create_ddns_rule(&input) {
-        Ok(id) => id,
-        Err(e) => return err(e),
-    };
-    let row = app.db.ddns_rule(id).ok().flatten();
-    if input.enabled {
-        trigger_for_node(app.clone(), input.node_id);
-    }
-    match row {
-        Some(r) => Json(r).into_response(),
-        None => reply::record(id),
-    }
+    reply::inserted(app.db.create_ddns_rule(&input), |id| app.db.ddns_rule(id), |_| {
+        if input.enabled {
+            trigger_for_node(app.clone(), input.node_id);
+        }
+    })
 }
 
 pub async fn delete_ddns_rule(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let Ok(Ok(_permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
-        return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
-    };
-    crate::api::changed(app.db.delete_ddns_rule(id), None)
+    match edit_permit().await {
+        Ok(_permit) => crate::api::changed(app.db.delete_ddns_rule(id), None),
+        Err(response) => response,
+    }
 }
 
 pub async fn sync_ddns_rule_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let Ok(Ok(_permit)) = tokio::time::timeout(DDNS_TIMEOUT, DNS_UPDATE.acquire()).await else {
-        return answer(StatusCode::SERVICE_UNAVAILABLE, "DDNS 同步进行中，请稍后重试");
+    let _permit = match edit_permit().await {
+        Ok(permit) => permit,
+        Err(response) => return response,
     };
     match sync_rule_and_record(&app, id).await {
         Ok(ip) => Json(serde_json::json!({ "ok": true, "ip": ip })).into_response(),

@@ -1,7 +1,7 @@
 //! Storage statistics, online `VACUUM INTO` export, compaction, validation, and atomic restore.
 
 use super::sql::*;
-use std::{collections::BTreeMap, fs::OpenOptions, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Context;
 use tracing::{info, warn};
@@ -43,7 +43,7 @@ fn storage_usage(db: &Connection, retention_days: i64, compact: bool) -> Result<
 impl Db {
     /// Read both settings together. File-backed scans keep their own connection
     /// so large table counts never tie up a reader slot used by live charts.
-    pub fn stats(&self) -> Result<Value> {
+    pub(crate) fn stats(&self) -> Result<Value> {
         let (days, compact) = self.read_settings(|settings| (
             Self::retention_from(settings),
             settings.get("tsdb_compact").is_none_or(|value| value != "off"),
@@ -56,18 +56,14 @@ impl Db {
     }
 
     /// Exports a consistent compacted snapshot to `dest` with `0600` owner-only permissions.
-    pub fn backup_into(&self, dest: &str) -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        opts.open(dest)?;
+    pub(crate) fn backup_into(&self, dest: &str) -> Result<()> {
+        crate::backup_remote::private_file(dest)?;
         open_read_only(&self.file())?.execute("VACUUM INTO ?1", [dest])?;
         Ok(())
     }
 
     /// Runs `VACUUM` + best-effort WAL truncation, returning reclaimed disk bytes.
-    pub fn vacuum(&self) -> Result<i64> {
+    pub(crate) fn vacuum(&self) -> Result<i64> {
         let writer = self.conn();
         let path = main_file(&writer);
         let before = disk_usage(&path);
@@ -77,13 +73,13 @@ impl Db {
     }
 
     /// Validates and migrates a candidate backup file in-place against the live database's page size and keyring.
-    pub fn check_backup(&self, src: &str) -> Result<()> {
+    pub(crate) fn check_backup(&self, src: &str) -> Result<()> {
         let page_size = page_bytes(&self.conn())?;
         Self::validate_backup_file(Path::new(src), &self.keyring, Some(page_size))
     }
 
     /// Validates an offline backup file with a caller-supplied 32-byte encryption key.
-    pub fn check_offline_backup(src: &Path, key: [u8; 32]) -> Result<()> {
+    pub(crate) fn check_offline_backup(src: &Path, key: [u8; 32]) -> Result<()> {
         Self::validate_backup_file(src, &Keyring::from_bytes(key)?, None)
     }
 
@@ -98,27 +94,20 @@ impl Db {
         }
 
         let foreign_objects = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('view', 'trigger'))";
-        if scalar::<bool>(&candidate, foreign_objects, [])? {
-            refuse!("文件里有视图或触发器，不是 hub 导出的备份");
-        }
+        require!(!scalar::<bool>(&candidate, foreign_objects, [])?, "文件里有视图或触发器，不是 hub 导出的备份");
 
         {
             let mut present = candidate.prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             )?;
             for required in V1_TABLES {
-                if !present.exists([required])? {
-                    refuse!("{INVALID_MSG}：缺少 {required} 表");
-                }
+                require!(present.exists([required])?, "{INVALID_MSG}：缺少 {required} 表");
             }
         }
 
         let version = schema_version(&candidate)?;
-        if version > SCHEMA_VERSION {
-            refuse!(
-                "备份来自更新版本的 hub（数据库版本 {version}，这台只认到 {SCHEMA_VERSION}），先升级 hub 再恢复"
-            );
-        }
+        require!(version <= SCHEMA_VERSION,
+            "备份来自更新版本的 hub（数据库版本 {version}，这台只认到 {SCHEMA_VERSION}），先升级 hub 再恢复");
 
         let src_page_size = page_bytes(&candidate)?;
         if let Some(target_ps) = expected_page_size.filter(|&ps| ps != src_page_size) {
@@ -145,12 +134,11 @@ impl Db {
             }
         }
 
-        load_caches(&candidate, keyring)?;
-        Ok(())
+        load_caches(&candidate, keyring).map(drop)
     }
 
     /// Replaces the live database page-by-page from a validated backup while preserving ID high-water marks.
-    pub fn restore_from(&self, src: &str) -> Result<()> {
+    pub(crate) fn restore_from(&self, src: &str) -> Result<()> {
         let mut conn = self.conn();
         let prev_marks = ID_TABLES.map(|table| issued(&conn, table));
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
@@ -203,8 +191,7 @@ mod tests {
         db.check_backup(snap_path.to_str().unwrap()).unwrap();
         db.restore_from(snap_path.to_str().unwrap()).unwrap();
         let nodes = db.nodes().unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, "alpha");
+        assert_eq!(nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), ["alpha"]);
 
         // Next allocated ID must still exceed n2.
         let n3 = db.seed_node("gamma", false, "tok-c");
@@ -215,17 +202,16 @@ mod tests {
     fn check_backup_rejects_views_triggers_and_missing_tables() {
         let dir = crate::TempDir::new("db-backup-reject");
         let live = Db::open(dir.0.join("live.db").to_str().unwrap()).unwrap();
-        let bad = dir.0.join("bad.db");
-        let conn = Connection::open(&bad).unwrap();
-        conn.execute_batch("CREATE TABLE only_one (id INTEGER PRIMARY KEY);").unwrap();
-        drop(conn);
-        assert!(live.check_backup(bad.to_str().unwrap()).is_err());
-
-        let with_view = dir.0.join("view.db");
-        live.backup_into(with_view.to_str().unwrap()).unwrap();
-        let vc = Connection::open(&with_view).unwrap();
-        vc.execute_batch("CREATE VIEW evil AS SELECT 1;").unwrap();
-        drop(vc);
-        assert!(live.check_backup(with_view.to_str().unwrap()).is_err());
+        for (name, snapshot, ddl) in [
+            ("bad.db", false, "CREATE TABLE only_one (id INTEGER PRIMARY KEY);"),
+            ("view.db", true, "CREATE VIEW evil AS SELECT 1;"),
+            ("trigger.db", true, "CREATE TRIGGER rejected AFTER DELETE ON node BEGIN SELECT 1; END;"),
+        ] {
+            let path = dir.0.join(name);
+            let file = path.to_str().expect("fixture path");
+            if snapshot { live.backup_into(file).unwrap(); }
+            Connection::open(file).unwrap().execute_batch(ddl).unwrap();
+            assert!(live.check_backup(file).is_err(), "{name}");
+        }
     }
 }

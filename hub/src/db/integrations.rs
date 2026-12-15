@@ -148,19 +148,19 @@ impl PushChange {
 }
 
 impl Db {
+    projections_api! {
+        reader Vec domain_watches() => DomainWatchRow::ORDERED;
+        reader Option domain_watch(id: i64) => DomainWatchRow::BY_ID;
+        reader Vec ddns_rules() => DdnsRuleRow::ORDERED using keyring;
+        reader Vec ddns_rules_for_node(node_id: i64) => DdnsRuleRow::ACTIVE using keyring;
+        reader Option ddns_rule(id: i64) => DdnsRuleRow::BY_ID using keyring;
+    }
+
     pub const MAX_DOMAIN_WATCHES: i64 = 128;
     pub const MAX_PUSH_CHECKS: i64 = 128;
     pub const MAX_DDNS_RULES: i64 = 128;
 
-    pub fn domain_watches(&self) -> Result<Vec<DomainWatchRow>> {
-        read_rows(&self.reader(), DomainWatchRow::ORDERED, [], DomainWatchRow::decode)
-    }
-
-    pub fn domain_watch(&self, id: i64) -> Result<Option<DomainWatchRow>> {
-        read_optional(&self.reader(), DomainWatchRow::BY_ID, [id], DomainWatchRow::decode)
-    }
-
-    pub fn create_domain_watch(&self, input: &DomainWatchInput) -> Result<i64> {
+    pub(crate) fn create_domain_watch(&self, input: &DomainWatchInput) -> Result<i64> {
         self.create_record("domain_watch", |tx| Self::create_domain_watch_in(tx, input))
     }
 
@@ -175,7 +175,7 @@ impl Db {
         Ok(id)
     }
 
-    pub fn update_domain_watch(&self, id: i64, input: &DomainWatchInput) -> Result<bool> {
+    pub(crate) fn update_domain_watch(&self, id: i64, input: &DomainWatchInput) -> Result<bool> {
         Self::update_domain_watch_in(&self.conn(), id, input)
     }
 
@@ -190,7 +190,7 @@ impl Db {
         Ok(changed > 0)
     }
 
-    pub fn save_domain_watch_result(&self, id: i64, res: &DomainWatchCheckResult) -> Result<bool> {
+    pub(crate) fn save_domain_watch_result(&self, id: i64, res: &DomainWatchCheckResult) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE domain_watch SET domain_days = COALESCE(?2, domain_days), cert_days = ?3, chain_ok = ?4, \
              dns_ok = ?5, resolved_ips = ?6, last_error = ?7, last_check_at = ?8 WHERE id = ?1",
@@ -201,14 +201,14 @@ impl Db {
 
     delete_by_id!(delete_domain_watch, domain_watch);
 
-    pub fn push_checks(&self, reveal_token: bool) -> Result<Vec<PushCheckRow>> {
+    pub(crate) fn push_checks(&self, reveal_token: bool) -> Result<Vec<PushCheckRow>> {
         read_rows(&self.reader(), PushCheckRow::ORDERED, [], |row| {
             PushCheckRow::decode(row, &self.keyring, reveal_token)
         })
     }
 
     #[cfg(test)]
-    pub fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
+    pub(crate) fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
         self.push_check_in(&self.reader(), id, reveal_token)
     }
 
@@ -223,12 +223,8 @@ impl Db {
         })
     }
 
-    pub fn create_push_check(&self, input: &PushCheckInput) -> Result<(i64, String)> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let (id, token) = self.create_push_check_in(&tx, input)?;
-        self.commit_issued(tx, "push_check", id)?;
-        Ok((id, token))
+    pub(crate) fn create_push_check(&self, input: &PushCheckInput) -> Result<(i64, String)> {
+        self.issue("push_check", |tx| self.create_push_check_in(tx, input))
     }
 
     pub(crate) fn create_push_check_in(
@@ -250,7 +246,7 @@ impl Db {
         Ok((id, token))
     }
 
-    pub fn update_push_check(&self, id: i64, input: &PushCheckInput) -> Result<bool> {
+    pub(crate) fn update_push_check(&self, id: i64, input: &PushCheckInput) -> Result<bool> {
         Self::update_push_check_in(&self.conn(), id, input)
     }
 
@@ -274,15 +270,9 @@ impl Db {
         }
         let want = sha256_hex(token);
         self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
-            let found: Option<(PushCheckRow, String)> = read_optional(tx, PushCheckRow::BY_HASH, [&want], |r| {
-                Ok((PushCheckRow::decode(r, &self.keyring, false)?, r.get("token_hash")?))
-            })?;
-            let Some((mut row, stored_hash)) = found else {
-                return Ok(None);
-            };
-            if !crate::auth::constant_eq(stored_hash.as_bytes(), want.as_bytes()) {
-                return Ok(None);
-            }
+            let decode = |row: &Row<'_>| PushCheckRow::decode(row, &self.keyring, false);
+            let found = verified_lookup(tx, PushCheckRow::BY_HASH, "token_hash", &want, decode)?;
+            let Some(mut row) = found else { return Ok(None) };
 
             row.node_id = match node_name.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(n) if n.eq_ignore_ascii_case("none") || n == "-" => None,
@@ -297,34 +287,34 @@ impl Db {
         })
     }
 
-    pub fn public_push_checks(
+    pub(crate) fn public_push_checks(
         &self,
         now: i64,
         full: bool,
         allowed_groups: Option<&SessionMeta>,
     ) -> Result<Vec<Value>> {
         self.snapshot(|conn| {
+            let mut statement = conn.prepare_cached(PushCheckRow::PUBLIC)?;
+            let mut records = statement.query([full])?;
             let mut cards = Vec::new();
-            visit_rows(conn, PushCheckRow::PUBLIC, [full], |row| {
-                let check = PushCheckRow::decode(row, &self.keyring, false)?;
-                if allowed_groups.is_some_and(|meta| !meta.allows_group(&check.group_name)) {
-                    return Ok(());
+            while let Some(record) = records.next()? {
+                let check = PushCheckRow::decode(record, &self.keyring, false)?;
+                if allowed_groups.is_none_or(|meta| meta.allows_group(&check.group_name)) {
+                    let linked = record.get::<_, bool>("linked")?.then_some(check.node_id).flatten();
+                    let mut card = check.card(now, linked);
+                    let (recent, stats) = Window::Card(now).read(conn, check.id)?;
+                    card["samples"] = json!(recent);
+                    card["fail_rate_1h"] = json!(stats.fail_rate);
+                    card["avg_ms_1h"] = json!(stats.avg_ms);
+                    card["p99_ms_1h"] = json!(stats.p99_ms);
+                    cards.push(card);
                 }
-                let visible = if row.get("linked")? { check.node_id } else { None };
-                let mut card = check.card(now, visible);
-                let (recent, stats) = Window::Card(now).read(conn, check.id)?;
-                card["samples"] = json!(recent);
-                card["fail_rate_1h"] = json!(stats.fail_rate);
-                card["avg_ms_1h"] = json!(stats.avg_ms);
-                card["p99_ms_1h"] = json!(stats.p99_ms);
-                cards.push(card);
-                Ok(())
-            })?;
+            }
             Ok(cards)
         })
     }
 
-    pub fn push_check_history(
+    pub(crate) fn push_check_history(
         &self,
         id: i64,
         hours: i64,
@@ -367,18 +357,6 @@ impl Db {
 
     delete_by_id!(delete_push_check, push_check);
 
-    pub fn ddns_rules(&self) -> Result<Vec<DdnsRuleRow>> {
-        read_rows(&self.reader(), DdnsRuleRow::ORDERED, [], |row| DdnsRuleRow::decode(row, &self.keyring))
-    }
-
-    pub fn ddns_rules_for_node(&self, node_id: i64) -> Result<Vec<DdnsRuleRow>> {
-        read_rows(&self.reader(), DdnsRuleRow::ACTIVE, [node_id], |row| DdnsRuleRow::decode(row, &self.keyring))
-    }
-
-    pub fn ddns_rule(&self, id: i64) -> Result<Option<DdnsRuleRow>> {
-        read_optional(&self.reader(), DdnsRuleRow::BY_ID, [id], |row| DdnsRuleRow::decode(row, &self.keyring))
-    }
-
     sealed_resource! {
         ddns_rule (self, input: DdnsRuleInput),
         create create_ddns_rule, update update_ddns_rule,
@@ -395,7 +373,7 @@ impl Db {
         }
     }
 
-    pub fn save_ddns_sync_result(&self, id: i64, ip: &str, synced_at: i64, error: &str) -> Result<()> {
+    pub(crate) fn save_ddns_sync_result(&self, id: i64, ip: &str, synced_at: i64, error: &str) -> Result<()> {
         apply_sql(
             &self.conn(),
             "UPDATE ddns_rule
@@ -407,6 +385,22 @@ impl Db {
     }
 
     delete_by_id!(delete_ddns_rule, ddns_rule);
+}
+
+#[cfg(test)]
+impl PushCheckInput {
+    pub(crate) fn linked(name: &str, group: &str, node: i64, chain: &str, threshold: i64) -> Self {
+        Self {
+            name: name.to_owned(),
+            group_name: group.to_owned(),
+            interval_secs: 60,
+            public: true,
+            node_id: Some(node),
+            chain: chain.to_owned(),
+            alert_after: threshold,
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -429,19 +423,9 @@ mod tests {
         let db = Db::memory();
         let a = db.seed_node("PO0-HK", true, "t-a");
         let b = db.seed_node("PO0-JP", true, "t-b");
-        let (pm_id, tok) = db
-            .create_push_check(&PushCheckInput {
-                name: "Home->Exit".into(),
-                group_name: "Home".into(),
-                interval_secs: 60,
-                grace_secs: 60,
-                notify: true,
-                public: true,
-                node_id: Some(a),
-                chain: "Home -> Exit".into(),
-                alert_after: 2,
-            })
-            .unwrap();
+        let input = PushCheckInput::linked("Home->Exit", "Home", a, "Home -> Exit", 2);
+        assert!(input.notify && input.grace_secs == 60);
+        let (pm_id, tok) = db.create_push_check(&input).expect("create linked check");
         let t0 = 1_770_000_000i64;
 
         let failure = |at| db.record_push_ping(&tok, Heartbeat::new(at, false, None, "timeout"), None, None)

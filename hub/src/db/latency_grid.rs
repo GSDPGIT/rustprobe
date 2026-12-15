@@ -71,9 +71,7 @@ impl Distribution {
 
     fn finish(mut self, fallback: Option<i64>) -> Option<Statistics> {
         let samples = self.success + self.missing;
-        if samples == 0 {
-            return None;
-        }
+        (samples != 0).then_some(())?;
         self.ranks.sort_unstable_by_key(|point| point.0);
         let measured = self.success > 0 && !self.ranks.is_empty();
         let jitter = self
@@ -131,45 +129,59 @@ impl Catalog {
     }
 }
 
-const HOURLY: &str = "SELECT task_id, answered, lost, latency, hi FROM ping_hour
-    WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
-    AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts";
-const DETAIL: &str = "SELECT task_id, latency FROM ping_record
-    WHERE node_id = ?1 AND ts >= ?2
-    AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts";
+// An empty scoped roster must never turn into a public or an admin
+// request. Both the matrix and pinned probes use this same decision.
+pub(crate) enum ProbeScope {
+    Public,
+    All,
+    Selected(HashSet<i64>),
+}
 
-impl Db {
-    pub fn latency_matrix(&self, hours: i64, full: bool, now: i64) -> Result<Value> {
-        self.latency_matrix_filtered(hours, full, now, None)
+impl ProbeScope {
+    pub(super) fn selection(&self) -> Option<&HashSet<i64>> {
+        match self {
+            Self::Selected(ids) => Some(ids),
+            _ => None,
+        }
     }
 
-    pub fn latency_matrix_filtered(
-        &self,
-        hours: i64,
-        full: bool,
-        now: i64,
-        only_nodes: Option<&HashSet<i64>>,
-    ) -> Result<Value> {
-        let hours = hours.clamp(1, MAX_RETENTION_DAYS * 24);
-        let start = now.saturating_sub(hours * 3600);
+    pub(super) fn include_private(&self) -> bool { !matches!(self, Self::Public) }
+}
+
+macro_rules! series_sql {
+    ($fields:literal, $table:ident, $end:literal) => {
+        concat!("SELECT task_id, ", $fields, " FROM ", stringify!($table),
+            " WHERE node_id = ?1 AND ts >= ?2 ", $end,
+            " AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts")
+    };
+}
+
+const HOURLY: &str = series_sql!("answered, lost, latency, hi", ping_hour, "AND ts < ?3");
+const DETAIL: &str = series_sql!("latency", ping_record, "");
+
+impl Db {
+    pub(crate) fn latency_matrix(&self, duration: i64, audience: ProbeScope, at: i64) -> Result<Value> {
+        let hours = duration.clamp(1, MAX_RETENTION_DAYS * 24);
+        let start = at.saturating_sub(hours * 3600);
+        let hourly = HistoryTier::for_hours(hours) == HistoryTier::Rollup;
+        let scope = audience.selection().map(serde_json::to_string).transpose()?;
         self.snapshot(|snapshot| {
             let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);
             let roster = "SELECT id, name, country FROM node
                           WHERE (?1 OR public != 0)
                           AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
                           ORDER BY sort, id";
-            let scope = only_nodes.map(serde_json::to_string).transpose()?;
-            let catalog = Catalog::read(snapshot, full, scope.as_deref())?;
+            let catalog = Catalog::read(snapshot, matches!(audience, ProbeScope::All), scope.as_deref())?;
             let mut latest = snapshot.prepare_cached(LAST_SAMPLE)?;
             let mut hours_query = snapshot.prepare_cached(HOURLY)?;
             let mut detail_query = snapshot.prepare_cached(DETAIL)?;
             let mut nodes = Vec::new();
             let mut cells = Vec::new();
-            visit_rows(snapshot, roster, (full || scope.is_some(), scope), |host| {
+            visit_rows(snapshot, roster, (audience.include_private(), scope), |host| {
                 let id: i64 = host.get(0)?;
                 let mut distributions = BTreeMap::<i64, Distribution>::new();
                 let mut boundary = start;
-                if HistoryTier::for_hours(hours) == HistoryTier::Rollup {
+                if hourly {
                     let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
                     boundary = detail_start(start, rolled_until, last);
                 }
@@ -261,20 +273,13 @@ mod coverage {
     fn both_views_obey_scope_and_preserve_the_loss_alias() -> Result<()> {
         let db = Db::open(":memory:")?;
         let node = db.create_node(&Node { public: false, ..Node::default() }, "private-grid")?;
-        let task = db.save_ping_task(&PingTask {
-            name: "restricted".into(),
-            target: "example.test".into(),
-            kind: "icmp".into(),
-            interval: 60,
-            nodes: vec![node],
-            ..PingTask::default()
-        })?;
+        let task = db.save_ping_task(&PingTask::fixture(node, "restricted", "example.test", "icmp", 60))?;
         let now = 1_770_000_000;
         db.insert_pings(node, &[(task, now - 60, 25), (task, now, -1)])?;
-        let public = db.latency_matrix(1, false, now)?;
+        let public = db.latency_matrix(1, ProbeScope::Public, now)?;
         assert_eq!(public["tasks"], json!([]));
         assert_eq!(public["nodes"], json!([]));
-        let scoped = db.latency_matrix_filtered(0, false, now, Some(&HashSet::from([node])))?;
+        let scoped = db.latency_matrix(0, ProbeScope::Selected(HashSet::from([node])), now)?;
         let flat = &scoped["cells"][0];
         let nested = &scoped["nodes"][0]["cells"][task.to_string()];
         assert_eq!(scoped["hours"], 1);

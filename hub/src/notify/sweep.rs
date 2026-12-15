@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{agent_ws::{ContainerInfo, Report, SmartInfo}, db::Node, failure_log::Recurring, calendar_zone::Zone, App, Shared};
 
-pub(crate) const TRAFFIC_ALERTED: &str = "traffic_alerted";
+const TRAFFIC_ALERTED: &str = "traffic_alerted";
 pub(crate) const DIGEST_SENT: &str = "notify_digest_sent";
 
 const MAX_LISTED_ITEMS: usize = 20;
@@ -27,7 +27,7 @@ const ITEM_COOLDOWN_SECS: i64 = 300;
 const BASE_HYSTERESIS: u8 = 3;
 const DEADBAND_PCT: i64 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 enum Gauge { Cpu, Mem, Disk, Loss }
 
 const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
@@ -52,10 +52,10 @@ impl Latch {
     }
 }
 
+#[derive(Default)]
 struct SweepClock { ticks: i64 }
 
 impl SweepClock {
-    fn new() -> Self { Self { ticks: 0 } }
     async fn tick(&mut self) -> i64 {
         if self.ticks > 0 { tokio::time::sleep(SWEEP_PERIOD).await; }
         let steady = self.ticks * SWEEP_PERIOD.as_secs() as i64;
@@ -108,12 +108,13 @@ struct Failures(HashMap<String, bool>);
 
 impl Failures {
     fn mark(&mut self, key: &str) -> bool {
-        if let Some(seen) = self.0.get_mut(key) {
-            *seen = true;
-            return false;
+        match self.0.get_mut(key) {
+            Some(seen) => {
+                *seen = true;
+                false
+            }
+            None => self.0.insert(key.to_owned(), true).is_none(),
         }
-        self.0.insert(key.to_owned(), true);
-        true
     }
 
     fn inventory<'a, T: 'a>(&mut self, items: impl IntoIterator<Item = &'a T>, mut check: impl FnMut(&mut Self, &'a T)) {
@@ -182,18 +183,21 @@ impl Default for WatchState {
     }
 }
 
+// Outside and paused both suppress delivery, but only leaving a
+// watched group discards health history.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope { Outside, Paused, Visible }
+
 struct Sample<'a> {
     node: &'a Node,
-    in_group: bool,
-    muted: bool,
+    scope: Scope,
     online: bool,
     report: Option<Arc<Report>>,
 }
 
 impl Sample<'_> {
-    fn visible(&self) -> bool {
-        self.in_group && !self.muted
-    }
+    fn visible(&self) -> bool { self.scope == Scope::Visible }
+    fn eligible(&self) -> bool { self.node.notify && self.visible() && self.online }
 }
 
 fn group_filter(app: &App) -> impl Fn(&str) -> bool {
@@ -230,11 +234,7 @@ fn pack_note<'a>(
     use std::fmt::Write;
     let mut rows = entries.into_iter().peekable();
     let (name, group, message) = rows.next()?;
-    let mut note = Note::compose(event, String::new(), message);
-    note.node = name.into();
-    if !group.is_empty() {
-        note.groups.push(group.to_owned());
-    }
+    let mut note = Note::compose(event, String::new(), message).for_node(name, group);
     if rows.peek().is_none() {
         note.title = format!("{icon} {name} {suffix}");
         return Some(note);
@@ -297,11 +297,9 @@ impl Digest {
         };
         let zone = hub.db.hub_zone();
         let local = zone.local(utc);
-        if local.hour() < hour || (weekly && local.weekday() != chrono::Weekday::Mon) {
-            return Ok(None);
-        }
+        let due = local.hour() >= hour && (!weekly || local.weekday() == chrono::Weekday::Mon);
         let day = local.date_naive().to_string();
-        if hub.db.get(key).as_ref() == Some(&day) || !has_any_channel(hub) {
+        if !due || hub.db.get(key).as_ref() == Some(&day) || !has_any_channel(hub) {
             return Ok(None);
         }
         let summary = match self {
@@ -322,12 +320,10 @@ pub fn expiry_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Op
 fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
     let allowed = group_filter(app);
     let nodes = app.db.watch_nodes()?;
-    let mut upcoming = Vec::new();
-    for node in nodes.iter().filter(|node| allowed(&node.group)) {
-        if let Some((end, left)) = due_within(node, zone, utc, window) {
-            upcoming.push((end, left, node.name.as_str(), node.group.as_str()));
-        }
-    }
+    let mut upcoming: Vec<_> = nodes.iter().filter(|n| allowed(&n.group)).filter_map(|n| {
+        let (end, left) = due_within(n, zone, utc, window)?;
+        Some((end, left, n.name.as_str(), n.group.as_str()))
+    }).collect();
     upcoming.sort_unstable();
     let rows = upcoming.into_iter().map(|(exp, left, name, group)| {
         let detail = match left {
@@ -425,12 +421,12 @@ fn check_push_watchdogs(app: &App, now: i64) {
     }
 }
 
-pub async fn watch(app: Shared) {
+pub(crate) async fn watch(app: Shared) {
     let mut state = WatchState::default();
     let errors = Recurring::new("the notification sweep");
     // A slow database must not cause catch-up polls or advance debounce
     // timers by more than one observation. The first poll is immediate.
-    let mut clock = SweepClock::new();
+    let mut clock = SweepClock::default();
     loop {
         let steady = clock.tick().await;
         let batch = tokio::task::block_in_place(|| {
@@ -469,19 +465,16 @@ fn format_gb(bytes: i64, base: u32) -> String {
 }
 
 fn container_unhealthy(c: &ContainerInfo) -> bool {
-    let st = c.state.trim().to_ascii_lowercase();
-    if st == "dead" || c.status.to_ascii_lowercase().contains("unhealthy") {
-        return true;
-    }
-    st == "exited" && !c.status.starts_with("Exited (0)") && !c.status.contains("(0)")
+    let state = c.state.trim();
+    state.eq_ignore_ascii_case("dead")
+        || c.status.to_ascii_lowercase().contains("unhealthy")
+        || (state.eq_ignore_ascii_case("exited") && !c.status.starts_with("Exited (0)") && !c.status.contains("(0)"))
 }
 
 fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
     let critical = ["crit", "bad", "failed"].iter().any(|v| disk.health.trim().eq_ignore_ascii_case(v));
     let wear = disk.wear_pct.filter(|&w| w >= 90);
-    if (!critical && wear.is_none()) || !failures.mark(&disk.device) {
-        return None;
-    }
+    ((critical || wear.is_some()) && failures.mark(&disk.device)).then_some(())?;
     let tag = match disk.model.as_str() {
         "" => disk.device.clone(),
         model => format!("{} ({model})", disk.device),
@@ -501,12 +494,15 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
         let agents = app.agents();
         nodes.iter().map(|node| {
             let agent = agents.get(&node.id);
-            let muted = node.mute_until > now;
-            let in_group = allowed(&node.group);
+            let scope = match allowed(&node.group) {
+                false => Scope::Outside,
+                true if node.mute_until > now => Scope::Paused,
+                true => Scope::Visible,
+            };
             let report = agent
-                .filter(|_| armed && in_group && !muted && node.notify)
+                .filter(|_| armed && scope == Scope::Visible && node.notify)
                 .and_then(|live| live.metrics.clone());
-            Sample { node, in_group, muted, online: agent.is_some(), report }
+            Sample { node, scope, online: agent.is_some(), report }
         }).collect()
     };
 
@@ -514,21 +510,20 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     for sample in &samples {
         let node = sample.node;
         let watch = st.nodes.entry(node.id).or_default();
-        match watch.presence.observe(sample, steady, grace, armed) {
-            Reachability::Unchanged => {}
-            Reachability::Recovered => {
-                app.db.set_down_since(node.id, 0)?;
-                if sample.visible() {
-                    changes.record(node, false, format!("离线 {}", format_span(now - node.down_since)));
-                }
-            }
-            Reachability::Down(seen) => {
-                let since = seen.min(now);
-                app.db.set_down_since(node.id, since)?;
-                changes.record(node, true, format!("最后上报 {}", format_clock(since, app.db.hub_zone())));
-            }
-        }
         watch.present = true;
+        let (since, down) = match watch.presence.observe(sample, steady, grace, armed) {
+            Reachability::Unchanged => continue,
+            Reachability::Recovered => (0, false),
+            Reachability::Down(seen) => (seen.min(now), true),
+        };
+        app.db.set_down_since(node.id, since)?;
+        if sample.visible() {
+            let detail = match down {
+                true => format!("最后上报 {}", format_clock(since, app.db.hub_zone())),
+                false => format!("离线 {}", format_span(now - node.down_since)),
+            };
+            changes.record(node, down, detail);
+        }
     }
     // Use the persistent watch index as this sweep's membership set.
     st.nodes.retain(|_, watch| std::mem::take(&mut watch.present));
@@ -688,9 +683,7 @@ impl ItemSweep<'_> {
         if !failed {
             return active.0.remove(key).map(|_| false);
         }
-        if !active.mark(key) {
-            return None;
-        }
+        active.mark(key).then_some(())?;
         let item = (self.node_id, format!("{kind}:{key}"));
         // run_sweep prunes expired and future timestamps before checking items.
         match self.cooldowns.entry(item) {
@@ -708,11 +701,11 @@ impl NodeWatch {
     // forgets it, and a muted/offline sample breaks only consecutive runs.
     fn active_health(&mut self, cycle: &Cycle<'_>, sample: &Sample<'_>, gauges: &[Threshold<'_>]) -> Option<&mut Health> {
         let policy = &cycle.policy;
-        if cycle.armed && !(sample.node.notify && sample.in_group) {
+        if cycle.armed && (!sample.node.notify || sample.scope == Scope::Outside) {
             self.health = None;
             return None;
         }
-        let active = cycle.armed && sample.online && !sample.muted;
+        let active = cycle.armed && sample.eligible();
         let state = match active {
             true => self.health.get_or_insert_with(Box::default),
             false => self.health.as_mut()?,
@@ -745,11 +738,8 @@ impl NodeWatch {
 impl Cycle<'_> {
     // A ping can precede the first metrics report.
     fn losses(&self, samples: &[Sample<'_>]) -> Option<HashMap<i64, (String, f64)>> {
-        if !self.armed || self.policy.notify_loss <= 0 {
-            return None;
-        }
-        let eligible = samples.iter().filter(|s| s.online && s.visible() && s.node.notify);
-        let ids: Vec<_> = eligible.map(|s| s.node.id).collect();
+        (self.armed && self.policy.notify_loss > 0).then_some(())?;
+        let ids: Vec<_> = samples.iter().filter(|s| s.eligible()).map(|s| s.node.id).collect();
         ids.first()?;
         self.app.db.recent_ping_loss(&ids, self.now).ok()
     }
@@ -904,9 +894,7 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
             sent.remove(&task.id);
             return None;
         }
-        if prior.is_some_and(|(date, expired)| date == day && (expired || days > 0)) {
-            return None;
-        }
+        prior.is_none_or(|(date, expired)| date != day || (!expired && days <= 0)).then_some(())?;
         sent.insert(task.id, CertNotice { day, expired: days <= 0, present: true });
         let detail = match days {
             ..0 => format!("证书已过期 {} 天", -days),
@@ -975,12 +963,8 @@ mod tests {
         }
     }
 
-    use chrono::Local;
-    use serde_json::json;
-    use tokio::sync::mpsc;
-
     use super::*;
-    use crate::agent_ws::Agent;
+    use crate::{agent_ws::Agent, api::endpoint::json};
     use crate::db::{Db, NodePatch, NotifyChannelInput, PingTask, TrafficPatch};
     use crate::notify::channels::{
         channel_matches, render_template, setting_error, sign_dingtalk_url, sign_feishu,
@@ -1003,7 +987,7 @@ mod tests {
     }
 
     fn online(app: &App, id: i64) {
-        app.agents_mut().insert(id, Agent::new(1, mpsc::channel(1).0));
+        app.agents_mut().insert(id, Agent::new(1, tokio::sync::mpsc::channel(1).0));
     }
 
     fn arm(app: &App) {
@@ -1033,25 +1017,16 @@ mod tests {
 
     #[test]
     fn template_rendering_validation_and_signing() -> Result<()> {
-        let sample = Note {
-            event: "test",
-            node: r#"a"b\c"#.into(),
-            title: "{{message}}".into(),
-            message: "l1\nl2".into(),
-            ..Default::default()
-        };
-        let rendered = render_template(
-            r#"{"t":"{{title}}","m":"{{message}}","n":"{{node}}","s":"{{site}}","x":"{{other}}"}"#,
-            &sample,
-            r#"hub "1""#,
-            Zone::default(),
-            true,
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(parsed["t"], "{{message}}");
-        assert_eq!(parsed["m"], "l1\nl2");
-        assert_eq!(parsed["n"], r#"a"b\c"#);
-        assert_eq!(parsed["x"], "{{other}}");
+        let sample = crate::notify::channels::template_probe("l1\nl2");
+        let wire = serde_json::to_string(&json!({
+            "t": "{{title}}", "m": "{{message}}", "n": "{{node}}",
+            "s": "{{site}}", "x": "{{other}}"
+        }))?;
+        let rendered = render_template(&wire, &sample, r#"hub "1""#, Zone::default(), true);
+        let parsed: serde_json::Value = serde_json::from_str(&rendered)?;
+        for (key, value) in [("t", "{{message}}"), ("m", "l1\nl2"), ("n", r#"a"b\c"#), ("x", "{{other}}")] {
+            assert_eq!(parsed[key], value, "{key}");
+        }
         let mixed = render_template("{{other{{title}}{{event}} {{", &sample, "", Zone::default(), false);
         assert_eq!(mixed, "{{other{{message}}test {{");
 
@@ -1087,12 +1062,11 @@ mod tests {
     #[test]
     fn offline_flap_traffic_and_expiry_lifecycle() -> Result<()> {
         let app = test_app();
-        let now = 1_000_000;
-        let a = mk_node(&app, "a", true, now - 600);
-        mk_node(&app, "b", true, now - 600);
+        const EPOCH: i64 = 1_000_000;
+        let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
         let mut st = WatchState::default();
         let mut advance = |offset| {
-            let tick = now + offset;
+            let tick = EPOCH + offset;
             run_sweep(&app, &mut st, tick, tick)
         };
 
@@ -1119,15 +1093,17 @@ mod tests {
         );
 
         // Traffic step alerting
-        let gb = 1i64 << 30;
-        app.db.update_node(a, &NodePatch { traffic_limit: Some(100 * gb), ..Default::default() })?;
-        app.db.set_traffic(a, &TrafficPatch { month_rx: Some(85 * gb), month_tx: Some(0), ..Default::default() })?;
+        const GIB: i64 = 1 << 30;
+        let quota = NodePatch { traffic_limit: Some(100 * GIB), ..NodePatch::default() };
+        let usage = TrafficPatch { month_rx: Some(85 * GIB), month_tx: Some(0), ..TrafficPatch::default() };
+        assert!(app.db.update_node(a, &quota)?);
+        assert!(app.db.set_traffic(a, &usage)?);
         app.db.set(TRAFFIC_ALERTED, "{}")?;
         let t_notes = advance(5_000)?;
         assert!(t_notes.iter().any(|n| n.event == "traffic"));
 
         // Expiry digest
-        let at9 = Local.with_ymd_and_hms(2026, 9, 15, 9, 0, 0).unwrap();
+        let at9 = chrono::Local.with_ymd_and_hms(2026, 9, 15, 9, 0, 0).unwrap();
         app.db.set_expiry(a, "2026-09-18")?;
         let exp = expiry_digest(&app, at9)?.expect("expiry at 9");
         assert_eq!(exp.event, "expiry");
@@ -1198,7 +1174,7 @@ mod tests {
         // Fleet digest
         app.db.set("digest_schedule", "daily")?;
         app.db.set("digest_hour", "8")?;
-        let d = fleet_digest(&app, Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
+        let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
         assert!(d.message.contains("USD 12.00"));
         Ok(())
     }
@@ -1230,7 +1206,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sweep_clock_counts_stalls_as_single_tick() {
-        let mut clk = SweepClock::new();
+        let mut clk = SweepClock::default();
         assert_eq!(clk.tick().await, 0);
         assert_eq!(clk.tick().await, 30);
         tokio::time::advance(Duration::from_secs(200)).await;

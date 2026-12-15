@@ -16,22 +16,15 @@ use ring::aead::{LessSafeKey, UnboundKey, CHACHA20_POLY1305};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::hmac;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use {
-    flate2::{write::GzEncoder, Compression},
-    ring::aead::{Aad, Nonce},
-};
-
 use crate::api::{answer, Shared};
 use crate::auth::Admin;
 
-#[cfg(test)]
-const BACKUP_MAGIC: &[u8; 5] = format::LEGACY;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const BACKUP_RETRY_DELAY: i64 = 900;
 static BACKUP_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub use format::validate_passphrase;
+pub(crate) use format::private_file;
 
 struct HkdfLen32;
 
@@ -96,54 +89,6 @@ fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16], header: &[u8; 5]) 
 
 /// Compresses `raw_db` with gzip and seals it into an `RPBK1` AEAD blob:
 /// `b"RPBK1" (5) || salt (16) || nonce (12) || ciphertext || poly1305_tag (16)`.
-#[cfg(test)]
-fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
-    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-    gz.write_all(raw_db)?;
-    let compressed = gz.finish()?;
-
-    let salt = rand::random::<[u8; 16]>();
-    let nonce_bytes = rand::random::<[u8; 12]>();
-    let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
-
-    let mut payload = compressed;
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::from(BACKUP_MAGIC),
-        &mut payload,
-    )
-    .map_err(|_| anyhow!("ChaCha20-Poly1305 backup encryption failed"))?;
-
-    let mut out = Vec::with_capacity(5 + 16 + 12 + payload.len());
-    out.extend_from_slice(BACKUP_MAGIC);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&payload);
-    Ok(out)
-}
-
-#[cfg(test)]
-fn decrypt_backup_blob(blob: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-    if blob.len() < 5 + 16 + 12 + 16 || &blob[..5] != BACKUP_MAGIC {
-        bail!("invalid RPBK1 backup header");
-    }
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&blob[5..21]);
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes.copy_from_slice(&blob[21..33]);
-    let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
-    let mut ct = blob[33..].to_vec();
-    let plain_gz = key
-        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(BACKUP_MAGIC), &mut ct)
-        .map_err(|_| anyhow!("RPBK1 authentication failed"))?;
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut out)?;
-    Ok(out)
-}
-
-// ---- Pure-Rust AWS Signature Version 4 (`s3` `PUT`) ----
-
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     let tag = hmac::sign(&k, data);
@@ -546,7 +491,7 @@ fn open_backup(
     let mut input = BufReader::new(ArchiveDigest::new(std::fs::File::open(archive)?));
     let mut magic = [0; 5];
     input.read_exact(&mut magic).context("读取备份归档头失败")?;
-    let mut output = format::private_file(staged)?;
+    let mut output = private_file(staged)?;
     let (version, key) = match crate::storage_header::version(&magic, b"BK") {
         Some(2) => (
             "RPBK2",
@@ -660,7 +605,7 @@ fn recover_to(
     // Windows requires a writable handle to flush a file to disk.
     std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
     let stage_key = scratch.0.join("restore.db.key");
-    let mut output_key = format::private_file(&stage_key)?;
+    let mut output_key = private_file(&stage_key)?;
     output_key.write_all(hex::encode(key).as_bytes())?;
     output_key.sync_all()?;
     drop(output_key);
@@ -686,6 +631,55 @@ fn recover_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use ring::aead::{Aad, Nonce};
+    use super::format::LEGACY as BACKUP_MAGIC;
+
+    fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(raw_db)?;
+        let compressed = gz.finish()?;
+
+        let salt = rand::random::<[u8; 16]>();
+        let nonce_bytes = rand::random::<[u8; 12]>();
+        let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
+
+        let mut payload = compressed;
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(BACKUP_MAGIC),
+            &mut payload,
+        )
+        .map_err(|_| anyhow!("ChaCha20-Poly1305 backup encryption failed"))?;
+
+        let mut out = Vec::with_capacity(5 + 16 + 12 + payload.len());
+        out.extend_from_slice(BACKUP_MAGIC);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    fn decrypt_backup_blob(blob: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        if blob.len() < 5 + 16 + 12 + 16 || &blob[..5] != BACKUP_MAGIC {
+            bail!("invalid RPBK1 backup header");
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&blob[5..21]);
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&blob[21..33]);
+        let key = derive_backup_key(secret_material, &salt, BACKUP_MAGIC)?;
+        let mut ct = blob[33..].to_vec();
+        let plain_gz = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(BACKUP_MAGIC), &mut ct)
+            .map_err(|_| anyhow!("RPBK1 authentication failed"))?;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    // ---- Pure-Rust AWS Signature Version 4 (`s3` `PUT`) ----
 
     #[test]
     fn streaming_backup_preserves_snapshot_and_key() {
@@ -702,7 +696,7 @@ mod tests {
         let mut magic = [0; 5];
         archive.read_exact(&mut magic).unwrap();
         assert_eq!(&magic, format::MAGIC);
-        let mut recovered = format::private_file(&opened).unwrap();
+        let mut recovered = private_file(&opened).unwrap();
         assert_eq!(format::unseal_v2(&mut archive, &mut recovered, pass).unwrap(), key);
         assert_eq!(std::fs::read(&opened).unwrap(), input);
     }

@@ -678,31 +678,7 @@ pub(crate) async fn watch_domains(app: Shared) {
 
 // ---- HTTP Handlers ----
 
-fn default_https_port() -> u16 {
-    443
-}
-fn default_watch_interval() -> i64 {
-    3600
-}
-fn default_alert_days() -> i64 {
-    14
-}
-
-#[derive(Clone, Debug, serde::Serialize, Deserialize)]
-pub struct DomainWatchBody {
-    pub name: String,
-    pub domain: String,
-    #[serde(default = "default_https_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub expect_dns: String,
-    #[serde(default = "default_watch_interval", alias = "check_interval")]
-    pub interval_secs: i64,
-    #[serde(default = "default_alert_days")]
-    pub alert_days: i64,
-}
-
-pub(crate) fn validate_domain_watch(b: DomainWatchBody) -> Result<DomainWatchInput, String> {
+pub(crate) fn validate_domain_watch(b: DomainWatchInput) -> Result<DomainWatchInput, String> {
     let name = b.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err("监控名称不能为空且不超过 64 个字符".into());
@@ -725,17 +701,10 @@ pub(crate) fn validate_domain_watch(b: DomainWatchBody) -> Result<DomainWatchInp
             Err(_) => return Err("预期 DNS 格式不合法，请填写逗号分隔的 IP".into()),
         }
     }
-    Ok(DomainWatchInput {
-        name,
-        domain,
-        port: b.port,
-        expect_dns: expect_ips.join(","),
-        interval_secs: b.interval_secs,
-        alert_days: b.alert_days,
-    })
+    Ok(DomainWatchInput { name, domain, expect_dns: expect_ips.join(","), ..b })
 }
 
-fn validate_domain_watch_body(b: DomainWatchBody) -> Result<DomainWatchInput, Response> {
+fn validate_domain_watch_body(b: DomainWatchInput) -> Result<DomainWatchInput, Response> {
     validate_domain_watch(b).map_err(|msg| answer(StatusCode::BAD_REQUEST, msg))
 }
 
@@ -746,34 +715,23 @@ pub async fn list_domain_watches(Admin(app): Admin) -> Response {
 pub async fn save_domain_watch(
     Admin(app): Admin,
     target: Option<Path<i64>>,
-    body: BodyResult<DomainWatchBody>,
+    body: BodyResult<DomainWatchInput>,
 ) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
-    let input = match validate_domain_watch_body(b) {
-        Ok(v) => v,
-        Err(r) => return r,
+    let input = match reply::validated(body, validate_domain_watch_body) {
+        Ok(watch) => watch,
+        Err(response) => return response,
     };
     if let Some(Path(id)) = target {
         return crate::api::changed(app.db.update_domain_watch(id, &input), None);
     }
-    let id = match app.db.create_domain_watch(&input) {
-        Ok(id) => id,
-        Err(e) => return err(e),
-    };
-    let row = app.db.domain_watch(id).ok().flatten();
-    let hub = app.clone();
-    tokio::spawn(async move {
-        if let Ok(Some(w)) = hub.db.domain_watch(id) {
-            let _ = check_and_record_watch(&hub, &w).await;
-        }
-    });
-    match row {
-        Some(r) => Json(r).into_response(),
-        None => reply::record(id),
-    }
+    reply::inserted(app.db.create_domain_watch(&input), |id| app.db.domain_watch(id), |id| {
+        let owner = app.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(watch)) = owner.db.domain_watch(id) {
+                let _ = check_and_record_watch(&owner, &watch).await;
+            }
+        });
+    })
 }
 
 pub async fn delete_domain_watch(Admin(app): Admin, Path(id): Path<i64>) -> Response {

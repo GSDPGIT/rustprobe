@@ -11,9 +11,9 @@ use crate::api::{reply, answer, fail, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
 use crate::calendar_zone::Zone;
 
-pub const DEFAULT_BODY: &str =
+pub(super) const DEFAULT_BODY: &str =
     r#"{"event":"{{event}}","node":"{{node}}","title":"{{title}}","message":"{{message}}"}"#;
-pub const DEFAULT_TEXT: &str = "{{title}}\n{{message}}";
+pub(super) const DEFAULT_TEXT: &str = "{{title}}\n{{message}}";
 
 pub(super) const FLAP_GRACE_SECS: i64 = 1_800;
 
@@ -149,11 +149,12 @@ pub fn stored<'a>(key: &str, val: &'a str) -> &'a str {
     }
 }
 
-pub fn unpin_default_text(app: &App) -> anyhow::Result<()> {
-    if app.db.get("notify_telegram_text").as_deref() == Some(DEFAULT_TEXT) {
-        app.db.set("notify_telegram_text", "")?;
+pub(crate) fn unpin_default_text(app: &App) -> anyhow::Result<()> {
+    let key = "notify_telegram_text";
+    match app.db.get(key).as_deref() {
+        Some(DEFAULT_TEXT) => app.db.set(key, ""),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn webhook_url(raw: &str) -> bool {
@@ -169,10 +170,10 @@ fn telegram_name(value: &str, allow_dash: bool) -> bool {
 }
 
 fn telegram_chat(value: &str) -> Result<(), &'static str> {
-    let valid = match value.strip_prefix('@') {
-        Some(name) => telegram_name(name, false),
-        None => digits(value.strip_prefix('-').unwrap_or(value)),
-    };
+    let valid = value.strip_prefix('@').map_or_else(
+        || digits(value.strip_prefix('-').unwrap_or(value)),
+        |name| telegram_name(name, false),
+    );
     valid.then_some(()).ok_or("Telegram Chat ID 要填数字 ID 或 @用户名")
 }
 
@@ -183,18 +184,17 @@ fn telegram_token(value: &str) -> Result<(), &'static str> {
         .ok_or("Telegram Bot Token 的格式应为 123456:ABC-DEF")
 }
 
+pub(super) fn template_probe(message: &str) -> Note {
+    Note::compose("test", "{{message}}", message.into()).for_node(r#"a"b\c"#, "")
+}
+
 fn valid_body(template: &str) -> bool {
-    let probe = Note {
-        node: r#"a"b\c"#.into(),
-        title: "{{message}}".into(),
-        time: 0,
-        ..Note::test("line\nline".into())
-    };
+    let probe = template_probe("line\nline");
     let rendered = render_template(template, &probe, r#"s"i\te"#, Zone::default(), true);
     serde_json::from_str::<Value>(&rendered).is_ok()
 }
 
-pub fn setting_error(key: &str, value: &str) -> Option<String> {
+pub(crate) fn setting_error(key: &str, value: &str) -> Option<String> {
     let problem = match (key, value) {
         ("notify_groups", groups) => (groups.len() > 512 || groups.chars().any(char::is_control))
             .then_some("告警生效分组列表过长或包含非法控制字符"),

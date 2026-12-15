@@ -879,10 +879,10 @@ impl HistoryRead {
     fn read(self, db: &db::Db, at: i64, scope: Option<&SessionMeta>) -> anyhow::Result<Response> {
         use super::reply;
         // An empty allowlist is not the same as public access.
-        let probe_scope = || -> anyhow::Result<_> {
-            let full = scope.is_some_and(|meta| meta.role == "admin");
-            let ids = scope.filter(|_| !full).map(|meta| db.visible_node_ids(meta)).transpose()?;
-            Ok((full, ids))
+        let probe_scope = || match scope {
+            None => Ok(db::ProbeScope::Public),
+            Some(meta) if meta.role == "admin" => Ok(db::ProbeScope::All),
+            Some(meta) => db.visible_node_ids(meta).map(db::ProbeScope::Selected),
         };
         let response = match self {
             Self::Chart(node, window) => reply::json(window.history(db, node, at)),
@@ -892,14 +892,11 @@ impl HistoryRead {
                 None => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
             },
             Self::Matrix(hours) => {
-                let (full, ids) = probe_scope()?;
+                let audience = probe_scope()?;
                 let duration = hours.clamp(1, db.retention_days() * 24);
-                reply::json(db.latency_matrix_filtered(duration, full, at, ids.as_ref()))
+                reply::json(db.latency_matrix(duration, audience, at))
             }
-            Self::Focus(limit) => {
-                let (full, ids) = probe_scope()?;
-                reply::field("probes", db.focus_probes(full, limit, ids.as_ref()))
-            }
+            Self::Focus(limit) => reply::field("probes", db.focus_probes(probe_scope()?, limit)),
         };
         Ok(response)
     }
@@ -1029,13 +1026,11 @@ mod tests {
 
     #[test]
     fn metrics_preserve_admin_order_and_public_hardware_filter() {
-        let required: Vec<_> = report_contract()
-            .filter_map(|(name, required)| required.then_some(name))
-            .collect();
-        assert_eq!(required, [
-            "cpu", "disk_total", "disk_used", "load", "mem_total", "mem_used", "net_rx",
-            "net_tx", "procs", "swap_total", "swap_used", "tcp", "udp", "uptime",
-        ]);
+        // Pin exact wire order independently of the projection declaration.
+        let required = report_contract().filter_map(|(name, required)| required.then_some(name));
+        let expected = "cpu disk_total disk_used load mem_total mem_used net_rx net_tx \
+                        procs swap_total swap_used tcp udp uptime";
+        assert_eq!(required.collect::<Vec<_>>(), expected.split_ascii_whitespace().collect::<Vec<_>>());
         let report = serde_json::from_value(json!({
             "iface": "eth1", "containers_running": 2, "ssh_status": "file"
         })).unwrap();
@@ -1043,11 +1038,13 @@ mod tests {
         let render = |full, strip_hardware| {
             serde_json::to_string(&MetricsView { report: &report, traffic: &traffic, full, strip_hardware }).unwrap()
         };
-        assert_eq!(render(true, false),
-            r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#);
-        assert_eq!(render(false, false),
-            r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#);
-        assert_eq!(render(false, true), r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#);
+        for (admin, hidden, expected) in [
+            (true, false, r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#),
+            (false, false, r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
+            (false, true, r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
+        ] {
+            assert_eq!(render(admin, hidden), expected, "admin={admin}, hidden={hidden}");
+        }
     }
 
     #[test]

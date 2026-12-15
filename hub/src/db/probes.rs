@@ -1,7 +1,8 @@
 //! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, and blockage diagnosis.
 
 use super::sql::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use super::{ProbeScope, TaskSelection};
 use serde_json::Map;
 
 use super::models::{CertificateCheck, HistoryTier, PingTask, ProbeDiagSummary, Span};
@@ -275,7 +276,7 @@ impl Assignment {
                     (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
                 "INSERT OR IGNORE INTO ping_node(task_id, node_id)
                     SELECT ?1, value FROM json_each(?3) EXCEPT SELECT ?1, value FROM json_each(?2)",
-                Db::DELETED_TICKED),
+                "勾选的节点里有已被删除的，等列表刷新后再保存"),
             Self::Node(id) => (id,
                 "DELETE FROM ping_node WHERE node_id = ?1 AND task_id IN
                     (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
@@ -290,31 +291,22 @@ impl Assignment {
             tx.prepare_cached(remove)?.execute(args)?;
         }
         if !selected.is_empty() {
-            tx.prepare_cached(add)?.execute(args).map_err(|err| match err.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::ConstraintViolation) =>
-                    anyhow::Error::from(err).context(crate::Shown(missing.to_owned())),
-                _ => err.into(),
-            })?;
+            tx.prepare_cached(add)?.execute(args).map_err(super::constraint(missing))?;
         }
         Ok(())
     }
 }
 
 impl Db {
-    pub const MAX_PROBES_PER_NODE: i64 = 64;
-    pub const MIN_PROBE_INTERVAL: i64 = 5;
-    const DELETED_TICKED: &str = "勾选的节点里有已被删除的，等列表刷新后再保存";
-
-    // The certificate pass needs neither the other protocols nor assignments.
-    pub(crate) fn certificate_checks(&self) -> Result<Vec<CertificateCheck>> {
-        read_rows(&self.conn(), CertificateCheck::HTTP, [], CertificateCheck::decode)
+    projections_api! {
+        conn Vec certificate_checks() => CertificateCheck::HTTP;
+        conn Vec ping_tasks() => PingTask::LIST;
     }
 
-    pub fn ping_tasks(&self) -> Result<Vec<PingTask>> {
-        read_rows(&self.conn(), PingTask::LIST, [], PingTask::decode)
-    }
+    pub(crate) const MAX_PROBES_PER_NODE: i64 = 64;
+    pub(crate) const MIN_PROBE_INTERVAL: i64 = 5;
 
-    pub fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
+    pub(crate) fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
         let save = |tx: &Transaction<'_>| Self::save_ping_task_in(tx, task);
         match task.id {
             ..=0 => self.create_record("ping_task", save),
@@ -342,9 +334,7 @@ impl Db {
             task.expect_code, &task.expect_keyword, pin, &task.chain,
         );
         let changed = tx.prepare_cached(sql)?.execute(values)?;
-        if task.id > 0 && changed == 0 {
-            refuse!("监控不存在，可能已被删除");
-        }
+        require!(task.id <= 0 || changed != 0, "监控不存在，可能已被删除");
 
         let base = match task.base.as_deref() {
             Some(original) if task.id > 0 => original,
@@ -359,9 +349,7 @@ impl Db {
         let limit = Self::MAX_PROBES_PER_NODE;
         Self::ensure_room(read_optional(tx, global, [limit], |r| r.get(0))?)?;
         let auto_count: i64 = scalar(tx, "SELECT COUNT(*) FROM ping_task WHERE auto_join", [])?;
-        if auto_count > limit {
-            refuse!("新节点会自动加入 {auto_count} 个探测任务，agent 最多只跑 {limit} 个");
-        }
+        require!(auto_count <= limit, "新节点会自动加入 {auto_count} 个探测任务，agent 最多只跑 {limit} 个");
         Ok(id)
     }
 
@@ -384,33 +372,32 @@ impl Db {
         Self::ensure_room(read_optional(conn, sql, (nodes, additions, Self::MAX_PROBES_PER_NODE), |r| r.get(0))?)
     }
 
-    pub fn set_node_ping_tasks(&self, node: i64, tasks: &[i64], base: &[i64]) -> Result<bool> {
+    pub(crate) fn set_node_ping_tasks(&self, node: i64, selection: &TaskSelection) -> Result<bool> {
         self.write(TransactionBehavior::Deferred, |tx| {
             if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
                 return Ok(false);
             }
-            Assignment::Node(node).reconcile(tx, base, tasks)?;
+            Assignment::Node(node).reconcile(tx, &selection.base, &selection.tasks)?;
             Self::verify_links(tx, &serde_json::to_string(&[node])?, "[]")?;
             Ok(true)
         })
     }
 
-    pub fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
+    pub(crate) fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
         self.write(TransactionBehavior::Deferred, |tx| {
             let nodes = serde_json::to_string(node_ids)?;
             let tasks = serde_json::to_string(task_ids)?;
-            let missing = |sql, selection: &str| tx.prepare_cached(sql)?.exists([selection]);
-            if missing("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM node)", &nodes)? {
-                refuse!("有节点已被删除，刷新后重试");
-            }
+            let check = |sql, ids: &str, message: &str| -> Result<()> {
+                require!(!tx.prepare_cached(sql)?.exists([ids])?, "{message}");
+                Ok(())
+            };
+            check("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM node)", &nodes, "有节点已被删除，刷新后重试")?;
             if !bind {
                 let sql = "DELETE FROM ping_node WHERE task_id IN (SELECT value FROM json_each(?1))
                            AND node_id IN (SELECT value FROM json_each(?2))";
                 return Ok(tx.prepare_cached(sql)?.execute((&tasks, &nodes))?);
             }
-            if missing("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM ping_task)", &tasks)? {
-                refuse!("{TASK_REMOVED}");
-            }
+            check("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM ping_task)", &tasks, TASK_REMOVED)?;
             Self::verify_links(tx, &nodes, &tasks)?;
             let sql = "INSERT OR IGNORE INTO ping_node (task_id, node_id)
                        SELECT t.value, n.value FROM json_each(?1) n CROSS JOIN json_each(?2) t";
@@ -418,7 +405,7 @@ impl Db {
         })
     }
 
-    pub fn delete_ping_task(&self, id: i64) -> Result<()> {
+    pub(crate) fn delete_ping_task(&self, id: i64) -> Result<()> {
         let mut remaining = {
             let writer = self.conn();
             apply_sql(&writer, "DELETE FROM ping_task WHERE id = ?1", [id])?;
@@ -462,7 +449,7 @@ impl Db {
         apply_sql(&batch, sql, values)
     }
 
-    pub fn record_ssh_event(&self, node_id: i64, id: &str, addr: &str, now: i64) -> Result<bool> {
+    pub(crate) fn record_ssh_event(&self, node_id: i64, id: &str, addr: &str, now: i64) -> Result<bool> {
         let conn = self.conn();
         apply_sql(
             &conn,
@@ -478,7 +465,7 @@ impl Db {
         Ok(inserted != 0)
     }
 
-    pub fn apply_chain_alert(&self, node_id: i64, task_id: i64, chain_ok: bool, now: i64) -> Result<bool> {
+    pub(crate) fn apply_chain_alert(&self, node_id: i64, task_id: i64, chain_ok: bool, now: i64) -> Result<bool> {
         let key = task_id.to_string();
         let conn = self.conn();
         if chain_ok {
@@ -503,7 +490,7 @@ impl Db {
         Ok(written != 0)
     }
 
-    pub fn focus_probes(&self, full: bool, limit: usize, only_nodes: Option<&HashSet<i64>>) -> Result<Map<String, Value>> {
+    pub(crate) fn focus_probes(&self, audience: ProbeScope, limit: usize) -> Result<Map<String, Value>> {
         #[derive(serde::Serialize)]
         struct Bar {
             ts: i64,
@@ -524,9 +511,9 @@ impl Db {
             let mut previous = None;
             // The first pin in fleet order wins. Scoped readers can include
             // private nodes but only those that belong to their scope.
-            visit_rows(conn, pinned, [full || only_nodes.is_some()], |pin| {
+            visit_rows(conn, pinned, [audience.include_private()], |pin| {
                 let node: i64 = pin.get(0)?;
-                if previous.replace(node) == Some(node) || only_nodes.is_some_and(|ids| !ids.contains(&node)) {
+                if previous.replace(node) == Some(node) || audience.selection().is_some_and(|ids| !ids.contains(&node)) {
                     return Ok(());
                 }
                 let task = pin.get(1)?;
@@ -559,7 +546,7 @@ impl Db {
         Ok(probes)
     }
 
-    pub fn insert_pings(
+    pub(crate) fn insert_pings(
         &self,
         node_id: i64,
         results: &[(i64, i64, i64)],
@@ -647,11 +634,11 @@ impl Db {
         })
     }
 
-    pub fn recent_ping_loss(&self, ids: &[i64], now: i64) -> Result<HashMap<i64, (String, f64)>> {
+    pub(crate) fn recent_ping_loss(&self, ids: &[i64], now: i64) -> Result<HashMap<i64, (String, f64)>> {
         self.recent_ping_loss_window(ids, now, DEFAULT_LOSS_WINDOW)
     }
 
-    pub fn recent_ping_loss_window(
+    pub(crate) fn recent_ping_loss_window(
         &self,
         node_ids: &[i64],
         now: i64,
@@ -662,7 +649,7 @@ impl Db {
         })
     }
 
-    pub fn probe_diag_summary(&self, now: i64) -> Result<HashMap<i64, ProbeDiagSummary>> {
+    pub(crate) fn probe_diag_summary(&self, now: i64) -> Result<HashMap<i64, ProbeDiagSummary>> {
         self.probe_windows(None, now, DEFAULT_LOSS_WINDOW, DIAGNOSIS, |row| {
             Ok(ProbeDiagSummary {
                 total: row.get(0)?,
@@ -707,8 +694,9 @@ mod tests {
         task.nodes.clear();
         db.save_ping_task(&task)?;
         assert_eq!(db.ping_tasks()?[0].nodes, [b]);
-        assert!(db.set_node_ping_tasks(b, &[999], &[other]).is_err());
-        assert!(db.set_node_ping_tasks(b, &[], &[task.id])?);
+        let edit = |tasks, base| db.set_node_ping_tasks(b, &TaskSelection { tasks, base });
+        assert!(edit(vec![999], vec![other]).is_err());
+        assert!(edit(Vec::new(), vec![task.id])?);
         let tasks = db.ping_tasks()?;
         assert!(tasks[0].nodes.is_empty());
         assert_eq!(tasks[1].nodes, [b]);
@@ -788,19 +776,9 @@ mod tests {
         let db = Db::memory();
         let src = db.seed_node("SRC", true, "t1");
         let dst = db.seed_node("DST", true, "t2");
-        let (pm_id, _) = db
-            .create_push_check(&PushCheckInput {
-                name: "Relay".into(),
-                group_name: "card".into(),
-                interval_secs: 60,
-                grace_secs: 60,
-                notify: true,
-                public: true,
-                node_id: Some(dst),
-                chain: "SRC -> DST".into(),
-                alert_after: 3,
-            })
-            .unwrap();
+        let link = PushCheckInput::linked("Relay", "card", dst, "SRC -> DST", 3);
+        assert!(link.notify && link.grace_secs == 60);
+        let (pm_id, _) = db.create_push_check(&link).expect("create relay");
         let mut relay = PingTask::fixture(src, "RelayTask", "1.1.1.1", "icmp", 60);
         relay.chain = format!("push:{pm_id}");
         let tid = db.save_ping_task(&relay).unwrap();
@@ -809,7 +787,7 @@ mod tests {
         let pms = db.public_push_checks(now + 5, true, None).unwrap();
         let hit = pms.iter().find(|v| v["id"].as_i64() == Some(pm_id)).unwrap();
         assert_eq!(hit["last_ping_ms"].as_i64(), Some(32));
-        let matrix = db.latency_matrix(1, true, now + 5).unwrap();
+        let matrix = db.latency_matrix(1, ProbeScope::All, now + 5).unwrap();
         assert!(matrix["tasks"].as_array().unwrap().iter().all(|t| t["id"].as_i64() != Some(tid)));
 
         let samples = [

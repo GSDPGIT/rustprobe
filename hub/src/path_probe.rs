@@ -146,27 +146,21 @@ impl Measurement {
                 error: self.error,
             });
         }
+        // Missing or explicitly zero fields belonging to the other
+        // measurement type are both canonicalized to null.
+        let absent = |v: Option<u64>| v.unwrap_or_default() == 0;
         match mode {
             Mode::Latency => {
                 let elapsed = self.end_to_end_us?;
-                if elapsed > MAX_RESULT_US
-                    || self.exit_rtt_us.is_some_and(|exit| exit > elapsed)
-                    || self.bytes.is_some_and(|bytes| bytes != 0)
-                    || self.elapsed_us.is_some_and(|elapsed| elapsed != 0)
-                {
-                    return None;
-                }
+                (elapsed <= MAX_RESULT_US && self.exit_rtt_us.is_none_or(|rtt| rtt <= elapsed)).then_some(())?;
+                (absent(self.bytes) && absent(self.elapsed_us)).then_some(())?;
                 self.bytes = None;
                 self.elapsed_us = None;
             }
             Mode::Download => {
-                if !(1..=MAX_DOWNLOAD_BYTES).contains(&self.bytes?)
-                    || !(1..=MAX_RESULT_US).contains(&self.elapsed_us?)
-                    || self.end_to_end_us.is_some_and(|elapsed| elapsed != 0)
-                    || self.exit_rtt_us.is_some_and(|elapsed| elapsed != 0)
-                {
-                    return None;
-                }
+                (1..=MAX_DOWNLOAD_BYTES).contains(&self.bytes?).then_some(())?;
+                (1..=MAX_RESULT_US).contains(&self.elapsed_us?).then_some(())?;
+                (absent(self.end_to_end_us) && absent(self.exit_rtt_us)).then_some(())?;
                 self.end_to_end_us = None;
                 self.exit_rtt_us = None;
             }
@@ -449,24 +443,24 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::{to_bytes, Body};
-    use axum::http::Request as HttpRequest;
-    use serde_json::Value;
+    use axum::{body::{to_bytes, Body}, http::Request as HttpRequest, Router};
     use tower::ServiceExt;
+    use crate::{agent_ws::Agent, auth::sha256, db::Db};
 
-    use crate::agent_ws::Agent;
-    use crate::db::Db;
-    use crate::Shared;
-
-    fn app() -> Shared {
-        Arc::new(App::for_test(Db::memory()))
+    fn routes(include_viewer: bool) -> (Shared, Router) {
+        let state = Arc::new(App::for_test(Db::memory()));
+        state.db.create_session(&sha256("admin"), i64::MAX).expect("admin fixture");
+        if include_viewer {
+            state.db.create_user_session(&sha256("viewer"), i64::MAX, 1, "view", "viewer", "").expect("viewer fixture");
+        }
+        let service = crate::router(state.clone());
+        (state, service)
     }
 
     fn attach(app: &App, alias: &str, session: u64, download: bool) -> (Peer, mpsc::Receiver<String>) {
         let id = app.db.seed_node(alias, false, &format!("token-{session}"));
-        let (tx, _) = mpsc::channel(1);
         let (cmd_tx, rx) = mpsc::channel(2);
-        app.agents_mut().insert(id, Agent::with_cmd(session, tx, cmd_tx));
+        app.agents_mut().insert(id, Agent::with_cmd(session, mpsc::channel(1).0, cmd_tx));
         let capability =
             Capability { alias: alias.to_owned(), targets: vec![Target { id: "public".into(), download }] };
         let peer = (id, session);
@@ -486,6 +480,8 @@ mod tests {
     }
 
     async fn response_json(response: Response) -> Value {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         serde_json::from_slice(&body).unwrap()
     }
@@ -496,24 +492,18 @@ mod tests {
 
     #[tokio::test]
     async fn path_probe_routes_require_admin_and_correlate_replies_to_the_current_entry() {
-        let app = app();
-        app.db.create_session(&crate::auth::sha256("admin"), i64::MAX).unwrap();
-        app.db
-            .create_user_session(&crate::auth::sha256("viewer"), i64::MAX, 1, "view", "viewer", "")
-            .unwrap();
-        let routes = crate::router(app.clone());
+        let (app, routes) = routes(true);
         let (entry, mut rx) = attach(&app, "entry", 11, false);
         let (exit, _exit_rx) = attach(&app, "exit", 12, true);
         let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
         for (session, expected) in [("", StatusCode::UNAUTHORIZED), ("viewer", StatusCode::FORBIDDEN)] {
-            let response = routes.clone().oneshot(http("GET", session, Value::Null)).await.unwrap();
-            assert_eq!(response.status(), expected);
-            let response = routes.clone().oneshot(http("POST", session, payload.clone())).await.unwrap();
-            assert_eq!(response.status(), expected);
+            for (method, data) in [("GET", Value::Null), ("POST", payload.clone())] {
+                let request = http(method, session, data);
+                let reply = routes.clone().oneshot(request).await.expect("test service");
+                assert_eq!(reply.status(), expected, "{method} for {session}");
+            }
         }
         let response = routes.clone().oneshot(http("GET", "admin", Value::Null)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = response_json(response).await;
         let nodes = body["nodes"].as_array().unwrap();
         assert!(nodes.contains(&json!({
@@ -551,8 +541,6 @@ mod tests {
         };
         let (response, ()) = tokio::join!(serve, reply);
         let response = response.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             response_json(response).await,
             json!({
@@ -564,9 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn path_probe_alias_collisions_hide_nodes_and_cancel_pending_routes() {
-        let app = app();
-        app.db.create_session(&crate::auth::sha256("admin"), i64::MAX).unwrap();
-        let routes = crate::router(app.clone());
+        let (app, routes) = routes(false);
         let (entry, mut rx) = attach(&app, "entry", 21, false);
         let (exit, _exit_rx) = attach(&app, "exit", 22, true);
         let payload = json!({"nodes":[entry.0, exit.0], "target":"public", "mode":"latency"});
@@ -587,11 +573,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn path_probe_expiry_returns_gateway_timeout_and_skips_queued_work() {
-        let app = app();
-        app.db.create_session(&crate::auth::sha256("admin"), i64::MAX).unwrap();
+        let (app, routes) = routes(false);
         let (entry, mut rx) = attach(&app, "entry", 31, false);
         let payload = json!({"nodes":[entry.0], "target":"public", "mode":"latency"});
-        let serve = crate::router(app.clone()).oneshot(http("POST", "admin", payload));
+        let serve = routes.oneshot(http("POST", "admin", payload));
         let expire = async {
             let marker = next_command(&mut rx).await;
             tokio::time::advance(DEADLINE).await;

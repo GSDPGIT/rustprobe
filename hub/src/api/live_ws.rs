@@ -55,14 +55,11 @@ struct StreamPermit {
 
 impl Drop for StreamPermit {
     fn drop(&mut self) {
-        if let Some(uid) = self.user_id {
-            let mut counts = db::lock(user_stream_counts());
-            if let Some(n) = counts.get_mut(&uid) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    counts.remove(&uid);
-                }
-            }
+        let Some(uid) = self.user_id else { return };
+        let mut counts = db::lock(user_stream_counts());
+        if let Some(count) = counts.get_mut(&uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 { counts.remove(&uid); }
         }
     }
 }
@@ -118,17 +115,19 @@ fn resolve_audience(app: &App, session: Option<&str>) -> Option<Audience> {
 }
 
 pub async fn live_ws(
-    (State(app), headers): SiteRequest,
-    Query(query): Query<Stream>,
+    ((State(app), headers), Query(options)): (SiteRequest, Query<Stream>),
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let subscription = match query.subscribe(&app, &headers) {
+    let subscription = match options.subscribe(&app, &headers) {
         Ok(stream) => stream,
         Err(rejection) => return rejection,
     };
-    let anonymous = subscription.session.is_none();
-    let response = bounded_socket(upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
-    if anonymous { with_public_cors(response) } else { response }
+    let public = subscription.session.is_none();
+    let upgraded = bounded_socket(upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
+    match public {
+        true => with_public_cors(upgraded),
+        false => upgraded,
+    }
 }
 
 // The per-Hub clock is lazy: a headless instance never allocates a channel.
@@ -178,32 +177,39 @@ async fn drive_clock(hub: Shared) {
     }
 }
 
-async fn wait_next_tick(rx: &mut tokio::sync::watch::Receiver<u64>, socket: &mut WebSocket) -> bool {
+// Send at most one frame per tick and keep draining the inbound side
+// while idle. A closed peer, timeout or stopped clock ends this stream.
+async fn exchange(
+    rx: &mut tokio::sync::watch::Receiver<u64>, socket: &mut WebSocket, frame: Option<Message>,
+) -> Option<()> {
+    if let Some(message) = frame {
+        tokio::time::timeout(SEND_LIMIT, socket.send(message)).await.ok()?.ok()?;
+    }
     loop {
         tokio::select! {
-            result = rx.changed() => return result.is_ok(),
-            incoming = socket.recv() => {
-                if matches!(incoming, None | Some(Err(_) | Ok(Message::Close(_)))) {
-                    return false;
+            tick = rx.changed() => return tick.ok(),
+            message = socket.recv() => {
+                if let Message::Close(_) = message?.ok()? {
+                    return None;
                 }
             }
         }
     }
 }
 
-fn snapshot_message(app: &App, audience: &Audience, gzip: bool) -> Message {
-    if let Audience::Scoped(meta) = audience {
-        let frame = scoped_snapshot(app, meta, gzip);
-        return match frame.gzip {
-            Some(bytes) if gzip => Message::Binary(bytes),
-            _ => Message::Text(frame.json),
-        };
-    }
-    let full = matches!(audience, Audience::Admin);
-    if gzip {
-        Message::Binary(live_gzip_for(app, full))
-    } else {
-        Message::Text(live_snapshot(app, full))
+impl Audience {
+    fn snapshot(&self, app: &App, gzip: bool) -> Message {
+        match self {
+            Self::Scoped(meta) => {
+                let frame = scoped_snapshot(app, meta, gzip);
+                match frame.gzip {
+                    Some(bytes) if gzip => Message::Binary(bytes),
+                    _ => Message::Text(frame.json),
+                }
+            }
+            global if gzip => Message::Binary(live_gzip_for(app, matches!(global, Self::Admin))),
+            global => Message::Text(live_snapshot(app, matches!(global, Self::Admin))),
+        }
     }
 }
 
@@ -556,13 +562,9 @@ impl StreamCursor {
             }
             _ => next_delta_frame(app, matches!(audience, Audience::Admin), &mut self.state),
         };
-        if text.is_empty() {
-            return None;
-        }
-        Some(if gzip {
-            Message::Binary(gzip_bytes(text.as_bytes()).unwrap_or_default())
-        } else {
-            Message::Text(text)
+        (!text.is_empty()).then(|| match gzip {
+            true => Message::Binary(gzip_bytes(text.as_bytes()).unwrap_or_default()),
+            false => Message::Text(text),
         })
     }
 }
@@ -631,14 +633,9 @@ async fn run_stream(app: Shared, mut socket: WebSocket, subscription: Subscripti
     while let Some(audience) = resolve_audience(&app, session.as_deref()) {
         let message = match &mut cursor {
             Some(delta) => delta.next(&app, &audience, gzip),
-            None => Some(snapshot_message(&app, &audience, gzip)),
+            None => Some(audience.snapshot(&app, gzip)),
         };
-        if let Some(frame) = message {
-            if !matches!(tokio::time::timeout(SEND_LIMIT, socket.send(frame)).await, Ok(Ok(()))) {
-                break;
-            }
-        }
-        if !wait_next_tick(&mut ticks, &mut socket).await {
+        if exchange(&mut ticks, &mut socket, message).await.is_none() {
             break;
         }
     }
