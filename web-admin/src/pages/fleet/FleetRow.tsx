@@ -290,13 +290,13 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
   const pendingRows = new Map<Element, Visit>()
   const observe = slotObserver(top, flushSync, bottom, pendingRows)
   const visibleRows = new Map<Element, Visit>()
-  let previousY = 0
+  let previousY: number | undefined
   function revealJump() {
     const y = scrollY
-    const distance = Math.abs(y - previousY)
+    const from = previousY
     previousY = y
     const height = innerHeight
-    if (distance < height) return
+    if (from !== undefined && Math.abs(y - from) < height) return
     const rows = pendingRows.keys().next().value?.closest("tbody")?.rows
     if (!rows) return
     const start = -top, end = height + bottom
@@ -324,7 +324,9 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
 
   return (row, visit) => {
     if (!pendingRows.size) {
-      previousY = scrollY
+      // Reading scrollY here forces layout of the entire newly inserted
+      // table. Let the first scroll (including history restoration) locate it.
+      previousY = undefined
       addEventListener("scroll", revealJump, { passive: true })
     }
     const update: Visit = (active, height) => {

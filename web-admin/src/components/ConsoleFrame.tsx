@@ -1,9 +1,13 @@
 import { FlexItem, Flow, Skeleton } from "@/components/ui"
 import { lazy, memo, Suspense, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
-import { behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
+import { api, behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
 import { FleetPage } from "@/pages/fleet/FleetPage"
-import { Update, useVersions, type Versions } from "@/pages/ReleaseCenter"
+import { useResource } from "@/lib/useCollection"
+import type { Versions } from "@/pages/ReleaseCenter"
+
+const fetchVersions = () => api<Versions>("/version")
+const Update = lazy(() => import("@/pages/ReleaseCenter").then(m => ({ default: m.Update })))
 
 // The fleet is the landing route. Load editors and infrequent tools only on demand.
 const Data = lazy(() => import("@/pages/DataPortability").then(m => ({ default: m.Data })))
@@ -52,11 +56,14 @@ const ReleaseView = (p: { versions: Versions | null; reload: () => void; site: s
 export function Admin(props: { path: string; go: (to: string) => void; role?: UserRole; site: string; refusal: string; totpEnabled: boolean; reloadMe: () => void }) {
   const { path, go, role = "admin", site, refusal, totpEnabled, reloadMe } = props
   const isAdmin = role === "admin"
-  const { versions, reload } = useVersions(isAdmin)
+  const { data: versions, refresh: reload } = useResource(fetchVersions, isAdmin)
   const navEl = useRef<HTMLElement>(null)
 
   useEffect(() => { if (!isAdmin && !SHARED_ROUTES.has(path)) go("/admin/nodes") }, [isAdmin, path, go])
   useEffect(() => {
+    // Only the horizontal mobile strip scrolls. Avoid synchronously
+    // laying out the entire fleet to center a desktop sidebar item.
+    if (matchMedia("(min-width: 48rem)").matches) return
     const bar = navEl.current
     const cur = bar?.querySelector<HTMLElement>("[aria-current=page]")
     if (!bar || !cur) return

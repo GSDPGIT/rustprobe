@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useState } from "react"
 import { ChevronRight, Copy } from "lucide-react"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { copy, OptionRow } from "@/components/FieldKit"
@@ -15,13 +15,6 @@ const PLATFORMS: { key: CommandPlatform; label: string }[] = [{ key: "unix", lab
 const HINTS: Record<CommandPlatform, string> = {
   unix: "以 root 在每台机器上执行一次（支持 systemd / OpenRC / procd / launchd / rc.d）。",
   windows: "在管理员 PowerShell 执行一次。不含凭证，沿用已有设置。",
-}
-
-export function useVersions(enabled = true) {
-  const [versions, setVersions] = useState<Versions | null>(null)
-  const reload = useCallback(() => { api<Versions>("/version").then(setVersions).catch(() => {}) }, [])
-  useEffect(() => { if (enabled) reload() }, [enabled, reload])
-  return { versions, reload }
 }
 
 function bucketByVer(nodes: Node[]): [string, Node[]][] {

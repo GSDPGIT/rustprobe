@@ -1,6 +1,6 @@
 import { showFailure } from "./useDialogSave.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import { useResource } from "./useCollection.ts"
 import { api } from "./controlClient.ts"
@@ -140,50 +140,41 @@ export function useSettings(quiet = false, enabled = true) {
 // settings read. No request or key is cached outside this mounted page.
 const seconds = () => Math.floor(Date.now() / 1000)
 
-export function useFleetSettings(enabled: boolean) {
-  const [settings, setSettings] = useState<Settings | null>(null)
-  const [registrationWindow, setWindow] = useState({ key: "", until: 0 })
-  const [now, setNow] = useState(seconds)
-  const revision = useRef(0)
-  const accept = useCallback((cfg: Settings) => {
-    const at = seconds()
-    setNow(at)
-    setWindow({ key: String(cfg.register_key ?? ""), until: at + Number(cfg.register_left ?? 0) })
-  }, [])
-  const sync = useCallback(() => {
-    if (!enabled) return
-    const ticket = ++revision.current
-    void loadSettings().then(data => {
-      if (ticket !== revision.current) return
-      setSettings(data)
-      accept(data)
-    }).catch(() => {})
-    return () => { revision.current++ }
-  }, [enabled, accept])
-  useEffect(sync, [sync])
+function registrationWindow(cfg: Settings) {
+  return { key: String(cfg.register_key ?? ""), until: seconds() + Number(cfg.register_left ?? 0) }
+}
 
-  const left = enabled && registrationWindow.key ? Math.max(0, registrationWindow.until - now) : 0
+async function loadFleetSettings() {
+  const settings = await loadSettings()
+  return { settings, ...registrationWindow(settings) }
+}
+
+export function useFleetSettings(enabled: boolean) {
+  const { data, refresh, replace } = useResource(loadFleetSettings, enabled)
+  const [, tick] = useState(seconds)
+  const key = enabled ? data?.key ?? "" : ""
+  const left = key && data ? Math.max(0, data.until - seconds()) : 0
   const running = left > 0
   useEffect(() => {
     if (!running) return
     return whileVisible(() => {
-      const tick = () => setNow(seconds())
-      tick()
-      const timer = setInterval(tick, 1000)
+      const update = () => tick(seconds())
+      update()
+      const timer = setInterval(update, 1000)
       return () => clearInterval(timer)
     }).dispose
   }, [running])
 
   async function change(method: "POST" | "DELETE") {
     try {
-      const data = await api<Settings>("/register-window", { method })
-      revision.current++
-      accept(method === "POST" ? data : {})
+      const result = await api<Settings>("/register-window", { method })
+      const window = registrationWindow(method === "POST" ? result : {})
+      replace(current => ({ settings: current?.settings ?? {}, ...window }))
       if (method === "DELETE") toast.success("注册窗口已关闭")
     } catch (failure) { showFailure(failure) }
   }
-  const registration = { key: enabled ? registrationWindow.key : "", left, sync, open: () => change("POST"), close: () => change("DELETE") }
-  return { settings: enabled ? settings : null, registration }
+  const registration = { key, left, sync: () => enabled && refresh(), open: () => change("POST"), close: () => change("DELETE") }
+  return { settings: enabled ? data?.settings ?? null : null, registration }
 }
 
 export type Registration = ReturnType<typeof useFleetSettings>["registration"]

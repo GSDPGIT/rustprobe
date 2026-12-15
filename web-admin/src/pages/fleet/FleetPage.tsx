@@ -121,20 +121,27 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }, [badgeKey, curBucket, byGroup, nodes.length, stats, thresholds])
 
   const [fullTable, setFullTable] = useState(false)
-  const [fontsReady, setFontsReady] = useState(false)
-  useEffect(() => { void document.fonts.ready.then(() => setFontsReady(true)) }, [])
   const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
+  // Capture readiness before the table commit. Querying fonts.ready while
+  // the newly inserted rows are dirty can force a synchronous layout.
+  const [fonts] = useState(() => document.fonts.ready)
+  const [fontsReady, setFontsReady] = useState(false)
+  useEffect(() => { void fonts.then(() => setFontsReady(true)) }, [fonts])
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
   const viewport = large ? innerHeight : 0
   const slots = useMemo(() => large ? fleetWindow(visible, viewport) : null, [large, visible, viewport])
   const anchors = useMemo(() => slots && fontsReady ? widthAnchors(visible, slots.eager) : null, [slots, fontsReady, visible])
+  // The normal view is already in rank order. Only filtered rows or
+  // pending selections need a reverse lookup in the complete list.
+  const needRanks = visible !== drag.order || rawPicked.size !== 0
   const rankMap = useMemo(() => {
+    if (!needRanks) return null
     const ranks = new Map<number, number>()
     drag.ids.forEach((id, i) => ranks.set(id, i + 1))
     return ranks
-  }, [drag.ids])
-  const chosenIds = useMemo(() => [...rawPicked].filter((id) => rankMap.has(id)), [rawPicked, rankMap])
+  }, [drag.ids, needRanks])
+  const chosenIds = useMemo(() => [...rawPicked].filter(id => rankMap?.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
   const selection = selectionState(visible, rawPicked)
   const masterCheck = useRef<HTMLInputElement>(null)
@@ -268,7 +275,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     totalCount, thresholds, filtering, refused: Boolean(refusal), role, handlers,
   }), [totalCount, thresholds, filtering, refusal, role, handlers])
   const tableRows = useMemo(() => visible.map((node, index) => (
-    <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
+    <FleetRow key={node.id} node={node} rank={rankMap?.get(node.id) ?? index + 1}
       observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
       selected={rawPicked.has(node.id)} dragged={activeId === node.id || undefined} appearance={appearance}
     />
