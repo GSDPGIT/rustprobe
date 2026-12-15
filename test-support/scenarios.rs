@@ -32,10 +32,11 @@ macro_rules! scenarios {
     (@group $mode:ident { $($name:ident $body:block)+ }) => {
         $(scenarios!(@run $mode $name $body);)+
     };
-    ($(shared { $($helper:item)* })? $(@$mode:ident $(($binding:pat = $init:expr))? {
+    ($(#[$module_attr:meta])* $(shared { $($helper:item)* })? $(@$mode:ident $(($binding:pat = $init:expr))? {
         $($name:ident $body:block)+
     })+) => {
         #[cfg(test)]
+        $(#[$module_attr])*
         mod tests {
             use super::*;
 

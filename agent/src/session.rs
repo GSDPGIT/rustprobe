@@ -109,10 +109,7 @@ pub(crate) fn cadence(delay: Duration, period: Duration) -> tokio::time::Interva
 // Delay the first deep poll, then run one sample at a time. Cancellation
 // is owned by the caller's JoinSet, including while a sample is in flight.
 pub(crate) async fn periodic(delay: Duration, interval: Duration, mut poll: impl AsyncFnMut()) {
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
-    let mut ticks = cadence(Duration::ZERO, interval);
+    let mut ticks = cadence(delay, interval);
     loop {
         ticks.tick().await;
         poll().await;
@@ -375,6 +372,10 @@ async fn run_single_session(
     let mut report_scratch = Vec::with_capacity(512);
     let mut runner = ProbeRunnerCtx::new(out_tx, use_cbor, hub.allow_private_ping, route.tls_cfg.clone());
     let tls_cfg = &route.tls_cfg;
+    let mut refresh = |config: &inspect::NodeConfig, force| {
+        inspect::respawn_inspector(&mut inspect_workers, config, &inspect_state, tls_cfg, force);
+    };
+    let switches = |config: &inspect::NodeConfig| (config.enable_ssh_audit, config.enable_homelab);
 
     if let Err(err) = svc.sample(Collector::collect).await {
         eprintln!("initial metrics baseline collection failed: {err}");
@@ -483,15 +484,12 @@ async fn run_single_session(
                         let rev = rpc.params.get("revision").and_then(serde_json::Value::as_str).map(str::to_string);
                         if let Ok(cfg) = serde_json::from_value::<inspect::NodeConfig>(rpc.params) {
                             if active_node_cfg.as_ref() != Some(&cfg) {
-                                let (ssh_on, hl_on) = (cfg.enable_ssh_audit, cfg.enable_homelab);
-                                let hl_changed = active_node_cfg.as_ref().is_none_or(|prev| {
-                                    (prev.enable_ssh_audit, prev.enable_homelab) != (ssh_on, hl_on)
-                                });
-                                inspect::respawn_inspector(&mut inspect_workers, &cfg, &inspect_state, tls_cfg, false);
-                                active_node_cfg = Some(cfg);
-                                if hl_changed {
-                                    homelab::respawn_homelab(&mut homelab_workers, ssh_on, hl_on, svc.homelab_state);
+                                refresh(&cfg, false);
+                                let next = switches(&cfg);
+                                if active_node_cfg.as_ref().map(switches) != Some(next) {
+                                    homelab::respawn_homelab(&mut homelab_workers, next.0, next.1, svc.homelab_state);
                                 }
+                                active_node_cfg = Some(cfg);
                             }
                             if let Some(revision) = rev {
                                 let ack = encode_rpc("node_config_ack", serde_json::json!({"revision": revision}), use_cbor)?;
@@ -530,10 +528,10 @@ async fn run_single_session(
                         }
                     }
                     "reprobe" => {
-                        if let Some(cfg) = &active_node_cfg {
-                            if cfg.enable_route_check || cfg.enable_unlock_check {
-                                inspect::respawn_inspector(&mut inspect_workers, cfg, &inspect_state, tls_cfg, true);
-                            }
+                        let enabled = active_node_cfg.as_ref()
+                            .filter(|c| c.enable_route_check || c.enable_unlock_check);
+                        if let Some(config) = enabled {
+                            refresh(config, true);
                         }
                     }
                     "ops_exec" => {
@@ -689,19 +687,16 @@ impl ProbeRunnerCtx {
 
     async fn run(self, job: Arc<PingTask>) {
         let mut ticker = cadence(Duration::ZERO, job.period());
-        let mut warned = false;
         let mut schedule = job.schedule(self.allow_private, &self.tls_cfg);
+        let mut warn_once = Some(HANDSHAKE_DEADLINE);
         while !self.replies.tx.is_closed() {
             ticker.tick().await;
             if let Some(result) = schedule.sample().await {
                 if !self.replies.post(self.reply_method, result).await {
-                    return;
+                    break;
                 }
-            } else if !warned {
-                warned = true;
-                let target = schedule.target();
-                let ms = HANDSHAKE_DEADLINE.as_millis();
-                eprintln!("{target}: DNS resolution exceeded {ms}ms; omitting sample");
+            } else if let Some(deadline) = warn_once.take() {
+                eprintln!("{}: DNS resolution exceeded {}ms; omitting sample", schedule.target(), deadline.as_millis());
             }
         }
     }

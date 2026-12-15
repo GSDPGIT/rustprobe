@@ -1185,162 +1185,161 @@ async fn restart_container_socket(name: &str) -> Result<String, RestartFailure> 
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    async fn handle_ops_exec(verifier: &OpsVerifier, params: OpsExecParams) -> OpsResult {
-        handle_ops_exec_with_upgrade(verifier, params, None).await.0
-    }
-
-    #[tokio::test]
-    async fn a_recorded_request_can_be_retried_after_agent_restart() {
-        let rng = SystemRandom::new();
-        let mut random_name = [0u8; 16];
-        rng.fill(&mut random_name).unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
-        fs::create_dir(&dir).unwrap();
-        let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
-        let public_key = pair.public_key().as_ref().try_into().unwrap();
-        let identity = OpsIdentity::new("node-token", "wss://example.com/api/agent/ws", "install-fixture");
-        let verifier = || OpsVerifier::new(Some(public_key), identity.clone(), Some(dir.clone()), vec![]);
-        let payload = OpsPayload {
-            v: 2,
-            req_id: "durable-fixture".into(),
-            node: identity.node.clone(),
-            deployment: identity.deployment.clone(),
-            action: "restart_unit".into(),
-            target: "systemd:fixture.service".into(),
-            exp: unix_now() + 120,
-        };
-        let sign = |payload: &OpsPayload| {
-            let bytes = serde_json::to_vec(payload).unwrap();
-            OpsExecParams {
-                payload_b64: URL_SAFE_NO_PAD.encode(&bytes),
-                sig_b64: URL_SAFE_NO_PAD.encode(pair.sign(&bytes).as_ref()),
-                pubkey_b64: String::new(),
-            }
-        };
-
-        let first = handle_ops_exec(&verifier(), sign(&payload)).await;
-        assert_eq!(first.status, "finished");
-        assert!(first.error.contains("ALLOWLIST"));
-        let retry = handle_ops_exec(&verifier(), sign(&payload)).await;
-        assert_eq!(retry.error, first.error);
-        let different = OpsPayload { target: "systemd:other.service".into(), ..payload };
-        let rejected = handle_ops_exec(&verifier(), sign(&different)).await;
-        assert_eq!(rejected.status, "rejected");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn ed25519_ops_verifies_signature_audience_and_max_ttl() {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
-        let pub_b64 = URL_SAFE_NO_PAD.encode(pub_bytes);
-
-        let parsed_pub = parse_admin_pubkey(&pub_b64).unwrap();
-        assert_eq!(parsed_pub, pub_bytes);
-
-        // 1. Unconfigured agent refuses by default (zero backdoor).
-        let identity = OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "install-fixture");
-        let unpinned = OpsVerifier::new(None, identity.clone(), None, vec![]);
-        let now = 1_764_615_000i64;
-        let payload = OpsPayload {
-            v: 2,
-            req_id: "req-001".into(),
-            node: identity.node.clone(),
-            deployment: identity.deployment.clone(),
-            action: "inspect_top".into(),
-            target: String::new(),
-            exp: now + 60,
-        };
-        let payload_bytes = serde_json::to_vec(&payload).unwrap();
-        let sig = kp.sign(&payload_bytes);
-        let valid_env = OpsExecParams {
-            payload_b64: URL_SAFE_NO_PAD.encode(&payload_bytes),
-            sig_b64: URL_SAFE_NO_PAD.encode(sig.as_ref()),
-            pubkey_b64: pub_b64.clone(),
-        };
-        assert!(unpinned.verify(&valid_env, now).is_err());
-
-        let verifier = OpsVerifier::new(Some(pub_bytes), identity, None, vec![]);
-        let verified = verifier.verify(&valid_env, now).unwrap();
-        assert_eq!(verified, payload);
-        let other = OpsVerifier::new(
-            Some(pub_bytes),
-            OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "other-install-fixture"),
-            None,
-            vec![],
-        );
-        assert!(other.verify(&valid_env, now).is_err());
-
-        // 3. Tampered action with original signature is cryptographically rejected.
-        let tampered_bytes = serde_json::to_vec(&OpsPayload {
-            req_id: "req-002".into(),
-            action: "upgrade_agent".into(),
-            ..payload.clone()
-        })
-        .unwrap();
-        let tampered_env = OpsExecParams {
-            payload_b64: URL_SAFE_NO_PAD.encode(&tampered_bytes),
-            sig_b64: valid_env.sig_b64.clone(),
-            pubkey_b64: pub_b64.clone(),
-        };
-        assert!(verifier.verify(&tampered_env, now).is_err());
-
-        // Old signatures can retrieve journal entries after expiration, but future TTL is bounded.
-        let expired_bytes =
-            serde_json::to_vec(&OpsPayload { req_id: "req-003".into(), exp: now + 600, ..payload }).unwrap();
-        let exp_sig = kp.sign(&expired_bytes);
-        let expired_env = OpsExecParams {
-            payload_b64: URL_SAFE_NO_PAD.encode(&expired_bytes),
-            sig_b64: URL_SAFE_NO_PAD.encode(exp_sig.as_ref()),
-            pubkey_b64: pub_b64,
-        };
-        let exp_err = verifier.verify(&expired_env, now).unwrap_err();
-        assert!(exp_err.error.contains("300s"), "{}", exp_err.error);
-    }
-
-    #[test]
-    fn valid_unit_token_rejects_dot_segments() {
-        assert!(valid_unit_token("nginx.service"));
-        assert!(!valid_unit_token(""));
-        assert!(!valid_unit_token("."));
-        assert!(!valid_unit_token(".."));
-    }
-
-    #[test]
-    fn signed_release_verifier_enforces_ed25519_sha256_and_semver() {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
-
-        let binary = b"\x7fELFfake-rustprobe-agent-binary";
-        let asset = "rustprobe-agent-x86_64-unknown-linux-musl";
-        let manifest = format!("v9.9.9\n{}  {asset}\n", sha256_hex(binary));
-        let bin_sig = kp.sign(binary);
-        let man_sig = kp.sign(manifest.as_bytes());
-
-        let verify = |bytes: &[u8], name: &str| {
-            verify_signed_release(&pub_bytes, bytes, bin_sig.as_ref(), manifest.as_bytes(), man_sig.as_ref(), name)
-        };
-        let (ver, semver) = verify(binary, asset).unwrap();
-        assert_eq!(ver, "9.9.9");
-        assert_eq!(semver, (9, 9, 9));
-        for (bytes, name) in [
-            (&binary[..], "rustprobe-agent-aarch64-unknown-linux-musl"),
-            (b"tampered", asset),
-        ] {
-            assert!(verify(bytes, name).is_err(), "unexpected match: {name}");
+scenarios! {
+    #[allow(clippy::unwrap_used)]
+    shared {
+        async fn handle_ops_exec(verifier: &OpsVerifier, params: OpsExecParams) -> OpsResult {
+            handle_ops_exec_with_upgrade(verifier, params, None).await.0
         }
-        assert_eq!(parse_semver("v5.7.0"), Some((5, 7, 0)));
-        assert_eq!(parse_semver("invalid"), None);
+    }
+
+    @task {
+        a_recorded_request_can_be_retried_after_agent_restart {
+            let rng = SystemRandom::new();
+            let mut random_name = [0u8; 16];
+            rng.fill(&mut random_name).unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
+            fs::create_dir(&dir).unwrap();
+            let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+            let public_key = pair.public_key().as_ref().try_into().unwrap();
+            let identity = OpsIdentity::new("node-token", "wss://example.com/api/agent/ws", "install-fixture");
+            let verifier = || OpsVerifier::new(Some(public_key), identity.clone(), Some(dir.clone()), vec![]);
+            let payload = OpsPayload {
+                v: 2,
+                req_id: "durable-fixture".into(),
+                node: identity.node.clone(),
+                deployment: identity.deployment.clone(),
+                action: "restart_unit".into(),
+                target: "systemd:fixture.service".into(),
+                exp: unix_now() + 120,
+            };
+            let sign = |payload: &OpsPayload| {
+                let bytes = serde_json::to_vec(payload).unwrap();
+                OpsExecParams {
+                    payload_b64: URL_SAFE_NO_PAD.encode(&bytes),
+                    sig_b64: URL_SAFE_NO_PAD.encode(pair.sign(&bytes).as_ref()),
+                    pubkey_b64: String::new(),
+                }
+            };
+
+            let first = handle_ops_exec(&verifier(), sign(&payload)).await;
+            assert_eq!(first.status, "finished");
+            assert!(first.error.contains("ALLOWLIST"));
+            let retry = handle_ops_exec(&verifier(), sign(&payload)).await;
+            assert_eq!(retry.error, first.error);
+            let different = OpsPayload { target: "systemd:other.service".into(), ..payload };
+            let rejected = handle_ops_exec(&verifier(), sign(&different)).await;
+            assert_eq!(rejected.status, "rejected");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    @check {
+        ed25519_ops_verifies_signature_audience_and_max_ttl {
+            let rng = SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            let pub_b64 = URL_SAFE_NO_PAD.encode(pub_bytes);
+
+            let parsed_pub = parse_admin_pubkey(&pub_b64).unwrap();
+            assert_eq!(parsed_pub, pub_bytes);
+
+            // 1. Unconfigured agent refuses by default (zero backdoor).
+            let identity = OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "install-fixture");
+            let unpinned = OpsVerifier::new(None, identity.clone(), None, vec![]);
+            let now = 1_764_615_000i64;
+            let payload = OpsPayload {
+                v: 2,
+                req_id: "req-001".into(),
+                node: identity.node.clone(),
+                deployment: identity.deployment.clone(),
+                action: "inspect_top".into(),
+                target: String::new(),
+                exp: now + 60,
+            };
+            let payload_bytes = serde_json::to_vec(&payload).unwrap();
+            let sig = kp.sign(&payload_bytes);
+            let valid_env = OpsExecParams {
+                payload_b64: URL_SAFE_NO_PAD.encode(&payload_bytes),
+                sig_b64: URL_SAFE_NO_PAD.encode(sig.as_ref()),
+                pubkey_b64: pub_b64.clone(),
+            };
+            assert!(unpinned.verify(&valid_env, now).is_err());
+
+            let verifier = OpsVerifier::new(Some(pub_bytes), identity, None, vec![]);
+            let verified = verifier.verify(&valid_env, now).unwrap();
+            assert_eq!(verified, payload);
+            let other = OpsVerifier::new(
+                Some(pub_bytes),
+                OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "other-install-fixture"),
+                None,
+                vec![],
+            );
+            assert!(other.verify(&valid_env, now).is_err());
+
+            // 3. Tampered action with original signature is cryptographically rejected.
+            let tampered_bytes = serde_json::to_vec(&OpsPayload {
+                req_id: "req-002".into(),
+                action: "upgrade_agent".into(),
+                ..payload.clone()
+            })
+            .unwrap();
+            let tampered_env = OpsExecParams {
+                payload_b64: URL_SAFE_NO_PAD.encode(&tampered_bytes),
+                sig_b64: valid_env.sig_b64.clone(),
+                pubkey_b64: pub_b64.clone(),
+            };
+            assert!(verifier.verify(&tampered_env, now).is_err());
+
+            // Old signatures can retrieve journal entries after expiration, but future TTL is bounded.
+            let expired_bytes =
+                serde_json::to_vec(&OpsPayload { req_id: "req-003".into(), exp: now + 600, ..payload }).unwrap();
+            let exp_sig = kp.sign(&expired_bytes);
+            let expired_env = OpsExecParams {
+                payload_b64: URL_SAFE_NO_PAD.encode(&expired_bytes),
+                sig_b64: URL_SAFE_NO_PAD.encode(exp_sig.as_ref()),
+                pubkey_b64: pub_b64,
+            };
+            let exp_err = verifier.verify(&expired_env, now).unwrap_err();
+            assert!(exp_err.error.contains("300s"), "{}", exp_err.error);
+        }
+
+        valid_unit_token_rejects_dot_segments {
+            assert!(valid_unit_token("nginx.service"));
+            assert!(!valid_unit_token(""));
+            assert!(!valid_unit_token("."));
+            assert!(!valid_unit_token(".."));
+        }
+
+        signed_release_verifier_enforces_ed25519_sha256_and_semver {
+            let rng = SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+
+            let binary = b"\x7fELFfake-rustprobe-agent-binary";
+            let asset = "rustprobe-agent-x86_64-unknown-linux-musl";
+            let manifest = format!("v9.9.9\n{}  {asset}\n", sha256_hex(binary));
+            let bin_sig = kp.sign(binary);
+            let man_sig = kp.sign(manifest.as_bytes());
+
+            let verify = |bytes: &[u8], name: &str| {
+                verify_signed_release(&pub_bytes, bytes, bin_sig.as_ref(), manifest.as_bytes(), man_sig.as_ref(), name)
+            };
+            let (ver, semver) = verify(binary, asset).unwrap();
+            assert_eq!(ver, "9.9.9");
+            assert_eq!(semver, (9, 9, 9));
+            for (bytes, name) in [
+                (&binary[..], "rustprobe-agent-aarch64-unknown-linux-musl"),
+                (b"tampered", asset),
+            ] {
+                assert!(verify(bytes, name).is_err(), "unexpected match: {name}");
+            }
+            assert_eq!(parse_semver("v5.7.0"), Some((5, 7, 0)));
+            assert_eq!(parse_semver("invalid"), None);
+        }
     }
 }

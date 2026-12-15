@@ -424,141 +424,137 @@ impl<S: AsyncRead + Unpin> Body<S> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn configuration_accepts_only_named_local_targets_and_advertises_modes() {
-        let local: ExitTargets = serde_json::from_str(
-            r#"{
+scenarios! {
+    @check {
+        configuration_accepts_only_named_local_targets_and_advertises_modes {
+            let local: ExitTargets = serde_json::from_str(
+                r#"{
             "first_site": {"host":"WWW.Example.com.", "download_url":"https://cdn.example.com/file?a=b"},
             "second-1": {"host":"2001:4860:4860::8888"}
         }"#,
-        )
-        .unwrap();
-        let capabilities: Vec<_> =
-            local.capabilities().into_iter().map(|cap| (cap.id, cap.download)).collect();
-        assert_eq!(
-            capabilities,
-            [
-                ("google".to_owned(), false),
-                ("cloudflare".to_owned(), true),
-                ("first_site".to_owned(), true),
-                ("second-1".to_owned(), false),
-            ]
-        );
-        assert_eq!(local.0["first_site"].host, "www.example.com");
-        assert!(serde_json::from_str::<ExitTargets>("{}").is_ok());
-        for malformed in [
-            "null",
-            "{} []",
-            r#"{"Custom":{"host":"example.com"}}"#,
-            r#"{"google":{"host":"example.com"}}"#,
-            r#"{"one":{"host":"example.com"},"one":{"host":"example.com"}}"#,
-            r#"{"one":{"host":"example.com","extra":"secret-configuration"}}"#,
-            r#"{"one":{"host":"127.0.0.1"}}"#,
-        ] {
-            assert!(serde_json::from_str::<ExitTargets>(malformed).is_err());
-        }
-        let too_many: serde_json::Map<String, serde_json::Value> = (0..13)
-            .map(|index| (format!("custom_{index}"), serde_json::json!({"host":"example.com"})))
-            .collect();
-        assert!(serde_json::from_value::<ExitTargets>(serde_json::Value::Object(too_many)).is_err());
-    }
-
-    #[test]
-    fn strict_https_target_rejects_unusable_or_ambiguous_addresses() {
-        let url = DownloadUrl::parse("https://[2606:4700:4700::1111]:8443?bytes=2048").unwrap();
-        assert_eq!(url.endpoint.0, "2606:4700:4700::1111");
-        let mut lines = url.request.split("\r\n");
-        assert_eq!(lines.next(), Some("GET /?bytes=2048 HTTP/1.1"));
-        assert_eq!(lines.next(), Some("Host: [2606:4700:4700::1111]:8443"));
-        assert_eq!(url.endpoint.1, 8443);
-        assert!(lines.any(|row| row == "Range: bytes=0-2097151"));
-        assert!(url.request.ends_with("\r\n\r\n"));
-        for url in [
-            "http://example.com/",
-            "https://internal/",
-            "https://example.com@localhost/",
-            "https://a.local/",
-            "https://a.localhost/",
-            "https://example.com/file#secret",
-            "https://10.0.0.1/file",
-            "https://100.64.0.1/",
-            "https://[fd00::1]/",
-            "https://[::ffff:127.0.0.1]/",
-            "https://[2002:7f00:1::]/",
-            "https://[2001:db8::1]/",
-            "https://[2606:4700::1111%eth0]/",
-            "https://0177.0000.0000.0001/",
-            "https://example.com:0/",
-            "https://example.com:65537/",
-            "https://example.com\\ignored/",
-            "https://example.com/\r\n",
-        ] {
-            assert!(DownloadUrl::parse(url).is_err(), "{url:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn direct_address_resolution_returns_only_vetted_numeric_addresses() {
-        for ip in ["127.0.0.1", "169.254.169.254", "::1", "192.168.17.8", "192.0.2.42", "2001:20::1"] {
-            assert!(public_addresses(ip, 443).await.is_err());
-        }
-        assert_eq!(public_addresses("8.8.8.8", 443).await.unwrap(), ["8.8.8.8:443".parse().unwrap()]);
-        assert_eq!(public_addresses("192.0.192.1", 443).await.unwrap(), ["192.0.192.1:443".parse().unwrap()]);
-    }
-
-    #[tokio::test]
-    async fn download_requires_http_success_and_unambiguous_bounded_framing() {
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfixture extra";
-        let mut body = Body::read_headers(&response[..]).await.unwrap();
-        assert_eq!(body.remaining, 7);
-        assert_eq!(body.next().await.unwrap(), 7);
-        assert_eq!(body.remaining, 0);
-
-        let response = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2097153\r\n\r\n";
-        let body = Body::read_headers(&response[..]).await.unwrap();
-        assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES);
-
-        for response in [
-            b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-        ] {
-            assert!(Body::read_headers(response).await.is_err());
+            )
+            .unwrap();
+            let capabilities: Vec<_> =
+                local.capabilities().into_iter().map(|cap| (cap.id, cap.download)).collect();
+            assert_eq!(
+                capabilities,
+                [
+                    ("google".to_owned(), false),
+                    ("cloudflare".to_owned(), true),
+                    ("first_site".to_owned(), true),
+                    ("second-1".to_owned(), false),
+                ]
+            );
+            assert_eq!(local.0["first_site"].host, "www.example.com");
+            assert!(serde_json::from_str::<ExitTargets>("{}").is_ok());
+            for malformed in [
+                "null",
+                "{} []",
+                r#"{"Custom":{"host":"example.com"}}"#,
+                r#"{"google":{"host":"example.com"}}"#,
+                r#"{"one":{"host":"example.com"},"one":{"host":"example.com"}}"#,
+                r#"{"one":{"host":"example.com","extra":"secret-configuration"}}"#,
+                r#"{"one":{"host":"127.0.0.1"}}"#,
+            ] {
+                assert!(serde_json::from_str::<ExitTargets>(malformed).is_err());
+            }
+            let too_many: serde_json::Map<String, serde_json::Value> = (0..13)
+                .map(|index| (format!("custom_{index}"), serde_json::json!({"host":"example.com"})))
+                .collect();
+            assert!(serde_json::from_value::<ExitTargets>(serde_json::Value::Object(too_many)).is_err());
         }
 
-        let oversized = format!("HTTP/1.1 200 OK\r\nX-Large: {}\r\n\r\n", "a".repeat(MAX_RESPONSE_HEADER));
-        assert!(Body::read_headers(oversized.as_bytes()).await.is_err());
+        strict_https_target_rejects_unusable_or_ambiguous_addresses {
+            let url = DownloadUrl::parse("https://[2606:4700:4700::1111]:8443?bytes=2048").unwrap();
+            assert_eq!(url.endpoint.0, "2606:4700:4700::1111");
+            let mut lines = url.request.split("\r\n");
+            assert_eq!(lines.next(), Some("GET /?bytes=2048 HTTP/1.1"));
+            assert_eq!(lines.next(), Some("Host: [2606:4700:4700::1111]:8443"));
+            assert_eq!(url.endpoint.1, 8443);
+            assert!(lines.any(|row| row == "Range: bytes=0-2097151"));
+            assert!(url.request.ends_with("\r\n\r\n"));
+            for url in [
+                "http://example.com/",
+                "https://internal/",
+                "https://example.com@localhost/",
+                "https://a.local/",
+                "https://a.localhost/",
+                "https://example.com/file#secret",
+                "https://10.0.0.1/file",
+                "https://100.64.0.1/",
+                "https://[fd00::1]/",
+                "https://[::ffff:127.0.0.1]/",
+                "https://[2002:7f00:1::]/",
+                "https://[2001:db8::1]/",
+                "https://[2606:4700::1111%eth0]/",
+                "https://0177.0000.0000.0001/",
+                "https://example.com:0/",
+                "https://example.com:65537/",
+                "https://example.com\\ignored/",
+                "https://example.com/\r\n",
+            ] {
+                assert!(DownloadUrl::parse(url).is_err(), "{url:?}");
+            }
+        }
     }
 
-    #[tokio::test]
-    async fn chunked_body_counts_payload_and_reports_short_and_malformed_samples() {
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=bar\r\none\r\n4\r\ntwo!\r\n0\r\n\r\n";
-        let mut body = Body::read_headers(&response[..]).await.unwrap();
-        assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES);
-        assert_eq!(body.next().await.unwrap(), 3);
-        assert_eq!(body.next().await.unwrap(), 4);
-        assert!(matches!(body.next().await, Err(ExitError::Incomplete)));
-        assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES - 7);
+    @task {
+        direct_address_resolution_returns_only_vetted_numeric_addresses {
+            for ip in ["127.0.0.1", "169.254.169.254", "::1", "192.168.17.8", "192.0.2.42", "2001:20::1"] {
+                assert!(public_addresses(ip, 443).await.is_err());
+            }
+            assert_eq!(public_addresses("8.8.8.8", 443).await.unwrap(), ["8.8.8.8:443".parse().unwrap()]);
+            assert_eq!(public_addresses("192.0.192.1", 443).await.unwrap(), ["192.0.192.1:443".parse().unwrap()]);
+        }
 
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n";
-        let mut body = Body::read_headers(&response[..]).await.unwrap();
-        body.chunk_framing_left = 2;
-        assert!(matches!(body.next().await, Err(ExitError::Response)));
+        download_requires_http_success_and_unambiguous_bounded_framing {
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfixture extra";
+            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            assert_eq!(body.remaining, 7);
+            assert_eq!(body.next().await.unwrap(), 7);
+            assert_eq!(body.remaining, 0);
 
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\noneXX4\r\ntwo!";
-        let mut body = Body::read_headers(&response[..]).await.unwrap();
-        assert_eq!(body.next().await.unwrap(), 3);
-        assert!(matches!(body.next().await, Err(ExitError::Response)));
+            let response = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2097153\r\n\r\n";
+            let body = Body::read_headers(&response[..]).await.unwrap();
+            assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES);
 
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort";
-        let mut body = Body::read_headers(&response[..]).await.unwrap();
-        assert_eq!(body.next().await.unwrap(), 5);
-        assert!(matches!(body.next().await, Err(ExitError::Incomplete)));
+            for response in [
+                b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ] {
+                assert!(Body::read_headers(response).await.is_err());
+            }
+
+            let oversized = format!("HTTP/1.1 200 OK\r\nX-Large: {}\r\n\r\n", "a".repeat(MAX_RESPONSE_HEADER));
+            assert!(Body::read_headers(oversized.as_bytes()).await.is_err());
+        }
+
+        chunked_body_counts_payload_and_reports_short_and_malformed_samples {
+            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=bar\r\none\r\n4\r\ntwo!\r\n0\r\n\r\n";
+            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES);
+            assert_eq!(body.next().await.unwrap(), 3);
+            assert_eq!(body.next().await.unwrap(), 4);
+            assert!(matches!(body.next().await, Err(ExitError::Incomplete)));
+            assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES - 7);
+
+            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n";
+            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            body.chunk_framing_left = 2;
+            assert!(matches!(body.next().await, Err(ExitError::Response)));
+
+            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\noneXX4\r\ntwo!";
+            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            assert_eq!(body.next().await.unwrap(), 3);
+            assert!(matches!(body.next().await, Err(ExitError::Response)));
+
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort";
+            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            assert_eq!(body.next().await.unwrap(), 5);
+            assert!(matches!(body.next().await, Err(ExitError::Incomplete)));
+        }
     }
 }

@@ -62,32 +62,27 @@ pub(super) fn read_uptime_secs() -> u64 {
     seconds as u64
 }
 
-fn kibibytes(tail: &str) -> Option<u64> {
-    let count = tail.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
-    Some(count.saturating_mul(1024))
-}
-
 pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
     let [mut total, mut free, mut buffers, mut cached] = [0u64; 4];
     let [mut slab, mut shared, mut swap, mut swap_free] = [0u64; 4];
     let mut estimate = None;
     for (key, tail) in content.lines().filter_map(|row| row.split_once(':')) {
-        let slot = match key {
-            "MemTotal" => &mut total,
-            "MemFree" => &mut free,
-            "Buffers" => &mut buffers,
-            "Cached" => &mut cached,
-            "SReclaimable" => &mut slab,
-            "Shmem" => &mut shared,
-            "SwapTotal" => &mut swap,
-            "SwapFree" => &mut swap_free,
-            "MemAvailable" => {
-                estimate = kibibytes(tail).or(estimate);
-                continue;
-            }
-            _ => continue,
+        let Some(kib) = tail.split_ascii_whitespace().next().and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
         };
-        *slot = kibibytes(tail).unwrap_or(*slot);
+        let bytes = kib.saturating_mul(1024);
+        match key {
+            "MemTotal" => total = bytes,
+            "MemFree" => free = bytes,
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            "SReclaimable" => slab = bytes,
+            "Shmem" => shared = bytes,
+            "SwapTotal" => swap = bytes,
+            "SwapFree" => swap_free = bytes,
+            "MemAvailable" => estimate = Some(bytes),
+            _ => {}
+        }
     }
     let file = buffers.saturating_add(cached);
     let fallback = free.saturating_add(file);
@@ -106,14 +101,12 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
 
 pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
     let (mut cur_size, mut min_floor) = (0u64, 0u64);
-    for line in content.lines() {
-        let mut cols = line.split_ascii_whitespace();
-        let slot = match cols.next() {
-            Some("size") => &mut cur_size,
-            Some("c_min") => &mut min_floor,
-            _ => continue,
-        };
-        *slot = cols.nth(1).and_then(|n| n.parse().ok()).unwrap_or(*slot);
+    for field in hw_parsers::stat_fields::<1>(content) {
+        match field {
+            ("size", Some(bytes)) => cur_size = bytes,
+            ("c_min", Some(bytes)) => min_floor = bytes,
+            _ => {}
+        }
     }
     cur_size.saturating_sub(min_floor)
 }

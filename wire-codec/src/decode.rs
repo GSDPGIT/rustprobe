@@ -238,50 +238,47 @@ impl<'a> Decoder<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn receivers_keep_separate_depth_budgets() -> Result<()> {
-        for (receiver, limit) in [(Agent, 32), (Hub, 16)] {
-            let mut frame = vec![0xc1; limit]; // Nested tags count toward the recursive budget.
-            frame.push(0xf6);
-            assert_eq!(decode(&frame, receiver)?, Value::Null);
-            frame.insert(0, 0x81);
-            assert!(decode(&frame, receiver).is_err());
-        }
-        Ok(())
+scenarios! {
+    shared {
+        use serde_json::json;
     }
 
-    #[test]
-    fn only_hub_accepts_indefinite_text_arrays_and_maps() -> Result<()> {
-        let frame = [0xbf, 2, 0x9f, 0x7f, 0x61, b'a', 0x61, b'b', 0xff, 0xff, 0xff];
-        assert_eq!(decode(&frame, Hub)?, json!({"params": ["ab"]}));
-        assert!(decode(&frame[..frame.len() - 1], Hub).is_err());
-        for start in [0, 2, 3] {
+    @check {
+        receivers_keep_separate_depth_budgets {
+            for (receiver, limit) in [(Agent, 32), (Hub, 16)] {
+                let mut frame = vec![0xc1; limit]; // Nested tags count toward the recursive budget.
+                frame.push(0xf6);
+                assert_eq!(decode(&frame, receiver)?, Value::Null);
+                frame.insert(0, 0x81);
+                assert!(decode(&frame, receiver).is_err());
+            }
+        }
+
+        only_hub_accepts_indefinite_text_arrays_and_maps {
+            let frame = [0xbf, 2, 0x9f, 0x7f, 0x61, b'a', 0x61, b'b', 0xff, 0xff, 0xff];
+            assert_eq!(decode(&frame, Hub)?, json!({"params": ["ab"]}));
+            assert!(decode(&frame[..frame.len() - 1], Hub).is_err());
+            for start in [0, 2, 3] {
+                assert_eq!(
+                    decode(&frame[start..], Agent).expect_err("indefinite item").to_string(),
+                    "indefinite-length CBOR items are not supported"
+                );
+            }
+            for receiver in [Agent, Hub] {
+                assert!(decode(&[0x5f, 0xff], receiver).is_err());
+            }
+        }
+
+        truncated_argument_keeps_endpoint_diagnostics {
+            let frame = [0x19, 0x01];
             assert_eq!(
-                decode(&frame[start..], Agent).expect_err("indefinite item").to_string(),
-                "indefinite-length CBOR items are not supported"
+                decode(&frame, Agent).expect_err("truncated integer").to_string(),
+                "unexpected EOF reading 2 byte(s) at 1"
+            );
+            assert_eq!(
+                decode(&frame, Hub).expect_err("truncated integer").to_string(),
+                "unexpected EOF in CBOR frame (needed 2, left 1)"
             );
         }
-        for receiver in [Agent, Hub] {
-            assert!(decode(&[0x5f, 0xff], receiver).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn truncated_argument_keeps_endpoint_diagnostics() {
-        let frame = [0x19, 0x01];
-        assert_eq!(
-            decode(&frame, Agent).expect_err("truncated integer").to_string(),
-            "unexpected EOF reading 2 byte(s) at 1"
-        );
-        assert_eq!(
-            decode(&frame, Hub).expect_err("truncated integer").to_string(),
-            "unexpected EOF in CBOR frame (needed 2, left 1)"
-        );
     }
 }

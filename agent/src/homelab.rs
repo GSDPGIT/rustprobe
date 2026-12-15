@@ -703,98 +703,163 @@ mod unix {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    fn wire(value: &impl Serialize, expected: &str) {
-        assert_eq!(serde_json::to_string(value).unwrap(), expected, "wire keys must stay in strict ASCII order");
+scenarios! {
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    shared {
+        fn wire(value: &impl Serialize, expected: &str) {
+            assert_eq!(serde_json::to_string(value).unwrap(), expected, "wire keys must stay in strict ASCII order");
+        }
     }
 
-    #[test]
-    fn ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins() {
-        assert_eq!(btmp_failed_count(0), 0);
-        assert_eq!(btmp_failed_count(383), 0);
-        assert_eq!(btmp_failed_count(384 * 12), 12);
+    @check {
+        ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins {
+            assert_eq!(btmp_failed_count(0), 0);
+            assert_eq!(btmp_failed_count(383), 0);
+            assert_eq!(btmp_failed_count(384 * 12), 12);
 
-        let initial_log = "\
+            let initial_log = "\
 Dec  2 01:00:01 host sshd[101]: Failed password for invalid user admin from 203.0.113.5 port 51200 ssh2\n\
 Dec  2 01:00:02 host sshd[102]: Invalid user ubnt from 203.0.113.9 port 51201\n\
 Dec  2 01:00:05 host sshd[103]: Accepted publickey for root from 198.51.100.10 port 44112 ssh2: ED25519 SHA256:abc\n\
 Dec  2 01:00:06 host sudo: pam_unix(sudo:auth): authentication failure; Failed password\n";
 
-        let mut tracker = SshLogTracker::default();
-        // Tick 1 (startup): counts failures (`max(btmp=5, log=2) == 5`), suppresses historical root login!
-        let (failed1, alerts1) = tracker.process_log_state(
-            "/var/log/auth.log",
-            99,
-            initial_log.len() as u64,
-            initial_log,
-            Some(initial_log),
-            Some(384 * 5),
-        );
-        assert_eq!(failed1, Some(5));
-        assert!(alerts1.is_empty(), "startup tick must not false-alert on historical root logins");
+            let mut tracker = SshLogTracker::default();
+            // Tick 1 (startup): counts failures (`max(btmp=5, log=2) == 5`), suppresses historical root login!
+            let (failed1, alerts1) = tracker.process_log_state(
+                "/var/log/auth.log",
+                99,
+                initial_log.len() as u64,
+                initial_log,
+                Some(initial_log),
+                Some(384 * 5),
+            );
+            assert_eq!(failed1, Some(5));
+            assert!(alerts1.is_empty(), "startup tick must not false-alert on historical root logins");
 
-        // Tick 2: newly appended lines include loopback root (ignored), non-root user (ignored), and external root (alerted!).
-        let delta = "\
+            // Tick 2: newly appended lines include loopback root (ignored), non-root user (ignored), and external root (alerted!).
+            let delta = "\
 Dec  2 01:01:00 host sshd[201]: Accepted publickey for root from 127.0.0.1 port 33221 ssh2\n\
 Dec  2 01:01:01 host sshd[202]: Accepted password for deploy from 198.51.100.77 port 33222 ssh2\n\
 Dec  2 01:01:02 host sshd[203]: Accepted password for root from 198.51.100.77 port 33223 ssh2\n\
 Dec  2 01:01:03 host sshd[204]: Accepted publickey for root from 2001:db8::99 port 33224 ssh2\n";
-        let combined = format!("{initial_log}{delta}");
-        let (failed2, alerts2) = tracker.process_log_state(
-            "/var/log/auth.log",
-            99,
-            combined.len() as u64,
-            &combined,
-            Some(delta),
-            None,
-        );
-        assert_eq!(failed2, Some(2));
-        assert_eq!(alerts2, vec!["198.51.100.77".to_owned(), "2001:db8::99".to_owned()]);
+            let combined = format!("{initial_log}{delta}");
+            let (failed2, alerts2) = tracker.process_log_state(
+                "/var/log/auth.log",
+                99,
+                combined.len() as u64,
+                &combined,
+                Some(delta),
+                None,
+            );
+            assert_eq!(failed2, Some(2));
+            assert_eq!(alerts2, vec!["198.51.100.77".to_owned(), "2001:db8::99".to_owned()]);
 
-        // Zero failures emit `None` rather than `Some(0)`.
-        let mut clean_tracker = SshLogTracker::default();
-        assert_eq!(clean_tracker.process_log_state("", 0, 0, "", None, Some(0)).0, None);
-    }
+            // Zero failures emit `None` rather than `Some(0)`.
+            let mut clean_tracker = SshLogTracker::default();
+            assert_eq!(clean_tracker.process_log_state("", 0, 0, "", None, Some(0)).0, None);
+        }
 
-    #[test]
-    fn ssh_journal_short_output_parses_failures_cursor_and_deduplicates_root_alerts() {
-        let mut tracker = SshLogTracker::default();
-        let first_tick = "\
+        ssh_journal_short_output_parses_failures_cursor_and_deduplicates_root_alerts {
+            let mut tracker = SshLogTracker::default();
+            let first_tick = "\
 Dec 02 01:00:01 host sshd[101]: Failed password for invalid user admin from 203.0.113.5 port 51200 ssh2\n\
 Dec 02 01:00:02 host sshd-session[102]: Invalid user ubnt from 203.0.113.9 port 51201\n\
 Dec 02 01:00:05 host sshd-session[103]: Accepted publickey for root from 198.51.100.10 port 44112 ssh2\n\
 -- cursor: s=first;i=1;b=boot1\n";
-        let (failed1, alerts1) = tracker.process_journal_output(first_tick, 1_764_637_205);
-        assert_eq!(failed1, 2);
-        assert!(alerts1.is_empty(), "initial journal tick primes baseline without alerting");
-        assert_eq!(tracker.journal_cursor.as_deref(), Some("s=first;i=1;b=boot1"));
+            let (failed1, alerts1) = tracker.process_journal_output(first_tick, 1_764_637_205);
+            assert_eq!(failed1, 2);
+            assert!(alerts1.is_empty(), "initial journal tick primes baseline without alerting");
+            assert_eq!(tracker.journal_cursor.as_deref(), Some("s=first;i=1;b=boot1"));
 
-        let second_tick = "\
+            let second_tick = "\
 Dec 02 01:01:00 host sshd-session[201]: Failed keyboard-interactive/pam for root from 203.0.113.11 port 51210 ssh2\n\
 Dec 02 01:01:01 host sshd[202]: Accepted password for root from 198.51.100.77 port 33223 ssh2\n\
 Dec 02 01:01:02 host sshd-session[203]: Accepted publickey for root from 198.51.100.77 port 33224 ssh2\n\
 Dec 02 01:01:03 host sshd-session[204]: Accepted publickey for root from 127.0.0.1 port 33225 ssh2\n\
 Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db8::99 port 33226 ssh2\n\
 -- cursor: s=second;i=2;b=boot1\n";
-        let (failed2, alerts2) = tracker.process_journal_output(second_tick, 1_764_637_265);
-        assert_eq!(failed2, 1);
-        assert_eq!(alerts2, vec!["198.51.100.77".to_owned(), "2001:db8::99".to_owned()]);
-        assert_eq!(tracker.journal_cursor.as_deref(), Some("s=second;i=2;b=boot1"));
+            let (failed2, alerts2) = tracker.process_journal_output(second_tick, 1_764_637_265);
+            assert_eq!(failed2, 1);
+            assert_eq!(alerts2, vec!["198.51.100.77".to_owned(), "2001:db8::99".to_owned()]);
+            assert_eq!(tracker.journal_cursor.as_deref(), Some("s=second;i=2;b=boot1"));
+        }
+
+        ups_readings_prefer_valid_direct_power_and_preserve_fractional_load {
+            let nut = parse_nut_vars(
+                "VAR a ups.status OL\nVAR a ups.power 99\nVAR a ups.realpower 42.6\n\
+             VAR a ups.realpower NaN\nVAR a ups.power 16",
+            )
+            .unwrap();
+            assert_eq!(nut.power_w, Some(43));
+            let apc = parse_apcupsd_status(
+                "STATUS: ON BATT\nTIMELEFT: 23 Sec\nLOADPCT: 12.45 %\nNOMPOWER: 1000 W\nLOADW: -1",
+            )
+            .unwrap();
+            assert_eq!((apc.runtime_secs, apc.load_pct, apc.power_w), (Some(23), Some(12), Some(125)));
+        }
     }
 
-    storage_case!(pve_vmlist_parser_counts_running_and_stopped_lxc_and_qemu_guests, "pve", |tmp| {
-        let root = &tmp.0;
-        tmp.write("run/qemu-server/100.pid", "4321\n");
+    @task {
+        nut_tcp_protocol_and_apcupsd_parsers_extract_ups_telemetry {
+            let (listener, endpoint) = crate::loopback().await;
+            let addr = endpoint.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 256];
+                    let _ = sock.read(&mut req).await;
+                    let _ =
+                        sock.write_all(b"BEGIN LIST UPS\nUPS rack_ups \"APC Smart-UPS\"\nEND LIST UPS\n").await;
+                    let _ = sock.read(&mut req).await;
+                    let vars = "\
+BEGIN LIST VAR rack_ups\n\
+VAR rack_ups battery.charge \"100\"\n\
+VAR rack_ups battery.runtime \"2400\"\n\
+VAR rack_ups ups.load \"18\"\n\
+VAR rack_ups ups.realpower.nominal \"500\"\n\
+VAR rack_ups ups.status \"OL\"\n\
+END LIST VAR rack_ups\n";
+                    let _ = sock.write_all(vars.as_bytes()).await;
+                }
+            });
 
-        tmp.write("sys/fs/cgroup/lxc/200/cgroup.procs", "8765\n");
-        // LXC 201 has empty `cgroup.procs` -> stopped.
-        tmp.write("sys/fs/cgroup/lxc/201/cgroup.procs", "\n");
+            let nut_info = query_nut_ups(&addr).await.unwrap();
+            let verify = |info: &UpsInfo, charge, load, power, runtime, status: &str| {
+                let expected = UpsInfo {
+                    charge_pct: Some(charge),
+                    load_pct: Some(load),
+                    power_w: Some(power),
+                    runtime_secs: Some(runtime),
+                    status: status.into(),
+                };
+                assert_eq!(*info, expected);
+            };
+            verify(&nut_info, 100, 18, 90, 2400, "OL");
+            wire(&nut_info, r#"{"charge_pct":100,"load_pct":18,"power_w":90,"runtime_secs":2400,"status":"OL"}"#);
 
-        let vmlist = r#"{
+            let apc_sample = "\
+APC      : 001,036,0888
+STATUS   : ONLINE
+LOADPCT  : 20.0 Percent
+BCHARGE  : 98.6 Percent
+TIMELEFT : 35.5 Minutes
+NOMPOWER : 600 Watts
+END APC  : 2026-12-02 02:00:00 +0000
+";
+            let apc_info = parse_apcupsd_status(apc_sample).unwrap();
+            verify(&apc_info, 99, 20, 120, 2130, "ONLINE");
+        }
+    }
+
+    @check(tmp = crate::scratch::TempDir::new("pve")) {
+        pve_vmlist_parser_counts_running_and_stopped_lxc_and_qemu_guests {
+            let root = &tmp.0;
+            tmp.write("run/qemu-server/100.pid", "4321\n");
+
+            tmp.write("sys/fs/cgroup/lxc/200/cgroup.procs", "8765\n");
+            // LXC 201 has empty `cgroup.procs` -> stopped.
+            tmp.write("sys/fs/cgroup/lxc/201/cgroup.procs", "\n");
+
+            let vmlist = r#"{
             "version": 1,
             "ids": {
                 "100": { "node": "pve1", "type": "qemu", "version": 4 },
@@ -805,127 +870,67 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
             }
         }"#;
 
-        let info = parse_pve_vmlist_in(root, vmlist, Some("pve1")).unwrap();
-        assert_eq!(info, PveInfo { lxc_running: 1, lxc_total: 2, qemu_running: 1, qemu_total: 2 });
+            let info = parse_pve_vmlist_in(root, vmlist, Some("pve1")).unwrap();
+            assert_eq!(info, PveInfo { lxc_running: 1, lxc_total: 2, qemu_running: 1, qemu_total: 2 });
 
-        fs::create_dir_all(root.join("proc")).unwrap();
-        let guests = GuestActivity::at(root);
-        assert!(!guests.qemu("100"), "stale PID file");
-        tmp.write("var/run/qemu-server/100.pid", "222");
-        fs::create_dir_all(root.join("proc/222")).unwrap();
-        assert!(guests.qemu("100"), "live secondary PID file");
-        tmp.write("proc/vz/veinfo", " 201 7 0");
-        assert!(guests.lxc("201"), "empty cgroup with active OpenVZ fallback");
+            fs::create_dir_all(root.join("proc")).unwrap();
+            let guests = GuestActivity::at(root);
+            assert!(!guests.qemu("100"), "stale PID file");
+            tmp.write("var/run/qemu-server/100.pid", "222");
+            fs::create_dir_all(root.join("proc/222")).unwrap();
+            assert!(guests.qemu("100"), "live secondary PID file");
+            tmp.write("proc/vz/veinfo", " 201 7 0");
+            assert!(guests.lxc("201"), "empty cgroup with active OpenVZ fallback");
 
-        wire(&info, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#);
-    });
-
-    #[test]
-    fn ups_readings_prefer_valid_direct_power_and_preserve_fractional_load() {
-        let nut = parse_nut_vars(
-            "VAR a ups.status OL\nVAR a ups.power 99\nVAR a ups.realpower 42.6\n\
-             VAR a ups.realpower NaN\nVAR a ups.power 16",
-        )
-        .unwrap();
-        assert_eq!(nut.power_w, Some(43));
-        let apc = parse_apcupsd_status(
-            "STATUS: ON BATT\nTIMELEFT: 23 Sec\nLOADPCT: 12.45 %\nNOMPOWER: 1000 W\nLOADW: -1",
-        )
-        .unwrap();
-        assert_eq!((apc.runtime_secs, apc.load_pct, apc.power_w), (Some(23), Some(12), Some(125)));
+            wire(&info, r#"{"lxc_running":1,"lxc_total":2,"qemu_running":1,"qemu_total":2}"#);
+        }
     }
 
-    #[tokio::test]
-    async fn nut_tcp_protocol_and_apcupsd_parsers_extract_ups_telemetry() {
-        let (listener, endpoint) = crate::loopback().await;
-        let addr = endpoint.to_string();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut req = [0u8; 256];
-                let _ = sock.read(&mut req).await;
-                let _ =
-                    sock.write_all(b"BEGIN LIST UPS\nUPS rack_ups \"APC Smart-UPS\"\nEND LIST UPS\n").await;
-                let _ = sock.read(&mut req).await;
-                let vars = "\
-BEGIN LIST VAR rack_ups\n\
-VAR rack_ups battery.charge \"100\"\n\
-VAR rack_ups battery.runtime \"2400\"\n\
-VAR rack_ups ups.load \"18\"\n\
-VAR rack_ups ups.realpower.nominal \"500\"\n\
-VAR rack_ups ups.status \"OL\"\n\
-END LIST VAR rack_ups\n";
-                let _ = sock.write_all(vars.as_bytes()).await;
-            }
-        });
-
-        let nut_info = query_nut_ups(&addr).await.unwrap();
-        let verify = |info: &UpsInfo, charge, load, power, runtime, status: &str| {
-            let expected = UpsInfo {
-                charge_pct: Some(charge),
-                load_pct: Some(load),
-                power_w: Some(power),
-                runtime_secs: Some(runtime),
-                status: status.into(),
-            };
-            assert_eq!(*info, expected);
-        };
-        verify(&nut_info, 100, 18, 90, 2400, "OL");
-        wire(&nut_info, r#"{"charge_pct":100,"load_pct":18,"power_w":90,"runtime_secs":2400,"status":"OL"}"#);
-
-        let apc_sample = "\
-APC      : 001,036,0888
-STATUS   : ONLINE
-LOADPCT  : 20.0 Percent
-BCHARGE  : 98.6 Percent
-TIMELEFT : 35.5 Minutes
-NOMPOWER : 600 Watts
-END APC  : 2026-12-02 02:00:00 +0000
-";
-        let apc_info = parse_apcupsd_status(apc_sample).unwrap();
-        verify(&apc_info, 99, 20, 120, 2130, "ONLINE");
-    }
-
-    storage_case!(zfs_zpool_list_and_kstat_directory_parsers_sort_and_format_alphabetically, "zfs-kstat", |tmp| {
-        let zpool_out = "\
+    @check(tmp = crate::scratch::TempDir::new("zfs-kstat")) {
+        zfs_zpool_list_and_kstat_directory_parsers_sort_and_format_alphabetically {
+            let zpool_out = "\
 tank\t4398046511104\t1099511627776\tONLINE\n\
 backup\t2199023255552\t549755813888\tDEGRADED\n";
-        let pools = parse_zpool_list(zpool_out);
-        assert_eq!(pools.len(), 2);
-        assert_eq!(pools[0].name, "backup");
-        assert_eq!(pools[0].health, "DEGRADED");
-        assert_eq!(pools[1].name, "tank");
-        assert_eq!(pools[1].size, 4_398_046_511_104);
-        assert_eq!(pools[1].alloc, 1_099_511_627_776);
+            let pools = parse_zpool_list(zpool_out);
+            assert_eq!(pools.len(), 2);
+            assert_eq!(pools[0].name, "backup");
+            assert_eq!(pools[0].health, "DEGRADED");
+            assert_eq!(pools[1].name, "tank");
+            assert_eq!(pools[1].size, 4_398_046_511_104);
+            assert_eq!(pools[1].alloc, 1_099_511_627_776);
 
-        wire(&pools[1], r#"{"alloc":1099511627776,"health":"ONLINE","name":"tank","size":4398046511104}"#);
+            wire(&pools[1], r#"{"alloc":1099511627776,"health":"ONLINE","name":"tank","size":4398046511104}"#);
 
-        let kstat = &tmp.0;
-        tmp.write("arcstats", "header\n");
-        tmp.write("rpool/state", "ONLINE\n");
-        let mut usage = ZfsUsage::default();
-        usage.record("rpool/data", "/data", |_| Some((250, 750)));
-        assert_eq!(usage.capacity("absent"), (0, 0));
-        let kstat_pools = parse_kstat_zfs_pools(kstat, &usage);
-        assert_eq!(
-            kstat_pools,
-            vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }]
-        );
-    });
-
-    storage_case!(ssh_event_remains_durable_until_matching_acknowledgment, "ssh-events", |dir| {
-        let shared = new_shared_homelab(Some(&dir.0));
-        {
-            let mut g = shared.lock().unwrap();
-            g.report.ssh_failed = Some(14);
-            g.ssh_alert_queue.push_back(SshEvent { id: "fixture".into(), ip: "203.0.113.44".into() });
-            assert!(g.persist());
+            let kstat = &tmp.0;
+            tmp.write("arcstats", "header\n");
+            tmp.write("rpool/state", "ONLINE\n");
+            let mut usage = ZfsUsage::default();
+            usage.record("rpool/data", "/data", |_| Some((250, 750)));
+            assert_eq!(usage.capacity("absent"), (0, 0));
+            let kstat_pools = parse_kstat_zfs_pools(kstat, &usage);
+            assert_eq!(
+                kstat_pools,
+                vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }]
+            );
         }
-        assert_eq!(take_snapshot(&shared).ssh_failed, Some(14));
-        assert_eq!(pending_ssh_event(&shared).unwrap().ip, "203.0.113.44");
-        acknowledge_ssh_event(&shared, "wrong-id");
-        let restarted = new_shared_homelab(Some(&dir.0));
-        assert_eq!(pending_ssh_event(&restarted).unwrap().id, "fixture");
-        acknowledge_ssh_event(&restarted, "fixture");
-        assert!(pending_ssh_event(&new_shared_homelab(Some(&dir.0))).is_none());
-    });
+    }
+
+    @check(dir = crate::scratch::TempDir::new("ssh-events")) {
+        ssh_event_remains_durable_until_matching_acknowledgment {
+            let shared = new_shared_homelab(Some(&dir.0));
+            {
+                let mut g = shared.lock().unwrap();
+                g.report.ssh_failed = Some(14);
+                g.ssh_alert_queue.push_back(SshEvent { id: "fixture".into(), ip: "203.0.113.44".into() });
+                assert!(g.persist());
+            }
+            assert_eq!(take_snapshot(&shared).ssh_failed, Some(14));
+            assert_eq!(pending_ssh_event(&shared).unwrap().ip, "203.0.113.44");
+            acknowledge_ssh_event(&shared, "wrong-id");
+            let restarted = new_shared_homelab(Some(&dir.0));
+            assert_eq!(pending_ssh_event(&restarted).unwrap().id, "fixture");
+            acknowledge_ssh_event(&restarted, "fixture");
+            assert!(pending_ssh_event(&new_shared_homelab(Some(&dir.0))).is_none());
+        }
+    }
 }

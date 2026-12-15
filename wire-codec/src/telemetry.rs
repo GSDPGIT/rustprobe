@@ -42,22 +42,19 @@ records! {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sparse_reports_keep_defaults_and_wire_order() -> serde_json::Result<()> {
-        let records: (RouteInfo, ServiceStatus, UnlockInfo) =
-            serde_json::from_str(r#"[{"line":"CN2"},{"ok":true},{"region":"HK"}]"#)?;
-        assert_eq!(
-            serde_json::to_string(&records)?,
-            concat!(
-                r#"[{"carrier":"","detail":"","line":"CN2"},"#,
-                r#"{"detail":"","kind":"","name":"","ok":true,"target":""},"#,
-                r#"{"region":"HK","service":"","status":""}]"#
-            )
-        );
-        Ok(())
+scenarios! {
+    @check {
+        sparse_reports_keep_defaults_and_wire_order {
+            let records: (RouteInfo, ServiceStatus, UnlockInfo) =
+                serde_json::from_str(r#"[{"line":"CN2"},{"ok":true},{"region":"HK"}]"#)?;
+            assert_eq!(
+                serde_json::to_string(&records)?,
+                concat!(
+                    r#"[{"carrier":"","detail":"","line":"CN2"},"#,
+                    r#"{"detail":"","kind":"","name":"","ok":true,"target":""},"#,
+                    r#"{"region":"HK","service":"","status":""}]"#
+                )
+            );
+        }
     }
 }

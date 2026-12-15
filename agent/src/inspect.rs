@@ -959,30 +959,26 @@ async fn check_bahamut(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     Some(availability("Bahamut", if ok { "TW".into() } else { String::new() }, !ok))
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn route_hop_classifier_distinguishes_premium_and_standard_carrier_tiers() {
-        for (carrier, path, tier, label) in [
-            ("CT", "10.0.0.1 59.43.187.21 113.108.81.189", "CN2 GIA", "59.43.* 全程精品网"),
-            ("CT", "202.97.34.1 59.43.130.2", "CN2 GT", "AS4809/AS4134 混合半程"),
-            ("CT", "202.97.51.9 113.108.81.189", "163 骨干", "AS4134 202.97.* 普通直连"),
-            ("CU", "218.105.2.1 210.21.196.6", "CU 9929", "AS9929 联通精品网"),
-            ("CU", "219.158.10.1 210.21.196.6", "CU 4837", "AS4837 联通普通骨干"),
-            ("CM", "223.118.10.5 120.196.165.24", "CMIN2", "AS58807 移动精品网"),
-            ("CM", "221.183.55.1 120.196.165.24", "CMI", "AS58453 移动国际直连"),
-        ] {
-            let hops: Vec<IpAddr> = path.split_whitespace().map(|s| s.parse().unwrap()).collect();
-            assert_eq!(classify_route_hops(carrier, &hops), (tier, label), "{carrier}: {path}");
+scenarios! {
+    #[allow(clippy::unwrap_used)]
+    @check {
+        route_hop_classifier_distinguishes_premium_and_standard_carrier_tiers {
+            for (carrier, path, tier, label) in [
+                ("CT", "10.0.0.1 59.43.187.21 113.108.81.189", "CN2 GIA", "59.43.* 全程精品网"),
+                ("CT", "202.97.34.1 59.43.130.2", "CN2 GT", "AS4809/AS4134 混合半程"),
+                ("CT", "202.97.51.9 113.108.81.189", "163 骨干", "AS4134 202.97.* 普通直连"),
+                ("CU", "218.105.2.1 210.21.196.6", "CU 9929", "AS9929 联通精品网"),
+                ("CU", "219.158.10.1 210.21.196.6", "CU 4837", "AS4837 联通普通骨干"),
+                ("CM", "223.118.10.5 120.196.165.24", "CMIN2", "AS58807 移动精品网"),
+                ("CM", "221.183.55.1 120.196.165.24", "CMI", "AS58453 移动国际直连"),
+            ] {
+                let hops: Vec<IpAddr> = path.split_whitespace().map(|s| s.parse().unwrap()).collect();
+                assert_eq!(classify_route_hops(carrier, &hops), (tier, label), "{carrier}: {path}");
+            }
         }
-    }
 
-    #[test]
-    fn traceroute_parser_extracts_hop_ips_and_last_rtt() {
-        let sample = "\
+        traceroute_parser_extracts_hop_ips_and_last_rtt {
+            let sample = "\
 traceroute to 113.108.81.189 (113.108.81.189), 18 hops max, 60 byte packets
  1  103.214.20.1  0.612 ms
  2  59.43.246.197  1.402 ms
@@ -990,59 +986,58 @@ traceroute to 113.108.81.189 (113.108.81.189), 18 hops max, 60 byte packets
  4  59.43.138.58  33.78 ms
  5  113.108.81.189  34.21 ms
 ";
-        let (hops, rtt) = parse_traceroute_output(sample);
-        assert_eq!(hops.len(), 4);
-        assert_eq!(rtt, Some(34));
-        assert_eq!(classify_route_hops("CT", &hops).0, "CN2 GIA");
+            let (hops, rtt) = parse_traceroute_output(sample);
+            assert_eq!(hops.len(), 4);
+            assert_eq!(rtt, Some(34));
+            assert_eq!(classify_route_hops("CT", &hops).0, "CN2 GIA");
 
-        let tracepath = "\
+            let tracepath = "\
  1?: [LOCALHOST]                        0.031ms pmtu 1500
  1:  10.0.0.1                                              0.420ms
  2:  59.43.187.21                                         128.6ms
 ";
-        let (tp_hops, tp_rtt) = parse_traceroute_output(tracepath);
-        assert_eq!(tp_hops.len(), 2);
-        assert_eq!(tp_rtt, Some(129));
-        assert_eq!(classify_route_hops("CT", &tp_hops).0, "CN2 GIA");
-    }
-
-    #[test]
-    fn unlock_helpers_extract_region_from_headers_and_json() {
-        for (location, country) in [
-            ("https://www.netflix.com/sg-en/title/1", "SG"),
-            ("https://www.disneyplus.com/en-jp", "JP"),
-        ] {
-            let header = format!("HTTP/1.1 302\r\nLocation: {location}\r\n");
-            assert_eq!(extract_header_region(&header), country);
+            let (tp_hops, tp_rtt) = parse_traceroute_output(tracepath);
+            assert_eq!(tp_hops.len(), 2);
+            assert_eq!(tp_rtt, Some(129));
+            assert_eq!(classify_route_hops("CT", &tp_hops).0, "CN2 GIA");
         }
-        for (body, key, country) in [
-            (r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL", "US"),
-            (r#"{"region":"TW"}"#, "region", "TW"),
-        ] {
-            assert_eq!(extract_json_region(body, key), country);
-            assert_eq!(header_or_json("", body, key), country);
-        }
-    }
 
-    #[test]
-    fn safe_identifier_rejects_leading_dash_flags() {
-        for (raw, category, name) in [
-            (" 443 ", "port", "443"),
-            (" nginx ", "proc", "nginx"),
-            ("SYSTEMD: unit.service", "systemd", "unit.service"),
-            ("other: App", "proc", "App"),
-            ("win_SVC: svc", "win_svc", "svc"),
-        ] {
-            let task = Watch::parse(raw).unwrap();
-            assert_eq!((task.kind, task.name.as_str(), task.target.as_str()), (category, name, raw.trim()));
+        unlock_helpers_extract_region_from_headers_and_json {
+            for (location, country) in [
+                ("https://www.netflix.com/sg-en/title/1", "SG"),
+                ("https://www.disneyplus.com/en-jp", "JP"),
+            ] {
+                let header = format!("HTTP/1.1 302\r\nLocation: {location}\r\n");
+                assert_eq!(extract_header_region(&header), country);
+            }
+            for (body, key, country) in [
+                (r#"{"INNERTUBE_CONTEXT_GL":"US","region":"JP"}"#, "INNERTUBE_CONTEXT_GL", "US"),
+                (r#"{"region":"TW"}"#, "region", "TW"),
+            ] {
+                assert_eq!(extract_json_region(body, key), country);
+                assert_eq!(header_or_json("", body, key), country);
+            }
         }
-        assert!(Watch::parse(" ").is_none());
-        assert!(Watch::parse(&"a".repeat(97)).is_none());
 
-        assert!(is_safe_identifier("nginx"));
-        assert!(is_safe_identifier("docker-proxy"));
-        assert!(!is_safe_identifier(""));
-        assert!(!is_safe_identifier("-f"));
-        assert!(!is_safe_identifier("--exact"));
+        safe_identifier_rejects_leading_dash_flags {
+            for (raw, category, name) in [
+                (" 443 ", "port", "443"),
+                (" nginx ", "proc", "nginx"),
+                ("SYSTEMD: unit.service", "systemd", "unit.service"),
+                ("other: App", "proc", "App"),
+                ("win_SVC: svc", "win_svc", "svc"),
+            ] {
+                let task = Watch::parse(raw).unwrap();
+                assert_eq!((task.kind, task.name.as_str(), task.target.as_str()), (category, name, raw.trim()));
+            }
+            assert!(Watch::parse(" ").is_none());
+            assert!(Watch::parse(&"a".repeat(97)).is_none());
+
+            assert!(is_safe_identifier("nginx"));
+            assert!(is_safe_identifier("docker-proxy"));
+            assert!(!is_safe_identifier(""));
+            assert!(!is_safe_identifier("-f"));
+            assert!(!is_safe_identifier("--exact"));
+        }
     }
 }

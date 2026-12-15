@@ -10,17 +10,19 @@ pub(super) use wire_codec::telemetry::{MAX_CONTAINERS, MAX_GPUS, MAX_SMART as MA
 
 // Keep the value optional: a malformed "file" resets the cgroup fallback,
 // whereas other counters retain the most recent valid value.
-fn stat_fields(text: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
+// SKIP counts columns between the name and its value: cgroup files
+// use "name value"; ARC uses "name type value".
+pub(super) fn stat_fields<const SKIP: usize>(text: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
     text.lines().filter_map(|row| {
         let mut fields = row.split_ascii_whitespace();
-        Some((fields.next()?, fields.next().and_then(|word| word.parse().ok())))
+        Some((fields.next()?, fields.nth(SKIP).and_then(|word| word.parse().ok())))
     })
 }
 
 pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
     let mut pages = None;
     let (mut inactive, mut active, mut slab, mut shared) = (0u64, 0u64, 0u64, 0u64);
-    for pair in stat_fields(text) {
+    for pair in stat_fields::<0>(text) {
         match pair {
             ("file", bytes) => pages = bytes,
             ("inactive_file", Some(n)) => inactive = n,
@@ -35,7 +37,7 @@ pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
 
 pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().map(|ns| ns / 1000).or_else(|| {
-        stat_fields(text.trim()).filter(|(name, _)| matches!(*name, "usage_usec" | "usage"))
+        stat_fields::<0>(text.trim()).filter(|(name, _)| matches!(*name, "usage_usec" | "usage"))
             .find_map(|(_, value)| value)
     })
 }
@@ -430,125 +432,125 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
+scenarios! {
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    @check {
+        streamed_inventory_keeps_stable_prefix_and_checks_the_tail {
+            use serde_json::json;
 
-    #[test]
-    fn streamed_inventory_keeps_stable_prefix_and_checks_the_tail() {
-        use serde_json::json;
+            let mut rows: Vec<_> = (0..40).rev().map(|i| {
+                json!({"Id": i.to_string(), "Names": ["/same"], "State": " RUNNING "})
+            }).collect();
+            rows.push(json!({"Id": "abcdefghijklm", "Names": [" /", ""]}));
+            rows.push(json!({"State": "running"}));
+            let parse = |rows: &[_]| parse_containers_json(&serde_json::to_vec(rows).unwrap());
+            let (running, total, visible) = parse(&rows).unwrap();
+            assert_eq!((running, total, visible.len()), (41, 42, 32));
+            assert_eq!(visible[0].name, "abcdefghijkl");
+            assert_eq!(visible[0].state, "unknown");
+            assert_eq!(visible[1].id, "39");
+            assert_eq!(visible[31].id, "9");
 
-        let mut rows: Vec<_> = (0..40).rev().map(|i| {
-            json!({"Id": i.to_string(), "Names": ["/same"], "State": " RUNNING "})
-        }).collect();
-        rows.push(json!({"Id": "abcdefghijklm", "Names": [" /", ""]}));
-        rows.push(json!({"State": "running"}));
-        let parse = |rows: &[_]| parse_containers_json(&serde_json::to_vec(rows).unwrap());
-        let (running, total, visible) = parse(&rows).unwrap();
-        assert_eq!((running, total, visible.len()), (41, 42, 32));
-        assert_eq!(visible[0].name, "abcdefghijkl");
-        assert_eq!(visible[0].state, "unknown");
-        assert_eq!(visible[1].id, "39");
-        assert_eq!(visible[31].id, "9");
+            rows.push(json!({"Names": [5]}));
+            assert!(parse(&rows).is_none());
+            assert!(parse_containers_json(b"[] trailing").is_none());
+        }
 
-        rows.push(json!({"Names": [5]}));
-        assert!(parse(&rows).is_none());
-        assert!(parse_containers_json(b"[] trailing").is_none());
-    }
-
-    #[test]
-    fn docker_http_chunked_and_containers_json_parse_sort_and_count() {
-        let json = br#"[
+        docker_http_chunked_and_containers_json_parse_sort_and_count {
+            let json = br#"[
             {"Id":"aaa111222333444","Names":["/redis-cache"],"Image":"redis:7","State":"running","Status":"Up 3 days"},
             {"Id":"bbb111222333444","Names":["/alpine-job"],"Image":"alpine:3","State":"exited","Status":"Exited (0) 1 hour ago"},
             {"Id":"ccc111222333444","Names":["/nginx-proxy"],"Image":"nginx:alpine","State":"running","Status":"Up 12 days"}
         ]"#;
-        // Wrap in HTTP/1.1 chunked framing to verify socket HTTP decoder too.
-        let half = json.len() / 2;
-        let part1 = &json[..half];
-        let part2 = &json[half..];
-        let mut raw_http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
-            part1.len()
-        )
-        .into_bytes();
-        raw_http.extend_from_slice(part1);
-        raw_http.extend_from_slice(format!("\r\n{:x}\r\n", part2.len()).as_bytes());
-        raw_http.extend_from_slice(part2);
-        raw_http.extend_from_slice(b"\r\n0\r\n\r\n");
+            // Wrap in HTTP/1.1 chunked framing to verify socket HTTP decoder too.
+            let half = json.len() / 2;
+            let part1 = &json[..half];
+            let part2 = &json[half..];
+            let mut raw_http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                part1.len()
+            )
+            .into_bytes();
+            raw_http.extend_from_slice(part1);
+            raw_http.extend_from_slice(format!("\r\n{:x}\r\n", part2.len()).as_bytes());
+            raw_http.extend_from_slice(part2);
+            raw_http.extend_from_slice(b"\r\n0\r\n\r\n");
 
-        let body = decode_http_json_body(&raw_http).unwrap();
-        let (running, total, list) = parse_containers_json(&body).unwrap();
-        assert_eq!(running, 2);
-        assert_eq!(total, 3);
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].name, "alpine-job");
-        assert_eq!(list[0].state, "exited");
-        assert_eq!(list[1].name, "nginx-proxy");
-        assert_eq!(list[1].image, "nginx:alpine");
-        assert_eq!(list[2].name, "redis-cache");
-        assert_eq!(list[2].id, "aaa111222333444");
+            let body = decode_http_json_body(&raw_http).unwrap();
+            let (running, total, list) = parse_containers_json(&body).unwrap();
+            assert_eq!(running, 2);
+            assert_eq!(total, 3);
+            assert_eq!(list.len(), 3);
+            assert_eq!(list[0].name, "alpine-job");
+            assert_eq!(list[0].state, "exited");
+            assert_eq!(list[1].name, "nginx-proxy");
+            assert_eq!(list[1].image, "nginx:alpine");
+            assert_eq!(list[2].name, "redis-cache");
+            assert_eq!(list[2].id, "aaa111222333444");
 
-        // Non-200 HTTP responses return None cleanly.
-        assert!(decode_http_json_body(b"HTTP/1.1 403 Forbidden\r\n\r\ndenied").is_none());
+            // Non-200 HTTP responses return None cleanly.
+            assert!(decode_http_json_body(b"HTTP/1.1 403 Forbidden\r\n\r\ndenied").is_none());
 
-        // Cgroup v2 and v1 CPU/mem parsers.
-        assert_eq!(parse_cgroup_cpu_usec("usage_usec 482500\nuser_usec 300000\n"), Some(482_500));
-        assert_eq!(parse_cgroup_cpu_usec("9500000\n"), Some(9_500));
-        assert_eq!(parse_cgroup_mem_stat("file 4096\nslab_reclaimable 2048\nshmem 1024\n"), 5120);
-        assert_eq!(parse_cgroup_mem_stat("file 10\nfile bad\nactive_file 3\ninactive_file 4"), 7);
-        assert_eq!(parse_cgroup_mem_stat("active_file 2\nactive_file -1\nshmem 5"), 0);
-        assert_eq!(parse_cgroup_mem_stat("file 18446744073709551615\nslab_reclaimable 1"), u64::MAX);
+            // Cgroup v2 and v1 CPU/mem parsers.
+            assert_eq!(parse_cgroup_cpu_usec("usage_usec 482500\nuser_usec 300000\n"), Some(482_500));
+            assert_eq!(parse_cgroup_cpu_usec("9500000\n"), Some(9_500));
+            assert_eq!(parse_cgroup_mem_stat("file 4096\nslab_reclaimable 2048\nshmem 1024\n"), 5120);
+            assert_eq!(parse_cgroup_mem_stat("file 10\nfile bad\nactive_file 3\ninactive_file 4"), 7);
+            assert_eq!(parse_cgroup_mem_stat("active_file 2\nactive_file -1\nshmem 5"), 0);
+            assert_eq!(parse_cgroup_mem_stat("file 18446744073709551615\nslab_reclaimable 1"), u64::MAX);
+        }
     }
 
-    storage_case!(drm_sysfs_and_nvidia_parsers_extract_gpu_utilization_vram_temp_and_power, "drm", |tmp| {
-        for (file, value) in [
-            ("vendor", "0x1002"), ("product_name", "AMD Radeon PRO W7900"),
-            ("gpu_busy_percent", "67"), ("mem_info_vram_used", "8589934592"),
-            ("mem_info_vram_total", "48318382080"),
-            ("hwmon/hwmon2/temp1_input", "58500"), ("hwmon/hwmon2/power1_average", "215400000"),
-        ] {
-            tmp.write(&format!("card0/device/{file}"), format!("{value}\n"));
+    @check(tmp = crate::scratch::TempDir::new("drm")) {
+        drm_sysfs_and_nvidia_parsers_extract_gpu_utilization_vram_temp_and_power {
+            for (file, value) in [
+                ("vendor", "0x1002"), ("product_name", "AMD Radeon PRO W7900"),
+                ("gpu_busy_percent", "67"), ("mem_info_vram_used", "8589934592"),
+                ("mem_info_vram_total", "48318382080"),
+                ("hwmon/hwmon2/temp1_input", "58500"), ("hwmon/hwmon2/power1_average", "215400000"),
+            ] {
+                tmp.write(&format!("card0/device/{file}"), format!("{value}\n"));
+            }
+            fs::create_dir_all(tmp.0.join("card0-DP-1")).unwrap();
+            tmp.write("card1/device/vendor", "0x1af4\n");
+
+            let proc_info = "Model: \t\t NVIDIA RTX 4090\nIRQ:   \t\t 142\n";
+            assert_eq!(parse_nvidia_proc_info(proc_info).as_deref(), Some("NVIDIA RTX 4090"));
+            let csv = "NVIDIA RTX 4090, 78.5, 16384, 24576, 64, 315.25\n";
+            let amd = ("AMD Radeon PRO W7900", 67.0, 8_589_934_592u64, 48_318_382_080u64, 58.5, 215.4);
+            let nvidia = ("NVIDIA RTX 4090", 78.5, 16384 * 1024 * 1024, 24576 * 1024 * 1024, 64.0, 315.25);
+            for (rows, (name, usage, used, total, temp, power)) in [
+                (scan_drm_gpus_in(&tmp.0), amd),
+                (parse_nvidia_smi_csv(csv), nvidia),
+            ] {
+                assert_eq!(rows.len(), 1, "{name}");
+                let gpu = &rows[0];
+                assert_eq!(gpu.name, name);
+                assert_eq!(gpu.util, usage);
+                assert_eq!(gpu.mem_used, used);
+                assert_eq!(gpu.mem_total, total);
+                assert_eq!(gpu.temp, Some(temp));
+                assert_eq!(gpu.power_w, Some(power));
+            }
         }
-        fs::create_dir_all(tmp.0.join("card0-DP-1")).unwrap();
-        tmp.write("card1/device/vendor", "0x1af4\n");
+    }
 
-        let proc_info = "Model: \t\t NVIDIA RTX 4090\nIRQ:   \t\t 142\n";
-        assert_eq!(parse_nvidia_proc_info(proc_info).as_deref(), Some("NVIDIA RTX 4090"));
-        let csv = "NVIDIA RTX 4090, 78.5, 16384, 24576, 64, 315.25\n";
-        let amd = ("AMD Radeon PRO W7900", 67.0, 8_589_934_592u64, 48_318_382_080u64, 58.5, 215.4);
-        let nvidia = ("NVIDIA RTX 4090", 78.5, 16384 * 1024 * 1024, 24576 * 1024 * 1024, 64.0, 315.25);
-        for (rows, (name, usage, used, total, temp, power)) in [
-            (scan_drm_gpus_in(&tmp.0), amd),
-            (parse_nvidia_smi_csv(csv), nvidia),
-        ] {
-            assert_eq!(rows.len(), 1, "{name}");
-            let gpu = &rows[0];
-            assert_eq!(gpu.name, name);
-            assert_eq!(gpu.util, usage);
-            assert_eq!(gpu.mem_used, used);
-            assert_eq!(gpu.mem_total, total);
-            assert_eq!(gpu.temp, Some(temp));
-            assert_eq!(gpu.power_w, Some(power));
-        }
-    });
+    @check(tmp = crate::scratch::TempDir::new("nvme")) {
+        nvme_sysfs_and_smartctl_json_parsers_evaluate_health_wear_and_hours {
+            fs::create_dir_all(tmp.0.join("nvme0/nvme0n1")).unwrap();
+            tmp.write("nvme0/model", "Samsung SSD 990 PRO 2TB                 \n");
+            tmp.write("nvme0/state", "live\n");
+            tmp.write("nvme0/hwmon1/temp1_input", "41000\n");
 
-    storage_case!(nvme_sysfs_and_smartctl_json_parsers_evaluate_health_wear_and_hours, "nvme", |tmp| {
-        fs::create_dir_all(tmp.0.join("nvme0/nvme0n1")).unwrap();
-        tmp.write("nvme0/model", "Samsung SSD 990 PRO 2TB                 \n");
-        tmp.write("nvme0/state", "live\n");
-        tmp.write("nvme0/hwmon1/temp1_input", "41000\n");
+            let sysfs_list = scan_nvme_sysfs_in(&tmp.0);
+            assert_eq!(sysfs_list.len(), 1);
+            assert_eq!(sysfs_list[0].device, "nvme0n1");
+            assert_eq!(sysfs_list[0].model, "Samsung SSD 990 PRO 2TB");
+            assert_eq!(sysfs_list[0].health, "ok");
+            assert_eq!(sysfs_list[0].temp, Some(41.0));
 
-        let sysfs_list = scan_nvme_sysfs_in(&tmp.0);
-        assert_eq!(sysfs_list.len(), 1);
-        assert_eq!(sysfs_list[0].device, "nvme0n1");
-        assert_eq!(sysfs_list[0].model, "Samsung SSD 990 PRO 2TB");
-        assert_eq!(sysfs_list[0].health, "ok");
-        assert_eq!(sysfs_list[0].temp, Some(41.0));
-
-        // 1. Healthy NVMe smartctl JSON.
-        let nvme_json = br#"{
+            // 1. Healthy NVMe smartctl JSON.
+            let nvme_json = br#"{
             "model_name": "Samsung SSD 990 PRO 2TB",
             "smart_status": { "passed": true },
             "nvme_smart_health_information_log": {
@@ -558,14 +560,14 @@ mod tests {
                 "power_on_hours": 4280
             }
         }"#;
-        let s1 = parse_smartctl_json("nvme0n1", nvme_json).unwrap();
-        assert_eq!(s1.health, "ok");
-        assert_eq!(s1.temp, Some(42.0));
-        assert_eq!(s1.wear_pct, Some(3));
-        assert_eq!(s1.power_hours, Some(4280));
+            let s1 = parse_smartctl_json("nvme0n1", nvme_json).unwrap();
+            assert_eq!(s1.health, "ok");
+            assert_eq!(s1.temp, Some(42.0));
+            assert_eq!(s1.wear_pct, Some(3));
+            assert_eq!(s1.power_hours, Some(4280));
 
-        // 2. SATA SSD with reallocated sectors + 92% wear -> "warn".
-        let sata_warn = br#"{
+            // 2. SATA SSD with reallocated sectors + 92% wear -> "warn".
+            let sata_warn = br#"{
             "model_name": "Crucial MX500",
             "smart_status": { "passed": true },
             "ata_smart_attributes": {
@@ -577,18 +579,19 @@ mod tests {
                 ]
             }
         }"#;
-        let s2 = parse_smartctl_json("sda", sata_warn).unwrap();
-        assert_eq!(s2.health, "warn");
-        assert_eq!(s2.wear_pct, Some(92));
-        assert_eq!(s2.power_hours, Some(18500));
-        assert_eq!(s2.temp, Some(36.0));
+            let s2 = parse_smartctl_json("sda", sata_warn).unwrap();
+            assert_eq!(s2.health, "warn");
+            assert_eq!(s2.wear_pct, Some(92));
+            assert_eq!(s2.power_hours, Some(18500));
+            assert_eq!(s2.temp, Some(36.0));
 
-        // 3. Failing SMART status -> "crit".
-        let crit_json = br#"{
+            // 3. Failing SMART status -> "crit".
+            let crit_json = br#"{
             "model_name": "WDC WD40EFRX",
             "smart_status": { "passed": false }
         }"#;
-        assert_eq!(parse_smartctl_json("sdb", crit_json).unwrap().health, "crit");
-        const { assert!(MAX_CONTAINERS == 32 && MAX_GPUS == 8 && MAX_SMART_DISKS == 16) };
-    });
+            assert_eq!(parse_smartctl_json("sdb", crit_json).unwrap().health, "crit");
+            const { assert!(MAX_CONTAINERS == 32 && MAX_GPUS == 8 && MAX_SMART_DISKS == 16) };
+        }
+    }
 }

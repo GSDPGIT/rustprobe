@@ -2,6 +2,10 @@
 use anyhow::{bail, Result};
 use serde_json::Value;
 
+#[macro_use]
+#[path = "../../test-support/scenarios.rs"]
+mod scenarios;
+
 mod decode;
 pub mod telemetry;
 
@@ -126,38 +130,36 @@ fn encode_item(val: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
         Value::Null => out.push(0xf6),
         Value::Bool(false) => out.push(0xf4),
         Value::Bool(true) => out.push(0xf5),
-        Value::Number(n) => match n.as_u64() {
-            Some(unsigned) => write_type_len(out, 0, unsigned),
-            None => match n.as_i64() {
-                // Negative major type 1 represents -1 - n.
-                Some(i) if i < 0 => write_type_len(out, 1, !i as u64),
-                Some(i) => write_type_len(out, 0, i as u64),
-                None => {
-                    let Some(f) = n.as_f64() else { bail!("unsupported JSON number representation") };
-                    if !f.is_finite() {
-                        bail!("non-finite float cannot be encoded in JSON-compatible CBOR");
-                    }
-                    out.push(0xfb);
-                    out.extend_from_slice(&f.to_be_bytes());
-                }
-            },
-        },
+        Value::Number(n) => {
+            // Integers must never round through f64, even beyond 53 bits.
+            if let Some(unsigned) = n.as_u64() {
+                write_type_len(out, 0, unsigned);
+            } else if let Some(signed) = n.as_i64() {
+                let negative = signed.is_negative();
+                let magnitude = if negative { !signed } else { signed };
+                write_type_len(out, u8::from(negative), magnitude as u64);
+            } else if let Some(float) = n.as_f64() {
+                anyhow::ensure!(float.is_finite(), "non-finite float cannot be encoded in JSON-compatible CBOR");
+                out.push(0xfb);
+                out.extend_from_slice(&float.to_be_bytes());
+            } else {
+                bail!("unsupported JSON number representation");
+            }
+        }
         Value::String(s) => encode_str(s, out),
         Value::Array(arr) => {
             write_type_len(out, 4, arr.len() as u64);
-            for elem in arr {
-                encode_item(elem, out, depth + 1)?;
-            }
+            return arr.iter().try_for_each(|elem| encode_item(elem, out, depth + 1));
         }
         Value::Object(map) => {
             write_type_len(out, 5, map.len() as u64);
-            for (k, v) in map {
+            return map.iter().try_for_each(|(k, v)| {
                 match key_to_index(k) {
                     Some(id) => write_type_len(out, 0, id),
                     None => encode_str(k, out),
                 }
-                encode_item(v, out, depth + 1)?;
-            }
+                encode_item(v, out, depth + 1)
+            });
         }
     }
     Ok(())
@@ -182,33 +184,32 @@ pub fn decode_f16(bits: u16) -> f64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn frame_bytes_match_the_published_wire_format() -> Result<()> {
-        for (index, key) in CBOR_KEY_DICT.iter().enumerate() {
-            assert_eq!(key_to_index(key), Some(index as u64), "{key}");
-        }
-        assert_eq!(key_to_index("user-defined"), None);
-        // Self-described map: method (index 1), unknown text key, signed argument.
-        let expected = [0xd9, 0xd9, 0xf7, 0xa2, 1, 0x61, b'x', 0x61, b'z', 0x38, 24];
-        let object = json!({"method": "x", "z": -25});
-        assert_eq!(encode(&object)?, expected);
-        let mut buffer = vec![0];
-        encode_into(&object, &mut buffer)?;
-        assert_eq!(buffer[0], 0);
-        assert_eq!(buffer[1..], expected);
-        Ok(())
+scenarios! {
+    shared {
+        use serde_json::json;
     }
 
-    #[test]
-    fn binary16_subnormals_and_signed_zero_keep_their_values() {
-        assert_eq!(decode_f16(0x8000).to_bits(), (-0.0f64).to_bits());
-        assert_eq!(decode_f16(0x0001), 2f64.powi(-24));
-        assert_eq!(decode_f16(0x7bff), 65504.0);
-        assert!(decode_f16(0xffff).is_nan());
+    @check {
+        frame_bytes_match_the_published_wire_format {
+            for (index, key) in CBOR_KEY_DICT.iter().enumerate() {
+                assert_eq!(key_to_index(key), Some(index as u64), "{key}");
+            }
+            assert_eq!(key_to_index("user-defined"), None);
+            // Self-described map: method (index 1), unknown text key, signed argument.
+            let expected = [0xd9, 0xd9, 0xf7, 0xa2, 1, 0x61, b'x', 0x61, b'z', 0x38, 24];
+            let object = json!({"method": "x", "z": -25});
+            assert_eq!(encode(&object)?, expected);
+            let mut buffer = vec![0];
+            encode_into(&object, &mut buffer)?;
+            assert_eq!(buffer[0], 0);
+            assert_eq!(buffer[1..], expected);
+        }
+
+        binary16_subnormals_and_signed_zero_keep_their_values {
+            assert_eq!(decode_f16(0x8000).to_bits(), (-0.0f64).to_bits());
+            assert_eq!(decode_f16(0x0001), 2f64.powi(-24));
+            assert_eq!(decode_f16(0x7bff), 65504.0);
+            assert!(decode_f16(0xffff).is_nan());
+        }
     }
 }

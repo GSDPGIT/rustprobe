@@ -316,362 +316,351 @@ impl CpuSample {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
+scenarios! {
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    shared {
+        use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
 
-    use super::network::{epoch, valid_iface_name};
-    use super::*;
-    #[test]
-    fn hello_reuses_unchanged_facts_and_preserves_the_previous_snapshot() {
-        let mut host = Host::new(Ifaces::default(), String::new(), Facts::default());
-        let first = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
-        let same = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
-        assert!(Arc::ptr_eq(&first, &same));
-        let renamed = host.facts(("192.0.2.1".into(), String::new()), "new".into());
-        let moved = host.facts(("192.0.2.2".into(), "::1".into()), "new".into());
-        assert_eq!(first.hostname, "edge");
-        assert_eq!(renamed.hostname, "new");
-        assert_eq!(renamed.ipv4, first.ipv4);
-        assert_eq!(moved.ipv4, "192.0.2.2");
-        assert_eq!(moved.ipv6, "::1");
+        use super::network::{epoch, valid_iface_name};
     }
 
-    #[test]
-    fn cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions() {
-        let cores = CpuSample::states([[1, 2, 30, 4], [10, 20, 3, 40]], 2);
-        assert_eq!((cores.total, cores.idle), (110, 33));
-        let mut previous = None;
-        let sample = |total, idle| Some(CpuSample { total, idle, ..CpuSample::default() });
-        for (reading, busy) in [
-            (sample(100, 25), 0.0),
-            (None, 0.0),
-            (sample(200, 50), 75.0),
-            (sample(10, 5), 0.0),
-            (sample(110, 55), 50.0),
-            (sample(210, 205), 0.0),
-        ] {
-            assert_eq!(CpuSample::advance(&mut previous, reading), (busy, None, None));
+    @check {
+        hello_reuses_unchanged_facts_and_preserves_the_previous_snapshot {
+            let mut host = Host::new(Ifaces::default(), String::new(), Facts::default());
+            let first = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
+            let same = host.facts(("192.0.2.1".into(), String::new()), "edge".into());
+            assert!(Arc::ptr_eq(&first, &same));
+            let renamed = host.facts(("192.0.2.1".into(), String::new()), "new".into());
+            let moved = host.facts(("192.0.2.2".into(), "::1".into()), "new".into());
+            assert_eq!(first.hostname, "edge");
+            assert_eq!(renamed.hostname, "new");
+            assert_eq!(renamed.ipv4, first.ipv4);
+            assert_eq!(moved.ipv4, "192.0.2.2");
+            assert_eq!(moved.ipv6, "::1");
         }
-    }
 
-    #[test]
-    fn metrics_json_rounds_floats_and_skips_absent_keys() {
-        let mut base = Metrics::sample_frame(
-            (1.995, Some(2.104), Some(0.456)), [0.15, 0.12, 7.0], (1024, 512, Some(256)),
-        );
-
-        let serialized = serde_json::to_value(&base).unwrap().to_string();
-        for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {
-            assert!(serialized.contains(expected), "missing {expected} in {serialized}");
-        }
-        let omitted = |json: &str, keys: &[&str]| {
-            for &key in keys {
-                assert!(!json.contains(key), "unexpected {key} in {json}");
+        cpu_deltas_survive_failed_reads_and_reset_on_counter_regressions {
+            let cores = CpuSample::states([[1, 2, 30, 4], [10, 20, 3, 40]], 2);
+            assert_eq!((cores.total, cores.idle), (110, 33));
+            let mut previous = None;
+            let sample = |total, idle| Some(CpuSample { total, idle, ..CpuSample::default() });
+            for (reading, busy) in [
+                (sample(100, 25), 0.0),
+                (None, 0.0),
+                (sample(200, 50), 75.0),
+                (sample(10, 5), 0.0),
+                (sample(110, 55), 50.0),
+                (sample(210, 205), 0.0),
+            ] {
+                assert_eq!(CpuSample::advance(&mut previous, reading), (busy, None, None));
             }
-            assert!(!json.contains("null"), "{json}");
-        };
-        omitted(&serialized, &["temp", "disk_read", "disks", "containers", "gpus", "smart", "pve", "ssh_failed", "ssh_alert_ip", "ups", "zfs"]);
-
-        base.containers_running = Some(1);
-        base.containers_total = Some(2);
-        base.containers = super::shared(vec![ContainerInfo {
-            name: "nginx".into(),
-            image: "nginx:alpine".into(),
-            state: "running".into(),
-            status: "Up 2 hours".into(),
-            cpu: 1.256,
-            mem: 1_048_576,
-        }]);
-        base.gpus = super::shared(vec![GpuInfo {
-            name: "AMD Instinct".into(),
-            util: 78.544,
-            mem_used: 1024,
-            mem_total: 4096,
-            temp: Some(64.129),
-            power_w: None,
-        }]);
-        base.smart = super::shared(vec![SmartInfo {
-            device: "nvme0n1".into(),
-            model: "Samsung 990 PRO".into(),
-            health: "ok".into(),
-            temp: Some(41.0),
-            wear_pct: Some(3),
-            power_hours: None,
-        }]);
-        let copy = base.clone();
-        assert!(Arc::ptr_eq(copy.gpus.as_ref().unwrap(), base.gpus.as_ref().unwrap()));
-        let rich = serde_json::to_value(&base).unwrap().to_string();
-        for expected in [r#""containers_running":1"#, r#""cpu":1.26"#, r#""util":78.54"#, r#""temp":64.13"#] {
-            assert!(rich.contains(expected), "{rich}");
         }
-        omitted(&rich, &["power_w", "power_hours"]);
-    }
 
-    #[test]
-    fn iface_spec_parsing_and_validation() {
-        let parsed = Ifaces::parse(" wan , -eth0 , lan ,").unwrap();
-        assert_eq!(Collector::new(parsed).collect().iface, "wan,-eth0,lan");
+        metrics_json_rounds_floats_and_skips_absent_keys {
+            let mut base = Metrics::sample_frame(
+                (1.995, Some(2.104), Some(0.456)), [0.15, 0.12, 7.0], (1024, 512, Some(256)),
+            );
 
-        #[cfg(not(windows))]
-        for invalid in ["eth0 eth1", "eth0\t1", "-", "eth0,-", "--eth0"] {
-            assert!(Ifaces::parse(invalid).is_err(), "{invalid:?} should fail");
+            let serialized = serde_json::to_value(&base).unwrap().to_string();
+            for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {
+                assert!(serialized.contains(expected), "missing {expected} in {serialized}");
+            }
+            let omitted = |json: &str, keys: &[&str]| {
+                for &key in keys {
+                    assert!(!json.contains(key), "unexpected {key} in {json}");
+                }
+                assert!(!json.contains("null"), "{json}");
+            };
+            omitted(&serialized, &["temp", "disk_read", "disks", "containers", "gpus", "smart", "pve", "ssh_failed", "ssh_alert_ip", "ups", "zfs"]);
+
+            base.containers_running = Some(1);
+            base.containers_total = Some(2);
+            base.containers = super::shared(vec![ContainerInfo {
+                name: "nginx".into(),
+                image: "nginx:alpine".into(),
+                state: "running".into(),
+                status: "Up 2 hours".into(),
+                cpu: 1.256,
+                mem: 1_048_576,
+            }]);
+            base.gpus = super::shared(vec![GpuInfo {
+                name: "AMD Instinct".into(),
+                util: 78.544,
+                mem_used: 1024,
+                mem_total: 4096,
+                temp: Some(64.129),
+                power_w: None,
+            }]);
+            base.smart = super::shared(vec![SmartInfo {
+                device: "nvme0n1".into(),
+                model: "Samsung 990 PRO".into(),
+                health: "ok".into(),
+                temp: Some(41.0),
+                wear_pct: Some(3),
+                power_hours: None,
+            }]);
+            let copy = base.clone();
+            assert!(Arc::ptr_eq(copy.gpus.as_ref().unwrap(), base.gpus.as_ref().unwrap()));
+            let rich = serde_json::to_value(&base).unwrap().to_string();
+            for expected in [r#""containers_running":1"#, r#""cpu":1.26"#, r#""util":78.54"#, r#""temp":64.13"#] {
+                assert!(rich.contains(expected), "{rich}");
+            }
+            omitted(&rich, &["power_w", "power_hours"]);
         }
-        #[cfg(windows)]
-        {
-            let win = Ifaces::parse(" Ethernet 2 , -Wi-Fi 2 , Local Area Connection ").unwrap();
-            assert_eq!(win.spec, "Ethernet 2,-Wi-Fi 2,Local Area Connection");
-            assert_eq!(win.only, vec!["Ethernet 2", "Local Area Connection"]);
-            assert_eq!(win.skip, vec!["Wi-Fi 2"]);
-            for invalid in ["Ethernet\t2", "Wi-Fi\n2", "-", "Ethernet 2,-", "--Ethernet 2"] {
+
+        iface_spec_parsing_and_validation {
+            let parsed = Ifaces::parse(" wan , -eth0 , lan ,").unwrap();
+            assert_eq!(Collector::new(parsed).collect().iface, "wan,-eth0,lan");
+
+            #[cfg(not(windows))]
+            for invalid in ["eth0 eth1", "eth0\t1", "-", "eth0,-", "--eth0"] {
                 assert!(Ifaces::parse(invalid).is_err(), "{invalid:?} should fail");
             }
+            #[cfg(windows)]
+            {
+                let win = Ifaces::parse(" Ethernet 2 , -Wi-Fi 2 , Local Area Connection ").unwrap();
+                assert_eq!(win.spec, "Ethernet 2,-Wi-Fi 2,Local Area Connection");
+                assert_eq!(win.only, vec!["Ethernet 2", "Local Area Connection"]);
+                assert_eq!(win.skip, vec!["Wi-Fi 2"]);
+                for invalid in ["Ethernet\t2", "Wi-Fi\n2", "-", "Ethernet 2,-", "--Ethernet 2"] {
+                    assert!(Ifaces::parse(invalid).is_err(), "{invalid:?} should fail");
+                }
+            }
+            assert!(valid_iface_name("Ethernet 2", true));
+            assert!(valid_iface_name("Local Area Connection", true));
+            assert!(!valid_iface_name("Ethernet\t2", true));
+            assert!(!valid_iface_name("Ethernet\n2", true));
+            assert!(!valid_iface_name("-eth0", true));
+            assert!(!valid_iface_name("eth0 eth1", false));
         }
-        assert!(valid_iface_name("Ethernet 2", true));
-        assert!(valid_iface_name("Local Area Connection", true));
-        assert!(!valid_iface_name("Ethernet\t2", true));
-        assert!(!valid_iface_name("Ethernet\n2", true));
-        assert!(!valid_iface_name("-eth0", true));
-        assert!(!valid_iface_name("eth0 eth1", false));
-    }
 
-    #[test]
-    fn epoch_tracks_sorted_interface_membership() {
-        let tag = |set: &[&str]| epoch("boot", set.iter().copied());
-        assert!(tag(&["eth0"]).starts_with("boot/"));
-        assert_eq!(tag(&["eth1", "eth0"]), tag(&["eth0", "eth1"]));
-        assert_ne!(tag(&["eth0"]), tag(&["eth0", "lxdbr0"]));
-        assert_ne!(tag(&["eth0"]), tag(&["eth1"]));
-        assert_ne!(tag(&["eth0"]), tag(&[]));
-    }
-
-    #[test]
-    fn wireguard_and_warp_address_policy() {
-        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert!(lends_address("wg0", parse("2401:b60:1c::5")));
-        assert!(!lends_address("wg0", parse("203.0.113.9")));
-        assert!(!lends_address("wg0", parse("10.0.0.2")));
-        assert!(!lends_address("wg0", parse("fd00::2")));
-        assert!(!lends_address("docker0", parse("2001:db8::1")));
-        assert!(!lends_address("tailscale0", parse("2401:b60:1c::5")));
-        for iface in ["wgcf", "warp", "CloudflareWARP"] {
-            assert!(!lends_address(iface, parse("2606:4700:110:8a36::1")));
+        epoch_tracks_sorted_interface_membership {
+            let tag = |set: &[&str]| epoch("boot", set.iter().copied());
+            assert!(tag(&["eth0"]).starts_with("boot/"));
+            assert_eq!(tag(&["eth1", "eth0"]), tag(&["eth0", "eth1"]));
+            assert_ne!(tag(&["eth0"]), tag(&["eth0", "lxdbr0"]));
+            assert_ne!(tag(&["eth0"]), tag(&["eth1"]));
+            assert_ne!(tag(&["eth0"]), tag(&[]));
         }
-        assert!(lends_address("warp", parse("2401:b60:1c::6")));
 
-        let mut pool = Addresses::default();
-        for (iface, raw) in [("eth0", "10.0.0.2"), ("wg0", "10.9.0.2"), ("wg0", "2401:b60:1c::5")] {
-            let ip = parse(raw);
-            if lends_address(iface, ip) {
-                pool.consider(ip, &[]);
+        wireguard_and_warp_address_policy {
+            let parse = |s: &str| s.parse::<IpAddr>().unwrap();
+            assert!(lends_address("wg0", parse("2401:b60:1c::5")));
+            assert!(!lends_address("wg0", parse("203.0.113.9")));
+            assert!(!lends_address("wg0", parse("10.0.0.2")));
+            assert!(!lends_address("wg0", parse("fd00::2")));
+            assert!(!lends_address("docker0", parse("2001:db8::1")));
+            assert!(!lends_address("tailscale0", parse("2401:b60:1c::5")));
+            for iface in ["wgcf", "warp", "CloudflareWARP"] {
+                assert!(!lends_address(iface, parse("2606:4700:110:8a36::1")));
+            }
+            assert!(lends_address("warp", parse("2401:b60:1c::6")));
+
+            let mut pool = Addresses::default();
+            for (iface, raw) in [("eth0", "10.0.0.2"), ("wg0", "10.9.0.2"), ("wg0", "2401:b60:1c::5")] {
+                let ip = parse(raw);
+                if lends_address(iface, ip) {
+                    pool.consider(ip, &[]);
+                }
+            }
+            assert_eq!(pool.finish(), ("10.0.0.2".to_string(), "2401:b60:1c::5".to_string()));
+        }
+
+        public_ip_classification_boundaries {
+            for (raw, expected) in [
+                ("10.0.0.1", false),
+                ("172.16.0.1", false),
+                ("192.168.1.1", false),
+                ("100.64.0.1", false),
+                ("100.127.255.1", false),
+                ("127.0.0.1", false),
+                ("169.254.1.1", false),
+                ("0.0.0.1", false),
+                ("192.0.0.4", false),
+                ("192.0.2.1", false),
+                ("192.88.99.1", false),
+                ("198.18.0.1", false),
+                ("198.19.255.1", false),
+                ("198.51.100.1", false),
+                ("203.0.113.1", false),
+                ("224.0.0.1", false),
+                ("fd42::1", false),
+                ("fc00::1", false),
+                ("fe80::1", false),
+                ("::1", false),
+                ("2001:0::1", false),
+                ("2001:2::1", false),
+                ("2001:10::1", false),
+                ("2001:20::1", false),
+                ("2001:30::1", false),
+                ("2001:db8::1", false),
+                ("2002::1", false),
+                ("2d00::1", false),
+                ("3000::1", false),
+                ("3fff::1", false),
+                ("3fff:1000::1", false),
+                ("::ffff:127.0.0.1", false),
+                ("1.1.1.1", true),
+                ("100.128.0.1", true),
+                ("198.20.0.1", true),
+                ("192.0.1.1", true),
+                ("192.0.192.1", true),
+                ("223.5.5.5", true),
+                ("192.0.0.9", true),
+                ("192.0.0.10", true),
+                ("192.175.48.1", true),
+                ("2401:b60:1c::5", true),
+                ("2001:1::1", true),
+                ("2001:3::1", true),
+            ] {
+                let addr = raw.parse::<IpAddr>()?;
+                assert_eq!(is_public(addr), expected, "{addr}");
+                if let IpAddr::V4(v4) = addr {
+                    let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+                    assert_eq!(is_public(mapped), expected, "{mapped}");
+                }
             }
         }
-        assert_eq!(pool.finish(), ("10.0.0.2".to_string(), "2401:b60:1c::5".to_string()));
-    }
 
-    #[test]
-    fn public_ip_classification_boundaries() -> Result<(), std::net::AddrParseError> {
-        for (raw, expected) in [
-            ("10.0.0.1", false),
-            ("172.16.0.1", false),
-            ("192.168.1.1", false),
-            ("100.64.0.1", false),
-            ("100.127.255.1", false),
-            ("127.0.0.1", false),
-            ("169.254.1.1", false),
-            ("0.0.0.1", false),
-            ("192.0.0.4", false),
-            ("192.0.2.1", false),
-            ("192.88.99.1", false),
-            ("198.18.0.1", false),
-            ("198.19.255.1", false),
-            ("198.51.100.1", false),
-            ("203.0.113.1", false),
-            ("224.0.0.1", false),
-            ("fd42::1", false),
-            ("fc00::1", false),
-            ("fe80::1", false),
-            ("::1", false),
-            ("2001:0::1", false),
-            ("2001:2::1", false),
-            ("2001:10::1", false),
-            ("2001:20::1", false),
-            ("2001:30::1", false),
-            ("2001:db8::1", false),
-            ("2002::1", false),
-            ("2d00::1", false),
-            ("3000::1", false),
-            ("3fff::1", false),
-            ("3fff:1000::1", false),
-            ("::ffff:127.0.0.1", false),
-            ("1.1.1.1", true),
-            ("100.128.0.1", true),
-            ("198.20.0.1", true),
-            ("192.0.1.1", true),
-            ("192.0.192.1", true),
-            ("223.5.5.5", true),
-            ("192.0.0.9", true),
-            ("192.0.0.10", true),
-            ("192.175.48.1", true),
-            ("2401:b60:1c::5", true),
-            ("2001:1::1", true),
-            ("2001:3::1", true),
-        ] {
-            let addr = raw.parse::<IpAddr>()?;
-            assert_eq!(is_public(addr), expected, "{addr}");
-            if let IpAddr::V4(v4) = addr {
-                let mapped = IpAddr::V6(v4.to_ipv6_mapped());
-                assert_eq!(is_public(mapped), expected, "{mapped}");
+        a_gap_holds_network_counters_but_an_empty_set_starts_a_new_epoch {
+            let mut tracker = NetRateTracker::default();
+            let at = Instant::now();
+            let missing = tracker.report::<&str>("boot", None, at);
+            let first = tracker.report("boot", Some(&[("eth0", 1000, 200)]), at);
+            assert_eq!(tracker.report::<&str>("boot", None, at + Duration::from_secs(1)), first);
+            let next = tracker.report("boot", Some(&[("eth0", 3000, 600)]), at + Duration::from_secs(2));
+            assert_eq!(next, (first.0.clone(), 3000, 600, 1000, 200));
+            let removed = tracker.report::<&str>("boot", Some(&[]), at + Duration::from_secs(3));
+            assert_ne!(removed.0, first.0);
+            assert_eq!(removed, missing);
+            assert_eq!(tracker.tracked_len(), 0);
+        }
+
+        owned_and_borrowed_interface_reports_match_through_churn {
+            let wrapped = extend_byte_count(u64::from(u32::MAX) - 1, 3);
+            assert_eq!(extend_byte_count(wrapped, 7), (1 << 32) + 7);
+            assert_eq!(extend_byte_count(u64::MAX, 4), u64::MAX);
+            let mut owned = NetRateTracker::default();
+            let mut borrowed = NetRateTracker::default();
+            let origin = Instant::now();
+            let rows = [
+                [("a", 2, 4), ("b", 1, 3)],
+                [("b", 5, 6), ("a", 7, 8)],
+                [("b", 10, 11), ("a", 13, 17)],
+                [("b", 12, 14), ("c", 1, 1)],
+                [("c", 3, 5), ("c", 7, 11)],
+                [("d", u64::MAX, 8), ("e", 13, u64::MAX)],
+            ];
+            for (i, batch) in rows.iter().enumerate() {
+                let boot = if i < 2 { "initial" } else { "restart" };
+                let now = origin + Duration::from_secs(i as u64);
+                let strings = batch.map(|(name, rx, tx)| (String::from(name), rx, tx));
+                let report = owned.report(boot, Some(&strings), now);
+                assert_eq!(report, borrowed.report(boot, Some(batch), now));
+                assert_eq!(report.0, epoch(boot, batch.iter().map(|row| row.0)));
+                if i == 4 {
+                    assert_eq!((report.3, report.4), (8, 14));
+                    assert_eq!(owned.tracked_len(), 1);
+                    let held = owned.report::<String>(boot, None, now);
+                    assert_eq!(held, (epoch(boot, ["c"].into_iter()), 7, 11, 0, 0));
+                }
+                if i == 5 {
+                    assert_eq!((report.1, report.2), (u64::MAX, u64::MAX));
+                }
             }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn a_gap_holds_network_counters_but_an_empty_set_starts_a_new_epoch() {
-        let mut tracker = NetRateTracker::default();
-        let at = Instant::now();
-        let missing = tracker.report::<&str>("boot", None, at);
-        let first = tracker.report("boot", Some(&[("eth0", 1000, 200)]), at);
-        assert_eq!(tracker.report::<&str>("boot", None, at + Duration::from_secs(1)), first);
-        let next = tracker.report("boot", Some(&[("eth0", 3000, 600)]), at + Duration::from_secs(2));
-        assert_eq!(next, (first.0.clone(), 3000, 600, 1000, 200));
-        let removed = tracker.report::<&str>("boot", Some(&[]), at + Duration::from_secs(3));
-        assert_ne!(removed.0, first.0);
-        assert_eq!(removed, missing);
-        assert_eq!(tracker.tracked_len(), 0);
-    }
+        net_rate_tracker_computes_per_iface_deltas_and_prunes_removed {
+            let mut tracker = NetRateTracker::default();
+            let origin = Instant::now();
+            let mut rates = |sec, rows: &[(&str, u64, u64)]| {
+                let at = origin + Duration::from_secs(sec);
+                let (_, _, _, rx, tx) = tracker.report("boot", Some(rows), at);
+                (rx, tx)
+            };
 
-    #[test]
-    fn owned_and_borrowed_interface_reports_match_through_churn() {
-        let wrapped = extend_byte_count(u64::from(u32::MAX) - 1, 3);
-        assert_eq!(extend_byte_count(wrapped, 7), (1 << 32) + 7);
-        assert_eq!(extend_byte_count(u64::MAX, 4), u64::MAX);
-        let mut owned = NetRateTracker::default();
-        let mut borrowed = NetRateTracker::default();
-        let origin = Instant::now();
-        let rows = [
-            [("a", 2, 4), ("b", 1, 3)],
-            [("b", 5, 6), ("a", 7, 8)],
-            [("b", 10, 11), ("a", 13, 17)],
-            [("b", 12, 14), ("c", 1, 1)],
-            [("c", 3, 5), ("c", 7, 11)],
-            [("d", u64::MAX, 8), ("e", 13, u64::MAX)],
-        ];
-        for (i, batch) in rows.iter().enumerate() {
-            let boot = if i < 2 { "initial" } else { "restart" };
-            let now = origin + Duration::from_secs(i as u64);
-            let strings = batch.map(|(name, rx, tx)| (String::from(name), rx, tx));
-            let report = owned.report(boot, Some(&strings), now);
-            assert_eq!(report, borrowed.report(boot, Some(batch), now));
-            assert_eq!(report.0, epoch(boot, batch.iter().map(|row| row.0)));
-            if i == 4 {
-                assert_eq!((report.3, report.4), (8, 14));
-                assert_eq!(owned.tracked_len(), 1);
-                let held = owned.report::<String>(boot, None, now);
-                assert_eq!(held, (epoch(boot, ["c"].into_iter()), 7, 11, 0, 0));
-            }
-            if i == 5 {
-                assert_eq!((report.1, report.2), (u64::MAX, u64::MAX));
-            }
+            assert_eq!(rates(0, &[("eth0", 1000, 2000)]), (0, 0));
+            assert_eq!(rates(2, &[("eth0", 1200, 2400)]), (100, 200));
+            assert_eq!(rates(4, &[("eth0", 50, 60)]), (0, 0));
+            assert_eq!(
+                rates(6, &[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)]),
+                (100, 200)
+            );
+            assert_eq!(
+                rates(8, &[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)]),
+                (200, 400)
+            );
+            assert_eq!(rates(10, &[("eth0", 650, 1260)]), (100, 200));
+            assert_eq!(tracker.tracked_len(), 1);
         }
-    }
 
-    #[test]
-    fn net_rate_tracker_computes_per_iface_deltas_and_prunes_removed() {
-        let mut tracker = NetRateTracker::default();
-        let origin = Instant::now();
-        let mut rates = |sec, rows: &[(&str, u64, u64)]| {
-            let at = origin + Duration::from_secs(sec);
-            let (_, _, _, rx, tx) = tracker.report("boot", Some(rows), at);
-            (rx, tx)
-        };
-
-        assert_eq!(rates(0, &[("eth0", 1000, 2000)]), (0, 0));
-        assert_eq!(rates(2, &[("eth0", 1200, 2400)]), (100, 200));
-        assert_eq!(rates(4, &[("eth0", 50, 60)]), (0, 0));
-        assert_eq!(
-            rates(6, &[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)]),
-            (100, 200)
-        );
-        assert_eq!(
-            rates(8, &[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)]),
-            (200, 400)
-        );
-        assert_eq!(rates(10, &[("eth0", 650, 1260)]), (100, 200));
-        assert_eq!(tracker.tracked_len(), 1);
-    }
-
-    #[test]
-    fn sector_rates_saturate_before_division_and_prune_idle_devices() {
-        let mut disks = CounterWindow::default();
-        let start = Instant::now();
-        assert_eq!(disks.record("sda", [7, 13]), None);
-        assert_eq!(disks.rates(start, [0, 0], 512), [0, 0]);
-        assert_eq!(disks.record("sda", [9, u64::MAX]), Some([7, 13]));
-        let bytes = disks.rates(start + Duration::from_secs(2), [2, u64::MAX - 13], 512);
-        assert_eq!(bytes, [512, 1 << 63]);
-        disks.rates(start + Duration::from_secs(4), [0, 0], 512);
-        assert!(disks.devices.is_empty());
-    }
-
-    #[test]
-    fn mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes() {
-        let mut inventory = DiskInventory::default();
-        let size = DiskInventory::MIN_DISK_MOUNT_BYTES + 1;
-        for id in (0..32).rev() {
-            inventory.record(format!("/{id:02}"), (size, 3), || "test".into());
-            assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
+        sector_rates_saturate_before_division_and_prune_idle_devices {
+            let mut disks = CounterWindow::default();
+            let start = Instant::now();
+            assert_eq!(disks.record("sda", [7, 13]), None);
+            assert_eq!(disks.rates(start, [0, 0], 512), [0, 0]);
+            assert_eq!(disks.record("sda", [9, u64::MAX]), Some([7, 13]));
+            let bytes = disks.rates(start + Duration::from_secs(2), [2, u64::MAX - 13], 512);
+            assert_eq!(bytes, [512, 1 << 63]);
+            disks.rates(start + Duration::from_secs(4), [0, 0], 512);
+            assert!(disks.devices.is_empty());
         }
-        inventory.record("/", (size - 1, 1), || unreachable!());
-        let DiskInventory { total, used, visible: volumes, .. } = inventory;
-        let mut brief = DiskInventory { totals_only: true, ..DiskInventory::default() };
-        brief.record("/home", (size, 2), || unreachable!());
-        assert!(brief.visible.is_empty() && brief.total == size && brief.used == 2);
-        assert_eq!((total, used), (33 * size - 1, 97));
-        let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
-        assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());
-    }
 
-    #[test]
-    fn host_collector_smoke_check() {
-        let mut collector = Collector::new(Ifaces::default());
-        #[cfg(windows)]
-        {
-            let limit = Instant::now() + Duration::from_secs(5);
-            while !collector.disk_metrics_ready() && Instant::now() < limit {
-                std::thread::sleep(Duration::from_millis(20));
+        mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes {
+            let mut inventory = DiskInventory::default();
+            let size = DiskInventory::MIN_DISK_MOUNT_BYTES + 1;
+            for id in (0..32).rev() {
+                inventory.record(format!("/{id:02}"), (size, 3), || "test".into());
+                assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
             }
-            assert!(collector.disk_metrics_ready());
+            inventory.record("/", (size - 1, 1), || unreachable!());
+            let DiskInventory { total, used, visible: volumes, .. } = inventory;
+            let mut brief = DiskInventory { totals_only: true, ..DiskInventory::default() };
+            brief.record("/home", (size, 2), || unreachable!());
+            assert!(brief.visible.is_empty() && brief.total == size && brief.used == 2);
+            assert_eq!((total, used), (33 * size - 1, 97));
+            let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
+            assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());
         }
-        let info = collector.facts();
-        assert!(!info.hostname.is_empty() && info.cpu_cores >= 1 && collector.capacities().mem_total > 0);
-        assert_eq!(collector.facts(), info);
-        assert!(info.ipv4.is_empty() || info.ipv4.parse::<Ipv4Addr>().is_ok());
-        assert!(info.ipv6.is_empty() || info.ipv6.parse::<Ipv6Addr>().is_ok());
-        assert!(!info.ipv4.is_empty() || !info.ipv6.is_empty());
-        assert!(!info.ipv4.starts_with("172.17."));
 
-        let sample = collector.collect();
-        assert!(!sample.boot_id.is_empty());
-        assert!(!collector.counted_ifaces().is_empty());
-        assert!(sample.mem_used > 0 && sample.mem_used < sample.mem_total);
-        assert!(sample.disk_used <= sample.disk_total && sample.disk_total > 0);
-        assert!((0.0..=100.0).contains(&sample.cpu));
-        assert!(sample.uptime > 0 && sample.procs > 1);
-
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    let start = Instant::now();
-                    while start.elapsed() < Duration::from_millis(350) {
-                        std::hint::black_box(0u64);
-                    }
-                });
+        host_collector_smoke_check {
+            let mut collector = Collector::new(Ifaces::default());
+            #[cfg(windows)]
+            {
+                let limit = Instant::now() + Duration::from_secs(5);
+                while !collector.disk_metrics_ready() && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(collector.disk_metrics_ready());
             }
-        });
-        assert!(collector.collect().cpu > 50.0);
+            let info = collector.facts();
+            assert!(!info.hostname.is_empty() && info.cpu_cores >= 1 && collector.capacities().mem_total > 0);
+            assert_eq!(collector.facts(), info);
+            assert!(info.ipv4.is_empty() || info.ipv4.parse::<Ipv4Addr>().is_ok());
+            assert!(info.ipv6.is_empty() || info.ipv6.parse::<Ipv6Addr>().is_ok());
+            assert!(!info.ipv4.is_empty() || !info.ipv6.is_empty());
+            assert!(!info.ipv4.starts_with("172.17."));
+
+            let sample = collector.collect();
+            assert!(!sample.boot_id.is_empty());
+            assert!(!collector.counted_ifaces().is_empty());
+            assert!(sample.mem_used > 0 && sample.mem_used < sample.mem_total);
+            assert!(sample.disk_used <= sample.disk_total && sample.disk_total > 0);
+            assert!((0.0..=100.0).contains(&sample.cpu));
+            assert!(sample.uptime > 0 && sample.procs > 1);
+
+            let workers = std::thread::available_parallelism().map_or(1, usize::from);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(350) {
+                            std::hint::black_box(0u64);
+                        }
+                    });
+                }
+            });
+            assert!(collector.collect().cpu > 50.0);
+        }
     }
 }
