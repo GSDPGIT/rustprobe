@@ -506,7 +506,7 @@ fn due_slot(db: &crate::db::Db, now: chrono::DateTime<Utc>) -> Option<String> {
     let zone = db.hub_zone();
     let mut day = zone.date(now);
     if weekly {
-        day -= chrono::Days::new(u64::from(day.weekday().num_days_from_monday()));
+        day = day.checked_sub_days(chrono::Days::new(u64::from(day.weekday().num_days_from_monday())))?;
     }
     let scheduled = zone.instant(day.and_hms_opt(hour, 0, 0)?);
     let key = format!("{day}-{hour}");

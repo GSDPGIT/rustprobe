@@ -568,7 +568,7 @@ impl Db {
         let mut changes = Vec::new();
         // Roll back this packet (including any pending transitions) on a
         // partial write, without discarding other agents' buffered reports.
-        let packet = batch.conn.savepoint()?;
+        let packet = batch.writer.savepoint()?;
         {
             // The JSON array carries only IDs. Preserve source order (including
             // repeats) for alert transitions; timestamps and values stay typed.
