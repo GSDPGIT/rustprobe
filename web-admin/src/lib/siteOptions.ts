@@ -155,5 +155,22 @@ export function useSettings(quiet = false, enabled = true) {
     return true
   }
 
-  return { s: data, reload, set, save }
+  // Bind the read and write sides together. A stored secret is only a
+  // placeholder; it must never enter the editable value.
+  const get = (key: string, fallback = "") => String(data?.[key] ?? fallback)
+  const text = (key: string, fallback?: string) => ({
+    value: get(key, fallback),
+    onValue: (value: string) => set(key, value),
+  })
+  const secret = (key: string, placeholder = "", storedKey = `${key}_set`) => {
+    const stored = data?.[storedKey]
+    return {
+      ...text(key),
+      type: "password",
+      autoComplete: "off",
+      hint: stored ? "已设置，留空不变" : "未设置",
+      placeholder: stored ? "••••••••" : placeholder,
+    }
+  }
+  return { s: data, reload, set, save, get, text, secret }
 }

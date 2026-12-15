@@ -15,12 +15,11 @@ const RedirectUriLine = ({ lead, url, toastText }: { lead: string; url: string; 
 )
 
 export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEnabled: boolean; reloadMe: () => void }) {
-  const { s, set, save } = useSettings()
+  const { s, get, text, secret, save } = useSettings()
   const sessions = useSessions()
   const [pwd, setPwd] = useState("")
   if (!s || !sessions.rows) return null
 
-  const get = (k: string) => String(s[k] ?? "")
   const oidcActive = get("oidc_issuer").trim() !== "" && get("oidc_client_id").trim() !== "" && (get("oidc_client_secret") !== "" || Boolean(s.oidc_client_secret_set)) && get("oidc_admin_subjects").split(",").some((x) => x.trim() !== "")
 
   const commitOidc = () => {
@@ -51,38 +50,29 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           <TextField
             label="登录按钮显示名称"
             hint="显示在登录页按钮上，如 Pocket ID、企业 SSO"
-            value={get("oidc_name")}
-            onValue={(value) => set("oidc_name", value)}
+            {...text("oidc_name")}
             placeholder="SSO"
           />
           <TextField
             label="Client ID"
-            value={get("oidc_client_id")}
-            onValue={(value) => set("oidc_client_id", value)}
+            {...text("oidc_client_id")}
             placeholder="rustprobe-admin"
           />
           <TextField
             label="OIDC 发行者 (Issuer)"
             hint="填入发现文档里的 issuer，Hub 会发现 HTTPS 端点并校验 RS256 ID Token"
-            value={get("oidc_issuer")}
-            onValue={(value) => set("oidc_issuer", value)}
+            {...text("oidc_issuer")}
             placeholder="https://idp.example.com/realms/example"
           />
           <TextField
             label="Client Secret"
-            hint={s.oidc_client_secret_set ? "已设置，留空不变" : "未设置"}
-            type="password"
-            autoComplete="off"
-            placeholder={s.oidc_client_secret_set ? "••••••••" : ""}
-            value={get("oidc_client_secret")}
-            onValue={(value) => set("oidc_client_secret", value)}
+            {...secret("oidc_client_secret")}
           />
         </Columns>
         <TextField
           label="允许登录的管理员 sub（必填）"
           hint="填写该发行者签发的稳定 sub，区分大小写，以逗号分隔。留空会关闭登录。名单中的身份拥有管理员权限。"
-          value={get("oidc_admin_subjects")}
-          onValue={(value) => set("oidc_admin_subjects", value)}
+          {...text("oidc_admin_subjects")}
           placeholder="8f1c1f54-3d6d-48ac-ba1e-e6d2282285b5"
         />
         <Flow wrap align="stretch">
@@ -97,15 +87,10 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
           <RedirectUriLine lead="OAuth App 回调地址" url={`${site}/api/auth/github/callback`} toastText="已复制 GitHub 回调地址" />
         </div>
         <Columns>
-          <TextField label="Client ID" value={get("github_client_id")} onValue={(value) => set("github_client_id", value)} />
+          <TextField label="Client ID" {...text("github_client_id")} />
           <TextField
             label="Client Secret"
-            hint={s.github_secret_set ? "已设置，留空不变" : "未设置"}
-            type="password"
-            autoComplete="off"
-            placeholder={s.github_secret_set ? "••••••••" : ""}
-            value={get("github_client_secret")}
-            onValue={(value) => set("github_client_secret", value)}
+            {...secret("github_client_secret", "", "github_secret_set")}
           />
         </Columns>
         {get("github_client_id") !== "" && get("github_allowed_users").trim() === "" && (
@@ -114,8 +99,7 @@ export function Security({ site, totpEnabled, reloadMe }: { site: string; totpEn
         <TextField
           label="允许登录的 GitHub 账号 ID"
           hint="填入 id:数字账号 ID，多个用逗号分隔。已绑定的旧用户名仍可使用。留空关闭登录。"
-          value={get("github_allowed_users")}
-          onValue={(value) => set("github_allowed_users", value)}
+          {...text("github_allowed_users")}
           placeholder="id:12345678"
         />
         <div><Button size="sm" onClick={commitGithub}>保存 GitHub 设置</Button></div>

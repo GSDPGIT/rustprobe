@@ -3,7 +3,7 @@ import { useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
-import { Flow, Button, Choice, DialogFooter, DialogHeader, DialogTitle, Input, Modal, SelectItem, Switch } from "@/components/ui"
+import { Flow, Button, Choice, DialogFooter, Input, Modal, SelectItem, Switch } from "@/components/ui"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -118,8 +118,8 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       onClose={onClose}
       preventAutoFocus
       className={wide ? "flex h-[min(46rem,calc(100dvh-2rem))] flex-col overflow-hidden sm:max-w-4xl" : "sm:max-w-lg"}
+      title={<>{theme.name} 设置</>}
     >
-      <DialogHeader><DialogTitle>{theme.name} 设置</DialogTitle></DialogHeader>
       <form className="flex min-h-0 flex-1 flex-col gap-4" onSubmit={handleSave}>
         <Flow column align="stretch" gap={4} className="min-h-0 flex-1 sm:flex-row">
           {tabbed && (

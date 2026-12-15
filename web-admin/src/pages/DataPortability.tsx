@@ -46,9 +46,8 @@ const TABLE_ROWS = [["metric", "历史明细"], ["metric_hour", "历史小时汇
 const SCHED_BADGE: Record<Sched, string> = { off: "手动 / 未启用", daily: "每日自动", weekly: "每周自动" }
 
 function OffsiteBackupSection() {
-  const { s, set, save, reload } = useSettings(true)
+  const { s, get, text, set, save, reload } = useSettings(true)
   const [busy, setBusy] = useState(false)
-  const get = (k: string, d = "") => String(s?.[k] ?? d)
   const hasSec = (k: string) => Boolean(s?.[`${k}_set`])
   const secHint = (k: string) => (hasSec(k) ? "已设置，留空保持不变" : "未设置，加密存储于 Hub")
   const sched: Sched = get("backup_schedule") === "daily" ? "daily" : get("backup_schedule") === "weekly" ? "weekly" : "off"
@@ -87,8 +86,7 @@ function OffsiteBackupSection() {
           min={0}
           max={23}
           className="tnum"
-          value={get("backup_hour", "3")}
-          onValue={(value) => set("backup_hour", value)}
+          {...text("backup_hour", "3")}
           placeholder="3"
         />
         <Field label="异地存储目标"><Segments label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} /></Field>
@@ -104,8 +102,7 @@ function OffsiteBackupSection() {
             autoComplete={f.secret ? "off" : undefined}
             spellCheck={f.secret ? undefined : false}
             placeholder={f.secret && hasSec(f.key) ? "••••••••" : (f.ph ?? "")}
-            value={get(f.key)}
-            onValue={(value) => set(f.key, value)}
+            {...text(f.key)}
           />
         ))}
       </Columns>
@@ -115,8 +112,7 @@ function OffsiteBackupSection() {
         type="password"
         autoComplete="new-password"
         placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"}
-        value={get("backup_passphrase")}
-        onValue={(value) => set("backup_passphrase", value)}
+        {...text("backup_passphrase")}
       />
       {(lastAt > 0 || lastMsg || lastOk > 0) && (
         <div className="tnum rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">

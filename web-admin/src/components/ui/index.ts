@@ -1,7 +1,7 @@
 export { Badge } from "./StatusTag"
 export { Button } from "./ActionButton"
 export { Card } from "./PanelCard"
-export { Modal, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ModalFrame"
+export { Modal, DialogFooter } from "./ModalFrame"
 export { Input } from "./TextControl"
 export { Label } from "./FieldLabel"
 export { Columns, FlexItem, Flow, Stack, Tiles } from "./layout"

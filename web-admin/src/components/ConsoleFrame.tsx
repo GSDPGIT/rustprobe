@@ -1,17 +1,19 @@
-import { FlexItem, Flow } from "@/components/ui"
-import { memo, useEffect, useRef } from "react"
+import { FlexItem, Flow, Skeleton } from "@/components/ui"
+import { lazy, memo, Suspense, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
 import { behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
-import { Data } from "@/pages/DataPortability"
-import { Guide } from "@/pages/Guide"
 import { FleetPage } from "@/pages/fleet/FleetPage"
-import { Notify } from "@/pages/AlertChannels"
-import { Ping } from "@/pages/ProbeSchedule"
-import { Security } from "@/pages/AccessPolicy"
-import { SettingsTab } from "@/pages/SitePreferences"
-import { StatusPages } from "@/pages/StatusPages"
-import { Themes } from "@/pages/ThemeLibrary"
 import { Update, useVersions, type Versions } from "@/pages/ReleaseCenter"
+
+// The fleet is the landing route. Load editors and infrequent tools only on demand.
+const Data = lazy(() => import("@/pages/DataPortability").then(m => ({ default: m.Data })))
+const Guide = lazy(() => import("@/pages/Guide").then(m => ({ default: m.Guide })))
+const Notify = lazy(() => import("@/pages/AlertChannels").then(m => ({ default: m.Notify })))
+const Ping = lazy(() => import("@/pages/ProbeSchedule").then(m => ({ default: m.Ping })))
+const Security = lazy(() => import("@/pages/AccessPolicy").then(m => ({ default: m.Security })))
+const SettingsTab = lazy(() => import("@/pages/SitePreferences").then(m => ({ default: m.SettingsTab })))
+const StatusPages = lazy(() => import("@/pages/StatusPages").then(m => ({ default: m.StatusPages })))
+const Themes = lazy(() => import("@/pages/ThemeLibrary").then(m => ({ default: m.Themes })))
 
 const MENU = [
   ["/admin/nodes", "节点", Server, false],
@@ -92,7 +94,9 @@ export function Admin(props: { path: string; go: (to: string) => void; role?: Us
           )
         })}
       </nav>
-      <FlexItem grow>{content}</FlexItem>
+      <FlexItem grow>
+        <Suspense fallback={<Skeleton className="h-64" />}>{content}</Suspense>
+      </FlexItem>
     </Flow>
   )
 }

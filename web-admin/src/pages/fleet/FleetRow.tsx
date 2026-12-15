@@ -25,19 +25,32 @@ export interface FleetRowHandlers {
   pinCountry: (id: number, countryPin: string) => void
 }
 
-interface FleetRowProps {
-  node: Node
-  rank: number
+interface FleetView {
   totalCount: number
-  selected: boolean
   thresholds: FleetThresholds
-  rowClass: string
-  dragged?: true
-  observe: ReturnType<typeof slotObserver> | null
   filtering: boolean
   refused: boolean
   role: UserRole
   handlers: FleetRowHandlers
+}
+
+// One immutable table snapshot per policy or drag change. A jump just
+// selects a ready-made row style instead of merging classes per mount.
+export function fleetView(rowClass: string, view: FleetView) {
+  return {
+    ...view,
+    plain: rowProps(rowClass),
+    picked: rowProps(`${rowClass} bg-primary/[0.03] dark:bg-primary/[0.06]`),
+  }
+}
+
+interface FleetRowProps {
+  node: Node
+  rank: number
+  selected: boolean
+  view: ReturnType<typeof fleetView>
+  dragged?: true
+  observe: ReturnType<typeof slotObserver> | null
 }
 
 type FleetRowModel = ReturnType<typeof buildRowModel>
@@ -74,7 +87,8 @@ export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (n
 ]
 
 function buildRowModel(p: FleetRowProps) {
-  const { node: n, thresholds: t } = p
+  const { node: n, view } = p
+  const { thresholds: t, totalCount, filtering, refused, role, handlers } = view
   const m = liveMetrics(n)
   const memCap = m?.mem_total || n.mem_total || 0
   const temp = m?.temp && m.temp > 0 ? Math.round(m.temp) : 0
@@ -97,7 +111,7 @@ function buildRowModel(p: FleetRowProps) {
   const expiryText = n.expires_at ? (n.expires_in !== null && n.expires_in < 0 ? `${n.expires_at}（已过期）` : n.expires_at) : FOREVER
 
   return {
-    id: n.id, rank: p.rank, totalCount: p.totalCount, selected: p.selected, name: n.name, country: n.country,
+    id: n.id, rank: p.rank, totalCount, selected: p.selected, name: n.name, country: n.country,
     countryAuto: n.country_auto ?? "", countryPinned: Boolean(n.country_pin), group: n.group ?? "", addresses: n.addresses ?? [],
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
     mutedFor: muteLeft > 0 ? uptime(muteLeft) : "",
@@ -111,7 +125,7 @@ function buildRowModel(p: FleetRowProps) {
     usedText: bytes(n.month_used, undefined, n.traffic_base), quotaTone: quotaToneClass(n, t.warnAt),
     limitText: n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER,
     priceText: n.price > 0 ? money(n.price, n.currency) : "免费", cycleText: n.price > 0 ? cycleLabel(n.billing_cycle) : "",
-    expiryText, expiryTone, filtering: p.filtering, refused: p.refused, role: p.role, handlers: p.handlers,
+    expiryText, expiryTone, filtering, refused, role, handlers,
   }
 }
 
@@ -263,7 +277,7 @@ export function fleetWindow(nodes: Node[], height: number) {
 const placeholder = { "data-slot": "table-row", className: "border-b" }
 
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
-  const { node, dragged, selected, observe, rowClass } = props
+  const { node, dragged, selected, observe, view } = props
   const [spacer, setSpacer] = useState<number | null>(0)
   const watch = useCallback((row: HTMLTableRowElement) => observe?.(row, (visible, height) => {
     if (visible) setSpacer(null)
@@ -274,9 +288,7 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const mount = !observe || dragged || spacer === null
   // Offscreen slots only need their border and height, not a stacking
   // context, transitions or descendant selectors. Keep the same tr on entry.
-  const appearance = mount
-    ? rowProps(selected ? `${rowClass} bg-primary/[0.03] dark:bg-primary/[0.06]` : rowClass)
-    : placeholder
+  const appearance = !mount ? placeholder : selected ? view.picked : view.plain
   return (
     <tr {...appearance} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}

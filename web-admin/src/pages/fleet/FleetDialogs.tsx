@@ -7,8 +7,6 @@ import {
   Button,
   Choice,
   Columns,
-  DialogHeader,
-  DialogTitle,
   Input,
   Modal,
   SelectItem,
@@ -153,11 +151,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
       onClose={onClose}
       preventAutoFocus
       className="flex flex-col gap-0 overflow-hidden p-0 sm:h-[min(42rem,calc(100dvh-2rem))] sm:max-w-2xl"
+      title={nameText(node.name)}
+      titleClass="pr-6"
+      tabs={<Flow align="stretch" gap={0} className="justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></Flow>}
     >
-      <DialogHeader className="gap-3 border-b px-6 pt-6 pb-4">
-        <DialogTitle className="pr-6">{nameText(node.name)}</DialogTitle>
-        <Flow align="stretch" gap={0} className="justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></Flow>
-      </DialogHeader>
       <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
           {tab === "basic" && (

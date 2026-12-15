@@ -19,7 +19,7 @@ import { BatchOpsUpgradeModal, OpsModal } from "@/pages/OpsModal"
 import { BatchBillingModal, BatchGroupModal, BatchPingBindModal } from "@/pages/fleet/BatchActions"
 import { FleetDetailDrawer } from "@/pages/fleet/FleetDetailDrawer"
 import { CreateNode, GroupDialog, NodeForm } from "@/pages/fleet/FleetDialogs"
-import { ATTENTION_FILTERS, FleetRow, fleetWindow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { ATTENTION_FILTERS, FleetRow, fleetView, fleetWindow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
 
@@ -237,18 +237,15 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   // Modal and request state changes do not invalidate the entire slot list.
   const { rowClass, activeId } = drag
   const totalCount = drag.ids.length
+  const view = useMemo(() => fleetView(rowClass, {
+    totalCount, thresholds, filtering, refused: Boolean(refusal), role, handlers,
+  }), [rowClass, totalCount, thresholds, filtering, refusal, role, handlers])
   const tableRows = useMemo(() => visible.map((node, index) => (
     <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
       observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
-      selected={rawPicked.has(node.id)} totalCount={totalCount}
-      rowClass={rowClass} dragged={activeId === node.id || undefined}
-      thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}
-      role={role} handlers={handlers}
+      selected={rawPicked.has(node.id)} dragged={activeId === node.id || undefined} view={view}
     />
-  )), [
-    visible, rankMap, slots, fullTable, anchors, rawPicked, totalCount, rowClass,
-    activeId, thresholds, filtering, refusal, role, handlers,
-  ])
+  )), [visible, rankMap, slots, fullTable, anchors, rawPicked, activeId, view])
 
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 

@@ -39,12 +39,11 @@ async function buildIconPair(file: File) {
 }
 
 export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => void }) {
-  const { s, set, save } = useSettings()
+  const { s, get: str, text, set, save } = useSettings()
   const [issuedKey, setIssuedKey] = useState("")
   const iconInput = useRef<HTMLInputElement>(null)
   if (!s) return null
 
-  const str = (k: string, def = "") => String(s[k] ?? def)
   const hubOffset = Number(s.timezone_offset ?? 0)
   const matchedZone = hubZoneName(browserZone(), zonesOf(s))
   const siteBase = String(s.site_url || site || location.origin)
@@ -68,16 +67,14 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
         <Columns>
           <TextField
             label="站点名称"
-            value={str("site_name")}
-            onValue={(value) => set("site_name", value)}
+            {...text("site_name")}
             placeholder="RustProbe"
           />
           <TextField
             label="站点主域名 (site_url)"
             hint="例如 https://probe.example.com；用于安装脚本、Passkey / OIDC 安全源绑定与 RSS 链接"
             spellCheck={false}
-            value={str("site_url")}
-            onValue={(value) => set("site_url", value)}
+            {...text("site_url")}
             placeholder="https://probe.example.com"
           />
           <TextField
@@ -87,8 +84,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             help={<><p>默认 <span className="whitespace-nowrap">30 天</span>，能看约一个月的历史。</p><p>最近 <span className="whitespace-nowrap">7 天</span>按分钟保存，更早的按小时保存：超过一周的图表上，两者画出来几乎一样，按小时存只占几十分之一的空间。</p><p>上限 <span className="whitespace-nowrap">365 天</span>。</p></>}
             type="number"
             className="tnum"
-            value={str("retention_days")}
-            onValue={(value) => set("retention_days", value)}
+            {...text("retention_days")}
             placeholder="30"
           />
           <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留">
@@ -118,8 +114,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
             hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
             helpWidth="max-w-58 min-[376px]:max-w-86"
             help={<p>agent 有签名校验，主题包没有，只填信得过的镜像。</p>}
-            value={str("github_proxy")}
-            onValue={(value) => set("github_proxy", value)}
+            {...text("github_proxy")}
             placeholder="https://ghfast.top"
           />
         </Columns>

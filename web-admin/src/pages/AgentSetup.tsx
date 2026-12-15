@@ -6,10 +6,7 @@ import { nameText } from "@/components/ScopePickers"
 import {
   Button,
   Columns,
-  DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Input,
   Modal,
   Stack,
@@ -151,11 +148,12 @@ function DeploymentDialog({ title, description, nestedDialog, cmd, onClose, chil
   cmd: string; onClose: () => void; children: ReactNode
 }) {
   return (
-    <Modal onClose={onClose} nestedDialog={nestedDialog} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
-      <DialogHeader>
-        <DialogTitle>{title}</DialogTitle>
-        {description}
-      </DialogHeader>
+    <Modal
+      onClose={onClose} nestedDialog={nestedDialog} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
+      title={title}
+      description={description}
+      descriptionClass="tnum"
+    >
       <Stack space={5}>{children}</Stack>
       <DialogFooter>
         <Button variant="ghost" onClick={onClose}>关闭</Button>
@@ -233,7 +231,7 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
 
   return (
     <DeploymentDialog title={nameText(node.name)} cmd={cmd} onClose={onClose}
-      description={node.agent_version && <DialogDescription className="tnum">当前 agent v{node.agent_version}</DialogDescription>}
+      description={node.agent_version && `当前 agent v${node.agent_version}`}
       nestedDialog={askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />}
     >
       <DeployOptionList opts={opts} />

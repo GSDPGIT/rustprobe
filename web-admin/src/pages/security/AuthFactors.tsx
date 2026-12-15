@@ -8,10 +8,7 @@ import {
   Badge,
   Button,
   Card,
-  DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Input,
   Modal,
   Stack,
@@ -190,11 +187,13 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
       )}
       {confirmTurnOff && <ConfirmDialog title="关闭两步验证（TOTP 2FA）？" description="关闭后使用应急密码登录不再要求输入 6 位动态验证码，原先生成的恢复码也一并失效。" confirmLabel="确认关闭" busy={busy} onClose={() => setConfirmTurnOff(false)} onConfirm={turnOffTotp} />}
       {backupCodes && (
-        <Modal onClose={() => setBackupCodes(null)} className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2"><KeyRound className="size-4 text-primary" /> 请妥善保存一次性恢复码</DialogTitle>
-            <DialogDescription className="leading-relaxed">当手机丢失或无法获取动态验证码时，每个恢复码可使用一次登录后台。关闭此窗口后将不再明文显示！</DialogDescription>
-          </DialogHeader>
+        <Modal
+          onClose={() => setBackupCodes(null)} className="sm:max-w-md"
+          title={<><KeyRound className="size-4 text-primary" /> 请妥善保存一次性恢复码</>}
+          titleClass="flex items-center gap-2"
+          description="当手机丢失或无法获取动态验证码时，每个恢复码可使用一次登录后台。关闭此窗口后将不再明文显示！"
+          descriptionClass="leading-relaxed"
+        >
           <Tiles className="rounded-xl border bg-muted/40 p-3.5">{backupCodes.map((code) => <code key={code} className="tnum rounded bg-background px-2.5 py-1.5 text-center font-mono text-xs font-medium select-all">{code}</code>)}</Tiles>
           <DialogFooter className="flex-row justify-between border-t pt-4 sm:justify-between">
             <Button type="button" variant="outline" onClick={() => copy(backupCodes.join("\n"), "已复制全部 8 个恢复码")}><Copy className="size-4" /> 一键复制全部</Button>

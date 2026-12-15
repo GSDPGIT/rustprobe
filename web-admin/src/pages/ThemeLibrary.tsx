@@ -9,9 +9,6 @@ import {
   Button,
   Card,
   Columns,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
   Input,
   Modal,
   Stack,
@@ -139,8 +136,11 @@ export function Themes() {
       </Columns>
 
       {zoomed && (
-        <Modal onClose={() => setZoomed(null)} className="sm:max-w-4xl">
-          <DialogHeader><DialogTitle>{zoomed.name} 预览图</DialogTitle><DialogDescription>{zoomed.author} · {zoomed.version}</DialogDescription></DialogHeader>
+        <Modal
+          onClose={() => setZoomed(null)} className="sm:max-w-4xl"
+          title={<>{zoomed.name} 预览图</>}
+          description={<>{zoomed.author} · {zoomed.version}</>}
+        >
           <img src={`/api/themes/${zoomed.short}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
         </Modal>
       )}

@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react"
+import type { ComponentProps, ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
 import { cn } from "@/lib/mergeClasses"
@@ -26,6 +26,11 @@ const CLOSE_BTN_CLS = [
 
 type ModalProps = {
   className: string
+  title: ReactNode
+  titleClass?: string
+  description?: ReactNode
+  descriptionClass?: string
+  tabs?: ReactNode
   children: ComponentProps<typeof RadixDialog.Content>["children"]
   nestedDialog?: ComponentProps<typeof RadixDialog.Root>["children"]
   onClose: () => void
@@ -33,7 +38,10 @@ type ModalProps = {
   preventAutoFocus?: boolean
 }
 
-export function Modal({ className, children, nestedDialog, onClose, locked, preventAutoFocus }: ModalProps) {
+export function Modal({
+  className, children, nestedDialog, onClose, locked, preventAutoFocus,
+  title, titleClass, description, descriptionClass, tabs,
+}: ModalProps) {
   const changeOpen = (open: boolean) => {
     if (!open && !locked) onClose()
   }
@@ -46,6 +54,17 @@ export function Modal({ className, children, nestedDialog, onClose, locked, prev
           className={cn(CONTENT_CLS, className)}
           onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
         >
+          <div data-slot="dialog-header" className={cn("flex flex-col gap-2 text-center sm:text-left", tabs && "gap-3 border-b px-6 pt-6 pb-4")}>
+            <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>
+              {title}
+            </RadixDialog.Title>
+            {description && (
+              <RadixDialog.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", descriptionClass)}>
+                {description}
+              </RadixDialog.Description>
+            )}
+            {tabs}
+          </div>
           {children}
           <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
             <XIcon />
@@ -58,10 +77,6 @@ export function Modal({ className, children, nestedDialog, onClose, locked, prev
   )
 }
 
-export function DialogHeader({ className, ...rest }: ComponentProps<"div">) {
-  return <div data-slot="dialog-header" className={cn("flex flex-col gap-2 text-center sm:text-left", className)} {...rest} />
-}
-
 export function DialogFooter({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
@@ -70,12 +85,4 @@ export function DialogFooter({ className, ...props }: ComponentProps<"div">) {
       {...props}
     />
   )
-}
-
-export function DialogTitle({ className, ...rest }: ComponentProps<typeof RadixDialog.Title>) {
-  return <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", className)} {...rest} />
-}
-
-export function DialogDescription({ className, ...rest }: ComponentProps<typeof RadixDialog.Description>) {
-  return <RadixDialog.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", className)} {...rest} />
 }

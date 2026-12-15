@@ -9,10 +9,7 @@ import {
   Badge,
   Button,
   Choice,
-  DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Input,
   Modal,
   SelectItem,
@@ -91,11 +88,10 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
       onClose={onClose}
       preventAutoFocus
       className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-3xl"
+      title={<><Terminal className="size-4 text-primary" /><span>零信任安全轻运维 · {nameText(node.name)}</span></>}
+      titleClass="flex items-center gap-2"
+      description="在管理员电脑本地签名，再提交签名请求。Agent 会校验节点、部署和运维动作。"
     >
-      <DialogHeader>
-        <DialogTitle className="flex items-center gap-2"><Terminal className="size-4 text-primary" /><span>零信任安全轻运维 · {nameText(node.name)}</span></DialogTitle>
-        <DialogDescription>在管理员电脑本地签名，再提交签名请求。Agent 会校验节点、部署和运维动作。</DialogDescription>
-      </DialogHeader>
       <Stack className="min-h-0 flex-1 overflow-y-auto pr-1 [scrollbar-gutter:stable]">
         {identity && (
           <Stack space={2} className="rounded-xl border p-3 text-xs">
@@ -276,11 +272,9 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
       onClose={onClose}
       locked={executing}
       className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-2xl"
+      title="灰度滚动升级 Agent（Ed25519 零信任双重校验）"
+      description={<>已选中 {nodes.length} 台节点，每次并发 2 台滚动升级。每台 Agent 会独立校验管理员签名与内置 Release 公钥后原子替换重启。</>}
     >
-      <DialogHeader>
-        <DialogTitle>灰度滚动升级 Agent（Ed25519 零信任双重校验）</DialogTitle>
-        <DialogDescription>已选中 {nodes.length} 台节点，每次并发 2 台滚动升级。每台 Agent 会独立校验管理员签名与内置 Release 公钥后原子替换重启。</DialogDescription>
-      </DialogHeader>
       <Stack space={3} className="min-h-0 flex-1 overflow-y-auto pr-1 text-xs">
         <div className="divide-y rounded-lg border">
           {nodes.map((node) => {

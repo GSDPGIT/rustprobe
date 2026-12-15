@@ -104,7 +104,7 @@ function NodeNotifyMatrix() {
 }
 
 export function Notify() {
-  const { s, set, save } = useSettings()
+  const { s, get, text, secret, set, save } = useSettings()
   const { nodes } = useStaticNodes()
   const allGroups = useMemo(() => groupsOf(nodes), [nodes])
   const [view, setView] = useState<"config" | "logs">("config")
@@ -112,9 +112,7 @@ export function Notify() {
   const [digestTesting, testDigest] = useDialogSave()
   if (!s) return null
 
-  const get = (k: string, def = "") => String(s[k] ?? def)
   const secretPatch = (...ks: string[]) => Object.fromEntries(ks.filter((k) => typeof s[k] === "string" && s[k] !== "").map((k) => [k, get(k)]))
-  const secretHint = (k: string) => (s[`${k}_set`] ? "已设置，留空不变" : "未设置")
   const digestSched = (["off", "daily", "weekly"].includes(get("digest_schedule")) ? get("digest_schedule") : "off") as "off" | "daily" | "weekly"
   const pickedGroups = splitCsvList(get("notify_groups"))
 
@@ -145,8 +143,7 @@ export function Notify() {
         min={rule.min}
         max={rule.max}
         className="tnum"
-        value={get(rule.key, value)}
-        onValue={(text) => set(rule.key, text)}
+        {...text(rule.key, value)}
         placeholder={value}
       />
     )
@@ -201,8 +198,7 @@ export function Notify() {
                 min={0}
                 max={23}
                 className="tnum"
-                value={get("digest_hour", "9")}
-                onValue={(value) => set("digest_hour", value)}
+                {...text("digest_hour", "9")}
                 placeholder="9"
               />
               <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
@@ -274,18 +270,12 @@ export function Notify() {
               <Columns>
                 <TextField
                   label="Bot Token"
-                  hint={secretHint("notify_telegram_token")}
-                  type="password"
-                  autoComplete="off"
-                  placeholder={s.notify_telegram_token_set ? "••••••••" : "123456:ABC-DEF…"}
-                  value={get("notify_telegram_token")}
-                  onValue={(value) => set("notify_telegram_token", value)}
+                  {...secret("notify_telegram_token", "123456:ABC-DEF…")}
                 />
                 <TextField
                   label="Chat ID"
                   hint="数字 ID，群组是负数；公开频道可填 @频道名"
-                  value={get("notify_telegram_chat")}
-                  onValue={(value) => set("notify_telegram_chat", value)}
+                  {...text("notify_telegram_chat")}
                   placeholder="-1001234567890"
                 />
               </Columns>
@@ -299,12 +289,7 @@ export function Notify() {
             <LegacyFold title="默认 Webhook（JSON 模板自定义）" active={Boolean(s.notify_webhook_url_set)}>
               <TextField
                 label="URL"
-                hint={secretHint("notify_webhook_url")}
-                type="password"
-                autoComplete="off"
-                placeholder={s.notify_webhook_url_set ? "••••••••" : "https://…"}
-                value={get("notify_webhook_url")}
-                onValue={(value) => set("notify_webhook_url", value)}
+                {...secret("notify_webhook_url", "https://…")}
               />
               <Field label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`}><textarea rows={2} className={TEXTAREA} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} value={get("notify_webhook_headers")} onChange={(e) => set("notify_webhook_headers", e.target.value)} /></Field>
               <Field label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`}><textarea rows={4} className={TEXTAREA} value={get("notify_webhook_body")} onChange={(e) => set("notify_webhook_body", e.target.value)} /></Field>

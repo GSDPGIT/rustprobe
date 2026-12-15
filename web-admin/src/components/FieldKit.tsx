@@ -4,10 +4,7 @@ import {
   Flow,
   Button,
   Card,
-  DialogDescription,
   DialogFooter,
-  DialogHeader,
-  DialogTitle,
   Input,
   Label,
   Modal,
@@ -154,8 +151,12 @@ export const DialogFormShell = ({
   descriptionClass?: string; saving?: boolean
   onClose: () => void; onSubmit: (e: React.FormEvent) => void; submitLabel?: string; submitDisabled?: boolean; submitContent?: ReactNode; children: ReactNode
 }) => (
-  <Modal onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}>
-    <DialogHeader><DialogTitle>{title}</DialogTitle>{description && <DialogDescription className={descriptionClass}>{description}</DialogDescription>}</DialogHeader>
+  <Modal
+    onClose={onClose} locked={locked} preventAutoFocus={preventAutoFocus} className={maxWidth}
+    title={title}
+    description={description}
+    descriptionClass={descriptionClass}
+  >
     <form noValidate={noValidate} className="space-y-4" onSubmit={onSubmit}>
       {children}
       <FormActions onClose={onClose} locked={locked}>
@@ -167,8 +168,12 @@ export const DialogFormShell = ({
 
 export function ConfirmDialog({ title, description, confirmLabel, busy = false, locked = false, onClose, onConfirm, children }: { title: string; description: string; confirmLabel: string; busy?: boolean; locked?: boolean; onClose: () => void; onConfirm: () => void; children?: ReactNode }) {
   return (
-    <Modal onClose={onClose} locked={locked} className="sm:max-w-md">
-      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription className="leading-relaxed">{description}</DialogDescription></DialogHeader>
+    <Modal
+      onClose={onClose} locked={locked} className="sm:max-w-md"
+      title={title}
+      description={description}
+      descriptionClass="leading-relaxed"
+    >
       {children}
       <FormActions onClose={onClose} locked={locked}>
         <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
