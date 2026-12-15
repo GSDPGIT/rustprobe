@@ -192,12 +192,17 @@ impl Host {
         (frame.boot_id, frame.net_rx_total, frame.net_tx_total, frame.net_rx, frame.net_tx) =
             self.network.report(&self.boot, sample.links.as_deref(), at);
         (frame.tcp, frame.udp) = sample.sockets;
-        let Storage { memory, swap, disks } = sample.storage;
-        (frame.mem_total, frame.mem_used, frame.mem_cached) = memory;
-        (frame.swap_total, frame.swap_used) = swap;
-        frame.disk_total = disks.total;
-        frame.disk_used = disks.used;
-        frame.disks = disks.visible;
+        frame.set_storage(sample.storage);
+    }
+}
+
+impl Metrics {
+    fn set_storage(&mut self, Storage { memory, swap, disks }: Storage) {
+        (self.mem_total, self.mem_used, self.mem_cached) = memory;
+        (self.swap_total, self.swap_used) = swap;
+        self.disk_total = disks.total;
+        self.disk_used = disks.used;
+        self.disks = disks.visible;
     }
 }
 
