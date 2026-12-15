@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { Activity, Cpu, Lock, MemoryStick, Network, RefreshCw, ShieldAlert, Sparkles, Terminal, Thermometer, XIcon } from "lucide-react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 import { toast } from "sonner"
@@ -44,42 +44,11 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
   const nowSec = Math.floor(Date.now() / 1000)
   const muteLeft = (node.mute_until ?? 0) > nowSec ? (node.mute_until ?? 0) - nowSec : 0
 
-  const [spanKey, setSpanKey] = useState<SpanKey>("24h")
   const [probing, probe] = useDialogSave()
-  const [rows, setRows] = useState<MetricPoint[]>([])
-  const [pings, setPings] = useState<PingSeries[]>([])
-  const [mat, setMat] = useState<LatencyMatrixResponse | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState("")
-  const [tick, setTick] = useState(0)
-  const span = SPANS.find((s) => s.key === spanKey) ?? SPANS[2]
-
-  const pickSpan = useCallback((k: SpanKey) => { setSpanKey(k); setLoading(true); setErr("") }, [])
-  const refreshCharts = useCallback(() => { setLoading(true); setErr(""); setTick((n) => n + 1) }, [])
-
-  useEffect(() => {
-    let gone = false
-    Promise.all([
-      api<NodeMetricsResponse>(`/nodes/${p.nodeId}/metrics?hours=${span.hours}&points=${span.points}`),
-      fetchLatencyMatrix(span.hours).catch(() => null),
-    ]).then(([h, l]) => {
-      if (gone) return
-      setRows(Array.isArray(h.metrics) ? h.metrics : []); setPings(normalizePingSeries(h)); setMat(l); setErr("")
-    }).catch((e: Error) => !gone && setErr(e.message)).finally(() => !gone && setLoading(false))
-    return () => { gone = true }
-  }, [p.nodeId, span, tick])
-
-  const tsList = useMemo(() => rows.map((r) => r.ts), [rows])
-  const hasSteal = useMemo(() => rows.some((r) => (r.cpu_steal ?? 0) > 0.05), [rows])
-  const peakTemp = useMemo(() => rows.reduce((hi, r) => (r.temp && r.temp > hi ? r.temp : hi), 0), [rows])
-  const pingPlot = useMemo(() => assemblePingPlot(pings), [pings])
-
   const memCap = m?.mem_total || node.mem_total || 0
   const swapCap = m?.swap_total || node.swap_total || 0
   const memPct = m && memCap > 0 ? Math.min(100, (m.mem_used / memCap) * 100) : 0
   const swapPct = m && swapCap > 0 ? Math.min(100, (m.swap_used / swapCap) * 100) : 0
-  const matRow = mat?.nodes.find((r) => r.node_id === node.id)
-  const matTasks = (mat?.tasks ?? []).filter((t) => matRow?.cells[String(t.id)] !== undefined)
 
   const doReprobe = () => probe(async () => {
     const r = await reprobeNode(node.id)
@@ -177,54 +146,91 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
             <ContainersSection containers={m?.containers} running={m?.containers_running} total={m?.containers_total} />
             <NodeBadgeSection node={node} site={p.site} />
 
-            <section className="space-y-3 border-t pt-5">
-              <Flow wrap split>
-                <h3 className="text-sm font-medium">历史趋势曲线</h3>
-                <Flow>
-                  <Segments label="时间范围" value={spanKey} onPick={pickSpan} options={SPAN_OPTS} />
-                  <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
-                </Flow>
-              </Flow>
-              {err && <p className="text-xs text-destructive">读取历史数据失败：{err}</p>}
-              <Stack space={3}>
-                <TrendChart title="CPU 使用率" subtitle={peakTemp > 0 ? `最高温度 ${peakTemp.toFixed(1)}°C` : undefined} timestamps={tsList} hours={span.hours} fixedMax={100} formatValue={(v) => `${v.toFixed(1)}%`} series={[{ label: "CPU", color: "#3b82f6", fill: true, values: rows.map((r) => r.cpu) }, ...(hasSteal ? [{ label: "Steal", color: "#f59e0b", values: rows.map((r) => r.cpu_steal ?? 0) }] : [])]} />
-                <TrendChart title="内存占用" subtitle={memCap > 0 ? `总量 ${bytes(memCap)}` : undefined} timestamps={tsList} hours={span.hours} fixedMax={memCap > 0 ? 100 : undefined} formatValue={(v) => (memCap > 0 ? `${v.toFixed(1)}%` : bytes(v))} series={[{ label: "内存", color: "#8b5cf6", fill: true, values: rows.map((r) => (memCap > 0 ? Math.min(100, (r.mem_used / memCap) * 100) : r.mem_used)) }, ...(swapCap > 0 ? [{ label: "Swap", color: "#64748b", values: rows.map((r) => Math.min(100, (r.swap_used / swapCap) * 100)) }] : [])]} />
-                <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
-                {pingPlot && <TrendChart title="探测延迟曲线" timestamps={pingPlot.ts} hours={span.hours} formatValue={(v) => `${Math.round(v)} ms`} series={pingPlot.series} />}
-                {matTasks.length > 0 && (
-                  <div className="rounded-xl border bg-muted/20 p-3.5">
-                    <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
-                    <Columns gap={2}>
-                      {matTasks.map((t) => {
-                        const c = matRow!.cells[String(t.id)]
-                        const jit = c.jitter ?? t.last_jitter ?? null
-                        const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
-                        return (
-                          <Flow split key={t.id} className="rounded-lg border bg-background/60 px-3 py-2 text-xs">
-                            <Stack space={0.5} className="min-w-0">
-                              <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
-                              {(t.last_status !== null || t.cert_days !== null) && (
-                                <Flow className="tnum text-[11px] text-muted-foreground">
-                                  {t.last_status !== null && <span>HTTP {t.last_status}</span>}
-                                  {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
-                                </Flow>
-                              )}
-                            </Stack>
-                            <div className="tnum shrink-0 text-right">
-                              <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
-                              <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
-                            </div>
-                          </Flow>
-                        )
-                      })}
-                    </Columns>
-                  </div>
-                )}
-              </Stack>
-            </section>
+            <NodeHistory nodeId={node.id} {...{ memCap, swapCap }} />
           </Stack>
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
   )
 }
+
+// Live node updates do not invalidate the selected history window.
+type HistoryProps = { nodeId: number; memCap: number; swapCap: number }
+type SeriesSnapshot = { rows: MetricPoint[]; pingPlot: ReturnType<typeof assemblePingPlot>; mat: LatencyMatrixResponse | null }
+
+const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: HistoryProps) {
+  const [query, select] = useState<{ key: SpanKey }>({ key: "24h" })
+  const [history, publish] = useState<SeriesSnapshot>({ rows: [], pingPlot: null, mat: null })
+  const [result, finish] = useState<{ query: typeof query; nodeId: number; error?: string }>()
+  const span = SPANS.find(item => item.key === query.key) ?? SPANS[2]
+  const loading = result?.query !== query || result.nodeId !== nodeId
+  const err = loading ? undefined : result.error
+  const refreshCharts = () => select({ key: query.key })
+
+  useEffect(() => {
+    let active = true
+    const readings = api<NodeMetricsResponse>(`/nodes/${nodeId}/metrics?hours=${span.hours}&points=${span.points}`)
+    const matrix = fetchLatencyMatrix(span.hours).catch(() => null)
+    void Promise.all([readings, matrix]).then(([data, mat]) => {
+      if (!active) return
+      const rows = Array.isArray(data.metrics) ? data.metrics : []
+      publish({ rows, pingPlot: assemblePingPlot(normalizePingSeries(data)), mat })
+      finish({ query, nodeId })
+    }).catch((failure: Error) => { if (active) finish({ query, nodeId, error: failure.message }) })
+    return () => { active = false }
+  }, [nodeId, span, query])
+
+  const { rows, pingPlot, mat } = history
+  const tsList = rows.map(r => r.ts)
+  const hasSteal = rows.some(r => (r.cpu_steal ?? 0) > 0.05)
+  const peakTemp = rows.reduce((hi, r) => Math.max(hi, r.temp || 0), 0)
+  const matRow = mat?.nodes.find(r => r.node_id === nodeId)
+  const matTasks = (mat?.tasks ?? []).filter(t => matRow?.cells[String(t.id)] !== undefined)
+  return (
+    <section className="space-y-3 border-t pt-5">
+      <Flow wrap split>
+        <h3 className="text-sm font-medium">历史趋势曲线</h3>
+        <Flow>
+          <Segments label="时间范围" value={query.key} onPick={key => { if (key !== query.key) select({ key }) }} options={SPAN_OPTS} />
+          <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
+        </Flow>
+      </Flow>
+      {err && <p className="text-xs text-destructive">读取历史数据失败：{err}</p>}
+      <Stack space={3}>
+        <TrendChart title="CPU 使用率" subtitle={peakTemp > 0 ? `最高温度 ${peakTemp.toFixed(1)}°C` : undefined} timestamps={tsList} hours={span.hours} fixedMax={100} formatValue={(v) => `${v.toFixed(1)}%`} series={[{ label: "CPU", color: "#3b82f6", fill: true, values: rows.map((r) => r.cpu) }, ...(hasSteal ? [{ label: "Steal", color: "#f59e0b", values: rows.map((r) => r.cpu_steal ?? 0) }] : [])]} />
+        <TrendChart title="内存占用" subtitle={memCap > 0 ? `总量 ${bytes(memCap)}` : undefined} timestamps={tsList} hours={span.hours} fixedMax={memCap > 0 ? 100 : undefined} formatValue={(v) => (memCap > 0 ? `${v.toFixed(1)}%` : bytes(v))} series={[{ label: "内存", color: "#8b5cf6", fill: true, values: rows.map((r) => (memCap > 0 ? Math.min(100, (r.mem_used / memCap) * 100) : r.mem_used)) }, ...(swapCap > 0 ? [{ label: "Swap", color: "#64748b", values: rows.map((r) => Math.min(100, (r.swap_used / swapCap) * 100)) }] : [])]} />
+        <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
+        {pingPlot && <TrendChart title="探测延迟曲线" timestamps={pingPlot.ts} hours={span.hours} formatValue={(v) => `${Math.round(v)} ms`} series={pingPlot.series} />}
+        {matTasks.length > 0 && (
+          <div className="rounded-xl border bg-muted/20 p-3.5">
+            <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
+            <Columns gap={2}>
+              {matTasks.map((t) => {
+                const c = matRow!.cells[String(t.id)]
+                const jit = c.jitter ?? t.last_jitter ?? null
+                const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
+                return (
+                  <Flow split key={t.id} className="rounded-lg border bg-background/60 px-3 py-2 text-xs">
+                    <Stack space={0.5} className="min-w-0">
+                      <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
+                      {(t.last_status !== null || t.cert_days !== null) && (
+                        <Flow className="tnum text-[11px] text-muted-foreground">
+                          {t.last_status !== null && <span>HTTP {t.last_status}</span>}
+                          {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
+                        </Flow>
+                      )}
+                    </Stack>
+                    <div className="tnum shrink-0 text-right">
+                      <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
+                      <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
+                    </div>
+                  </Flow>
+                )
+              })}
+            </Columns>
+          </div>
+        )}
+      </Stack>
+    </section>
+  )
+})

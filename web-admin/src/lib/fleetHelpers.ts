@@ -99,7 +99,7 @@ export function isDomesticOrHkNode(node: Pick<Node, "country" | "country_pin">):
   return GREATER_CHINA.has(picked.trim().toUpperCase())
 }
 
-export function selectionState(rows: readonly { id: number }[], chosen: Set<number>) {
+export function selectionState(rows: readonly { id: number }[], chosen: ReadonlySet<number>) {
   if (!chosen.size || !rows.length) return "none"
   const first = chosen.has(rows[0].id)
   for (let i = 1; i < rows.length; i++) {
@@ -189,107 +189,85 @@ export function shortAddress(address: string): string {
   return `${address.slice(0, leftEnd)}…${address.slice(rightStart)}`
 }
 
-export function provisioningSite(site: string): string {
+// Parse one candidate once: the UI needs both the canonical public
+// installation site and the independent local-tunnel exception.
+function classifySite(input: string) {
+  let url: URL
   try {
-    const parsed = new URL(site)
-    const host = parsed.hostname
-    const isLocalOrIp =
-      host.startsWith("[") ||
-      IPV4_RE.test(host) ||
-      host === "localhost" ||
-      host.endsWith(".localhost")
-    if (
-      parsed.protocol !== "https:" ||
-      isLocalOrIp ||
-      parsed.username ||
-      parsed.password ||
-      parsed.pathname !== "/" ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return ""
-    }
-    return parsed.origin
+    url = new URL(input)
   } catch {
-    return ""
+    return { local: false, publicSite: "" }
   }
+  const { protocol, hostname: host, username, password, pathname, search, hash } = url
+  const localhost = host === "localhost" || host.endsWith(".localhost")
+  const local = (protocol === "https:" || protocol === "http:") &&
+    (localhost || host === "[::1]" || LOOPBACK_V4.test(host))
+  const allowed = protocol === "https:" && !localhost && !IPV4_RE.test(host) && !host.startsWith("[") &&
+    !username && !password && pathname === "/" && !search && !hash
+  return { local, publicSite: allowed ? url.origin : "" }
 }
 
-export function loopbackOrigin(origin: string): boolean {
-  try {
-    const { protocol, hostname } = new URL(origin)
-    if (protocol !== "https:" && protocol !== "http:") return false
-    return (
-      hostname === "localhost" ||
-      hostname.endsWith(".localhost") ||
-      hostname === "[::1]" ||
-      LOOPBACK_V4.test(hostname)
-    )
-  } catch {
+export const provisioningSite = (site: string) => classifySite(site).publicSite
+export const loopbackOrigin = (origin: string) => classifySite(origin).local
+
+export const provisionRefusal = (origin: string, site: string) => {
+  if (site && !provisioningSite(site)) return "hub 的 --site 不是 https 域名，改正后才能添加或安装节点。"
+  const { local, publicSite } = classifySite(origin)
+  if (publicSite || (local && site)) return ""
+  return local ? "从隧道或回环地址进面板时，要给 hub 加 --site 指定节点可达的 https 域名。"
+    : "请通过 HTTPS 域名访问面板后添加或安装节点。"
+}
+
+// An entire rollout compares against the same target version.
+function versionCheck(latest: string) {
+  const target = DOTTED_NUM.test(latest) ? latest.split(".").map(Number) : null
+  return (current: string) => {
+    if (!current || !latest || current === latest) return false
+    if (!target || !DOTTED_NUM.test(current)) return true
+    const parts = current.split(".")
+    for (let i = 0; i < Math.max(target.length, parts.length); i++) {
+      const actual = Number(parts[i] ?? 0)
+      const wanted = target[i] ?? 0
+      if (actual !== wanted) return actual < wanted
+    }
     return false
   }
 }
 
-export function provisionRefusal(origin: string, site: string): string {
-  if (site && !provisioningSite(site)) {
-    return "hub 的 --site 不是 https 域名，改正后才能添加或安装节点。"
+export const behind = (current: string, latest: string) => versionCheck(latest)(current)
+
+export function outdatedAgents<T extends { agent_version: string }>(nodes: T[], latest: string) {
+  const stale = versionCheck(latest)
+  return nodes.filter(n => stale(n.agent_version))
+}
+
+const splitIfaces = (csv: string) => csv.split(",").map(s => s.trim()).filter(Boolean)
+type InterfaceIssue = { list: keyof IfaceChoice; name: string }
+
+export function compileIfaces(choice: IfaceChoice): { error?: InterfaceIssue; spec: string | null } {
+  const only = splitIfaces(choice.only)
+  const skip = splitIfaces(choice.skip)
+  const invalid = (part: string) => !VALID_IFACE.test(part)
+  const included = only.find(invalid)
+  if (included) return { error: { list: "only", name: included }, spec: null }
+  const excluded = skip.find(invalid)
+  if (excluded) return { error: { list: "skip", name: excluded }, spec: null }
+  return { spec: only.concat(skip.map(name => `-${name}`)).join(",") }
+}
+
+export const badIfaceName = (choice: IfaceChoice) => compileIfaces(choice).error
+export const ifaceSpec = (choice: IfaceChoice) => compileIfaces(choice).spec
+
+export const ifaceChoice = (spec: string): IfaceChoice => {
+  const lists = { only: [] as string[], skip: [] as string[] }
+  for (const name of splitIfaces(spec)) {
+    if (name.startsWith("-")) lists.skip.push(name.slice(1))
+    else lists.only.push(name)
   }
-  const isLoopback = loopbackOrigin(origin)
-  if (provisioningSite(origin) || (isLoopback && site)) return ""
-  return isLoopback
-    ? "从隧道或回环地址进面板时，要给 hub 加 --site 指定节点可达的 https 域名。"
-    : "请通过 HTTPS 域名访问面板后添加或安装节点。"
+  return { only: lists.only.join(","), skip: lists.skip.join(",") }
 }
 
-function parseSemver(ver: string): number[] | null {
-  return DOTTED_NUM.test(ver) ? ver.split(".").map(Number) : null
-}
-
-export function behind(current: string, latest: string): boolean {
-  if (!current || !latest) return false
-  const curParts = parseSemver(current)
-  const latParts = parseSemver(latest)
-  if (!curParts || !latParts) return current !== latest
-  const len = Math.max(curParts.length, latParts.length)
-  for (let i = 0; i < len; i++) {
-    const delta = (curParts[i] ?? 0) - (latParts[i] ?? 0)
-    if (delta !== 0) return delta < 0
-  }
-  return false
-}
-
-export function outdatedAgents<T extends { agent_version: string }>(nodes: T[], latest: string): T[] {
-  return nodes.filter((node) => behind(node.agent_version, latest))
-}
-
-const splitIfaces = (csv: string): string[] => csv.split(",").map((s) => s.trim()).filter(Boolean)
-
-export function badIfaceName(choice: IfaceChoice): { list: keyof IfaceChoice; name: string } | undefined {
-  for (const list of ["only", "skip"] as const) {
-    const invalid = splitIfaces(choice[list]).find((name) => !VALID_IFACE.test(name))
-    if (invalid !== undefined) return { list, name: invalid }
-  }
-  return undefined
-}
-
-export function ifaceSpec(choice: IfaceChoice): string | null {
-  if (badIfaceName(choice)) return null
-  return [...splitIfaces(choice.only), ...splitIfaces(choice.skip).map((n) => `-${n}`)].join(",")
-}
-
-export function ifaceChoice(spec: string): IfaceChoice {
-  const included: string[] = []
-  const excluded: string[] = []
-  for (const entry of splitIfaces(spec)) {
-    if (entry.startsWith("-")) excluded.push(entry.slice(1))
-    else included.push(entry)
-  }
-  return { only: included.join(","), skip: excluded.join(",") }
-}
-
-export function currentIface(node: Pick<Node, "metrics">): string | undefined {
-  return node.metrics ? (node.metrics.iface ?? "") : undefined
-}
+export const currentIface = ({ metrics }: Pick<Node, "metrics">) => metrics ? metrics.iface ?? "" : undefined
 
 // Keep the stream signature and its input type on one field list. join()
 // treats missing optional text as empty, and stringifies watch arrays as CSV.

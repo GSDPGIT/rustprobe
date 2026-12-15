@@ -15,17 +15,17 @@ import {
 import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/controlClient"
 
 function useSearchText() {
-  const [query, setQuery] = useState("")
-  return { query, setQuery, needle: query.trim().toLowerCase() }
+  const [value, onChange] = useState("")
+  return { query: value, setQuery: onChange, needle: value.trim().toLowerCase() }
 }
 
 export function useNodeScope(nodes: Node[], order = nodes) {
   const { query, setQuery, needle } = useSearchText()
-  const [group, setGroup] = useState("all")
+  const [requested, setGroup] = useState("all")
   const groups = useMemo(() => groupsOf(nodes), [nodes])
-  if (group !== "all" && !(group === "none" ? groups.length : groups.includes(group.slice(1)))) {
-    setGroup("all")
-  }
+  const valid = requested === "all" || (requested === "none" ? groups.length > 0 : groups.includes(requested.slice(1)))
+  const group = valid ? requested : "all"
+  if (!valid) setGroup(group)
 
   const visible = useMemo(() => {
     const rows = inGroup(order, group)
@@ -44,88 +44,98 @@ export function ScopeFields({ scope, className, beforeChange }: {
   beforeChange?: () => void
 }) {
   const { query, setQuery, group, groups, setGroup } = scope
-  const apply = (set: (v: string) => void) => (v: string) => {
+  const apply = (change: (next: string) => void) => (value: string) => {
     beforeChange?.()
-    set(v)
+    change(value)
   }
+  const options = groups.length
+    ? [["all", "全部分组"], ...groups.map(g => [`=${g}`, g]), ["none", "未分组"]]
+    : []
   return (
     <>
-      <NodeSearch className={className} value={query} onChange={apply(setQuery)} />
-      {groups.length > 0 && (
+      <SearchBox className={className} value={query} onChange={apply(setQuery)} label="搜索节点" placeholder="名称/地址/地区/分组" />
+      {options.length > 0 && (
         <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>
-          <SelectItem value="all">全部分组</SelectItem>
-          {groups.map((g) => <SelectItem key={g} value={`=${g}`}>{g}</SelectItem>)}
-          <SelectItem value="none">未分组</SelectItem>
+          {options.map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
         </Choice>
       )}
     </>
   )
 }
 
-function NodeSearch({ value, onChange, className = "", placeholder = "名称/地址/地区/分组", label = "搜索节点" }: { value: string; onChange: (value: string) => void; className?: string; placeholder?: string; label?: string }) {
-  return (
-    <div className={`relative ${className}`}>
-      <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-      <Input className="pl-8" placeholder={placeholder} aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={(e) => e.key === "Enter" && e.preventDefault()} />
-    </div>
-  )
+type SearchProps = {
+  value: string; onChange: (value: string) => void
+  placeholder: string; label?: string; className?: string; compact?: boolean
 }
 
+const SearchBox = ({ value, onChange, className, placeholder, label, compact }: SearchProps) => (
+  <div className={className ? `relative ${className}` : "relative"}>
+    <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />
+    <Input className={compact ? "h-7 pl-7 text-xs" : "pl-8"} {...{ placeholder, value }} aria-label={label}
+      onChange={e => onChange(e.target.value)} onKeyDown={compact ? undefined : e => e.key === "Enter" && e.preventDefault()} />
+  </div>
+)
+
 type Selection<T> = {
-  chosen: Set<number>
-  onPick: (list: T[], on: boolean) => void
+  chosen: ReadonlySet<number>
+  onPick: (items: T[], checked: boolean) => void
   disabled?: boolean
 }
 
-function CheckBoxMatrix<T extends { id: number }>(p: Selection<T> & {
-  visible: T[]
-  toolbar: ReactNode
-  empty: string
-  listClass: string
-  title: (item: T) => string
-  children: (item: T) => ReactNode
-}) {
+type MatrixLayout<T> = {
+  columns: string
+  caption: (row: T) => string
+  render: (row: T) => ReactNode
+  missing: string
+  unmatched: string
+}
+
+function CheckBoxMatrix<T extends { id: number }>({ layout, rows, filtered, toolbar, chosen, disabled, onPick }:
+  Selection<T> & { layout: MatrixLayout<T>; rows: T[]; filtered: T[]; toolbar: ReactNode }) {
   const [minH, setMinH] = useState(0)
-  const selection = selectionState(p.visible, p.chosen)
+  const selection = selectionState(filtered, chosen)
+  const select = (on: boolean, label: string) => (
+    <Button type="button" size="sm" variant="ghost" className="px-2.5"
+      disabled={disabled || !filtered.length || selection === (on ? "all" : "none")}
+      onClick={() => onPick(filtered, on)}>{label}</Button>
+  )
   return (
     <div className="rounded-lg border">
       <Flow wrap gap={1} className="border-b p-2">
-        {p.toolbar}
-        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || !p.visible.length || selection === "all"} onClick={() => p.onPick(p.visible, true)}>全选</Button>
-        <Button type="button" size="sm" variant="ghost" className="px-2.5" disabled={p.disabled || selection === "none"} onClick={() => p.onPick(p.visible, false)}>全不选</Button>
+        {toolbar}
+        {select(true, "全选")}
+        {select(false, "全不选")}
       </Flow>
-      <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${p.listClass}`}>
-        {p.visible.map((it) => (
-          <label key={it.id} title={p.title(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
-            <input type="checkbox" checked={p.chosen.has(it.id)} disabled={p.disabled} onChange={(e) => p.onPick([it], e.target.checked)} className="shrink-0 accent-primary" />
-            {p.children(it)}
+      <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${layout.columns}`}>
+        {filtered.map((it) => (
+          <label key={it.id} title={layout.caption(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+            <input type="checkbox" checked={chosen.has(it.id)} disabled={disabled} onChange={(e) => onPick([it], e.target.checked)} className="shrink-0 accent-primary" />
+            {layout.render(it)}
           </label>
         ))}
-        {!p.visible.length && <p className="col-span-full p-2 text-xs text-muted-foreground">{p.empty}</p>}
+        {!filtered.length && <p className="col-span-full p-2 text-xs text-muted-foreground">{rows.length ? layout.unmatched : layout.missing}</p>}
       </div>
     </div>
   )
 }
 
+const nodeLayout: MatrixLayout<Node> = {
+  columns: "grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-3",
+  caption: n => n.group ? `${n.name} · ${n.group}` : n.name,
+  missing: "先添加节点",
+  unmatched: "没有匹配的节点",
+  render: ({ name, online, country }) => (
+    <>
+      <span className={`truncate ${online ? "" : "text-muted-foreground"}`}>{name}</span>
+      {country && <span className="ml-auto shrink-0"><CountryBadge code={country} compact /></span>}
+    </>
+  ),
+}
+
 export const NodePicker = memo(function NodePicker({ nodes, ...selection }: Selection<Node> & { nodes: Node[] }) {
   const scope = useNodeScope(nodes)
-  return (
-    <CheckBoxMatrix
-      {...selection}
-      visible={scope.visible}
-      toolbar={<ScopeFields scope={scope} className="min-w-0 flex-1 basis-40" />}
-      empty={nodes.length ? "没有匹配的节点" : "先添加节点"}
-      listClass="grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-3"
-      title={(n) => (n.group ? `${n.name} · ${n.group}` : n.name)}
-    >
-      {(n) => (
-        <>
-          <span className={`truncate ${n.online ? "" : "text-muted-foreground"}`}>{n.name}</span>
-          {n.country && <span className="ml-auto shrink-0"><CountryBadge code={n.country} compact /></span>}
-        </>
-      )}
-    </CheckBoxMatrix>
-  )
+  const toolbar = <ScopeFields scope={scope} className="min-w-0 flex-1 basis-40" />
+  return <CheckBoxMatrix {...selection} layout={nodeLayout} rows={nodes} filtered={scope.visible} toolbar={toolbar} />
 })
 
 function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selected: string; showAuto: boolean; autoOn: boolean; autoCode?: string; autoLabel: string; emptyHint: string; compact?: boolean; onSelect: (code: string) => void }) {
@@ -216,36 +226,34 @@ function FlagSearch({ code, pinned, auto, onPick }: FlagChoice) {
   return (
     <Stack space={2}>
       <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>
-      <div className="relative">
-        <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜中文名或代码，如 香港 / JP" className="h-7 pl-7 text-xs" />
-      </div>
+      <SearchBox compact value={query} onChange={setQuery} placeholder="搜中文名或代码，如 香港 / JP" />
       <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={onPick} />
     </Stack>
   )
 }
 
+const taskLayout: MatrixLayout<PingTask> = {
+  columns: "grid-cols-1",
+  missing: "还没有服务监控，先点「添加监控」",
+  unmatched: "没有匹配的监控",
+  caption: task => `${task.name} · ${(task.kind ?? "tcp").toUpperCase()} · ${task.target}`,
+  render: ({ name, target, kind, interval }) => (
+    <>
+      <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-medium uppercase">{kind === "http" ? "HTTP" : kind === "icmp" ? "ICMP" : "TCP"}</Badge>
+      <span className="min-w-0 flex-1 truncate">{name}</span>
+      <span className="tnum max-w-[42%] shrink-0 truncate text-xs text-muted-foreground">{target}</span>
+      <span className="tnum w-12 shrink-0 text-right text-xs text-muted-foreground">{interval}s</span>
+    </>
+  ),
+}
+
 export function ProbePicker({ tasks, ...selection }: Selection<PingTask> & { tasks: PingTask[] }) {
   const { query, setQuery, needle } = useSearchText()
-  const visible = needle ? tasks.filter((t) => `${t.name} ${t.target} ${t.kind ?? "tcp"}`.toLowerCase().includes(needle)) : tasks
-  return (
-    <CheckBoxMatrix
-      {...selection}
-      visible={visible}
-      toolbar={<NodeSearch className="min-w-0 flex-1 basis-32" value={query} onChange={setQuery} placeholder="名称/目标" label="搜索监控" />}
-      empty={tasks.length ? "没有匹配的监控" : "还没有服务监控，先点「添加监控」"} listClass="grid-cols-1"
-      title={(t) => `${t.name} · ${(t.kind ?? "tcp").toUpperCase()} · ${t.target}`}
-    >
-      {(t) => (
-        <>
-          <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-medium uppercase">{t.kind === "http" ? "HTTP" : t.kind === "icmp" ? "ICMP" : "TCP"}</Badge>
-          <span className="min-w-0 flex-1 truncate">{t.name}</span>
-          <span className="tnum max-w-[42%] shrink-0 truncate text-xs text-muted-foreground">{t.target}</span>
-          <span className="tnum w-12 shrink-0 text-right text-xs text-muted-foreground">{t.interval}s</span>
-        </>
-      )}
-    </CheckBoxMatrix>
-  )
+  const filtered = useMemo(() => needle
+    ? tasks.filter(t => `${t.name} ${t.target} ${t.kind ?? "tcp"}`.toLowerCase().includes(needle))
+    : tasks, [tasks, needle])
+  const toolbar = <SearchBox className="min-w-0 flex-1 basis-32" value={query} onChange={setQuery} placeholder="名称/目标" label="搜索监控" />
+  return <CheckBoxMatrix {...selection} layout={taskLayout} rows={tasks} filtered={filtered} toolbar={toolbar} />
 }
 
 const visualLen = (s: string) => [...s].reduce((sum, ch) => sum + (ch > "\u2e7f" ? 1 : 0.55), 0)

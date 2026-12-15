@@ -11,8 +11,7 @@ import {
   Columns,
   SelectItem,
   Stack,
-  Switch,
-} from "@/components/ui"
+  } from "@/components/ui"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
 import { useSelection } from "@/lib/useAssignment"
 import { useConfirmDelete, useTextField, useFormSave } from "@/lib/useDialogSave"
@@ -88,8 +87,8 @@ export function StatusPageModal({ initial, nodes, onClose, onSaved }: { initial:
         <p className="text-xs text-muted-foreground">只有已开启公开显示的节点会出现在状态页。隐藏节点会保留关联。</p>
       </section>
       <Columns gap={3}>
-        <OptionRow title="隐藏账单与硬件配置（纯客户视图）" hint="开启后在接口层彻底剥离价格、到期日、CPU 型号、系统内核、磁盘分区与容器明细" toggle><Switch checked={!showHardware} onCheckedChange={(hide) => setShowHardware(!hide)} /></OptionRow>
-        <OptionRow title="展示三网与服务拨测矩阵" hint="在该分身状态页展示关联节点的延迟与丢包矩阵" toggle><Switch checked={showMatrix} onCheckedChange={setShowMatrix} /></OptionRow>
+        <OptionRow title="隐藏账单与硬件配置（纯客户视图）" hint="开启后在接口层彻底剥离价格、到期日、CPU 型号、系统内核、磁盘分区与容器明细" checked={!showHardware} onChange={(hide) => setShowHardware(!hide)} />
+        <OptionRow title="展示三网与服务拨测矩阵" hint="在该分身状态页展示关联节点的延迟与丢包矩阵" checked={showMatrix} onChange={setShowMatrix} />
       </Columns>
     </DialogFormShell>
   )

@@ -11,7 +11,6 @@ import {
   Modal,
   SelectItem,
   Stack,
-  Switch,
   Tiles,
 } from "@/components/ui"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
@@ -180,8 +179,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                 <p className="text-xs leading-relaxed text-muted-foreground">留空按 IP 自动识别；若服务器实际地区与 IP 识别不符，点开「国旗 / 国家地区」即可搜索中文或代码强制修改国旗。</p>
               </section>
               <Columns gap={3}>
-                <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle><Switch checked={form.public} onCheckedChange={(v) => setField("public", v)} /></OptionRow>
-                <OptionRow title="离线与负载告警" hint="掉线、高负载或硬件异常时推送通知" toggle><Switch checked={Boolean(form.notify)} onCheckedChange={(v) => setField("notify", v)} /></OptionRow>
+                <OptionRow title="公开显示" hint="关闭后只在管理后台可见" checked={form.public} onChange={(v) => setField("public", v)} />
+                <OptionRow title="离线与负载告警" hint="掉线、高负载或硬件异常时推送通知" checked={Boolean(form.notify)} onChange={(v) => setField("notify", v)} />
               </Columns>
               <Stack space={2} className="rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
                 <div>

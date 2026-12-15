@@ -3,7 +3,7 @@ import { useFormSave } from "@/lib/useDialogSave"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { Field, OptionRow, TEXT_BOX } from "@/components/FieldKit"
-import { Flow, Button, Choice, DialogFooter, Input, Modal, SelectItem, Switch } from "@/components/ui"
+import { Flow, Button, Choice, DialogFooter, Input, Modal, SelectItem } from "@/components/ui"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -93,7 +93,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
   })
 
   function renderField(f: ConfigField) {
-    if (f.type === "boolean") return <OptionRow key={f.key} title={titleOf(f)} hint={f.help} toggle><Switch checked={Boolean(draft[f.key])} onCheckedChange={(v) => patch(f.key, v)} /></OptionRow>
+    if (f.type === "boolean") return <OptionRow key={f.key} title={titleOf(f)} hint={f.help} checked={Boolean(draft[f.key])} onChange={(v) => patch(f.key, v)} />
     const swMap = f.key === "palette" ? palettes : null, activeSw = swMap?.get(String(draft[f.key]))
     const isCss = f.key === "custom_css"
     const control = f.type === "text" ? (

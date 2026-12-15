@@ -11,7 +11,6 @@ import {
   Input,
   SelectItem,
   Stack,
-  Switch,
   Tiles,
 } from "@/components/ui"
 import { createPushCheck, deletePushCheck, listPushChecks, pushCheckCurl, pushCheckE2EScript, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
@@ -124,7 +123,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
         hint="连续失败达到指定次数才触发告警，恢复后通知 1 次，避免瞬时抖动误报（范围 1–20，默认 3）"
         {...threshold.input}
       />
-      <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" toggle><Switch checked={visiblePublic} onCheckedChange={setVisiblePublic} /></OptionRow>
+      <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" checked={visiblePublic} onChange={setVisiblePublic} />
       <Field label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重">
         <Choice label="展示位置与模式" value={placement} onValueChange={(v) => setPlacement(v as PlaceKind)}>
           <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>

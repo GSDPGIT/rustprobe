@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react"
+import { createContext, memo, useCallback, useContext, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { slotObserver } from "../../../../web-shared/viewport"
 import { Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
@@ -34,21 +34,21 @@ interface FleetView {
   handlers: FleetRowHandlers
 }
 
-// One immutable table snapshot per policy or drag change. A jump just
-// selects a ready-made row style instead of merging classes per mount.
-export function fleetView(rowClass: string, view: FleetView) {
-  return {
-    ...view,
-    plain: rowProps(rowClass),
-    picked: rowProps(`${rowClass} bg-primary/[0.03] dark:bg-primary/[0.06]`),
-  }
-}
+// Only real cells subscribe to thresholds and permissions. Placeholder
+// rows retain their identity across settings reads and clock changes.
+const ViewContext = createContext<FleetView | null>(null)
+export const FleetPolicy = ViewContext.Provider
+
+export const fleetRows = (rowClass: string) => ({
+  plain: rowProps(rowClass),
+  picked: rowProps(`${rowClass} bg-primary/[0.03] dark:bg-primary/[0.06]`),
+})
 
 interface FleetRowProps {
   node: Node
   rank: number
   selected: boolean
-  view: ReturnType<typeof fleetView>
+  appearance: ReturnType<typeof fleetRows>
   dragged?: true
   observe: ReturnType<typeof slotObserver> | null
 }
@@ -86,8 +86,7 @@ export const ATTENTION_FILTERS: readonly { key: string; label: string; match: (n
   { key: "private", label: "不公开", match: (n) => !n.public },
 ]
 
-function buildRowModel(p: FleetRowProps) {
-  const { node: n, view } = p
+function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetView) {
   const { thresholds: t, totalCount, filtering, refused, role, handlers } = view
   const m = liveMetrics(n)
   const memCap = m?.mem_total || n.mem_total || 0
@@ -111,7 +110,7 @@ function buildRowModel(p: FleetRowProps) {
   const expiryText = n.expires_at ? (n.expires_in !== null && n.expires_in < 0 ? `${n.expires_at}（已过期）` : n.expires_at) : FOREVER
 
   return {
-    id: n.id, rank: p.rank, totalCount, selected: p.selected, name: n.name, country: n.country,
+    id: n.id, rank, totalCount, selected, name: n.name, country: n.country,
     countryAuto: n.country_auto ?? "", countryPinned: Boolean(n.country_pin), group: n.group ?? "", addresses: n.addresses ?? [],
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
     mutedFor: muteLeft > 0 ? uptime(muteLeft) : "",
@@ -219,10 +218,10 @@ function rowEqual(a: FleetRowModel, b: FleetRowModel) {
 
 // Keep representative wide cells mounted so auto-layout does not reflow
 // when an unusually long address or a name scrolls into view.
-export function widthAnchors(rows: Node[]) {
+export function widthAnchors(rows: Node[], eager: number) {
   const anchors = new Set<number>()
   const ctx = document.createElement("canvas").getContext("2d")
-  if (!ctx) return anchors
+  if (!ctx) return null
   const family = getComputedStyle(document.body).fontFamily
   const widest = (font: string, scan: (measure: (label: string, node: Node) => void) => void) => {
     ctx.font = font
@@ -248,7 +247,8 @@ export function widthAnchors(rows: Node[]) {
       for (const entry of n.addresses ?? []) measure(shortAddress(entry.address), n)
     }
   })
-  return anchors
+  for (let i = 0; i < eager && anchors.size; i++) anchors.delete(rows[i].id)
+  return anchors.size ? anchors : null
 }
 
 // One observer per table keeps a jump in one synchronous commit. A table
@@ -335,7 +335,7 @@ export function fleetWindow(nodes: Node[], height: number) {
 const placeholder = { "data-slot": "table-row", className: "border-b" }
 
 export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
-  const { node, dragged, selected, observe, view } = props
+  const { node, dragged, selected, observe, appearance } = props
   const [spacer, setSpacer] = useState<number | null>(0)
   const watch = useCallback((row: HTMLTableRowElement) => observe?.(row, (visible, height) => {
     if (visible) setSpacer(null)
@@ -346,15 +346,20 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   const mount = !observe || dragged || spacer === null
   // Offscreen slots only need their border and height, not a stacking
   // context, transitions or descendant selectors. Keep the same tr on entry.
-  const appearance = !mount ? placeholder : selected ? view.picked : view.plain
+  const attrs = !mount ? placeholder : selected ? appearance.picked : appearance.plain
   return (
-    <tr {...appearance} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
+    <tr {...attrs} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
       style={mount ? undefined : { height: spacer || rowHeight(node) }}>
-      {mount && <FleetCells row={buildRowModel(props)} />}
+      {mount && <MountedCells slot={props} />}
     </tr>
   )
 })
+
+function MountedCells({ slot }: { slot: FleetRowProps }) {
+  const policy = useContext(ViewContext)!
+  return <FleetCells row={buildRowModel(slot, policy)} />
+}
 
 // Identical actions share immutable elements. The owning cell resolves the
 // current row, so a sort or live refresh never leaves a stale node callback.

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { ChevronRight, Copy } from "lucide-react"
 import { useDialogSave } from "@/lib/useDialogSave"
 import { copy, OptionRow } from "@/components/FieldKit"
-import { Flow, Badge, Button, Card, Stack, Switch } from "@/components/ui"
+import { Flow, Badge, Button, Card, Stack } from "@/components/ui"
 import { api, behind, type Node, outdatedAgents } from "@/lib/controlClient"
 import { type CommandPlatform, upgradeCommand } from "@/lib/agentCommands"
 import { CommandPanel } from "@/pages/shared/PagePrimitives"
@@ -121,9 +121,7 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
           </>
         )}
       </Card>
-      <OptionRow title="更新提醒" hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查" toggle>
-        <Switch checked={versions.notice} disabled={saving} onCheckedChange={setNotice} />
-      </OptionRow>
+      <OptionRow title="更新提醒" hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查" checked={versions.notice} disabled={saving} onChange={setNotice} />
     </Stack>
   )
 }

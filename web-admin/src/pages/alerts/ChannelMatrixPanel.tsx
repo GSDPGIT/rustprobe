@@ -115,7 +115,7 @@ function ChannelEditorDialog({ initial, knownGroups, onClose, onSaved }: { initi
           {EVENTS.map(([k, lbl]) => <button key={k} type="button" onClick={() => toggleEvent(k)} className={pillCls(events.includes(k))}>{lbl}</button>)}
         </Flow>
       </Field>
-      <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" toggle><Switch checked={enabled} onCheckedChange={setEnabled} /></OptionRow>
+      <OptionRow title="启用此通道" hint="关闭后暂停向该通道投递消息，配置予以保留" checked={enabled} onChange={setEnabled} />
     </DialogFormShell>
   )
 }

@@ -1,31 +1,41 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
-// A refresh, optimistic edit or purge supersedes older responses. Keep the
-// last successful list visible on error and ignore callbacks after unmount.
-export function useCollection<T>(load: () => Promise<T[]>, quiet = false) {
-  const [rows, setRows] = useState<T[] | null>(null)
+// Settings, account and editor collections use the same latest-request
+// policy. An optimistic edit also invalidates outdated in-flight reads.
+export function useResource<T>(load: () => Promise<T>, enabled = true) {
+  const [data, setData] = useState<T | null>(null)
+  const [error, setError] = useState<Error | null>(null)
   const revision = useRef(0)
   const invalidate = useCallback(() => { revision.current++ }, [])
   const refresh = useCallback(() => {
     const request = ++revision.current
     return load().then(next => {
-      if (request === revision.current) setRows(next)
-    }, (error: Error) => {
       if (request !== revision.current) return
-      if (!quiet) toast.error(error.message)
-      setRows(prev => prev ?? [])
+      setData(next)
+      setError(null)
+    }, (err: Error) => {
+      if (request === revision.current) setError(err)
     })
-  }, [load, quiet])
+  }, [load])
 
   useEffect(() => {
-    void refresh()
+    if (enabled) void refresh()
     return invalidate
-  }, [refresh, invalidate])
+  }, [enabled, refresh, invalidate])
 
-  function replace(next: React.SetStateAction<typeof rows>) {
+  function replace(next: React.SetStateAction<typeof data>) {
     invalidate()
-    setRows(next)
+    setData(next)
   }
-  return { rows, items: rows ?? [], refresh, replace }
+  return { data, error, refresh, replace }
+}
+
+export function useCollection<T>(load: () => Promise<T[]>, quiet = false) {
+  const { data, error, refresh, replace } = useResource(load)
+  useEffect(() => {
+    if (error && !quiet) toast.error(error.message)
+  }, [error, quiet])
+  const items = useMemo(() => data ?? [], [data])
+  return { rows: error ? items : data, items, refresh, replace }
 }

@@ -1,6 +1,6 @@
 import { flushSync } from "react-dom"
 import { watchFullDocument } from "../../../../web-shared/viewport"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { toast } from "sonner"
 import { buttonProps } from "@/components/ui/ActionButton"
@@ -13,15 +13,22 @@ import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jso
 import { useSelection } from "@/lib/useAssignment"
 import { useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
-import { useSettings } from "@/lib/siteOptions"
-import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/AgentSetup"
-import { BatchOpsUpgradeModal, OpsModal } from "@/pages/OpsModal"
-import { BatchBillingModal, BatchGroupModal, BatchPingBindModal } from "@/pages/fleet/BatchActions"
-import { FleetDetailDrawer } from "@/pages/fleet/FleetDetailDrawer"
-import { CreateNode, GroupDialog, NodeForm } from "@/pages/fleet/FleetDialogs"
-import { ATTENTION_FILTERS, FleetRow, fleetView, fleetWindow, widthAnchors, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
+import { useFleetSettings } from "@/lib/siteOptions"
+import { ATTENTION_FILTERS, FleetRow, FleetPolicy, fleetRows, fleetWindow, widthAnchors, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
 import { FleetSummaryBar } from "@/pages/fleet/FleetSummaryBar"
 import { MuteMenuPopover, UninstallSnippet } from "@/pages/fleet/fleetUi"
+
+const InstallDialog = lazy(() => import("@/pages/AgentSetup").then(m => ({ default: m.InstallDialog })))
+const RegisterDialog = lazy(() => import("@/pages/AgentSetup").then(m => ({ default: m.RegisterDialog })))
+const BatchOpsUpgradeModal = lazy(() => import("@/pages/OpsModal").then(m => ({ default: m.BatchOpsUpgradeModal })))
+const OpsModal = lazy(() => import("@/pages/OpsModal").then(m => ({ default: m.OpsModal })))
+const BatchBillingModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchBillingModal })))
+const BatchGroupModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchGroupModal })))
+const BatchPingBindModal = lazy(() => import("@/pages/fleet/BatchActions").then(m => ({ default: m.BatchPingBindModal })))
+const FleetDetailDrawer = lazy(() => import("@/pages/fleet/FleetDetailDrawer").then(m => ({ default: m.FleetDetailDrawer })))
+const CreateNode = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.CreateNode })))
+const GroupDialog = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.GroupDialog })))
+const NodeForm = lazy(() => import("@/pages/fleet/FleetDialogs").then(m => ({ default: m.NodeForm })))
 
 const batchMute = {
   ...buttonProps({ size: "xs", variant: "outline" }),
@@ -30,12 +37,16 @@ const batchMute = {
 }
 const muteUntil = (hours: number) => hours > 0 ? Math.floor(Date.now() / 1000) + hours * 3600 : 0
 
+type Panel =
+  | { kind: Exclude<FleetRowAction, "delete">; node: Node }
+  | { kind: "add" | "register" | "groups" | "sort" }
+
 type BatchModal = "group" | "billing" | "ping-bind" | "delete" | "ops-upgrade" | null
 
 export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { nodes: Node[]; refresh: () => void; site: string; refusal: string; role?: UserRole }) {
   const isAdmin = role === "admin"
   const canOp = isAdmin || role === "operator"
-  const cfg = useSettings(true, isAdmin).s
+  const { settings: cfg, registration: regWin } = useFleetSettings(isAdmin)
   const nowSec = Math.floor(Date.now() / 1000)
   const warnAt = Number(cfg?.notify_traffic) || 80
   const expiryDays = Number(cfg?.notify_expiry) || 7
@@ -46,22 +57,15 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     warnAt, expiryDays, cpuWarn, memWarn, diskWarn, nowSec,
   }), [warnAt, expiryDays, cpuWarn, memWarn, diskWarn, nowSec])
 
-  const [addOpen, setAddOpen] = useState(false)
-  const [editNode, setEditNode] = useState<Node | null>(null)
-  const [inspectNode, setInspectNode] = useState<Node | null>(null)
-  const [opsTarget, setOpsTarget] = useState<Node | null>(null)
-  const [deployTarget, setDeployTarget] = useState<Node | null>(null)
+  const [panel, show] = useState<Panel | null>(null)
+  const closePanel = () => show(null)
   const [delTarget, setDelTarget, delBusy, doDeleteOne] = useConfirmDelete<Node>(
     (id) => api(`/nodes/${id}`, { method: "DELETE" }),
     () => "已删除",
     refresh,
   )
-  const [regOpen, setRegOpen] = useState(false)
-  const [grpOpen, setGrpOpen] = useState(false)
-  const [alphaAsk, setAlphaAsk] = useState(false)
   const [unPlat, setUnPlat] = useState<CommandPlatform>("unix")
 
-  const regWin = useRegisterWindow(isAdmin)
   const { chosen: rawPicked, toggle: pick, replace: unpick } = useSelection()
   const lastClickRef = useRef<number | null>(null)
   const [batchDlg, setBatchDlg] = useState<BatchModal>(null)
@@ -106,7 +110,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const viewport = large ? innerHeight : 0
   const slots = useMemo(() => large ? fleetWindow(visible, viewport) : null, [large, visible, viewport])
-  const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
+  const anchors = useMemo(() => slots && fontsReady ? widthAnchors(visible, slots.eager) : null, [slots, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
     drag.ids.forEach((id, i) => ranks.set(id, i + 1))
@@ -146,7 +150,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   }, [frozenCols])
 
   const colW = (i: number) => (frozenCols?.ratios[i] ? { width: `${frozenCols.ratios[i] * 100}%` } : undefined)
-  const unCmd = refusal ? "" : uninstallCommand(site, unPlat)
+  const unCmd = refusal || (!delTarget && batchDlg !== "delete") ? "" : uninstallCommand(site, unPlat)
   const notifyLocked = () => toast("筛选时不能拖动排序", { id: "drag-locked", action: { label: "清除筛选", onClick: () => { scrollTo(0, 0); setQuery(""); setGroup("all"); setBadgeKey("all") } } })
   const blockDrag = {
     onPointerDown: (e: React.PointerEvent) => e.button === 0 && notifyLocked(),
@@ -169,7 +173,6 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   useLayoutEffect(() => { ctxRef.current = context })
 
   const [handlers] = useState<FleetRowHandlers>(() => {
-    const pickModal = { inspect: setInspectNode, ops: setOpsTarget, install: setDeployTarget, edit: setEditNode, delete: setDelTarget }
     return {
       dragHandle: (id) => ({
         onPointerDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onPointerDown(e),
@@ -182,7 +185,12 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
         void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && toast.success(`默认排序已更新（第 ${Math.max(1, Math.min(ids.length, Math.round(rank)))} 位）`, { id: "order-saved", duration: 2000 }))
       },
-      triggerAction: (act, id) => { const n = ctxRef.current.nodes.find((x) => x.id === id); if (n) pickModal[act](n) },
+      triggerAction: (kind, id) => {
+        const node = ctxRef.current.nodes.find(n => n.id === id)
+        if (!node) return
+        if (kind === "delete") setDelTarget(node)
+        else show({ kind, node })
+      },
       applyMute: (id, hours) => {
         const mute_until = muteUntil(hours)
         const label = hours > 0 ? `已开启 ${hours} 小时计划维护静默` : "已取消维护窗口"
@@ -207,7 +215,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const focusNode = (id: number, joined?: string) => { if (joined) scrollPendingRef.current = { id, group: joined }; refresh() }
 
   const doAlphaSort = async () => {
-    setAlphaAsk(false)
+    closePanel()
     const tbody = headRef.current!.closest("table")!.tBodies[0]
     const prev = drag.ids
     if (!(await drag.arrange(byName(drag.order).map((n) => n.id), tbody))) return
@@ -237,15 +245,16 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   // Modal and request state changes do not invalidate the entire slot list.
   const { rowClass, activeId } = drag
   const totalCount = drag.ids.length
-  const view = useMemo(() => fleetView(rowClass, {
+  const appearance = useMemo(() => fleetRows(rowClass), [rowClass])
+  const policy = useMemo(() => ({
     totalCount, thresholds, filtering, refused: Boolean(refusal), role, handlers,
-  }), [rowClass, totalCount, thresholds, filtering, refusal, role, handlers])
+  }), [totalCount, thresholds, filtering, refusal, role, handlers])
   const tableRows = useMemo(() => visible.map((node, index) => (
     <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
       observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
-      selected={rawPicked.has(node.id)} dragged={activeId === node.id || undefined} view={view}
+      selected={rawPicked.has(node.id)} dragged={activeId === node.id || undefined} appearance={appearance}
     />
-  )), [visible, rankMap, slots, fullTable, anchors, rawPicked, activeId, view])
+  )), [visible, rankMap, slots, fullTable, anchors, rawPicked, activeId, appearance])
 
   const offsetCol = (canOp ? 1 : 0) + (isAdmin ? 1 : 0)
 
@@ -265,9 +274,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         )}
         {isAdmin && (
           <>
-            <Button variant="outline" disabled={!nodes.length} onClick={() => setGrpOpen(true)}><Layers /> 分组</Button>
-            <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); setRegOpen(true) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
-            <Button disabled={Boolean(refusal)} onClick={() => setAddOpen(true)}><Plus /> 添加节点</Button>
+            <Button variant="outline" disabled={!nodes.length} onClick={() => show({ kind: "groups" })}><Layers /> 分组</Button>
+            <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); show({ kind: "register" }) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
+            <Button disabled={Boolean(refusal)} onClick={() => show({ kind: "add" })}><Plus /> 添加节点</Button>
           </>
         )}
       </Flow>
@@ -285,7 +294,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             {isAdmin && <TableHead className="w-[86px] pr-1 whitespace-nowrap" style={colW(canOp ? 1 : 0)} title="拖动或手动输入编号调整默认排序，最上方为 1">排序</TableHead>}
             <TableHead className="w-[19%]" style={colW(offsetCol)}>
               {isAdmin && nodes.length > 1 ? (
-                <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : setAlphaAsk(true))}>
+                <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={() => (inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" }))}>
                   名称 <ArrowDownAZ className="size-3.5" />
                 </button>
               ) : "名称"}
@@ -298,7 +307,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
             <TableHead className="text-right" style={colW(offsetCol + 6)}>操作</TableHead>
           </>
         }>
-          {tableRows}
+          <FleetPolicy value={policy}>{tableRows}</FleetPolicy>
         </DataGrid>
         {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
       </Card>
@@ -336,23 +345,30 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         </Flow>
       )}
 
-      {inspectNode && <FleetDetailDrawer nodeId={inspectNode.id} initialNode={inspectNode} nodes={nodes} site={site} onOpenOps={isAdmin ? (n) => { setInspectNode(null); setOpsTarget(n) } : undefined} onRefresh={refresh} onClose={() => setInspectNode(null)} />}
-      {isAdmin && opsTarget && <OpsModal node={nodes.find((n) => n.id === opsTarget.id) ?? opsTarget} onClose={() => setOpsTarget(null)} />}
-      {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />}
-      {batchDlg === "ping-bind" && <BatchPingBindModal {...batchForm} />}
-      {batchDlg === "group" && <BatchGroupModal nodes={nodes} {...batchForm} />}
-      {batchDlg === "billing" && <BatchBillingModal {...batchForm} />}
-      {batchDlg === "delete" && (
-        <ConfirmDialog title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)}>
-          <UninstallSnippet heading="卸载各机器上的 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} />
-        </ConfirmDialog>
-      )}
-      {addOpen && <CreateNode onClose={() => setAddOpen(false)} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />}
-      {editNode && <NodeForm node={editNode} nodes={nodes} onClose={() => setEditNode(null)} onSaved={(g) => focusNode(editNode.id, g)} />}
-      {alphaAsk && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={() => setAlphaAsk(false)} onConfirm={() => void doAlphaSort()} />}
-      {grpOpen && <GroupDialog nodes={drag.order} onClose={() => setGrpOpen(false)} onSaved={focusNode} />}
-      {regOpen && <RegisterDialog site={site} reg={regWin} onClose={() => { setRegOpen(false); refresh() }} />}
-      {deployTarget && <InstallDialog node={deployTarget} site={site} onClose={() => setDeployTarget(null)} onRotated={refresh} />}
+      <Suspense fallback={null}>
+        {panel?.kind === "inspect" && (
+          <FleetDetailDrawer nodeId={panel.node.id} initialNode={panel.node} nodes={nodes} site={site}
+            onOpenOps={isAdmin ? node => show({ kind: "ops", node }) : undefined} onRefresh={refresh} onClose={closePanel} />
+        )}
+        {isAdmin && panel?.kind === "ops" && (
+          <OpsModal node={nodes.find(n => n.id === panel.node.id) ?? panel.node} onClose={closePanel} />
+        )}
+        {batchDlg === "ops-upgrade" && <BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />}
+        {batchDlg === "ping-bind" && <BatchPingBindModal {...batchForm} />}
+        {batchDlg === "group" && <BatchGroupModal nodes={nodes} {...batchForm} />}
+        {batchDlg === "billing" && <BatchBillingModal {...batchForm} />}
+        {batchDlg === "delete" && (
+          <ConfirmDialog title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)}>
+            <UninstallSnippet heading="卸载各机器上的 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} />
+          </ConfirmDialog>
+        )}
+        {panel?.kind === "add" && <CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />}
+        {panel?.kind === "edit" && <NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />}
+        {panel?.kind === "sort" && <ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />}
+        {panel?.kind === "groups" && <GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />}
+        {panel?.kind === "register" && <RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />}
+        {panel?.kind === "install" && <InstallDialog node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />}
+      </Suspense>
       {delTarget && (
         <ConfirmDialog title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" busy={delBusy} onClose={() => setDelTarget(null)} onConfirm={() => void doDeleteOne()}>
           <UninstallSnippet heading="卸载 agent" command={unCmd} platform={unPlat} onPlatformChange={setUnPlat} showHint />

@@ -9,7 +9,6 @@ import {
   Button,
   Card,
   Stack,
-  Switch,
   DataGrid,
   TableCell,
   TableHead,
@@ -180,8 +179,8 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
             <p className="text-[11px] text-muted-foreground">未勾选探测的节点在前台卡片将自动显示主题中配置的占位微条（如「OpenAI 响应 · 关闭」），可在「外观 → 主题设置」自定义文案与颜色。</p>
           </Stack>
           <NodePicker nodes={nodes} chosen={chosen} onPick={selection.toggle} />
-          <OptionRow title="新节点自动加入" hint="以后添加的节点自动运行此探测任务" toggle><Switch checked={draft.auto_join} onCheckedChange={(auto_join) => update({ auto_join })} /></OptionRow>
-          <OptionRow title="置顶到首页卡片" hint="开启后，在对应节点首页卡片底部直接展示该任务的近期响应微柱（如 OpenAI 响应、三网主线路）" toggle><Switch checked={draft.card_pin} onCheckedChange={(card_pin) => update({ card_pin })} /></OptionRow>
+          <OptionRow title="新节点自动加入" hint="以后添加的节点自动运行此探测任务" checked={draft.auto_join} onChange={(auto_join) => update({ auto_join })} />
+          <OptionRow title="置顶到首页卡片" hint="开启后，在对应节点首页卡片底部直接展示该任务的近期响应微柱（如 OpenAI 响应、三网主线路）" checked={draft.card_pin} onChange={(card_pin) => update({ card_pin })} />
         </section>
       </Stack>
     </DialogFormShell>

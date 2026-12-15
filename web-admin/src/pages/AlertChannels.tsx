@@ -132,28 +132,15 @@ export function Notify() {
     save({ digest_schedule: digestSched, digest_hour: String(hr) }, "舰队管家简报配置已保存")
   }
 
-  const thresholdField = (rule: ThresholdRule, withDefault: boolean) => {
-    const value = withDefault ? rule.fallback : undefined
-    return (
-      <TextField
-        key={rule.key}
-        label={rule.caption}
-        hint={rule.hint}
-        type="number"
-        min={rule.min}
-        max={rule.max}
-        className="tnum"
-        {...text(rule.key, value)}
-        placeholder={value}
-      />
-    )
-  }
+  const fields = (rules: ThresholdRule[], defaults = false) => rules.map(rule => {
+    const { key, min, max, caption, hint } = rule
+    const placeholder = defaults ? rule.fallback : undefined
+    return <TextField key={key} type="number" className="tnum" label={caption} {...{ min, max, hint, placeholder }} {...text(key, placeholder)} />
+  })
 
   const flag = (key: string, defaultOn = true) => defaultOn ? s[key] !== "off" : s[key] === "on"
   const switchField = ([key, title, hint, defaultOn]: readonly [string, string, string, boolean?]) => (
-    <OptionRow key={key} title={title} hint={hint} toggle>
-      <Switch checked={flag(key, defaultOn)} onCheckedChange={(on) => set(key, on ? "on" : "off")} />
-    </OptionRow>
+    <OptionRow key={key} title={title} hint={hint} checked={flag(key, defaultOn)} onChange={(on) => set(key, on ? "on" : "off")} />
   )
 
   const saveBase = () => {
@@ -213,7 +200,7 @@ export function Notify() {
               <p className="mt-1 text-xs text-muted-foreground">控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</p>
             </div>
             <Columns columns={3}>
-              {NOTIFY_BASE_RULES.map(rule => thresholdField(rule, false))}
+              {fields(NOTIFY_BASE_RULES)}
             </Columns>
             <Flow className="text-sm">
               <Switch aria-labelledby="notify-login-label" checked={s.notify_login !== "off"} onCheckedChange={(v) => set("notify_login", v ? "on" : "off")} />
@@ -228,7 +215,7 @@ export function Notify() {
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</p>
             </div>
             <Columns className="lg:grid-cols-3">
-              {NOTIFY_RESOURCE_RULES.map(rule => thresholdField(rule, true))}
+              {fields(NOTIFY_RESOURCE_RULES, true)}
             </Columns>
             <Field label="全局告警生效节点分组（留空表示全部节点分组）" hint="逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）">
               <Stack space={2}>

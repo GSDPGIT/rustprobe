@@ -22,16 +22,23 @@ import { toast } from "sonner"
 export const TEXT_BOX = "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30"
 export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
 
-export function copy(text: string, done = "已复制") {
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(text).then(() => toast.success(done), () => toast.error("复制失败"))
-    return
+function clipboardFallback(text: string) {
+  const write = (event: ClipboardEvent) => {
+    event.clipboardData?.setData("text/plain", text)
+    event.preventDefault()
   }
-  const handler = (ev: ClipboardEvent) => { ev.clipboardData?.setData("text/plain", text); ev.preventDefault() }
-  document.addEventListener("copy", handler)
-  const copied = document.execCommand("copy")
-  document.removeEventListener("copy", handler)
-  return copied ? toast.success(done) : toast.error("复制失败")
+  document.addEventListener("copy", write)
+  try {
+    return document.execCommand("copy")
+  } finally {
+    document.removeEventListener("copy", write)
+  }
+}
+
+export function copy(text: string, done = "已复制") {
+  const notify = (ok: boolean) => ok ? toast.success(done) : toast.error("复制失败")
+  if (!navigator.clipboard) return notify(clipboardFallback(text))
+  void navigator.clipboard.writeText(text).then(() => notify(true), () => notify(false))
 }
 
 export function Segments<K extends string>({ label, options, value, onPick }: { label: string; options: { key: K; label: ReactNode }[]; value: K; onPick: (key: K) => void }) {
@@ -67,41 +74,44 @@ export function Help({ children, width = "max-w-64" }: { children: ReactNode; wi
   )
 }
 
-type FieldProps = {
+type Caption = {
   label: string
   hint?: string
   help?: ReactNode
   helpWidth?: string
-  action?: ReactNode
-  className?: string
-  children: ReactNode
 }
 
-export function Field({ label, hint, help, helpWidth, action, className = "", children }: FieldProps) {
-  const titleNode = <Flow gap={1.5}><Label className="text-sm font-medium">{label}</Label>{help && <Help width={helpWidth}>{help}</Help>}</Flow>
+type FieldProps = Caption & { action?: ReactNode; className?: string; children: ReactNode }
+const helpFor = ({ help, helpWidth }: Caption) => help && <Help width={helpWidth}>{help}</Help>
+const hintFor = ({ hint }: Caption) => hint && (
+  <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>
+)
+
+export function Field({ action, className = "", children, ...caption }: FieldProps) {
+  const heading = <Flow gap={1.5}><Label className="text-sm font-medium">{caption.label}</Label>{helpFor(caption)}</Flow>
   return (
     <div className={`space-y-2 ${className}`}>
-      {action ? <Flow split gap={0}>{titleNode}{action}</Flow> : titleNode}
+      {action ? <Flow split gap={0}>{heading}{action}</Flow> : heading}
       {children}
-      {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
+      {hintFor(caption)}
     </div>
   )
 }
 
-type TextFieldProps = Omit<FieldProps, "children" | "className"> &
-  Omit<ComponentProps<typeof Input>, "children" | "onChange" | "value"> & {
-    fieldClassName?: string
-    value: string | number
-    onValue: (value: string) => void
-  }
-
-export function TextField({ label, hint, help, helpWidth, action, fieldClassName, onValue, ...input }: TextFieldProps) {
-  return (
-    <Field label={label} hint={hint} help={help} helpWidth={helpWidth} action={action} className={fieldClassName}>
-      <Input {...input} onChange={(event) => onValue(event.target.value)} />
-    </Field>
-  )
+type TextFieldProps = Caption & Omit<ComponentProps<typeof Input>, "children" | "onChange" | "value"> & {
+  action?: ReactNode
+  fieldClassName?: string
+  value: string | number
+  onValue: (value: string) => void
 }
+
+export const TextField = ({
+  label, hint, help, helpWidth, action, fieldClassName, onValue, ...input
+}: TextFieldProps) => (
+  <Field {...{ label, hint, help, helpWidth, action }} className={fieldClassName}>
+    <Input {...input} onChange={event => onValue(event.target.value)} />
+  </Field>
+)
 
 // Identifiers are literal values, not prose. Keep case styling separate from
 // normalization: controlled inputs must preserve the user's in-progress text.
@@ -115,46 +125,53 @@ export function LiteralField({ styleKey = "plain", ...props }: TextFieldProps & 
   return <TextField spellCheck={false} className={literalStyles[styleKey]} {...props} />
 }
 
-export function CatalogField<K extends string>({ label, catalog, value, onPick }: {
-  label: string
+type Catalog<K extends string> = {
   catalog: Record<K, { label: string }>
   value: K
   onPick: (key: K) => void
-}) {
-  const keys = Object.keys(catalog) as K[]
-  return (
-    <Field label={label}>
-      <Choice value={value} onValueChange={key => onPick(key as K)}>
-        {keys.map(key => <SelectItem key={key} value={key}>{catalog[key].label}</SelectItem>)}
-      </Choice>
-    </Field>
-  )
 }
 
-export function SwitchRow({ label, hint, extra, help, helpWidth, checked, onChange }: { label: string; hint?: string; extra?: ReactNode; help?: ReactNode; helpWidth?: string; checked: boolean; onChange: (on: boolean) => void }) {
-  const id = useId()
+export const CatalogField = <K extends string>({ catalog, value, onPick, ...caption }: Catalog<K> & Caption) => (
+  <Field {...caption}>
+    <Choice value={value} onValueChange={key => onPick(key as K)}>
+      {(Object.keys(catalog) as K[]).map(key => <SelectItem key={key} value={key}>{catalog[key].label}</SelectItem>)}
+    </Choice>
+  </Field>
+)
+
+type SwitchValue = { checked: boolean; onChange: (on: boolean) => void; disabled?: boolean }
+
+export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Caption & SwitchValue & { extra?: ReactNode }) {
+  const labelId = useId()
   return (
     <Flow align="start">
-      <Switch aria-labelledby={id} checked={checked} onCheckedChange={onChange} className="mt-0.5" />
+      <Switch aria-labelledby={labelId} {...{ checked, disabled }} onCheckedChange={onChange} className="mt-0.5" />
       <Stack space={1}>
         <div className="text-sm leading-snug text-balance">
-          <span id={id}>{label}</span>
-          {help && <span className="ml-1.5 inline-flex align-middle"><Help width={helpWidth}>{help}</Help></span>}
+          <span id={labelId}>{caption.label}</span>
+          {caption.help && <span className="ml-1.5 inline-flex align-middle">{helpFor(caption)}</span>}
         </div>
-        {hint && <p className="text-xs leading-relaxed text-muted-foreground break-keep wrap-anywhere">{hint}</p>}
+        {hintFor(caption)}
         {extra}
       </Stack>
     </Flow>
   )
 }
 
-export function OptionRow({ title, hint, toggle = false, below, children }: { title: ReactNode; hint?: ReactNode; toggle?: boolean; below?: ReactNode; children: ReactNode }) {
+type OptionProps = { title: ReactNode; hint?: ReactNode; below?: ReactNode } & (SwitchValue | { children: ReactNode })
+
+export function OptionRow(props: OptionProps) {
+  const { title, hint, below } = props
+  const toggle = "checked" in props
   const Wrap = toggle ? "label" : "div"
+  const control = toggle
+    ? <Switch checked={props.checked} disabled={props.disabled} onCheckedChange={props.onChange} />
+    : props.children
   return (
     <Flow column align="stretch" gap={0} className="rounded-lg border bg-muted/30 text-sm">
       <Wrap className={`flex flex-1 items-center justify-between gap-4 px-3 py-2.5 ${toggle ? "cursor-pointer" : ""}`}>
         <span><span className="block font-medium">{title}</span>{hint && <span className="mt-0.5 block text-xs text-muted-foreground">{hint}</span>}</span>
-        {children}
+        {control}
       </Wrap>
       {below && <div className="border-t px-3 pt-3 pb-3.5">{below}</div>}
     </Flow>

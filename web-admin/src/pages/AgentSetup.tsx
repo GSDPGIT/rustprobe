@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
+import { type ReactNode, useEffect, useState } from "react"
 import { Copy } from "lucide-react"
 import { toast } from "sonner"
 import { ConfirmDialog, copy, Field, OptionRow, TextField } from "@/components/FieldKit"
@@ -10,61 +10,15 @@ import {
   Input,
   Modal,
   Stack,
-  Switch,
-} from "@/components/ui"
-import { api, badIfaceName, currentIface, type IfaceChoice, ifaceChoice, ifaceSpec, type Node } from "@/lib/controlClient"
+  } from "@/components/ui"
+import { api, compileIfaces, currentIface, type IfaceChoice, ifaceChoice, type Node } from "@/lib/controlClient"
 import { type CommandPlatform, installCommand, registerCommand } from "@/lib/agentCommands"
-import { type Settings, useSettings } from "@/lib/siteOptions"
+import { type Registration, useSettings } from "@/lib/siteOptions"
 import { CommandPanel } from "@/pages/shared/PagePrimitives"
 
 const OS_MODES: { key: CommandPlatform; label: string }[] = [{ key: "unix", label: "Linux / macOS / BSD" }, { key: "windows", label: "Windows (PowerShell)" }]
 const OS_NOTES: Record<CommandPlatform, string> = { unix: "以 root 执行，需 OpenSSL 3。FreeBSD 需手动提供自建 Agent。", windows: "在管理员 PowerShell 中执行，需 OpenSSL 3。" }
 const PUBKEY_RE = /^([0-9a-fA-F]{64}|[A-Za-z0-9+/_-]{43}={0,2})$/
-
-export function useRegisterWindow(enabled = true) {
-  const [key, setKey] = useState("")
-  const [endsAt, setEndsAt] = useState(0)
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
-  const revRef = useRef(0)
-
-  const setWin = useCallback((k: string, ttl: number) => {
-    const t = Math.floor(Date.now() / 1000)
-    setKey(k); setNowSec(t); setEndsAt(t + ttl)
-  }, [])
-
-  const sync = useCallback(() => {
-    if (!enabled) return
-    const rev = ++revRef.current
-    api<Settings>("/settings").then((cfg) => { if (rev === revRef.current) setWin(String(cfg.register_key ?? ""), Number(cfg.register_left ?? 0)) }).catch(() => {})
-  }, [enabled, setWin])
-
-  useEffect(() => { if (enabled) sync() }, [enabled, sync])
-
-  const active = key !== "" && endsAt > nowSec
-  useEffect(() => {
-    if (!active) return
-    let timer: ReturnType<typeof setInterval> | null = null
-    const tick = () => setNowSec(Math.floor(Date.now() / 1000))
-    const stop = () => { if (timer) { clearInterval(timer); timer = null } }
-    const start = () => { if (document.visibilityState === "visible" && !timer) timer = setInterval(tick, 1000) }
-    const onVis = () => { if (document.visibilityState === "visible") { tick(); start() } else stop() }
-    start()
-    document.addEventListener("visibilitychange", onVis)
-    return () => { stop(); document.removeEventListener("visibilitychange", onVis) }
-  }, [active])
-
-  return {
-    key, left: key === "" ? 0 : Math.max(0, endsAt - nowSec), sync,
-    async open() {
-      try { const r = await api<{ register_key: string; register_left: number }>("/register-window", { method: "POST" }); revRef.current++; setWin(r.register_key, r.register_left) }
-      catch (e) { toast.error((e as Error).message) }
-    },
-    async close() {
-      try { await api("/register-window", { method: "DELETE" }); revRef.current++; setKey(""); setEndsAt(0); toast.success("注册窗口已关闭") }
-      catch (e) { toast.error((e as Error).message) }
-    },
-  }
-}
 
 function ifaceLabel(raw: string): string {
   const c = ifaceChoice(raw)
@@ -78,8 +32,7 @@ function useDeployFlags(baseInterval?: number | null, baseIface?: string) {
 
   const [ifOn, setIfOn] = useState(Boolean(baseIface))
   const [ifVal, setIfVal] = useState<IfaceChoice>(() => ifaceChoice(baseIface ?? ""))
-  const ifErr = ifOn ? badIfaceName(ifVal) : undefined
-  const ifCompiled = ifaceSpec(ifVal)
+  const { error: ifErr, spec: ifCompiled } = ifOn ? compileIfaces(ifVal) : { spec: null }
 
   const { s } = useSettings(true)
   const defaultKey = String(s?.ops_pubkey ?? "").trim()
@@ -92,7 +45,7 @@ function useDeployFlags(baseInterval?: number | null, baseIface?: string) {
 
   return {
     interval: { text: ivText, set: setIvRaw, current: baseInterval, flag: ivFlag },
-    iface: { on: ifOn, setOn: setIfOn, value: ifVal, setValue: setIfVal, current: baseIface, error: ifErr, valid: !ifErr, flag: ifOn && ifCompiled !== null ? ifCompiled : undefined },
+    iface: { on: ifOn, setOn: setIfOn, value: ifVal, setValue: setIfVal, current: baseIface, error: ifErr, valid: !ifErr, flag: ifCompiled ?? undefined },
     pubkey: { on: pkOn, setOn: setPkOnRaw, value: pkText, setValue: setPkTextRaw, configured: defaultKey, valid: pkOk, flag: pkOnRaw === false ? "" : pkOn && pkOk && pkTrim ? pkTrim : undefined },
   }
 }
@@ -112,7 +65,6 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
       <OptionRow
         title="指定统计的网卡"
         hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
-        toggle
         below={iface.on && (
           <Stack space={2.5}>
             <Columns gap={3}>
@@ -122,23 +74,16 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: ReturnType<typ
             </Columns>
             <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
           </Stack>
-        )}
-      >
-        <Switch checked={iface.on} onCheckedChange={iface.setOn} />
-      </OptionRow>
+        )} checked={iface.on} onChange={iface.setOn} />
       <OptionRow
         title="注入零信任运维公钥 (--admin-pubkey)"
         hint={pubkey.on ? (pubkey.configured ? "已自动带入「设置」页配置的 Ed25519 公钥，装好即可使用进程巡检与服务重启" : "填入 64 位十六进制或 Base64URL 公钥") : "手动关闭会清除 Agent 上的运维公钥；未设置时沿用原有公钥"}
-        toggle
         below={pubkey.on && (
           <Stack space={1.5}>
             <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
             {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
           </Stack>
-        )}
-      >
-        <Switch checked={pubkey.on} onCheckedChange={pubkey.setOn} />
-      </OptionRow>
+        )} checked={pubkey.on} onChange={pubkey.setOn} />
     </section>
   )
 }
@@ -163,7 +108,7 @@ function DeploymentDialog({ title, description, nestedDialog, cmd, onClose, chil
   )
 }
 
-export function RegisterDialog({ site, reg, onClose }: { site: string; reg: ReturnType<typeof useRegisterWindow>; onClose: () => void }) {
+export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Registration; onClose: () => void }) {
   const [plat, setPlat] = useState<CommandPlatform>("unix")
   const [nodeName, setNodeName] = useState("")
   const opts = useDeployFlags()

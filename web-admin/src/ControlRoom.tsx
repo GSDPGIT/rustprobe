@@ -5,6 +5,7 @@ import { Admin } from "@/components/ConsoleFrame"
 import { Login } from "@/components/SignInPanel"
 import { Flow, Badge, Button, Skeleton, Stack, TooltipProvider } from "@/components/ui"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/controlClient"
+import { useResource } from "@/lib/useCollection"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
 
 clearSessionPrivateKey()
@@ -27,6 +28,12 @@ const THEME_TOOLTIPS: Record<ThemeChoice, string> = { light: "主题：亮色（
 const SYS_DARK_MQ = matchMedia("(prefers-color-scheme: dark)")
 
 const canonicalPath = (p: string) => (p === "/admin" || p === "/admin/" ? "/admin/nodes" : p.replace(/\/$/, "") || "/admin/nodes")
+
+const loadAccount = () => api<Me>("/me")
+const watchDark = (notify: () => void) => {
+  SYS_DARK_MQ.addEventListener("change", notify)
+  return () => SYS_DARK_MQ.removeEventListener("change", notify)
+}
 
 function useRouteState() {
   const [cur, setCur] = useState(() => {
@@ -51,7 +58,7 @@ function useThemeToggle() {
   const [choice, setChoice] = useState<ThemeChoice>(() => {
     try { const v = localStorage.getItem("theme"); return v === "light" || v === "dark" ? v : "system" } catch { return "system" }
   })
-  const osDark = useSyncExternalStore((fn) => { SYS_DARK_MQ.addEventListener("change", fn); return () => SYS_DARK_MQ.removeEventListener("change", fn) }, () => SYS_DARK_MQ.matches)
+  const osDark = useSyncExternalStore(watchDark, () => SYS_DARK_MQ.matches)
   const isDark = choice === "system" ? osDark : choice === "dark"
 
   useEffect(() => {
@@ -63,13 +70,14 @@ function useThemeToggle() {
     s.remove()
   }, [isDark])
 
-  const step = useCallback(() => {
-    setChoice((prev) => {
-      const next = CYCLE_ORDER[prev]
-      try { if (next === "system") localStorage.removeItem("theme"); else localStorage.setItem("theme", next) } catch {}
-      return next
-    })
-  }, [])
+  const step = () => {
+    const next = CYCLE_ORDER[choice]
+    try {
+      if (next === "system") localStorage.removeItem("theme")
+      else localStorage.setItem("theme", next)
+    } catch { /* Private browsing may deny local persistence. */ }
+    setChoice(next)
+  }
 
   return { choice, isDark, step }
 }
@@ -90,32 +98,27 @@ function ShellBody({ path, go, me, reloadMe }: { path: string; go: (to: string) 
   )
 }
 
+const AccountPending = ({ message, retry }: { message?: string; retry: () => void }) => (
+  <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
+    {message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}
+  </div>
+)
+
 export default function App() {
   const [path, go] = useRouteState()
   const { choice, isDark, step } = useThemeToggle()
-  const [me, setMe] = useState<Me | null>(null)
-  const [err, setErr] = useState("")
-
-  const reloadMe = useCallback(() => api<Me>("/me").then((r) => { setMe(r); setErr("") }).catch((e: Error) => setErr(e.message)), [])
-  useEffect(() => { void reloadMe() }, [reloadMe])
+  const { data: me, error, refresh: reloadMe } = useResource(loadAccount)
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
-  if (!me) {
-    return (
-      <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
-        {err ? <Stack space={3} className="text-center"><p role="alert">加载失败：{err}</p><Button onClick={reloadMe}>重试</Button></Stack> : "加载中…"}
-      </div>
-    )
-  }
+  if (!me) return <AccountPending message={error?.message} retry={reloadMe} />
 
-  if (!me.authed) {
-    return (
-      <>
-        <Login me={me} onDone={() => { void reloadMe(); refreshNodes(); go("/admin/nodes") }} />
-        <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
-      </>
-    )
+  const notices = <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
+  const signedIn = () => {
+    void reloadMe()
+    refreshNodes()
+    go("/admin/nodes")
   }
+  if (!me.authed) return <><Login me={me} onDone={signedIn} />{notices}</>
 
   const signOut = async () => { clearSessionPrivateKey(); await api("/auth/logout", { method: "POST" }).catch(() => {}); location.href = "/" }
   const role: UserRole = me.role ?? "admin"
@@ -139,7 +142,7 @@ export default function App() {
           </Flow>
         </header>
         <ShellBody path={path} go={go} me={me} reloadMe={reloadMe} />
-        <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
+        {notices}
       </div>
     </TooltipProvider>
   )
