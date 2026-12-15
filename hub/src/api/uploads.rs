@@ -26,9 +26,9 @@ pub(super) struct Chunk {
 
 #[derive(Deserialize)]
 pub struct ChunkRequest {
-    pub(crate) upload_id: String,
+    upload_id: String,
     #[serde(flatten)]
-    pub(crate) chunk: Chunk,
+    chunk: Chunk,
 }
 
 struct UploadSlot {
@@ -96,7 +96,7 @@ async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body)
     Ok(written)
 }
 
-pub(crate) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: Body) -> anyhow::Result<u64> {
+pub(super) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: Body) -> anyhow::Result<u64> {
     require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / 1024 / 1024);
     require!(chunk.offset <= chunk.total, "分片位置越过了文件末尾");
     let initial = chunk.offset == 0;

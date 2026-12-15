@@ -87,8 +87,7 @@ fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16], header: &[u8; 5]) 
     Ok(LessSafeKey::new(unbound))
 }
 
-/// Compresses `raw_db` with gzip and seals it into an `RPBK1` AEAD blob:
-/// `b"RPBK1" (5) || salt (16) || nonce (12) || ciphertext || poly1305_tag (16)`.
+// ---- Pure-Rust AWS Signature Version 4 (`s3` `PUT`) ----
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     let tag = hmac::sign(&k, data);
@@ -635,6 +634,8 @@ mod tests {
     use ring::aead::{Aad, Nonce};
     use super::format::LEGACY as BACKUP_MAGIC;
 
+    /// Compresses `raw_db` with gzip and seals it into an `RPBK1` AEAD blob:
+    /// `b"RPBK1" (5) || salt (16) || nonce (12) || ciphertext || poly1305_tag (16)`.
     fn encrypt_backup_blob(raw_db: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(raw_db)?;
@@ -678,8 +679,6 @@ mod tests {
         flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut out)?;
         Ok(out)
     }
-
-    // ---- Pure-Rust AWS Signature Version 4 (`s3` `PUT`) ----
 
     #[test]
     fn streaming_backup_preserves_snapshot_and_key() {
