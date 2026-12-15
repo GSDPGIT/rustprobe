@@ -100,10 +100,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const large = visible.length > 150 && typeof IntersectionObserver !== "undefined"
   useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
 
-  // Retain a representative first screen for native table auto-layout.
-  // Recycling every row lets short samples resize the columns on jumps.
-  const eagerRows = large ? Math.min(24, Math.max(15, Math.ceil(innerHeight / 61))) : 0
-  const observe = useMemo(() => large ? fleetWindow(visible) : null, [large, visible])
+  const viewport = large ? innerHeight : 0
+  const slots = useMemo(() => large ? fleetWindow(visible, viewport) : null, [large, visible, viewport])
   const anchors = useMemo(() => large && fontsReady ? widthAnchors(visible) : null, [large, fontsReady, visible])
   const rankMap = useMemo(() => {
     const ranks = new Map<number, number>()
@@ -290,7 +288,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         }>
           {visible.map((node, index) => (
             <FleetRow key={node.id} node={node} rank={rankMap.get(node.id) ?? 1}
-              observe={!fullTable && index >= eagerRows && !anchors?.has(node.id) ? observe : null}
+              observe={slots && !fullTable && index >= slots.eager && !anchors?.has(node.id) ? slots.observe : null}
               selected={rawPicked.has(node.id)} totalCount={drag.ids.length}
               rowClass={drag.rowClass} dragged={drag.activeId === node.id || undefined}
               thresholds={thresholds} filtering={filtering} refused={Boolean(refusal)}

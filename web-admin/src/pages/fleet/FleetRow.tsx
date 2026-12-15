@@ -247,8 +247,20 @@ export function widthAnchors(rows: Node[]) {
 // incremental scrolling smooth without mounting two extra rows on jumps.
 const compactSlots = slotObserver(4, flushSync)
 const variableSlots = slotObserver(84, flushSync, 8)
-const variableHeight = (n: Node) => Boolean(n.metrics) || (n.addresses?.length ?? 0) > 1
-export const fleetWindow = (nodes: Node[]) => nodes.some(variableHeight) ? variableSlots : compactSlots
+const compactHeight = 61
+const rowHeight = (n: Node) => (n.metrics || (n.addresses?.length ?? 0) > 1) ? 81 : compactHeight
+
+// Keep one screen for table auto-layout. Count the same reserved pixels
+// as the offscreen slots, rather than treating every metrics row as compact.
+export function fleetWindow(nodes: Node[], height: number) {
+  let budget = Math.max(15 * compactHeight, height)
+  let eager = 0
+  while (budget > 0 && eager < 24 && eager < nodes.length) {
+    budget -= rowHeight(nodes[eager++])
+  }
+  const observe = nodes.some(n => rowHeight(n) !== compactHeight) ? variableSlots : compactSlots
+  return { eager, observe }
+}
 
 // Keep the actual tr for hit testing, scroll targets and the complete order.
 // Only mounted rows build the formatted model and interactive cells.
@@ -272,7 +284,7 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   return (
     <tr {...appearance} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
-      style={mount ? undefined : { height: spacer || (variableHeight(node) ? 81 : 61) }}>
+      style={mount ? undefined : { height: spacer || rowHeight(node) }}>
       {mount && <FleetCells row={buildRowModel(props)} />}
     </tr>
   )
@@ -305,9 +317,29 @@ const cells = {
   actions: cellProps("text-right whitespace-nowrap"),
 }
 
+// Preserve the separate unit text run: joining it changes glyph placement.
+function reading(title: string, label: string, pct: number, warn = 80, crit = 92, star = false) {
+  return (
+    <span title={title}>
+      <span className="text-muted-foreground">{label}</span>
+      <span className={levelTextClass(pct, warn, crit, true)}>{pct}%</span>
+      {star && <span className="ml-0.5 text-near">*</span>}
+    </span>
+  )
+}
+
+const onlineBadge = <Badge variant="default" className="font-normal">在线</Badge>
+const offlineBadge = <Badge variant="secondary" className="font-normal">离线</Badge>
+const privateBadge = <Badge variant="outline" className="font-normal">不公开</Badge>
+
 const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
   const isAdmin = row.role === "admin"
   const canOp = isAdmin || row.role === "operator"
+  const warnings = row.warnings.map(({ text, tone }) => {
+    const size = row.live ? "px-1" : "px-1.5 py-0.5"
+    const color = tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"
+    return <span key={text} className={`rounded ${size} text-[10px] font-medium ${color}`}>{text}</span>
+  })
   return (
     <>
       {canOp && (
@@ -340,8 +372,8 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
       <td {...cells.plain}><IpColumn items={row.addresses} /></td>
       <td {...cells.plain}>
         <Flow column gap={1} className="w-fit min-w-14">
-          {row.mutedFor ? <Badge variant="outline" title={`计划维护中，剩余 ${row.mutedFor}`} className="border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300">维护中</Badge> : <Badge variant={row.online ? "default" : "secondary"} className="font-normal">{row.online ? "在线" : "离线"}</Badge>}
-          {!row.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
+          {row.mutedFor ? <Badge variant="outline" title={`计划维护中，剩余 ${row.mutedFor}`} className="border-cyan-500/40 bg-cyan-500/10 font-normal text-cyan-700 dark:text-cyan-300">维护中</Badge> : row.online ? onlineBadge : offlineBadge}
+          {!row.isPublic && privateBadge}
           {(row.mutedFor || row.offlineFor) && <Flow align="stretch" gap={0} className="w-14 justify-center"><span className={`tnum text-xs whitespace-nowrap ${row.mutedFor ? "text-cyan-700 dark:text-cyan-300" : "text-muted-foreground"}`}>{row.mutedFor || row.offlineFor}</span></Flow>}
         </Flow>
       </td>
@@ -349,20 +381,20 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         {row.live ? (
           <Stack space={1}>
             <Flow wrap gap={0} className="gap-x-2.5 gap-y-0.5 text-xs">
-              <span title={row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率"}><span className="text-muted-foreground">C </span><span className={levelTextClass(row.cpuPct, 75, 90, true)}>{row.cpuPct}%</span>{row.stealWarn && <span className="ml-0.5 text-near">*</span>}</span>
-              <span title="内存使用率"><span className="text-muted-foreground">M </span><span className={levelTextClass(row.memPct, 80, 92, true)}>{row.memPct}%</span></span>
-              <span title="磁盘最高使用率"><span className="text-muted-foreground">D </span><span className={levelTextClass(row.diskPct, 80, 92, true)}>{row.diskPct}%</span></span>
+              {reading(row.stealWarn ? "CPU 使用率（存在较高超售 Steal，点击右侧监控查看明细）" : "CPU 使用率", "C ", row.cpuPct, 75, 90, row.stealWarn)}
+              {reading("内存使用率", "M ", row.memPct)}
+              {reading("磁盘最高使用率", "D ", row.diskPct)}
               {row.tempText && <span title="CPU / SoC 温度" className={row.tempTone || "text-muted-foreground"}>{row.tempText}</span>}
             </Flow>
             <Flow wrap gap={0} className="gap-x-2 gap-y-0.5 text-[11px] whitespace-nowrap text-muted-foreground">
               <span>↑ {row.txRate}</span><span>↓ {row.rxRate}</span>
               {row.gpuTag && <span className="rounded bg-violet-500/10 px-1 text-[10px] text-violet-700 dark:text-violet-300">{row.gpuTag}</span>}
               {row.containerTag && <span className={`rounded px-1 text-[10px] ${row.containerWarn ? "bg-near/15 font-medium text-near" : "bg-muted text-muted-foreground"}`} title="运行中容器 / 总容器数">🐳 {row.containerTag}</span>}
-              {row.warnings.map((w) => <span key={w.text} className={`rounded px-1 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}
+              {warnings}
             </Flow>
           </Stack>
-        ) : row.warnings.length ? (
-          <Flow wrap gap={1}>{row.warnings.map((w) => <span key={w.text} className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${w.tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"}`}>{w.text}</span>)}</Flow>
+        ) : warnings.length ? (
+          <Flow wrap gap={1}>{warnings}</Flow>
         ) : missingValue}
       </td>
       <td {...cells.traffic}><span className={`whitespace-nowrap ${row.quotaTone}`}>{row.usedText}</span> <span className="whitespace-nowrap text-muted-foreground">/ {row.limitText}</span></td>
