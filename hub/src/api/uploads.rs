@@ -50,11 +50,6 @@ pub(crate) struct UploadTarget {
     pub(crate) staged: String,
 }
 
-pub(crate) enum ChunkOutcome {
-    Pending(u64),
-    Complete(String),
-}
-
 async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body) -> anyhow::Result<u64> {
     let mut stream = body.into_data_stream();
     let mut written = 0_u64;
@@ -107,13 +102,15 @@ pub(crate) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: B
     }
 }
 
+// Return a staged file only for a complete upload. Every other outcome
+// already has an HTTP response, including successful partial chunks.
 pub(crate) async fn accept_chunk(
     app: &App,
     headers: &HeaderMap,
     query: ChunkRequest,
     body: Body,
     target: UploadTarget,
-) -> Result<ChunkOutcome, Response> {
+) -> Result<String, Response> {
     let Some(session) = current_session(headers) else {
         return Err(answer(StatusCode::UNAUTHORIZED, "请重新登录"));
     };
@@ -162,7 +159,7 @@ pub(crate) async fn accept_chunk(
         }
     };
     if received < chunk.total {
-        return Ok(ChunkOutcome::Pending(received));
+        return Err(Json(json!({ "received": received })).into_response());
     }
 
     if !app.db.session_meta(&session).is_some_and(|m| m.role == "admin") {
@@ -175,7 +172,7 @@ pub(crate) async fn accept_chunk(
         let _ = std::fs::remove_file(&target.incoming);
         return Err(fail(err));
     }
-    Ok(ChunkOutcome::Complete(target.staged))
+    Ok(target.staged)
 }
 
 fn temp_beside_db(app: &App, tag: &str) -> String {
@@ -264,8 +261,7 @@ pub async fn db_restore(
         staged: temp_beside_db(&app, "restoring"),
     };
     let staged = match accept_chunk(&app, &headers, query, body, target).await {
-        Ok(ChunkOutcome::Complete(path)) => path,
-        Ok(ChunkOutcome::Pending(received)) => return Json(json!({ "received": received })).into_response(),
+        Ok(path) => path,
         Err(resp) => return resp,
     };
     match apply_staged_restore(&app, &staged, permit).await {

@@ -17,6 +17,10 @@ pub(crate) fn record(id: i64) -> Response {
     Json(json!({ "ok": true, "id": id })).into_response()
 }
 
+pub(crate) fn empty(result: anyhow::Result<()>) -> Response {
+    result.map_or_else(fail, |()| axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
 pub(crate) fn acknowledge(result: anyhow::Result<()>) -> Response {
     result.map_or_else(fail, |()| ok())
 }

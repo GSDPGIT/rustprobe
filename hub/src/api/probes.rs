@@ -1,7 +1,6 @@
 //! Ping / HTTP / ICMP probe task management and per-node assignment handlers.
 
 use crate::api::endpoint::*;
-use std::collections::HashSet;
 use std::net::IpAddr;
 
 use super::reply;
@@ -106,32 +105,23 @@ pub(crate) fn valid_probe_target(kind: &str, target: &str) -> bool {
 }
 
 pub async fn ping_tasks_view(viewer: ViewerUser, State(app): State<Shared>) -> Response {
-    let mut tasks = match app.db.ping_tasks() {
-        Ok(rows) => rows,
-        Err(err) => return fail(err),
-    };
-    if viewer.0.role != "admin" {
-        let nodes = match app.db.nodes() {
-            Ok(list) => list,
-            Err(err) => return fail(err),
-        };
-        let permitted: HashSet<i64> = nodes
-            .iter()
-            .filter(|n| viewer.0.allows_group(&n.group))
-            .map(|n| n.id)
-            .collect();
-        tasks.retain_mut(|task| {
-            let before = task.nodes.len();
-            task.nodes.retain(|nid| permitted.contains(nid));
-            if task.nodes.len() != before {
-                task.last_status = None;
-                task.last_cert_days = None;
-                task.last_jitter = None;
-            }
-            !task.nodes.is_empty()
-        });
-    }
-    Json(json!({ "tasks": tasks })).into_response()
+    let visible = app.db.ping_tasks().and_then(|mut tasks| {
+        if viewer.0.role != "admin" {
+            let permitted = app.db.visible_node_ids(&viewer.0)?;
+            tasks.retain_mut(|task| {
+                let before = task.nodes.len();
+                task.nodes.retain(|id| permitted.contains(id));
+                if task.nodes.len() != before {
+                    task.last_status = None;
+                    task.last_cert_days = None;
+                    task.last_jitter = None;
+                }
+                !task.nodes.is_empty()
+            });
+        }
+        Ok(tasks)
+    });
+    reply::field("tasks", visible)
 }
 
 pub async fn reorder_ping_tasks(Admin(app): Admin, Json(order): Json<Order>) -> Response {
@@ -165,46 +155,37 @@ pub async fn save_ping_task(Admin(app): Admin, Json(mut task): Json<PingTask>) -
         return bad("目标里有不可见的字符，删掉重新输入");
     }
 
-    match task.kind.as_str() {
-        "http" => {
-            if !is_http_target(&task.target) {
-                return bad("HTTP 探测目标要写成完整的 http:// 或 https:// 地址");
-            }
-            if task.expect_code != 0 && !(100..=599).contains(&task.expect_code) {
-                return bad("期望状态码要填 0（默认 2xx/3xx）或 100 到 599 之间的整数");
-            }
-            if task.expect_keyword.chars().count() > 128 || task.expect_keyword.chars().any(char::is_control) {
-                return bad("响应关键字最多 128 个字，不能含控制字符");
-            }
+    if task.kind == "http" {
+        if !is_http_target(&task.target) {
+            return bad("HTTP 探测目标要写成完整的 http:// 或 https:// 地址");
         }
-        "icmp" => {
+        match task.expect_code {
+            0 | 100..=599 => {}
+            _ => return bad("期望状态码要填 0（默认 2xx/3xx）或 100 到 599 之间的整数"),
+        }
+        if task.expect_keyword.chars().count() > 128 || task.expect_keyword.chars().any(char::is_control) {
+            return bad("响应关键字最多 128 个字，不能含控制字符");
+        }
+    } else {
+        if task.kind == "icmp" {
             let Some(host) = clean_icmp_host(&task.target) else {
                 return bad("ICMP 探测目标必须是合法的公网 IP 或域名（若带端口会自动剥离）");
             };
             task.target = host;
-            task.expect_code = 0;
-            task.expect_keyword.clear();
+        } else if !is_tcp_target(&task.target) {
+            return bad("目标要写成「主机:端口」，例如 1.1.1.1:443 或 [2606:4700:4700::1111]:443");
         }
-        _ => {
-            if !is_tcp_target(&task.target) {
-                return bad("目标要写成「主机:端口」，例如 1.1.1.1:443 或 [2606:4700:4700::1111]:443");
-            }
-            task.expect_code = 0;
-            task.expect_keyword.clear();
-        }
+        task.expect_code = 0;
+        task.expect_keyword.clear();
     }
 
     if !(Db::MIN_PROBE_INTERVAL..=3_600).contains(&task.interval) {
         return bad(&format!("间隔要在 {} 到 3600 秒之间", Db::MIN_PROBE_INTERVAL));
     }
 
-    match app.db.save_ping_task(&task) {
-        Ok(id) => {
-            agent_ws::push_ping_tasks(&app, None);
-            Json(json!({ "id": id })).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    reply::field("id", app.db.save_ping_task(&task).inspect(|_| {
+        agent_ws::push_ping_tasks(&app, None);
+    }))
 }
 
 pub async fn update_ping_task(
@@ -256,11 +237,8 @@ pub async fn set_node_ping_tasks(
 }
 
 pub async fn delete_ping_task(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    match app.db_task(move |db| db.delete_ping_task(id)).await {
-        Ok(()) => {
-            agent_ws::push_ping_tasks(&app, None);
-            reply::ok()
-        }
-        Err(err) => fail(err),
-    }
+    let result = app.db_task(move |db| db.delete_ping_task(id)).await;
+    reply::acknowledge(result.inspect(|_| {
+        agent_ws::push_ping_tasks(&app, None);
+    }))
 }

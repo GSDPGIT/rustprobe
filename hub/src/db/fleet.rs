@@ -320,6 +320,12 @@ impl Db {
         self.inventory(Node::ORDERED, [])
     }
 
+    pub(crate) fn widget_nodes(&self) -> Result<Vec<(i64, String)>> {
+        read_rows(&self.conn(), "SELECT id, name FROM node ORDER BY sort, id", [], |row| {
+            Ok((row.get(0)?, row.get(1).unwrap_or_default()))
+        })
+    }
+
     pub(crate) fn billing_zones(&self) -> Result<Vec<(String, Option<String>)>> {
         let sql = "SELECT billing_timezone, name FROM node ORDER BY sort, id";
         read_rows(&self.conn(), sql, [], |row| Ok((row.get(0)?, Some(row.get(1)?))))
@@ -345,6 +351,18 @@ impl Db {
         read_optional(&self.conn(), sql, [id], |row| {
             Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
         })
+    }
+
+    pub(crate) fn alert_node(&self, id: i64) -> Result<Option<Node>> {
+        let sql = "SELECT name, group_name, probe_extra, mute_until FROM node WHERE id = ?1";
+        read_optional(&self.conn(), sql, [id], |row| Ok(Node {
+            id,
+            name: row.get(0).unwrap_or_default(),
+            group: row.get(1).unwrap_or_default(),
+            probe_extra: row.get(2).unwrap_or_default(),
+            mute_until: row.get(3).unwrap_or_default(),
+            ..Node::default()
+        }))
     }
 
     pub fn node(&self, id: i64) -> Result<Option<Node>> {

@@ -135,6 +135,7 @@ impl Db {
         })
     }
 
+    #[cfg(test)]
     pub fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
         self.push_check_in(&self.reader(), id, reveal_token)
     }
@@ -360,14 +361,17 @@ impl Db {
         id: i64,
         hours: i64,
         now: i64,
-        allow_private: bool,
+        viewer: Option<&SessionMeta>,
     ) -> Result<Option<Value>> {
         let hours = hours.clamp(1, 168);
         self.snapshot(|conn| {
-            let check = self.push_check_in(conn, id, false)?.filter(|c| allow_private || c.public);
+            // Check membership against the exact row used to build the chart.
+            let check = self.push_check_in(conn, id, false)?.filter(|c| {
+                viewer.map_or(c.public, |meta| meta.allows_group(&c.group_name))
+            });
             let Some(check) = check else { return Ok(None) };
             let visible = check.node_id.filter(|&node| {
-                allow_private || read_optional(conn, "SELECT public FROM node WHERE id = ?1", [node], |r| r.get(0))
+                viewer.is_some() || read_optional(conn, "SELECT public FROM node WHERE id = ?1", [node], |r| r.get(0))
                     .ok().flatten().unwrap_or(false)
             });
             let mut card = check.card(now, visible);
@@ -494,9 +498,17 @@ mod tests {
         assert_eq!(r3.node_id, Some(b));
         assert_eq!(r3.name, "Home→JP");
 
-        let hist = db.push_check_history(pm_id, 24, t0 + 180, false).unwrap().unwrap();
+        let hist = db.push_check_history(pm_id, 24, t0 + 180, None).unwrap().unwrap();
         assert_eq!(hist["stats"]["count"], 3);
         assert_eq!(hist["stats"]["latest_ms"], 50);
         assert!(!hist.to_string().contains(&tok));
+        let mut viewer = SessionMeta {
+            role: "viewer".into(), allowed_groups: "unrelated".into(),
+            username: "reader".into(), expires_at: 0, user_id: 1,
+        };
+        let scoped = |user: &SessionMeta| db.push_check_history(pm_id, 24, t0 + 180, Some(user)).unwrap();
+        assert!(scoped(&viewer).is_none());
+        viewer.allowed_groups = "*".into();
+        assert_eq!(scoped(&viewer).unwrap()["stats"], hist["stats"]);
     }
 }

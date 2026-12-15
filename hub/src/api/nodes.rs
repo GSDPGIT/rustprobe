@@ -284,10 +284,7 @@ pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> Response {
 }
 
 pub async fn close_register(Admin(app): Admin) -> Response {
-    match app.db.set_registration_window("", 0) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => fail(err),
-    }
+    super::reply::empty(app.db.set_registration_window("", 0))
 }
 
 // Comparing to a minimal patch also denies newly introduced writable fields

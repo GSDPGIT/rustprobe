@@ -802,7 +802,7 @@ async fn history_query<T: Serialize>(
 struct History {
     loss: Value,
     metrics: Vec<Value>,
-    ping: Vec<Value>,
+    ping: Vec<db::ProbePoint>,
     probe_meta: serde_json::Map<String, Value>,
     probes: serde_json::Map<String, Value>,
     step: i64,

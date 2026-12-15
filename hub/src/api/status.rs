@@ -46,10 +46,8 @@ pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     if !authed_same_origin && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    match app.db.public_incidents(None, Utc::now().timestamp()) {
-        Ok(list) => with_public_cors(Json(json!({ "incidents": list }))),
-        Err(err) => with_public_cors(fail(err)),
-    }
+    let incidents = app.db.public_incidents(None, Utc::now().timestamp());
+    with_public_cors(reply::field("incidents", incidents))
 }
 
 fn published_page(app: &App, raw: &str) -> Result<StatusPageRow, Response> {
@@ -104,10 +102,6 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
         .unwrap_or_default()
         .into_iter()
         .map(|w| {
-            let healthy = w.chain_ok.unwrap_or(true)
-                && w.dns_ok.unwrap_or(true)
-                && w.last_error.is_empty()
-                && w.cert_days.is_none_or(|d| d > 0);
             json!({
                 "id": w.id,
                 "name": w.name,
@@ -117,7 +111,7 @@ pub async fn public_status_page(State(app): State<Shared>, Path(raw_slug): Path<
                 "domain_days": w.domain_days,
                 "chain_ok": w.chain_ok,
                 "dns_ok": w.dns_ok,
-                "ok": healthy,
+                "ok": w.healthy(),
                 "last_check_at": w.last_check_at,
             })
         })
@@ -311,10 +305,7 @@ pub async fn admin_save_status_page(
     if let Some(Path(id)) = target {
         return super::updated(app.db.update_status_page(id, &input), id, "状态页不存在");
     }
-    match app.db.create_status_page(&input) {
-        Ok(id) => super::saved(id),
-        Err(err) => fail(err),
-    }
+    app.db.create_status_page(&input).map_or_else(fail, super::saved)
 }
 
 pub async fn admin_delete_status_page(
@@ -479,10 +470,8 @@ pub async fn subscribe_status_page(
         return with_public_cors(answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试"));
     }
     let ip = client_ip(&app, &headers, peer.ip());
-    match app.db.create_status_subscriber_from_client(&slug, kind, target, ip) {
-        Ok(id) => with_public_cors(Json(json!({ "ok": true, "id": id }))),
-        Err(err) => with_public_cors(fail(err)),
-    }
+    let saved = app.db.create_status_subscriber_from_client(&slug, kind, target, ip);
+    with_public_cors(saved.map_or_else(fail, super::saved))
 }
 
 pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {

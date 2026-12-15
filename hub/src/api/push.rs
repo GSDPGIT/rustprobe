@@ -38,13 +38,11 @@ use super::views::HistoryHours;
 
 pub async fn list_push_checks(viewer: ViewerUser, State(app): State<Shared>) -> Response {
     let reveal_tokens = viewer.0.role == "admin";
-    match app.db.push_checks(reveal_tokens) {
-        Ok(mut rows) => {
-            rows.retain(|row| viewer.0.allows_group(&row.group_name));
-            Json(json!({ "checks": rows })).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    let checks = app.db.push_checks(reveal_tokens).map(|mut rows| {
+        rows.retain(|row| viewer.0.allows_group(&row.group_name));
+        rows
+    });
+    reply::field("checks", checks)
 }
 
 pub async fn save_push_check(
@@ -83,63 +81,40 @@ pub async fn delete_push_check(Admin(app): Admin, Path(id): Path<i64>) -> Respon
     crate::api::changed(app.db.delete_push_check(id), Some("被动心跳监控不存在"))
 }
 
-pub async fn public_push_checks((State(app), headers): SiteRequest) -> Response {
-    let viewer = ViewerUser::from_headers(&app, &headers);
-    if viewer.is_none() && !app.public_page() {
-        return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
-    }
-    let authed = viewer.is_some();
-    let Ok(_permit) = HISTORY_GATE.try_acquire() else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询状态的请求太多，稍后再试"));
-    };
-    let now_ts = Utc::now().timestamp();
-    let job = app.db_task(move |db| {
-        let scope = viewer.as_ref().map(|viewer| &viewer.0).filter(|meta| meta.role != "admin");
-        db.public_push_checks(now_ts, authed, scope)
-    })
-    .await;
-    let resp = reply::field("checks", job);
-    if authed { resp } else { with_public_cors(resp) }
+pub async fn public_push_checks(request: SiteRequest) -> Response {
+    check_response(request, None).await
 }
 
 pub async fn push_check_history(
-    (State(app), headers): SiteRequest,
+    request: SiteRequest,
     Path(id): Path<i64>,
     Query(query): Query<HistoryHours>,
 ) -> Response {
+    check_response(request, Some((id, query.requested()))).await
+}
+
+async fn check_response((State(app), headers): SiteRequest, history: Option<(i64, i64)>) -> Response {
     let viewer = ViewerUser::from_headers(&app, &headers);
-    if viewer.is_none() && !app.public_page() {
+    let authed = viewer.is_some();
+    if !authed && !app.public_page() {
         return with_public_cors(answer(StatusCode::UNAUTHORIZED, "需要登录后查看"));
     }
-    let authed = viewer.is_some();
     let Ok(_permit) = HISTORY_GATE.try_acquire() else {
-        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试"));
+        let busy = if history.is_some() { "查询历史的请求太多，稍后再试" } else { "查询状态的请求太多，稍后再试" };
+        return with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, busy));
     };
-    let hours = query.requested().clamp(1, 168);
-    let now_ts = Utc::now().timestamp();
-    let job = app.db_task(move |db| {
-        let allow_private = match &viewer {
-            Some(ViewerUser(meta)) if meta.role == "admin" => true,
-            Some(ViewerUser(meta)) => {
-                let Some(mon) = db.push_check(id, false)? else {
-                    return anyhow::Ok(None);
-                };
-                if !meta.allows_group(&mon.group_name) {
-                    return anyhow::Ok(None);
-                }
-                true
-            }
-            None => false,
-        };
-        db.push_check_history(id, hours, now_ts, allow_private)
-    })
-    .await;
-    let resp = match job {
-        Ok(Some(payload)) => Json(payload).into_response(),
-        Ok(None) => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
-        Err(err) => fail(err),
-    };
-    if authed { resp } else { with_public_cors(resp) }
+    let now = Utc::now().timestamp();
+    let response = app.db_task(move |db| {
+        let scope = viewer.as_ref().map(|v| &v.0);
+        Ok(match history {
+            None => reply::field("checks", db.public_push_checks(now, authed, scope)),
+            Some((id, hours)) => match db.push_check_history(id, hours, now, scope)? {
+                Some(payload) => Json(payload).into_response(),
+                None => answer(StatusCode::NOT_FOUND, "被动心跳监控不存在"),
+            },
+        })
+    }).await.unwrap_or_else(fail);
+    if authed { response } else { with_public_cors(response) }
 }
 
 pub async fn push_heartbeat(

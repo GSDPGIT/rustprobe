@@ -140,15 +140,25 @@ macro_rules! node_changes {
 
         impl NodePatch {
             pub(super) fn apply(&self, tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> anyhow::Result<bool> {
-                let mut statement = tx.prepare_cached(concat!(
-                    "UPDATE node SET expires_at = CASE WHEN ? THEN ? ELSE expires_at END",
-                    $(", ", column!($field $(as $col)?), " = COALESCE(?, ", column!($field $(as $col)?), ")"),+,
-                    " WHERE id IN (SELECT value FROM json_each(?))"
-                ))?;
-                let expiry = self.expires_at.as_ref().and_then(Option::as_deref);
-                let affected = statement.execute(rusqlite::params![
-                    self.expires_at.is_some(), expiry, $(self.$field,)+ serde_json::to_string(ids)?
-                ])?;
+                // Bind only supplied columns. Column names come exclusively from
+                // the allowlist above, in declaration order for the statement cache.
+                let mut updates = Vec::new();
+                let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                if let Some(value) = &self.expires_at {
+                    updates.push("expires_at = ?");
+                    args.push(value);
+                }
+                $(if let Some(value) = &self.$field {
+                    updates.push(concat!(column!($field $(as $col)?), " = ?"));
+                    args.push(value);
+                })+
+                if updates.is_empty() {
+                    updates.push("expires_at = expires_at");
+                }
+                let sql = format!("UPDATE node SET {} WHERE id IN (SELECT value FROM json_each(?))", updates.join(", "));
+                let selection = serde_json::to_string(ids)?;
+                args.push(&selection);
+                let affected = tx.prepare_cached(&sql)?.execute(args.as_slice())?;
                 Ok(super::covers_selection(ids, affected))
             }
         }
@@ -624,6 +634,13 @@ read_model! {
         last_check_at: i64,
         alert_days: i64,
         created_at: i64,
+    }
+}
+
+impl DomainWatchRow {
+    pub(crate) fn healthy(&self) -> bool {
+        self.chain_ok != Some(false) && self.dns_ok != Some(false)
+            && self.last_error.is_empty() && self.cert_days.is_none_or(|days| days > 0)
     }
 }
 

@@ -9,7 +9,7 @@ use axum::body::Body;
 use super::reply;
 use super::guard::{answer, bad, fail, with_public_cors, Admin, ViewerUser};
 use super::uploads::{
-    accept_chunk, ChunkOutcome, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
+    accept_chunk, ChunkRequest, UploadTarget, MAX_THEME, THEME_APPLY, THEME_UPLOAD,
 };
 use crate::auth::random_token;
 
@@ -54,9 +54,10 @@ async fn query_latest_release(app: &App, slug: &str) -> reqwest::Result<GhReleas
         .await
 }
 
-async fn fetch_latest_version(app: &App, slug: &str) -> Option<String> {
-    let tag = query_latest_release(app, slug).await.ok()?.tag_name;
-    Some(tag.strip_prefix('v').unwrap_or(&tag).to_owned())
+impl GhRelease {
+    fn version(&self) -> &str {
+        self.tag_name.strip_prefix('v').unwrap_or(&self.tag_name)
+    }
 }
 
 pub async fn versions(Admin(app): Admin) -> Json<Value> {
@@ -65,12 +66,15 @@ pub async fn versions(Admin(app): Admin) -> Json<Value> {
     let current = if is_release_fresh(&cached, now_ts) {
         cached
     } else {
+        let fetch = async |slug: &str| {
+            query_latest_release(&app, slug).await.ok().map(|release| release.version().to_owned())
+        };
         let (hub_repo, agent_repo) = (crate::hub_repo(), crate::agent_repo());
         let (hub_ver, agent_ver) = if hub_repo == agent_repo {
-            let latest = fetch_latest_version(&app, &hub_repo).await;
+            let latest = fetch(&hub_repo).await;
             (latest.clone(), latest)
         } else {
-            tokio::join!(fetch_latest_version(&app, &hub_repo), fetch_latest_version(&app, &agent_repo))
+            tokio::join!(fetch(&hub_repo), fetch(&agent_repo))
         };
         let refreshed = crate::Releases {
             read_at: Utc::now().timestamp(),
@@ -208,8 +212,7 @@ pub async fn upload_theme(
             .into_owned(),
     };
     let staged = match accept_chunk(&app, &headers, query, body, target).await {
-        Ok(ChunkOutcome::Complete(path)) => path,
-        Ok(ChunkOutcome::Pending(received)) => return Json(json!({ "received": received })).into_response(),
+        Ok(path) => path,
         Err(resp) => return resp,
     };
 
@@ -234,8 +237,7 @@ async fn run_theme_update(app: &App, short: &str) -> anyhow::Result<(bool, Strin
         refuse!("这个主题的 url 不是 https://github.com/<owner>/<repo>，只能手动上传新包");
     };
     let release = resolve_theme_release(app, owner, repo).await?;
-    let latest_ver = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
-    if latest_ver == installed.version {
+    if release.version() == installed.version {
         return Ok((false, installed.version));
     }
     let updated = download_and_install_theme(app, owner, repo, &release, Some(short)).await?;
@@ -263,24 +265,18 @@ pub async fn install_theme(Admin(app): Admin, Json(body): Json<Repository>) -> R
 }
 
 pub async fn theme_preview(Admin(app): Admin, Path(short): Path<String>) -> Response {
-    match crate::frontend::preview(&app.themes, &short) {
-        Some(png) => (
-            [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")],
-            png,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let Some(png) = crate::frontend::preview(&app.themes, &short) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
+    (headers, png).into_response()
 }
 
 pub async fn delete_theme(Admin(app): Admin, Path(short): Path<String>) -> Response {
     let Ok(_permit) = THEME_APPLY.try_acquire() else {
         return answer(StatusCode::CONFLICT, "另一项主题安装正在应用");
     };
-    match crate::frontend::remove(&app.themes, &short) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => fail(err),
-    }
+    super::reply::empty(crate::frontend::remove(&app.themes, &short))
 }
 
 fn config_storage_key(short: &str) -> String {
@@ -310,10 +306,7 @@ pub async fn save_theme_config(
     if !crate::frontend::valid_short(&short) || !crate::frontend::selectable(&app, &short) {
         return bad("主题没有安装");
     }
-    match app.db.set(&config_storage_key(&short), &Value::Object(values).to_string()) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => fail(err),
-    }
+    super::reply::empty(app.db.set(&config_storage_key(&short), &Value::Object(values).to_string()))
 }
 
 pub async fn themes(Admin(app): Admin) -> Response {

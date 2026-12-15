@@ -239,13 +239,13 @@ impl ConnState {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut seen_later = HashMap::new();
-        for (task, ts, _) in batch.iter_mut().rev() {
-            let latest = seen_later
-                .entry(*task)
-                .and_modify(|after: &mut i64| *after = (*ts).min(*after - 1))
-                .or_insert(*ts);
-            *ts = *latest;
+        if batch.len() > 1 {
+            let mut seen_later = HashMap::with_capacity(batch.len());
+            for (task, ts, _) in batch.iter_mut().rev() {
+                *ts = *seen_later.entry(*task)
+                    .and_modify(|after: &mut i64| *after = (*ts).min(*after - 1))
+                    .or_insert(*ts);
+            }
         }
         let inserted = app.db.insert_pings(node_id, batch);
         batch.clear();
@@ -599,37 +599,34 @@ fn handle_ping_result(
     let now = arrival.at.timestamp();
     state.buffered_pings.push((task_id, now, latency));
 
-    let status = number("status_code").filter(|v| (0..=999).contains(v));
-    let days = number("cert_days").filter(|v| (-36_500..=36_500).contains(v));
-    let jitter = number("jitter_ms").filter(|v| (0..=60_000).contains(v));
-    if status.or(days).or(jitter).is_some() {
-        let persist = || app.db.update_ping_task_meta(node_id, task_id, status, days, jitter);
-        if let Err(err) = run_blocking(persist) {
-            state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
-        }
+    let meta = [
+        number("status_code").filter(|v| (0..=999).contains(v)),
+        number("cert_days").filter(|v| (-36_500..=36_500).contains(v)),
+        number("jitter_ms").filter(|v| (0..=60_000).contains(v)),
+    ];
+    let chain = params.get("chain_ok").and_then(Value::as_bool);
+    let has_meta = meta.iter().any(Option::is_some);
+    if !has_meta && chain.is_none() {
+        return Ok(());
     }
-
-    if let Some(chain_ok) = params.get("chain_ok").and_then(Value::as_bool) {
-        run_blocking(|| -> Result<()> {
-            if app.db.apply_chain_alert(node_id, task_id, chain_ok, now)? {
-                if let Some(node) = app.db.node(node_id)? {
-                    crate::notify::emit(
-                        app,
-                        "cert",
-                        &node.name,
-                        &node.group,
-                        format!("TLS 证书链不完整：{}", node.name),
-                        format!(
-                            "节点「{}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验",
-                            node.name
-                        ),
-                    );
-                }
+    run_blocking(|| {
+        if has_meta {
+            if let Err(err) = app.db.update_ping_task_meta(node_id, task_id, meta) {
+                state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
             }
-            Ok(())
-        })?;
-    }
-    Ok(())
+        }
+        let Some(ok) = chain else { return Ok(()) };
+        if app.db.apply_chain_alert(node_id, task_id, ok, now)? {
+            if let Some(node) = app.db.alert_node(node_id)? {
+                crate::notify::emit(
+                    app, "cert", &node.name, &node.group,
+                    format!("TLS 证书链不完整：{}", node.name),
+                    format!("节点「{}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验", node.name),
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 fn persist_facts(app: &App, node_id: i64, conn_ip: &str, facts: &Value) -> Result<Option<String>> {
@@ -806,7 +803,7 @@ fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
     if !app.db.read_settings(crate::notify::AlertPolicy::notify_ssh) {
         return;
     }
-    if let Ok(Some(node)) = app.db.node(node_id) {
+    if let Ok(Some(node)) = app.db.alert_node(node_id) {
         if (node.probe_extra & 4) != 0
             && node.mute_until <= now
             && crate::notify::group_allowed(app, &node.group)
@@ -1110,7 +1107,10 @@ mod tests {
             .unwrap()
             .0
             .iter()
-            .map(|r| (r["task_id"].as_i64().unwrap(), r["latency"].as_i64().unwrap()))
+            .map(|point| {
+                let r = serde_json::to_value(point).unwrap();
+                (r["task_id"].as_i64().unwrap(), r["latency"].as_i64().unwrap())
+            })
             .collect();
         rows.sort();
         rows

@@ -61,29 +61,17 @@ const WRITE_ONLY_SECRETS: &[(&str, &str)] = &[
 
 pub async fn sessions(Admin(app): Admin, headers: HeaderMap) -> Response {
     let active_hash = current_session(&headers);
-    match app.db.sessions() {
-        Ok(rows) => {
-            let list: Vec<Value> = rows
-                .into_iter()
-                .map(|(hash, expires_at)| {
-                    json!({
-                        "current": active_hash.as_deref() == Some(hash.as_str()),
-                        "created_at": issued_at(expires_at),
-                        "id": hash,
-                    })
-                })
-                .collect();
-            Json(list).into_response()
-        }
-        Err(err) => fail(err),
-    }
+    let payload = app.db.sessions().map(|rows| {
+        rows.into_iter().map(|(id, expiry)| {
+            let current = active_hash.as_ref() == Some(&id);
+            json!({ "current": current, "created_at": issued_at(expiry), "id": id })
+        }).collect::<Vec<_>>()
+    });
+    super::reply::json(payload)
 }
 
 pub async fn delete_session(Admin(app): Admin, Path(id): Path<String>) -> Response {
-    match app.db.drop_session(&id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => fail(err),
-    }
+    super::reply::empty(app.db.drop_session(&id))
 }
 
 pub async fn settings(

@@ -306,7 +306,10 @@ pub async fn delete_api_key(Admin(app): Admin, Path(id): Path<i64>) -> Response 
     crate::api::changed(app.db.delete_api_key(id), Some("API Key 不存在"))
 }
 
-fn escape_prom_label(raw: &str) -> String {
+fn escape_prom_label(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.chars().any(|c| c.is_control() || matches!(c, '\\' | '"')) {
+        return raw.into();
+    }
     let mut out = String::with_capacity(raw.len() + 4);
     for ch in raw.chars() {
         match ch {
@@ -317,7 +320,7 @@ fn escape_prom_label(raw: &str) -> String {
             other => out.push(other),
         }
     }
-    out
+    out.into()
 }
 
 const PROM_HEADERS: &[(&str, &str, &str)] = &[
@@ -343,7 +346,7 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
     if !has_scope_access(&app, &headers, "metrics") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 API Key (metrics) 或管理员登录");
     }
-    let nodes = match app.db.nodes() {
+    let nodes = match app.db.watch_nodes() {
         Ok(list) => list,
         Err(err) => return fail(err),
     };
@@ -352,89 +355,64 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
     let hub_zone = app.db.hub_zone();
     let sla_map = cached_sla(&app, now, &hub_zone);
 
+    use std::fmt::Write;
     let mut body = String::with_capacity(nodes.len() * 512 + 1024);
     body.push_str("# HELP rustprobe_hub_info Hub version info.\n# TYPE rustprobe_hub_info gauge\n");
-    body.push_str(&format!(
-        "rustprobe_hub_info{{version=\"{}\"}} 1\n",
-        escape_prom_label(env!("CARGO_PKG_VERSION"))
-    ));
+    let version = escape_prom_label(env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(body, "rustprobe_hub_info{{version=\"{version}\"}} 1");
     for (name, help, kind) in PROM_HEADERS {
-        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}");
     }
 
-    {
+    // Snapshot the same report pointers as the alert sweep. Formatting the
+    // fleet response must not keep new metrics waiting on the agent lock.
+    let reports: Vec<_> = {
         let agents = app.agents();
-        let zero = Traffic::default();
-        for node in &nodes {
-            let cc = node.region();
-            let lbl = format!(
-                "id=\"{}\",name=\"{}\",group=\"{}\",country=\"{}\"",
-                node.id,
-                escape_prom_label(&node.name),
-                escape_prom_label(&node.group),
-                escape_prom_label(cc),
+        nodes.iter().map(|n| agents.get(&n.id).map(|a| a.metrics.clone())).collect()
+    };
+    let zero = Traffic::default();
+    for (node, live) in nodes.iter().zip(reports) {
+        let labels = format!(
+            "id=\"{}\",name=\"{}\",group=\"{}\",country=\"{}\"",
+            node.id, escape_prom_label(&node.name), escape_prom_label(&node.group), escape_prom_label(node.region()),
+        );
+        let mut emit = |key: &str, value: &dyn std::fmt::Display| {
+            let _ = writeln!(body, "rustprobe_node_{key}{{{labels}}} {value}");
+        };
+        emit("online", &usize::from(live.is_some()));
+        let traffic = traffic_map.get(&node.id).unwrap_or(&zero);
+        emit("traffic_month_used_bytes", &traffic.monthly_meter(&node.traffic_mode).0);
+        emit("traffic_limit_bytes", &node.traffic_limit);
+
+        let report = live.flatten();
+        let integer = |field| report.as_ref()?.figure(field)?.as_i64();
+        emit("memory_total_bytes", &integer("mem_total").unwrap_or(node.mem_total));
+        emit("disk_total_bytes", &integer("disk_total").unwrap_or(node.disk_total));
+        if let Some((Some(pct), _)) = sla_map.get(&node.id) {
+            emit("sla_30d_percent", &format_args!("{pct:.2}"));
+        }
+        let Some(data) = &report else { continue };
+        for (field, key) in [("cpu", "cpu_percent"), ("temp", "temperature_celsius")] {
+            if let Some(value) = data.figure(field).and_then(|n| n.as_f64()).filter(|v| v.is_finite()) {
+                emit(key, &value);
+            }
+        }
+        for (field, key) in [
+            ("mem_used", "memory_used_bytes"), ("disk_used", "disk_used_bytes"),
+            ("net_rx", "network_rx_bytes_per_sec"), ("net_tx", "network_tx_bytes_per_sec"),
+        ] {
+            if let Some(value) = integer(field) {
+                emit(key, &value);
+            }
+        }
+        if let Some(kills) = data.figure("oom_kills").and_then(|n| n.as_u64()) {
+            emit("oom_kills_total", &kills);
+        }
+        for svc in data.services().into_iter().flatten() {
+            let _ = writeln!(
+                body, "rustprobe_node_service_up{{{labels},service=\"{}\",kind=\"{}\"}} {}",
+                escape_prom_label(&svc.name), escape_prom_label(&svc.kind), usize::from(svc.ok),
             );
-            let agent = agents.get(&node.id);
-            body.push_str(&format!("rustprobe_node_online{{{lbl}}} {}\n", usize::from(agent.is_some())));
-
-            let tr = traffic_map.get(&node.id).unwrap_or(&zero);
-            body.push_str(&format!(
-                "rustprobe_node_traffic_month_used_bytes{{{lbl}}} {}\n",
-                tr.monthly_meter(&node.traffic_mode).0
-            ));
-            body.push_str(&format!(
-                "rustprobe_node_traffic_limit_bytes{{{lbl}}} {}\n",
-                node.traffic_limit
-            ));
-
-            let mem_cap = agent
-                .and_then(|a| a.metrics.as_deref()?.figure("mem_total")?.as_i64())
-                .unwrap_or(node.mem_total);
-            let disk_cap = agent
-                .and_then(|a| a.metrics.as_deref()?.figure("disk_total")?.as_i64())
-                .unwrap_or(node.disk_total);
-            body.push_str(&format!("rustprobe_node_memory_total_bytes{{{lbl}}} {mem_cap}\n"));
-            body.push_str(&format!("rustprobe_node_disk_total_bytes{{{lbl}}} {disk_cap}\n"));
-
-            if let Some((Some(pct), _)) = sla_map.get(&node.id) {
-                body.push_str(&format!("rustprobe_node_sla_30d_percent{{{lbl}}} {pct:.2}\n"));
-            }
-
-            if let Some(report) = agent.and_then(|a| a.metrics.as_deref()) {
-                for (field, metric) in [
-                    ("cpu", "rustprobe_node_cpu_percent"),
-                    ("temp", "rustprobe_node_temperature_celsius"),
-                ] {
-                    if let Some(v) = report.figure(field).and_then(serde_json::Number::as_f64) {
-                        if v.is_finite() {
-                            body.push_str(&format!("{metric}{{{lbl}}} {v}\n"));
-                        }
-                    }
-                }
-                for (field, metric) in [
-                    ("mem_used", "rustprobe_node_memory_used_bytes"),
-                    ("disk_used", "rustprobe_node_disk_used_bytes"),
-                    ("net_rx", "rustprobe_node_network_rx_bytes_per_sec"),
-                    ("net_tx", "rustprobe_node_network_tx_bytes_per_sec"),
-                ] {
-                    if let Some(v) = report.figure(field).and_then(serde_json::Number::as_i64) {
-                        body.push_str(&format!("{metric}{{{lbl}}} {v}\n"));
-                    }
-                }
-                if let Some(v) = report.figure("oom_kills").and_then(serde_json::Number::as_u64) {
-                    body.push_str(&format!("rustprobe_node_oom_kills_total{{{lbl}}} {v}\n"));
-                }
-                if let Some(svcs) = report.services() {
-                    for svc in svcs {
-                        body.push_str(&format!(
-                            "rustprobe_node_service_up{{{lbl},service=\"{}\",kind=\"{}\"}} {}\n",
-                            escape_prom_label(&svc.name),
-                            escape_prom_label(&svc.kind),
-                            usize::from(svc.ok),
-                        ));
-                    }
-                }
-            }
         }
     }
 
@@ -446,15 +424,10 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
                 escape_prom_label(&w.domain),
                 w.port,
             );
-            let up = usize::from(
-                w.chain_ok.unwrap_or(true)
-                    && w.dns_ok.unwrap_or(true)
-                    && w.last_error.is_empty()
-                    && w.cert_days.is_none_or(|d| d > 0),
-            );
-            body.push_str(&format!("rustprobe_domain_watch_up{{{lbl}}} {up}\n"));
+            let up = usize::from(w.healthy());
+            let _ = writeln!(body, "rustprobe_domain_watch_up{{{lbl}}} {up}");
             if let Some(days) = w.cert_days {
-                body.push_str(&format!("rustprobe_domain_cert_days_remaining{{{lbl}}} {days}\n"));
+                let _ = writeln!(body, "rustprobe_domain_cert_days_remaining{{{lbl}}} {days}");
             }
         }
     }
@@ -515,21 +488,22 @@ pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "widget") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 widget API Key 或管理员登录");
     }
-    let nodes = match app.db.nodes() {
+    let nodes = match app.db.widget_nodes() {
         Ok(list) => list,
         Err(err) => return fail(err),
     };
     let agents = app.agents();
-    let online = nodes.iter().filter(|n| agents.contains_key(&n.id)).count();
+    let online = nodes.iter().filter(|(id, _)| agents.contains_key(id)).count();
     let sample: Vec<Value> = nodes
         .iter()
         .take(4)
-        .map(|n| {
-            let live = agents.get(&n.id);
+        .map(|(id, name)| {
+            let live = agents.get(id);
             let cpu = live.and_then(|a| a.metrics.as_deref()?.figure("cpu"));
-            json!({ "name": n.name, "online": live.is_some(), "metrics": { "cpu": cpu } })
+            json!({ "name": name, "online": live.is_some(), "metrics": { "cpu": cpu } })
         })
         .collect();
+    drop(agents);
     let site_name = app
         .db
         .get("site_name")

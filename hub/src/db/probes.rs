@@ -73,26 +73,33 @@ impl ProbeTally {
 // unmatched ids, in encounter order, just like the old stable sort.
 #[derive(Default)]
 struct Lane {
-    rank: usize,
     queued: bool,
     missed: i64,
     samples: i64,
     tally: ProbeTally,
 }
 
+// The keys follow the existing JSON map order. No map or per-key strings
+// are allocated for the thousands of samples in a history response.
+#[derive(serde::Serialize)]
+pub(crate) struct ProbePoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    band: Option<[i64; 2]>,
+    latency: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loss: Option<i64>,
+    task_id: i64,
+    ts: i64,
+}
+
 impl Lane {
-    fn finish(&mut self, task_id: i64, ts: i64) -> Value {
+    fn finish(&mut self, task_id: i64, ts: i64) -> ProbePoint {
         self.queued = false;
         let sample = self.tally.finish();
-        let mut point = json!({ "task_id": task_id, "ts": ts, "latency": sample.median });
-        if let Some((lo, hi)) = sample.lo.zip(sample.hi).filter(|(lo, hi)| hi > lo) {
-            point["band"] = json!([lo, hi]);
-        }
-        if sample.lost > 0 {
-            let count = sample.answered + sample.lost;
-            point["loss"] = ((100 * sample.lost + count - 1) / count).into();
-        }
-        point
+        let count = sample.answered + sample.lost;
+        let loss = (sample.lost > 0).then(|| (100 * sample.lost + count - 1) / count);
+        let band = sample.lo.zip(sample.hi).and_then(|(lo, hi)| (hi > lo).then_some([lo, hi]));
+        ProbePoint { task_id, ts, latency: sample.median, band, loss }
     }
 }
 
@@ -337,23 +344,19 @@ impl Db {
         })
     }
 
-    pub fn update_ping_task_meta(
+    pub(crate) fn update_ping_task_meta(
         &self,
         node_id: i64,
         task_id: i64,
-        status_code: Option<i64>,
-        cert_days: Option<i64>,
-        jitter_ms: Option<i64>,
+        [status, days, jitter]: [Option<i64>; 3],
     ) -> Result<()> {
         let sql = "UPDATE ping_task SET
                    last_status = COALESCE(?3, last_status),
                    last_cert_days = COALESCE(?4, last_cert_days),
                    last_jitter = COALESCE(?5, last_jitter)
                    WHERE id = ?1 AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?1 AND node_id = ?2)";
-        if status_code.or(cert_days).or(jitter_ms).is_some() {
-            let values = (task_id, node_id, status_code, cert_days, jitter_ms);
-            self.batched()?.prepare_cached(sql)?.execute(values)?;
-        }
+        let values = (task_id, node_id, status, days, jitter);
+        self.batched()?.prepare_cached(sql)?.execute(values)?;
         Ok(())
     }
 
@@ -534,24 +537,23 @@ impl Db {
         Ok(changes)
     }
 
-    pub fn ping_records(&self, node_id: i64, span: Span) -> Result<(Vec<Value>, Value)> {
+    pub(crate) fn ping_records(&self, node_id: i64, span: Span) -> Result<(Vec<ProbePoint>, Value)> {
         let mut reader = self.reader();
         let tx = reader.transaction()?;
         let assigned: Vec<i64> = read_rows(&tx,
             "SELECT t.id FROM ping_task t JOIN ping_node pn ON pn.task_id=t.id
              WHERE pn.node_id=?1 ORDER BY t.sort,t.id", [node_id], |r| r.get(0))?;
         let spill = assigned.len();
-        let mut output = vec![Vec::new(); spill + 1];
-        let mut lanes: HashMap<_, _> = assigned.into_iter().enumerate()
-            .map(|(rank, id)| (id, Lane { rank, ..Lane::default() })).collect();
+        let mut output: Vec<Vec<ProbePoint>> = (0..=spill).map(|_| Vec::new()).collect();
+        let mut indexes: HashMap<_, _> = assigned.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+        let mut lanes: Vec<_> = (0..spill).map(|_| Lane::default()).collect();
 
-        let mut pending = Vec::new();
+        let mut pending = Vec::with_capacity(spill);
         let mut bucket = 0;
         let step = span.step;
-        let mut flush = |lanes: &mut HashMap<i64, Lane>, pending: &mut Vec<i64>, slot| {
-            for task in pending.drain(..) {
-                let lane = lanes.get_mut(&task).expect("queued task has a lane");
-                output[lane.rank].push(lane.finish(task, slot * step));
+        let mut flush = |lanes: &mut [Lane], pending: &mut Vec<(i64, usize)>, slot| {
+            for (task, index) in pending.drain(..) {
+                output[index.min(spill)].push(lanes[index].finish(task, slot * step));
             }
         };
         let mut scan = |sql, args: &[&dyn rusqlite::ToSql], hourly: bool| -> Result<()> {
@@ -572,9 +574,13 @@ impl Db {
                 } else {
                     ProbeSample::from_latency(row.get(2)?)
                 };
-                let lane = lanes.entry(task).or_insert_with(|| Lane { rank: spill, ..Lane::default() });
+                let index = *indexes.entry(task).or_insert_with(|| {
+                    lanes.push(Lane::default());
+                    lanes.len() - 1
+                });
+                let lane = &mut lanes[index];
                 if !std::mem::replace(&mut lane.queued, true) {
-                    pending.push(task);
+                    pending.push((task, index));
                 }
                 lane.missed += sample.lost;
                 lane.samples += sample.answered + sample.lost;
@@ -596,10 +602,13 @@ impl Db {
         drop(reader);
         flush(&mut lanes, &mut pending, bucket);
 
-        let loss = lanes.into_iter().filter(|(_, l)| l.missed > 0).map(|(id, l)| {
-            (id.to_string(), json!(100.0 * l.missed as f64 / l.samples as f64))
+        let loss = indexes.into_iter().filter_map(|(id, index)| {
+            let lane = &lanes[index];
+            (lane.missed > 0).then(|| (id.to_string(), json!(100.0 * lane.missed as f64 / lane.samples as f64)))
         }).collect();
-        Ok((output.into_iter().flatten().collect(), Value::Object(loss)))
+        let mut points = Vec::with_capacity(output.iter().map(Vec::len).sum());
+        points.extend(output.into_iter().flatten());
+        Ok((points, Value::Object(loss)))
     }
 
     fn visit_probe_windows(

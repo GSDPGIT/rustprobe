@@ -166,7 +166,7 @@ struct NodeWatch {
 
 struct WatchState {
     nodes: HashMap<i64, NodeWatch>,
-    cert_days_sent: HashMap<i64, (NaiveDate, bool)>,
+    cert_days_sent: HashMap<i64, CertNotice>,
     cooldowns: HashMap<(i64, String), i64>,
     traffic_err: Recurring,
 }
@@ -229,36 +229,33 @@ fn pack_note<'a>(
 ) -> Option<Note> {
     use std::fmt::Write;
     let mut rows = entries.into_iter().peekable();
-    let first = rows.next()?;
-    let single = rows.peek().is_none();
-    let mut note = Note { event, ..Default::default() };
-    let mut seen = HashSet::new();
-    let mut count = 0usize;
-    for (name, group, detail) in std::iter::once(first).chain(rows) {
-        if count > 0 {
-            note.node.push_str(", ");
-        }
+    let (name, group, message) = rows.next()?;
+    let mut note = Note { event, node: name.into(), message, ..Default::default() };
+    if !group.is_empty() {
+        note.groups.push(group.to_owned());
+    }
+    if rows.peek().is_none() {
+        note.title = format!("{icon} {name} {suffix}");
+        return Some(note);
+    }
+    let mut seen = HashSet::from([group]);
+    note.message.insert_str(0, &format!("{name} · "));
+    let mut count = 1;
+    for (name, group, detail) in rows {
+        count += 1;
+        note.node.push_str(", ");
         note.node.push_str(name);
         if !group.is_empty() && seen.insert(group) {
             note.groups.push(group.to_owned());
         }
-        count += 1;
-        if single {
-            note.message = detail;
-        } else if count <= MAX_LISTED_ITEMS {
-            if count > 1 {
-                note.message.push('\n');
-            }
-            write!(note.message, "{name} · {detail}").ok()?;
+        if count <= MAX_LISTED_ITEMS {
+            write!(note.message, "\n{name} · {detail}").ok()?;
         }
     }
     if count > MAX_LISTED_ITEMS {
         write!(note.message, "\n……另外 {} 台", count - MAX_LISTED_ITEMS).ok()?;
     }
-    note.title = match count {
-        1 => format!("{icon} {} {suffix}", note.node),
-        _ => format!("{icon} {count} 台节点{suffix}"),
-    };
+    note.title = format!("{icon} {count} 台节点{suffix}");
     Some(note)
 }
 
@@ -919,38 +916,46 @@ impl Cycle<'_> {
     }
 }
 
+struct CertNotice {
+    day: NaiveDate,
+    expired: bool,
+    present: bool,
+}
+
 fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) -> Option<Note> {
     let tasks = app.db.certificate_checks().ok()?;
-    let today = Utc
-        .timestamp_opt(now, 0)
-        .single()
+    let day = DateTime::from_timestamp(now, 0)
         .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
-    let ids: HashSet<_> = tasks.iter().map(|task| task.id).collect();
-    st.cert_days_sent.retain(|id, _| ids.contains(id));
-    let certs = tasks
-        .iter()
-        .filter_map(|task| {
-            let days = task.last_cert_days?;
-            let expired = days <= 0;
-            let sent = &mut st.cert_days_sent;
-            if days > cert_lim {
-                sent.remove(&task.id);
+    let sent = &mut st.cert_days_sent;
+    let due = tasks.iter().filter_map(|task| {
+        let Some(days) = task.last_cert_days else {
+            // Missing telemetry pauses the task, it does not reset its daily notice.
+            if let Some(old) = sent.get_mut(&task.id) {
+                old.present = true;
+            }
+            return None;
+        };
+        if days > cert_lim {
+            sent.remove(&task.id);
+            return None;
+        }
+        if let Some(old) = sent.get_mut(&task.id) {
+            old.present = true;
+            if old.day == day && (old.expired || days > 0) {
                 return None;
             }
-            let duplicate =
-                sent.get(&task.id).is_some_and(|&(d, was_expired)| d == today && (was_expired || !expired));
-            (!duplicate).then(|| {
-                sent.insert(task.id, (today, expired));
-                let detail = match days {
-                    ..0 => format!("证书已过期 {} 天", -days),
-                    0 => "证书今天到期".to_owned(),
-                    _ => format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）"),
-                };
-                (task.name.as_str(), detail)
-            })
-        })
-        .collect();
-    pack_simple("cert", "🔒", "SSL 证书即将到期", certs)
+        }
+        sent.insert(task.id, CertNotice { day, expired: days <= 0, present: true });
+        let detail = match days {
+            ..0 => format!("证书已过期 {} 天", -days),
+            0 => "证书今天到期".to_owned(),
+            _ => format!("证书还剩 {days} 天到期（阈值 {cert_lim} 天）"),
+        };
+        Some((task.name.as_str(), "", detail))
+    });
+    let note = pack_note("cert", "🔒", "SSL 证书即将到期", due);
+    sent.retain(|_, item| std::mem::take(&mut item.present));
+    note
 }
 
 #[cfg(test)]
@@ -1181,7 +1186,7 @@ mod tests {
 
         let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
         let task = app.db.save_ping_task(&https)?;
-        app.db.update_ping_task_meta(id, task, Some(200), Some(5), None)?;
+        app.db.update_ping_task_meta(id, task, [Some(200), Some(5), None])?;
 
         let mut st = WatchState::default();
         let mut publish = |elapsed, cpu: f64, oom: u64, ok: bool| {
