@@ -128,7 +128,7 @@ pub fn respawn_homelab(
 
     if enable_homelab {
         let state = Arc::clone(shared);
-        let mut sampler = HomelabSampler::default();
+        let mut sampler = host::Devices::new();
         handles.spawn(periodic(Duration::ZERO, SLOW_TICK, async move || {
             let devices = sampler.sample().await;
             if let Ok(mut g) = state.lock() {
@@ -139,29 +139,22 @@ pub fn respawn_homelab(
     }
 }
 
-#[derive(Default)]
-struct HomelabSampler {
-    #[cfg(unix)]
-    snapshot: Option<(tokio::time::Instant, Vec<ZfsPool>)>,
-}
+// Unix sampling retains the pool cache between cycles. The Windows
+// worker needs no cache, subprocess or ZFS capability.
+#[cfg(not(unix))]
+mod host {
+    pub(super) struct Devices;
 
-impl HomelabSampler {
-    async fn sample(&mut self) -> (Option<PveInfo>, Option<UpsInfo>, Vec<ZfsPool>) {
-        #[cfg(target_os = "linux")]
-        let pve = collect_pve_host();
-        #[cfg(not(target_os = "linux"))]
-        let pve = None;
+    impl Devices {
+        pub(super) fn new() -> Self { Self }
 
-        let ups = collect_ups().await;
-
-        #[cfg(unix)]
-        let zfs = self.collect_zfs().await;
-        #[cfg(not(unix))]
-        let zfs = Vec::new();
-
-        (pve, ups, zfs)
+        pub(super) async fn sample(&mut self) -> super::DeviceSample {
+            (None, super::collect_ups().await, Vec::new())
+        }
     }
 }
+
+type DeviceSample = (Option<PveInfo>, Option<UpsInfo>, Vec<ZfsPool>);
 
 // ---- 1. SSH Brute-Force Counter & Root Login Alert (`#[cfg(unix)]`) ----
 
@@ -567,7 +560,7 @@ pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &ZfsUsage<'_>) ->
 }
 
 #[cfg(unix)]
-mod unix {
+mod host {
     use super::*;
     use std::{
         io::{Read, Seek, SeekFrom},
@@ -601,8 +594,24 @@ mod unix {
 
     // Keep the timestamp paired with the last nonempty command result. Live
     // health overlays are written to the outgoing copy, never to the cache.
-    impl HomelabSampler {
-        pub(super) async fn collect_zfs(&mut self) -> Vec<ZfsPool> {
+    pub(super) struct Devices {
+        snapshot: Option<(tokio::time::Instant, Vec<ZfsPool>)>,
+    }
+
+    impl Devices {
+        pub(super) fn new() -> Self {
+            Self { snapshot: None }
+        }
+
+        pub(super) async fn sample(&mut self) -> DeviceSample {
+            #[cfg(target_os = "linux")]
+            let pve = collect_pve_host();
+            #[cfg(not(target_os = "linux"))]
+            let pve = None;
+            (pve, collect_ups().await, self.collect_zfs().await)
+        }
+
+        async fn collect_zfs(&mut self) -> Vec<ZfsPool> {
             const CACHE_TTL: Duration = Duration::from_secs(300);
             let kstat = Path::new("/proc/spl/kstat/zfs");
             let device = Path::new("/dev/zfs").exists();
@@ -641,22 +650,15 @@ mod unix {
             let btmp_bytes = fs::metadata("/var/log/btmp").ok().map(|m| m.len());
 
             for candidate in ["/var/log/auth.log", "/var/log/secure"] {
-                let Ok(meta) = fs::metadata(candidate) else { continue };
-                let len = meta.len();
-                let ino = meta.ino();
-                let tail_start = len.saturating_sub(SSH_TAIL_BYTES);
-                let Some(tail_text) = read_file_range(candidate, tail_start, SSH_TAIL_BYTES, tail_start > 0)
-                else {
-                    continue;
-                };
+                let Some((ino, len, tail_start, tail_text)) = tail(candidate) else { continue };
 
                 let delta_text = self.file.as_ref().and_then(|(path, id, size)| {
                     if path != candidate || *id != ino || len < *size {
-                        return read_file_range(candidate, 0, len.min(SSH_TAIL_BYTES), false);
+                        return read_file_range(candidate, 0..len.min(SSH_TAIL_BYTES), false);
                     }
                     let from = (*size).max(tail_start);
                     (len > *size).then_some(())?;
-                    read_file_range(candidate, from, len - from, from > *size)
+                    read_file_range(candidate, from..len, from > *size)
                 });
 
                 let (failed, alerts) =
@@ -674,11 +676,21 @@ mod unix {
 
     }
 
-    fn read_file_range(path: &str, offset: u64, max_bytes: u64, skip_first_partial_line: bool) -> Option<String> {
+    fn tail(candidate: &str) -> Option<(u64, u64, u64, String)> {
+        let meta = fs::metadata(candidate).ok()?;
+        let size = meta.len();
+        let start = size.saturating_sub(SSH_TAIL_BYTES);
+        let text = read_file_range(candidate, start..start.saturating_add(SSH_TAIL_BYTES), start != 0)?;
+        Some((meta.ino(), size, start, text))
+    }
+
+    fn read_file_range(source: &str, range: std::ops::Range<u64>, skip_first_partial_line: bool) -> Option<String> {
+        let offset = range.start;
+        let max_bytes = range.end.saturating_sub(offset);
         if max_bytes == 0 {
             return Some(String::new());
         }
-        let mut file = fs::File::open(path).ok()?;
+        let mut file = fs::File::open(source).ok()?;
         if offset > 0 {
             file.seek(SeekFrom::Start(offset)).ok()?;
         }

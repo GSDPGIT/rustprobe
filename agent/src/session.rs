@@ -36,25 +36,14 @@ fn inbound(message: Message) -> Option<InboundRpc> {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct HubCapabilities {
-    sticky: Vec<String>,
-}
+/// Cloning the queue shares a single transport policy between all
+/// worker families without keeping the session or its socket alive.
+type Outbox = mpsc::Sender<Message>;
 
-#[derive(Serialize)]
-struct InitialHello<'a> {
-    #[serde(flatten)]
-    facts: &'a Facts,
-    #[serde(flatten)]
-    capacities: collect::Capacities,
-}
-
-/// Workers only own the reply channel. They never hold a session or its socket.
-#[derive(Clone)]
 struct Replies {
-    tx: mpsc::Sender<Message>,
+    tx: Outbox,
     cbor: bool,
+    policy: ProbePolicy,
 }
 
 impl Replies {
@@ -67,12 +56,14 @@ impl Replies {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct ProbeRunnerCtx {
-    replies: Replies,
+    replies: Arc<Replies>,
     pub(crate) reply_method: &'static str,
-    allow_private: bool,
-    tls_cfg: ClientTls,
+}
+
+struct ProbePolicy {
+    private_targets: bool,
+    tls: ClientTls,
 }
 
 struct SessionServices<'a> {
@@ -139,7 +130,10 @@ impl HubClock {
         anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs())
     }
 
-    pub(crate) async fn send(&self, sink: &mut (impl futures_util::Sink<Message, Error = WsError> + Unpin), frame: Message) -> Result<()> {
+    pub(crate) async fn send<S>(&self, sink: &mut S, frame: Message) -> Result<()>
+    where
+        S: futures_util::Sink<Message, Error = WsError> + Unpin,
+    {
         let budget = self.remaining();
         match tokio::time::timeout(budget, sink.send(frame)).await {
             Ok(written) => written.context("write"),
@@ -195,19 +189,16 @@ pub async fn run_agent_loop(
     let tracked = interfaces.join(" ");
     eprintln!("counting traffic on: {}", if interfaces.is_empty() { "none" } else { &tracked });
 
-    let ops_identity = cfg
-        .admin_pubkey
-        .and_then(|_| {
-            cfg.ops_state_dir.as_deref().and_then(|dir| match ops::installation_id(dir, true) {
-                Ok(id) => Some(ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &id)),
-                Err(err) => {
-                    eprintln!("signed operations unavailable: {err:#}");
-                    None
-                }
-            })
-        })
-        .unwrap_or_default();
-
+    let ops_identity = match (cfg.admin_pubkey, cfg.ops_state_dir.as_deref()) {
+        (Some(_), Some(dir)) => ops::installation_id(dir, true).map_or_else(
+            |err| {
+                eprintln!("signed operations unavailable: {err:#}");
+                ops::OpsIdentity::default()
+            },
+            |id| ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &id),
+        ),
+        _ => ops::OpsIdentity::default(),
+    };
     let homelab_state = homelab::new_shared_homelab(cfg.ops_state_dir.as_deref());
     let ops_verifier = Arc::new(ops::OpsVerifier::new(
         cfg.admin_pubkey,
@@ -230,16 +221,12 @@ pub async fn run_agent_loop(
     while !*stop_rx.borrow() {
         let mut established = None;
         let outcome = run_single_session(&cfg.hub, &services, &mut established, &mut stop_rx).await;
-        if *stop_rx.borrow() {
-            break;
-        }
-        if let Err(err) = outcome {
-            eprintln!("session ended: {}", format_error_chain(&err));
-        }
-        backoff = next_backoff_secs(backoff, established.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-            _ = stop_rx.changed() => {}
+        if !*stop_rx.borrow() {
+            if let Err(err) = outcome {
+                eprintln!("session ended: {}", format_error_chain(&err));
+            }
+            backoff = next_backoff_secs(backoff, established.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
+            let _ = tokio::time::timeout(Duration::from_secs(backoff), stop_rx.changed()).await;
         }
     }
     Ok(())
@@ -285,17 +272,14 @@ async fn init_path_service(cfg: &AgentConfig) -> Option<path_probe::Service> {
                 h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
             })
     });
-    if !secure_or_local {
-        eprintln!("path probing disabled: use a TLS Hub or a local loopback Hub");
-        return None;
-    }
-    match path_probe::open(path, cfg.path_config.is_none()).await {
-        Ok(svc) => svc,
-        Err(err) => {
-            eprintln!("path probing disabled: {err:#}");
-            None
-        }
-    }
+    let opened = match secure_or_local {
+        true => path_probe::open(path, cfg.path_config.is_none()).await,
+        false => Err(anyhow!("use a TLS Hub or a local loopback Hub")),
+    };
+    opened.unwrap_or_else(|err| {
+        eprintln!("path probing disabled: {err:#}");
+        None
+    })
 }
 
 async fn run_single_session(
@@ -346,8 +330,8 @@ async fn run_single_session(
 
     let mut clock = HubClock::inbound();
     let caps = svc.sample(Collector::capacities).await.context("capacity collection failed")?;
-    let hello = InitialHello { facts: &facts, capacities: caps };
-    clock.send(&mut ws, encode_rpc("hello", &hello, use_cbor)?).await?;
+    let hello = encode_rpc("hello", facts.hello(caps), use_cbor)?;
+    clock.send(&mut ws, hello).await?;
 
     svc.ops_verifier.mark_connected();
     if svc.ops_verifier.available() {
@@ -436,17 +420,15 @@ async fn run_single_session(
                 clock.send(&mut ws, frame).await?;
             }
             _ = facts_tick.tick() => {
-                match svc.sample(Collector::facts).await {
-                    Err(err) => eprintln!("facts recheck task failed: {err}"),
-                    Ok(fresh) if !Arc::ptr_eq(&fresh, &facts) && fresh != facts => {
-                        if fresh.ipv4 != facts.ipv4 || fresh.ipv6 != facts.ipv6 {
-                            trigger_echo(&fresh);
-                        }
-                        let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
-                        clock.send(&mut ws, frame).await?;
-                        facts = fresh;
+                let update = svc.sample(Collector::facts).await
+                    .inspect_err(|err| eprintln!("facts recheck task failed: {err}")).ok();
+                if let Some(fresh) = update.filter(|f| !Arc::ptr_eq(f, &facts) && *f != facts) {
+                    if fresh.ipv4 != facts.ipv4 || fresh.ipv6 != facts.ipv6 {
+                        trigger_echo(&fresh);
                     }
-                    Ok(_) => {}
+                    let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
+                    clock.send(&mut ws, frame).await?;
+                    facts = fresh;
                 }
             }
             _ = tokio::time::sleep(clock.remaining()) => {
@@ -476,9 +458,7 @@ async fn run_single_session(
                         }
                     }
                     "capabilities" => {
-                        if let Ok(caps) = serde_json::from_value::<HubCapabilities>(rpc.params) {
-                            sticky = StickyEncoder::from_keys(caps.sticky);
-                        }
+                        sticky.negotiate(rpc.params);
                     }
                     "node_config" => {
                         let rev = rpc.params.get("revision").and_then(serde_json::Value::as_str).map(str::to_string);
@@ -504,13 +484,10 @@ async fn run_single_session(
                         }
                     }
                     "path_probe" => {
-                        if let (Some(node), Ok(cmd)) = (
+                        if let (Some(node), Some(cmd)) = (
                             svc.path_node,
-                            serde_json::from_value::<path_probe::Command>(rpc.params),
+                            serde_json::from_value::<path_probe::Command>(rpc.params).ok().filter(|cmd| path_probe::valid_id(&cmd.id)),
                         ) {
-                            if !path_probe::valid_id(&cmd.id) {
-                                continue;
-                            }
                             while path_jobs.try_join_next().is_some() {}
                             if path_jobs.is_empty() {
                                 let node = Arc::clone(node);
@@ -674,29 +651,35 @@ pub fn sync_ping_workers(
 }
 
 impl ProbeRunnerCtx {
-    pub(crate) fn new(tx: mpsc::Sender<Message>, cbor: bool, allow_private: bool, tls_cfg: ClientTls) -> Self {
-        let replies = Replies { tx, cbor };
-        Self { replies, reply_method: "ping", allow_private, tls_cfg }
+    pub(crate) fn new(tx: Outbox, cbor: bool, private_targets: bool, tls: ClientTls) -> Self {
+        let policy = ProbePolicy { private_targets, tls };
+        let replies = Arc::new(Replies { tx, cbor, policy });
+        Self { replies, reply_method: "ping" }
     }
 
     fn launch(&self, task: PingTask) -> Worker {
         let job = Arc::new(task);
-        let handle = tokio::spawn(self.clone().run(job.clone()));
-        Worker { job, method: self.reply_method, matched: false, handle }
+        let method = self.reply_method;
+        let future = self.replies.clone().run(job.clone(), method);
+        Worker { job, method, matched: false, handle: tokio::spawn(future) }
     }
+}
 
-    async fn run(self, job: Arc<PingTask>) {
-        let mut ticker = cadence(Duration::ZERO, job.period());
-        let mut schedule = job.schedule(self.allow_private, &self.tls_cfg);
-        let mut warn_once = Some(HANDSHAKE_DEADLINE);
-        while !self.replies.tx.is_closed() {
-            ticker.tick().await;
-            if let Some(result) = schedule.sample().await {
-                if !self.replies.post(self.reply_method, result).await {
-                    break;
+impl Replies {
+    async fn run(self: Arc<Self>, job: Arc<PingTask>, method: &'static str) {
+        let mut ticks = cadence(Duration::ZERO, job.period());
+        let mut schedule = job.schedule(self.policy.private_targets, &self.policy.tls);
+        let mut warning = Some(HANDSHAKE_DEADLINE.as_millis());
+        while !self.tx.is_closed() {
+            ticks.tick().await;
+            match schedule.sample().await {
+                Some(sample) if !self.post(method, &sample).await => break,
+                Some(_) => {}
+                None => {
+                    if let Some(ms) = warning.take() {
+                        eprintln!("{}: DNS resolution exceeded {ms}ms; omitting sample", schedule.target());
+                    }
                 }
-            } else if let Some(deadline) = warn_once.take() {
-                eprintln!("{}: DNS resolution exceeded {}ms; omitting sample", schedule.target(), deadline.as_millis());
             }
         }
     }
@@ -706,7 +689,7 @@ impl ProbeRunnerCtx {
 fn initial_hello_keeps_flat_capacity_fields_in_both_formats() -> Result<()> {
     let facts = Facts { hostname: "edge".into(), ..Facts::default() };
     let capacities = collect::Capacities { mem_total: 13, swap_total: 2, disk_total: 55 };
-    let hello = InitialHello { facts: &facts, capacities };
+    let hello = facts.hello(capacities);
     let json = serde_json::to_value(&hello)?;
     assert_eq!(json["hostname"], "edge");
     assert_eq!(json["mem_total"], 13);

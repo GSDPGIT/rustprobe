@@ -491,55 +491,22 @@ pub(super) fn resolve_virtualization(container: Option<String>, kernel_release: 
     if lower.ends_with("-microsoft") || lower.contains("microsoft-standard") || lower.contains("wsl") {
         return "wsl".to_string();
     }
-    detect_hypervisor().map_or_else(|| "none".to_string(), str::to_string)
-}
-
-fn detect_hypervisor() -> Option<&'static str> {
-    if Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists() {
-        return Some("xen");
-    }
-    arch_hypervisor()
+    let guest = if Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists() {
+        Some("xen")
+    } else {
+        platform_guest()
+    };
+    guest.unwrap_or("none").to_owned()
 }
 
 #[cfg(target_arch = "x86_64")]
-fn arch_hypervisor() -> Option<&'static str> {
-    use std::arch::x86_64::__cpuid;
-    if (__cpuid(1).ecx >> 31) == 0 {
-        return None;
-    }
-    let leaf = __cpuid(0x4000_0000);
-    let mut vendor = [0u8; 12];
-    vendor[0..4].copy_from_slice(&leaf.ebx.to_le_bytes());
-    vendor[4..8].copy_from_slice(&leaf.ecx.to_le_bytes());
-    vendor[8..12].copy_from_slice(&leaf.edx.to_le_bytes());
-    Some(match &vendor {
-        b"KVMKVMKVM\0\0\0" | b"Linux KVM Hv" => "kvm",
-        b"TCGTCGTCGTCG" => "qemu",
-        b"Microsoft Hv" => "hyper-v",
-        b"VMwareVMware" => "vmware",
-        b"VBoxVBoxVBox" => "virtualbox",
-        b"XenVMMXenVMM" => "xen",
-        b"bhyve bhyve " => "bhyve",
-        _ => "vm",
-    })
-}
+use crate::collect::virtualization::cpu_label as platform_guest;
 
 #[cfg(not(target_arch = "x86_64"))]
-fn arch_hypervisor() -> Option<&'static str> {
+fn platform_guest() -> Option<&'static str> {
     if Path::new("/sys/bus/acpi/devices/QEMU0002:00").exists() {
         return Some("kvm");
     }
-    let dmi = ["product_name", "sys_vendor"]
-        .map(|file| read_trim(format!("/sys/class/dmi/id/{file}")).unwrap_or_default().to_ascii_lowercase())
-        .join(" ");
-    [
-        ("kvm", "kvm"),
-        ("qemu", "kvm"),
-        ("amazon ec2", "kvm"),
-        ("google", "kvm"),
-        ("microsoft", "hyper-v"),
-        ("vmware", "vmware"),
-    ]
-    .into_iter()
-    .find_map(|(needle, label)| dmi.contains(needle).then_some(label))
+    let names = ["product_name", "sys_vendor"].map(|field| read_trim(format!("/sys/class/dmi/id/{field}")));
+    crate::collect::virtualization::firmware(names)
 }

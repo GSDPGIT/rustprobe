@@ -242,13 +242,11 @@ pub(crate) fn valid_id(value: &str) -> bool {
 }
 
 fn private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_private() || v4.is_loopback() || (a == 100 && (64..=127).contains(&b))
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-    }
+    let local = match &ip {
+        IpAddr::V4(addr) => addr.is_private() || matches!(addr.octets(), [100, 64..=127, ..]),
+        IpAddr::V6(addr) => addr.is_unique_local(),
+    };
+    local || ip.is_loopback()
 }
 
 fn allowed_ip(ip: IpAddr, allow_public: bool) -> bool {

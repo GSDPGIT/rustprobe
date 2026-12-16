@@ -279,13 +279,11 @@ pub(crate) fn processes() -> impl Iterator<Item = (u32, std::path::PathBuf)> {
 async fn probe_local_port(port: u16) -> bool {
     let v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-    for host in [v4, v6] {
+    let reachable = async |host| {
         let attempt = TcpStream::connect((host, port));
-        if matches!(tokio::time::timeout(Duration::from_millis(200), attempt).await, Ok(Ok(_))) {
-            return true;
-        }
-    }
-    false
+        matches!(tokio::time::timeout(Duration::from_millis(200), attempt).await, Ok(Ok(_)))
+    };
+    reachable(v4).await || reachable(v6).await
 }
 
 async fn check_systemd_unit(unit: &str) -> bool {
@@ -310,20 +308,19 @@ fn check_windows_service(name: &str) -> bool {
         };
         unsafe {
             let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
-            if scm.is_null() {
-                return false;
-            }
-            let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-            let svc = OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_STATUS);
-            if svc.is_null() {
-                let _ = CloseServiceHandle(scm);
-                return false;
-            }
-            let mut status: SERVICE_STATUS = std::mem::zeroed();
-            let ok = QueryServiceStatus(svc, &raw mut status);
-            let _ = CloseServiceHandle(svc);
-            let _ = CloseServiceHandle(scm);
-            ok != 0 && status.dwCurrentState == SERVICE_RUNNING
+            let running = |manager| {
+                let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                let svc = OpenServiceW(manager, wide.as_ptr(), SERVICE_QUERY_STATUS);
+                let active = !svc.is_null() && {
+                    let mut status: SERVICE_STATUS = std::mem::zeroed();
+                    let ok = QueryServiceStatus(svc, &raw mut status);
+                    let _ = CloseServiceHandle(svc);
+                    ok != 0 && status.dwCurrentState == SERVICE_RUNNING
+                };
+                let _ = CloseServiceHandle(manager);
+                active
+            };
+            !scm.is_null() && running(scm)
         }
     }
     #[cfg(not(windows))]
@@ -347,15 +344,11 @@ pub(crate) fn visit_processes(mut accept: impl FnMut(u32, String)) {
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &raw mut entry) != 0 {
-            loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                accept(entry.th32ProcessID, exe);
-                if Process32NextW(snap, &raw mut entry) == 0 {
-                    break;
-                }
-            }
+        let mut ready = Process32FirstW(snap, &raw mut entry);
+        while ready != 0 {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            accept(entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end]));
+            ready = Process32NextW(snap, &raw mut entry);
         }
         let _ = CloseHandle(snap);
     }
@@ -441,9 +434,7 @@ async fn probe_carrier_routes() -> Vec<RouteInfo> {
 
 async fn probe_one_carrier(carrier: &str, target: &str) -> Option<RouteInfo> {
     let (hops, rtt_ms) = run_traceroute(target).await?;
-    if hops.is_empty() {
-        return None;
-    }
+    (!hops.is_empty()).then_some(())?;
     let (line, detail) = classify_route_hops(carrier, &hops);
     Some(RouteInfo { carrier: carrier.to_owned(), detail: detail.to_owned(), line: line.to_owned(), rtt_ms })
 }
@@ -454,7 +445,6 @@ async fn probe_one_carrier(carrier: &str, target: &str) -> Option<RouteInfo> {
 #[cfg(target_os = "linux")]
 fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
     use std::net::Ipv4Addr;
-    use std::time::Instant;
 
     let dst_ip: Ipv4Addr = target.parse().ok()?;
     let dst_octets = dst_ip.octets();
@@ -520,7 +510,7 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
         dst_sa.sin_port = (33434u16 + u16::from(ttl)).to_be();
         dst_sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(dst_octets) };
 
-        let t0 = Instant::now();
+        let started = std::time::Instant::now();
         // SAFETY: `payload` and `dst_sa` are valid initialized buffers for the duration of `sendto`.
         let sent = unsafe {
             libc::sendto(
@@ -564,7 +554,7 @@ fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>
             silent_streak = silent_streak.saturating_add(1);
             continue;
         }
-        let rtt_ms = t0.elapsed().as_millis().min(5000) as u32;
+        let rtt_ms = started.elapsed().as_millis().min(5000) as u32;
         let mut hop_ip: Option<Ipv4Addr> = None;
 
         // SAFETY: Iterates kernel-populated control messages strictly via POSIX CMSG macros.
@@ -621,11 +611,7 @@ async fn run_cmd_traceroute(program: &str, args: &[&str]) -> Option<(Vec<IpAddr>
     let out = output(program, args, TRACE_DEADLINE).await?;
     let text = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_traceroute_output(&text);
-    if parsed.0.is_empty() {
-        None
-    } else {
-        Some(parsed)
-    }
+    (!parsed.0.is_empty()).then_some(parsed)
 }
 
 async fn run_traceroute(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
@@ -646,22 +632,19 @@ async fn run_traceroute(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
     }
 
     #[cfg(windows)]
-    {
-        return run_cmd_traceroute("tracert", &["-d", "-h", "18", "-w", "600", target]).await;
-    }
-
+    let readers: &[(&str, &[&str])] = &[("tracert", &["-d", "-h", "18", "-w", "600", target])];
     #[cfg(not(windows))]
-    {
-        if let Some(res) =
-            run_cmd_traceroute("traceroute", &["-n", "-q", "1", "-w", "1", "-m", "18", target]).await
-        {
-            return Some(res);
+    let readers: &[(&str, &[&str])] = &[
+        ("traceroute", &["-n", "-q", "1", "-w", "1", "-m", "18", target]),
+        ("tracepath", &["-n", "-m", "18", target]),
+        ("mtr", &["-n", "-c", "1", "-r", target]),
+    ];
+    for &(program, args) in readers {
+        if let Some(route) = run_cmd_traceroute(program, args).await {
+            return Some(route);
         }
-        if let Some(res) = run_cmd_traceroute("tracepath", &["-n", "-m", "18", target]).await {
-            return Some(res);
-        }
-        run_cmd_traceroute("mtr", &["-n", "-c", "1", "-r", target]).await
     }
+    None
 }
 
 pub fn parse_traceroute_output(text: &str) -> (Vec<IpAddr>, Option<u32>) {

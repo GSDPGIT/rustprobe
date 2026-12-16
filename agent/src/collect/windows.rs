@@ -418,45 +418,12 @@ fn windows_version_info() -> (String, String) {
 
 fn detect_windows_virt() -> String {
     #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::__cpuid;
-        if __cpuid(1).ecx >> 31 != 0 {
-            let leaf = __cpuid(0x4000_0000);
-            let mut sig = [0u8; 12];
-            for (dst, reg) in sig.chunks_mut(4).zip([leaf.ebx, leaf.ecx, leaf.edx]) {
-                dst.copy_from_slice(&reg.to_le_bytes());
-            }
-            return match &sig {
-                b"Microsoft Hv" => "hyper-v".into(),
-                b"KVMKVMKVM\0\0\0" | b"Linux KVM Hv" => "kvm".into(),
-                b"VMwareVMware" => "vmware".into(),
-                b"VBoxVBoxVBox" => "virtualbox".into(),
-                b"XenVMMXenVMM" => "xen".into(),
-                b"TCGTCGTCGTCG" => "qemu".into(),
-                _ => "vm".into(),
-            };
-        }
+    if let Some(label) = super::virtualization::cpu_label() {
+        return label.to_owned();
     }
-    let bios = [
-        read_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer").unwrap_or_default(),
-        read_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName").unwrap_or_default(),
-    ]
-    .join(" ")
-    .to_ascii_lowercase();
-    for (needle, label) in [
-        ("virtual machine", "hyper-v"),
-        ("hyper-v", "hyper-v"),
-        ("kvm", "kvm"),
-        ("qemu", "kvm"),
-        ("vmware", "vmware"),
-        ("virtualbox", "virtualbox"),
-        ("amazon ec2", "kvm"),
-    ] {
-        if bios.contains(needle) {
-            return label.into();
-        }
-    }
-    "none".into()
+    let names = ["SystemManufacturer", "SystemProductName"]
+        .map(|name| read_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", name));
+    super::virtualization::firmware(names).unwrap_or("none").to_owned()
 }
 
 fn wide(text: &str) -> Vec<u16> {

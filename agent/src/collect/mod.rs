@@ -7,6 +7,8 @@ mod refresh;
 pub(crate) mod volumes;
 mod network;
 mod schema;
+#[cfg(any(target_os = "linux", windows))]
+mod virtualization;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(super) mod hw_parsers;
@@ -92,13 +94,12 @@ impl DiskInventory {
     ) {
         self.total = self.total.saturating_add(total);
         self.used = self.used.saturating_add(used);
-        if self.totals_only || total <= Self::MIN_DISK_MOUNT_BYTES {
-            return;
-        }
-        let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
-        if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
-            let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
-            self.visible.insert(index, disk);
+        if !self.totals_only && total > Self::MIN_DISK_MOUNT_BYTES {
+            let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
+            if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
+                let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
+                self.visible.insert(index, disk);
+            }
         }
     }
 }
@@ -116,18 +117,14 @@ struct CounterWindow {
 impl CounterWindow {
     fn record(&mut self, name: &str, pair: [u64; 2]) -> Option<[u64; 2]> {
         let entry = (self.generation, pair);
-        match self.devices.get_mut(name) {
-            Some(slot) => {
-                let (stamp, previous) = std::mem::replace(slot, entry);
-                self.seen += usize::from(stamp != self.generation);
-                Some(previous)
-            }
-            None => {
-                self.devices.insert(name.to_owned(), entry);
-                self.seen += 1;
-                None
-            }
+        if let Some(slot) = self.devices.get_mut(name) {
+            let (stamp, previous) = std::mem::replace(slot, entry);
+            self.seen += usize::from(stamp != self.generation);
+            return Some(previous);
         }
+        self.devices.insert(name.to_owned(), entry);
+        self.seen += 1;
+        None
     }
 
     fn rates(&mut self, now: Instant, delta: [u64; 2], unit: u64) -> [u64; 2] {
@@ -298,10 +295,12 @@ impl CpuSample {
     }
 
     fn delta(self, before: Self) -> CpuLoad {
-        let ticks = self.total.saturating_sub(before.total) as f32;
-        let percent = |amount: f32| {
-            if ticks == 0.0 { 0.0 } else { (amount / ticks * 100.0).clamp(0.0, 100.0) }
-        };
+        let elapsed = self.total.saturating_sub(before.total);
+        if elapsed == 0 {
+            return (0.0, self.wait.map(|_| 0.0), self.stolen.map(|_| 0.0));
+        }
+        let ticks = elapsed as f32;
+        let percent = |amount: f32| (amount / ticks * 100.0).clamp(0.0, 100.0);
         let extra = |current: Option<u64>, old: Option<u64>| {
             current.map(|n| percent(n.saturating_sub(old.unwrap_or(n)) as f32))
         };

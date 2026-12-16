@@ -87,6 +87,13 @@ struct OpsPort {
     name: String,
 }
 
+impl OpsProcess {
+    fn sample(pid: u32, name: impl Into<String>, usage: f64, mem: u64) -> Self {
+        let cpu = (usage * 10.0).round() / 10.0;
+        Self { pid, name: name.into(), cpu, mem }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 struct OpsData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -186,40 +193,82 @@ impl OpsIdentity {
     }
 }
 
-// All local state files use the same creation and directory durability policy.
-#[cfg(unix)]
+// Only the journal lock may reuse an existing inode. All other state
+// and staged binaries are created exclusively, with their final mode.
 mod state_io {
     use super::{fs, OpenOptions, Path};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io;
 
-    pub(super) fn private_writer() -> OpenOptions {
-        let mut options = OpenOptions::new();
-        options.write(true).mode(0o600);
-        options
-    }
+    pub(super) use platform::{replace, sync_parent};
 
-    pub(super) fn sync_parent(path: &Path) -> std::io::Result<()> {
-        let parent = path.parent().ok_or(std::io::Error::other("invalid state directory"))?;
-        fs::File::open(parent)?.sync_all()
-    }
-}
-
-#[cfg(not(unix))]
-mod state_io {
-    use super::{OpenOptions, Path};
-
-    pub(super) fn private_writer() -> OpenOptions {
+    pub(super) fn writer(mode: u32) -> OpenOptions {
         let mut options = OpenOptions::new();
         options.write(true);
+        platform::mode(&mut options, mode);
         options
     }
 
-    pub(super) fn sync_parent(_: &Path) -> std::io::Result<()> {
-        Ok(())
+    pub(super) fn create(path: &Path) -> io::Result<fs::File> {
+        writer(0o600).create_new(true).open(path)
+    }
+
+    // Close before publication and remove only staging files we created.
+    pub(super) fn publish<E>(
+        staging: &Path,
+        file: fs::File,
+        write: impl FnOnce(fs::File) -> Result<(), E>,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        write(file).and_then(|()| commit()).inspect_err(|_| {
+            let _ = fs::remove_file(staging);
+        })
+    }
+
+    #[cfg(unix)]
+    mod platform {
+        use super::{fs, io, OpenOptions, Path};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        pub(super) fn mode(file: &mut OpenOptions, bits: u32) {
+            file.mode(bits);
+        }
+
+        pub(in crate::ops) fn sync_parent(path: &Path) -> io::Result<()> {
+            let parent = path.parent().ok_or_else(|| io::Error::other("invalid state directory"))?;
+            fs::File::open(parent)?.sync_all()
+        }
+
+        pub(in crate::ops) fn replace(staging: &Path, exe: &Path) -> Result<(), String> {
+            fs::set_permissions(staging, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("设置可执行权限失败: {e}"))?;
+            fs::rename(staging, exe).map_err(|e| format!("原子替换可执行文件失败: {e}"))?;
+            let _ = sync_parent(exe);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    mod platform {
+        use super::{fs, io, OpenOptions, Path};
+
+        pub(super) fn mode(_: &mut OpenOptions, _: u32) {}
+
+        pub(in crate::ops) fn sync_parent(_: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub(in crate::ops) fn replace(staging: &Path, exe: &Path) -> Result<(), String> {
+            let mut backup = exe.as_os_str().to_owned();
+            backup.push(".old");
+            let _ = fs::remove_file(&backup);
+            fs::rename(exe, &backup).map_err(|e| format!("备份旧版可执行文件失败: {e}"))?;
+            fs::rename(staging, exe).map_err(|e| {
+                let _ = fs::rename(&backup, exe);
+                format!("替换新版可执行文件失败: {e}")
+            })
+        }
     }
 }
-
-use state_io::{private_writer, sync_parent};
 
 pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
     anyhow::ensure!(
@@ -233,11 +282,11 @@ pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
             let mut random = [0u8; 32];
             SystemRandom::new().fill(&mut random).map_err(|_| anyhow::anyhow!("cannot generate node ID"))?;
             let id = URL_SAFE_NO_PAD.encode(random);
-            match private_writer().create_new(true).open(&id_path) {
+            match state_io::create(&id_path) {
                 Ok(mut file) => {
                     file.write_all(id.as_bytes())?;
                     file.sync_all()?;
-                    sync_parent(&id_path)?;
+                    state_io::sync_parent(&id_path)?;
                     id
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::read_to_string(&id_path)?,
@@ -375,19 +424,15 @@ pub(crate) fn write_state(path: &Path, state: &impl Serialize) -> std::io::Resul
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let mut file = private_writer().create_new(true).open(&tmp)?;
-    let result = (|| {
+    let persist = |mut file: fs::File| {
         serde_json::to_writer(&mut file, state).map_err(std::io::Error::other)?;
         file.flush()?;
-        file.sync_all()?;
-        drop(file);
+        file.sync_all()
+    };
+    state_io::publish(&tmp, state_io::create(&tmp)?, persist, || {
         fs::rename(&tmp, path)?;
-        sync_parent(path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+        state_io::sync_parent(path)
+    })
 }
 
 fn unix_now() -> i64 {
@@ -399,7 +444,7 @@ pub fn generate_signing_key(path: &Path) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("could not generate Ed25519 key"))?;
     let pair = Ed25519KeyPair::from_pkcs8(key.as_ref())
         .map_err(|_| anyhow::anyhow!("could not read generated key"))?;
-    let mut file = private_writer().create_new(true).open(path)?;
+    let mut file = state_io::create(path)?;
     writeln!(file, "-----BEGIN PRIVATE KEY-----")?;
     writeln!(file, "{}", B64_STD.encode(key.as_ref()))?;
     writeln!(file, "-----END PRIVATE KEY-----")?;
@@ -498,7 +543,7 @@ async fn record_operation(
         .as_ref()
         .filter(|p| p.is_absolute() && p.is_dir())
         .ok_or_else(|| reject("Agent operation state directory is unavailable"))?;
-    let lock = private_writer()
+    let lock = state_io::writer(0o600)
         .create(true)
         .truncate(false)
         .open(dir.join("ops-journal.lock"))
@@ -761,62 +806,17 @@ fn install_binary_atomically(binary: &[u8]) -> Result<(), String> {
     let staging = parent.join(format!(".{fname}.new"));
     let _ = fs::remove_file(&staging);
 
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755);
-        }
-        let mut file = opts.open(&staging).map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) {
-                format!(
-                    "当前 Agent 运行在只读/降权目录，无权自替换二进制（请给目录写权限或用安装脚本升级）: {e}"
-                )
-            } else {
-                format!("无法写入临时升级文件: {e}")
-            }
-        })?;
-        file.write_all(binary).and_then(|()| file.sync_all()).map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("写入新版本二进制失败: {e}")
-        })?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("设置可执行权限失败: {e}")
-        })?;
-        fs::rename(&staging, &exe).map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("原子替换可执行文件失败: {e}")
-        })?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    #[cfg(windows)]
-    {
-        let backup = parent.join(format!("{fname}.old"));
-        let _ = fs::remove_file(&backup);
-        fs::rename(&exe, &backup).map_err(|e| {
-            let _ = fs::remove_file(&staging);
-            format!("备份旧版可执行文件失败: {e}")
-        })?;
-        if let Err(e) = fs::rename(&staging, &exe) {
-            let _ = fs::rename(&backup, &exe);
-            let _ = fs::remove_file(&staging);
-            return Err(format!("替换新版可执行文件失败: {e}"));
-        }
-    }
-    Ok(())
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let file = state_io::writer(0o755).create_new(true).open(&staging).map_err(|e| match e.kind() {
+        PermissionDenied | ReadOnlyFilesystem =>
+            format!("当前 Agent 运行在只读/降权目录，无权自替换二进制（请给目录写权限或用安装脚本升级）: {e}"),
+        _ => format!("无法写入临时升级文件: {e}"),
+    })?;
+    let persist = |mut file: fs::File| {
+        file.write_all(binary).and_then(|()| file.sync_all())
+            .map_err(|e| format!("写入新版本二进制失败: {e}"))
+    };
+    state_io::publish(&staging, file, persist, || state_io::replace(&staging, &exe))
 }
 
 async fn perform_signed_self_upgrade(ctx: &UpgradeContext, target: &str) -> Result<(String, bool), String> {
@@ -911,7 +911,7 @@ fn linux_top_processes() -> Vec<OpsProcess> {
         let mem = counter(1)?.saturating_mul(page_size);
         let seconds = (uptime_sec - start as f64 / clk_tck).max(1.0);
         let usage = (ticks as f64 / clk_tck / seconds * 100.0).clamp(0.0, 999.0);
-        Some(OpsProcess { pid, name: name.to_owned(), cpu: (usage * 10.0).round() / 10.0, mem })
+        Some(OpsProcess::sample(pid, name, usage, mem))
     });
     top_by_memory(rows.collect())
 }
@@ -974,7 +974,7 @@ fn windows_top_processes() -> Vec<OpsProcess> {
                     let _ = CloseHandle(handle);
                 }
             }
-            rows.push(OpsProcess { pid, name, cpu: 0.0, mem });
+            rows.push(OpsProcess::sample(pid, name, 0.0, mem));
         }
     });
     top_by_memory(rows)
@@ -1001,8 +1001,7 @@ async fn bsd_top_processes() -> Vec<OpsProcess> {
         let usage = fields.next()?.parse::<f64>().ok()?;
         let mem = fields.next()?.parse::<u64>().ok()?.saturating_mul(1024);
         let name = fields.collect::<Vec<_>>().join(" ");
-        let cpu = (usage * 10.0).round() / 10.0;
-        (!name.is_empty()).then_some(OpsProcess { pid, name, cpu, mem })
+        (!name.is_empty()).then(|| OpsProcess::sample(pid, name, usage, mem))
     })
     .await;
     top_by_memory(rows)

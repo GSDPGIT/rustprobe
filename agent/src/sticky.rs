@@ -245,6 +245,19 @@ pub struct StickyEncoder {
 }
 
 impl StickyEncoder {
+    /// Ignore malformed negotiations without discarding the last good cache.
+    /// An omitted sticky list in a valid offer clears the negotiation.
+    pub fn negotiate(&mut self, params: serde_json::Value) {
+        #[derive(serde::Deserialize)]
+        struct Offer {
+            #[serde(default)]
+            sticky: Vec<String>,
+        }
+        if let Ok(offer) = serde_json::from_value::<Offer>(params) {
+            *self = Self::from_keys(offer.sticky);
+        }
+    }
+
     pub fn from_keys(keys: Vec<String>) -> Self {
         let mask = keys.iter().filter_map(|key| bit_for_key(key)).fold(0, std::ops::BitOr::bitor);
         Self { mask, sent: 0, cache: StickyCache::default() }

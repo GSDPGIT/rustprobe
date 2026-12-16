@@ -32,18 +32,7 @@ pub(crate) struct PingTask {
 }
 
 #[cfg(test)]
-pub(crate) const UTC_CERT_PEM: &[u8] = b"\
------BEGIN CERTIFICATE-----
-MIIBZjCCAQygAwIBAgICEAAwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo
-b3N0MB4XDTIwMDEwMTAwMDAwMFoXDTM2MTEyODEzMDgyNFowFDESMBAGA1UEAwwJ
-bG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEErExdzk9VRjo17wk
-e8deCd6Qa57iivH9E1dWVAnrjoDuAHJ+0ayndVr0iBdOdVm6esRQYjfK8TCnpDVh
-oeTSi6NOMEwwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMA8GA1UdEwEB/wQF
-MAMBAf8wHQYDVR0OBBYEFLPe+iRqpHoC0dkTtEsulhgf7YCJMAoGCCqGSM49BAMC
-A0gAMEUCIQCK9pnEXWptF9G/qRe3nE2rcmYgIyoz6c0AmS+LkvlO5gIgD5yVHG9H
-Fk9sS1L7C1aB+7gCp6LaXlvduDcPi+u+tdA=
------END CERTIFICATE-----
-";
+pub(crate) const UTC_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/utc-time.pem");
 
 #[cfg(test)]
 impl PingTask {
@@ -180,18 +169,7 @@ scenarios! {
             cert_days_at, cert_is_self_issued, cert_not_after_unix, parse_asn1_utc, peer_chain_complete,
         };
 
-        const GEN_CERT_PEM: &[u8] = b"\
------BEGIN CERTIFICATE-----
-MIIBaDCCAQ6gAwIBAgICEAEwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo
-b3N0MCAXDTIwMDEwMTAwMDAwMFoYDzIwNTcwMTEyMTMwODI0WjAUMRIwEAYDVQQD
-DAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQSsTF3OT1VGOjX
-vCR7x14J3pBrnuKK8f0TV1ZUCeuOgO4Acn7RrKd1WvSIF051Wbp6xFBiN8rxMKek
-NWGh5NKLo04wTDAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDwYDVR0TAQH/
-BAUwAwEB/zAdBgNVHQ4EFgQUs976JGqkegLR2RO0Sy6WGB/tgIkwCgYIKoZIzj0E
-AwIDSAAwRQIgNwxy9iRr97pczShedEaQOv05GuStGwCZhk2WNAH09p4CIQDjSAQm
-sfZaGAD+N7syXUIuw1/8yaZK1CdZjzzF+Krx4w==
------END CERTIFICATE-----
-";
+        const GEN_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/generalized-time.pem");
 
         async fn serve(tls: Option<TlsAcceptor>) -> SocketAddr {
             let (listener, addr) = loopback().await;

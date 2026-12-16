@@ -56,19 +56,61 @@ macro_rules! payloads {
     };
 }
 
-payloads! {
-    Facts + Default + Eq {
-        hostname: String,
-        os: String,
-        kernel: String,
-        arch: &'static str,
+// Keep constructor order and both wire shapes in one declaration. The
+// first hello includes the three flat capacity counters; later
+// identity refreshes omit capacities rather than zeroing them.
+macro_rules! inventory {
+    (system { $($os:ident),+ } hardware { $($hw:ident: $ty:ty,)+ } totals { $($size:ident),+ }) => {
+        payloads! {
+            Facts + Default + Eq {
+                hostname: String,
+                $($os: String,)*
+                arch: &'static str,
+                $($hw: $ty,)*
+                agent_version: &'static str,
+                ipv4: String,
+                ipv6: String,
+            }
+            Capacities + Eq {
+                $($size: u64,)*
+            }
+        }
+
+        impl Facts {
+            pub(super) fn host($($os: String,)* $($hw: $ty),*) -> Self {
+                Self {
+                    $($os,)*
+                    $($hw,)*
+                    arch: std::env::consts::ARCH,
+                    agent_version: env!("CARGO_PKG_VERSION"),
+                    ..Self::default()
+                }
+            }
+
+            pub(crate) fn hello(&self, totals: Capacities) -> impl Serialize + '_ {
+                #[derive(Serialize)]
+                struct Snapshot<'a> {
+                    #[serde(flatten)]
+                    identity: &'a Facts,
+                    $($size: u64,)*
+                }
+                Snapshot { identity: self, $($size: totals.$size,)* }
+            }
+        }
+    };
+}
+
+inventory! {
+    system { os, kernel }
+    hardware {
         virt: String,
         cpu_name: String,
         cpu_cores: u32,
-        agent_version: &'static str,
-        ipv4: String,
-        ipv6: String,
     }
+    totals { mem_total, swap_total, disk_total }
+}
+
+payloads! {
     DiskMount + Eq {
         mount: String,
         fs: String,
@@ -124,11 +166,6 @@ payloads! {
         name: String,
         size: u64,
     }
-    Capacities + Eq {
-        mem_total: u64,
-        swap_total: u64,
-        disk_total: u64,
-    }
     PingResult + Default + Eq {
         task_id: i64,
         latency_ms: i32,
@@ -137,21 +174,6 @@ payloads! {
             status_code: u16,
             cert_days: i64,
             chain_ok: bool,
-        }
-    }
-}
-
-impl Facts {
-    pub(super) fn host(os: String, kernel: String, virt: String, cpu_name: String, cpu_cores: u32) -> Self {
-        Self {
-            os,
-            kernel,
-            virt,
-            cpu_name,
-            cpu_cores,
-            arch: std::env::consts::ARCH,
-            agent_version: env!("CARGO_PKG_VERSION"),
-            ..Self::default()
         }
     }
 }

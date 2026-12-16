@@ -16,16 +16,6 @@ use tokio_tungstenite::{
 
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
-#[cfg(unix)]
-const HOST_CA_PATHS: &[&str] = &[
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-    "/usr/local/share/certs/ca-root-nss.crt",
-];
-
 pub(crate) struct AgentConfig {
     pub hub: Hub,
     pub report_period: Duration,
@@ -62,18 +52,15 @@ const OPTIONS: &[(&str, &str, &str)] = &[
 ];
 
 fn usage() -> ! {
+    use std::fmt::Write;
     let version = env!("CARGO_PKG_VERSION");
-    eprintln!("rustprobe-agent {version}\n");
-    eprintln!(
-        "Usage: rustprobe-agent (--server <url> --token <token> | --env-file <path>) [options]\n\nOptions:"
-    );
-    for &(flag, value, help) in OPTIONS {
-        if !help.is_empty() {
-            let label = format!("{flag} {value}");
-            eprintln!("  {label:<22}{help}");
-        }
+    let mut text = format!("rustprobe-agent {version}\n\n");
+    text.push_str("Usage: rustprobe-agent (--server <url> --token <token> | --env-file <path>) [options]\n\nOptions:\n");
+    for (flag, value, help) in OPTIONS.iter().filter(|(_, _, desc)| !desc.is_empty()) {
+        let label = format!("{flag} {value}");
+        let _ = writeln!(text, "  {label:<22}{help}");
     }
-    eprintln!();
+    eprintln!("{text}");
     std::process::exit(2)
 }
 
@@ -113,15 +100,14 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
         }
         flags.insert(flag, value);
     }
-    let vars = flags
-        .remove("--env-file")
-        .map(|path| {
-            std::fs::read_to_string(&path)
-                .with_context(|| format!("failed to read --env-file {path}"))
-                .map(|text| parse_env_file(&text))
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let vars = match flags.remove("--env-file") {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read --env-file {path}"))?;
+            parse_env_file(&text)
+        }
+        None => HashMap::new(),
+    };
     let env =
         |key: &str| vars.get(key).cloned().or_else(|| std::env::var(key).ok()).filter(|s| !s.is_empty());
     let enabled =
@@ -171,13 +157,27 @@ pub fn shared_tls_config() -> ClientTls {
     Arc::clone(TLS.get_or_init(|| {
         init_crypto();
         let mut store = RootCertStore::empty();
-        let mut load =
-            |path: &str| std::fs::read(path).is_ok_and(|bytes| append_pem_roots(&mut store, &bytes) > 0);
-        if let Some(path) = std::env::var("SSL_CERT_FILE").ok().filter(|s| !s.is_empty()) {
-            load(&path);
+        // SSL_CERT_FILE augments, rather than replaces, the host store.
+        let mut import = |path: &str| {
+            std::fs::read(path).is_ok_and(|bytes| append_pem_roots(&mut store, &bytes) > 0)
+        };
+        if let Some(extra) = std::env::var("SSL_CERT_FILE").ok().filter(|p| !p.is_empty()) {
+            import(&extra);
         }
         #[cfg(unix)]
-        let _ = HOST_CA_PATHS.iter().any(|path| load(path));
+        {
+            // Keep the system priority explicit. Only a successfully parsed
+            // bundle stops the search; no paths are allocated at startup.
+            let bundles = [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+                "/usr/local/share/certs/ca-root-nss.crt",
+            ];
+            let _ = bundles.into_iter().any(import);
+        }
         append_webpki_roots(&mut store);
         Arc::new(rustls::ClientConfig::builder().with_root_certificates(store).with_no_client_auth())
     }))

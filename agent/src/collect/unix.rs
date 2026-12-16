@@ -14,48 +14,37 @@ use super::{
     Ifaces, Metrics, Storage,
 };
 
-/// Virtual / pseudo interface prefixes skipped on Darwin & FreeBSD when `--iface` is unset.
-const BSD_SKIP_IFACES: &[&str] = &[
-    "lo",
-    "gif",
-    "stf",
-    "utun",
-    "awdl",
-    "llw",
-    "bridge",
-    "ap",
-    "anpi",
-    "vmenet",
-    "feth",
-    "pktap",
-    "ipsec",
-    "wg",
-    "tun",
-    "tap",
-    "tailscale",
-    "docker",
-    "vboxnet",
-    "vmnet",
-    "epair",
-];
+/// Explicit --iface selection overrides this policy for traffic, not for IP discovery.
+fn ignored_link(name: &str) -> bool {
+    let local = match name.as_bytes().first() {
+        Some(b'a') => name.starts_with("awdl") || name.starts_with("ap") || name.starts_with("anpi"),
+        Some(b'b') => name.starts_with("bridge"),
+        Some(b'e') => name.starts_with("epair"),
+        Some(b'f') => name.starts_with("feth"),
+        Some(b'g') => name.starts_with("gif"),
+        Some(b'i') => name.starts_with("ipsec"),
+        Some(b'l') => name.starts_with("llw"),
+        Some(b'p') => name.starts_with("pktap"),
+        Some(b's') => name.starts_with("stf"),
+        Some(b'v') => name.starts_with("vmenet") || name.starts_with("vboxnet") || name.starts_with("vmnet"),
+        _ => false,
+    };
+    local || super::network::virtual_link(name)
+}
 
-/// Non-storage / virtual filesystem types excluded from `disks` and totals.
-const BSD_SKIP_FSTYPES: &[&str] = &[
-    "devfs",
-    "autofs",
-    "nullfs",
-    "procfs",
-    "fdescfs",
-    "linprocfs",
-    "linsysfs",
-    "tmpfs",
-    "volfs",
-    "cd9660",
-    "nfs",
-    "smbfs",
-    "webdav",
-    "fusefs",
-];
+/// Avoid walking the full exclusion list for common local APFS, ZFS and UFS volumes.
+fn virtual_mount(fs: &str) -> bool {
+    let candidates: &[&str] = match fs.len() {
+        3 => &["nfs"],
+        5 => &["devfs", "tmpfs", "volfs", "smbfs"],
+        6 => &["autofs", "nullfs", "procfs", "cd9660", "webdav", "fusefs"],
+        7 => &["fdescfs"],
+        8 => &["linsysfs"],
+        9 => &["linprocfs"],
+        _ => &[],
+    };
+    candidates.iter().any(|skip| fs.eq_ignore_ascii_case(skip))
+}
 
 pub(super) struct Driver {
     boot_sec: u64,
@@ -445,7 +434,7 @@ fn scan_bsd_mounts(mut volumes: DiskInventory) -> DiskInventory {
         let fs = c_char_slice_str(&st.f_fstypename);
         let mount = c_char_slice_str(&st.f_mntonname);
         let transient = ["/System/Volumes/", "/Library/Developer/", "/private/var/vm"];
-        let hidden = BSD_SKIP_FSTYPES.iter().any(|skip| fs.eq_ignore_ascii_case(skip))
+        let hidden = virtual_mount(&fs)
             || transient.iter().any(|prefix| mount.starts_with(prefix));
         (!hidden).then_some(())?;
         let device = c_char_slice_str(&st.f_mntfromname);
@@ -483,7 +472,7 @@ fn raw_link_counters(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
         }
         let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
         let include = ifaces.matches_explicit(&name)
-            .unwrap_or_else(|| !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)));
+            .unwrap_or_else(|| !ignored_link(&name));
         if include && !out.iter().any(|(n, ..)| n == name.as_ref()) {
             let data = unsafe { &*(ifa.ifa_data.cast::<libc::if_data>()) };
             #[cfg(target_os = "macos")]
@@ -503,7 +492,7 @@ fn raw_link_counters(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
 
 fn bsd_addresses() -> (String, String) {
     Addresses::discover(&[], |name, ip, loopback| {
-        !loopback && !BSD_SKIP_IFACES.iter().any(|p| name.starts_with(p)) && lends_address(name, ip)
+        !loopback && !ignored_link(name) && lends_address(name, ip)
     }).finish()
 }
 

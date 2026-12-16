@@ -61,6 +61,19 @@ impl Ifaces {
 
 pub use net_policy::is_public;
 
+// BSD excludes these from accounting too. Other skip_iface rules
+// govern address selection, not BSD traffic counters.
+pub(super) fn virtual_link(iface: &str) -> bool {
+    match iface.as_bytes().first() {
+        Some(b'd') => iface.starts_with("docker"),
+        Some(b'l') => iface.starts_with("lo"),
+        Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
+        Some(b'u') => iface.starts_with("utun"),
+        Some(b'w') => iface.starts_with("wg"),
+        _ => false,
+    }
+}
+
 pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
     // Only compare virtual-interface prefixes sharing the first byte. This
     // keeps a short path for common physical eth/en/wlan device names.
@@ -72,7 +85,6 @@ pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
                 || iface.starts_with("cali")
                 || iface.starts_with("cilium")
         }
-        Some(b'd') => iface.starts_with("docker"),
         Some(b'e') => iface.starts_with("erspan"),
         Some(b'f') => {
             iface.starts_with("flannel")
@@ -83,16 +95,13 @@ pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
         Some(b'g') => iface.starts_with("gretap"),
         Some(b'i') => iface.starts_with("ifb"),
         Some(b'k') => iface.starts_with("kube"),
-        Some(b'l') => iface.starts_with("lo") || iface.starts_with("lxc"),
+        Some(b'l') if iface.starts_with("lxc") => true,
         Some(b'm' | b'M') => iface.eq_ignore_ascii_case("meta") || iface.starts_with("mihomo"),
         Some(b'n') => iface.starts_with("nerdctl"),
         Some(b'p') => iface.starts_with("podman"),
-        Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
-        Some(b'u') => iface.starts_with("utun"),
         Some(b'v') => iface.starts_with("veth") || iface.starts_with("virbr"),
-        Some(b'w') => iface.starts_with("wg"),
         Some(b'z') => iface.starts_with("zt"),
-        _ => false,
+        _ => virtual_link(iface),
     }
 }
 
