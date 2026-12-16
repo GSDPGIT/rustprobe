@@ -1,7 +1,7 @@
 //! Agent WebSocket ingestion, typed telemetry reports, geo/RIR enrichment,
 //! and hub-to-agent control frame dispatch.
 
-use crate::{db::Node, App};
+use crate::{db::{Node, Traffic}, App};
 use std::sync::Arc;
 
 mod geo;
@@ -43,6 +43,11 @@ impl<'a> Captured<'a> {
     pub fn fleet(app: &App, nodes: &'a [Node]) -> Vec<Self> {
         let registry = app.agents();
         nodes.iter().map(|node| Self::read(node, registry.get(&node.id))).collect()
+    }
+
+    pub fn metered(app: &App, rows: &'a [(Node, Traffic)]) -> Vec<(Self, &'a Traffic)> {
+        let registry = app.agents();
+        rows.iter().map(|(node, meter)| (Self::read(node, registry.get(&node.id)), meter)).collect()
     }
 
     pub fn capacities(&self) -> [i64; 3] {

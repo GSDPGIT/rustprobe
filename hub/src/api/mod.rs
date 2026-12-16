@@ -25,7 +25,7 @@ pub use integrations::{
 };
 pub use endpoint::MAX_FRAME;
 pub use live_ws::live_ws;
-pub(crate) use nodes::{left_of, patch_error, REGISTER_LIMIT};
+pub(crate) use nodes::{left_of, trim, validate_patch, REGISTER_LIMIT};
 pub use nodes::{
     agent_register, batch_nodes_as, close_register, create_node, delete_node, node_token,
     open_register, patch_traffic, reorder_nodes, reset_token, unresolved_zones, update_node_as,
@@ -46,7 +46,7 @@ pub use status::{
     admin_delete_incident, admin_delete_status_page, admin_delete_status_subscriber,
     admin_list_incidents, admin_list_status_pages, admin_list_status_subscribers,
     admin_save_incident, admin_save_status_page, public_incidents, public_status_page, status_page_by_host,
-    status_page_rss, subscribe_status_page, subscribe_status_page_preflight, StatusPageBody,
+    status_page_rss, subscribe_status_page, subscribe_status_page_preflight,
 };
 pub use themes::{
     delete_theme, install_theme, save_theme_config, theme_config, theme_preview, themes,

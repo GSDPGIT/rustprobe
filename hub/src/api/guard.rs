@@ -327,10 +327,7 @@ pub(crate) fn decode_ed25519_sig(raw: &str) -> Option<[u8; 64]> {
 
 pub(crate) fn can_read_node(app: &App, viewer: Option<&ViewerUser>, node_id: i64) -> bool {
     match viewer {
-        Some(ViewerUser(meta)) if meta.role != "admin" => {
-            app.db.node(node_id).ok().flatten().is_some_and(|n| meta.allows_group(&n.group))
-        }
-        Some(_) => true,
-        None => app.public_page() && app.db.node(node_id).ok().flatten().is_some_and(|n| n.public),
+        Some(ViewerUser(meta)) => meta.role == "admin" || app.db.visible_to(node_id, Some(meta)),
+        None => app.public_page() && app.db.visible_to(node_id, None),
     }
 }

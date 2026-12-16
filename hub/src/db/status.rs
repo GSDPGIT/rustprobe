@@ -45,6 +45,15 @@ fn subscription_limit(
     validate!(total < cap, "{message}")
 }
 
+impl IncidentInput {
+    // Missing node IDs preserve associations on update; an explicit empty list clears them.
+    fn persist(&self, db: &Connection, sql: &str, id: i64) -> Result<bool> {
+        let links = self.node_ids.as_deref().map(format_id_csv);
+        apply_changed(db, sql, (id, &self.title, &self.body, &self.severity, &self.status,
+                                &self.page_slug, links, crate::unix_now(), self.status == "resolved"))
+    }
+}
+
 impl Db {
     projections_api! {
         reader Vec status_pages() => StatusPageRow::ORDERED;
@@ -141,9 +150,6 @@ impl Db {
     }
 
     pub(crate) fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
-        let now = crate::unix_now();
-        let resolved_at = if input.status == "resolved" { now } else { 0 };
-        let node_csv = format_id_csv(input.node_ids.as_deref().unwrap_or_default());
         self.create_record("incident", |tx| {
             let count = super::table_size(tx, "incident")?;
             if count >= Self::MAX_INCIDENTS {
@@ -154,27 +160,18 @@ impl Db {
                 )?;
             }
             let id = next_id(tx, "incident")?;
-            apply_sql(
-                tx,
-                "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
-            ).map(|()| id)
+            let sql = "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, ''), ?8, ?8, CASE WHEN ?9 THEN ?8 ELSE 0 END)";
+            input.persist(tx, sql, id).map(|_| id)
         })
     }
 
     pub(crate) fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
-        let now = crate::unix_now();
-        let node_csv = input.node_ids.as_deref().map(format_id_csv);
-        let resolved = input.status == "resolved";
-        self.change_one(
-            "UPDATE incident
-             SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
-                 node_ids = COALESCE(?7, node_ids), updated_at = ?8,
-                 resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
-             WHERE id = ?1",
-            params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, resolved],
-        )
+        let sql = "UPDATE incident SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
+                   node_ids = COALESCE(?7, node_ids), updated_at = ?8,
+                   resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
+                   WHERE id = ?1";
+        input.persist(&self.conn(), sql, id)
     }
 
     delete_by_id!(delete_incident, incident);

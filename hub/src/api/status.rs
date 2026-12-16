@@ -1,8 +1,7 @@
 //! Public status pages, custom-domain resolution, RSS feeds, incidents, and webhook subscribers.
 
 use crate::api::endpoint::*;
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::{collections::HashSet, sync::OnceLock};
 
 use chrono::DateTime;
 
@@ -12,23 +11,21 @@ use super::guard::{
     HISTORY_GATE,
 };
 use super::views::export_fleet;
-use crate::auth::client_ip;
-use crate::db::{IncidentInput, IncidentRow, StatusPageInput, StatusPageRow};
+use crate::{
+    auth::client_ip,
+    db::{IncidentInput, IncidentRow, StatusPageInput, StatusPageRow},
+};
 
 fn is_valid_slug(slug: &str) -> bool {
-    let raw = slug.as_bytes();
-    if raw.is_empty() || raw.len() > 48 || matches!(slug, "api" | "admin") {
-        return false;
-    }
-    let starts_ok = raw[0].is_ascii_lowercase() || raw[0].is_ascii_digit();
-    starts_ok && raw.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let mut bytes = slug.bytes();
+    slug.len() <= 48 && !matches!(slug, "api" | "admin")
+        && bytes.next().is_some_and(alnum) && bytes.all(|b| b == b'-' || alnum(b))
 }
 
 fn escape_xml(input: &str) -> String {
     reply::markup(input, "&apos;", |c| !c.is_control() || matches!(c, '\n' | '\t'))
 }
-
-use crate::db::IncidentBody;
 
 pub async fn public_incidents((State(app), headers): SiteRequest) -> Response {
     let authed_same_origin = !is_foreign_origin(&headers) && ViewerUser::from_headers(&app, &headers).is_some();
@@ -68,14 +65,14 @@ async fn render_page(app: &Shared, page: StatusPageRow) -> ApiResult {
     let fleet = export_fleet(app, sampled, &selected, page.show_hardware);
     // Do not retain the full DB rows across a potentially slow matrix query.
     let selected_ids = (page.show_matrix && !selected.is_empty())
-        .then(|| selected.iter().map(|node| node.id).collect::<HashSet<_>>());
+        .then(|| selected.iter().map(|(node, _)| node.id).collect::<HashSet<_>>());
     drop(selected);
     let matrix = match selected_ids {
         Some(ids) => page_matrix(app, now_ts, ids).await,
         None => Value::Null,
     };
     let watches = app.db.domain_watches().unwrap_or_default();
-    let domain_watches = watches.into_iter().map(DomainStatus::from).collect();
+    let domain_watches = watches.into_iter().map(DomainStatus).collect();
 
     #[derive(Serialize)]
     struct PublicStatus {
@@ -84,7 +81,7 @@ async fn render_page(app: &Shared, page: StatusPageRow) -> ApiResult {
         incidents: Vec<IncidentRow>,
         matrix: Value,
         nodes: Vec<Box<serde_json::value::RawValue>>,
-        page: Value,
+        page: PublishedPage,
     }
 
     Ok(with_public_cors(Json(PublicStatus {
@@ -93,16 +90,7 @@ async fn render_page(app: &Shared, page: StatusPageRow) -> ApiResult {
         incidents,
         matrix,
         nodes: fleet.nodes,
-        page: json!({
-            "id": page.id,
-            "slug": page.slug,
-            "title": page.title,
-            "subtitle": page.subtitle,
-            "logo_url": page.logo_url,
-            "custom_domain": page.custom_domain,
-            "show_hardware": page.show_hardware,
-            "show_matrix": page.show_matrix,
-        }),
+        page: PublishedPage(page),
     })))
 }
 
@@ -112,29 +100,30 @@ async fn page_matrix(hub: &Shared, at: i64, ids: HashSet<i64>) -> Value {
     read.await.unwrap_or(Value::Null)
 }
 
-#[derive(Serialize)]
-struct DomainStatus {
-    cert_days: Option<i64>,
-    chain_ok: Option<bool>,
-    dns_ok: Option<bool>,
-    domain: String,
-    domain_days: Option<i64>,
-    id: i64,
-    last_check_at: i64,
-    name: String,
-    ok: bool,
-    port: u16,
+// Closed allowlists, in wire order. Serialize straight from the records;
+// neither the node selection nor internal DNS details belong on a public page.
+macro_rules! published {
+    ($view:ident($source:ty) { $($key:ident $(=> $method:ident)?),+ $(,)? }) => {
+        struct $view($source);
+        impl Serialize for $view {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(None)?;
+                $(map.serialize_entry(stringify!($key), published!(@get self, $key $(, $method)?))?;)+
+                map.end()
+            }
+        }
+    };
+    (@get $row:ident, $key:ident) => { &$row.0.$key };
+    (@get $row:ident, $key:ident, $method:ident) => { &$row.0.$method() };
 }
 
-impl From<crate::db::DomainWatchRow> for DomainStatus {
-    fn from(row: crate::db::DomainWatchRow) -> Self {
-        let ok = row.healthy();
-        let crate::db::DomainWatchRow {
-            cert_days, chain_ok, dns_ok, domain, domain_days, id, last_check_at, name, port, ..
-        } = row;
-        Self { cert_days, chain_ok, dns_ok, domain, domain_days, id, last_check_at, name, ok, port }
-    }
-}
+published!(PublishedPage(StatusPageRow) {
+    custom_domain, id, logo_url, show_hardware, show_matrix, slug, subtitle, title
+});
+
+published!(DomainStatus(crate::db::DomainWatchRow) {
+    cert_days, chain_ok, dns_ok, domain, domain_days, id, last_check_at, name, ok => healthy, port
+});
 
 pub async fn status_page_by_host((State(app), headers): SiteRequest) -> ApiResult {
     let raw = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -205,16 +194,15 @@ pub async fn status_page_rss(
     Ok(with_public_cors(([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], feed)))
 }
 
-pub type StatusPageBody = StatusPageInput;
-
-pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInput, &'static str> {
-    let slug = raw.slug.trim().to_ascii_lowercase();
-    if !is_valid_slug(&slug) {
+pub(crate) fn validate_status_page(mut raw: StatusPageInput) -> Result<StatusPageInput, &'static str> {
+    raw.slug = raw.slug.trim().to_ascii_lowercase();
+    if !is_valid_slug(&raw.slug) {
         return Err("状态页路径 slug 只能包含小写字母、数字和连字符（1-48 位，首字符为字母或数字）");
     }
-    let title = caption(&raw.title, 80, true, "状态页标题不能为空，最多 80 个字，且不能含控制字符")?;
-    let subtitle = caption(&raw.subtitle, 200, false, "状态页副标题最多 200 个字，不能含控制字符")?;
-    let logo_url = raw.logo_url.trim();
+    raw.title = caption(&raw.title, 80, true, "状态页标题不能为空，最多 80 个字，且不能含控制字符")?;
+    raw.subtitle = caption(&raw.subtitle, 200, false, "状态页副标题最多 200 个字，不能含控制字符")?;
+    super::trim(&mut raw.logo_url);
+    let logo_url = &raw.logo_url;
     let allowed_logo = logo_url.is_empty()
         || (logo_url.starts_with('/') && !logo_url.starts_with("//"))
         || ["https://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"]
@@ -222,7 +210,7 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
     if !allowed_logo || logo_url.len() > 2048 || logo_url.chars().any(char::is_control) {
         return Err("Logo 地址必须是 https:// 链接、站内相对路径或 PNG/JPEG/WebP 图标");
     }
-    let custom_domain = raw
+    raw.custom_domain = raw
         .custom_domain
         .trim()
         .trim_start_matches("https://")
@@ -230,34 +218,19 @@ pub(crate) fn validate_status_page(raw: StatusPageBody) -> Result<StatusPageInpu
         .trim_end_matches('/')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if !custom_domain.is_empty() {
-        let ok = custom_domain.len() <= 253
-            && custom_domain.contains('.')
-            && !custom_domain.contains('/')
-            && !custom_domain.contains(':')
-            && custom_domain
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
-        if !ok {
-            return Err("自定义域名格式不合法（请填写类似 status.example.com 的纯域名）");
-        }
+    let host = raw.custom_domain.as_str();
+    if !host.is_empty() && (host.len() > 253 || !host.contains('.') ||
+        !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))) {
+        return Err("自定义域名格式不合法（请填写类似 status.example.com 的纯域名）");
     }
-    let groups = raw.groups.as_deref().map(crate::normalized_groups);
-    if groups.as_ref().is_some_and(|g| g.len() > 512 || g.chars().any(char::is_control)) {
+    raw.groups = raw.groups.as_deref().map(crate::normalized_groups);
+    if raw.groups.as_ref().is_some_and(|g| g.len() > 512 || g.chars().any(char::is_control)) {
         return Err("状态页分组列表过长或包含控制字符");
     }
     if raw.node_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
         return Err("单个状态页最多关联 500 个指定节点");
     }
-    Ok(StatusPageInput {
-        slug,
-        title,
-        subtitle,
-        logo_url: logo_url.to_owned(),
-        groups,
-        custom_domain,
-        ..raw
-    })
+    Ok(raw)
 }
 
 // Both resources share the response contract. Validate once and never
@@ -302,19 +275,22 @@ publication! {
     "状态页", "pages",
     list admin_list_status_pages => status_pages,
     delete admin_delete_status_page => delete_status_page,
-    save admin_save_status_page(StatusPageBody) => validate_status_page, create_status_page, update_status_page
+    save admin_save_status_page(StatusPageInput) => validate_status_page, create_status_page, update_status_page
 }
 
-fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
-    let title = caption(&raw.title, 120, true, "事件标题不能为空，最多 120 个字，不能含控制字符")?;
-    let body_src = if !raw.body.trim().is_empty() { raw.body } else { raw.message };
-    let body = body_src.trim().to_owned();
+fn validate_incident(mut raw: IncidentInput) -> Result<IncidentInput, &'static str> {
+    raw.title = caption(&raw.title, 120, true, "事件标题不能为空，最多 120 个字，不能含控制字符")?;
+    if raw.body.trim().is_empty() {
+        raw.body = std::mem::take(&mut raw.message);
+    }
+    super::trim(&mut raw.body);
+    let body = &raw.body;
     if body.chars().count() > 4000
         || body.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {
         return Err("事件详情最多 4000 个字，不能含非法控制字符");
     }
-    let severity = match raw.severity.trim().to_ascii_lowercase().as_str() {
+    raw.severity = match raw.severity.trim().to_ascii_lowercase().as_str() {
         "" | "warning" | "minor" => "warning",
         "info" | "notice" => "info",
         "critical" | "major" => "critical",
@@ -322,7 +298,7 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
         _ => return Err("事件级别只能是 info、warning、critical 或 maintenance"),
     }
     .to_owned();
-    let status = match raw.status.trim().to_ascii_lowercase().as_str() {
+    raw.status = match raw.status.trim().to_ascii_lowercase().as_str() {
         "" | "investigating" => "investigating",
         "identified" => "identified",
         "watching" => "watching",
@@ -331,28 +307,21 @@ fn validate_incident(raw: IncidentBody) -> Result<IncidentInput, &'static str> {
         _ => return Err("事件状态只能是 investigating、identified、watching、scheduled 或 resolved"),
     }
     .to_owned();
-    let page_slug = raw.page_slug.trim().to_ascii_lowercase();
-    if !page_slug.is_empty() && !is_valid_slug(&page_slug) {
+    raw.page_slug = raw.page_slug.trim().to_ascii_lowercase();
+    if !raw.page_slug.is_empty() && !is_valid_slug(&raw.page_slug) {
         return Err("关联状态页 slug 格式不合法");
     }
     if raw.node_ids.as_ref().is_some_and(|ids| ids.len() > 500) {
         return Err("关联节点过多");
     }
-    Ok(IncidentInput {
-        title,
-        body,
-        severity,
-        status,
-        page_slug,
-        node_ids: raw.node_ids,
-    })
+    Ok(raw)
 }
 
 publication! {
     "事件", "incidents",
     list admin_list_incidents => incidents,
     delete admin_delete_incident => delete_incident,
-    save admin_save_incident(IncidentBody) => validate_incident, create_incident, update_incident,
+    save admin_save_incident(IncidentInput) => validate_incident, create_incident, update_incident,
     after |app, event| crate::notify::fanout_incident(
         app, event.page_slug, event.title, event.status, event.severity, event.body,
     )

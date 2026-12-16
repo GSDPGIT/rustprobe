@@ -518,23 +518,35 @@ impl Db {
         )
     }
 
-    pub(crate) fn apply_chain_alert(&self, source: &ProbeOrigin, chain_ok: bool, now: i64) -> Result<bool> {
+    pub(crate) fn ssh_recipient(&self, id: i64, now: i64) -> Result<Option<(String, String)>> {
+        let sql = "SELECT name, group_name FROM node WHERE id = ?1 AND (probe_extra & 4) != 0 AND mute_until <= ?2";
+        read_optional(&self.conn(), sql, (id, now), Self::alert_labels)
+    }
+
+    fn alert_labels(row: &Row<'_>) -> rusqlite::Result<(String, String)> {
+        Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
+    }
+
+    // A transition and its notification labels must describe the same row.
+    pub(crate) fn apply_chain_alert(&self, source: &ProbeOrigin, chain_ok: bool, now: i64) -> Result<Option<(String, String)>> {
         let key = source.task.to_string();
         let conn = self.conn();
         if chain_ok {
             let clear = "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'tls_chain' AND event_key = ?2
                          AND EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?3 AND node_id = ?1)";
-            return apply_sql(&conn, clear, (source.node, key, source.task)).map(|()| false);
+            return apply_sql(&conn, clear, (source.node, key, source.task)).map(|()| None);
         }
-        apply_changed(&conn,
+        read_optional(&conn,
             "INSERT INTO agent_event (node_id, kind, event_key, received_at)
              SELECT ?1, 'tls_chain', ?2, ?4 FROM ping_node AS a
              JOIN ping_task AS t ON t.id = a.task_id
              JOIN node ON node.id = a.node_id
              WHERE a.node_id = ?1 AND t.id = ?3 AND t.kind = 'http' AND node.mute_until <= ?4
              ON CONFLICT (node_id, kind, event_key) DO UPDATE SET received_at = excluded.received_at
-             WHERE agent_event.received_at <= excluded.received_at - 86400",
+             WHERE agent_event.received_at <= excluded.received_at - 86400
+             RETURNING (SELECT name FROM node WHERE id = ?1), (SELECT group_name FROM node WHERE id = ?1)",
             (source.node, key, source.task, now),
+            Self::alert_labels,
         )
     }
 
@@ -678,6 +690,18 @@ scenarios! {
     }
 
     @check {
+        chain_notification_labels_follow_committed_transitions {
+            let db = Db::memory();
+            let node = db.seed_node("origin", false, "origin-secret");
+            let task = db.save_ping_task(&PingTask::fixture(node, "chain", "example.test", "http", 60))?;
+            let transition = |ok, at| db.apply_chain_alert(&ProbeOrigin { node, task }, ok, at);
+            let labels = Some(("origin".to_string(), String::new()));
+            assert_eq!(transition(false, 1)?, labels);
+            assert_eq!(transition(false, 2)?, None);
+            assert_eq!(transition(true, 3)?, None);
+            assert_eq!(transition(false, 4)?, labels);
+        }
+
         loss_and_diagnosis_keep_distinct_sample_thresholds_and_windows {
             for tasks in [4, 25, 64] {
                 let db = Db::memory();

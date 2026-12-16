@@ -44,7 +44,7 @@ fn check_limits(day: Option<u32>, price: Option<f64>, cap: Option<i64>, base: Op
     valid(matches!(base, None | Some(1000 | 1024)), "流量计量只能是 1000 或 1024")
 }
 
-pub(super) fn trim(text: &mut String) {
+pub(crate) fn trim(text: &mut String) {
     let value = text.trim();
     if value.len() != text.len() { *text = value.to_owned(); }
 }
@@ -118,7 +118,7 @@ fn clean_probes(list: Option<&mut String>, flags: Option<i64>) -> Validation {
     })
 }
 
-fn validate_patch(patch: &mut NodePatch) -> Validation {
+pub(crate) fn validate_patch(patch: &mut NodePatch) -> Validation {
     if let Some(name) = &mut patch.name { clean_name(name)?; }
     if let Some(group) = &mut patch.group { clean_group(group)?; }
     if let Some(remark) = &mut patch.public_remark {
@@ -143,10 +143,6 @@ fn validate_patch(patch: &mut NodePatch) -> Validation {
         }
     }
     clean_probes(patch.watch_targets.as_mut(), patch.probe_extra)
-}
-
-pub(crate) fn patch_error(patch: &mut NodePatch) -> Option<&'static str> {
-    validate_patch(patch).err()
 }
 
 fn validate_create(node: &mut Node) -> Validation {
@@ -179,8 +175,7 @@ pub async fn create_node(
     let mut node = reply::input(body, "节点数据格式不对")?;
     validate_create(&mut node).map_err(bad)?;
     let id = app.db.create_node(&node, &random_token()).map_err(fail)?;
-    invalidate_snapshot(&app);
-    Ok(Json(json!({ "id": id })))
+    Ok(publish(&app, Json(json!({ "id": id }))))
 }
 
 pub(crate) fn left_of(deadline: i64, now: i64) -> i64 {
@@ -228,8 +223,7 @@ fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyho
     Ok(match registration {
         Registration::Created => {
             app.registrations.clear(remote);
-            invalidate_snapshot(app);
-            token.into_response()
+            publish(app, token).into_response()
         }
         Registration::Full => denied("this window has registered enough nodes"),
         other @ (Registration::Closed | Registration::WrongKey) => {
@@ -298,35 +292,11 @@ pub async fn update_node_as(
     body: super::BodyResult<NodePatch>,
 ) -> ApiResult {
     let patch = reply::input(body, "节点数据格式不对")?;
-    if actor.0.role != "admin" {
-        if !is_mute_only(&patch) {
-            return Err(answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态"));
-        }
-        return Ok(operator_mute(&app, &actor, &[id], patch.mute_until, PatchReply::Single));
-    }
-    Ok(save_patch(&app, &[id], patch, PatchReply::Single))
-}
-
-const MISSING_BATCH_NODE: &str = "有节点已被删除，没有做任何修改；刷新后重新选择";
-
-fn operator_mute(
-    app: &Shared,
-    actor: &OperatorUser,
-    ids: &[i64],
-    until: Option<i64>,
-    reply: PatchReply,
-) -> Response {
-    use db::MuteResult::*;
-    match app.db.mute_as_operator(&actor.0, ids, until) {
-        Ok(Updated) => reply.saved(app, ids.len()),
-        Ok(NotFound) => answer(StatusCode::NOT_FOUND, reply.reason()),
-        Ok(OutsideScope) => answer(StatusCode::FORBIDDEN, match reply {
-            PatchReply::Single => "无权操作未授权分组的节点",
-            _ => "包含未授权分组的节点，拒绝批量操作",
-        }),
-        Ok(MissingTime) => bad("请指定维护截止时间"),
-        Ok(NegativeTime) => bad("维护截止时间不能是负数"),
-        Err(err) => fail(err),
+    let target = Target::One([id]);
+    match actor.0.role.as_str() {
+        "admin" => target.save(&app, patch),
+        _ if is_mute_only(&patch) => target.mute(&app, &actor, patch.mute_until),
+        _ => Err(answer(StatusCode::FORBIDDEN, "运维账号仅允许修改节点维护静默状态")),
     }
 }
 
@@ -334,48 +304,67 @@ fn selection(ids: Vec<i64>) -> Option<Vec<i64>> {
     (!ids.is_empty()).then(|| db::sorted_selection(ids))
 }
 
-enum PatchReply {
-    Single,
-    Updated,
-    Affected,
+// Route shape, not selection length, determines the response contract.
+// Even a one-element batch must keep its batch error and count fields.
+enum Target<'a> {
+    One([i64; 1]),
+    Legacy(&'a [i64]),
+    Batch(&'a [i64]),
 }
 
-impl PatchReply {
-    fn reason(&self) -> &'static str {
-        match self {
-            Self::Single => super::guard::MISSING_NODE,
-            _ => MISSING_BATCH_NODE,
-        }
-    }
-
-    fn changed(self, result: anyhow::Result<bool>, success: impl FnOnce(Self) -> Response) -> Response {
-        super::guard::on_change(result, Some(self.reason()), || success(self))
-    }
-
-    fn saved(self, app: &Shared, count: usize) -> Response {
-        invalidate_snapshot(app);
-        self.success(count)
-    }
-
-    fn success(self, count: usize) -> Response {
-        match self {
-            Self::Single => reply::ok(),
-            Self::Updated => Json(json!({ "updated": count })).into_response(),
-            Self::Affected => Json(json!({ "ok": true, "affected": count })).into_response(),
-        }
-    }
+fn publish<T>(app: &App, value: T) -> T {
+    invalidate_snapshot(app);
+    value
 }
 
-fn save_patch(app: &Shared, ids: &[i64], mut patch: NodePatch, format: PatchReply) -> Response {
-    if let Some(msg) = patch_error(&mut patch) {
-        return bad(msg);
-    }
-    format.changed(app.db.update_nodes(ids, &patch), |reply| {
-        if patch.watch_targets.is_some() || patch.probe_extra.is_some() {
-            agent_ws::push_node_config(app, ids);
+fn affected(app: &App, count: usize) -> Response {
+    publish(app, Json(json!({ "ok": true, "affected": count }))).into_response()
+}
+
+impl Target<'_> {
+    fn apply(self, app: &App, update: impl FnOnce(&[i64]) -> ApiResult<bool>) -> ApiResult {
+        let ids: &[i64] = match &self {
+            Self::One(single) => single,
+            Self::Legacy(ids) | Self::Batch(ids) => ids,
+        };
+        if !update(ids)? {
+            return Err(match self {
+                Self::One(_) => no_such_node(),
+                _ => answer(StatusCode::NOT_FOUND, "有节点已被删除，没有做任何修改；刷新后重新选择"),
+            });
         }
-        reply.saved(app, ids.len())
-    })
+        Ok(match self {
+            Self::One(_) => publish(app, reply::ok()),
+            Self::Legacy(_) => publish(app, Json(json!({ "updated": ids.len() }))).into_response(),
+            Self::Batch(_) => affected(app, ids.len()),
+        })
+    }
+
+    fn mute(self, app: &App, actor: &OperatorUser, until: Option<i64>) -> ApiResult {
+        use db::MuteResult::*;
+        let denied = match self {
+            Self::One(_) => "无权操作未授权分组的节点",
+            _ => "包含未授权分组的节点，拒绝批量操作",
+        };
+        self.apply(app, |ids| match app.db.mute_as_operator(&actor.0, ids, until).map_err(fail)? {
+            Updated => Ok(true),
+            NotFound => Ok(false),
+            OutsideScope => Err(answer(StatusCode::FORBIDDEN, denied)),
+            MissingTime => Err(bad("请指定维护截止时间")),
+            NegativeTime => Err(bad("维护截止时间不能是负数")),
+        })
+    }
+
+    fn save(self, app: &Shared, mut patch: NodePatch) -> ApiResult {
+        validate_patch(&mut patch).map_err(bad)?;
+        self.apply(app, |ids| {
+            let changed = app.db.update_nodes(ids, &patch).map_err(fail)?;
+            if changed && (patch.watch_targets.is_some() || patch.probe_extra.is_some()) {
+                agent_ws::push_node_config(app, ids);
+            }
+            Ok(changed)
+        })
+    }
 }
 
 /// Both batch routes use the same sorted, nonempty selection. Parsing a
@@ -412,7 +401,7 @@ pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<E
     let (ids, edit) = Selection::read(body, "批量修改只支持分组和通知")?;
     let BatchPatch { group, notify } = edit.patch;
     let patch = NodePatch { group, notify, ..Default::default() };
-    Ok(save_patch(&app, &ids, patch, PatchReply::Updated))
+    Target::Legacy(&ids).save(&app, patch)
 }
 
 // Each action lists exactly the columns it may update. Keep the wire types
@@ -471,7 +460,7 @@ async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
         db.delete_nodes(&ids).map(|count| (ids, count))
     }).await.map_err(fail)?;
     app.fleet.discard(&ids);
-    Ok(PatchReply::Affected.saved(&app, count))
+    Ok(affected(&app, count))
 }
 
 async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
@@ -487,31 +476,28 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     // Spawn eagerly so the 30-second reply deadline never cancels the
     // remaining probes, while preserving submission order for the count.
-    let handles: Vec<_> = present_ids.iter().map(|&id| {
-        let hub = Arc::clone(&app);
-        let gate = Arc::clone(&sem);
-        tokio::spawn(async move {
-            let _permit = gate.acquire_owned().await.ok();
-            agent_ws::refresh_node_rir_country(&hub, id).await.is_some()
-        })
-    }).collect();
+    async fn probe(hub: Shared, gate: Arc<tokio::sync::Semaphore>, id: i64) -> bool {
+        let _permit = gate.acquire_owned().await.ok();
+        agent_ws::refresh_node_rir_country(&hub, id).await.is_some()
+    }
+    let mut pending = Vec::with_capacity(present_ids.len());
+    for &id in &present_ids {
+        pending.push(tokio::spawn(probe(app.clone(), sem.clone(), id)));
+    }
     let mut rir_updated = 0usize;
     let results = async {
-        for handle in handles {
-            if matches!(handle.await, Ok(true)) {
-                rir_updated += 1;
-            }
+        for handle in pending {
+            rir_updated += usize::from(matches!(handle.await, Ok(true)));
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(30), results).await;
-    invalidate_snapshot(&app);
     let report = json!({
         "ok": true,
         "affected": present_ids.len(),
         "rir_updated": rir_updated,
         "agent_notified": agent_notified,
     });
-    Ok(Json(report).into_response())
+    Ok(publish(&app, Json(report)).into_response())
 }
 
 pub async fn batch_nodes_as(
@@ -524,11 +510,11 @@ pub async fn batch_nodes_as(
         if action != "set_mute" {
             return Err(answer(StatusCode::FORBIDDEN, "运维账号仅允许批量修改维护静默状态"));
         }
-        return Ok(operator_mute(&app, &actor, &ids, fields.mute_until, PatchReply::Affected));
+        return Target::Batch(&ids).mute(&app, &actor, fields.mute_until);
     }
 
-    Ok(match action.as_str() {
-        "delete" => return batch_delete_nodes(app, ids).await,
+    match action.as_str() {
+        "delete" => batch_delete_nodes(app, ids).await,
         "bind_ping_tasks" | "unbind_ping_tasks" => {
             let bind = action == "bind_ping_tasks";
             if ids.len() > 256 {
@@ -537,14 +523,12 @@ pub async fn batch_nodes_as(
             let task_ids = selection(fields.task_ids)
                 .filter(|tasks| tasks.len() <= 256)
                 .ok_or_else(|| bad("请选择 1 到 256 个探测任务"))?;
-            let changes = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await;
-            changes.map_or_else(fail, |count| {
-                super::probes::distribute(&app, None, || PatchReply::Affected.saved(&app, count))
-            })
+            let count = app.db_task(move |db| db.batch_bind_ping_tasks(&ids, &task_ids, bind)).await.map_err(fail)?;
+            Ok(super::probes::distribute(&app, None, || affected(&app, count)))
         }
-        "reprobe" => return batch_reprobe_nodes(app, ids).await,
-        _ => save_patch(&app, &ids, fields.patch(&action).map_err(bad)?, PatchReply::Affected),
-    })
+        "reprobe" => batch_reprobe_nodes(app, ids).await,
+        _ => Target::Batch(&ids).save(&app, fields.patch(&action).map_err(bad)?),
+    }
 }
 
 pub async fn reorder_nodes(Admin(app): Admin, Json(order): Json<Order>) -> Response {
@@ -558,12 +542,12 @@ pub(super) fn require_node(app: &App, id: i64, missing: impl FnOnce() -> Respons
 pub async fn delete_node((Admin(app), Path(id)): AdminPath) -> Response {
     node_change(app.db.delete_node(id), || {
         app.fleet.discard(&[id]);
-        PatchReply::Single.saved(&app, 1)
+        publish(&app, reply::ok())
     })
 }
 
 pub(super) fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -> Response) -> Response {
-    PatchReply::Single.changed(result, |_| success())
+    super::guard::on_change(result, Some(super::guard::MISSING_NODE), success)
 }
 
 // Generate once per attempt. Hand the cleartext to the response only
@@ -579,8 +563,7 @@ pub async fn reset_token((Admin(app), Path(id)): AdminPath) -> ApiResult<Json<Va
         return Err(super::guard::missing(Some(super::guard::MISSING_NODE)));
     }
     app.agents_mut().remove(&id);
-    invalidate_snapshot(&app);
-    Ok(Json(json!({ "token": token })))
+    Ok(publish(&app, Json(json!({ "token": token }))))
 }
 
 pub async fn node_token((Admin(app), Path(id)): AdminPath) -> Response {
@@ -595,9 +578,8 @@ pub async fn patch_traffic(
     (Admin(app), Path(id)): AdminPath,
     Json(patch): Json<TrafficPatch>,
 ) -> Response {
-    if patch.has_negative() {
-        return bad("流量不能是负数");
+    match patch.has_negative() {
+        true => bad("流量不能是负数"),
+        false => node_change(app.db.set_traffic(id, &patch), || publish(&app, reply::ok())),
     }
-    let outcome = app.db.set_traffic(id, &patch);
-    node_change(outcome, || PatchReply::Single.saved(&app, 1))
 }

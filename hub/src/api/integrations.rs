@@ -11,10 +11,10 @@ use super::guard::{
     json_answer, no_such_node, with_public_cors, Admin,
 };
 use crate::db::deser_string_or_csv;
-use super::views::{cached_sla, export_fleet, with_visible_nodes};
+use super::views::{cached_sla, export_fleet};
 use crate::agent_ws::{self, Captured};
 use crate::auth::authed;
-use crate::db::{self, Traffic};
+use crate::db;
 
 // ---- SVG Status Badges ----
 
@@ -104,7 +104,7 @@ pub async fn badge_summary(State(app): State<Shared>, Query(query): Query<BadgeQ
         return missing_badge();
     }
     let site = app.db.get("site_name").filter(|s| !s.trim().is_empty());
-    let summary = with_visible_nodes(&app, false, None, |views| {
+    let summary = super::live_ws::SnapshotKey::Global(false).visit(&app, |views| {
         let mut counts = db::FleetTotals::default();
         let (mut rx, mut tx) = (0.0, 0.0);
         for view in views.iter() {
@@ -258,11 +258,10 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
     if !has_scope_access(&app, &headers, "metrics") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 API Key (metrics) 或管理员登录");
     }
-    let nodes = match app.db.watch_nodes() {
+    let nodes = match app.db.fleet_usage(false) {
         Ok(list) => list,
         Err(err) => return fail(err),
     };
-    let traffic_map = app.db.all_traffic();
     let now = Utc::now();
     let hub_zone = app.db.hub_zone();
     let sla_map = cached_sla(&app, now, &hub_zone);
@@ -276,8 +275,7 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
         let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}");
     }
 
-    let zero = Traffic::default();
-    for sample in Captured::fleet(&app, &nodes) {
+    for (sample, traffic) in Captured::metered(&app, &nodes) {
         let node = sample.node;
         let labels = format!(
             "id=\"{}\",name=\"{}\",group=\"{}\",country=\"{}\"",
@@ -287,7 +285,6 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
             let _ = writeln!(body, "rustprobe_node_{key}{{{labels}}} {value}");
         };
         emit("online", &usize::from(sample.online));
-        let traffic = traffic_map.get(&node.id).unwrap_or(&zero);
         emit("traffic_month_used_bytes", &traffic.monthly_meter(&node.traffic_mode).0);
         emit("traffic_limit_bytes", &node.traffic_limit);
 
@@ -359,7 +356,7 @@ pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
             "需要有效的 API Key (read) 或管理员登录",
         ));
     }
-    let nodes = match app.db.nodes() {
+    let nodes = match app.db.fleet_usage(false) {
         Ok(list) => list,
         Err(err) => return with_public_cors(fail(err)),
     };

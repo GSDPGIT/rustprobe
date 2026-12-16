@@ -115,6 +115,21 @@ impl Schedule {
     }
 }
 
+// Both the standalone ledger and joined fleet use the same counter layout.
+// One billing period calculation per consecutive schedule, not per node.
+fn meter(now: DateTime<Utc>, hub: &Zone, start: usize) -> impl FnMut(&Row<'_>) -> rusqlite::Result<Traffic> + '_ {
+    let mut last = None;
+    let mut period = String::new();
+    move |row| {
+        let schedule = Schedule::load(row, start + 8)?;
+        if last.as_ref() != Some(&schedule) {
+            period = schedule.period(now, hub);
+            last = Some(schedule);
+        }
+        Traffic::read(row, start, Some(&period))
+    }
+}
+
 impl Traffic {
     fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
         let same_month = period == self.month_start;
@@ -285,18 +300,24 @@ impl Db {
         })
     }
 
-    // Existence checks must not decode a full node or open its sealed fields.
+    // History permissions use just the visibility columns, never the sealed token.
+    pub(crate) fn visible_to(&self, id: i64, viewer: Option<&SessionMeta>) -> bool {
+        let sql = "SELECT group_name, public FROM node WHERE id = ?1";
+        read_optional(&self.conn(), sql, [id], |row| match viewer {
+            Some(meta) => Ok(meta.allows_group(row.get_ref(0)?.as_str()?)),
+            None => row.get(1),
+        }).ok().flatten() == Some(true)
+    }
+
     pub(crate) fn contains_node(&self, id: i64) -> Result<bool> {
         let sql = "SELECT EXISTS(SELECT 1 FROM node WHERE id = ?1)";
         scalar(&self.conn(), sql, [id])
     }
 
-    fn inventory(&self, query: &'static str, args: impl rusqlite::Params) -> Result<Vec<Node>> {
-        read_rows(&self.conn(), query, args, |row| Ok(Node::decode(row, &self.keyring)))
-    }
-
-    pub(crate) fn nodes(&self) -> Result<Vec<Node>> {
-        self.inventory(Node::ORDERED, [])
+    projections_api! {
+        conn Vec nodes() => Node::ORDERED using keyring;
+        conn Vec watch_nodes() => Node::WATCH using keyring;
+        conn Option node(id: i64) => Node::BY_ID using keyring;
     }
 
     pub(crate) fn widget_nodes(&self) -> Result<Vec<(i64, String)>> {
@@ -310,18 +331,29 @@ impl Db {
         read_rows(&self.conn(), sql, [], |row| Ok((row.get(0)?, Some(row.get(1)?))))
     }
 
-    // Alerts include private nodes but do not use credentials or addresses.
-    pub(crate) fn watch_nodes(&self) -> Result<Vec<Node>> {
-        self.inventory(Node::WATCH, [])
+    // Keep the inventory and traffic on the same SQLite snapshot. An
+    // absent or unreadable meter has always meant zero, not a missing node.
+    fn metered(&self, sql: &str, filter: Option<(bool, String, String)>) -> Result<Vec<(Node, Traffic)>> {
+        self.with_calendar(|conn, hub, now| {
+            let today = hub.date(now).to_string();
+            let mut read = meter(now, hub, Node::WIDTH);
+            let decode = |row: &Row<'_>| Ok((Node::decode(row, &self.keyring)?, read(row).unwrap_or_default()));
+            match filter {
+                Some((all, ids, groups)) => read_rows(conn, sql, (today, all, ids, groups), decode),
+                None => read_rows(conn, sql, [today], decode),
+            }
+        })
     }
 
-    // Both selectors are inclusive. An empty scope publishes every public
-    // node, not an empty page. SQLite lower() and the API fold ASCII only.
-    pub(crate) fn page_nodes(&self, ids: &[i64], groups: &str) -> Result<Vec<Node>> {
-        let names: Vec<_> = groups.split(',').map(str::trim)
-            .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
+    pub(crate) fn fleet_usage(&self, admin: bool) -> Result<Vec<(Node, Traffic)>> {
+        self.metered(if admin { Node::ADMIN } else { Node::SUMMARY }, None)
+    }
+
+    // Union of IDs and ASCII-folded names. No selectors means all public nodes.
+    pub(crate) fn page_nodes(&self, ids: &[i64], groups: &str) -> Result<Vec<(Node, Traffic)>> {
+        let names: Vec<_> = crate::csv_items(groups).map(str::to_ascii_lowercase).collect();
         let scope = (ids.is_empty() && names.is_empty(), serde_json::to_string(ids)?, serde_json::to_string(&names)?);
-        self.inventory(Node::PAGE, scope)
+        self.metered(Node::PAGE, Some(scope))
     }
 
     /// The heartbeat only needs probe options, not the node token or host facts.
@@ -330,22 +362,6 @@ impl Db {
         read_optional(&self.conn(), sql, [id], |row| {
             Ok((row.get(0).unwrap_or_default(), row.get(1).unwrap_or_default()))
         })
-    }
-
-    pub(crate) fn alert_node(&self, id: i64) -> Result<Option<Node>> {
-        let sql = "SELECT name, group_name, probe_extra, mute_until FROM node WHERE id = ?1";
-        read_optional(&self.conn(), sql, [id], |row| Ok(Node {
-            id,
-            name: row.get(0).unwrap_or_default(),
-            group: row.get(1).unwrap_or_default(),
-            probe_extra: row.get(2).unwrap_or_default(),
-            mute_until: row.get(3).unwrap_or_default(),
-            ..Node::default()
-        }))
-    }
-
-    pub(crate) fn node(&self, id: i64) -> Result<Option<Node>> {
-        read_optional(&self.conn(), Node::BY_ID, [id], |row| Ok(Node::decode(row, &self.keyring)))
     }
 
     pub(crate) fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
@@ -540,25 +556,28 @@ impl Db {
         verified_lookup(&self.conn(), statement, "token_hash", &sha256_hex(token), |row| row.get(0))
     }
 
-    pub(crate) fn save_facts(&self, id: i64, facts: &Value, ip: &str, source: &str) -> Result<bool> {
+    pub(crate) fn save_facts(
+        &self, id: i64, facts: &Value, ip: &str, resolve: impl FnOnce(&str, &str) -> String,
+    ) -> Result<Option<String>> {
         let text = |k: &str| reported_text(facts.get(k).and_then(Value::as_str).unwrap_or(""), 128);
         let num = |k: &str| facts.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let conn = self.conn();
-        apply_sql(
-            &conn,
+        let v4 = text("ipv4");
+        let v6 = text("ipv6");
+        let source = resolve(&v4, &v6);
+        let empty: bool = scalar(
+            &self.conn(),
             "UPDATE node SET hostname = ?2, os = ?3, kernel = ?4, arch = ?5, virt = ?6, \
              cpu_name = ?7, cpu_cores = ?8, agent_version = ?9, ip = ?10, ipv4 = ?11, ipv6 = ?12, country_ip = ?13, \
              country = CASE WHEN country_ip = ?13 THEN country WHEN country_prev_ip = ?13 THEN country_prev ELSE '' END, \
              ip_rir_country = CASE WHEN country_ip = ?13 THEN ip_rir_country ELSE '' END, \
              country_prev_ip = CASE WHEN country_ip = ?13 OR country = '' THEN country_prev_ip ELSE country_ip END, \
-             country_prev = CASE WHEN country_ip = ?13 OR country = '' THEN country_prev ELSE country END WHERE id = ?1",
+             country_prev = CASE WHEN country_ip = ?13 OR country = '' THEN country_prev ELSE country END WHERE id = ?1 RETURNING country = ''",
             params![
                 id, text("hostname"), text("os"), text("kernel"), text("arch"), text("virt"),
-                text("cpu_name"), num("cpu_cores"), text("agent_version"), ip, text("ipv4"), text("ipv6"), source,
+                text("cpu_name"), num("cpu_cores"), text("agent_version"), ip, v4, v6, source,
             ],
         )?;
-        let empty: bool = scalar(&conn, "SELECT country = '' FROM node WHERE id = ?1", [id])?;
-        Ok(empty && !source.is_empty())
+        Ok((empty && !source.is_empty()).then_some(source))
     }
 
     pub(crate) fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
@@ -596,17 +615,9 @@ impl Db {
         );
         self.with_calendar(|conn, hub, now| {
             let today = hub.date(now).to_string();
-            let mut last = None;
-            let mut period = String::new();
+            let mut read = meter(now, hub, 1);
             let mut query = conn.prepare_cached(LIST).ok()?;
-            let rows = query.query_map([today], |row| {
-                let schedule = Schedule::load(row, 9)?;
-                if last.as_ref() != Some(&schedule) {
-                    period = schedule.period(now, hub);
-                    last = Some(schedule);
-                }
-                Ok((row.get(0)?, Traffic::read(row, 1, Some(&period))?))
-            }).ok()?;
+            let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?))).ok()?;
             let mut result = T::default();
             for (id, counters) in rows.flatten() {
                 include(&mut result, id, counters);
@@ -694,8 +705,8 @@ scenarios! {
             db.reorder(Sequence::Nodes, &[north, west, hidden, east])?;
             let select = |ids: &[i64], groups| -> Result<Vec<i64>> {
                 let rows = db.page_nodes(ids, groups)?;
-                assert!(rows.iter().all(|node| node.public && node.token.is_empty()));
-                Ok(rows.into_iter().map(|row| row.id).collect())
+                assert!(rows.iter().all(|(node, _)| node.public && node.token.is_empty()));
+                Ok(rows.into_iter().map(|(node, _)| node.id).collect())
             };
             assert_eq!(select(&[hidden, west, east, west], " EAST , east, ä ")?, [west, east]);
             assert_eq!(select(&[west], "eAst")?, [west, east]);
@@ -725,6 +736,10 @@ scenarios! {
             });
             assert!(db.update_node(id, &serde_json::from_value(data.clone())?)?);
             let stored = serde_json::to_value(db.nodes()?.remove(0))?;
+            assert_eq!(stored["token"], "");
+            let (listed, usage) = db.fleet_usage(true)?.remove(0);
+            assert_eq!(serde_json::to_value(listed)?, stored);
+            assert_eq!(&usage, &db.all_traffic()[&id]);
             for (field, expected) in data.as_object().unwrap() {
                 assert_eq!(&stored[field], expected, "{field}");
             }
@@ -785,6 +800,9 @@ scenarios! {
             let second = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
             assert_eq!((second.total_rx, second.total_tx, second.month_rx), (400, 400, 400));
 
+            let joined = db.fleet_usage(false)?;
+            assert_eq!(joined[0].0.id, id);
+            assert_eq!(&joined[0].1, &db.all_traffic()[&id]);
             // Counter rollback under same boot_id adds 0 rather than decreasing.
             let rolled = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
             assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
@@ -801,14 +819,15 @@ scenarios! {
             assert_eq!(db.node_by_token("secret-token").unwrap(), Some(id));
             assert_eq!(db.node_by_token("wrong").unwrap(), None);
 
-            assert!(db.save_facts(id, &serde_json::json!({"os": "Debian <12>"}), "1.2.3.4", "1.2.3.4").unwrap());
+            let save = |ip: &str, facts| db.save_facts(id, &facts, ip, |_, _| ip.to_owned());
+            assert_eq!(save("1.2.3.4", json!({"os": "Debian <12>"}))?.as_deref(), Some("1.2.3.4"));
             assert_eq!(db.node(id).unwrap().unwrap().os, "Debian 12");
             db.set_country(id, "HK", "1.2.3.4").unwrap();
             assert!(!db.country_owed(id, "1.2.3.4").unwrap());
 
             // Switching to a second IP clears country, switching back restores HK from country_prev without lookup.
-            assert!(db.save_facts(id, &serde_json::json!({}), "5.6.7.8", "5.6.7.8").unwrap());
-            assert!(!db.save_facts(id, &serde_json::json!({}), "1.2.3.4", "1.2.3.4").unwrap());
+            assert_eq!(save("5.6.7.8", json!({}))?.as_deref(), Some("5.6.7.8"));
+            assert_eq!(save("1.2.3.4", json!({}))?, None);
             assert_eq!(db.node(id).unwrap().unwrap().country, "HK");
 
             assert!(db.reset_token(id, "rotated-token").unwrap());

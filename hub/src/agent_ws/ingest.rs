@@ -726,33 +726,24 @@ impl<'a> Inbound<'a> {
                         state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
                     }
                 }
-                chain.map_or(Ok(()), |ok| source.check_chain(app, ok, now))
+                if let Some(ok) = chain {
+                    if let Some((name, group)) = app.db.apply_chain_alert(&source, ok, now)? {
+                        crate::notify::emit(
+                            app, "cert", &name, &group, format!("TLS 证书链不完整：{name}"),
+                            format!("节点「{name}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验"),
+                        );
+                    }
+                }
+                Ok(())
             }),
         }
     }
 }
 
-impl db::ProbeOrigin {
-    fn check_chain(&self, app: &App, ok: bool, now: i64) -> Result<()> {
-        if app.db.apply_chain_alert(self, ok, now)? {
-            if let Some(node) = app.db.alert_node(self.node)? {
-                crate::notify::emit(
-                    app, "cert", &node.name, &node.group,
-                    format!("TLS 证书链不完整：{}", node.name),
-                    format!("节点「{}」的 HTTP 拨测任务 #{} 未通过 TLS 证书链校验", node.name, self.task),
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-fn persist_facts(app: &App, node_id: i64, conn_ip: &str, facts: &Value) -> Result<Option<String>> {
-    let field = |k: &str| facts.get(k).and_then(Value::as_str).unwrap_or("");
-    let v4 = crate::db::reported_text(field("ipv4"), 128);
-    let v6 = crate::db::reported_text(field("ipv6"), 128);
-    let src = pick_lookup_ip(conn_ip, &v4, &v6).map_or_else(String::new, |ip| ip.to_string());
-    Ok(app.db.save_facts(node_id, facts, conn_ip, &src)?.then_some(src))
+fn persist_facts(app: &App, node_id: i64, peer: &str, facts: &Value) -> Result<Option<String>> {
+    app.db.save_facts(node_id, facts, peer, |v4, v6| {
+        pick_lookup_ip(peer, v4, v6).map_or_else(String::new, |ip| ip.to_string())
+    })
 }
 
 fn contract_fields() -> impl Iterator<Item = (&'static str, bool)> {
@@ -853,20 +844,13 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
 
 fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
     let enabled = app.db.read_settings(crate::notify::AlertPolicy::notify_ssh);
-    if let Some(node) = enabled.then(|| app.db.alert_node(node_id).ok().flatten()).flatten() {
-        if (node.probe_extra & 4) != 0
-            && node.mute_until <= now
-            && crate::notify::group_allowed(app, &node.group)
-        {
-            crate::notify::emit(
-                app,
-                "ssh",
-                &node.name,
-                &node.group,
-                format!("SSH root 登录：{}", node.name),
-                format!("节点「{}」观察到 root 账号成功通过 SSH 登录，来源 IP {ip}", node.name),
-            );
-        }
+    if !enabled { return }
+    let Ok(Some((name, group))) = app.db.ssh_recipient(node_id, now) else { return };
+    if crate::notify::group_allowed(app, &group) {
+        crate::notify::emit(
+            app, "ssh", &name, &group, format!("SSH root 登录：{name}"),
+            format!("节点「{name}」观察到 root 账号成功通过 SSH 登录，来源 IP {ip}"),
+        );
     }
 }
 

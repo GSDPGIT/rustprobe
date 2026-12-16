@@ -104,7 +104,8 @@ fn decode_optional_expiry<'de, D: serde::Deserializer<'de>>(
 macro_rules! column {
     // Keep the positional decoder, but never fetch credentials or local
     // addresses for a published page.
-    (published token) => { "''" };
+    (listed token) => { "''" };
+    (listed $field:ident $(as $sql:ident)?) => { column!($field $(as $sql)?) };
     (published remark) => { "''" };
     (published ip) => { "''" };
     (published ip_other) => { "''" };
@@ -114,7 +115,7 @@ macro_rules! column {
     (published ipv6_pin) => { "''" };
     (published hostname) => { "''" };
     (published watch_targets) => { "''" };
-    (published $field:ident $(as $sql:ident)?) => { column!($field $(as $sql)?) };
+    (published $field:ident $(as $sql:ident)?) => { column!(listed $field $(as $sql)?) };
     ($field:ident) => { stringify!($field) };
     ($field:ident as $sql:ident) => { stringify!($sql) };
 }
@@ -136,6 +137,24 @@ macro_rules! projections {
     };
 }
 
+macro_rules! metered {
+    ($fields:expr, $filter:literal) => {
+        concat!("SELECT ", $fields, ", ", self::counter_columns!(),
+            ", t.day_start = ?1, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
+             FROM node n LEFT JOIN traffic t ON t.node_id = n.id", $filter, " ORDER BY sort, id")
+    };
+}
+
+macro_rules! node_lists {
+    ($plain:ident, $metered:ident, $fields:expr $(; $filtered:ident: $filter:literal)?) => {
+        projections!(Node, $fields, node, { $plain: "ORDER BY sort, id", });
+        impl Node {
+            pub(super) const $metered: &'static str = metered!($fields, "");
+            $(pub(super) const $filtered: &'static str = metered!($fields, $filter);)?
+        }
+    };
+}
+
 macro_rules! node_projection {
     ($cells:ident, $keys:ident; $id:ident: $pk:ty; $(
         $(#[$attr:meta])* $name:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,
@@ -149,25 +168,28 @@ macro_rules! node_projection {
         }
 
         projections!(Node, concat!(stringify!($id), $(", ", column!($name $(as $col)?)),+), node, {
-            ORDERED: "ORDER BY sort, id",
             BY_ID: "WHERE id = ?1",
         });
 
-        projections!(Node, concat!(stringify!($id), $(", ", column!(published $name $(as $col)?)),+), node, {
-            WATCH: "ORDER BY sort, id",
-            PAGE: "WHERE public <> 0 AND (?1 OR id IN (SELECT value FROM json_each(?2))
-                     OR lower(group_name) IN (SELECT value FROM json_each(?3))) ORDER BY sort, id",
-        });
+        // No list, including the admin fleet, needs the credential. Join a
+        // single counter row only for consumers that render current usage.
+        node_lists!(ORDERED, ADMIN, concat!(stringify!($id), $(", ", column!(listed $name $(as $col)?)),+));
+        node_lists!(WATCH, SUMMARY, concat!(stringify!($id), $(", ", column!(published $name $(as $col)?)),+);
+            PAGE: " WHERE public <> 0 AND (?2 OR id IN (SELECT value FROM json_each(?3))
+                   OR lower(group_name) IN (SELECT value FROM json_each(?4)))"
+        );
 
         impl Node {
-            pub(super) fn decode(row: &Row<'_>, $keys: &Keyring) -> Self {
+            pub(super) const WIDTH: usize = [stringify!($id), $(stringify!($name)),+].len();
+
+            pub(super) fn decode(row: &Row<'_>, $keys: &Keyring) -> rusqlite::Result<Self> {
                 let mut $cells = StrictCursor(row, 0);
                 let item = Self {
                     $id: $cells.next().unwrap_or_default(),
                     $($name: node_projection!(@cell $cells $(, $read)?),)+
                 };
-                debug_assert_eq!($cells.1, row.as_ref().column_count());
-                item
+                debug_assert_eq!($cells.1, Self::WIDTH);
+                Ok(item)
             }
         }
     };
@@ -380,8 +402,18 @@ macro_rules! traffic_model {
             pub $reset: i64,
         }
 
-        // The same declaration fixes the order for the three different
-        // joins. The list query alone appends a day-match flag.
+        // The delta contains only live counters. Preserve its day/month/total
+        // order without duplicating the list outside the ledger definition.
+        #[derive(Serialize, Clone, Copy)]
+        pub(crate) struct LiveMeters {
+            pub mute_until: i64,
+            $(pub $day: i64,)+
+            $(pub $month: i64,)+
+            pub month_used: i64,
+            $(pub $total: i64,)+
+        }
+
+        // The active queries append a day-match flag to the raw columns.
         macro_rules! counter_columns {
             () => {
                 concat!($("t.", stringify!($total), ", ",)+
@@ -392,6 +424,16 @@ macro_rules! traffic_model {
         pub(super) use counter_columns;
 
         impl Traffic {
+            pub(crate) fn live(&self, node: &Node) -> LiveMeters {
+                LiveMeters {
+                    mute_until: node.mute_until,
+                    $($day: self.$day,)+
+                    $($month: self.$month,)+
+                    month_used: self.monthly_meter(&node.traffic_mode).0,
+                    $($total: self.$total,)+
+                }
+            }
+
             pub(super) fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
                 let mut cells = StrictCursor(row, base);
                 let mut value = Self { $($total: cells.next()?,)+ ..Self::default() };
@@ -482,7 +524,7 @@ pub struct TaskSelection {
 }
 
 editor_input! {
-    IncidentBody {
+    IncidentInput {
         required { title: String, }
         optional {
             body: String,
@@ -806,12 +848,6 @@ read_model! {
         title: String,
         updated_at: i64,
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct IncidentInput {
-    pub title: String, pub body: String, pub severity: String, pub status: String,
-    pub page_slug: String, pub node_ids: Option<Vec<i64>>,
 }
 
 #[derive(Serialize, Debug, Clone)]

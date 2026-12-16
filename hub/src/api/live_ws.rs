@@ -10,8 +10,8 @@ use std::{
 use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
-        encode_snapshot, gzip_bytes, read_snapshot, scoped_cache_key,
-        with_visible_nodes, write_snapshot, NodeView, Presence, SNAPSHOT_TTL_MS,
+        gzip_bytes, read_snapshot, scoped_cache_key,
+        write_snapshot, NodeView, Presence, SNAPSHOT_TTL_MS,
     },
 };
 use crate::auth::current_session;
@@ -252,36 +252,9 @@ pub(crate) struct DeltaState {
     incidents_hash: u64,
 }
 
-// One ordered counter list feeds both the changing fingerprint and the
-// flattened upsert. Do not send the complete billing record in a delta.
-macro_rules! meter_projection {
-    ($($counter:ident),+; $($total:ident),+) => {
-        #[derive(Serialize)]
-        struct Meters {
-            mute_until: i64,
-            $($counter: i64,)+
-            month_used: i64,
-            $($total: i64,)+
-        }
-
-        impl Meters {
-            fn from_view(view: &NodeView<'_>) -> Self {
-                Self {
-                    mute_until: view.mute_until(),
-                    $($counter: view.traffic.$counter,)+
-                    month_used: view.month_used,
-                    $($total: view.traffic.$total,)+
-                }
-            }
-        }
-    };
-}
-
-meter_projection!(day_rx, day_tx, month_rx, month_tx; total_rx, total_tx);
-
 struct DeltaNodeEntry {
     presence: Presence,
-    meters: Meters,
+    meters: db::LiveMeters,
     fast: Option<Box<RawValue>>,
     node_raw: Box<RawValue>,
     hashes: (u64, u64),
@@ -305,7 +278,7 @@ struct Upsert<'a> {
     #[serde(flatten)]
     presence: &'a Presence,
     #[serde(flatten)]
-    meters: &'a Meters,
+    meters: &'a db::LiveMeters,
     #[serde(skip_serializing_if = "Option::is_none")]
     fast: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,7 +288,7 @@ struct Upsert<'a> {
 impl DeltaNodeEntry {
     fn from_view(view: &NodeView<'_>) -> serde_json::Result<Self> {
         let presence = view.presence;
-        let meters = Meters::from_view(view);
+        let meters = view.meters;
         let fast = view.metrics.as_ref()
             .map(|m| serde_json::value::to_raw_value(&m.changes()))
             .transpose()?;
@@ -414,13 +387,6 @@ impl<'a> SnapshotKey<'a> {
         Self::Scoped { key: scoped_cache_key(meta), meta }
     }
 
-    fn audience(&self) -> (bool, Option<&SessionMeta>) {
-        match self {
-            Self::Global(admin) => (*admin, None),
-            Self::Scoped { meta, .. } => (false, Some(meta)),
-        }
-    }
-
     fn read<T>(&self, app: &App, project: impl FnOnce(&super::Frame) -> T) -> Option<T> {
         match self {
             Self::Global(full) => Some(project(&read_snapshot(app)[usize::from(*full)])),
@@ -491,12 +457,11 @@ impl<'a> SnapshotKey<'a> {
     }
 
     pub(super) fn http(&self, app: &App, gzip: bool) -> super::Frame {
-        let (admin, scope) = self.audience();
         self.resolve(app, &app.views.builders,
             |frame, at| frame.ready(at, gzip).then(|| frame.clone()),
             |at| {
                 let prior = self.read(app, Clone::clone).unwrap_or_default();
-                prior.render(at, gzip, || encode_snapshot(app, admin, scope))
+                prior.render(at, gzip, || self.encode(app))
             },
             |at, generation, result| self.publish(app, generation, at, |slot| {
                 // JSON and WS have separate clocks. Adding gzip must refresh neither.
@@ -508,13 +473,12 @@ impl<'a> SnapshotKey<'a> {
     }
 
     fn rebuild(&self, app: &App, now: i64) -> Arc<DeltaSnapshot> {
-        let (admin, scope) = self.audience();
         let ts = crate::unix_now();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
         let Ok(raw) = serde_json::value::to_raw_value(&incidents) else {
             return Arc::default();
         };
-        let batch = with_visible_nodes(app, admin, scope, |rows| {
+        let batch = self.visit(app, |rows| {
             rows.iter().map(|view| DeltaNodeEntry::from_view(&view))
                 .collect::<serde_json::Result<Vec<_>>>()
         });
@@ -527,7 +491,7 @@ impl<'a> SnapshotKey<'a> {
             hashes: Arc::new(index),
             at_ms: now,
             ts,
-            admin,
+            admin: self.admin(),
             inc_hash: fingerprint(&raw),
             incidents_raw: Some(raw),
             snapshot_json: OnceLock::new(),
@@ -625,7 +589,7 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
             };
             app.db.create_node(&node, group)?;
         }
-        with_visible_nodes(&app, false, None, |rows| {
+        SnapshotKey::Global(false).visit(&app, |rows| {
             assert!(app.fleet.active.try_write().is_ok(), "projection held the admission lock");
             assert_eq!(rows.iter().count(), 1);
         })?;

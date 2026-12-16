@@ -94,54 +94,35 @@ fn has_unsafe_custom_css(s: &str) -> bool {
     s.len() > 16_384 || s.contains(['<', '\0']) || violates_policy()
 }
 
-fn sanitize_theme_config(raw: &Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
+// Consume owned values on both export and import. Unknown keys are ignored;
+// invalid known values are skipped only when reading existing configuration.
+fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
     let mut out = Map::new();
-    for (k, v) in raw {
-        if !ALLOWED_THEME_KEYS.contains(&k.as_str()) {
+    for (key, mut value) in raw {
+        if !ALLOWED_THEME_KEYS.contains(&key.as_str()) {
             continue;
         }
-        match v {
-            Value::Bool(_) => {
-                out.insert(k.clone(), v.clone());
-            }
-            Value::Number(n) => {
-                if n.as_f64().is_some_and(f64::is_finite) {
-                    out.insert(k.clone(), v.clone());
-                } else if strict {
-                    bail!("主题配置数值字段 {k} 非法");
+        let invalid = match &mut value {
+            Value::Bool(_) => None,
+            Value::Number(n) => (!n.as_f64().is_some_and(f64::is_finite))
+                .then(|| format!("主题配置数值字段 {key} 非法")),
+            Value::String(text) => match key.as_str() {
+                "wallpaper_url" => {
+                    crate::api::trim(text);
+                    (!valid_theme_wallpaper_url(text)).then(|| "主题壁纸 URL 不合法，仅支持 https:// 或站内相对路径".into())
                 }
-            }
-            Value::String(s) => {
-                if k == "wallpaper_url" {
-                    if valid_theme_wallpaper_url(s) {
-                        out.insert(k.clone(), Value::String(s.trim().to_owned()));
-                    } else if strict {
-                        bail!("主题壁纸 URL 不合法，仅支持 https:// 或站内相对路径");
-                    }
-                } else if k == "custom_css" {
-                    if !has_unsafe_custom_css(s) {
-                        out.insert(k.clone(), Value::String(s.clone()));
-                    } else if strict {
-                        bail!("自定义 CSS 超出 16 KiB 上限或包含禁用规则");
-                    }
-                } else if k == "notice" {
-                    if s.len() <= 4096 && !s.contains('\0') {
-                        out.insert(k.clone(), Value::String(s.clone()));
-                    } else if strict {
-                        bail!("站点公告长度超出 4 KiB 上限");
-                    }
-                } else if s.len() <= 256 && !s.chars().any(char::is_control) {
-                    out.insert(k.clone(), Value::String(s.clone()));
-                } else if strict {
-                    bail!("主题配置字段 {k} 包含非法字符或超长");
-                }
-            }
-            _ => {
-                if strict {
-                    bail!("主题配置字段 {k} 仅支持布尔、数值或字符串");
-                }
-            }
-        }
+                "custom_css" => has_unsafe_custom_css(text).then(|| "自定义 CSS 超出 16 KiB 上限或包含禁用规则".into()),
+                "notice" => (text.len() > 4096 || text.contains('\0')).then(|| "站点公告长度超出 4 KiB 上限".into()),
+                _ => (text.len() > 256 || text.chars().any(char::is_control))
+                    .then(|| format!("主题配置字段 {key} 包含非法字符或超长")),
+            },
+            _ => Some(format!("主题配置字段 {key} 仅支持布尔、数值或字符串")),
+        };
+        match invalid {
+            Some(msg) if strict => bail!(msg),
+            Some(_) => continue,
+            None => out.insert(key, value),
+        };
     }
     Ok(out)
 }
@@ -628,7 +609,7 @@ fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
     let theme_key = format!("theme_config:{}", active_theme_name(db));
     let theme_config = db.get(&theme_key)
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
-        .and_then(|map| sanitize_theme_config(&map, false).ok())
+        .and_then(|map| sanitize_theme_config(map, false).ok())
         .filter(|clean| !clean.is_empty());
 
     Ok(GitOpsConfig {
@@ -675,7 +656,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 bail!("节点 {name} 的价格必须为非负有限数值");
             }
             let mut patch = gn.into_patch(name.clone());
-            if let Some(msg) = crate::api::patch_error(&mut patch) {
+            if let Err(msg) = crate::api::validate_patch(&mut patch) {
                 bail!("节点 {name} 配置不合法: {msg}");
             }
             let id = match name_to_node_id.entry(name) {
@@ -765,7 +746,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
         let mut existing_sps = config_ids(tx, "status_page", "slug")?;
         for sp in cfg.status_pages {
             let node_ids = resolve_all(&sp.nodes)?;
-            let input = crate::api::validate_status_page(crate::api::StatusPageBody {
+            let input = crate::api::validate_status_page(crate::db::StatusPageInput {
                 slug: sp.slug,
                 title: sp.title,
                 subtitle: sp.subtitle,
@@ -787,7 +768,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
         }
 
         if let Some(raw_theme) = cfg.theme_config {
-            let clean = sanitize_theme_config(&raw_theme, true)?;
+            let clean = sanitize_theme_config(raw_theme, true)?;
             let key = format!("theme_config:{active_theme}");
             let serialized = Value::Object(clean).to_string();
             tx.execute(
