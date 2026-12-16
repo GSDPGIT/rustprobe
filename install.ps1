@@ -169,9 +169,7 @@ function Read-EnvMap([string]$Path) {
     foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
         $idx = $line.IndexOf('=')
         if ($idx -gt 0) {
-            $k = $line.Substring(0, $idx).Trim()
-            $v = $line.Substring($idx + 1)
-            $map[$k] = $v
+            $map[$line.Substring(0, $idx).Trim()] = $line.Substring($idx + 1)
         }
     }
     return $map
@@ -342,6 +340,19 @@ function Resolve-ReleaseVerifier {
     return $opensslPath
 }
 
+function Set-AgentService($Snapshot) {
+    $cmd = '"{0}" --service --env-file "{1}"' -f $BinPath, $EnvFile
+    $settings = @($ServiceName, "binPath=", $cmd, "obj=", $ServiceAccount, "start=")
+    if ($Snapshot.ServicePresent) {
+        $start = if ($Snapshot.Start -eq "disabled") { "demand" } else { $Snapshot.Start }
+        Invoke-SC config @settings $start | Out-Null
+    } else {
+        Invoke-SC create @settings auto DisplayName= "RustProbe Agent" | Out-Null
+        Invoke-SC description $ServiceName "RustProbe lightweight cross-platform telemetry agent" | Out-Null
+        Invoke-SC failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+    }
+}
+
 function Save-AgentRelease([string]$StageExe, [string]$Arch) {
     if ($Binary) {
         Write-Host "installing operator-supplied binary $Binary"
@@ -366,9 +377,9 @@ function Save-AgentRelease([string]$StageExe, [string]$Arch) {
 
     # Both distribution channels stage exactly the same signed files.
     $proofs = @(
-        @("x-rustprobe-signature", ".sig", $SigFile),
-        @("x-rustprobe-release", ".release", $ManifestFile),
-        @("x-rustprobe-release-signature", ".release.sig", $ManifestSig)
+        @{ Header = "x-rustprobe-signature"; Suffix = ".sig"; Path = $SigFile }
+        @{ Header = "x-rustprobe-release"; Suffix = ".release"; Path = $ManifestFile }
+        @{ Header = "x-rustprobe-release-signature"; Suffix = ".release.sig"; Path = $ManifestSig }
     )
     Write-Host "downloading rustprobe-agent (windows/$Arch)"
     $download = $null
@@ -377,18 +388,17 @@ function Save-AgentRelease([string]$StageExe, [string]$Arch) {
     } catch {
         Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
     }
-    if (-not $download) {
-        Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300 | Out-Null
-    }
-    foreach ($proof in $proofs) {
-        $header, $suffix, $proofPath = $proof
-        if (-not $download) {
-            Invoke-WebRequest -Uri "$GhDownloadUrl$suffix" -OutFile $proofPath -UseBasicParsing -TimeoutSec 30 | Out-Null
-            continue
+    if ($download) {
+        foreach ($proof in $proofs) {
+            $encoded = [string]($download.Headers[$proof.Header] | Select-Object -First 1)
+            if (-not $encoded) { throw "hub omitted $($proof.Header); upgrade the hub first" }
+            [IO.File]::WriteAllBytes($proof.Path, [Convert]::FromBase64String($encoded))
         }
-        $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
-        if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
-        [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
+    } else {
+        Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300 | Out-Null
+        foreach ($proof in $proofs) {
+            Invoke-WebRequest -Uri "$GhDownloadUrl$($proof.Suffix)" -OutFile $proof.Path -UseBasicParsing -TimeoutSec 30 | Out-Null
+        }
     }
     foreach ($proof in @(@($StageExe, $SigFile), @($ManifestFile, $ManifestSig))) {
         if ((Get-Item -LiteralPath $proof[1]).Length -ne 64) { throw "invalid Ed25519 release signature length" }
@@ -601,31 +611,24 @@ try {
     $stagedEnv = Join-Path $Stage "agent.env"
     $stagedVersion = Join-Path $Stage "agent.release-version"
 
-    $envLines = @(
+    [string[]]$envLines = @(
         "RUSTPROBE_SERVER=$Server"
         "RUSTPROBE_TOKEN=$Token"
         "RUSTPROBE_INTERVAL=$Interval"
         "RUSTPROBE_OPS_STATE_DIR=$StateDir"
+        if ($Iface) { "RUSTPROBE_IFACE=$Iface" }
+        if ($Insecure) { "RUSTPROBE_INSECURE=1" }
+        if ($AllowPrivatePing) { "RUSTPROBE_ALLOW_PRIVATE_PING=1" }
+        if ($NoCbor) { "RUSTPROBE_CBOR=0" }
+        if ($AdminPubkey) { "RUSTPROBE_ADMIN_PUBKEY=$AdminPubkey" }
+        foreach ($key in "RUSTPROBE_OPS_RESTART_ALLOWLIST", "RUSTPROBE_PATH_CONFIG") {
+            $value = $prevEnv[$key]
+            if ($value -match '[\x00-\x1f\x7f]') {
+                Fail "invalid $key in ${EnvFile}: must not contain control characters"
+            }
+            if ($value) { "$key=$value" }
+        }
     )
-    if ($Iface) { $envLines += "RUSTPROBE_IFACE=$Iface" }
-    if ($Insecure) { $envLines += "RUSTPROBE_INSECURE=1" }
-    if ($AllowPrivatePing) { $envLines += "RUSTPROBE_ALLOW_PRIVATE_PING=1" }
-    if ($NoCbor) { $envLines += "RUSTPROBE_CBOR=0" }
-    if ($AdminPubkey) { $envLines += "RUSTPROBE_ADMIN_PUBKEY=$AdminPubkey" }
-    if ($prevEnv.ContainsKey("RUSTPROBE_OPS_RESTART_ALLOWLIST") -and $prevEnv["RUSTPROBE_OPS_RESTART_ALLOWLIST"]) {
-        $allowlist = $prevEnv["RUSTPROBE_OPS_RESTART_ALLOWLIST"]
-        if ($allowlist -match '[\x00-\x1f\x7f]') {
-            Fail "invalid RUSTPROBE_OPS_RESTART_ALLOWLIST in ${EnvFile}: must not contain control characters"
-        }
-        $envLines += "RUSTPROBE_OPS_RESTART_ALLOWLIST=$allowlist"
-    }
-    if ($prevEnv.ContainsKey("RUSTPROBE_PATH_CONFIG") -and $prevEnv["RUSTPROBE_PATH_CONFIG"]) {
-        $pathConfig = $prevEnv["RUSTPROBE_PATH_CONFIG"]
-        if ($pathConfig -match '[\x00-\x1f\x7f]') {
-            Fail "invalid RUSTPROBE_PATH_CONFIG in ${EnvFile}: must not contain control characters"
-        }
-        $envLines += "RUSTPROBE_PATH_CONFIG=$pathConfig"
-    }
     [System.IO.File]::WriteAllLines($stagedEnv, $envLines, [System.Text.UTF8Encoding]::new($false))
     if ($version) { [IO.File]::WriteAllText($stagedVersion, $version) }
 
@@ -644,15 +647,7 @@ try {
             Remove-Item -LiteralPath $ReadyPid -Force
         }
 
-        $svcBinCmd = '"{0}" --service --env-file "{1}"' -f $BinPath, $EnvFile
-        if ($snapshot.ServicePresent) {
-            $start = if ($snapshot.Start -eq "disabled") { "demand" } else { $snapshot.Start }
-            Invoke-SC config $ServiceName binPath= $svcBinCmd obj= $ServiceAccount start= $start | Out-Null
-        } else {
-            Invoke-SC create $ServiceName binPath= $svcBinCmd obj= $ServiceAccount start= auto DisplayName= "RustProbe Agent" | Out-Null
-            Invoke-SC description $ServiceName "RustProbe lightweight cross-platform telemetry agent" | Out-Null
-            Invoke-SC failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
-        }
+        Set-AgentService $snapshot
         Start-Service -Name $ServiceName
         Wait-AgentReady
         if ($snapshot.Start -eq "disabled") { Invoke-SC config $ServiceName start= disabled | Out-Null }

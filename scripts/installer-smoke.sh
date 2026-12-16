@@ -18,9 +18,8 @@ agent_stamp=/run/rustprobe-agent-fail-once
 work=$(mktemp -d)
 opt_mode=$(stat -c %a /opt)
 cleanup() {
-	status=$?
-	trap - EXIT
-	if [ "$status" -ne 0 ]; then
+	trap - EXIT HUP INT TERM
+	if [ "$1" -ne 0 ]; then
 		journalctl -u "$unit" -u rustprobe-agent -n 35 --no-pager >&2 || true
 		tail -30 "$work/install.log" | sed 's/密码.*/密码 [redacted]/' >&2 || true
 	fi
@@ -30,9 +29,9 @@ cleanup() {
 	sh "$installer" --purge --yes > /dev/null 2>&1 || true
 	chmod "$opt_mode" /opt
 	rm -rf "$work"
-	exit "$status"
+	exit "$1"
 }
-trap cleanup EXIT
+trap 'cleanup $?' EXIT
 trap 'exit 1' HUP INT TERM
 # Hosted runners make /opt writable by their provisioning group. Use an
 # installer-compatible directory for this disposable integration run.
@@ -44,8 +43,9 @@ verify() {
 	/opt/rustprobe/rustprobe-hub --healthcheck --listen "127.0.0.1:$1"
 }
 
+release=$(cat "$bundle/release-version.txt")
 install_hub() {
-	sh "$installer" --yes --version "$(cat "$bundle/release-version.txt")" --bundle "$bundle" "$@" >"$work/install.log"
+	sh "$installer" --yes --version "$release" --bundle "$bundle" "$@" >"$work/install.log"
 }
 
 install_hub --port 28180 --site https://status.example.com
@@ -67,15 +67,18 @@ token=$(panel -H "Cookie: $cookie" "$url/api/nodes/$node/token" | jq -er '.token
 [ -s /opt/rustprobe/data/rustprobe.db.key ]
 [ "$(stat -c %a /opt/rustprobe/data/rustprobe.db.key)" = 600 ]
 key_hash=$(sha256sum /opt/rustprobe/data/rustprobe.db.key)
+verify_preserved_hub() {
+	verify "$1"
+	[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
+}
+
 install_hub --port 28181
-verify 28181
+verify_preserved_hub 28181
 systemctl cat "$unit" | grep -F -- '--site https://status.example.com' >/dev/null
-[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
 [ -f /opt/rustprobe/.hub-rollback/rustprobe.db ]
 
 sh "$installer" --rollback --yes
-verify 28180
-[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
+verify_preserved_hub 28180
 
 # A rejected replacement must actually reach the failing service start.
 expect_rollback() {
@@ -95,8 +98,7 @@ CONF
 }
 
 expect_rollback "$dropin" "$stamp" Installer install_hub --port 28182
-verify 28180
-[ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
+verify_preserved_hub 28180
 rm -f "$dropin/fail-once.conf"
 systemctl daemon-reload
 
@@ -105,17 +107,21 @@ agent_ready() {
 		[ "$(cat /opt/rustprobe/state/ready.pid 2>/dev/null)" = "$(systemctl show -p MainPID --value rustprobe-agent)" ]
 }
 
-sh "$agent_installer" --bundle "$bundle" --server "$url" --insecure --token "$token" --interval 1
+install_agent() {
+	sh "$agent_installer" --bundle "$bundle" "$@"
+}
+
+install_agent --server "$url" --insecure --token "$token" --interval 1
 agent_ready
 [ "$(stat -c %a /opt/rustprobe/agent.env)" = 600 ]
 [ "$(stat -c %a /opt/rustprobe/agent.release-version)" = 644 ]
 env_hash=$(sha256sum /opt/rustprobe/agent.env)
-sh "$agent_installer" --upgrade --bundle "$bundle"
+install_agent --upgrade
 agent_ready
 [ "$(sha256sum /opt/rustprobe/agent.env)" = "$env_hash" ]
 
 expect_rollback "$agent_dropin" "$agent_stamp" "Agent installer" \
-	sh "$agent_installer" --upgrade --bundle "$bundle" --interval 2
+	install_agent --upgrade --interval 2
 attempt=0
 until agent_ready; do
 	attempt=$((attempt + 1))

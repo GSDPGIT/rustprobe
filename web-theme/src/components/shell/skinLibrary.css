@@ -9,7 +9,6 @@
   transition: color .16s, background-color .16s, border-color .16s;
 }
 .rp-chooser, .rp-library header button, .rp-active-skin button {
-  border: 1px solid var(--border);
   background: var(--card);
 }
 .rp-chooser {
@@ -90,7 +89,6 @@
   padding: 10px 12px;
   background: var(--muted);
   color: var(--foreground);
-  border: 1px solid var(--border);
   border-radius: 10px;
 }
 .rp-library-tools > div { display: flex; gap: 4px; margin-top: 10px; }

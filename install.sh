@@ -68,20 +68,33 @@ validate_server() {
 	esac
 }
 
-validate_iface() {
-	case ",$1," in
-	*[!A-Za-z0-9._,-]* | *,-,* | *,--*)
-		fail "--iface expects comma-separated full interface names (optional leading -): $1" 2 ;;
-	esac
-}
-
 validate_exec_flag() {
 	case "$2" in /*) ;; *) fail "$1 must be an absolute executable path" 2 ;; esac
 	[ -f "$2" ] && [ -x "$2" ] || fail "$1 is not an executable file: $2" 2
 }
 
-read_env_key() {
-	sed -n "s/^$1=//p" "$ENV_PATH" 2>/dev/null | tail -n 1 || true
+# Snapshot the old settings under the install lock. Last assignment wins;
+# values (including any trailing '=') are data, not shell syntax.
+load_settings() {
+	saved_server="" saved_token="" saved_interval="" saved_iface="" saved_key=""
+	saved_private="" saved_insecure="" saved_cbor="" SAVED_PATH_CFG="" SAVED_ALLOWLIST=""
+	[ -f "$ENV_PATH" ] || return 0
+	while IFS= read -r setting || [ -n "$setting" ]; do
+		value=${setting#*=}
+		case "$setting" in
+		RUSTPROBE_SERVER=*) saved_server=$value ;;
+		RUSTPROBE_TOKEN=*) saved_token=$value ;;
+		RUSTPROBE_INTERVAL=*) saved_interval=$value ;;
+		RUSTPROBE_IFACE=*) saved_iface=$value ;;
+		RUSTPROBE_ADMIN_PUBKEY=*) saved_key=$value ;;
+		RUSTPROBE_ALLOW_PRIVATE_PING=*) saved_private=$value ;;
+		RUSTPROBE_INSECURE=*) saved_insecure=$value ;;
+		RUSTPROBE_CBOR=*) saved_cbor=$value ;;
+		RUSTPROBE_PATH_CONFIG=*) SAVED_PATH_CFG=$value ;;
+		RUSTPROBE_OPS_RESTART_ALLOWLIST=*) SAVED_ALLOWLIST=$value ;;
+		esac
+	done <"$ENV_PATH"
+	unset setting value
 }
 
 check_no_ctrl() {
@@ -208,9 +221,8 @@ on_install_exit() {
 	exit_rc=$?
 	trap - EXIT HUP INT TERM
 	if [ -n "$TX_SWAPPED" ] && ! rollback_agent; then
-		echo "automatic rollback failed; backup kept in $STAGE_DIR/prev" >&2
 		release_lock
-		exit 1
+		fail "automatic rollback failed; backup kept in $STAGE_DIR/prev"
 	fi
 	[ -z "$NEW_SVC_FILE" ] || rm -f "$NEW_SVC_FILE"
 	[ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
@@ -250,14 +262,14 @@ if [ -n "$OPT_UNINSTALL" ]; then
 	exit 0
 fi
 
+load_settings
 if [ -n "$OPT_UPGRADE" ]; then
 	[ -z "$OPT_TOKEN$OPT_REGISTER" ] || fail "--upgrade reuses existing credentials; omit --token and --register" 2
-	OPT_TOKEN=$(read_env_key RUSTPROBE_TOKEN)
-	[ -n "$OPT_SERVER" ] || OPT_SERVER=$(read_env_key RUSTPROBE_SERVER)
+	OPT_TOKEN=$saved_token
+	[ -n "$OPT_SERVER" ] || OPT_SERVER=$saved_server
 	if [ -z "$OPT_TOKEN" ] || [ -z "$OPT_SERVER" ]; then
 		fail "no existing agent configuration in $ENV_PATH; run a fresh install instead" 2
 	fi
-	validate_key token "$OPT_TOKEN"
 fi
 
 if [ -z "$OPT_SERVER" ] || { [ -z "$OPT_TOKEN" ] && [ -z "$OPT_REGISTER" ]; }; then
@@ -280,7 +292,7 @@ fi
 [ -z "$OPT_NAME" ] || [ -z "$OPT_TOKEN" ] || fail "--name is only valid with --register" 2
 
 if [ -z "$OPT_INTERVAL" ]; then
-	OPT_INTERVAL=$(read_env_key RUSTPROBE_INTERVAL)
+	OPT_INTERVAL=$saved_interval
 	if [ -z "$OPT_INTERVAL" ]; then
 		# All supported unit formats use the same numeric --interval argument.
 		OPT_INTERVAL=$(cat "$SYSTEMD_UNIT" "$INITD_SCRIPT" "$BSD_SCRIPT" 2>/dev/null |\
@@ -295,38 +307,39 @@ fi
 case "$OPT_INTERVAL" in "" | *[!0-9]*) fail "interval must be an integer 1..3600" 2 ;; esac
 [ "$OPT_INTERVAL" -ge 1 ] && [ "$OPT_INTERVAL" -le 3600 ] || fail "interval must be 1..3600" 2
 
-[ -n "$OPT_IFACE_SET" ] || OPT_IFACE=$(read_env_key RUSTPROBE_IFACE)
-validate_iface "$OPT_IFACE"
+[ -n "$OPT_IFACE_SET" ] || OPT_IFACE=$saved_iface
+case ",$OPT_IFACE," in
+*[!A-Za-z0-9._,-]* | *,-,* | *,--*)
+	fail "--iface expects comma-separated full interface names (optional leading -): $OPT_IFACE" 2 ;;
+esac
 if [ -z "$OPT_IFACE_SET" ] && [ -n "$OPT_IFACE" ]; then
 	echo "keeping --iface $OPT_IFACE from previous install"
 fi
 
-if [ -z "$OPT_ALLOW_PRIV" ] && [ "$(read_env_key RUSTPROBE_ALLOW_PRIVATE_PING)" = "1" ]; then
+if [ -z "$OPT_ALLOW_PRIV" ] && [ "$saved_private" = "1" ]; then
 	OPT_ALLOW_PRIV=1
 	echo "keeping --allow-private-ping from previous install"
 fi
 
 if [ -z "$OPT_NO_CBOR" ]; then
-	case "$(read_env_key RUSTPROBE_CBOR)" in
+	case "$saved_cbor" in
 	0 | false | FALSE | no | NO | off | OFF)
 		OPT_NO_CBOR=1
 		echo "keeping --no-cbor from previous install" ;;
 	esac
 fi
 
-[ -n "$OPT_PUBKEY_SET" ] || OPT_PUBKEY=$(read_env_key RUSTPROBE_ADMIN_PUBKEY)
+[ -n "$OPT_PUBKEY_SET" ] || OPT_PUBKEY=$saved_key
 validate_key pubkey "$OPT_PUBKEY"
 if [ -z "$OPT_PUBKEY_SET" ] && [ -n "$OPT_PUBKEY" ]; then
 	echo "keeping --admin-pubkey from previous install"
 fi
 
-if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$(read_env_key RUSTPROBE_INSECURE)" = "1" ]; then
+if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$saved_insecure" = "1" ]; then
 	OPT_INSECURE=1
 fi
 
-SAVED_ALLOWLIST=$(read_env_key RUSTPROBE_OPS_RESTART_ALLOWLIST)
 check_no_ctrl RUSTPROBE_OPS_RESTART_ALLOWLIST "$SAVED_ALLOWLIST"
-SAVED_PATH_CFG=$(read_env_key RUSTPROBE_PATH_CONFIG)
 check_no_ctrl RUSTPROBE_PATH_CONFIG "$SAVED_PATH_CFG"
 
 SCHEME="https"
@@ -427,12 +440,19 @@ STAGED_BIN="$STAGE_DIR/rustprobe-agent"
 # Record HTTP and transport outcomes independently: a non-empty partial
 # transfer must never be retried as an empty connection interruption.
 fetch_agent() {
-	dl_rc=0 request_proto=$1 request_url=$2
-	shift 2
-	dl_meta=$("$BIN_CURL" -sSL --proto "$request_proto" --proto-redir '=https' --max-time 300 \
-		-w '%{http_code} %{size_download}' "$request_url" -o "$STAGED_BIN" "$@") || dl_rc=$?
+	dl_rc=0
+	dl_meta=$("$BIN_CURL" -sSL --proto-redir '=https' --max-time 300 \
+		-w '%{http_code} %{size_download}' -o "$STAGED_BIN" "$@") || dl_rc=$?
 	dl_code=${dl_meta% *}
 	dl_bytes=${dl_meta#* }
+}
+
+retry_relay() {
+	case "$dl_rc:$dl_code:$dl_bytes" in
+	0:503:*) dl_note="hub relay busy" ;;
+	16:*:0 | 18:*:0 | 35:*:0 | 52:*:0 | 55:*:0 | 56:*:0 | 92:*:0) dl_note="connection interrupted" ;;
+	*) return 1 ;;
+	esac
 }
 
 decode_sig_header() {
@@ -491,21 +511,18 @@ else
 	else
 		echo "downloading rustprobe-agent ($KERNEL_OS/$CPU_ARCH)"
 		proof_source=relay
-		for attempt in 1 2 3 4 5 6; do
-			fetch_agent "$PROTO_SPEC" "$RELAY_URL" -D "$STAGE_DIR/download.headers"
-			[ "$attempt" -lt 6 ] || break
-			case "$dl_rc:$dl_code:$dl_bytes" in
-			0:503:*) dl_note="hub relay busy" ;;
-			16:*:0 | 18:*:0 | 35:*:0 | 52:*:0 | 55:*:0 | 56:*:0 | 92:*:0) dl_note="connection interrupted" ;;
-			*) break ;;
-			esac
-			echo "$dl_note; retrying in 5s"
-			sleep 5
+		retries=5
+		delay=5
+		while fetch_agent --proto "$PROTO_SPEC" -D "$STAGE_DIR/download.headers" "$RELAY_URL" &&
+			[ "$retries" -gt 0 ] && retry_relay; do
+			retries=$((retries - 1))
+			echo "$dl_note; retrying in ${delay}s"
+			sleep "$delay"
 		done
 		if [ "$dl_code" = "404" ]; then
 			echo "hub lacks $KERNEL_OS binary; fetching $ASSET_NAME from GitHub releases"
 			proof_source=github
-			fetch_agent '=https' "$RELEASE_FALLBACK"
+			fetch_agent --proto '=https' "$RELEASE_FALLBACK"
 		fi
 		[ "$dl_rc" = 0 ] || fail "download failed (curl exit $dl_rc); try uploading $ASSET_NAME and passing --binary"
 		[ "$dl_code" = 200 ] || fail "download failed (HTTP $dl_code): $(head -n 1 "$STAGED_BIN" | cut -c1-200)"
@@ -543,12 +560,10 @@ chmod 0755 "$STAGED_BIN"
 if [ -z "$OPT_TOKEN" ]; then
 	available "$BIN_CURL" || fail "curl is required for registration"
 	PREV_TOKEN=""
-	PREV_SRV=$(read_env_key RUSTPROBE_SERVER)
-	if [ -n "$PREV_SRV" ] && [ "$(normalize_scheme "${PREV_SRV%/}")" = "${OPT_SERVER%/}" ]; then
-		cand=$(read_env_key RUSTPROBE_TOKEN)
-		case "$cand" in
+	if [ -n "$saved_server" ] && [ "$(normalize_scheme "${saved_server%/}")" = "${OPT_SERVER%/}" ]; then
+		case "$saved_token" in
 		"" | *"$CH_NL"* | *"$CH_CR"* | *[!A-Za-z0-9._~+/=-]*) ;;
-		*) PREV_TOKEN="$cand" ;;
+		*) PREV_TOKEN="$saved_token" ;;
 		esac
 	fi
 	echo "registering ${OPT_NAME:-this host} with hub"
@@ -582,19 +597,58 @@ install -m 0600 /dev/null "$STAGE_DIR/agent.env"
 AGENT_FLAGS="--interval $OPT_INTERVAL${OPT_INSECURE:+ --insecure}${OPT_ALLOW_PRIV:+ --allow-private-ping}"
 
 emit_env_loader_snippet() {
-	action_cmd="$1"
 	cat <<SNIPPET
 	if [ -f "$ENV_PATH" ]; then
-		while IFS='=' read -r k v || [ -n "\$k" ]; do
-			case "\$k" in
-			RUSTPROBE_SERVER | RUSTPROBE_TOKEN | RUSTPROBE_IFACE | RUSTPROBE_ALLOW_PRIVATE_PING | RUSTPROBE_ADMIN_PUBKEY | RUSTPROBE_CBOR | RUSTPROBE_OPS_STATE_DIR | RUSTPROBE_OPS_RESTART_ALLOWLIST | RUSTPROBE_PATH_CONFIG)
-				v=\$(sed -n "s/^\$k=//p" "$ENV_PATH" | tail -n 1)
-				$action_cmd "\$k=\$v"
-				;;
-			esac
-		done <"$ENV_PATH"
+		while IFS= read -r setting; do
+			[ -z "\$setting" ] || $1 "\$setting"
+		done <<SETTINGS
+\$(awk -F= '
+	/^RUSTPROBE_(SERVER|TOKEN|IFACE|ALLOW_PRIVATE_PING|ADMIN_PUBKEY|CBOR|OPS_STATE_DIR|OPS_RESTART_ALLOWLIST|PATH_CONFIG)=/ {
+		if (!(\$1 in last)) keys[++n] = \$1
+		last[\$1] = \$0
+	}
+	END { for (i = 1; i <= n; ++i) print last[keys[i]] }
+' "$ENV_PATH")
+SETTINGS
 	fi
 SNIPPET
+}
+
+# init.d backends share the same lifecycle: service metadata, startup
+# hook, restricted settings, and (on OpenWrt) supervisor registration.
+emit_init_service() {
+	if [ "$1" = openrc ]; then
+		hook=start_pre
+		printf '%s\n' '#!/sbin/openrc-run' 'description="RustProbe Agent"' \
+			"command=\"$AGENT_BIN\"" "command_args=\"$AGENT_FLAGS\"" \
+			'supervisor="supervise-daemon"' 'command_user="rustprobe-agent"' respawn_delay=5
+		printf '%s_log="%s"\n' output "$AGENT_LOG" error "$AGENT_LOG"
+		printf '\ndepend() { need net; }\n'
+	else
+		hook=start_service
+		printf '%s\n' '#!/bin/sh /etc/rc.common' START=99 STOP=10 USE_PROCD=1 ''
+	fi
+	printf '%s() {\n' "$hook"
+	if [ "$1" = openrc ]; then
+		cat <<LOG_SETUP
+	if [ -f "$AGENT_LOG" ]; then
+		sz=\$(wc -c <"$AGENT_LOG" 2>/dev/null | tr -d '[:space:]')
+		case "\$sz" in '' | *[!0-9]*) sz=0 ;; esac
+		[ "\$sz" -le 5242880 ] || mv -f "$AGENT_LOG" "$AGENT_LOG.1"
+	fi
+	checkpath --file --owner rustprobe-agent --mode 0600 "$AGENT_LOG"
+LOG_SETUP
+		emit_env_loader_snippet export
+	else
+		printf '\tprocd_open_instance\n\tprocd_set_param command "%s" %s\n' "$AGENT_BIN" "$AGENT_FLAGS"
+		emit_env_loader_snippet "procd_append_param env"
+		[ -z "$HAS_SVC_USER" ] || printf '\tprocd_set_param user rustprobe-agent\n'
+		printf '\tprocd_set_param %s\n' \
+			'respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-0}"' \
+			'stdout 1' 'stderr 1'
+		printf '\tprocd_close_instance\n'
+	fi
+	printf '}\n'
 }
 
 stage_service() {
@@ -654,55 +708,9 @@ load_rc_config $name
 run_rc_command "$1"
 BSDRC_END
 	} >"$NEW_SVC_FILE" ;;
-openrc)
+openrc | procd)
 	stage_service "$INITD_SCRIPT"
-	{
-		cat <<RC_HEAD
-#!/sbin/openrc-run
-description="RustProbe Agent"
-command="$AGENT_BIN"
-command_args="$AGENT_FLAGS"
-supervisor="supervise-daemon"
-command_user="rustprobe-agent"
-respawn_delay=5
-output_log="$AGENT_LOG"
-error_log="$AGENT_LOG"
-
-depend() { need net; }
-start_pre() {
-	if [ -f "$AGENT_LOG" ]; then
-		sz=\$(wc -c <"$AGENT_LOG" 2>/dev/null | tr -d '[:space:]')
-		case "\$sz" in '' | *[!0-9]*) sz=0 ;; esac
-		[ "\$sz" -le 5242880 ] || mv -f "$AGENT_LOG" "$AGENT_LOG.1"
-	fi
-	checkpath --file --owner rustprobe-agent --mode 0600 "$AGENT_LOG"
-RC_HEAD
-		emit_env_loader_snippet "export"
-		printf '}\n'
-	} >"$NEW_SVC_FILE" ;;
-procd)
-	stage_service "$INITD_SCRIPT"
-	{
-		cat <<PROCD_HEAD
-#!/bin/sh /etc/rc.common
-START=99
-STOP=10
-USE_PROCD=1
-
-start_service() {
-	procd_open_instance
-	procd_set_param command "$AGENT_BIN" $AGENT_FLAGS
-PROCD_HEAD
-		emit_env_loader_snippet "procd_append_param env"
-		[ -z "$HAS_SVC_USER" ] || printf '\tprocd_set_param user rustprobe-agent\n'
-		cat <<'PROCD_TAIL'
-	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-0}"
-	procd_set_param stdout 1
-	procd_set_param stderr 1
-	procd_close_instance
-}
-PROCD_TAIL
-	} >"$NEW_SVC_FILE" ;;
+	emit_init_service "$INIT_SYS" >"$NEW_SVC_FILE" ;;
 *)
 	stage_service "$SYSTEMD_UNIT"
 	emit_unit Agent \
@@ -742,6 +750,18 @@ svc_running() {
 	procd) "$INITD_SCRIPT" running >/dev/null 2>&1 ;;
 	systemd) systemctl is-active --quiet rustprobe-agent ;;
 	esac
+}
+
+agent_ready() {
+	marker="$STATE_PATH/ready.pid"
+	[ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+	pid_ready=$(head -c 24 "$marker" 2>/dev/null || true)
+	case "$pid_ready" in '' | *[!0-9]*) return 1 ;; esac
+	if [ "$INIT_SYS" = systemd ]; then
+		expected_pid=$(systemctl show -p MainPID --value rustprobe-agent) || fail "failed to query agent PID"
+		[ "$pid_ready" = "$expected_pid" ] || return 1
+	fi
+	[ "$pid_ready" -gt 1 ] && svc_running && kill -0 "$pid_ready" 2>/dev/null
 }
 
 svc_enable() {
@@ -810,23 +830,8 @@ fi
 [ "$INIT_SYS" != systemd ] || systemctl daemon-reload
 rm -f "$STATE_PATH/ready.pid"
 svc_transition start
-
 ticks=0
-while :; do
-	pid_ready=""
-	if [ -f "$STATE_PATH/ready.pid" ] && [ ! -L "$STATE_PATH/ready.pid" ]; then
-		pid_ready=$(head -c 24 "$STATE_PATH/ready.pid" 2>/dev/null || true)
-	fi
-	case "$pid_ready" in
-	'' | *[!0-9]*) ;;
-	*)
-		expected_pid="$pid_ready"
-		[ "$INIT_SYS" != systemd ] || expected_pid=$(systemctl show -p MainPID --value rustprobe-agent)
-		if [ "$pid_ready" = "$expected_pid" ] && [ "$pid_ready" -gt 1 ] &&
-			svc_running && kill -0 "$pid_ready" 2>/dev/null; then
-			break
-		fi ;;
-	esac
+until agent_ready; do
 	ticks=$((ticks + 1))
 	[ "$ticks" -lt 45 ] || fail "agent failed to reach authenticated Hub readiness within 45s"
 	sleep 1

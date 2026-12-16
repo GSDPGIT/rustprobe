@@ -10,7 +10,6 @@
   font-variant-numeric: tabular-nums;
   background: var(--card);
   color: var(--foreground);
-  border: 1px solid var(--border);
   border-radius: 18px;
   box-shadow: 0 2px 3px #0c1e2c05, 0 14px 38px -28px #0c1e2c50;
   cursor: pointer;
@@ -161,7 +160,6 @@
 .rp-parallax .rp-etching { opacity: .46; }
 .rp-parallax .rp-instruments {
   background: color-mix(in srgb, var(--background) 70%, transparent);
-  border: 1px solid var(--border);
   border-radius: 14px;
   margin: var(--spacing-card);
   padding: 14px;

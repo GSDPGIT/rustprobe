@@ -10,7 +10,16 @@ BASE_URL="http://${LISTEN_ADDR}"
 SITE_HOST="hub.example.com"
 SITE_ORIGIN="https://${SITE_HOST}"
 TMP_ROOT=$(mktemp -d)
-unset HUB_PID AGENT_PID
+# Track the child before polling it. Report a crash immediately rather
+# than waiting for all the health checks to time out.
+children=""
+launch() {
+	log="$TMP_ROOT/$1.log"
+	shift
+	"$@" >"$log" 2>&1 &
+	latest_pid=$!
+	children="$latest_pid $children"
+}
 
 die() {
 	printf 'e2e error: %s\n' "$*" >&2
@@ -28,8 +37,8 @@ dump_logs() {
 
 teardown() {
 	rc=$?
-	for pid in "${HUB_PID:-}" "${AGENT_PID:-}"; do
-		[ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+	for pid in $children; do
+		kill "$pid" 2>/dev/null || true
 	done
 	[ "$rc" -ne 0 ] && dump_logs
 	rm -rf "$TMP_ROOT"
@@ -41,6 +50,9 @@ poll_until() {
 	shift
 	ticks=0
 	while ! "$@" >/dev/null 2>&1; do
+		for pid in $children; do
+			kill -0 "$pid" 2>/dev/null || die "process $pid exited while waiting for $desc"
+		done
 		ticks=$((ticks + 1))
 		[ "$ticks" -le 60 ] || die "timeout waiting for ${desc}"
 		sleep 0.5
@@ -72,8 +84,8 @@ marker_ready() {
 	[ -f "${TMP_ROOT}/state/ready.pid" ] && [ "$(cat "${TMP_ROOT}/state/ready.pid")" = "$AGENT_PID" ]
 }
 
-"$HUB_BIN" --listen "$LISTEN_ADDR" --site "$SITE_ORIGIN" --db "${TMP_ROOT}/hub.db" --themes "${TMP_ROOT}/themes" >"${TMP_ROOT}/hub.log" 2>&1 &
-HUB_PID=$!
+launch hub "$HUB_BIN" --listen "$LISTEN_ADDR" --site "$SITE_ORIGIN" --db "${TMP_ROOT}/hub.db" --themes "${TMP_ROOT}/themes"
+HUB_PID=$latest_pid
 poll_until "hub healthcheck" "$HUB_BIN" --healthcheck --listen "$LISTEN_ADDR"
 
 BOOT_PASS=$(sed -n 's/.*Emergency password: //p' "${TMP_ROOT}/hub.log")
@@ -97,8 +109,8 @@ RUSTPROBE_ALLOW_PRIVATE_PING=1
 RUSTPROBE_OPS_STATE_DIR=${TMP_ROOT}/state
 EOF
 
-"$AGENT_BIN" --env-file "${TMP_ROOT}/agent.env" >"${TMP_ROOT}/agent.log" 2>&1 &
-AGENT_PID=$!
+launch agent "$AGENT_BIN" --env-file "${TMP_ROOT}/agent.env"
+AGENT_PID=$latest_pid
 poll_until "agent metrics report" node_online
 poll_until "agent readiness marker" marker_ready
 sleep 2
@@ -118,7 +130,7 @@ EXPOSED=$(jq -nc --argjson adm "$ADM_JSON" --argjson pub "$PUB_JSON" --arg tok "
 
 MISSING_METRICS=$(printf '%s' "$PUB_JSON" | jq -c '.nodes[0].metrics as $m
 	| ["uptime","cpu","mem_total","mem_used","swap_total","swap_used","disk_total","disk_used","net_rx","net_tx","total_rx","total_tx","month_rx","month_tx","tcp","udp","procs"]
-	| map(select(($m[.] | type) != "number" or $m[.] < 0))')
+	| map(select($m[.] | type != "number" or . < 0))')
 [ "$MISSING_METRICS" = "[]" ] || die "invalid public metrics ${MISSING_METRICS}"
 
 MISSING_FACTS=$(printf '%s' "$PUB_JSON" | jq -c '.nodes[0] | {os,arch,cpu_cores,mem_total,agent_version} | to_entries | map(select(.value == "" or .value == 0 or .value == null) | .key)')

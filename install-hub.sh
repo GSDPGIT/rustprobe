@@ -40,7 +40,9 @@ CH_NL='
 CH_CR=$(printf '\r')
 CH_TAB=$(printf '\t')
 
-if [ -t 1 ] && [ -z "${NO_COLOR-}" ]; then
+interactive=""
+[ ! -t 1 ] || interactive=1
+if [ -n "$interactive" ] && [ -z "${NO_COLOR-}" ]; then
 	C_BOLD="$(printf '\033[1m')" C_DIM="$(printf '\033[2m')" C_RST="$(printf '\033[0m')"
 	C_GRN="$(printf '\033[32m')" C_RED="$(printf '\033[31m')" C_YLW="$(printf '\033[33m')"
 else
@@ -49,7 +51,7 @@ fi
 
 hr() { printf '  %s────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RST"; }
 show_banner() {
-	[ ! -t 1 ] || printf '\033[H\033[2J'
+	[ -z "$interactive" ] || printf '\033[H\033[2J'
 	printf '\n  %sRustProbe Hub%s  %s·%s  安装器\n' "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
 	hr
 }
@@ -58,13 +60,17 @@ log_kv() { printf '  %s%s%s    %s\n' "$C_DIM" "$1" "$C_RST" "$2"; }
 log_warn() { printf '  %s!%s  %s\n' "$C_YLW" "$C_RST" "$1"; }
 abort() { printf '  %s✗%s  %s\n' "$C_RED" "$C_RST" "$1" >&2; exit 1; }
 
-prompt_val() {
-	ans=""
-	if [ -t 0 ]; then
-		printf '  %s?%s  %s %s[%s]%s ' "$C_YLW" "$C_RST" "$1" "$C_DIM" "$2" "$C_RST" >&2
-		read -r ans || ans=""
-	fi
-	printf '%s' "${ans:-$2}"
+# The menu already requires a terminal. Update the port directly so
+# neither prompt text nor an error can become part of a captured value.
+prompt_port() {
+	read_unit
+	default_port=${unit_port:-$OPT_PORT}
+	printf '  %s?%s  监听端口 %s[%s]%s ' "$C_YLW" "$C_RST" "$C_DIM" "$default_port" "$C_RST" >&2
+	read -r ans || ans=""
+	OPT_PORT=${ans:-$default_port}
+	validate_port "$OPT_PORT"
+	OPT_PORT_SET=1
+	echo
 }
 
 ask_yes() {
@@ -152,34 +158,45 @@ validate_site() {
 
 # Interpret the last ExecStart only. Split on whitespace as before, without
 # letting the shell expand service arguments as globs.
-read_unit_flag() {
+read_unit() {
+	unit_site="" unit_db="" unit_port="" unit_extras=""
+	[ -f "$UNIT_PATH" ] || return 0
+	# Keep the first value of each known option, and report unsupported
+	# arguments separately. Do not evaluate the command or interpret globs.
+	while IFS= read -r field; do
+		case "$field" in
+		listen=*:[0-9]*) unit_port=${field##*:} ;;
+		site=*) unit_site=${field#*=} ;;
+		db=*) unit_db=${field#*=} ;;
+		extras=*) unit_extras=${field#*=} ;;
+		esac
+	done <<FIELDS
+$(
 	sed -n '/^ExecStart=/{:a;/\\$/{N;s/\\\n[[:space:]]*/ /;ba;};s/^ExecStart=//p;}' "$UNIT_PATH" 2>/dev/null |
-		awk -v flag="$1" -v db="$DATA_DIR/rustprobe.db" '
-			{ command = $0 }
-			END {
-				n = split(command, word, " ")
-				if (flag != "extras") {
-					for (i = 1; i < n; ++i)
-						if (word[i] == flag) { printf "%s", word[i+1]; break }
-					exit
+	awk -v db="$DATA_DIR/rustprobe.db" '
+		{ command = $0 }
+		END {
+			n = split(command, word, " ")
+			for (i = 1; i < n; ++i)
+				if (!(word[i] in arg)) arg[word[i]] = word[i+1]
+			print "listen=" arg["--listen"]
+			print "site=" arg["--site"]
+			print "db=" arg["--db"]
+			printf "extras="
+			for (i = 2; i <= n; ++i) {
+				key = word[i]; value = word[i+1]
+				if (i < n && (key == "--site" ||
+					(key == "--listen" && value ~ /^127[.]0[.]0[.]1:/) ||
+					(key == "--db" && value == db))) {
+					++i
+					continue
 				}
-				for (i = 2; i <= n; ++i) {
-					key = word[i]; value = word[i+1]
-					if (i < n && (key == "--site" ||
-						(key == "--listen" && value ~ /^127[.]0[.]0[.]1:/) ||
-						(key == "--db" && value == db))) {
-						++i
-					} else {
-						printf "%s%s", sep, key
-						sep = " "
-					}
-				}
-			}'
-}
-
-read_prev_port() {
-	listen_val=$(read_unit_flag --listen)
-	case "$listen_val" in *:[0-9]*) printf '%s' "${listen_val##*:}" ;; esac
+				printf "%s%s", sep, key
+				sep = " "
+			}
+		}'
+)
+FIELDS
 }
 
 copy_or_remove() {
@@ -257,7 +274,8 @@ on_tx_exit() {
 begin_tx() {
 	tx_stage=$(mktemp -d "$HUB_ROOT/.hub-install-XXXXXX")
 	tx_unit_tmp="" tx_swapped="" tx_stopped="" tx_was_active="" tx_enabled="" tx_has_healthz=""
-	tx_prev_port=$(read_prev_port)
+	read_unit
+	tx_prev_port=$unit_port
 	trap 'on_tx_exit' EXIT
 }
 
@@ -316,27 +334,21 @@ do_install() {
 	acquire_hub_lock
 	log_ok "架构" "$arch"
 
-	if [ -z "$OPT_PORT_SET" ]; then
-		prev_p=$(read_prev_port)
-		[ -z "$prev_p" ] || OPT_PORT="$prev_p"
-	fi
-	if [ -z "$OPT_SITE_SET" ]; then
-		prev_s=$(read_unit_flag --site)
-		[ -z "$prev_s" ] || OPT_SITE="$prev_s"
-	fi
+	read_unit
+	[ -n "$OPT_PORT_SET" ] || OPT_PORT=${unit_port:-$OPT_PORT}
+	[ -n "$OPT_SITE_SET" ] || OPT_SITE=${unit_site:-$OPT_SITE}
 	validate_port "$OPT_PORT"
 	if [ -n "$OPT_SITE" ]; then
 		validate_site "$OPT_SITE"
 		OPT_SITE="${OPT_SITE%/}"
 	fi
 
-	prev_db=$(read_unit_flag --db)
-	[ -z "$prev_db" ] || [ "$prev_db" = "$DATA_DIR/rustprobe.db" ] ||
-		abort "当前单元使用 $prev_db，与 $DATA_DIR/rustprobe.db 不一致，请先迁移数据库"
-	extra=$(read_unit_flag extras)
-	[ -z "$extra" ] || log_warn "旧单元中的 $extra 不会保留，如需自定义请使用 systemctl edit $SVC_NAME"
+	[ -z "$unit_db" ] || [ "$unit_db" = "$DATA_DIR/rustprobe.db" ] ||
+		abort "当前单元使用 $unit_db，与 $DATA_DIR/rustprobe.db 不一致，请先迁移数据库"
+	[ -z "$unit_extras" ] || log_warn "旧单元中的 $unit_extras 不会保留，如需自定义请使用 systemctl edit $SVC_NAME"
 	for dropin in "$UNIT_PATH.d"/*.conf; do
-		if [ -f "$dropin" ] && grep -q '^ExecStart=' "$dropin"; then
+		[ -f "$dropin" ] || continue
+		if grep -q '^ExecStart=' "$dropin"; then
 			abort "$dropin 覆盖了 ExecStart，请先移除或迁移该覆盖配置"
 		fi
 	done
@@ -466,7 +478,8 @@ do_rollback() {
 	snapshot_current
 	tx_swapped=1
 	apply_snapshot "$ROLLBACK_DIR"
-	rb_port=$(read_prev_port)
+	read_unit
+	rb_port=$unit_port
 	validate_port "$rb_port"
 	systemctl start "$SVC_NAME"
 	wait_hub_ready "$rb_port" || abort "回滚版本未就绪，已恢复原状态"
@@ -521,11 +534,7 @@ interactive_menu() {
 		echo
 		case "$pick" in
 		1)
-			prev_p=$(read_prev_port)
-			OPT_PORT=$(prompt_val "监听端口" "${prev_p:-$OPT_PORT}")
-			validate_port "$OPT_PORT"
-			OPT_PORT_SET=1
-			printf '\n'
+			prompt_port
 			do_install ;;
 		2) (acquire_hub_lock; do_uninstall) ;;
 		3) systemctl status "$SVC_NAME" --no-pager || true ;;
