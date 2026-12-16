@@ -1,6 +1,5 @@
-import { useCurrent, useEscape } from "@/lib/lifetime"
+import { useCurrent, useEscape, useState } from "@/lib/lifetime"
 import { Action, Flow, Stack, Tiles } from "@/components/Layout"
-import { useState } from "preact/hooks"
 import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"

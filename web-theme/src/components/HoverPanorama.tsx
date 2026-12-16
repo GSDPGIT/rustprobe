@@ -9,8 +9,8 @@ import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconArrowDown, IconArrowUp, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import {
-  liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, expiresIn, FOREVER, isInMaintenance,
-  money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, splitRemarks, trafficResetCountdown,
+  liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, FOREVER, isInMaintenance,
+  money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, splitRemarks, trafficResetCountdown,
 } from "@/lib/readings"
 
 type Reading = {
@@ -94,7 +94,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
   })
   const alerts = hoverConfig.hover_show_alerts ? collectAlerts(node, m) : []
   const mUsed = monthUsage(node), resetDays = trafficResetCountdown(node.traffic_reset_day)
-  const remVal = remainingValue(node, targetCurrency), moCost = monthlyCost(node, targetCurrency), expDays = expiresIn(node)
+  const { days: expDays, monthly: moCost, remaining: remVal } = billingSnapshot(node, targetCurrency)
   const remarkTags = splitRemarks(node.public_remark || node.remark)
 
   return (

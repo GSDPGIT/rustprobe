@@ -5,6 +5,12 @@ import { palette } from "../web-shared/palette.ts"
 import { dashboard } from "../web-shared/dashboard.ts"
 
 const { config, flags } = dashboard(import.meta.dirname)
+const client = {
+  target: "es2022",
+  cssTarget: ["chrome114", "safari16.4", "firefox115"],
+}
+// Hover and detail share one deferred plot suite, independent of the status route.
+const telemetry = /\/(HoverPanorama|TelemetryPlots|LatencyChart|ResourceCharts|plotKit|plotScales)\.tsx?$/
 
 export default defineConfig(({ command }) => ({
   ...config,
@@ -17,21 +23,14 @@ export default defineConfig(({ command }) => ({
     jsxInject: 'import { h as createVNode, Fragment as ViewFragment } from "preact"',
   } : undefined,
   build: {
-    target: "es2022",
-    cssTarget: ["chrome114", "safari16.4", "firefox115"],
+    ...client,
+    chunkSizeWarningLimit: 500,
     modulePreload: { polyfill: false },
-    // Hover already imports the plot suite. Ship its controls and scales
-    // together, outside the dashboard entry and the status-only route.
     rollupOptions: {
       output: {
         onlyExplicitManualChunks: true,
-        manualChunks(id) {
-          if (/\/(HoverPanorama|TelemetryPlots|LatencyChart|ResourceCharts|plotKit|plotScales)\.tsx?$/.test(id)) {
-            return "telemetry"
-          }
-        },
+        manualChunks: id => telemetry.test(id) ? "telemetry" : undefined,
       },
     },
-    chunkSizeWarningLimit: 500,
   },
 }))

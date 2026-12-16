@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import { onWindow } from "../../../web-shared/viewport"
 
+export { useCallback, useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
+
 export const useOnMount = (start: () => void | (() => void)) => useEffect(start, [])
 
 export function observeSize(box: Element | null, refresh: () => void) {

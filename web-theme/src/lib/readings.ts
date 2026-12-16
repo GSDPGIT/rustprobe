@@ -217,8 +217,14 @@ const paidPeriod = (node: Price) => node.price > 0 ? cycleMonths(node.billing_cy
 const perMonth = (node: Price, target: TargetCurrency, months: number | null) =>
   months ? convertCurrency(node.price / months, node.currency, target) : 0
 
-export const remainingValue = (node: Bill, target: TargetCurrency = "CNY") =>
-  balance(node, target, paidPeriod(node), expiresIn(node))
+export const remainingValue = (node: Bill, target: TargetCurrency = "CNY", days = expiresIn(node)) =>
+  balance(node, target, paidPeriod(node), days)
+
+// Cards and reports needing all three figures should resolve the expiry and period once.
+export function billingSnapshot(node: Bill, target: TargetCurrency = "CNY") {
+  const days = expiresIn(node), period = paidPeriod(node)
+  return { days, remaining: balance(node, target, period, days), monthly: perMonth(node, target, period) }
+}
 
 export const monthlyCost = (node: Price, target: TargetCurrency = "CNY") =>
   perMonth(node, target, paidPeriod(node))

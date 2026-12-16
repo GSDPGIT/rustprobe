@@ -1,6 +1,6 @@
 import { h } from "preact"
 import type { ComponentChildren, JSX } from "preact"
-import { gaps, layouts, type Line } from "../../../web-shared/layout"
+import { gaps, layouts, spaces, type Line } from "../../../web-shared/layout"
 import { cn } from "@/lib/classNames"
 
 export type { ComponentChildren }
@@ -13,6 +13,10 @@ export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks, flow, stack, track
   ({ className, ...attrs }: Box, base, ...slots: ComponentChildren[]) =>
     h("div", { className: cn(base, className), ...attrs }, ...slots),
 )
+
+type Section = { space: keyof typeof spaces; key?: string; className?: string }
+export const sectionStack = ({ space, key, className }: Section, ...items: ComponentChildren[]) =>
+  h("section", { key, className: cn(spaces[space], className) }, ...items)
 
 type SurfaceProps = Box & { section?: boolean; divided?: boolean }
 

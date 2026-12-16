@@ -126,7 +126,7 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
   node: Node; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean; onOpen: () => void; onShare: () => void
 }) {
   const live = liveMetrics(node), unitBase = baseOf(node), expiryDays = expiresIn(node)
-  const residual = remainingValue(node, targetCurrency), offlineSecs = sinceSeen(node)
+  const residual = remainingValue(node, targetCurrency, expiryDays), offlineSecs = sinceSeen(node)
   const pick = (en: string, ja: string, zh: string) => (isEn ? en : isJa ? ja : zh)
 
   const specCells: { label: string; value: string }[] = [

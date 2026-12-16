@@ -1,7 +1,6 @@
-import { useOnMount } from "@/lib/lifetime"
-import { Inline, Tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
-import { useId, useMemo, useRef, useState } from "preact/hooks"
-import type { Node } from "@/lib/fleetClient"
+import { useOnMount, useId, useMemo, useRef, useState } from "@/lib/lifetime"
+import { Inline, drawing, tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
+import { bucketBy, type Node } from "@/lib/fleetClient"
 import { CountryFlag, compactSignals, linkRates, StatusBadge } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
 import { liveMetrics, compactRate, isInMaintenance, percent, rate } from "@/lib/readings"
@@ -169,30 +168,17 @@ const legend = [
   ["offline", "bg-danger"],
 ] as const
 
-function region(code: string, offset: number) {
+function region(code: string, nodes: Node[], offset: number) {
   const hub = COUNTRY_HUBS[code]
   const [x, y] = hub ? proj(hub.lon, hub.lat) : [80 + offset % 6 * 42, H - 34]
-  return {
+  const entry = {
     code, x, y, name: hub?.name ?? (code === "UN" ? "未定位区域" : code),
     region: hub?.region ?? "其他",
-    nodes: [] as Node[],
+    nodes,
     online: 0, maint: 0, offline: 0,
     rx: 0, tx: 0,
   }
-}
-
-function rankRegions(fleet: readonly Node[]) {
-  const index = new Map<string, Region>()
-  let unmapped = 0
-  for (const node of fleet) {
-    const code = (node.country || "UN").toUpperCase()
-    let entry = index.get(code)
-    if (!entry) {
-      entry = region(code, unmapped)
-      if (!COUNTRY_HUBS[code]) unmapped++
-      index.set(code, entry)
-    }
-    entry.nodes.push(node)
+  for (const node of nodes) {
     entry[isInMaintenance(node) ? "maint" : node.online ? "online" : "offline"]++
     const live = liveMetrics(node)
     if (live) {
@@ -200,7 +186,15 @@ function rankRegions(fleet: readonly Node[]) {
       entry.tx += live.net_tx
     }
   }
-  const clusters = [...index.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
+  return entry
+}
+
+function rankRegions(fleet: readonly Node[]) {
+  const countries = bucketBy(fleet, n => (n.country || "UN").toUpperCase())
+  let unmapped = 0
+  const clusters = Array.from(countries, ([code, rows]) =>
+    region(code, rows, COUNTRY_HUBS[code] ? 0 : unmapped++))
+  clusters.sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
   let totalRx = 0, totalTx = 0
   const active: Region[] = []
   const markers: ReturnType<typeof beacon>[] = []
@@ -216,7 +210,7 @@ function rankRegions(fleet: readonly Node[]) {
       arcs.push(arcBetween(active[i], active[j]))
     }
   }
-  return { index, clusters, arcs, markers, totalRx, totalTx }
+  return { clusters, arcs, markers, totalRx, totalTx }
 }
 
 type Region = ReturnType<typeof region>
@@ -330,9 +324,9 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
   ), [dotsPatternId, arcGradId])
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
-  const { clusters, arcs, markers, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
+  const { clusters, arcs, markers, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
   const toggle = (code: string) => setSelectedCode(prev => prev === code ? null : code)
-  const activeCluster = selectedCode === null ? null : index.get(selectedCode)
+  const activeCluster = selectedCode === null ? null : clusters.find(c => c.code === selectedCode)
 
   const { t } = useI18n()
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -402,150 +396,147 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
     return () => cancelAnimationFrame(rafId)
   })
 
-  return (
-    <Tracks gap={3.5} className="xl:grid-cols-[1fr_360px]">
-      {/* Left: Vector World Radar Canvas */}
-      <Flow column split align="stretch" gap={0} className="surface relative overflow-hidden p-4">
-        <Flow wrap split className="mb-2 text-xs">
-          <Flow>
-            <Inline gap={1.5} className="font-semibold text-foreground">
-              <IconGlobe className="size-4 text-brand" />
-              {t("mapTitle")}
-            </Inline>
-            <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">
-              {clusters.length} · {arcs.length}
-            </span>
-          </Flow>
-          <Flow gap={3} className="text-[11px] text-muted-foreground">
-            {legend.map(([status, tone]) => (
-              <Inline key={status}>
-                <span className={`size-2 rounded-full ${tone}`} /> {t(status)}
-              </Inline>
-            ))}
-          </Flow>
-        </Flow>
+  const stage = (
+    <div className="relative w-full overflow-hidden rounded-xl border border-border/60 bg-[oklch(0.968_0.006_255)] dark:bg-[oklch(0.145_0.012_262)]">
+      <canvas
+        ref={canvasRef}
+        width={W}
+        height={H}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+      />
+      {drawing(W, H, { className: "relative z-20 block h-auto w-full select-none" }, <>
+        {geography}
 
-        <div className="relative w-full overflow-hidden rounded-xl border border-border/60 bg-[oklch(0.968_0.006_255)] dark:bg-[oklch(0.145_0.012_262)]">
-          <canvas
-            ref={canvasRef}
-            width={W}
-            height={H}
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-          />
-          <svg viewBox={`0 0 ${W} ${H}`} className="relative z-20 block h-auto w-full select-none">
-            {geography}
-
-            {/* Submarine / Cross-region animated pulse arcs */}
-            <g>
-              {arcs.map((arc) => {
-                const highlight = arc.a.code === selectedCode || arc.b.code === selectedCode
-                const dimmed = selectedCode !== null && !highlight
-                return (
-                  <g key={arc.id} style={{ opacity: dimmed ? 0.18 : 1, transition: "opacity 200ms ease" }}>
-                    <path d={arc.d} {...cable} />
-                    <path d={arc.d} {...pulse} stroke={`url(#${arcGradId})`}
-                      stroke-width={highlight ? "2.2" : "1.6"} />
-                  </g>
-                )
-              })}
+        {/* Submarine / Cross-region animated pulse arcs */}
+        <g>
+          {arcs.map((arc) => {
+            const highlight = arc.a.code === selectedCode || arc.b.code === selectedCode
+            const dimmed = selectedCode !== null && !highlight
+            return <g key={arc.id} style={{ opacity: dimmed ? 0.18 : 1, transition: "opacity 200ms ease" }}>
+              <path d={arc.d} {...cable} />
+              <path d={arc.d} {...pulse} stroke={`url(#${arcGradId})`}
+                stroke-width={highlight ? "2.2" : "1.6"} />
             </g>
+          })}
+        </g>
 
-            {/* Glowing Country Cluster Beacons */}
-            {markers.map(marker => drawBeacon(marker, marker.code === selectedCode, toggle))}
-          </svg>
-        </div>
+        {/* Glowing Country Cluster Beacons */}
+        {markers.map(marker => drawBeacon(marker, marker.code === selectedCode, toggle))}
+      </>)}
+    </div>
+  )
 
-        {/* Bottom Global Throughput Bar */}
-        <Flow wrap split className="tnum mt-2.5 text-xs text-muted-foreground">
-          <span>点击地图上的发光信标或右侧地区卡片可钻取查看单区域节点明细</span>
-          <span className="font-medium text-foreground">
-            跨洲总吞吐: <span className="text-online">↓ {rate(totalRx)}</span> ·{" "}
-            <span className="text-brand">↑ {rate(totalTx)}</span>
+  return tracks({ gap: 3.5, className: "xl:grid-cols-[1fr_360px]" },
+    <Flow column split align="stretch" gap={0} className="surface relative overflow-hidden p-4">
+      <Flow wrap split className="mb-2 text-xs">
+        <Flow>
+          <Inline gap={1.5} className="font-semibold text-foreground">
+            <IconGlobe className="size-4 text-brand" />
+            {t("mapTitle")}
+          </Inline>
+          <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">
+            {clusters.length} · {arcs.length}
           </span>
+        </Flow>
+        <Flow gap={3} className="text-[11px] text-muted-foreground">
+          {legend.map(([status, tone]) => (
+            <Inline key={status}>
+              <span className={`size-2 rounded-full ${tone}`} /> {t(status)}
+            </Inline>
+          ))}
         </Flow>
       </Flow>
 
-      {/* Right: Interactive Region Ranking / Selected Country Node Drawer */}
-      <aside className="surface flex max-h-[560px] flex-col overflow-hidden p-4">
-        {activeCluster ? (
-          <>
-            <Flow split className="border-b border-border/70 pb-3">
-              <Flow shrinkable>
-                <CountryFlag code={activeCluster.code} className="h-4 w-6" />
-                <FlexItem>
-                  <h4 className="truncate text-sm font-semibold text-foreground">
-                    {activeCluster.name} ({activeCluster.nodes.length})
-                  </h4>
-                  <p className="tnum text-[11px] text-muted-foreground">
-                    ↓ {compactRate(activeCluster.rx)} · ↑ {compactRate(activeCluster.tx)}
-                  </p>
-                </FlexItem>
-              </Flow>
-              <Action layout="compact"
-                onClick={() => setSelectedCode(null)}
-                className="border bg-muted/60 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
-              >
-                <IconX className="size-3" />
-                {t("mapAllRegions")}
-              </Action>
+      {stage}
+
+      {/* Bottom Global Throughput Bar */}
+      <Flow wrap split className="tnum mt-2.5 text-xs text-muted-foreground">
+        <span>点击地图上的发光信标或右侧地区卡片可钻取查看单区域节点明细</span>
+        <span className="font-medium text-foreground">
+          跨洲总吞吐: <span className="text-online">↓ {rate(totalRx)}</span> ·{" "}
+          <span className="text-brand">↑ {rate(totalTx)}</span>
+        </span>
+      </Flow>
+    </Flow>,
+    <aside className="surface flex max-h-[560px] flex-col overflow-hidden p-4">
+      {activeCluster ? (
+        <>
+          <Flow split className="border-b border-border/70 pb-3">
+            <Flow shrinkable>
+              <CountryFlag code={activeCluster.code} className="h-4 w-6" />
+              <FlexItem>
+                <h4 className="truncate text-sm font-semibold text-foreground">
+                  {activeCluster.name} ({activeCluster.nodes.length})
+                </h4>
+                <p className="tnum text-[11px] text-muted-foreground">
+                  ↓ {compactRate(activeCluster.rx)} · ↑ {compactRate(activeCluster.tx)}
+                </p>
+              </FlexItem>
             </Flow>
+            <Action layout="compact"
+              onClick={() => setSelectedCode(null)}
+              className="border bg-muted/60 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+            >
+              <IconX className="size-3" />
+              {t("mapAllRegions")}
+            </Action>
+          </Flow>
 
-            <Stack space={2} className="mt-3 flex-1 overflow-y-auto pr-1">
-              {activeCluster.nodes.map(node =>
-                regionNode(node, liveMetrics(node), onWarmDetail, onOpen, onShare),
-              )}
-            </Stack>
-          </>
-        ) : (
-          <>
-            <div className="border-b border-border/70 pb-2.5">
-              <h4 className="text-xs font-semibold text-foreground">{t("mapRankingTitle")}</h4>
-              <p className="text-[11px] text-muted-foreground">按实时跨境吞吐与节点规模排序</p>
-            </div>
+          <Stack space={2} className="mt-3 flex-1 overflow-y-auto pr-1">
+            {activeCluster.nodes.map(node =>
+              regionNode(node, liveMetrics(node), onWarmDetail, onOpen, onShare),
+            )}
+          </Stack>
+        </>
+      ) : (
+        <>
+          <div className="border-b border-border/70 pb-2.5">
+            <h4 className="text-xs font-semibold text-foreground">{t("mapRankingTitle")}</h4>
+            <p className="text-[11px] text-muted-foreground">按实时跨境吞吐与节点规模排序</p>
+          </div>
 
-            <Stack space={1.5} className="mt-2.5 flex-1 overflow-y-auto pr-1 pb-2">
-              {clusters.map((c) => (
-                <Action
-                  key={c.code}
-                  onClick={() => setSelectedCode(c.code)}
-                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-transparent bg-muted/35 px-3 py-2 text-left text-xs transition-all hover:border-brand/35 hover:bg-accent/60"
-                >
-                  <Flow shrinkable>
-                    <CountryFlag code={c.code} />
-                    <FlexItem>
-                      <Flow gap={1.5} className="font-medium text-foreground">
-                        <span className="truncate">{c.name}</span>
-                        <span className="shrink-0 whitespace-nowrap rounded bg-card px-1 py-px text-[10px] text-muted-foreground">
-                          {c.region}
-                        </span>
-                      </Flow>
-                      <div className="tnum text-[10px] text-muted-foreground">
-                        在线 {c.online}/{c.nodes.length}
-                        {c.maint > 0 ? ` · ${c.maint} 维护` : ""}
-                      </div>
-                    </FlexItem>
-                  </Flow>
-
-                  <Flow fixed gap={1.5}>
-                    <div className="tnum text-right text-[11px] font-medium">
-                      <Flow inline gap={0.5} className="text-online">
-                        <IconArrowDown className="size-2.5" />
-                        {compactRate(c.rx)}
-                      </Flow>
-                      <Flow inline gap={0.5} className="pl-1.5 text-brand">
-                        <IconArrowUp className="size-2.5" />
-                        {compactRate(c.tx)}
-                      </Flow>
+          <Stack space={1.5} className="mt-2.5 flex-1 overflow-y-auto pr-1 pb-2">
+            {clusters.map((c) => (
+              <Action
+                key={c.code}
+                onClick={() => setSelectedCode(c.code)}
+                className="flex w-full items-center justify-between gap-2 rounded-xl border border-transparent bg-muted/35 px-3 py-2 text-left text-xs transition-all hover:border-brand/35 hover:bg-accent/60"
+              >
+                <Flow shrinkable>
+                  <CountryFlag code={c.code} />
+                  <FlexItem>
+                    <Flow gap={1.5} className="font-medium text-foreground">
+                      <span className="truncate">{c.name}</span>
+                      <span className="shrink-0 whitespace-nowrap rounded bg-card px-1 py-px text-[10px] text-muted-foreground">
+                        {c.region}
+                      </span>
+                    </Flow>
+                    <div className="tnum text-[10px] text-muted-foreground">
+                      在线 {c.online}/{c.nodes.length}
+                      {c.maint > 0 ? ` · ${c.maint} 维护` : ""}
                     </div>
-                    <IconChevronRight className="size-3.5 text-muted-foreground" />
-                  </Flow>
-                </Action>
-              ))}
-            </Stack>
-          </>
-        )}
-      </aside>
-    </Tracks>
+                  </FlexItem>
+                </Flow>
+
+                <Flow fixed gap={1.5}>
+                  <div className="tnum text-right text-[11px] font-medium">
+                    <Flow inline gap={0.5} className="text-online">
+                      <IconArrowDown className="size-2.5" />
+                      {compactRate(c.rx)}
+                    </Flow>
+                    <Flow inline gap={0.5} className="pl-1.5 text-brand">
+                      <IconArrowUp className="size-2.5" />
+                      {compactRate(c.tx)}
+                    </Flow>
+                  </div>
+                  <IconChevronRight className="size-3.5 text-muted-foreground" />
+                </Flow>
+              </Action>
+            ))}
+          </Stack>
+        </>
+      )}
+    </aside>,
   )
 }

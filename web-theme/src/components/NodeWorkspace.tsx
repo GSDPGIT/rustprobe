@@ -6,7 +6,7 @@ import { CountryFlag, EdgeTelemetryPills, IpNativeBadge, RemarkPills, StatusBadg
 import { IconActivity, IconArrowLeft, IconCpu, IconGpu, IconHardDrive, IconServer, IconShare, OsIcon } from "@/components/Glyphs"
 import { Meter } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, baseOf, bytes, cpuName, cycle, expiresIn, FOREVER, money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, useLiveRates } from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, cpuName, cycle, FOREVER, money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 import { NodeHistoryPane, type DetailTab } from "./detail/HistoryPane"
 import { DetailedUptimeStrip, hasHomelabTelemetry, hasNetSecurityTelemetry, HomelabAndSecurityGrid, RouteUnlockGrid, ServiceAndHardwarePanels } from "./detail/TelemetryPanels"
@@ -36,9 +36,7 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
   const m = liveMetrics(node)
   const base = baseOf(node)
   const used = monthUsage(node)
-  const leftDays = expiresIn(node)
-  const rem = remainingValue(node, targetCurrency)
-  const monthly = monthlyCost(node, targetCurrency)
+  const { days: leftDays, remaining: rem, monthly } = billingSnapshot(node, targetCurrency)
   const gpus = m?.gpus ?? []
   const nodePushes = useMemo(() => (publicPushChecks ?? []).filter((pm) => pm.node_id === node.id), [publicPushChecks, node.id])
   const billNote = rem !== null && rem > 0 ? `剩 ${shortMoney(rem, targetCurrency)} (${leftDays}天)` : monthly > 0 ? `月均 ${shortMoney(monthly, targetCurrency)}` : leftDays !== null ? `${leftDays}天后到期` : "长期有效"

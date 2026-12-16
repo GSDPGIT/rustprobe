@@ -5,7 +5,7 @@ import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, compactRate, cycleShort, deployed, expiresIn, FOREVER, isInMaintenance, money, monthlyCost, muteRemainingText, pair, remainingValue, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
+import { liveMetrics, compactRate, cycleShort, deployed, FOREVER, isInMaintenance, money, billingSnapshot, muteRemainingText, pair, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
 import { getLang, t as translate, useI18n, type LangCode } from "@/lib/i18n"
 
 const FLAG_PAT = /^[A-Z]{2}(?:-[A-Z]{2,3})?$/
@@ -256,9 +256,8 @@ export const linkRates = (metrics: Node["metrics"]) => <>
 
 export function BillingBadges({ node, targetCurrency, compact = false, showFreeBadge = false, fullRow = false }: { node: Node; targetCurrency: TargetCurrency; compact?: boolean; showFreeBadge?: boolean; fullRow?: boolean }) {
   useLiveRates()
-  const days = expiresIn(node)
-  const rem = remainingValue(node, targetCurrency)
-  const yearly = monthlyCost(node, targetCurrency) * 12
+  const { days, remaining: rem, monthly } = billingSnapshot(node, targetCurrency)
+  const yearly = monthly * 12
   const paid = node.price > 0
   const tip = [paid ? `原价: ${money(node.price, node.currency)}/${cycleShort(node.billing_cycle)}` : "免费 / 未定价", yearly > 0 ? `折算年费: ${shortMoney(yearly, targetCurrency)}/年` : "", rem !== null && rem > 0 ? `剩余价值: ${shortMoney(rem, targetCurrency)}` : ""].filter(Boolean).join(" · ")
 

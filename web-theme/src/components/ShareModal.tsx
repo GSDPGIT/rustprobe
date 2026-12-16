@@ -1,7 +1,6 @@
-import { useCurrent, useEscape } from "@/lib/lifetime"
+import { useCurrent, useEscape, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
 import { Action, Flow, Stack } from "@/components/Layout"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, type LatencyMatrixResponse, type Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { carrierName, ipNativeStatus, unlockShortLabel } from "@/components/NodeSignals"
@@ -9,7 +8,7 @@ import { IconCheck, IconCopy, IconDownload, IconShare, IconX } from "@/component
 import { cn } from "@/lib/classNames"
 import {
   liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, expiresIn, FOREVER, isInMaintenance,
-  money, monthlyCost, monthUsage, osName, pair, remainingValue, shortMoney, splitRemarks, useLiveRates,
+  money, billingSnapshot, monthUsage, osName, pair, remainingValue, shortMoney, splitRemarks, useLiveRates,
 } from "@/lib/readings"
 
 const CURRENCIES: TargetCurrency[] = ["CNY", "USD", "HKD", "EUR", "GBP", "JPY"]
@@ -93,7 +92,7 @@ function drawPoster(
   valGrad.addColorStop(0, "rgba(16, 185, 129, 0.11)"); valGrad.addColorStop(0.6, "rgba(59, 130, 246, 0.07)"); valGrad.addColorStop(1, "rgba(245, 158, 11, 0.09)")
   box(rightX, boxY, rightW, boxH, 12, valGrad, "rgba(16, 185, 129, 0.28)")
   txt(`ASSET VALUATION · 剩余价值 (${currency})`, rightX + 16, boxY + 25, "600 10.5px", "#6ee7b7")
-  const rem = remainingValue(node, currency), mCost = monthlyCost(node, currency), days = expiresIn(node)
+  const { days, monthly: mCost, remaining: rem } = billingSnapshot(node, currency)
   const bigVal = rem !== null ? shortMoney(rem, currency) : node.billing_cycle === "once" && node.price > 0 ? "买断传家宝" : node.price > 0 ? money(node.price, node.currency) : "免费 / 自持"
   txt(bigVal, rightX + 16, boxY + 66, "800 30px", "#ecfdf5", rightW - 32)
   const billRows: [string, string][] = [
@@ -213,7 +212,7 @@ export default function ShareModal({ node, siteName, defaultCurrency, onClose }:
   const copyNodeMarkdown = () => {
     if (!posterNode) return
     const m = liveMetrics(posterNode), safe = (v: string | number) => String(v).replace(/[\r\n]+/g, " ").trim()
-    const days = expiresIn(posterNode), rem = remainingValue(posterNode, currency)
+    const days = expiresIn(posterNode), rem = remainingValue(posterNode, currency, days)
     const unlocks = (m?.unlocks ?? []).map((u) => `- ${safe(unlockShortLabel(u))}: ${u.status === "ok" ? "解锁" : u.status === "org" ? "仅自制内容" : "未解锁"}`)
     const latency = probes.map((p) => p.ms !== null ? `- ${safe(p.name)}: ${p.ms} ms · 丢包 ${p.loss}%${p.jitter != null ? ` · 抖动 ${Math.round(p.jitter)} ms` : ""}` : `- ${safe(p.name)}: 超时 · 丢包 ${p.loss}%`)
     void copyText("node-markdown", [

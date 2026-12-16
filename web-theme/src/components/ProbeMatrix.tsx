@@ -1,17 +1,14 @@
 import { useTimeRange } from "@/components/TimeRange"
-import { cellStyle, CYAN_PILL, matrixCells, quality, Refresh } from "./MatrixCells"
-import { usePolling, observeSize } from "@/lib/lifetime"
-import { download, fitText, traceRounded } from "@/lib/canvasReport"
+import { cellStyle, CYAN_PILL, matrixRow, quality, Refresh } from "./MatrixCells"
+import { usePolling, observeSize, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { download, reportContext, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
 import { Surface, EmptyPanel, Skeleton, Action, Flow, MatrixTable, stack } from "@/components/Layout"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, bucketBy, matrixScope, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
 import { buildDemoLatencyMatrix, isDemoShowcaseHost } from "@/lib/demoPreviewNodes"
-import { CountryFlag } from "@/components/NodeSignals"
 import { IconDownload, IconLock } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { isInMaintenance } from "@/lib/readings"
 
 const WINDOWS = [{ hours: 1, label: "1 小时" }, { hours: 6, label: "6 小时" }, { hours: 24, label: "24 小时" }, { hours: 168, label: "7 天" }]
 export type MatrixCarrierCategory = "all" | "ct" | "cu" | "cm" | "ai" | "other"
@@ -84,11 +81,8 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
   const W = Math.max(760, nW + hW + aW + cols.length * tW + pad * 2)
   const H = pad * 2 + hdH + thH + opts.nodes.length * rH + ftH
   const dpr = Math.max(0.5, Math.min(2, 16000 / W, 16000 / H, Math.sqrt(16e6 / (W * H))))
-  const cvs = document.createElement("canvas")
-  cvs.width = Math.round(W * dpr); cvs.height = Math.round(H * dpr)
-  const ctx = cvs.getContext("2d")
+  const ctx = reportContext(W, H, dpr)
   if (!ctx) return
-  ctx.scale(dpr, dpr)
 
   const sans = 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
   const mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
@@ -157,10 +151,10 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
 
   const fname = `rustprobe-matrix-${opts.hoursLabel.replace(/\s+/g, "")}.png`
   const fallback = () => {
-    try { download(cvs.toDataURL("image/png"), fname) } catch {}
+    try { download(ctx.canvas.toDataURL("image/png"), fname) } catch {}
   }
-  if (typeof cvs.toBlob !== "function") return fallback()
-  cvs.toBlob(blob => blob ? download(URL.createObjectURL(blob), fname, 5000) : fallback(), "image/png")
+  if (typeof ctx.canvas.toBlob !== "function") return fallback()
+  ctx.canvas.toBlob(blob => blob ? download(URL.createObjectURL(blob), fname, 5000) : fallback(), "image/png")
 }
 
 export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; onOpen: (id: number) => void; onWarmDetail: () => void }) {
@@ -321,23 +315,15 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
             </>
           }>
             {sorted.map((node) => {
-              const cells = cellMap.get(node.id) ?? {}
-              const maint = isInMaintenance(node)
               const { health: rh, average: ra } = readings.get(node.id) ?? {}
               const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
-              return (
-                <tr key={node.id} className="transition-colors hover:bg-accent/40">
-                  <td onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand">
-                    <Flow><span className={cn("size-2 shrink-0 rounded-full", maint ? "bg-maint" : node.online ? "bg-online" : "bg-danger")} /><CountryFlag code={node.country} /><span className="max-w-32 truncate sm:max-w-44" title={node.name}>{node.name}</span></Flow>
-                  </td>
-                  <td className="bg-muted/15 p-1.5 text-center">
-                    {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
-                  </td>
-                  <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
-                    {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
-                  </td>
-                  {matrixCells(node, tasks, cells, onOpen)}
-                </tr>
+              return matrixRow(node, tasks, cellMap.get(node.id), { open: onOpen, warm: onWarmDetail },
+                <td className="bg-muted/15 p-1.5 text-center">
+                  {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
+                </td>,
+                <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
+                  {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
+                </td>,
               )
             })}
           </MatrixTable>

@@ -1,8 +1,7 @@
-import { observeSize } from "@/lib/lifetime"
+import { observeSize, useEffect, useId, useMemo, useState } from "@/lib/lifetime"
 import { cn } from "@/lib/classNames"
 import { Action, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
-import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const

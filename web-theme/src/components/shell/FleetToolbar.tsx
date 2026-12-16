@@ -1,4 +1,5 @@
 import { Action, Flow, flow } from "@/components/Layout"
+import type { Node } from "@/lib/fleetClient"
 import type { RefObject } from "preact"
 import type { ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
@@ -8,7 +9,12 @@ import { countryDisplayName } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 export type StatusFilter = "all" | "online" | "offline" | "expiring"
-export type SortOption = "default" | "speed" | "cpu" | "mem" | "traffic" | "expiry" | "value"
+const sortLabels = {
+  default: "sortDefault", speed: "sortSpeed", cpu: "sortCpu", mem: "sortMem",
+  traffic: "sortTraffic", expiry: "sortExpiry", value: "sortValue",
+} as const
+export type SortOption = keyof typeof sortLabels
+const sortKeys = Object.keys(sortLabels) as SortOption[]
 
 const FilterPill = ({ active, count, flagCode, label, onClick }: { active: boolean; count: number; flagCode?: string; label: string; onClick: () => void }) => (
   <Action aria-pressed={active} onClick={onClick}
@@ -19,23 +25,25 @@ const FilterPill = ({ active, count, flagCode, label, onClick }: { active: boole
 )
 
 export function FleetToolbar({
-  totalCount, groupMode, onGroupModeChange, groups, groupCounts, ungroupedCount, validGroup, onSelectGroup,
+  totalCount, groupMode, onGroupModeChange, groups, validGroup, onSelectGroup,
   regionEntries, validRegion, onSelectRegion, query, onQueryChange, searchInputRef, statusFilter, onStatusFilterChange,
   activeView, sortBy, onSortByChange, sortAsc, onToggleSortAsc, showBilling,
 }: {
   totalCount: number; groupMode: "group" | "region"; onGroupModeChange: (next: "group" | "region") => void
-  groups: string[]; groupCounts: Map<string, number>; ungroupedCount: number; validGroup: string | null; onSelectGroup: (g: string | null) => void
-  regionEntries: [string, number][]; validRegion: string | null; onSelectRegion: (r: string | null) => void
+  groups: Map<string, Node[]>; validGroup: string | null; onSelectGroup: (g: string | null) => void
+  regionEntries: [string, Node[]][]; validRegion: string | null; onSelectRegion: (r: string | null) => void
   query: string; onQueryChange: (q: string) => void; searchInputRef: RefObject<HTMLInputElement>
   statusFilter: StatusFilter; onStatusFilterChange: (s: StatusFilter) => void; activeView: ViewMode
   sortBy: SortOption; onSortByChange: (s: SortOption) => void; sortAsc: boolean; onToggleSortAsc: () => void; showBilling: boolean
 }) {
   const { lang, t } = useI18n()
   const statusTabs: readonly [StatusFilter, string][] = [["all", t("all")], ["online", t("online")], ["offline", t("offline")], ["expiring", t("expiring")]]
-  const groupChips: [string | null, string, number][] = [
-    [null, t("all"), totalCount], ...groups.map((g): [string, string, number] => [g, g, groupCounts.get(g) ?? 0]),
-    ...(ungroupedCount > 0 && groups.length > 0 ? [["", t("ungrouped"), ungroupedCount] as [string, string, number]] : []),
-  ]
+  const groupChips: [string | null, string, number][] = [[null, t("all"), totalCount]]
+  for (const [name, members] of groups) {
+    if (name) groupChips.push([name, name, members.length])
+  }
+  const ungrouped = groups.get("")
+  if (ungrouped && groups.size > 1) groupChips.push(["", t("ungrouped"), ungrouped.length])
 
   return flow({
     column: true,
@@ -55,7 +63,7 @@ export function FleetToolbar({
       {groupMode === "region" ? (
         <>
           <FilterPill active={validRegion === null} count={totalCount} label={t("all")} onClick={() => onSelectRegion(null)} />
-          {regionEntries.map(([code, count]) => <FilterPill key={`r=${code}`} active={validRegion === code} count={count} flagCode={code || undefined} label={code ? countryDisplayName(code, lang) : t("unknownRegion")} onClick={() => onSelectRegion(code)} />)}
+          {regionEntries.map(([code, { length: count }]) => <FilterPill key={`r=${code}`} active={validRegion === code} count={count} flagCode={code || undefined} label={code ? countryDisplayName(code, lang) : t("unknownRegion")} onClick={() => onSelectRegion(code)} />)}
         </>
       ) : groupChips.map(([val, label, count]) => <FilterPill key={val === null ? "*" : `=${val}`} active={validGroup === val} count={count} label={label} onClick={() => onSelectGroup(val)} />)}
     </Flow>,
@@ -76,20 +84,16 @@ export function FleetToolbar({
         ))}
       </Flow>
 
-      {activeView !== "matrix" && activeView !== "map" && (
-        <Flow inline gap={1}>
-          <select aria-label="Sort" value={sortBy} onChange={(e) => onSortByChange((e.target as HTMLSelectElement).value as SortOption)}
-            className="h-8 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground focus:border-brand focus:outline-none">
-            <option value="default">{t("sortDefault")}</option><option value="speed">{t("sortSpeed")}</option>
-            <option value="cpu">{t("sortCpu")}</option><option value="mem">{t("sortMem")}</option>
-            <option value="traffic">{t("sortTraffic")}</option><option value="expiry">{t("sortExpiry")}</option>
-            {showBilling && <option value="value">{t("sortValue")}</option>}
-          </select>
-          {sortBy !== "default" && (
-            <Action layout="icon" onClick={onToggleSortAsc} aria-label="Toggle Sort Direction" data-asc={sortAsc ? "1" : "0"}
-              className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconSort className="size-3.5 text-brand" /></Action>
-          )}
-        </Flow>
+      {activeView !== "matrix" && activeView !== "map" && flow({ inline: true, gap: 1 },
+        <select aria-label="Sort" value={sortBy} onChange={(e) => onSortByChange((e.target as HTMLSelectElement).value as SortOption)}
+          className="h-8 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground focus:border-brand focus:outline-none">
+          {sortKeys.map(key => (showBilling || key !== "value") &&
+            <option key={key} value={key}>{t(sortLabels[key])}</option>)}
+        </select>,
+        sortBy !== "default" && (
+          <Action layout="icon" onClick={onToggleSortAsc} aria-label="Toggle Sort Direction" data-asc={sortAsc ? "1" : "0"}
+            className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconSort className="size-3.5 text-brand" /></Action>
+        ),
       )}
     </Flow>,
   )

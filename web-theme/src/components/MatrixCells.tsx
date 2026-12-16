@@ -1,6 +1,8 @@
 import type { MatrixCell, MatrixTask, Node } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"
-import { Action, Flow, Inline } from "./Layout"
+import { type ComponentChildren, Action, Flow, Inline } from "./Layout"
+import { CountryFlag } from "./NodeSignals"
+import { isInMaintenance } from "@/lib/readings"
 import { IconRefresh } from "./Glyphs"
 
 export const CYAN_PILL = "bg-[oklch(0.68_0.14_205/0.14)] text-[oklch(0.46_0.13_210)] dark:text-[oklch(0.78_0.13_205)] ring-[oklch(0.68_0.14_205/0.28)]"
@@ -19,6 +21,29 @@ export function quality(cell?: MatrixCell) {
   return cell.latest >= 50 ? "fair" : "good"
 }
 export const cellStyle = (cell?: MatrixCell) => tones[quality(cell)]
+
+type InteractiveRow = { open: (id: number) => void; warm?: () => void }
+
+// The two modes share task order, row keys and the sticky identity column.
+// Only the full probe page exposes detail links and extra summary cells.
+export function matrixRow(node: Node, tasks: MatrixTask[], cells?: Record<string, MatrixCell>, detail?: InteractiveRow, ...summary: ComponentChildren[]) {
+  const open = detail?.open
+  const dot = detail && (isInMaintenance(node) ? "bg-maint" : node.online ? "bg-online" : "bg-danger")
+  const heading = detail
+    ? "sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand"
+    : "sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground"
+  return <tr key={node.id} className={detail ? "transition-colors hover:bg-accent/40" : "hover:bg-accent/30"}>
+    <td onPointerEnter={detail?.warm} onClick={open && (() => open(node.id))} className={heading}>
+      <Flow>
+        {dot && <span className={cn("size-2 shrink-0 rounded-full", dot)} />}
+        <CountryFlag code={node.country} />
+        <span className={detail ? "max-w-32 truncate sm:max-w-44" : "max-w-44 truncate"} title={detail && node.name}>{node.name}</span>
+      </Flow>
+    </td>
+    {summary}
+    {matrixCells(node, tasks, cells, open)}
+  </tr>
+}
 
 // Render directly in each row: large matrices need no component instance per measurement.
 export function matrixCells(node: Node, tasks: MatrixTask[], cells?: Record<string, MatrixCell>, open?: (id: number) => void) {

@@ -176,7 +176,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const tPct = node.traffic_limit > 0 ? percent(mUsed, node.traffic_limit) : null
   const remPct = node.traffic_limit > 0 && tPct !== null ? clampPct(100 - tPct) : cpu !== null ? clampPct(100 - cpu) : null
 
-  const dLeft = expiresIn(node), remVal = showBilling ? remainingValue(node, targetCurrency) : null
+  const dLeft = expiresIn(node), remVal = showBilling ? remainingValue(node, targetCurrency, dLeft) : null
   const priceTag = showBilling && node.price > 0 ? `${money(node.price, node.currency)}/${fmtCycle(node.billing_cycle)}` : null
   const remTag = remVal !== null && remVal > 0 ? `${en ? "Rem" : "剩"} ${shortMoney(remVal, targetCurrency)}` : null
   const expTag = dLeft === null ? "∞" : dLeft < 0 ? (en ? "Expired" : "已到期") : (en ? `${dLeft}d` : `${dLeft}天`)
@@ -363,8 +363,8 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
       <article {...cardEvents} className={cn("rp-edition group", "rp-" + design)}>
         <EditionPanel
           design={design} node={node} metrics={metrics} language={lang}
-          activity={upTxt} stateColor={stHex} dim={down} monthly={mUsed} base={base}
-          share={shareEl} routes={routesBlock} telemetry={telemetryBlock()}
+          activity={upTxt} stateColor={stHex} dim={down} usage={compactBytes(mUsed, base)}
+          share={shareEl} flag={flag} notes={notes} telemetry={telemetryBlock()}
           billing={footBilling} mask={downMask}
         />
       </article>

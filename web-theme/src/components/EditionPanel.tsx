@@ -1,8 +1,9 @@
+import { h } from "preact"
 import { drawing, type ComponentChildren } from "./Layout"
 import type { EditionStyle } from "@/lib/collection"
 import type { Node } from "@/lib/fleetClient"
-import { CountryFlag, EdgeTelemetryPills, RemarkPills, TempBadge, WorkloadBadges } from "./NodeSignals"
-import { compactBytes, distroShort, rate } from "@/lib/readings"
+import { EdgeTelemetryPills, TempBadge, WorkloadBadges } from "./NodeSignals"
+import { distroShort, rate } from "@/lib/readings"
 import "./edition.css"
 
 type Metric = { label: string; value: number | null }
@@ -13,11 +14,11 @@ type PanelProps = {
   language: string
   activity: string
   stateColor: string
-  monthly: number
-  base: Parameters<typeof compactBytes>[1]
+  usage: string
   dim: boolean
   share: ComponentChildren
-  routes: ComponentChildren
+  flag: ComponentChildren
+  notes: ComponentChildren
   telemetry: ComponentChildren
   billing: ComponentChildren
   mask: ComponentChildren
@@ -78,44 +79,46 @@ function Readouts({ design, metrics }: Pick<PanelProps, "design" | "metrics">) {
   </dl>
 }
 
+type Band = "identity-line" | "meta" | "signals" | "transfer"
+const band = (name: Band, ...items: ComponentChildren[]) => h("div", { className: "rp-" + name }, ...items)
+
 export function EditionPanel(props: PanelProps) {
   const { node, design, activity, language, stateColor, metrics } = props
   const live = node.metrics
   const ja = language.startsWith("ja")
   const en = language.startsWith("en")
   const system = node.os ? distroShort(node.os) : en ? "Pending" : ja ? "待機中" : "等待上报"
-  const usage = compactBytes(props.monthly, props.base)
+  const dim = props.dim ? " opacity-35 blur-[2px]" : ""
   return <>
     <header className="rp-identity">
       <Etching design={design} />
-      <div className="rp-identity-line">
-        <CountryFlag code={node.country} />
-        <h3 title={node.name}>{node.name}</h3>
-        {live?.temp && <TempBadge temp={live.temp} />}
-        {props.share}
-      </div>
-      <div className="rp-meta">
-        <span style={{ color: stateColor }} className="rp-activity">{activity}</span>
-        <span>{system}</span>
-        <span>{node.cpu_cores}C</span>
-        {node.virt && node.virt !== "none" && <span>{node.virt.toUpperCase()}</span>}
-      </div>
-      <div className="rp-signals">
-        <WorkloadBadges node={node} />
-        <EdgeTelemetryPills node={node} />
-        <RemarkPills node={node} />
-        {props.routes}
-      </div>
+      {band("identity-line",
+        props.flag,
+        <h3 title={node.name}>{node.name}</h3>,
+        live?.temp && <TempBadge temp={live.temp} />,
+        props.share,
+      )}
+      {band("meta",
+        <span style={{ color: stateColor }} className="rp-activity">{activity}</span>,
+        <span>{system}</span>,
+        <span>{node.cpu_cores}C</span>,
+        node.virt && node.virt !== "none" && <span>{node.virt.toUpperCase()}</span>,
+      )}
+      {band("signals",
+        <WorkloadBadges node={node} />,
+        <EdgeTelemetryPills node={node} />,
+        props.notes,
+      )}
     </header>
-    <section className={props.dim ? "rp-instruments opacity-35 blur-[2px]" : "rp-instruments"}>
+    <section className={"rp-instruments" + dim}>
       <Readouts design={design} metrics={metrics} />
-      <div className="rp-transfer">
-        <span><b>↓</b>{live ? rate(live.net_rx) : "—"}</span>
-        <span><b>↑</b>{live ? rate(live.net_tx) : "—"}</span>
-        <span>{en ? "Month" : ja ? "今月" : "本月"} {usage}</span>
-      </div>
+      {band("transfer",
+        <span><b>↓</b>{live ? rate(live.net_rx) : "—"}</span>,
+        <span><b>↑</b>{live ? rate(live.net_tx) : "—"}</span>,
+        <span>{en ? "Month" : ja ? "今月" : "本月"} {props.usage}</span>,
+      )}
     </section>
-    <section className={props.dim ? "rp-history opacity-35 blur-[2px]" : "rp-history"}>{props.telemetry}</section>
+    <section className={"rp-history" + dim}>{props.telemetry}</section>
     {props.billing && <footer className="rp-invoice">{props.billing}</footer>}
     {props.mask}
   </>

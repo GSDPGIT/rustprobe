@@ -86,6 +86,8 @@ export function matrixScope(nodes: readonly Node[], data?: LatencyMatrixResponse
 }
 
 /** Group a fresh result without repeatedly copying large buckets. Null keys opt out. */
+export const displayOrder = (a: Node, b: Node) => a.sort - b.sort || a.id - b.id
+
 export function bucketBy<T, K>(items: readonly T[], keyOf: (item: T) => K | null): Map<K, T[]> {
   const buckets = new Map<K, T[]>()
   for (const item of items) {

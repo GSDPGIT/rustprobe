@@ -1,13 +1,22 @@
 import { useTimeRange } from "@/components/TimeRange"
-import { useSeries } from "@/lib/lifetime"
-import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, stack } from "@/components/Layout"
+import { useSeries, useEffect, useMemo, useState } from "@/lib/lifetime"
+import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, flow, sectionStack, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useEffect, useMemo, useState } from "preact/hooks"
 import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
 import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconActivity, IconChevronDown, IconChevronRight, IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { percentile, windows } from "@/lib/plotScales"
+
+type TabChoice<K> = { key: K; label: string }
+function tabs<K extends number | string>(choices: TabChoice<K>[], active: K, pick: (next: K) => void, small = false) {
+  return flow({ inline: true, wrap: true, align: "stretch", gap: 0, className: "rounded-lg bg-muted p-0.5 text-xs" },
+    choices.map(({ key, label }) => (
+      <Action key={key} onClick={() => pick(key)} className={cn("rounded-md px-2.5 py-1 font-medium transition-colors",
+        small && "text-[11px]", active === key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</Action>
+    )),
+  )
+}
 
 export type DetailTab = "all" | "system" | "ping" | "e2e"
 const fmtMs = (v: number | null) => (v !== null && Number.isFinite(v) ? `${Math.round(v)} ms` : "—")
@@ -52,14 +61,7 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
         {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
       </Flow>
-      {checks.length > 1 && (
-        <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
-          {checks.map((pm) => (
-            <Action key={pm.id} onClick={() => setSelectedId(pm.id)}
-              className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</Action>
-          ))}
-        </Flow>
-      )}
+      {checks.length > 1 && tabs(checks.map(c => ({ key: c.id, label: c.name })), target.id, setSelectedId, true)}
     </Flow>,
     <Tiles gap={2.5} className="tnum sm:grid-cols-4">
       <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
@@ -97,55 +99,48 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
     const budget = Math.min(1440, Math.max(360, Math.round(globalThis.innerWidth * (globalThis.devicePixelRatio || 1))))
     return fetchNodeHistory(nodeId, hours, seriesKind, budget, reloadTick > 0)
   }, tab !== "e2e")
-  const tabItems: { key: DetailTab; label: string }[] = [
+  const tabItems: TabChoice<DetailTab>[] = [
     { key: "all", label: "全景视图" }, { key: "system", label: "系统遥测 (4图联动)" }, { key: "ping", label: "三网延迟与丢包" },
     ...(nodePushChecks.length ? [{ key: "e2e" as const, label: "端到端响应 (E2E)" }] : []),
   ]
   const refresh = () => setReloadTick((n) => n + 1)
 
-  return (
-    <section className="space-y-3.5 pt-1">
-      <Flow wrap split gap={2.5} className="surface px-4 py-2.5">
-        <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
-          {tabItems.map((item) => (
-            <Action key={item.key} onClick={() => setTab(item.key)}
-              className={cn("rounded-md px-2.5 py-1 font-medium transition-colors", tab === item.key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{item.label}</Action>
-          ))}
+  const e2e = nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
+  return sectionStack({ space: 3.5, className: "pt-1" },
+    <Flow wrap split gap={2.5} className="surface px-4 py-2.5">
+      {tabs(tabItems, tab, setTab)}
+      <Flow wrap gap={1.5}>
+        <Flow wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
+          {timeChoices("full")}
         </Flow>
-        <Flow wrap gap={1.5}>
-          <Flow wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
-            {timeChoices("full")}
-          </Flow>
-          <Action layout="iconSm" onClick={refresh} title="刷新历史图表" className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></Action>
-        </Flow>
+        <Action layout="iconSm" onClick={refresh} title="刷新历史图表" className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></Action>
       </Flow>
-
-      {tab === "e2e" ? <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
-        : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <Skeleton key={i} height="h-52" />)}</div>
-        : err ? <EmptyPanel size="small" error>读取历史监控数据失败：{err}<Action onClick={refresh} className="ml-2 underline">重试</Action></EmptyPanel>
-        : data ? (
-          <Stack>
-            {tab === "all" && nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />}
-            {tab !== "ping" && (data.metrics.length > 0 ? (
-              <Stack space={3.5}>
-                <ResourceCharts
-                  points={data.metrics} hours={hours} memTotal={memTotal} diskTotal={diskTotal}
-                  syncTs={syncTs} onSyncTsChange={setSyncTs} zoomRange={zoomRange} onZoomRangeChange={setZoomRange}
-                  connectGaps={connectGaps} onConnectGapsChange={setConnectGaps}
-                  renderExtended={(window) => (
-                    <Stack space={3}>
-                      <Action layout="label" onClick={() => setShowExtended((v) => !v)} className="border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
-                        {showExtended ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}<span>扩展遥测历史 (TCP/UDP 连接 · 进程数 · Swap / 温度)</span>
-                      </Action>
-                      {showExtended && <ExtendedResourceCharts window={window} swapTotal={swapTotal} />}
-                    </Stack>
-                  )}
-                />
-              </Stack>
-            ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
-            {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
-          </Stack>
-        ) : null}
-    </section>
+    </Flow>,
+    tab === "e2e" ? e2e
+      : loading ? <div className="grid gap-4 lg:grid-cols-2">{[0, 1, 2, 3].map((i) => <Skeleton key={i} height="h-52" />)}</div>
+      : err ? <EmptyPanel size="small" error>读取历史监控数据失败：{err}<Action onClick={refresh} className="ml-2 underline">重试</Action></EmptyPanel>
+      : data ? (
+        <Stack>
+          {tab === "all" && e2e}
+          {tab !== "ping" && (data.metrics.length > 0 ? (
+            <Stack space={3.5}>
+              <ResourceCharts
+                points={data.metrics} hours={hours} memTotal={memTotal} diskTotal={diskTotal}
+                syncTs={syncTs} onSyncTsChange={setSyncTs} zoomRange={zoomRange} onZoomRangeChange={setZoomRange}
+                connectGaps={connectGaps} onConnectGapsChange={setConnectGaps}
+                renderExtended={(window) => (
+                  <Stack space={3}>
+                    <Action layout="label" onClick={() => setShowExtended((v) => !v)} className="border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+                      {showExtended ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}<span>扩展遥测历史 (TCP/UDP 连接 · 进程数 · Swap / 温度)</span>
+                    </Action>
+                    {showExtended && <ExtendedResourceCharts window={window} swapTotal={swapTotal} />}
+                  </Stack>
+                )}
+              />
+            </Stack>
+          ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
+          {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
+        </Stack>
+      ) : null,
   )
 })

@@ -1,9 +1,8 @@
-import { lazyWidget, poll, useSearchText, useShortcut, useOnMount } from "@/lib/lifetime"
+import { lazyWidget, poll, useSearchText, useShortcut, useOnMount, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { onWindow, whileVisible } from "../../web-shared/viewport"
-import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack, stack } from "@/components/Layout"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack, sectionStack, stack } from "@/components/Layout"
 import type { CSSProperties } from "preact"
-import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
+import { api, bucketBy, displayOrder, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
 import { hoverHistory, resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
@@ -60,6 +59,10 @@ function gridSpec(layout: LayoutId) {
   const cols: Record<string, string> = { "grid-1": "grid-cols-1 gap-3", "grid-2": "grid-cols-1 gap-4 lg:grid-cols-2", "grid-4": "grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4", "grid-hairline": "grid-cols-1 gap-px overflow-hidden rounded-xl border sm:grid-cols-2 xl:grid-cols-3" }
   return { cls: cols[skin.gridMode] ?? "grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3", hairline: skin.gridMode === "grid-hairline", border: skin.border }
 }
+
+const regionIndex = (nodes: Node[]) => bucketBy(nodes, node => normalizeRegionCode(node.country))
+const rankRegions = (index: Map<string, Node[]>) => [...index].sort(([a, x], [b, y]) =>
+  Number(!a) - Number(!b) || y.length - x.length || a.localeCompare(b))
 
 const names = (items?: { name: string }[]) => items?.map(item => item.name).join(" ")
 
@@ -194,23 +197,20 @@ export const App = () => {
   useEffect(() => { if (!slug && closed) void fetchMe() }, [closed, fetchMe, slug])
   useEffect(() => { if (!slug && privatePage) location.href = "/admin/" }, [privatePage, slug])
 
-  const ordered = useMemo(() => [...(nodes ?? [])].sort((a, b) => a.sort - b.sort || a.id - b.id), [nodes])
+  const ordered = useMemo(() => [...(nodes ?? [])].sort(displayOrder), [nodes])
   const current = useMemo(() => ordered.find((n) => n.id === nodeId) ?? null, [ordered, nodeId])
   const siteBrand = !me?.site_name?.trim() || /^rustprobe$/i.test(me.site_name.trim()) ? "RustProbe" : me.site_name.trim()
   useEffect(() => { if (!slug) document.title = [current?.name, siteBrand].filter(Boolean).join(" · ") }, [current?.name, siteBrand, slug])
 
-  const { groups, groupCounts, ungroupedCount, regionEntries } = useMemo(() => {
-    const gm = new Map<string, number>(); const rm = new Map<string, number>(); let un = 0
-    for (const n of ordered) {
-      if (n.group) gm.set(n.group, (gm.get(n.group) ?? 0) + 1); else un++
-      const rc = normalizeRegionCode(n.country); rm.set(rc, (rm.get(rc) ?? 0) + 1)
-    }
-    return { groups: [...gm.keys()], groupCounts: gm, ungroupedCount: un, regionEntries: [...rm.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1] - a[1] || a[0].localeCompare(b[0]))) }
+  const { groups, regions, regionEntries } = useMemo(() => {
+    const regions = regionIndex(ordered)
+    const groups = bucketBy(ordered, node => node.group ?? "")
+    return { groups, regions, regionEntries: rankRegions(regions) }
   }, [ordered])
-
-  const okGrp = grp === null || (grp === "" ? ungroupedCount > 0 : groups.includes(grp)) ? grp : null
-  const okReg = reg === null || regionEntries.some(([c]) => c === reg) ? reg : null
-  const scopedNodes = useMemo(() => (grpMode === "region" ? (okReg === null ? ordered : ordered.filter((n) => normalizeRegionCode(n.country) === okReg)) : (okGrp === null ? ordered : ordered.filter((n) => (n.group ?? "") === okGrp))), [ordered, grpMode, okGrp, okReg])
+  const okGrp = grp !== null && groups.has(grp) ? grp : null
+  const okReg = reg !== null && regions.has(reg) ? reg : null
+  const selection = grpMode === "region" ? okReg : okGrp
+  const scopedNodes = selection === null ? ordered : (grpMode === "region" ? regions : groups).get(selection) ?? ordered
   const currency = cfg?.target_currency ?? "CNY"
 
   const visibleNodes = useMemo(() => {
@@ -272,20 +272,17 @@ export const App = () => {
 
   const gridBody = () => {
     if (grpMode === "region" && okReg === null) {
-      const byReg = bucketBy(visibleNodes, (n) => normalizeRegionCode(n.country))
-      const secs = [...byReg.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1].length - a[1].length || a[0].localeCompare(b[0])))
+      const secs = visibleNodes === ordered ? regionEntries : rankRegions(regionIndex(visibleNodes))
       if (secs.length >= 2) {
         return stack({ space: 5 },
-          secs.map(([cc, list]) => (
-            <section key={`sec=${cc}`} className="space-y-2.5">
-              <Flow split className="px-1">
-                <Flow className="text-xs font-semibold text-foreground">
-                  {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
-                  <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
-                </Flow>
+          secs.map(([cc, list]) => sectionStack({ key: `sec=${cc}`, space: 2.5 },
+            <Flow split className="px-1">
+              <Flow className="text-xs font-semibold text-foreground">
+                {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
+                <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
               </Flow>
-              {cardsOf(list)}
-            </section>
+            </Flow>,
+            cardsOf(list),
           )),
         )
       }
@@ -317,7 +314,7 @@ export const App = () => {
             <>
               <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
-              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} groupCounts={groupCounts} ungroupedCount={ungroupedCount} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
+              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()

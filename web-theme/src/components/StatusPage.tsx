@@ -1,10 +1,9 @@
-import { matrixCells, Refresh } from "./MatrixCells"
+import { matrixRow, Refresh } from "./MatrixCells"
 import { type ThemePref } from "./shell/appearance"
-import { lazyWidget, usePolling } from "@/lib/lifetime"
-import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, stack } from "@/components/Layout"
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks"
-import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
+import { lazyWidget, usePolling, useCallback, useEffect, useMemo, useState } from "@/lib/lifetime"
+import { download, reportContext, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
+import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
+import { api, bucketBy, displayOrder, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
 import {
   IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
@@ -15,14 +14,27 @@ import { cn } from "@/lib/classNames"
 import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
+const summaryText = (content: string) => <p className="tnum text-xs text-muted-foreground">{content}</p>
+
+function fleetAvailability(sla: number | null) {
+  const score = sla ?? 100
+  const tone = score >= 99.5 ? "text-online" : score >= 98 ? "text-warn" : "text-danger"
+  const value = sla == null ? "—" : `${sla.toFixed(2)}%`
+  return <div>
+    <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">30d Fleet SLA</div>
+    <div className={cn("tnum mt-0.5 text-2xl font-extrabold tracking-tight sm:text-3xl", tone)}>{value}</div>
+  </div>
+}
+
 const useSubscription = lazyWidget(() => import("@/components/StatusSubscribeModal"))
 
+const maintenanceStatus = { label: "计划维护", cls: "bg-maint/15 text-maint ring-maint/32", dot: "bg-maint" }
 const STATUS_MAP: Record<string, { label: string; cls: string; dot: string }> = {
   investigating: { label: "正在排查", cls: "bg-danger/14 text-danger ring-danger/30", dot: "bg-danger" },
   identified: { label: "根因已定位", cls: "bg-warn/16 text-warn ring-warn/32", dot: "bg-warn" },
   watching: { label: "恢复观察中", cls: "bg-brand/14 text-brand ring-brand/30", dot: "bg-brand" },
-  scheduled: { label: "计划维护", cls: "bg-maint/15 text-maint ring-maint/32", dot: "bg-maint" },
-  maintenance: { label: "计划维护", cls: "bg-maint/15 text-maint ring-maint/32", dot: "bg-maint" },
+  scheduled: maintenanceStatus,
+  maintenance: maintenanceStatus,
   resolved: { label: "已恢复", cls: "bg-online/12 text-online ring-online/25", dot: "bg-online" },
 }
 const SEVERITY_MAP: Record<string, { label: string; cls: string }> = {
@@ -65,11 +77,8 @@ function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | nu
 function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | null, heroTitle: string, heroColor: string) {
   const shown = nodes.slice(0, 18), scale = 2, W = 760, rowH = 34, padX = 28
   const H = 228 + shown.length * rowH + (nodes.length > shown.length ? 28 : 0)
-  const canvas = document.createElement("canvas")
-  canvas.width = W * scale; canvas.height = H * scale
-  const ctx = canvas.getContext("2d")
+  const ctx = reportContext(W, H, scale)
   if (!ctx) return
-  ctx.scale(scale, scale)
   const put = posterText(ctx)
 
   const bg = ctx.createLinearGradient(0, 0, W, H)
@@ -125,7 +134,7 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   put(`${location.origin}/s/${data.page.slug}`, padX, H - 16, "500 10.5px", "#64748b")
   const foot = `Powered by RustProbe · ${new Date().toLocaleString("zh-CN", { hour12: false })}`
   ctx.font = `500 10.5px ${sans}`; ctx.fillStyle = "#64748b"; ctx.fillText(foot, W - padX - ctx.measureText(foot).width, H - 16)
-  download(canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
+  download(ctx.canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
 }
 
 export default function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
@@ -141,7 +150,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   }, [warmSubscription])
   const [{ data, err, loading, lastSuccess }, fetchStatus] = usePolling(15_000, async () => {
     const response = await api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
-    const nodes = safeNodes(response.nodes ?? []).sort((a, b) => a.sort - b.sort || a.id - b.id)
+    const nodes = safeNodes(response.nodes ?? []).sort(displayOrder)
     return { ...response, nodes }
   }, [slug], { singleFlight: true, reset: () => setLogoFailed(false) })
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
@@ -264,9 +273,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             {err ? (
               <Surface section role="alert" className="space-y-2 border-warn/35 p-5 sm:p-6">
                 <h2 className="font-semibold text-warn">{t("spStale")}</h2>
-                <p className="tnum text-xs text-muted-foreground">
-                  {t("spLastSuccess")} {lastSuccess?.toLocaleString()} · {err}
-                </p>
+                {summaryText(`${t("spLastSuccess")} ${lastSuccess?.toLocaleString() ?? ""} · ${err}`)}
               </Surface>
             ) : (
             <Surface section className={cn("relative overflow-hidden p-5 sm:p-6", hero.border)}>
@@ -277,18 +284,11 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                     <span className="text-lg font-bold tracking-tight text-foreground sm:text-xl">{hero.en}</span>
                     <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset", hero.badge)}>{hero.zh}</span>
                   </Flow>
-                  <p className="tnum text-xs text-muted-foreground">
-                    当前监控 {nodes.length} 个服务节点 · 在线 {online}/{nodes.length}
-                    {activeIncidents.length > 0 && ` · ${activeIncidents.length} 项进行中事件`}
-                  </p>
+                  {summaryText(`当前监控 ${nodes.length} 个服务节点 · 在线 ${online}/${nodes.length}` +
+                    (activeIncidents.length ? ` · ${activeIncidents.length} 项进行中事件` : ""))}
                 </Stack>
                 <Flow gap={5} className="border-t border-border/60 pt-3 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-6">
-                  <div>
-                    <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">30d Fleet SLA</div>
-                    <div className={cn("tnum mt-0.5 text-2xl font-extrabold tracking-tight sm:text-3xl", (fleetSla ?? 100) >= 99.5 ? "text-online" : (fleetSla ?? 100) >= 98 ? "text-warn" : "text-danger")}>
-                      {fleetSla != null ? `${fleetSla.toFixed(2)}%` : "—"}
-                    </div>
-                  </div>
+                  {fleetAvailability(fleetSla)}
                 </Flow>
               </Flow>
             </Surface>
@@ -406,37 +406,28 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
               </Surface>
             ))}
 
-            {data.page.show_matrix && matrixNodes.length > 0 && matrixTasks.length > 0 && (
-              <section className="space-y-2.5">
-                <Flow split gap={0} className="px-1 text-xs">
-                  <span className="font-semibold text-foreground">{t("spMatrixTitle")}</span>
-                  <span className="text-[11px] text-muted-foreground">24h RTT / Jitter</span>
-                </Flow>
-                <Surface className="overflow-x-auto">
-                  <MatrixTable columns={
-                    <>
-                      <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
-                      {matrixTasks.map((task) => (
-                        <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
-                          <Flow column gap={0.5}>
-                            <span>{task.name}</span>
-                            {task.cert_days !== null && <span className="tnum inline-flex items-center gap-0.5 text-[10px] font-normal text-muted-foreground"><IconLock className="size-2.5" />SSL {task.cert_days}天</span>}
-                          </Flow>
-                        </th>
-                      ))}
-                    </>
-                  }>
-                    {matrixNodes.map(node => (
-                      <tr key={node.id} className="hover:bg-accent/30">
-                        <td className="sticky left-0 z-1 bg-card/95 px-3.5 py-2 font-medium text-foreground">
-                          <Flow><CountryFlag code={node.country} /><span className="max-w-44 truncate">{node.name}</span></Flow>
-                        </td>
-                        {matrixCells(node, matrixTasks, matrixCellMap.get(node.id))}
-                      </tr>
+            {data.page.show_matrix && matrixNodes.length > 0 && matrixTasks.length > 0 && sectionStack({ space: 2.5 },
+              <Flow split gap={0} className="px-1 text-xs">
+                <span className="font-semibold text-foreground">{t("spMatrixTitle")}</span>
+                <span className="text-[11px] text-muted-foreground">24h RTT / Jitter</span>
+              </Flow>,
+              <Surface className="overflow-x-auto">
+                <MatrixTable columns={
+                  <>
+                    <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
+                    {matrixTasks.map((task) => (
+                      <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
+                        <Flow column gap={0.5}>
+                          <span>{task.name}</span>
+                          {task.cert_days !== null && <span className="tnum inline-flex items-center gap-0.5 text-[10px] font-normal text-muted-foreground"><IconLock className="size-2.5" />SSL {task.cert_days}天</span>}
+                        </Flow>
+                      </th>
                     ))}
-                  </MatrixTable>
-                </Surface>
-              </section>
+                  </>
+                }>
+                  {matrixNodes.map(node => matrixRow(node, matrixTasks, matrixCellMap.get(node.id)))}
+                </MatrixTable>
+              </Surface>,
             )}
 
             <footer className="pt-2 text-center text-[11px] text-muted-foreground">Powered by RustProbe · © 2026 GSDP</footer>

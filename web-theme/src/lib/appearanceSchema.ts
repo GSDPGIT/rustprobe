@@ -7,7 +7,9 @@ const viewModes = ["grid", "compact", "table", "matrix", "map"] as const
 export type ViewMode = typeof viewModes[number]
 const currencies = ["CNY", "USD", "EUR", "HKD", "JPY", "GBP"] as const
 export type TargetCurrency = typeof currencies[number]
-export type LegacyLayoutId = "bento" | "nezha" | "komari" | "terminal" | "glass" | "editorial" | "quitaview"
+// Runtime validation needs only the identifiers, not the localized skin catalog.
+const legacyLayouts = ["bento", "nezha", "komari", "terminal", "glass", "editorial", "quitaview"] as const
+export type LegacyLayoutId = typeof legacyLayouts[number]
 export type LayoutId = LegacyLayoutId | StudioSkinId
 const paletteIds = ["p1", "p2", "p3", "p4", "p5", "p6"] as const
 export type PaletteId = typeof paletteIds[number]
@@ -33,7 +35,7 @@ export const LAYOUTS: readonly LayoutMeta[] = [
   { id: "quitaview", name: "QUITAVIEW", enName: "QuitaView", desc: "原生黑曜石面板 · 双栏额度卡 + 荧光进度条" },
 ] as const
 
-export const LAYOUT_IDS = new Set<string>([...LAYOUTS.map((l) => l.id), ...STUDIO_SKIN_IDS])
+export const LAYOUT_IDS = new Set<string>([...legacyLayouts, ...STUDIO_SKIN_IDS])
 export const PALETTE_IDS = new Set<string>(paletteIds)
 export const PLACEHOLDER_COLORS = new Set<string>(placeholderColors)
 export const SLA_STYLES = new Set<string>(slaStyles)
@@ -107,7 +109,6 @@ export const SKINS: readonly SkinMeta[] = [
   { id: "lumina", swatch: ["#f5f7fb", "#3b82f6", "#a855f7"] },
 ] as const
 
-export const SKIN_IDS = new Set<string>(SKINS.map((s) => s.id))
 
 export const LEGACY_SKIN_MAP: Record<SkinId, { layout: LayoutId; palette: PaletteId }> = {
   rustprobe: { layout: "bento", palette: "p1" },
@@ -118,6 +119,8 @@ export const LEGACY_SKIN_MAP: Record<SkinId, { layout: LayoutId; palette: Palett
   obsidian: { layout: "bento", palette: "p4" },
   lumina: { layout: "komari", palette: "p1" },
 }
+
+export const SKIN_IDS = new Set(Object.keys(LEGACY_SKIN_MAP))
 
 export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId): SkinId {
   if (layout === "glass") return "crystal"
@@ -338,8 +341,11 @@ function clampNum(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, n))
 }
 
-const choice = <T extends string>(value: unknown, valid: ReadonlySet<string>, fallback: T): T =>
-  typeof value === "string" && valid.has(value) ? value as T : fallback
+const selected = <T extends string>(value: unknown, valid: ReadonlySet<string>) =>
+  typeof value === "string" && valid.has(value) ? value as T : undefined
+
+const choice = <T extends string>(value: unknown, valid: ReadonlySet<string>, fallback: T) =>
+  selected<T>(value, valid) ?? fallback
 
 function pickNonEmptyString(val: unknown, fallback: string): string {
   if (typeof val !== "string") return fallback
@@ -349,23 +355,16 @@ function pickNonEmptyString(val: unknown, fallback: string): string {
 
 export function normalizeConfig(saved: Record<string, unknown>): ThemeConfig {
   const rawWp = typeof saved.wallpaper_url === "string" ? saved.wallpaper_url.trim() : ""
-  const hasExplicitLayout = typeof saved.layout === "string" && LAYOUT_IDS.has(saved.layout)
-  const hasExplicitPalette = typeof saved.palette === "string" && PALETTE_IDS.has(saved.palette)
-  const hasValidLegacySkin = typeof saved.skin === "string" && SKIN_IDS.has(saved.skin)
+  const explicitLayout = selected<LayoutId>(saved.layout, LAYOUT_IDS)
+  const legacy = selected<SkinId>(saved.skin, SKIN_IDS)
 
-  // Skin-only preferences predate layouts. Their original default was Bento, not Studio.
-  const legacyMapped = typeof saved.skin === "string" && saved.skin
-    ? LEGACY_SKIN_MAP[hasValidLegacySkin ? saved.skin as SkinId : "rustprobe"]
-    : null
-  const layout: LayoutId = hasExplicitLayout
-    ? (saved.layout as LayoutId)
-    : (legacyMapped?.layout ?? DEFAULT_CONFIG.layout)
-  const palette: PaletteId = hasExplicitPalette
-    ? (saved.palette as PaletteId)
-    : !hasExplicitLayout && legacyMapped
-      ? legacyMapped.palette
-      : DEFAULT_CONFIG.palette
-  const skin: SkinId = hasValidLegacySkin ? (saved.skin as SkinId) : layoutPaletteToLegacySkin(layout, palette)
+  // Invalid, non-empty legacy IDs used Bento. A specified layout resets the palette.
+  const preset = typeof saved.skin === "string" && saved.skin
+    ? LEGACY_SKIN_MAP[legacy ?? "rustprobe"]
+    : DEFAULT_CONFIG
+  const layout = explicitLayout ?? preset.layout
+  const palette = choice(saved.palette, PALETTE_IDS, explicitLayout ? DEFAULT_CONFIG.palette : preset.palette)
+  const skin = legacy ?? layoutPaletteToLegacySkin(layout, palette)
 
   const cfg = { ...DEFAULT_CONFIG, layout, palette, skin }
   for (const key of flags) {

@@ -1,6 +1,5 @@
-import { useSearchText } from "@/lib/lifetime"
+import { useSearchText, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { Action } from "@/components/Layout"
-import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
 import { EDITIONS } from "@/lib/collection"
 import { IconPalette, IconX } from "@/components/Glyphs"

@@ -1,5 +1,5 @@
-import { Surface, Action, Flow, Stack } from "@/components/Layout"
-import { useEffect, useRef, useState } from "preact/hooks"
+import { drawing, Surface, Action, Flow, Stack } from "@/components/Layout"
+import { useEffect, useRef, useState } from "@/lib/lifetime"
 import { incidentBody, type Incident, type MeResponse } from "@/lib/fleetClient"
 import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/appearanceSchema"
 import { ThemeSwitch, LangSwitcher } from "@/components/NodeSignals"
@@ -19,23 +19,22 @@ function BrandMarkTile({ layout, isDark }: { layout: LayoutId; isDark: boolean }
   const fg = skin?.fg ?? "currentColor", accent = skin?.accent ?? "var(--brand)", border = skin?.border ?? "var(--border)"
   const bg = skin ? (isDark ? "rgba(255,255,255,0.05)" : skin.cardSolid) : "var(--card)"
   const glyph = arch === "terminal-hud" ? (
-    <svg viewBox="0 0 16 16" fill="none" className="size-3.5"><path d="M3.5 5L7 8l-3.5 3M8.5 11H12.5" stroke={fg} stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+    <path d="M3.5 5L7 8l-3.5 3M8.5 11H12.5" stroke={fg} stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
   ) : arch === "flighty-pass" ? (
-    <svg viewBox="0 0 16 16" fill="none" className="size-3.5"><circle cx="8" cy="8" r="5.6" stroke={accent} stroke-width="1.2" opacity="0.45" /><path d="M8 8L11.8 4.2" stroke={accent} stroke-width="1.4" stroke-linecap="round" /><circle cx="8" cy="8" r="1.4" fill={fg} /></svg>
+    <><circle cx="8" cy="8" r="5.6" stroke={accent} stroke-width="1.2" opacity="0.45" /><path d="M8 8L11.8 4.2" stroke={accent} stroke-width="1.4" stroke-linecap="round" /><circle cx="8" cy="8" r="1.4" fill={fg} /></>
   ) : arch === "border-beam-2col" || arch === "linear-cycle-2col" ? (
-    <svg viewBox="0 0 16 16" fill="none" className="size-3.5"><path d="M3 11.2L11.2 3M3 7L7 3M7.5 13L13 7.5" stroke={isDark ? fg : accent} stroke-width="1.45" stroke-linecap="round" /></svg>
+    <path d="M3 11.2L11.2 3M3 7L7 3M7.5 13L13 7.5" stroke={isDark ? fg : accent} stroke-width="1.45" stroke-linecap="round" />
   ) : arch === "mclaren-mono-2col" || arch === "segmented-16" ? (
-    <svg viewBox="0 0 16 16" fill="none" className="size-3.5"><rect x="2.5" y="3" width="2.4" height="10" rx="0.8" fill={accent} /><path d="M7 5.2h6.5M7 8h4.5M7 10.8h6.5" stroke={fg} stroke-width="1.35" stroke-linecap="round" opacity="0.8" /></svg>
+    <><rect x="2.5" y="3" width="2.4" height="10" rx="0.8" fill={accent} /><path d="M7 5.2h6.5M7 8h4.5M7 10.8h6.5" stroke={fg} stroke-width="1.35" stroke-linecap="round" opacity="0.8" /></>
   ) : (
-    <svg viewBox="0 0 16 16" fill="none" className="size-3.5"><path d="M1.8 8.8h2.5l1.7-5 2.4 8.2 1.8-3.2h4" stroke={accent} stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" /></svg>
+    <path d="M1.8 8.8h2.5l1.7-5 2.4 8.2 1.8-3.2h4" stroke={accent} stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" />
   )
 
-  return (
-    <span className="grid size-7 shrink-0 place-items-center transition-colors" style={{
-      borderRadius: skin?.sharp ? "6px" : "9px", backgroundColor: bg, border: `1px solid ${border}`,
-      boxShadow: isDark ? "inset 0 1px 0 rgba(255,255,255,0.12)" : "0 1px 3px rgba(15,23,42,0.06), inset 0 1px 0 rgba(255,255,255,0.95)",
-    }}>{glyph}</span>
-  )
+  const mark = drawing(16, 16, { fill: "none", className: "size-3.5" }, glyph)
+  return <span className="grid size-7 shrink-0 place-items-center transition-colors" style={{
+    borderRadius: skin?.sharp ? "6px" : "9px", backgroundColor: bg, border: `1px solid ${border}`,
+    boxShadow: isDark ? "inset 0 1px 0 rgba(255,255,255,0.12)" : "0 1px 3px rgba(15,23,42,0.06), inset 0 1px 0 rgba(255,255,255,0.95)",
+  }}>{mark}</span>
 }
 
 export function AppHeader({
@@ -54,11 +53,13 @@ export function AppHeader({
 
   useEffect(() => {
     if (!menuOpen) return
-    const onOutside = (e: PointerEvent) => { if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) closeMenu() }
-    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") closeMenu() }
-    document.addEventListener("pointerdown", onOutside)
-    document.addEventListener("keydown", onEsc)
-    return () => { document.removeEventListener("pointerdown", onOutside); document.removeEventListener("keydown", onEsc) }
+    const events = new AbortController()
+    const { signal } = events
+    document.addEventListener("pointerdown", e => {
+      if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) closeMenu()
+    }, { signal })
+    document.addEventListener("keydown", e => { if (e.key === "Escape") closeMenu() }, { signal })
+    return () => events.abort()
   }, [menuOpen])
 
   const themeLabel = t(isDarkTheme ? "themeLight" : "themeDark")
@@ -224,9 +225,9 @@ export const SiteFooter = () => (
       </Flow>
       <a href="https://github.com/GSDPGIT/rustprobe" target="_blank" rel="noopener noreferrer" title="GitHub Repository · GSDPGIT/rustprobe"
         className="group inline-flex items-center gap-2 rounded-full border border-border/80 bg-card/75 px-3.5 py-1.5 text-[11.5px] font-medium text-foreground/90 shadow-2xs backdrop-blur-xs transition-all duration-200 hover:border-brand/50 hover:bg-card hover:text-foreground hover:shadow-sm">
-        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-brand">
-          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-        </svg>
+        {drawing(16, 16, { fill: "currentColor", "aria-hidden": true,
+          className: "size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-brand",
+        }, <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />)}
         <span className="font-mono text-[11px] tracking-tight">GSDPGIT/rustprobe</span>
         <span aria-hidden="true" className="text-[11px] leading-none text-muted-foreground transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-brand">↗</span>
       </a>
