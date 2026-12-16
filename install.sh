@@ -6,6 +6,19 @@ export PATH
 
 available() { command -v "$1" >/dev/null 2>&1; }
 
+# Both installers also run from stdin. Keep this renderer embedded; the
+# installer smoke test compares the copies so their policies cannot drift.
+emit_unit() {
+	printf '[Unit]\nDescription=RustProbe %s\n' "$1"
+	shift
+	printf '%s=network-online.target\n' After Wants
+	printf '\n[Service]\nType=simple\nRestartSec=5\nProtectSystem=strict\n'
+	printf '%s=yes\n' NoNewPrivileges RestrictSUIDSGID PrivateTmp PrivateDevices \
+		ProtectKernelTunables ProtectKernelModules ProtectControlGroups LockPersonality
+	printf '%s\n' "$@"
+	printf '\n[Install]\nWantedBy=multi-user.target\n'
+}
+
 REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
 INSTALL_ROOT="/opt/rustprobe"
@@ -37,10 +50,13 @@ fail() {
 	exit "${2:-1}"
 }
 
-validate_token() {
-	case "$1" in
-	"" | *"$CH_NL"* | *"$CH_CR"* | *[!A-Za-z0-9._~+/=-]*)
+# Keep the two wire alphabets separate. Only the optional admin key may be empty.
+validate_key() {
+	case "$1:$2" in
+	token: | token:*"$CH_NL"* | token:*"$CH_CR"* | token:*[!A-Za-z0-9._~+/=-]*)
 		fail "invalid token: must be non-empty and use only [A-Za-z0-9._~+/-=]" 2 ;;
+	pubkey:*"$CH_NL"* | pubkey:*"$CH_CR"* | pubkey:*[!A-Za-z0-9+/=_-]*)
+		fail "--admin-pubkey must be 64-char hex or Base64URL Ed25519 public key" 2 ;;
 	esac
 }
 
@@ -56,13 +72,6 @@ validate_iface() {
 	case ",$1," in
 	*[!A-Za-z0-9._,-]* | *,-,* | *,--*)
 		fail "--iface expects comma-separated full interface names (optional leading -): $1" 2 ;;
-	esac
-}
-
-validate_pubkey() {
-	case "$1" in
-	*"$CH_NL"* | *"$CH_CR"* | *[!A-Za-z0-9+/=_-]*)
-		fail "--admin-pubkey must be 64-char hex or Base64URL Ed25519 public key" 2 ;;
 	esac
 }
 
@@ -166,7 +175,7 @@ while [ "$#" -ne 0 ]; do
 	*) fail "unknown option: $option" 2 ;;
 	esac
 	[ "$#" -ne 0 ] || fail "$option requires a value" 2
-	if [ "$option" = --token ]; then validate_token "$OPT_TOKEN"; fi
+	if [ "$option" = --token ]; then validate_key token "$OPT_TOKEN"; fi
 	shift
 done
 
@@ -233,7 +242,7 @@ if [ -n "$OPT_UPGRADE" ]; then
 	if [ -z "$OPT_TOKEN" ] || [ -z "$OPT_SERVER" ]; then
 		fail "no existing agent configuration in $ENV_PATH; run a fresh install instead" 2
 	fi
-	validate_token "$OPT_TOKEN"
+	validate_key token "$OPT_TOKEN"
 fi
 
 if [ -z "$OPT_SERVER" ] || { [ -z "$OPT_TOKEN" ] && [ -z "$OPT_REGISTER" ]; }; then
@@ -242,7 +251,7 @@ if [ -z "$OPT_SERVER" ] || { [ -z "$OPT_TOKEN" ] && [ -z "$OPT_REGISTER" ]; }; t
 fi
 
 validate_server "$OPT_SERVER"
-[ -z "$OPT_TOKEN" ] || validate_token "$OPT_TOKEN"
+[ -z "$OPT_TOKEN" ] || validate_key token "$OPT_TOKEN"
 if [ -n "$OPT_REGISTER" ]; then
 	case "$OPT_REGISTER" in
 	*[[:space:][:cntrl:]]* | *" "* | *"$CH_TAB"* | *"$CH_NL"* | *"$CH_CR"* | *\'* | *\"*)
@@ -291,7 +300,7 @@ if [ -z "$OPT_NO_CBOR" ]; then
 fi
 
 [ -n "$OPT_PUBKEY_SET" ] || OPT_PUBKEY=$(read_env_key RUSTPROBE_ADMIN_PUBKEY)
-validate_pubkey "$OPT_PUBKEY"
+validate_key pubkey "$OPT_PUBKEY"
 if [ -z "$OPT_PUBKEY_SET" ] && [ -n "$OPT_PUBKEY" ]; then
 	echo "keeping --admin-pubkey from previous install"
 fi
@@ -399,6 +408,17 @@ RELEASE_FALLBACK="https://github.com/$REPO/releases/latest/download/${ASSET_NAME
 STAGE_DIR=$(mktemp -d "$INSTALL_ROOT/.install-XXXXXX")
 STAGED_BIN="$STAGE_DIR/rustprobe-agent"
 
+# Record HTTP and transport outcomes independently: a non-empty partial
+# transfer must never be retried as an empty connection interruption.
+fetch_agent() {
+	dl_rc=0 request_proto=$1 request_url=$2
+	shift 2
+	dl_meta=$("$BIN_CURL" -sSL --proto "$request_proto" --proto-redir '=https' --max-time 300 \
+		-w '%{http_code} %{size_download}' "$request_url" -o "$STAGED_BIN" "$@") || dl_rc=$?
+	dl_code=${dl_meta% *}
+	dl_bytes=${dl_meta#* }
+}
+
 decode_sig_header() {
 	raw_val=$(awk -v k="$1:" 'tolower($1) == k { print $2 }' "$STAGE_DIR/download.headers" | tail -n 1 | tr -d '\r')
 	[ -n "$raw_val" ] || fail "hub response missing $1 header; upgrade hub first"
@@ -447,28 +467,20 @@ else
 		done
 	else
 		echo "downloading rustprobe-agent ($KERNEL_OS/$CPU_ARCH)"
-		retry_idx=0
-		while :; do
-			dl_rc=0 dl_note=""
-			dl_meta=$("$BIN_CURL" -sSL --proto "$PROTO_SPEC" --proto-redir '=https' --max-time 300 \
-				-D "$STAGE_DIR/download.headers" -w '%{http_code} %{size_download}' "$RELAY_URL" -o "$STAGED_BIN") || dl_rc=$?
-			dl_code=${dl_meta% *} dl_bytes=${dl_meta#* }
+		for attempt in 1 2 3 4 5 6; do
+			fetch_agent "$PROTO_SPEC" "$RELAY_URL" -D "$STAGE_DIR/download.headers"
+			[ "$attempt" -lt 6 ] || break
 			case "$dl_rc:$dl_code:$dl_bytes" in
 			0:503:*) dl_note="hub relay busy" ;;
 			16:*:0 | 18:*:0 | 35:*:0 | 52:*:0 | 55:*:0 | 56:*:0 | 92:*:0) dl_note="connection interrupted" ;;
 			*) break ;;
 			esac
-			[ "$retry_idx" -lt 5 ] || break
-			retry_idx=$((retry_idx + 1))
 			echo "$dl_note; retrying in 5s"
 			sleep 5
 		done
 		if [ "$dl_code" = "404" ]; then
 			echo "hub lacks $KERNEL_OS binary; fetching $ASSET_NAME from GitHub releases"
-			dl_rc=0
-			dl_meta=$("$BIN_CURL" -sSL --proto '=https' --proto-redir '=https' --max-time 300 \
-				-w '%{http_code} %{size_download}' "$RELEASE_FALLBACK" -o "$STAGED_BIN") || dl_rc=$?
-			dl_code=${dl_meta% *}
+			fetch_agent '=https' "$RELEASE_FALLBACK"
 			if [ "$dl_rc" = 0 ] && [ "$dl_code" = 200 ]; then
 				for pair in "sig binary.sig" "release agent.release" "release.sig agent.release.sig"; do
 					"$BIN_CURL" -fsSL --proto '=https' --proto-redir '=https' --max-time 30 \
@@ -528,7 +540,7 @@ if [ -z "$OPT_TOKEN" ]; then
 	REG_CODE=$(printf '%s\n' "$REG_RESP" | tail -n 1)
 	OPT_TOKEN=$(printf '%s\n' "$REG_RESP" | sed '$d')
 	[ "$REG_CODE" = 200 ] || fail "registration failed (HTTP $REG_CODE): $(printf '%s\n' "$OPT_TOKEN" | head -n 1 | cut -c1-200)"
-	validate_token "$OPT_TOKEN"
+	validate_key token "$OPT_TOKEN"
 	if [ "$OPT_TOKEN" = "$PREV_TOKEN" ]; then
 		echo "host already registered; preserving existing token"
 	elif [ -n "$PREV_TOKEN" ]; then
@@ -675,36 +687,15 @@ PROCD_TAIL
 *)
 	SVC_TARGET="$SYSTEMD_UNIT"
 	NEW_SVC_FILE=$(mktemp "$SYSTEMD_UNIT.install-XXXXXX")
-	cat >"$NEW_SVC_FILE" <<UNIT
-[Unit]
-Description=RustProbe Agent
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-EnvironmentFile=$ENV_PATH
-ExecStart=$AGENT_BIN $AGENT_FLAGS
-Restart=always
-RestartSec=5
-User=rustprobe-agent
-NoNewPrivileges=yes
-RestrictSUIDSGID=yes
-ProtectSystem=strict
-ReadWritePaths=$STATE_PATH
-ProtectHome=read-only
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-LockPersonality=yes
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
-MemoryMax=64M
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+	emit_unit Agent \
+		"EnvironmentFile=$ENV_PATH" \
+		"ExecStart=$AGENT_BIN $AGENT_FLAGS" \
+		Restart=always \
+		User=rustprobe-agent \
+		"ReadWritePaths=$STATE_PATH" \
+		ProtectHome=read-only \
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX" \
+		MemoryMax=64M >"$NEW_SVC_FILE"
 	chmod 0644 "$NEW_SVC_FILE" ;;
 esac
 

@@ -1,6 +1,7 @@
 @import "tailwindcss" source("./");
 @source "../index.html";
 @source "../../web-shared";
+@source not "../../web-shared/palette.ts";
 
 @import "../../web-shared/foundation.css";
 
@@ -9,67 +10,17 @@
 :root {
   --panel-day: 0 1px 2px #00000008, 0 4px 12px #00000005;
   --radius: 0.875rem;
-  --background: oklch(0.982 0.004 260);
-  --foreground: oklch(0.165 0.014 260);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.165 0.014 260);
-  --popover: oklch(1 0 0 / 0.96);
-  --primary: oklch(0.205 0.015 260);
-  --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.952 0.006 260);
-  --secondary-foreground: oklch(0.205 0.015 260);
-  --muted: oklch(0.952 0.006 260);
-  --muted-foreground: oklch(0.50 0.015 260);
-  --accent: oklch(0.945 0.010 260);
-  --accent-foreground: oklch(0.18 0.015 260);
-  --border: oklch(0.908 0.007 260);
-  --ring: oklch(0.58 0.18 258);
-  --brand: oklch(0.56 0.19 258);
-  --online: oklch(0.62 0.175 152);
-  --maint: oklch(0.58 0.145 220);
-  --offline: oklch(0.55 0.012 260);
-  --warn: oklch(0.66 0.165 65);
-  --danger: oklch(0.58 0.21 25);
-  --bar-track: oklch(0.935 0.007 260);
+  @rustprobe light;
   --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .dark {
-  color-scheme: dark;
-  --background: oklch(0.132 0.010 262);
-  --foreground: oklch(0.965 0.005 262);
-  --card: oklch(0.174 0.012 262);
-  --card-foreground: oklch(0.965 0.005 262);
-  --popover: oklch(0.192 0.014 262 / 0.96);
-  --primary: oklch(0.955 0.006 262);
-  --primary-foreground: oklch(0.155 0.012 262);
-  --secondary: oklch(0.225 0.014 262);
-  --secondary-foreground: oklch(0.96 0.006 262);
-  --muted: oklch(0.220 0.014 262);
-  --muted-foreground: oklch(0.665 0.015 262);
-  --accent: oklch(0.238 0.016 262);
-  --accent-foreground: oklch(0.965 0.005 262);
-  --border: oklch(1 0 0 / 0.088);
-  --focus-blue: oklch(0.66 0.18 258);
-  --ring: var(--focus-blue);
-  --brand: var(--focus-blue);
-  --online: oklch(0.72 0.18 152);
-  --maint: oklch(0.74 0.145 215);
-  --offline: oklch(0.52 0.014 262);
-  --warn: oklch(0.76 0.16 72);
-  --danger: oklch(0.66 0.20 25);
-  --bar-track: oklch(1 0 0 / 0.085);
+  @rustprobe dark;
 }
 
 @theme inline {
-  --color-brand: var(--brand);
-  --color-online: var(--online);
-  --color-maint: var(--maint);
-  --color-offline: var(--offline);
-  --color-warn: var(--warn);
-  --color-danger: var(--danger);
-  --color-bar-track: var(--bar-track);
   --font-sans: "SF Pro Display", "SF Pro Text", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+  @rustprobe aliases;
 }
 
 @layer base {

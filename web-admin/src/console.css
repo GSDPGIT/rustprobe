@@ -1,6 +1,7 @@
 @import "tailwindcss" source("./");
 @source "../index.html";
 @source "../../web-shared";
+@source not "../../web-shared/palette.ts";
 @import "tw-animate-css";
 
 @import "../../web-shared/foundation.css";
@@ -9,40 +10,17 @@
 
 :root {
   --radius: 0.625rem;
-  --background: oklch(1 0 0); --foreground: oklch(0.208 0.042 265.755);
-  --card: oklch(1 0 0); --card-foreground: oklch(0.208 0.042 265.755);
-  --popover: oklch(1 0 0); --popover-foreground: oklch(0.208 0.042 265.755);
-  --primary: oklch(0.208 0.042 265.755); --primary-foreground: oklch(0.984 0.003 247.858);
-  --secondary: oklch(0.968 0.007 247.896); --secondary-foreground: oklch(0.208 0.042 265.755);
-  --muted: oklch(0.968 0.007 247.896); --muted-foreground: oklch(0.554 0.046 257.417);
-  --accent: oklch(0.968 0.007 247.896); --accent-foreground: oklch(0.208 0.042 265.755);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.929 0.013 255.508); --input: oklch(0.929 0.013 255.508); --ring: oklch(0.704 0.04 256.788);
-  --switch-off: oklch(0.62 0.04 257); --near: oklch(0.575 0.12 55); --over: oklch(0.5 0.14 27);
+  @rustprobe light;
 }
 
 .dark {
-  color-scheme: dark;
-  --background: oklch(0.129 0.042 264.695); --foreground: oklch(0.984 0.003 247.858);
-  --card: oklch(0.208 0.042 265.755); --card-foreground: oklch(0.984 0.003 247.858);
-  --popover: oklch(0.208 0.042 265.755); --popover-foreground: oklch(0.984 0.003 247.858);
-  --primary: oklch(0.929 0.013 255.508); --primary-foreground: oklch(0.208 0.042 265.755);
-  --secondary: oklch(0.279 0.041 260.031); --secondary-foreground: oklch(0.984 0.003 247.858);
-  --muted: oklch(0.279 0.041 260.031); --muted-foreground: oklch(0.704 0.04 256.788);
-  --accent: oklch(0.279 0.041 260.031); --accent-foreground: oklch(0.984 0.003 247.858);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%); --input: oklch(1 0 0 / 15%); --ring: oklch(0.551 0.027 264.364);
-  --switch-off: color-mix(in oklab, var(--input) 80%, transparent); --near: oklch(0.8 0.1 65); --over: oklch(0.7 0.11 25);
+  @rustprobe dark;
 }
 
 @theme inline {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
-  --color-popover-foreground: var(--popover-foreground);
-  --color-destructive: var(--destructive);
-  --color-input: var(--input);
-  --color-near: var(--near);
-  --color-over: var(--over);
+  @rustprobe aliases;
 }
 
 @layer base {

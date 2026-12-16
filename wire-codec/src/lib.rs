@@ -176,10 +176,6 @@ pub fn decode_f16(bits: u16) -> f64 {
 }
 
 scenarios! {
-    shared {
-        use serde_json::json;
-    }
-
     @check {
         frame_bytes_match_the_published_wire_format {
             for (index, key) in CBOR_KEY_DICT.iter().enumerate() {
@@ -188,7 +184,7 @@ scenarios! {
             assert_eq!(key_to_index("user-defined"), None);
             // Self-described map: method (index 1), unknown text key, signed argument.
             let expected = [0xd9, 0xd9, 0xf7, 0xa2, 1, 0x61, b'x', 0x61, b'z', 0x38, 24];
-            let object = json!({"method": "x", "z": -25});
+            let object = serde_json::json!({"method": "x", "z": -25});
             assert_eq!(encode(&object)?, expected);
             let mut buffer = vec![0];
             encode_into(&object, &mut buffer)?;

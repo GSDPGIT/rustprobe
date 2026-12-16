@@ -77,17 +77,24 @@ sh "$installer" --rollback --yes
 verify 28180
 [ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
 
-mkdir -m 0755 "$dropin"
-cat > "$dropin/fail-once.conf" <<'CONF'
+# A rejected replacement must actually reach the failing service start.
+expect_rollback() {
+	override=$1 marker=$2 description=$3
+	shift 3
+	mkdir -m 0755 "$override"
+	cat >"$override/fail-once.conf" <<CONF
 [Service]
-ExecStartPre=+/bin/sh -c 'if test -e /run/rustprobe-installer-fail-once; then rm -f /run/rustprobe-installer-fail-once; exit 1; fi'
+ExecStartPre=+/bin/sh -c 'if test -e $marker; then rm -f $marker; exit 1; fi'
 CONF
-touch "$stamp"
-if install_hub --port 28182; then
-	echo 'Installer unexpectedly accepted a failed start' >&2
-	exit 1
-fi
-[ ! -e "$stamp" ]
+	touch "$marker"
+	if "$@"; then
+		echo "$description unexpectedly accepted a failed start" >&2
+		return 1
+	fi
+	[ ! -e "$marker" ]
+}
+
+expect_rollback "$dropin" "$stamp" Installer install_hub --port 28182
 verify 28180
 [ "$(sha256sum /opt/rustprobe/data/rustprobe.db.key)" = "$key_hash" ]
 rm -f "$dropin/fail-once.conf"
@@ -107,17 +114,8 @@ sh "$agent_installer" --upgrade --bundle "$bundle"
 agent_ready
 [ "$(sha256sum /opt/rustprobe/agent.env)" = "$env_hash" ]
 
-mkdir -m 0755 "$agent_dropin"
-cat > "$agent_dropin/fail-once.conf" <<'CONF'
-[Service]
-ExecStartPre=+/bin/sh -c 'if test -e /run/rustprobe-agent-fail-once; then rm -f /run/rustprobe-agent-fail-once; exit 1; fi'
-CONF
-touch "$agent_stamp"
-if sh "$agent_installer" --upgrade --bundle "$bundle" --interval 2; then
-	echo 'Agent installer unexpectedly accepted a failed start' >&2
-	exit 1
-fi
-[ ! -e "$agent_stamp" ]
+expect_rollback "$agent_dropin" "$agent_stamp" "Agent installer" \
+	sh "$agent_installer" --upgrade --bundle "$bundle" --interval 2
 attempt=0
 until agent_ready; do
 	attempt=$((attempt + 1))

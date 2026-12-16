@@ -10,8 +10,7 @@ BASE_URL="http://${LISTEN_ADDR}"
 SITE_HOST="hub.example.com"
 SITE_ORIGIN="https://${SITE_HOST}"
 TMP_ROOT=$(mktemp -d)
-HUB_PID=""
-AGENT_PID=""
+unset HUB_PID AGENT_PID
 
 die() {
 	printf 'e2e error: %s\n' "$*" >&2
@@ -29,8 +28,9 @@ dump_logs() {
 
 teardown() {
 	rc=$?
-	[ -n "$HUB_PID" ] && kill "$HUB_PID" 2>/dev/null || true
-	[ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null || true
+	for pid in "${HUB_PID:-}" "${AGENT_PID:-}"; do
+		[ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+	done
 	[ "$rc" -ne 0 ] && dump_logs
 	rm -rf "$TMP_ROOT"
 }

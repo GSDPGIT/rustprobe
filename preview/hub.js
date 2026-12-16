@@ -160,6 +160,7 @@
     return { ...spec, id, name, maint, up, sla, host: OS_PROFILES[idx % OS_PROFILES.length], ...capacityOf(id) }
   })
 
+  const servicesFor = id => SVC_PRESETS[id === 5 ? 2 : id]
   const extrasForNode = (id, now) => {
     const slot = Math.floor(now / 2)
     const out = {}
@@ -192,7 +193,7 @@
     if (rRows) out.routes = rRows.map(([carrier, detail, line, rtt_ms]) => ({ carrier, detail, line, rtt_ms }))
     const uRow = UNLOCK_PRESETS[id]
     if (uRow) out.unlocks = uRow[1].map(([service, status, reg]) => ({ region: reg ?? uRow[0], service, status }))
-    const sRow = SVC_PRESETS[id === 5 ? 2 : id]
+    const sRow = servicesFor(id)
     if (sRow) {
       out.oom_kills = sRow[0]
       out.services = sRow[1].map(([kind, name, detail, ok]) => ({ detail, kind, name, ok, target: `${kind}:${name}` }))
@@ -218,7 +219,7 @@
     return cc === "AU" ? 155 + tid * 15 : 195 + tid * 18
   }
 
-  const renderNode = (entry, now) => {
+  const renderNode = (entry, now, fast = false) => {
     const { country, group, cycle, currency, price, expires, remark, state, up, maint, sla, memCap, diskCap } = entry
     const base = entry.id % 3 === 0 ? 1000 : 1024
     const monthRx = 2 * Math.round(prng(entry.id, 8) * 400) * GB
@@ -227,13 +228,12 @@
     const memUsed = Math.round(memCap * (0.22 + 0.48 * prng(entry.id, 9)))
     const memCached = Math.round((memCap - memUsed) * (0.35 + 0.35 * prng(entry.id, 31)))
     const diskUsed = Math.round(diskCap * (0.14 + 0.78 * prng(entry.id, 10)))
-    const disks =
-      diskCap >= 200 * GB
+    const disks = !fast && up && (diskCap >= 200 * GB
         ? [
             { mount: "/", fs: "ext4", total: 40 * GB, used: Math.round(40 * GB * (0.25 + 0.35 * prng(entry.id, 32))) },
             { mount: country === "CN" ? "/mnt/zfs-pool" : "/data", fs: country === "CN" ? "zfs" : "xfs", total: diskCap - 40 * GB, used: Math.max(0, diskUsed - Math.round(12 * GB)) },
           ]
-        : [{ mount: "/", fs: "ext4", total: diskCap, used: diskUsed }]
+        : [{ mount: "/", fs: "ext4", total: diskCap, used: diskUsed }])
 
     const metrics = up
       ? {
@@ -245,7 +245,7 @@
           procs: 90 + entry.id, swap_total: GB, swap_used: Math.round(GB * 0.12),
           tcp: 24 + entry.id * 2, temp: smp.temp, total_rx: totalRx, total_tx: totalRx / 2,
           udp: 6 + (entry.id % 9), uptime: 86400 * (12 + entry.id) + (now % 86400),
-          ...extrasForNode(entry.id, now),
+          ...(fast ? { oom_kills: servicesFor(entry.id)?.[0] } : extrasForNode(entry.id, now)),
         }
       : null
 
@@ -287,9 +287,9 @@
   }
 
   const rangeHours = (params) => clamp(Number(params.get("hours")) || 24, 1, DAYS_CAP * 24)
-  const matrixPayload = ({ searchParams }) => {
+  const matrixPayload = ({ searchParams }, roster = FLEET) => {
     const bucket = Math.floor(Date.now() / 10000)
-    const nodes = FLEET.map(({ id, up, country }) => {
+    const nodes = roster.map(({ id, up, country }) => {
       const cells = Object.fromEntries(PROBES.map(p => {
         if (!up) return [p.id, { latest: -1, avg: null, loss: 100, jitter: null }]
         const base = baseRtt(country, p.id)
@@ -306,35 +306,40 @@
     return { hours: rangeHours(searchParams), tasks: PROBES, nodes }
   }
 
-  const statusPageData = (slug, url) => {
-    const now = unixNow()
-    const showHw = slug === "hw-lab" || url.searchParams.get("hw") === "1"
-    const baseNodes = FLEET.slice(0, 10).map((e) => renderNode(e, now))
-    const nodes = showHw ? baseNodes : baseNodes.map(stripHardware)
-    const withSla = nodes.filter((r) => typeof r.sla_30d === "number")
-    const fleetSla = withSla.length ? +(withSla.reduce((s, r) => s + r.sla_30d, 0) / withSla.length).toFixed(2) : 99.96
-    const mat = matrixPayload(url)
-    const idSet = new Set(nodes.map((r) => r.id))
-    return {
-      page: {
-        id: 1, slug, title: slug === "prod-cloud" ? "RustProbe Cloud 全球核心基础设施状态" : `RustProbe Status · ${slug}`,
-        subtitle: "核心生产可用区 SLA、三网连通性与实时服务事件追踪", logo_url: "", show_hardware: showHw, show_matrix: true,
-      },
-      fleet_sla_30d: fleetSla, nodes, incidents: incidentList(now),
-      matrix: { ...mat, nodes: mat.nodes.filter((r) => idSet.has(r.node_id)) },
+  const meanSla = (rows, fallback) => {
+    let sum = 0, count = 0
+    for (const row of rows) {
+      if (typeof row.sla_30d === "number") {
+        sum += row.sla_30d
+        count++
+      }
     }
+    return count ? (sum / count).toFixed(2) : fallback
+  }
+
+  const pageInfo = (slug, url) => ({
+    id: 1, slug, title: slug === "prod-cloud" ? "RustProbe Cloud 全球核心基础设施状态" : `RustProbe Status · ${slug}`,
+    subtitle: "核心生产可用区 SLA、三网连通性与实时服务事件追踪", logo_url: "",
+    show_hardware: slug === "hw-lab" || url.searchParams.get("hw") === "1", show_matrix: true,
+  })
+  const statusPageData = (slug, url, now = unixNow(), roster = FLEET.slice(0, 10)) => {
+    const page = pageInfo(slug, url)
+    const nodes = roster.map(entry => {
+      const row = renderNode(entry, now)
+      return page.show_hardware ? row : stripHardware(row)
+    })
+    return { page, fleet_sla_30d: +meanSla(nodes, 99.96), nodes, incidents: incidentList(now), matrix: matrixPayload(url, roster) }
   }
 
   const statusRss = (slug, url) => {
-    const sp = statusPageData(slug, url)
+    const page = pageInfo(slug, url)
     const link = `${url.origin}/s/${encodeURIComponent(slug)}`
-    const entries = sp.incidents
+    const entries = incidentList(unixNow())
       .map((i) => `    <item><guid isPermaLink="false">${xmlSafe(slug)}-incident-${i.id}</guid><title>[${xmlSafe(i.status.toUpperCase())}] ${xmlSafe(i.title)}</title><link>${xmlSafe(link)}</link><pubDate>${new Date(i.created_at * 1000).toUTCString()}</pubDate><description>${xmlSafe(i.message || "")}</description></item>`)
       .join("\n")
-    return {
-      status: 200, type: "application/rss+xml; charset=utf-8",
-      body: `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${xmlSafe(sp.page.title)}</title><link>${xmlSafe(link)}</link><description>${xmlSafe(sp.page.subtitle || "Service Status RSS Feed")}</description><lastBuildDate>${new Date().toUTCString()}</lastBuildDate>\n${entries}\n</channel></rss>`,
-    }
+    return success("application/rss+xml; charset=utf-8",
+      `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${xmlSafe(page.title)}</title><link>${xmlSafe(link)}</link><description>${xmlSafe(page.subtitle || "Service Status RSS Feed")}</description><lastBuildDate>${new Date().toUTCString()}</lastBuildDate>\n${entries}\n</channel></rss>`,
+    )
   }
 
   const fleetSnapshot = () => {
@@ -342,25 +347,26 @@
     return { admin: false, nodes: FLEET.map((e) => renderNode(e, now)), incidents: incidentList(now) }
   }
 
-  const deltaPayload = (fullSync) => {
-    const now = unixNow()
-    const upserts = FLEET.map((entry) => {
-      const full = renderNode(entry, now)
-      const head = {
-        id: full.id, online: full.online, last_seen: full.last_seen, last_seen_ago: full.last_seen_ago, mute_until: full.mute_until,
-        day_rx: full.day_rx, day_tx: full.day_tx, month_rx: full.month_rx, month_tx: full.month_tx, month_used: full.month_used,
-        total_rx: full.total_rx, total_tx: full.total_tx,
-      }
-      if (fullSync) return { ...head, node: full }
-      const m = full.metrics
-      return {
-        ...head,
-        fast: m
-          ? { uptime: m.uptime, cpu: m.cpu, cpu_steal: m.cpu_steal, cpu_iowait: m.cpu_iowait, load: m.load, mem_used: m.mem_used, mem_cached: m.mem_cached, net_rx: m.net_rx, net_tx: m.net_tx, disk_used: m.disk_used, disk_read: m.disk_read, disk_write: m.disk_write, swap_used: m.swap_used, tcp: m.tcp, udp: m.udp, procs: m.procs, temp: m.temp, oom_kills: m.oom_kills }
-          : null,
-      }
+  // One projection per wire shape; never copy slow hardware into the two-second frame.
+  const project = (...keys) => row => {
+    const fields = {}
+    for (const key of keys) fields[key] = row[key]
+    return fields
+  }
+  const counters = project("id", "online", "last_seen", "last_seen_ago", "mute_until",
+    "day_rx", "day_tx", "month_rx", "month_tx", "month_used", "total_rx", "total_tx")
+  const readings = project("uptime", "cpu", "cpu_steal", "cpu_iowait", "load", "mem_used", "mem_cached",
+    "net_rx", "net_tx", "disk_used", "disk_read", "disk_write", "swap_used", "tcp", "udp", "procs", "temp", "oom_kills")
+  const deltaPayload = fullSync => {
+    const ts = unixNow()
+    const upserts = FLEET.map(entry => {
+      const node = renderNode(entry, ts, !fullSync)
+      const patch = counters(node)
+      if (fullSync) patch.node = node
+      else patch.fast = node.metrics && readings(node.metrics)
+      return patch
     })
-    return { type: "delta", ts: now, upserts, removed: [] }
+    return { type: "delta", ts, upserts, removed: [] }
   }
 
   const historyPayload = (entry, url) => {
@@ -460,10 +466,15 @@
     })
   }
 
+  const PINNED = [
+    [1, 215, "OpenAI 响应", "东京软银 → 核心落地 → OpenAI API HTTPS 探测"],
+    [2, 48, "主站 HTTPS", "香港 CMI → 主站 HTTPS TLS 探测"],
+  ]
   const focusProbesData = (limit) => {
     const now = unixNow()
     const total = clamp(limit || 24, 12, 60)
-    const build = (seed, baseMs, name, chain) => {
+    const probes = {}
+    for (const [seed, baseMs, name, chain] of PINNED) {
       let failures = 0, latest = null
       const bars = Array.from({ length: total }, (_, idx) => {
         const ts = now - (total - 1 - idx) * 60
@@ -473,19 +484,12 @@
         else failures++
         return { ts, ms, ok }
       })
-      return {
+      probes[seed] = {
         source: "ping", task_id: 4, name, kind: "http", chain, interval: 60,
-        latest_ms: latest,
-        fail_rate: failurePercent(failures, bars.length),
-        bars,
+        latest_ms: latest, fail_rate: failurePercent(failures, bars.length), bars,
       }
     }
-    return {
-      probes: {
-        "1": build(1, 215, "OpenAI 响应", "东京软银 → 核心落地 → OpenAI API HTTPS 探测"),
-        "2": build(2, 48, "主站 HTTPS", "香港 CMI → 主站 HTTPS TLS 探测"),
-      },
-    }
+    return { probes }
   }
 
   // Build just the requested check for history, rather than generating
@@ -533,7 +537,8 @@
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="32" viewBox="0 0 ${w} 32"><rect x="0.5" y="0.5" width="${w - 1}" height="31" rx="7" fill="${p[1]}" stroke="${p[2]}"/><path d="M8 0.5H${lw}V31.5H8A7.5 7.5 0 0 1 0.5 24V8A7.5 7.5 0 0 1 8 0.5Z" fill="${p[0]}"/><circle cx="14" cy="16" r="4" fill="${dot}"/><text x="24" y="20" fill="${p[3]}" font-family="system-ui,-apple-system,sans-serif" font-size="12" font-weight="600">${xmlSafe(left)}</text><text x="${lw + 12}" y="20" fill="${p[4]}" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="500">${xmlSafe(right)}</text></svg>`
   }
 
-  const respondJson = (data, type = "application/json") => ({ status: 200, type, body: JSON.stringify(data) })
+  const success = (type, body) => ({ status: 200, type, body })
+  const respondJson = (data, type = "application/json") => success(type, JSON.stringify(data))
   const respondText = (status, body) => ({ status, type: "text/plain; charset=utf-8", body })
 
   const dispatchApi = (method, url) => {
@@ -562,11 +567,10 @@
     if (p === "/api/badge/summary.svg") {
       const rows = fleetSnapshot().nodes
       const up = rows.filter((n) => n.online)
-      const slas = rows.filter((n) => typeof n.sla_30d === "number")
-      const avg = slas.length ? (slas.reduce((s, n) => s + n.sla_30d, 0) / slas.length).toFixed(2) : "99.9"
+      const avg = meanSla(rows, "99.9")
       const rx = up.reduce((s, n) => s + (n.metrics?.net_rx || 0), 0)
       const tx = up.reduce((s, n) => s + (n.metrics?.net_tx || 0), 0)
-      return { status: 200, type: "image/svg+xml; charset=utf-8", body: svgPill(url.searchParams.get("label") || "RustProbe Fleet", `在线 ${up.length}/${rows.length} · SLA ${avg}% · ↓${rateText(rx)} ↑${rateText(tx)}`, "#10b981", url.searchParams.get("theme") !== "light") }
+      return success("image/svg+xml; charset=utf-8", svgPill(url.searchParams.get("label") || "RustProbe Fleet", `在线 ${up.length}/${rows.length} · SLA ${avg}% · ↓${rateText(rx)} ↑${rateText(tx)}`, "#10b981", url.searchParams.get("theme") !== "light"))
     }
 
     let hit
@@ -585,7 +589,7 @@
       const dot = maint ? "#38bdf8" : row.online ? "#10b981" : "#f43f5e"
       const m = row.metrics
       const right = maint ? `维护中 · SLA ${row.sla_30d ?? "—"}%` : row.online && m ? `在线 · CPU ${m.cpu.toFixed(0)}% · MEM ${((m.mem_used / m.mem_total) * 100).toFixed(0)}% · SLA ${row.sla_30d ?? "—"}%` : `离线 · SLA ${row.sla_30d ?? "—"}%`
-      return { status: 200, type: "image/svg+xml; charset=utf-8", body: svgPill(`${row.country ? `[${row.country}] ` : ""}${row.name}`, right, dot, url.searchParams.get("theme") !== "light") }
+      return success("image/svg+xml; charset=utf-8", svgPill(`${row.country ? `[${row.country}] ` : ""}${row.name}`, right, dot, url.searchParams.get("theme") !== "light"))
     }
     if ((hit = /^\/api\/nodes\/(\d+)\/metrics$/.exec(p))) {
       const target = FLEET.find((x) => x.id === +hit[1])

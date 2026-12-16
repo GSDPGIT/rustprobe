@@ -236,10 +236,6 @@ impl<'a> Decoder<'a> {
 }
 
 scenarios! {
-    shared {
-        use serde_json::json;
-    }
-
     @check {
         receivers_keep_separate_depth_budgets {
             for (receiver, limit) in [(Agent, 32), (Hub, 16)] {
@@ -253,7 +249,7 @@ scenarios! {
 
         only_hub_accepts_indefinite_text_arrays_and_maps {
             let frame = [0xbf, 2, 0x9f, 0x7f, 0x61, b'a', 0x61, b'b', 0xff, 0xff, 0xff];
-            assert_eq!(decode(&frame, Hub)?, json!({"params": ["ab"]}));
+            assert_eq!(decode(&frame, Hub)?, serde_json::json!({"params": ["ab"]}));
             assert!(decode(&frame[..frame.len() - 1], Hub).is_err());
             for start in [0, 2, 3] {
                 assert_eq!(

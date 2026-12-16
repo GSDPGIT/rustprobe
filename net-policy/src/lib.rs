@@ -1,32 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-// Each entry is (second-hextet network, full IANA prefix length) for 2001:: allocations.
-const IPV6_2001_GLOBAL_UNICAST_ALLOCATIONS: &[(u16, u32)] = &[
-    (0x0200, 23),
-    (0x0400, 23),
-    (0x0600, 23),
-    (0x0800, 22),
-    (0x0c00, 23),
-    (0x0e00, 23),
-    (0x1200, 23),
-    (0x1400, 22),
-    (0x1800, 23),
-    (0x1a00, 23),
-    (0x1c00, 22),
-    (0x2000, 19),
-    (0x4000, 23),
-    (0x4200, 23),
-    (0x4400, 23),
-    (0x4600, 23),
-    (0x4800, 23),
-    (0x4a00, 23),
-    (0x4c00, 23),
-    (0x5000, 20),
-    (0x8000, 19),
-    (0xa000, 20),
-    (0xb000, 20),
-];
-
 pub fn is_public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => is_public_v4(ip),
@@ -45,34 +18,22 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let [a, b, c, d, e, f, g, h] = ip.segments();
-    // Track only IANA-assigned global-unicast aggregates. The partially
-    // allocated 2001::/23 range is limited to its globally reachable entries.
-    let assigned_2001 = a == 0x2001
-        && b != 0x0db8
-        && IPV6_2001_GLOBAL_UNICAST_ALLOCATIONS.iter().any(|&(prefix, prefix_len)| {
-            let mask = u16::MAX << (32 - prefix_len);
-            b & mask == prefix
-        });
-
-    let assigned_2001_special = a == 0x2001
-        && ((b == 1 && c == 0 && d == 0 && e == 0 && f == 0 && g == 0 && matches!(h, 1..=3))
-            || b == 3
-            || (b == 4 && c == 0x0112));
-
-    assigned_2001
-        || assigned_2001_special
-        || (a == 0x2003 && b & 0xc000 == 0)
-        || (a & 0xfff0 == 0x2400)
-        || (a & 0xfff0 == 0x2410)
-        || (a & 0xfff0 == 0x2600)
-        || (a == 0x2610 && b & 0xfe00 == 0)
-        || (a == 0x2620 && b & 0xfe00 == 0)
-        || (a & 0xfff0 == 0x2630)
-        || (a & 0xfff0 == 0x2800)
-        || (a & 0xfff0 == 0x2a00)
-        || (a & 0xfff0 == 0x2a10)
-        || (a & 0xfff0 == 0x2c00)
+    // Adjacent allocations are coalesced. Match the first two hextets
+    // directly, except for the individual special-purpose assignments.
+    match ip.segments() {
+        [0x2001, 1, 0, 0, 0, 0, 0, 1..=3] | [0x2001, 3, ..] | [0x2001, 4, 0x0112, ..] => true,
+        [0x2001, 0x0db8, ..] => false, // documentation
+        [0x2001, second, ..] => matches!(
+            second,
+            0x0200..=0x0fff | 0x1200..=0x4dff | 0x5000..=0x5fff | 0x8000..=0xbfff
+        ),
+        [0x2003, 0..=0x3fff, ..] | [0x2610 | 0x2620, 0..=0x01ff, ..] => true,
+        [first, ..] => matches!(
+            first,
+            0x2400..=0x241f | 0x2600..=0x260f | 0x2630..=0x263f |
+            0x2800..=0x280f | 0x2a00..=0x2a1f | 0x2c00..=0x2c0f
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +73,11 @@ mod tests {
             "2001:20::1",
             "2001:30::1",
             "2001:db8::1",
+            "2001:1000::1",
+            "2001:11ff::1",
+            "2001:4e00::1",
+            "2001:4fff::1",
+            "2610:200::1",
             "2002::1",
             "2d00::1",
             "2e00::1",
@@ -140,6 +106,10 @@ mod tests {
             "2001:afff::1",
             "2001:bfff::1",
             "2001:4dff::1",
+            "2001:fff::1",
+            "2001:1200::1",
+            "2001:5000::1",
+            "2610:1ff::1",
             "2401:b60:1c::5",
             "2606:4700::1",
             "2620:4f:8000::1",

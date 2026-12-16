@@ -5,7 +5,21 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 available() { command -v "$1" >/dev/null 2>&1; }
-trap 'exit 1' HUP INT TERM
+watch_signals() { trap 'exit 1' HUP INT TERM; }
+watch_signals
+
+# Both installers also run from stdin. Keep this renderer embedded; the
+# installer smoke test compares the copies so their policies cannot drift.
+emit_unit() {
+	printf '[Unit]\nDescription=RustProbe %s\n' "$1"
+	shift
+	printf '%s=network-online.target\n' After Wants
+	printf '\n[Service]\nType=simple\nRestartSec=5\nProtectSystem=strict\n'
+	printf '%s=yes\n' NoNewPrivileges RestrictSUIDSGID PrivateTmp PrivateDevices \
+		ProtectKernelTunables ProtectKernelModules ProtectControlGroups LockPersonality
+	printf '%s\n' "$@"
+	printf '\n[Install]\nWantedBy=multi-user.target\n'
+}
 
 REPO="${RUSTPROBE_REPO:-GSDPGIT/rustprobe}"
 PINNED_PUBKEY="MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U="
@@ -174,6 +188,10 @@ copy_or_remove() {
 
 # Fixed basenames only. Restoring a missing file must remove the live copy.
 DB_FILES="rustprobe.db rustprobe.db-wal rustprobe.db-shm rustprobe.db.key"
+reload_units() {
+	systemctl daemon-reload || { log_warn "systemd 服务定义重载失败"; return 1; }
+}
+
 apply_snapshot() {
 	snap="$1"
 	for db_item in $DB_FILES; do
@@ -182,26 +200,27 @@ apply_snapshot() {
 	copy_or_remove "$snap/rustprobe-hub" "$HUB_BIN" || return 1
 	copy_or_remove "$snap/unit" "$UNIT_PATH" || return 1
 	copy_or_remove "$snap/release-version" "$VER_RECORD" || return 1
-	systemctl daemon-reload
+	reload_units
+}
+
+hub_ready() {
+	systemctl is-active --quiet "$SVC_NAME" || return 1
+	if [ ! -f "$VER_RECORD" ] && [ -z "${tx_has_healthz:-}" ]; then
+		curl --noproxy '*' -fsS --max-time 2 -o /dev/null "$1/api/me" >/dev/null 2>&1
+	else
+		code=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' "$1/healthz" 2>/dev/null) || return 1
+		[ "$code" = 204 ]
+	fi
 }
 
 wait_hub_ready() {
-	chk_port="${1:-$OPT_PORT}"
-	tries=0
-	while [ "$tries" -lt 20 ]; do
-		if systemctl is-active --quiet "$SVC_NAME"; then
-			base_url="http://127.0.0.1:$chk_port"
-			if [ -f "$VER_RECORD" ] || [ -n "${tx_has_healthz:-}" ]; then
-				code=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' "$base_url/healthz" 2>/dev/null) || code=""
-				[ "$code" != 204 ] || return 0
-			elif curl --noproxy '*' -fsS --max-time 2 "$base_url/api/me" >/dev/null 2>&1; then
-				return 0
-			fi
-		fi
-		tries=$((tries + 1))
+	base_url="http://127.0.0.1:${1:-$OPT_PORT}"
+	tries=20
+	until hub_ready "$base_url"; do
+		tries=$((tries - 1))
 		sleep 1
+		[ "$tries" -gt 0 ] || return 1
 	done
-	return 1
 }
 
 restore_from_snapshot() {
@@ -274,7 +293,7 @@ finish_tx() {
 	fi
 	tx_swapped="" tx_stopped=""
 	trap - EXIT
-	trap 'exit 1' HUP INT TERM
+	watch_signals
 	rm -rf "$tx_stage"
 	exec 9>&-
 }
@@ -377,38 +396,17 @@ do_install() {
 	exec_args="--listen 127.0.0.1:$OPT_PORT --db $DATA_DIR/rustprobe.db"
 	[ -z "$OPT_SITE" ] || exec_args="$exec_args --site $OPT_SITE"
 	tx_unit_tmp=$(mktemp "$UNIT_PATH.install-XXXXXX")
-	cat >"$tx_unit_tmp" <<UNIT
-[Unit]
-Description=RustProbe Hub
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=$HUB_BIN $exec_args
-Restart=on-failure
-RestartSec=5
-User=$SVC_USER
-WorkingDirectory=$HUB_ROOT
-ReadWritePaths=$DATA_DIR
-NoNewPrivileges=yes
-RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-LockPersonality=yes
-UMask=0077
-LimitNOFILE=65536
-MemoryMax=256M
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+	emit_unit Hub \
+		"ExecStart=$HUB_BIN $exec_args" \
+		Restart=on-failure \
+		"User=$SVC_USER" \
+		"WorkingDirectory=$HUB_ROOT" \
+		"ReadWritePaths=$DATA_DIR" \
+		ProtectHome=yes \
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX" \
+		UMask=0077 \
+		LimitNOFILE=65536 \
+		MemoryMax=256M >"$tx_unit_tmp"
 	chmod 0644 "$tx_unit_tmp"
 	chmod 0755 "$tx_stage/$asset"
 
@@ -428,7 +426,7 @@ UNIT
 		[ -n "$init_pw" ] || abort "无法初始化管理员密码"
 	fi
 
-	systemctl daemon-reload
+	reload_units
 	systemctl restart "$SVC_NAME"
 	tx_has_healthz=1
 	wait_hub_ready "$OPT_PORT" || abort "新版本启动超时，请检查 journalctl -u $SVC_NAME -n 50"
@@ -506,7 +504,7 @@ do_uninstall() {
 		! systemctl is-enabled --quiet "$SVC_NAME" || systemctl disable "$SVC_NAME"
 	fi
 	rm -f "$UNIT_PATH" "$HUB_BIN" "$HUB_BIN.old" "$VER_RECORD" "$UNIT_PATH".install-*
-	systemctl daemon-reload
+	reload_units
 	log_ok "服务" "已移除"
 	if [ -n "$OPT_PURGE" ]; then
 		rm -rf "$DATA_DIR" "$ROLLBACK_DIR"

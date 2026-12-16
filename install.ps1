@@ -316,6 +316,93 @@ function Wait-AgentReady {
     throw "new agent did not reach authenticated Hub readiness within 45 seconds"
 }
 
+function Resolve-ReleaseVerifier {
+    $opensslPath = $OpenSsl
+    if (-not $opensslPath) {
+        $opensslCmd = Get-Command openssl.exe -CommandType Application -ErrorAction SilentlyContinue
+        if (-not $opensslCmd) {
+            throw "OpenSSL 3+ from a trusted installation is required to verify the release; install OpenSSL 3+ or pass -OpenSsl C:\path\to\openssl.exe"
+        }
+        $opensslPath = $opensslCmd.Source
+    }
+    try {
+        $opensslVersion = [string]((& $opensslPath version 2>$null) | Select-Object -First 1)
+    } catch {
+        $opensslVersion = ""
+    }
+    $opensslVersion = $opensslVersion.Trim()
+    if ($LASTEXITCODE -ne 0 -or $opensslVersion -notmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.') {
+        throw "OpenSSL 3+ is required to verify release signatures (found '$opensslVersion' at $opensslPath); install OpenSSL 3+ or pass -OpenSsl C:\path\to\openssl.exe"
+    }
+    return $opensslPath
+}
+
+function Save-AgentRelease([string]$StageExe, [string]$Arch) {
+    if ($Binary) {
+        Write-Host "installing operator-supplied binary $Binary"
+        Copy-Item -LiteralPath $Binary -Destination $StageExe
+        return
+    }
+
+    $AssetName = "rustprobe-agent-$Arch-pc-windows-msvc.exe"
+    $HubDownloadUrl = "$Server/agent/windows-$Arch"
+    $GhDownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
+
+    $SigFile = Join-Path $Stage "agent.sig"
+    $ManifestFile = Join-Path $Stage "agent.release"
+    $ManifestSig = Join-Path $Stage "agent.release.sig"
+    $releasePem = Join-Path $Stage "release.pem"
+    $opensslPath = Resolve-ReleaseVerifier
+    @(
+        '-----BEGIN PUBLIC KEY-----',
+        'MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U=',
+        '-----END PUBLIC KEY-----'
+    ) | Set-Content -LiteralPath $releasePem -Encoding Ascii
+
+    # Both distribution channels stage exactly the same signed files.
+    $proofs = @(
+        @("x-rustprobe-signature", ".sig", $SigFile),
+        @("x-rustprobe-release", ".release", $ManifestFile),
+        @("x-rustprobe-release-signature", ".release.sig", $ManifestSig)
+    )
+    Write-Host "downloading rustprobe-agent (windows/$Arch)"
+    $download = $null
+    try {
+        $download = Invoke-WebRequest -Uri $HubDownloadUrl -OutFile $StageExe -PassThru -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0
+    } catch {
+        Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
+    }
+    if ($download) {
+        foreach ($proof in $proofs) {
+            $header, $proofPath = $proof[0], $proof[2]
+            $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
+            if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
+            [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
+        }
+    } else {
+        Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300 | Out-Null
+        foreach ($proof in $proofs) {
+            $suffix, $proofPath = $proof[1], $proof[2]
+            Invoke-WebRequest -Uri "$GhDownloadUrl$suffix" -OutFile $proofPath -UseBasicParsing -TimeoutSec 30 | Out-Null
+        }
+    }
+    foreach ($proof in @(@($StageExe, $SigFile), @($ManifestFile, $ManifestSig))) {
+        if ((Get-Item -LiteralPath $proof[1]).Length -ne 64) { throw "invalid Ed25519 release signature length" }
+        & $opensslPath pkeyutl -verify -rawin -pubin -inkey $releasePem -in $proof[0] -sigfile $proof[1] | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "agent release signature is invalid or OpenSSL 3+ is unavailable" }
+    }
+    $manifest = @(Get-Content -LiteralPath $ManifestFile -Encoding Ascii)
+    $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $StageExe).Hash.ToLowerInvariant()
+    if ($manifest.Count -ne 2 -or $manifest[0] -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
+        $manifest[1] -cne "$sha256  $AssetName") { throw "signed release does not match this agent binary or platform" }
+    $version = $manifest[0].Substring(1)
+    if (Test-Path -LiteralPath $ReleaseFile) {
+        $installed = (Get-Content -LiteralPath $ReleaseFile -Raw).Trim()
+        if ([System.Version]$installed -gt [System.Version]$version) { throw "refusing to replace $installed with older release $version" }
+    }
+    return $version
+}
+
 if (-not (Test-Administrator)) {
     Fail "run PowerShell as Administrator"
 }
@@ -468,87 +555,8 @@ try {
         default { Fail "unsupported Windows architecture: $archRaw" }
     }
 
-    $AssetName = "rustprobe-agent-$Arch-pc-windows-msvc.exe"
-    $HubDownloadUrl = "$Server/agent/windows-$Arch"
-    $GhDownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
-
     $StageExe = Join-Path $Stage "rustprobe-agent.exe"
-    $SigFile = Join-Path $Stage "agent.sig"
-    $ManifestFile = Join-Path $Stage "agent.release"
-    $ManifestSig = Join-Path $Stage "agent.release.sig"
-    $releasePem = Join-Path $Stage "release.pem"
-    $version = $null
-
-    if ($Binary) {
-        Write-Host "installing operator-supplied binary $Binary"
-        Copy-Item -LiteralPath $Binary -Destination $StageExe
-    } else {
-        $opensslPath = if ($OpenSsl) {
-            $OpenSsl
-        } else {
-            $opensslCmd = Get-Command openssl.exe -CommandType Application -ErrorAction SilentlyContinue
-            if (-not $opensslCmd) {
-                throw "OpenSSL 3+ from a trusted installation is required to verify the release; install OpenSSL 3+ or pass -OpenSsl C:\path\to\openssl.exe"
-            }
-            $opensslCmd.Source
-        }
-        $opensslVersion = ""
-        try {
-            $opensslVersion = [string]((& $opensslPath version 2>$null) | Select-Object -First 1)
-        } catch {
-            $opensslVersion = ""
-        }
-        $opensslVersion = $opensslVersion.Trim()
-        if ($LASTEXITCODE -ne 0 -or $opensslVersion -notmatch '^OpenSSL ([3-9]|[1-9][0-9]+)\.') {
-            throw "OpenSSL 3+ is required to verify release signatures (found '$opensslVersion' at $opensslPath); install OpenSSL 3+ or pass -OpenSsl C:\path\to\openssl.exe"
-        }
-        @(
-            '-----BEGIN PUBLIC KEY-----',
-            'MCowBQYDK2VwAyEAXAlwfRSPPOCakPe7Bf0ty/Usd4RwVf4veSz+FFfrG6U=',
-            '-----END PUBLIC KEY-----'
-        ) | Set-Content -LiteralPath $releasePem -Encoding Ascii
-
-        Write-Host "downloading rustprobe-agent (windows/$Arch)"
-        $download = $null
-        try {
-            $download = Invoke-WebRequest -Uri $HubDownloadUrl -OutFile $StageExe -PassThru -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0
-        } catch {
-            Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
-        }
-        # Both distribution channels stage exactly the same signed files.
-        $proofs = @(
-            @("x-rustprobe-signature", ".sig", $SigFile),
-            @("x-rustprobe-release", ".release", $ManifestFile),
-            @("x-rustprobe-release-signature", ".release.sig", $ManifestSig)
-        )
-        if (-not $download) {
-            Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300
-        }
-        foreach ($proof in $proofs) {
-            $header, $suffix, $proofPath = $proof
-            if (-not $download) {
-                Invoke-WebRequest -Uri "$GhDownloadUrl$suffix" -OutFile $proofPath -UseBasicParsing -TimeoutSec 30
-                continue
-            }
-            $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
-            if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
-            [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
-        }
-        foreach ($proof in @(@($StageExe, $SigFile), @($ManifestFile, $ManifestSig))) {
-            if ((Get-Item -LiteralPath $proof[1]).Length -ne 64) { throw "invalid Ed25519 release signature length" }
-            & $opensslPath pkeyutl -verify -rawin -pubin -inkey $releasePem -in $proof[0] -sigfile $proof[1] | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "agent release signature is invalid or OpenSSL 3+ is unavailable" }
-        }
-        $manifest = @(Get-Content -LiteralPath $ManifestFile -Encoding Ascii)
-        $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $StageExe).Hash.ToLowerInvariant()
-        if ($manifest.Count -ne 2 -or $manifest[0] -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
-            $manifest[1] -cne "$sha256  $AssetName") { throw "signed release does not match this agent binary or platform" }
-        $version = $manifest[0].Substring(1)
-        if (Test-Path -LiteralPath $ReleaseFile) {
-            $installed = (Get-Content -LiteralPath $ReleaseFile -Raw).Trim()
-            if ([System.Version]$installed -gt [System.Version]$version) { throw "refusing to replace $installed with older release $version" }
-        }
-    }
+    $version = Save-AgentRelease $StageExe $Arch
 
     $fs = [System.IO.File]::OpenRead($StageExe)
     $reader = [System.IO.BinaryReader]::new($fs)

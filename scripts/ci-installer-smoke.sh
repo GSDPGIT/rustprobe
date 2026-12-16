@@ -18,8 +18,12 @@ umask 077
 openssl genpkey -algorithm ED25519 -out "$work/key.pem"
 pin=$(openssl pkey -in "$work/key.pem" -pubout -outform DER | openssl base64 -A)
 for installer in install.sh install-hub.sh; do
+	sed -n '/^emit_unit() {$/,/^}$/p' "$installer" >"$work/$installer.policy"
 	sed "s|MCowBQYDK2VwAyE[A-Za-z0-9+/=]*|$pin|g" "$installer" >"$work/$installer"
 done
+
+test -s "$work/install.sh.policy"
+cmp "$work/install.sh.policy" "$work/install-hub.sh.policy"
 
 mkdir "$work/bundle"
 cp "$hub" "$work/bundle/$hub_name"
