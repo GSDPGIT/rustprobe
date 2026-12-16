@@ -76,10 +76,13 @@ impl Lane {
             return Err(bad("无效的上传标识"));
         }
 
+        let discard = |slot: &mut Option<UploadSlot>| {
+            let _ = std::fs::remove_file(&incoming);
+            *slot = None;
+        };
         let mut guard = self.slot.lock().await;
         if guard.as_ref().is_some_and(|slot| slot.touched.elapsed() > Duration::from_secs(300)) {
-            let _ = std::fs::remove_file(&incoming);
-            *guard = None;
+            discard(&mut guard);
         }
         if chunk.offset == 0 && guard.as_ref().is_none_or(|slot| slot.session == session) {
             *guard = Some(UploadSlot {
@@ -96,8 +99,7 @@ impl Lane {
 
         let append = receive_chunk(&incoming, chunk, self.limit, body);
         let size = tokio::time::timeout(Duration::from_secs(60), append).await.map_err(|_| {
-            let _ = std::fs::remove_file(&incoming);
-            *guard = None;
+            discard(&mut guard);
             answer(StatusCode::REQUEST_TIMEOUT, "分片上传超时，请重新开始")
         })?.map_err(fail)?;
         if size < chunk.total {
@@ -105,15 +107,14 @@ impl Lane {
         }
 
         if !app.db.session_meta(&session).is_some_and(|m| m.role == "admin") {
-            let _ = std::fs::remove_file(&incoming);
-            *guard = None;
+            discard(&mut guard);
             return Err(answer(StatusCode::UNAUTHORIZED, "应用前会话已失效"));
         }
+        std::fs::rename(&incoming, &staged).map_err(|err| {
+            discard(&mut guard);
+            fail(err)
+        })?;
         *guard = None;
-        if let Err(err) = std::fs::rename(&incoming, &staged) {
-            let _ = std::fs::remove_file(&incoming);
-            return Err(fail(err));
-        }
         Ok((app, staged, permit))
     }
 }

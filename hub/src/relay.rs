@@ -4,10 +4,8 @@ use crate::api::endpoint::*;
 use std::{
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 
-use axum::body::{Body, Bytes};
 use axum::http::HeaderName;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_core::Stream;
@@ -221,9 +219,8 @@ struct Delivery {
 impl Delivery {
     fn hold(payload: Bytes, permit: SemaphorePermit<'static>) -> Self {
         let (release, dropped) = oneshot::channel();
-        tokio::spawn(async move {
+        spawn_reserved(permit, async move {
             let _ = time::timeout(RELAY_TRANSFER_CAP, dropped).await;
-            drop(permit);
         });
         Self { payload: Some(payload), _release: release }
     }

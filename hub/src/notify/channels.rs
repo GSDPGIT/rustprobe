@@ -7,7 +7,7 @@ use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
 
 use super::dispatch::{format_clock, Note};
-use crate::api::{reply, answer, fail, Admin};
+use crate::api::{reply, answer, Admin};
 use crate::db::{NotifyChannelInput, NotifyChannelRow};
 use crate::calendar_zone::Zone;
 
@@ -451,31 +451,23 @@ pub async fn list_channels(Admin(app): Admin) -> Response {
 }
 
 pub async fn save_channel(
-    Admin(app): Admin,
-    target: Option<Path<i64>>,
-    body: Json<NotifyChannelInput>,
-) -> Response {
-    let existing = match target {
-        Some(Path(id)) => match app.db.notify_channel(id) {
-            Ok(Some(row)) => Some((id, !row.secret.is_empty())),
-            Ok(None) => return answer(StatusCode::NOT_FOUND, "通知通道不存在"),
-            Err(err) => return fail(err),
-        },
-        None => None,
-    };
-    let input = match validate_channel(body.0, existing.is_some_and(|(_, has_secret)| has_secret)) {
-        Ok(input) => input,
-        Err(msg) => return answer(StatusCode::BAD_REQUEST, msg),
-    };
-    if let Some((id, _)) = existing {
-        return crate::api::updated(app.db.update_notify_channel(id, &input), id, "通知通道不存在");
-    }
-    reply::field("id", app.db.create_notify_channel(&input))
+    (Admin(app), target): AdminEdit,
+    Json(edit): Json<NotifyChannelInput>,
+) -> ApiResult {
+    let existing = target.map(|Path(id)| {
+        let row = reply::required(app.db.notify_channel(id), StatusCode::NOT_FOUND, "通知通道不存在")?;
+        Ok::<_, Response>((id, !row.secret.is_empty()))
+    }).transpose()?;
+    let input = validate_channel(edit, existing.is_some_and(|(_, secret)| secret))
+        .map_err(|msg| answer(StatusCode::BAD_REQUEST, msg))?;
+    Ok(match existing {
+        Some((id, _)) => crate::api::updated(app.db.update_notify_channel(id, &input), id, "通知通道不存在"),
+        None => reply::field("id", app.db.create_notify_channel(&input)),
+    })
 }
 
 pub async fn delete_channel(
-    Admin(app): Admin,
-    Path(id): Path<i64>,
+    (Admin(app), Path(id)): AdminPath,
 ) -> Response {
     crate::api::changed(app.db.delete_notify_channel(id), Some("通知通道不存在"))
 }

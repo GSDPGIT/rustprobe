@@ -8,8 +8,7 @@
 
 use crate::api::endpoint::*;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, NaiveDateTime, TimeZone};
@@ -694,8 +693,7 @@ pub async fn list_domain_watches(Admin(app): Admin) -> Response {
 }
 
 pub async fn save_domain_watch(
-    Admin(app): Admin,
-    target: Option<Path<i64>>,
+    (Admin(app), target): AdminEdit,
     body: BodyResult<DomainWatchInput>,
 ) -> ApiResult {
     let input = reply::validated(body, validate_domain_watch_body)?;
@@ -712,11 +710,11 @@ pub async fn save_domain_watch(
     }))
 }
 
-pub async fn delete_domain_watch(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_domain_watch((Admin(app), Path(id)): AdminPath) -> Response {
     crate::api::changed(app.db.delete_domain_watch(id), None)
 }
 
-pub async fn check_domain_watch_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn check_domain_watch_now((Admin(app), Path(id)): AdminPath) -> Response {
     let w = match app.db.domain_watch(id) {
         Ok(Some(w)) => w,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -725,7 +723,7 @@ pub async fn check_domain_watch_now(Admin(app): Admin, Path(id): Path<i64>) -> R
     reply::json(check_and_record_watch(&app, &w).await)
 }
 
-pub async fn check_node_rbl_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn check_node_rbl_now((Admin(app), Path(id)): AdminPath) -> Response {
     let node = match app.db.node(id) {
         Ok(Some(n)) => n,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),

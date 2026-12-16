@@ -90,20 +90,27 @@ fn resolve_origin(app: &App, headers: &HeaderMap) -> Result<ExpectedOrigin> {
     })
 }
 
+fn challenge_input(id: &str, client: &str, purpose: Purpose) -> Result<(Vec<u8>, Vec<u8>)> {
+    let credential = decode_b64url(id).context(Shown("凭据 ID 格式无效".into()))?;
+    if purpose == Purpose::Register && !(1..=1024).contains(&credential.len()) {
+        refuse!("凭据 ID 长度无效");
+    }
+    let data = decode_b64url(client).context(Shown("clientDataJSON 编码无效".into()))?;
+    Ok((credential, data))
+}
+
 fn decode_b64url(raw: &str) -> Result<Vec<u8>> {
-    let clean: String = raw
-        .trim()
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            ch => ch,
-        })
-        .collect();
-    URL_SAFE_NO_PAD
-        .decode(clean.as_bytes())
-        .map_err(|e| anyhow!("invalid base64url: {e}"))
+    let input = raw.trim().trim_end_matches('=');
+    // Browser credentials are normally URL-safe already. Only legacy mixed
+    // alphabets need a separate normalized buffer.
+    let normalized;
+    let bytes = if input.contains(['+', '/']) {
+        normalized = input.replace('+', "-").replace('/', "_");
+        normalized.as_bytes()
+    } else {
+        input.as_bytes()
+    };
+    URL_SAFE_NO_PAD.decode(bytes).map_err(|e| anyhow!("invalid base64url: {e}"))
 }
 
 fn check_client_data(
@@ -361,47 +368,37 @@ fn verify_sig(alg: i64, pubkey: &[u8], payload: &[u8], sig: &[u8]) -> bool {
 
 // ---- HTTP Handlers ----
 
-pub async fn passkey_register_start(
-    Admin(app): Admin,
-    headers: HeaderMap,
-) -> Response {
-    let origin = match resolve_origin(&app, &headers) {
-        Ok(o) => o,
-        Err(err) => return fail(err),
-    };
-    let rp_name = app
-        .db
-        .get("site_name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "RustProbe".to_owned());
-    let exclude = match app.db.passkey_cred_ids() {
-        Ok(v) => v,
-        Err(err) => return fail(err),
-    };
+// Resolve the same origin and credential list before consuming a slot in
+// either challenge pool. The two purposes still have distinct permissions.
+fn start_challenge(app: &App, headers: &HeaderMap, purpose: Purpose) -> Result<Value> {
+    let origin = resolve_origin(app, headers)?;
+    let credentials = app.db.passkey_cred_ids()?;
     let rp_id = origin.rp_id.clone();
-    let challenge = app.login.challenges.issue(Purpose::Register, origin);
-    Json(serde_json::json!({
-        "challenge": challenge,
-        "rp_id": rp_id,
-        "rp_name": rp_name,
-        "user_id": URL_SAFE_NO_PAD.encode(USER_HANDLE),
-        "user_name": "admin",
-        "exclude_credentials": exclude,
-    }))
-    .into_response()
+    let challenge = app.login.challenges.issue(purpose, origin);
+    let mut payload = json!({ "challenge": challenge, "rp_id": rp_id });
+    match purpose {
+        Purpose::Login => payload["allow_credentials"] = json!(credentials),
+        Purpose::Register => {
+            let name = app.db.get("site_name").filter(|s| !s.trim().is_empty());
+            payload["rp_name"] = name.unwrap_or_else(|| "RustProbe".into()).into();
+            payload["user_id"] = URL_SAFE_NO_PAD.encode(USER_HANDLE).into();
+            payload["user_name"] = "admin".into();
+            payload["exclude_credentials"] = json!(credentials);
+        }
+    }
+    Ok(payload)
+}
+
+pub async fn passkey_register_start(Admin(app): Admin, headers: HeaderMap) -> Response {
+    reply::json(start_challenge(&app, &headers, Purpose::Register))
 }
 
 fn complete_registration(app: &App, body: PasskeyRegisterFinishBody) -> Result<i64> {
     let clean_name = crate::db::reported_text(body.name.trim(), 64);
     let label = if clean_name.is_empty() { "Passkey".to_owned() } else { clean_name };
 
-    let cred_raw = decode_b64url(&body.credential_id).context(Shown("凭据 ID 格式无效".into()))?;
-    if cred_raw.is_empty() || cred_raw.len() > 1024 {
-        refuse!("凭据 ID 长度无效");
-    }
+    let (cred_raw, cd_raw) = challenge_input(&body.credential_id, &body.client_data_json, Purpose::Register)?;
     let cred_b64 = URL_SAFE_NO_PAD.encode(&cred_raw);
-
-    let cd_raw = decode_b64url(&body.client_data_json).context(Shown("clientDataJSON 编码无效".into()))?;
     let (rp_id, _) = check_client_data(&cd_raw, &app.login.challenges, Purpose::Register)?;
 
     let auth_data = if let Some(att) = body.attestation_object.as_deref().filter(|s| !s.is_empty()) {
@@ -460,7 +457,7 @@ pub async fn list_passkeys(Admin(app): Admin) -> Response {
     reply::field("passkeys", app.db.passkeys())
 }
 
-pub async fn delete_passkey(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_passkey((Admin(app), Path(id)): AdminPath) -> Response {
     crate::api::changed(app.db.delete_passkey(id), Some("Passkey 不存在"))
 }
 
@@ -474,28 +471,12 @@ pub async fn passkey_login_start(
     if !app.db.has_passkeys() {
         return answer(StatusCode::PRECONDITION_FAILED, "没有注册通行密钥");
     }
-    let origin = match resolve_origin(&app, &headers) {
-        Ok(o) => o,
-        Err(err) => return fail(err),
-    };
-    let allow = match app.db.passkey_cred_ids() {
-        Ok(v) => v,
-        Err(err) => return fail(err),
-    };
-    let rp_id = origin.rp_id.clone();
-    let challenge = app.login.challenges.issue(Purpose::Login, origin);
-    Json(serde_json::json!({
-        "challenge": challenge,
-        "rp_id": rp_id,
-        "allow_credentials": allow,
-    }))
-    .into_response()
+    reply::json(start_challenge(&app, &headers, Purpose::Login))
 }
 
 fn verify_assertion(app: &App, body: &PasskeyLoginFinishBody) -> Result<(PasskeyRecord, i64)> {
-    let cred_raw = decode_b64url(&body.credential_id).context(Shown("凭据 ID 格式无效".into()))?;
-    let cred_b64 = URL_SAFE_NO_PAD.encode(&cred_raw);
-    let cd_raw = decode_b64url(&body.client_data_json).context(Shown("clientDataJSON 编码无效".into()))?;
+    let (credential, cd_raw) = challenge_input(&body.credential_id, &body.client_data_json, Purpose::Login)?;
+    let cred_b64 = URL_SAFE_NO_PAD.encode(credential);
     let auth_data = decode_b64url(&body.authenticator_data).context(Shown("authenticatorData 编码无效".into()))?;
     let sig = decode_b64url(&body.signature).context(Shown("签名编码无效".into()))?;
 

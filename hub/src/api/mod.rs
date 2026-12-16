@@ -89,7 +89,7 @@ scenarios! {
 
         async fn save_page(app: &Shared, id: Option<i64>, body: Value) -> anyhow::Result<crate::db::StatusPageRow> {
             let input = Json(serde_json::from_value(body)?);
-            let saved = admin_save_status_page(Admin(app.clone()), id.map(Path), Ok(input)).await.into_response();
+            let saved = admin_save_status_page((Admin(app.clone()), id.map(Path)), Ok(input)).await.into_response();
             assert_eq!(saved.status(), StatusCode::OK);
             Ok(app.db.status_page_by_slug("demo")?.expect("saved demo page"))
         }
@@ -264,7 +264,7 @@ scenarios! {
                 (json!({"title":"Cleared", "node_ids":[]}), vec![]),
             ] {
                 let body = Json(serde_json::from_value(payload)?);
-                let res = admin_save_incident(Admin(app.clone()), id.map(Path), Ok(body)).await.into_response();
+                let res = admin_save_incident((Admin(app.clone()), id.map(Path)), Ok(body)).await.into_response();
                 assert_eq!(res.status(), StatusCode::OK, "incident {id:?}");
                 let incidents = app.db.incidents()?;
                 assert_eq!(incidents.len(), 1);
@@ -279,7 +279,10 @@ scenarios! {
             db.replace_password("before").unwrap();
             db.create_session("existing", Utc::now().timestamp() + 300).unwrap();
             db.set("retention_days", "30").unwrap();
-            let save = |values| save_settings(Admin(app.clone()), HeaderMap::new(), Json(values));
+            let save = |values| {
+                let call = save_settings(Admin(app.clone()), HeaderMap::new(), Json(values));
+                async move { call.await.into_response() }
+            };
             db.execute_for_test("CREATE TEMP TRIGGER stop_test BEFORE INSERT ON setting
           WHEN NEW.key='retention_days' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
             let res = save(json!({"admin_password": "test-settings-rollback", "public_page": "off", "retention_days": "7"})).await;

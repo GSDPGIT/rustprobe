@@ -4,7 +4,6 @@ use crate::api::endpoint::*;
 use std::{
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 #[path = "backup_format.rs"]
@@ -387,8 +386,7 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
     let app = app.clone();
     // The operation can outlive the HTTP request that started it. Keep its
     // concurrency permit and status update with the operation in that case.
-    tokio::spawn(async move {
-        let _permit = permit;
+    spawn_reserved(permit, async move {
         let result = create_and_upload(&app).await;
         let (finished_at, status, receipt) = match &result {
             Ok(receipt) => (

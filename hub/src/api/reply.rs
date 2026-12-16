@@ -30,6 +30,12 @@ pub(crate) fn inserted<T: Serialize>(
     })
 }
 
+pub(crate) fn required<T>(
+    lookup: anyhow::Result<Option<T>>, status: StatusCode, missing: &'static str,
+) -> ApiResult<T> {
+    lookup.map_err(fail)?.ok_or_else(|| answer(status, missing))
+}
+
 pub(crate) fn ok() -> Response {
     Json(json!({ "ok": true })).into_response()
 }

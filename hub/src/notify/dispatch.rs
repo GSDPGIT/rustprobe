@@ -514,33 +514,25 @@ pub async fn test(Admin(app): Admin) -> Response {
     }).await
 }
 
-pub async fn test_channel(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let row = match app.db.notify_channel(id) {
-        Ok(Some(r)) => r,
-        Ok(None) => return answer(StatusCode::NOT_FOUND, "通知通道不存在"),
-        Err(err) => return fail(err),
-    };
-    let Some(target) = build_target(&app, &row) else {
-        return answer(StatusCode::BAD_REQUEST, "该通知通道配置不完整");
-    };
+pub async fn test_channel((Admin(app), Path(id)): AdminPath) -> ApiResult {
+    let row = reply::required(app.db.notify_channel(id), StatusCode::NOT_FOUND, "通知通道不存在")?;
+    let target = build_target(&app, &row)
+        .ok_or_else(|| answer(StatusCode::BAD_REQUEST, "该通知通道配置不完整"))?;
     let note = Note::test(format!("通道「{}」连接正常", row.name));
-    send_direct_batch(&app, &[target], &note, NO_TARGETS, || {
+    Ok(send_direct_batch(&app, &[target], &note, NO_TARGETS, || {
         Json(json!({ "ok": true, "sent": [row.name] })).into_response()
-    }).await
+    }).await)
 }
 
-pub async fn digest_test(Admin(app): Admin) -> Response {
-    let mut note = match db_blocking(|| build_fleet_digest(&app, Utc::now())) {
-        Ok(n) => n,
-        Err(err) => return fail(err),
-    };
+pub async fn digest_test(Admin(app): Admin) -> ApiResult {
+    let mut note = db_blocking(|| build_fleet_digest(&app, Utc::now())).map_err(fail)?;
     let mut targets = resolve_targets(&app, &note);
     if targets.is_empty() {
         let event = std::mem::replace(&mut note.event, "test");
         targets = resolve_targets(&app, &note);
         note.event = event;
     }
-    send_direct_batch(&app, &targets, &note, NO_TARGETS, reply::ok).await
+    Ok(send_direct_batch(&app, &targets, &note, NO_TARGETS, reply::ok).await)
 }
 
 pub async fn list_logs(Admin(app): Admin) -> Response {
@@ -551,20 +543,15 @@ pub async fn clear_logs(Admin(app): Admin) -> Response {
     reply::acknowledge(db_blocking(|| app.db.clear_alert_logs()))
 }
 
-pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
-    let row = match db_blocking(|| app.db.alert_log(id)) {
-        Ok(Some(l)) => l,
-        Ok(None) => return answer(StatusCode::NOT_FOUND, "告警记录不存在"),
-        Err(err) => return fail(err),
-    };
+pub async fn retry_log((Admin(app), Path(id)): AdminPath) -> ApiResult {
+    let logged = db_blocking(|| app.db.alert_log(id));
+    let row = reply::required(logged, StatusCode::NOT_FOUND, "告警记录不存在")?;
     let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now());
     note.node = row.node_name;
     let targets: Vec<Target> = if row.channel_id > 0 {
-        match db_blocking(|| app.db.notify_channel(row.channel_id)) {
-            Ok(Some(ch)) => build_target(&app, &ch).into_iter().collect(),
-            Ok(None) => return answer(StatusCode::BAD_REQUEST, "原通知通道已被删除"),
-            Err(err) => return fail(err),
-        }
+        let original = db_blocking(|| app.db.notify_channel(row.channel_id));
+        let channel = reply::required(original, StatusCode::BAD_REQUEST, "原通知通道已被删除")?;
+        build_target(&app, &channel).into_iter().collect()
     } else {
         let mut matched: Vec<Target> = legacy_targets(&app)
             .into_iter()
@@ -575,5 +562,5 @@ pub async fn retry_log(Admin(app): Admin, Path(id): Path<i64>) -> Response {
         }
         matched
     };
-    send_direct_batch(&app, &targets, &note, "没有找到可重试的通知渠道", reply::ok).await
+    Ok(send_direct_batch(&app, &targets, &note, "没有找到可重试的通知渠道", reply::ok).await)
 }

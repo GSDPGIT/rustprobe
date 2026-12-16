@@ -6,9 +6,8 @@ use super::flow::{Digest, Result, Semaphore, Sha256};
 use crate::api::endpoint::*;
 use std::{
     collections::HashMap,
-    net::IpAddr,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use argon2::{
@@ -18,7 +17,7 @@ use argon2::{
 use ring::hmac;
 
 use super::totp::{consume_recovery_code, decode_base32, verify_totp_step, TOTP_LAST_STEP, TOTP_SECRET};
-use crate::api::{answer, fail, json_answer};
+use crate::api::{answer, fail, json_answer, reply};
 use crate::db::SessionMeta;
 
 pub const COOKIE: &str = "rustprobe_session";
@@ -286,40 +285,34 @@ impl<'a> SignIn<'a> {
 pub async fn login(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     Json(body): Json<LoginBody>,
-) -> Response {
-    let Some(attempt) = SignIn::begin(&app, &headers, peer.ip()) else { return SignIn::limited() };
-    let Ok(_permit) = ARGON2_GATE.try_acquire() else { return SignIn::limited() };
+) -> ApiResult {
+    let attempt = SignIn::begin(&app, &headers, peer.ip()).ok_or_else(SignIn::limited)?;
+    let _permit = ARGON2_GATE.try_acquire().map_err(|_| SignIn::limited())?;
 
     let uname = body.username.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
     if !uname.is_empty() && uname != "admin" {
         return login_sub_account(attempt, &uname, body.password).await;
     }
 
-    let stored_hash = match app.db.auth_setting("admin_password_hash") {
-        Ok(Some(h)) => h,
-        Ok(None) => return answer(StatusCode::FORBIDDEN, "没有设置应急密码，无法用密码登录"),
-        Err(err) => return fail(err),
-    };
-    let pw = body.password;
-    let expected = stored_hash.clone();
-    let ok = match tokio::task::spawn_blocking(move || check_password(&pw, &stored_hash)).await {
-        Ok(v) => v,
-        Err(err) => return fail(err),
-    };
-    if !ok {
-        return attempt.rejected("密码错误");
+    let stored = app.db.auth_setting("admin_password_hash");
+    let expected = reply::required(stored, StatusCode::FORBIDDEN, "没有设置应急密码，无法用密码登录")?;
+    let hashed = expected.clone();
+    let password = body.password;
+    let accepted = tokio::task::spawn_blocking(move || check_password(&password, &hashed)).await.map_err(fail)?;
+    if !accepted {
+        return Err(attempt.rejected("密码错误"));
     }
 
     if let Some(secret_b32) = app.db.get(TOTP_SECRET).filter(|s| !s.is_empty()) {
         let code = body.totp_code.as_deref().map(str::trim).unwrap_or("");
         if code.is_empty() {
-            return json_answer(
+            return Err(json_answer(
                 StatusCode::PRECONDITION_REQUIRED,
                 json!({
                     "totp_required": true,
                     "error": "请输入两步验证动态口令",
                 }),
-            );
+            ));
         }
         let step = decode_base32(&secret_b32).and_then(|secret| {
             let _lock = crate::db::lock(&app.login.totp_step_lock);
@@ -327,63 +320,44 @@ pub async fn login(
             let current = verify_totp_step(&secret, code, crate::unix_now(), previous)?;
             Some(app.db.set(TOTP_LAST_STEP, &current.to_string()))
         });
-        match step.map_or_else(|| consume_recovery_code(&app, code), |written| written.map(|_| true)) {
-            Ok(false) => return attempt.rejected("动态口令或恢复码错误"),
-            Err(err) => return fail(err),
-            Ok(true) => (),
+        let consumed = step.map_or_else(|| consume_recovery_code(&app, code), |written| written.map(|_| true));
+        if !consumed.map_err(fail)? {
+            return Err(attempt.rejected("动态口令或恢复码错误"));
         }
     }
 
     attempt.verified();
-    let stored = issue_cookie(&app, &headers, |grant| {
+    let (_, cookie) = issue_cookie(&app, &headers, |grant| {
         let valid = grant.password(&app.db.conn(), &expected)?;
         validate!(valid, "登录凭据已变化，请重新登录")
-    });
-    stored.map_or_else(fail, |(_, cookie)| {
-        attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"}))
-    })
+    }).map_err(fail)?;
+    Ok(attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"})))
 }
 
-async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Response {
+async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> ApiResult {
     let app = attempt.app;
-    let record = match app.db.panel_user_by_username(uname) {
-        Ok(u) => u,
-        Err(err) => return fail(err),
-    };
-    let stored = record.as_ref().map(|u| u.password_hash.clone()).unwrap_or_default();
-    let exists = !stored.is_empty();
-    let opt_hash = exists.then_some(stored);
-
-    let ok = match tokio::task::spawn_blocking(move || {
+    let record = app.db.panel_user_by_username(uname).map_err(fail)?;
+    let opt_hash = record.as_ref().map(|u| u.password_hash.clone()).filter(|s| !s.is_empty());
+    let ok = tokio::task::spawn_blocking(move || {
         static TIMING_GUARD: OnceLock<String> = OnceLock::new();
         let target = opt_hash.as_deref().unwrap_or_else(|| {
             TIMING_GUARD
                 .get_or_init(|| hash_password("rustprobe-dummy-timing-guard").unwrap_or_default())
                 .as_str()
         });
-        check_password(&pw, target)
-    })
-    .await
-    {
-        Ok(v) => exists && v,
-        Err(err) => return fail(err),
-    };
-
-    let Some(user) = record.filter(|_| ok) else {
-        return attempt.rejected("用户名或密码错误");
-    };
-    let created = issue_cookie(app, attempt.headers, |grant| {
+        // Always run the verification, including unknown or disabled users.
+        let matches = check_password(&pw, target);
+        opt_hash.is_some() && matches
+    }).await.map_err(fail)?;
+    let user = record.filter(|_| ok).ok_or_else(|| attempt.rejected("用户名或密码错误"))?;
+    let (meta, cookie) = issue_cookie(app, attempt.headers, |grant| {
         grant.panel_user(&app.db, user.id, uname, &user.password_hash)
-    });
-    let (meta, cookie) = match created {
-        Ok((Some(meta), cookie)) => (meta, cookie),
-        Ok((None, _)) => return answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"),
-        Err(err) => return fail(err),
-    };
+    }).map_err(fail)?;
+    let meta = meta.ok_or_else(|| answer(StatusCode::UNAUTHORIZED, "登录凭据已变化，请重新登录"))?;
     attempt.verified();
     let _ = app.db.touch_panel_user_login(user.id, crate::unix_now());
     let profile = json!({"ok": true, "role": meta.role, "username": meta.username});
-    attempt.complete(&format!("子账号 ({})", meta.username), cookie, profile)
+    Ok(attempt.complete(&format!("子账号 ({})", meta.username), cookie, profile))
 }
 
 pub async fn logout((State(app), headers): SiteRequest) -> Response {

@@ -1,13 +1,9 @@
 //! One-shot telemetry for explicitly configured path-capable agents.
 
 use crate::api::endpoint::*;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, Weak}};
 
-use serde_json::value::RawValue;
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
+use tokio::{sync::{mpsc, oneshot}, time::Instant};
 
 use crate::api::{answer, fail, Admin, BodyResult};
 use crate::db::lock;

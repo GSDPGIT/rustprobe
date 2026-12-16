@@ -40,8 +40,7 @@ pub async fn list_push_checks(viewer: ViewerUser, State(app): State<Shared>) -> 
 }
 
 pub async fn save_push_check(
-    Admin(app): Admin,
-    target: Option<Path<i64>>,
+    (Admin(app), target): AdminEdit,
     body: super::BodyResult<PushCheckInput>,
 ) -> ApiResult {
     let input = reply::input(body, "被动心跳监控参数格式不对")?.prepare()?;

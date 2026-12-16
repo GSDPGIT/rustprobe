@@ -8,8 +8,8 @@ use crate::api::endpoint::*;
 use reqwest::{RequestBuilder, Response as ProviderResponse};
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::{Duration, Instant},
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Instant,
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -400,8 +400,7 @@ pub fn trigger_for_node(app: Shared, node_id: i64) {
     if rules.is_empty() {
         return;
     }
-    tokio::spawn(async move {
-        let _permit = permit;
+    spawn_reserved(permit, async move {
         for rule in rules {
             let _ = sync_rule_and_record(&app, rule.id).await;
         }
@@ -484,8 +483,7 @@ pub async fn list_ddns_rules(Admin(app): Admin) -> Response {
 }
 
 pub async fn save_ddns_rule(
-    Admin(app): Admin,
-    target: Option<Path<i64>>,
+    (Admin(app), target): AdminEdit,
     body: BodyResult<DdnsRuleInput>,
 ) -> ApiResult {
     let input = reply::validated(body, |edit| validate_ddns_body(edit, target.is_none()))?;
@@ -505,14 +503,14 @@ pub async fn save_ddns_rule(
     }))
 }
 
-pub async fn delete_ddns_rule(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_ddns_rule((Admin(app), Path(id)): AdminPath) -> Response {
     match edit_permit().await {
         Ok(_permit) => crate::api::changed(app.db.delete_ddns_rule(id), None),
         Err(response) => response,
     }
 }
 
-pub async fn sync_ddns_rule_now(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn sync_ddns_rule_now((Admin(app), Path(id)): AdminPath) -> Response {
     let _permit = match edit_permit().await {
         Ok(permit) => permit,
         Err(response) => return response,

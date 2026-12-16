@@ -212,14 +212,10 @@ pub async fn save_settings(
     Admin(app): Admin,
     headers: HeaderMap,
     Json(payload): Json<Value>,
-) -> Response {
-    let Some(entries) = payload.as_object() else {
-        return bad("设置格式不对");
-    };
-    for (key, value) in entries {
-        if let Some(err_msg) = validate_setting(&app, key, value) {
-            return bad(&err_msg);
-        }
+) -> ApiResult {
+    let entries = payload.as_object().ok_or_else(|| bad("设置格式不对"))?;
+    if let Some(message) = entries.iter().find_map(|(key, value)| validate_setting(&app, key, value)) {
+        return Err(bad(&message));
     }
 
     let mut edits = Vec::with_capacity(entries.len());
@@ -229,11 +225,8 @@ pub async fn save_settings(
         let normalized = match key.as_str() {
             "admin_password" => {
                 let password = text.to_owned();
-                match tokio::task::spawn_blocking(move || hash_password(&password)).await {
-                    Ok(Ok(hash)) => digest = Some(hash),
-                    Ok(Err(err)) => return fail(err),
-                    Err(err) => return fail(err),
-                }
+                let hash = tokio::task::spawn_blocking(move || hash_password(&password)).await.map_err(fail)?;
+                digest = Some(hash.map_err(fail)?);
                 continue;
             }
             "site_url" => text.trim().trim_end_matches('/'),
@@ -242,11 +235,8 @@ pub async fn save_settings(
         };
         edits.push((key.as_str(), normalized));
     }
-    let replacement_cookie = match save_panel_settings(&app, &headers, &edits, digest.as_deref()) {
-        Ok(cookie) => cookie,
-        Err(err) => return fail(err),
-    };
-    with_cookies(Json(json!({ "ok": true })), [replacement_cookie])
+    let cookie = save_panel_settings(&app, &headers, &edits, digest.as_deref()).map_err(fail)?;
+    Ok(with_cookies(Json(json!({ "ok": true })), [cookie]))
 }
 
 scenarios!(@group task (app = crate::Shared::new(crate::App::isolated())) {

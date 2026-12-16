@@ -109,7 +109,7 @@ mod fixture {
 
     pub async fn password(app: &Shared, user: Option<&str>, secret: &str) -> Response {
         let body = LoginBody { username: user.map(str::to_owned), password: secret.into(), totp_code: None };
-        login(peer(app, HeaderMap::new()), Json(body)).await
+        login(peer(app, HeaderMap::new()), Json(body)).await.into_response()
     }
 
     pub fn cookies(response: &Response) -> impl Iterator<Item = &str> {

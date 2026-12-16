@@ -22,6 +22,9 @@ pub(crate) use crate::{App, Shared};
 // Only for routes with the mandatory administrator check, before path
 // decoding. Optional and role-dependent extractors stay explicit.
 pub(crate) type AdminPath<T = i64> = (super::Admin, Path<T>);
+// A collection POST and an item PUT share the same required guard.
+// Only path extraction is optional; it never changes authorization.
+pub(crate) type AdminEdit = (super::Admin, Option<Path<i64>>);
 pub(crate) type SiteRequest = (State<Shared>, HeaderMap);
 pub(crate) type PeerRequest = (State<Shared>, ConnectInfo<std::net::SocketAddr>, HeaderMap);
 
@@ -33,6 +36,18 @@ pub const MAX_FRAME: usize = 64 * 1024;
 
 pub(crate) fn bounded_socket(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
     upgrade.read_buffer_size(4 * 1024).max_message_size(MAX_FRAME)
+}
+
+// The worker, not the request, owns the permit. Dropping a JoinHandle
+// detaches the task; capacity returns only on completion or cancellation.
+pub(crate) fn spawn_reserved<T: Send + 'static>(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    job: impl std::future::Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(async move {
+        let _lease = permit;
+        job.await
+    })
 }
 
 // Per-connection probe reports and process-wide tool requests both

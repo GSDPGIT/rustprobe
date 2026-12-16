@@ -45,8 +45,7 @@ pub async fn list_users(Admin(app): Admin) -> Response {
 }
 
 pub async fn save_user(
-    Admin(app): Admin,
-    target: Option<Path<i64>>,
+    (Admin(app), target): AdminEdit,
     body: BodyResult<PanelUserBody>,
 ) -> ApiResult {
     let user = reply::validated(body, PanelUserBody::validate)?;
@@ -60,7 +59,7 @@ pub async fn save_user(
         .map_err(fail)
 }
 
-pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
+pub async fn delete_user((Admin(app), Path(id)): AdminPath) -> Response {
     crate::api::changed(app.db.delete_panel_user(id), None)
 }
 
@@ -76,8 +75,7 @@ scenarios!(@group task {
         let _guard = GATE_LOCK.lock().await;
         let app = std::sync::Arc::new(crate::App::isolated());
         let res = save_user(
-            Admin(app.clone()),
-            None,
+            (Admin(app.clone()), None),
             Ok(Json(PanelUserBody {
                 username: "Ops_Alice".into(),
                 password: "operator-password-123".into(),

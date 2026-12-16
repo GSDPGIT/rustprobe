@@ -277,8 +277,7 @@ macro_rules! publication {
         }
 
         pub async fn $save(
-            Admin(app): Admin,
-            target: Option<Path<i64>>,
+            (Admin(app), target): AdminEdit,
             request: super::BodyResult<$body>,
         ) -> ApiResult {
             let payload = reply::input(request, concat!($label, "参数格式不对"))?;
