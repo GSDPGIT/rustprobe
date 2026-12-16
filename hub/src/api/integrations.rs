@@ -18,21 +18,21 @@ use crate::db::{self, Traffic};
 
 // ---- SVG Status Badges ----
 
-input_models! {
-    pub(crate) BadgeQuery + Default {
-        theme: Option<String>,
-        label: Option<String>,
+input_models! { @query
+    pub(crate) BadgeQuery {
+        theme: String,
+        label: String,
     }
 }
 
 fn badge_text(text: &str) -> (String, u32) {
     let mut width = 0.0_f64;
     let escaped = reply::markup(text, "&#39;", |c| {
-        if c.is_control() {
-            return false;
+        let printable = !c.is_control();
+        if printable {
+            width += if c.is_ascii() { 6.7 } else { 12.2 };
         }
-        width += if c.is_ascii() { 6.7 } else { 12.2 };
-        true
+        printable
     });
     (escaped, width.ceil() as u32)
 }
@@ -181,13 +181,8 @@ pub async fn badge_node(State(app): State<Shared>, (Path(tail), Query(query)): N
 // ---- Scoped API Keys, Prometheus, Fleet & Widget APIs ----
 
 fn has_scope_access(app: &App, headers: &HeaderMap, scope: &str) -> bool {
-    if !is_foreign_origin(headers) && authed(app, headers) {
-        return true;
-    }
-    let Some(token) = agent_ws::bearer(headers) else {
-        return false;
-    };
-    app.db.verify_api_key(token, scope).unwrap_or(false)
+    (!is_foreign_origin(headers) && authed(app, headers))
+        || agent_ws::bearer(headers).is_some_and(|token| app.db.verify_api_key(token, scope).unwrap_or(false))
 }
 
 input_models! {
@@ -483,9 +478,7 @@ struct VerifiedOps {
     req_id: String,
     action: String,
     identity: agent_ws::OpsIdentity,
-    payload_b64: String,
-    sig_b64: String,
-    pubkey_b64: String,
+    command: agent_ws::SignedCommand,
 }
 
 fn verify_signed_ops(app: &App, req: &OpsRequest) -> Result<VerifiedOps, (StatusCode, String)> {
@@ -555,9 +548,11 @@ fn verify_signed_ops(app: &App, req: &OpsRequest) -> Result<VerifiedOps, (Status
             node: parsed.node,
             deployment: parsed.deployment,
         },
-        payload_b64: payload_b64.to_owned(),
-        sig_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig),
-        pubkey_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pubkey),
+        command: agent_ws::SignedCommand {
+            payload_b64: payload_b64.to_owned(),
+            sig_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig),
+            pubkey_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pubkey),
+        },
     })
 }
 
@@ -569,15 +564,9 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
         status: status.to_owned(),
         data: Value::Null,
     };
-    let session = app.agents()
-        .get(&node_id)
-        .and_then(|agent| {
-            if agent.ops_identity.as_ref() == Some(&verified.identity) {
-                Some(agent.session)
-            } else {
-                None
-            }
-        });
+    let session = app.agents().get(&node_id)
+        .filter(|a| a.ops_identity.as_ref() == Some(&verified.identity))
+        .map(|a| a.session);
     let Some(session_id) = session else {
         return err_reply("not_dispatched", "节点离线、未启用签名运维或指令签给了其他节点");
     };
@@ -595,14 +584,7 @@ async fn send_ops_and_wait(app: Shared, node_id: i64, verified: VerifiedOps) -> 
         waiters.insert(key.clone(), tx);
     }
 
-    if !agent_ws::send_ops_exec(
-        &app,
-        node_id,
-        session_id,
-        &verified.payload_b64,
-        &verified.sig_b64,
-        &verified.pubkey_b64,
-    ) {
+    if !agent_ws::send_ops_exec(&app, (node_id, session_id), &verified.command) {
         db::lock(&app.fleet.replies).remove(&key);
         return err_reply("not_dispatched", "节点通道繁忙或已断开");
     }

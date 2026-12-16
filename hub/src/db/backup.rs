@@ -56,9 +56,8 @@ impl Db {
 
     /// Exports a consistent compacted snapshot to `dest` with `0600` owner-only permissions.
     pub(crate) fn backup_into(&self, dest: &str) -> Result<()> {
-        crate::backup_remote::private_file(dest)?;
-        open_read_only(&self.file())?.execute("VACUUM INTO ?1", [dest])?;
-        Ok(())
+        crate::crypto::private_file(dest)?;
+        apply_sql(&open_read_only(&self.file())?, "VACUUM INTO ?1", [dest])
     }
 
     /// Runs `VACUUM` + best-effort WAL truncation, returning reclaimed disk bytes.

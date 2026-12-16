@@ -4,7 +4,7 @@ use super::sql::*;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime};
 
-use super::models::{map_node_row, Node, NodePatch, Traffic, TrafficPatch, Transfer};
+use super::models::{counter_columns, map_node_row, Node, NodePatch, Traffic, TrafficPatch, Transfer};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
@@ -36,8 +36,7 @@ impl Sequence {
     }
 
     fn check_len(ids: &[i64], count: usize) -> Result<()> {
-        require!(count == ids.len(), "列表已在别处改动，刷新后再排序");
-        Ok(())
+        validate!(count == ids.len(), "列表已在别处改动，刷新后再排序")
     }
 }
 
@@ -98,11 +97,6 @@ fn next_reset(day: NaiveDate, reset_day: u32, reset_time: u32, zone: &Zone) -> i
     zone.instant(month_anchor(next, reset_day).and_time(reset_clock(reset_time))).timestamp()
 }
 
-// Keep the accounting, list and single-node reads on one column order.
-macro_rules! counter_columns {
-    () => { "t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start, t.day_rx, t.day_tx" };
-}
-
 #[derive(PartialEq)]
 struct Schedule {
     day: u32,
@@ -122,25 +116,6 @@ impl Schedule {
 }
 
 impl Traffic {
-    // The list projection supplies a day-match flag after the counters.
-    // Accounting reads keep both pairs for rollover, without that extra column.
-    fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
-        let pair = |index: usize| -> rusqlite::Result<(i64, i64)> {
-            Ok((row.get(index)?, row.get(index + 1)?))
-        };
-        let mut counters = Self { month_start: row.get(base + 4)?, ..Self::default() };
-        (counters.total_rx, counters.total_tx) = pair(base)?;
-        if let Some(period) = active.filter(|&p| p != counters.month_start) {
-            period.clone_into(&mut counters.month_start);
-        } else {
-            (counters.month_rx, counters.month_tx) = pair(base + 2)?;
-        }
-        if active.is_none() || row.get::<_, bool>(base + 7)? {
-            (counters.day_rx, counters.day_tx) = pair(base + 5)?;
-        }
-        Ok(counters)
-    }
-
     fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
         let same_month = period == self.month_start;
         for (incoming, outgoing, keep) in [
@@ -426,8 +401,7 @@ impl Db {
             tx,
             "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
             [id],
-        )?;
-        Ok(id)
+        ).map(|()| id)
     }
 
     pub(crate) fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
@@ -449,19 +423,18 @@ impl Db {
         if let Some(early) = check_registration_gate(&self.auth_reader(), &digest)? {
             return Ok(early);
         }
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(outcome) = check_registration_gate(&tx, &digest)? {
-            return Ok(outcome);
-        }
-        let used: i64 = setting(&tx, "register_used")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        if used >= crate::api::REGISTER_LIMIT {
-            return Ok(Registration::Full);
-        }
-        let id = self.insert_node(&tx, node, token)?;
-        put_setting(&tx, "register_used", &(used + 1).to_string())?;
-        self.commit_issued(tx, "node", id)?;
-        Ok(Registration::Created)
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if let Some(outcome) = check_registration_gate(&tx, &digest)? {
+                return Ok(outcome);
+            }
+            let used: i64 = setting(&tx, "register_used")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+            if used >= crate::api::REGISTER_LIMIT {
+                return Ok(Registration::Full);
+            }
+            let id = self.insert_node(&tx, node, token)?;
+            put_setting(&tx, "register_used", &(used + 1).to_string())?;
+            self.commit_issued(tx, "node", id).map(|_| Registration::Created)
+        })
     }
 
     // A minute sample and its heartbeat share the writer. Release it
@@ -478,11 +451,6 @@ impl Db {
                    swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
                    WHERE id = ?1";
         apply_sql(&batch.writer, sql, (id, ts, memory, swap, disk))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
-        self.update_nodes(&[id], patch)
     }
 
     pub(crate) fn update_nodes(&self, ids: &[i64], patch: &NodePatch) -> Result<bool> {
@@ -655,13 +623,6 @@ impl Db {
             }
             Some(result)
         }).unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stored_traffic(&self, node_id: i64) -> Traffic {
-        let sql = concat!("SELECT ", counter_columns!(), " FROM traffic t WHERE node_id = ?1");
-        let decode = |row: &Row<'_>| Traffic::read(row, 0, None);
-        self.conn().query_row(sql, [node_id], decode).expect("traffic row exists")
     }
 
     pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<Traffic> {

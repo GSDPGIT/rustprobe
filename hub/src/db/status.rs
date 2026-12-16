@@ -11,6 +11,15 @@ use super::models::{
 };
 use super::schema::next_id;
 
+/// The same endpoint, scope and proof of ownership are used for
+/// registration, status reads and cancellation.
+pub(crate) struct PushClaim<'a> {
+    pub scope: &'a str,
+    pub endpoint: &'a str,
+    pub auth: &'a str,
+    pub session: Option<&'a str>,
+}
+
 fn subscription_limit(
     conn: &Connection,
     count: &str,
@@ -19,8 +28,7 @@ fn subscription_limit(
     message: &str,
 ) -> Result<()> {
     let total = scalar::<i64>(conn, count, [filter])?;
-    require!(total < cap, "{message}");
-    Ok(())
+    validate!(total < cap, "{message}")
 }
 
 impl Db {
@@ -61,8 +69,7 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, crate::unix_now()],
         )
-        .map_err(super::constraint("该状态页路径 slug 已被占用"))?;
-        Ok(id)
+        .map_err(super::constraint("该状态页路径 slug 已被占用")).map(|_| id)
     }
 
     pub(crate) fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
@@ -142,8 +149,7 @@ impl Db {
                 "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![id, input.title, input.body, input.severity, input.status, input.page_slug, node_csv, now, now, resolved_at],
-            )?;
-            Ok(id)
+            ).map(|()| id)
         })
     }
 
@@ -206,47 +212,46 @@ impl Db {
     ) -> Result<i64> {
         let sealed = self.keyring.seal(target)?;
         let mask = mask_subscriber_target(target);
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-
-        let duplicate = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2"
-            )?;
-            let mut rows = stmt.query((page_slug, kind))?;
-            let mut found = None;
-            while let Some(row) = rows.next()? {
-                if self.keyring.open(row.get_ref(1)?.as_str()?) == target {
-                    let id = row.get(0)?;
-                    if row.get_ref(2)?.as_str()? == source_hash {
-                        return Ok(id);
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let duplicate = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2"
+                )?;
+                let mut rows = stmt.query((page_slug, kind))?;
+                let mut found = None;
+                while let Some(row) = rows.next()? {
+                    if self.keyring.open(row.get_ref(1)?.as_str()?) == target {
+                        let id = row.get(0)?;
+                        if row.get_ref(2)?.as_str()? == source_hash {
+                            return Ok(id);
+                        }
+                        found = Some(id);
+                        break;
                     }
-                    found = Some(id);
-                    break;
                 }
+                found
+            };
+            if !source_hash.is_empty() {
+                subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE source_hash = ?1",
+                    source_hash, Self::MAX_STATUS_SUBSCRIBERS_PER_SOURCE, "该来源的状态页订阅数量已达上限")?;
             }
-            found
-        };
-        if !source_hash.is_empty() {
-            subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE source_hash = ?1",
-                source_hash, Self::MAX_STATUS_SUBSCRIBERS_PER_SOURCE, "该来源的状态页订阅数量已达上限")?;
-        }
-        if let Some(id) = duplicate {
-            return Ok(id);
-        }
-        subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE page_slug = ?1",
-            page_slug, Self::MAX_STATUS_SUBSCRIBERS_PER_PAGE, "单个状态页订阅数量已达上限")?;
-        super::check_capacity(&tx, "status_subscriber", Self::MAX_STATUS_SUBSCRIBERS_GLOBAL,
-            |_| "全局状态页订阅数量已达上限".to_owned())?;
+            if let Some(id) = duplicate {
+                return Ok(id);
+            }
+            subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE page_slug = ?1",
+                page_slug, Self::MAX_STATUS_SUBSCRIBERS_PER_PAGE, "单个状态页订阅数量已达上限")?;
+            super::check_capacity(&tx, "status_subscriber", Self::MAX_STATUS_SUBSCRIBERS_GLOBAL,
+                |_| "全局状态页订阅数量已达上限".to_owned())?;
 
-        let id = next_id(&tx, "status_subscriber")?;
-        apply_sql(
-            &tx,
-            "INSERT INTO status_subscriber (id, page_slug, kind, target_enc, target_mask, source_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, page_slug, kind, sealed, mask, source_hash, crate::unix_now()],
-        )?;
-        self.commit_issued(tx, "status_subscriber", id)
+            let id = next_id(&tx, "status_subscriber")?;
+            apply_sql(
+                &tx,
+                "INSERT INTO status_subscriber (id, page_slug, kind, target_enc, target_mask, source_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, page_slug, kind, sealed, mask, source_hash, crate::unix_now()],
+            )?;
+            self.commit_issued(tx, "status_subscriber", id)
+        })
     }
 
     delete_by_id!(delete_status_subscriber, status_subscriber);
@@ -258,62 +263,32 @@ impl Db {
         })
     }
 
-    pub(crate) fn upsert_webpush_sub(
-        &self,
-        scope: &str,
-        endpoint: &str,
-        p256dh: &str,
-        auth: &str,
-        session: Option<&str>,
+    pub(crate) fn register_push(
+        &self, claim: PushClaim<'_>, p256dh: &str, source: Option<IpAddr>,
     ) -> Result<i64> {
-        self.save_webpush_sub(scope, endpoint, p256dh, auth, session, "")
-    }
-
-    pub(crate) fn upsert_webpush_sub_from_client(
-        &self,
-        scope: &str,
-        endpoint: &str,
-        p256dh: &str,
-        auth: &str,
-        source: IpAddr,
-    ) -> Result<i64> {
-        let digest = self.hmac_source_bucket("webpush-subscription-source-v1", source);
-        self.save_webpush_sub(scope, endpoint, p256dh, auth, None, &digest)
-    }
-
-    fn save_webpush_sub(
-        &self,
-        scope: &str,
-        endpoint: &str,
-        p256dh: &str,
-        auth: &str,
-        session: Option<&str>,
-        source_hash: &str,
-    ) -> Result<i64> {
+        let PushClaim { scope, endpoint, auth, session } = claim;
+        let digest = source.map(|ip| self.hmac_source_bucket("webpush-subscription-source-v1", ip));
+        let source_hash = digest.as_deref().unwrap_or_default();
         let p256dh_enc = self.keyring.seal(p256dh)?;
         let auth_enc = self.keyring.seal(auth)?;
         self.write(TransactionBehavior::Immediate, |tx| {
             let now = crate::unix_now();
             let is_admin = scope == "admin";
-
-            if !is_admin {
-                let Some(slug) = scope.strip_prefix("status:") else {
-                    refuse!("状态页不存在");
-                };
-                let exists: bool =
-                    tx.query_row("SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug], |r| r.get(0))?;
-                require!(exists, "状态页不存在");
-            }
-
             let owner_sess = session.filter(|_| is_admin).unwrap_or_default();
-            if is_admin {
-                let valid_admin: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session WHERE token_hash = ?1 AND expires_at > ?2
-                        AND role = 'admin' AND source <> '')",
-                    params![owner_sess, now],
-                    |r| r.get(0),
-                )?;
-                require!(valid_admin, "订阅管理端告警需要管理员会话");
+            match scope {
+                "admin" => {
+                    let valid: bool = scalar(tx,
+                        "SELECT EXISTS(SELECT 1 FROM session WHERE token_hash = ?1 AND expires_at > ?2
+                            AND role = 'admin' AND source <> '')",
+                        (owner_sess, now),
+                    )?;
+                    require!(valid, "订阅管理端告警需要管理员会话");
+                }
+                page => {
+                    let Some(slug) = page.strip_prefix("status:") else { refuse!("状态页不存在") };
+                    let exists: bool = scalar(tx, "SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug])?;
+                    require!(exists, "状态页不存在");
+                }
             }
 
             apply_sql(
@@ -365,13 +340,12 @@ impl Db {
                 "INSERT INTO webpush_subscription (id, scope, endpoint, p256dh, auth, admin_session, source_hash, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![id, scope, endpoint, p256dh_enc, auth_enc, owner_sess, stored_src, now],
-            )?;
-            Ok(id)
+            ).map(|()| id)
         })
     }
 
     pub(crate) fn webpush_delivery_allowed(&self, id: i64) -> Result<bool> {
-        Ok(self.reader().query_row(
+        scalar(&self.reader(),
             "SELECT EXISTS(
                SELECT 1 FROM webpush_subscription w WHERE w.id = ?1 AND (
                    (w.scope LIKE 'status:%' AND EXISTS (SELECT 1 FROM status_page WHERE slug = substr(w.scope, 8)))
@@ -382,47 +356,32 @@ impl Db {
                )
              )",
             params![id, crate::unix_now()],
-            |r| r.get(0),
-        )?)
+        )
     }
 
-    pub(crate) fn webpush_subscription_active(
-        &self,
-        scope: &str,
-        endpoint: &str,
-        session: Option<&str>,
-        current_auth: &str,
-    ) -> Result<bool> {
-        Ok(self.owned_subscription(&self.reader(), scope, endpoint, session, current_auth)?.is_some())
-    }
-
-    fn owned_subscription(
-        &self, conn: &Connection, scope: &str, endpoint: &str, session: Option<&str>, current_auth: &str,
-    ) -> Result<Option<i64>> {
-        let row: Option<(i64, String)> = read_optional(
-            conn,
-            "SELECT id, auth FROM webpush_subscription
-             WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
-            (scope, endpoint, session.unwrap_or_default()),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(row.and_then(|(id, encrypted)| {
-            crate::auth::constant_eq(self.keyring.open(&encrypted).as_bytes(), current_auth.as_bytes()).then_some(id)
-        }))
-    }
-
-    pub(crate) fn unsubscribe_webpush(
-        &self,
-        scope: &str,
-        endpoint: &str,
-        session: Option<&str>,
-        current_auth: &str,
-    ) -> Result<()> {
+    // On cancellation, the lookup and deletion must use the same writer.
+    pub(crate) fn push_subscription(&self, claim: PushClaim<'_>, cancel: bool) -> Result<bool> {
+        let PushClaim { scope, endpoint, auth, session } = claim;
+        let owned = |conn: &Connection| -> Result<Option<i64>> {
+            let row: Option<(i64, String)> = read_optional(
+                conn,
+                "SELECT id, auth FROM webpush_subscription
+                 WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
+                (scope, endpoint, session.unwrap_or_default()),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(row.and_then(|(id, sealed)| {
+                crate::auth::constant_eq(self.keyring.open(&sealed).as_bytes(), auth.as_bytes()).then_some(id)
+            }))
+        };
+        if !cancel {
+            return owned(&self.reader()).map(|id| id.is_some());
+        }
         self.write(TransactionBehavior::Immediate, |tx| {
-            if let Some(id) = self.owned_subscription(tx, scope, endpoint, session, current_auth)? {
+            if let Some(id) = owned(tx)? {
                 apply_sql(tx, "DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
             }
-            Ok(())
+            Ok(false)
         })
     }
 
@@ -439,9 +398,12 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
         })
         .unwrap();
     db.create_status_subscriber("vip", "webhook", "https://hooks.example.com/a").unwrap();
-    let wp_id = db
-        .upsert_webpush_sub("status:vip", "https://push.example.com/1", "p256", "auth-secret", None)
-        .unwrap();
+    let claim = |auth| PushClaim {
+        scope: "status:vip", endpoint: "https://push.example.com/1", auth, session: None,
+    };
+    let wp_id = db.register_push(claim("auth-secret"), "p256", None).unwrap();
+    assert!(!db.push_subscription(claim("wrong"), true).unwrap());
+    assert!(db.push_subscription(claim("auth-secret"), false).unwrap());
     assert!(db.webpush_delivery_allowed(wp_id).unwrap());
 
     db.update_status_page(

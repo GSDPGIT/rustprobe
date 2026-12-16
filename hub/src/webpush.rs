@@ -15,7 +15,7 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use crate::api::{reply, answer, err, BodyResult, Shared};
 use crate::auth::{self, Admin};
-use crate::db::{Db, WebPushSubRow};
+use crate::db::{Db, PushClaim, WebPushSubRow};
 
 const WEBPUSH_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -337,67 +337,51 @@ fn subscription_scope(
 pub async fn subscribe(
     (State(app), ConnectInfo(peer), headers): PeerRequest,
     body: BodyResult<SubscribeBody>,
-) -> Response {
-    let Json(b) = match body {
-        Ok(v) => v,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, e.body_text()),
-    };
+) -> ApiResult {
+    let Json(b) = body.map_err(|err| answer(StatusCode::BAD_REQUEST, err.body_text()))?;
     let scope = status_push_scope(&b.scope);
-    let session = match subscription_scope(&app, &scope, &headers, "订阅管理端告警需要管理员权限") {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = subscription_scope(&app, &scope, &headers, "订阅管理端告警需要管理员权限")?;
     let public_source = session.is_none().then(|| auth::client_ip(&app, &headers, peer.ip()));
     if let Some(ip) = public_source {
         static PUBLIC_SUBS: OnceLock<auth::Throttle> = OnceLock::new();
         if !PUBLIC_SUBS.get_or_init(Default::default).allow_attempt(ip) {
-            return answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试");
+            return Err(answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试"));
         }
     }
     let endpoint = b.endpoint.trim();
     if endpoint.len() > 1024 || crate::egress::public_https_url(endpoint).is_none() {
-        return answer(StatusCode::BAD_REQUEST, "Web Push Endpoint 必须为合法的公网 HTTPS 地址");
+        return Err(answer(StatusCode::BAD_REQUEST, "Web Push Endpoint 必须为合法的公网 HTTPS 地址"));
     }
     let Ok(ua_pub) = decode_b64_flexible(&b.keys.p256dh) else {
-        return answer(StatusCode::BAD_REQUEST, "p256dh 公钥编码无效");
+        return Err(answer(StatusCode::BAD_REQUEST, "p256dh 公钥编码无效"));
     };
     let Ok(auth_sec) = decode_b64_flexible(&b.keys.auth) else {
-        return answer(StatusCode::BAD_REQUEST, "auth 密钥编码无效");
+        return Err(answer(StatusCode::BAD_REQUEST, "auth 密钥编码无效"));
     };
     if ua_pub.len() != 65 || ua_pub[0] != 0x04 || auth_sec.len() != 16 {
-        return answer(StatusCode::BAD_REQUEST, "Web Push 订阅密钥长度不符合 P-256 规范");
+        return Err(answer(StatusCode::BAD_REQUEST, "Web Push 订阅密钥长度不符合 P-256 规范"));
     }
     let p256dh = B64_URL.encode(ua_pub);
     let auth = B64_URL.encode(auth_sec);
-    let result = match public_source {
-        Some(ip) => app.db.upsert_webpush_sub_from_client(&scope, endpoint, &p256dh, &auth, ip),
-        None => app.db.upsert_webpush_sub(&scope, endpoint, &p256dh, &auth, session.as_deref()),
-    };
-    result.map_or_else(crate::api::fail, reply::record)
+    let claim = PushClaim { scope: &scope, endpoint, auth: &auth, session: session.as_deref() };
+    app.db.register_push(claim, &p256dh, public_source).map(reply::record).map_err(crate::api::fail)
 }
 
 pub async fn subscription(
     (State(app), headers): SiteRequest,
     Json(req): Json<SubscriptionRequest>,
-) -> Response {
+) -> ApiResult {
     let scope = status_push_scope(&req.scope);
-    let session = match subscription_scope(&app, &scope, &headers, "管理端告警需要管理员权限") {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = subscription_scope(&app, &scope, &headers, "管理端告警需要管理员权限")?;
     if req.endpoint.len() > 1024 {
-        return answer(StatusCode::BAD_REQUEST, "订阅地址过长");
+        return Err(answer(StatusCode::BAD_REQUEST, "订阅地址过长"));
     }
     let auth = match decode_b64_flexible(&req.auth) {
         Ok(bytes) if bytes.len() == 16 => B64_URL.encode(bytes),
-        _ => return answer(StatusCode::BAD_REQUEST, "订阅认证值无效"),
+        _ => return Err(answer(StatusCode::BAD_REQUEST, "订阅认证值无效")),
     };
-    let session = session.as_deref();
-    let result = match req.cancel {
-        true => app.db.unsubscribe_webpush(&scope, &req.endpoint, session, &auth).map(|()| false),
-        false => app.db.webpush_subscription_active(&scope, &req.endpoint, session, &auth),
-    };
-    reply::field("active", result)
+    let claim = PushClaim { scope: &scope, endpoint: &req.endpoint, auth: &auth, session: session.as_deref() };
+    Ok(reply::field("active", app.db.push_subscription(claim, req.cancel)))
 }
 
 pub async fn test_webpush(Admin(app): Admin) -> Response {

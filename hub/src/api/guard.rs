@@ -131,11 +131,11 @@ pub(crate) fn is_cross_site_mutation(method: &Method, headers: &HeaderMap) -> bo
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) && is_foreign_origin(headers)
 }
 
-pub async fn same_origin_writes(request: Request, next: Next) -> Response {
-    if is_cross_site_mutation(request.method(), request.headers()) {
-        return answer(StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝");
+pub async fn same_origin_writes(req: Request, next: Next) -> Response {
+    match is_cross_site_mutation(req.method(), req.headers()) {
+        true => answer(StatusCode::FORBIDDEN, "请求来自其他网站，已拒绝"),
+        false => next.run(req).await,
     }
-    next.run(request).await
 }
 
 pub(crate) fn with_public_cors(resp: impl IntoResponse) -> Response {
@@ -219,26 +219,26 @@ pub(crate) fn changed(result: anyhow::Result<bool>, reason: Option<&str>) -> Res
 
 const EXPIRED: &str = "登录已失效，请重新登录";
 
-fn error_text(code: StatusCode) -> &'static str {
+// No fallback for successful or explicitly authored responses. Replacing
+// a body preserves the original status, extensions and non-entity headers.
+fn error_text(code: StatusCode) -> Option<&'static str> {
     match code {
-        StatusCode::UNAUTHORIZED => EXPIRED,
-        StatusCode::NOT_FOUND => "请求的内容不存在",
-        StatusCode::PAYLOAD_TOO_LARGE => "提交的内容过大",
-        other if other.is_server_error() => INTERNAL,
-        _ => "请求格式不对",
+        StatusCode::UNAUTHORIZED => Some(EXPIRED),
+        StatusCode::NOT_FOUND => Some("请求的内容不存在"),
+        StatusCode::PAYLOAD_TOO_LARGE => Some("提交的内容过大"),
+        other if other.is_server_error() => Some(INTERNAL),
+        other if other.is_client_error() => Some("请求格式不对"),
+        _ => None,
     }
 }
 
 pub async fn plain_errors(mut response: Response) -> Response {
-    let status = response.status();
-    let unmarked = response.extensions().get::<AuthoredBody>().is_none();
-    if unmarked && (status.is_client_error() || status.is_server_error()) {
-        let headers = response.headers_mut();
-        headers.remove(header::CONTENT_LENGTH);
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-        *response.body_mut() = error_text(status).into();
-    }
-    response
+    let message = error_text(response.status())
+        .filter(|_| response.extensions().get::<AuthoredBody>().is_none());
+    let Some(text) = message else { return response };
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response.map(|_| Body::from(text))
 }
 
 pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
@@ -258,12 +258,12 @@ pub(crate) fn accepts(headers: &HeaderMap, encoding: &str) -> bool {
 // endpoints permit a path and query but never URL credentials.
 pub(super) fn http_url(raw: &str) -> Option<reqwest::Url> {
     web_origin(raw).filter(|url| {
-        url.host_str().is_some_and(|host| !host.is_empty()) && url.username().is_empty() && url.password().is_none()
+        url.host_str().is_some_and(|host| !host.is_empty()) && crate::egress::without_credentials(url)
     })
 }
 
-pub(super) fn site_origin(raw: &str) -> Option<reqwest::Url> {
-    http_url(raw).filter(|url| matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none())
+pub(crate) fn site_origin(raw: &str) -> Option<reqwest::Url> {
+    web_origin(raw).filter(crate::egress::bare_authority)
 }
 
 pub(crate) fn https_domain(raw: &str) -> Option<reqwest::Url> {

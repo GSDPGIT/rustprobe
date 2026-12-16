@@ -101,13 +101,6 @@ macro_rules! metric_layout {
             }
         }
 
-        #[cfg(test)]
-        impl Db {
-            pub(crate) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
-                self.reports.begin()?.insert_metric(node_id, sample)
-            }
-        }
-
         fn decode_metric_sample_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSample> {
             Ok(MetricSample {
                 ts: row.get(0)?,
@@ -394,7 +387,7 @@ impl Db {
     fn commit_watermark(&self, tx: rusqlite::Transaction<'_>, timestamp: i64) -> Result<()> {
         let value = timestamp.to_string();
         put_setting(&tx, ROLLED, &value)?;
-        self.publish(tx, [(ROLLED.to_owned(), value)])
+        self.publish(tx, [(ROLLED.to_owned(), value)], ())
     }
 
     fn rollup_limit(&self, now: i64) -> Result<Option<i64>> {

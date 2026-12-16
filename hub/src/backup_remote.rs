@@ -24,7 +24,7 @@ const BACKUP_RETRY_DELAY: i64 = 900;
 static BACKUP_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub use format::validate_passphrase;
-pub(crate) use format::private_file;
+use crate::crypto::private_file;
 
 struct HkdfLen32;
 
@@ -615,8 +615,7 @@ fn recover_to(
         for suffix in ["-journal", "-wal", "-shm"] {
             require_absent(&appended_path(database, suffix))?;
         }
-        std::fs::hard_link(&staged, database).context("发布恢复数据库失败")?;
-        Ok(())
+        std::fs::hard_link(&staged, database).context("发布恢复数据库失败")
     })();
     if let Err(error) = publish_db {
         std::fs::remove_file(&key_path).context("撤回未发布数据库的密钥失败")?;

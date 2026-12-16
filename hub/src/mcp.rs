@@ -6,11 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::body::Bytes;
-use sha2::{Digest, Sha256};
-
 use crate::{
     agent_ws::{self, Agent, Report},
+    crypto::sha256_bytes,
     db::Node,
 };
 
@@ -31,7 +29,7 @@ impl Config {
         let token_hash = std::env::var("RUSTPROBE_MCP_TOKEN")
             .ok()
             .filter(|v| !v.is_empty())
-            .map(|token| Sha256::digest(token.as_bytes()).into());
+            .map(sha256_bytes);
         Self { enabled, token_hash }
     }
 }
@@ -115,8 +113,7 @@ impl Config {
         }
         let (expected, token) =
             self.token_hash.as_ref().zip(agent_ws::bearer(headers)).ok_or(StatusCode::UNAUTHORIZED)?;
-        let actual = Sha256::digest(token.as_bytes());
-        if !constant_time_eq(expected, &actual) {
+        if !crate::crypto::equal_digest(expected, &sha256_bytes(token)) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         if !valid_origin(headers) {
@@ -152,37 +149,17 @@ fn admit_request(window: &mut WindowBudget, now: Instant) -> bool {
 }
 
 fn valid_origin(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(axum::http::header::ORIGIN) else { return true };
-    let Some(host) = headers.get(axum::http::header::HOST).and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    let Ok(origin) = origin.to_str() else { return false };
-    let Ok(origin) = reqwest::Url::parse(origin) else { return false };
-    if !matches!(origin.scheme(), "http" | "https")
-        || !origin.username().is_empty()
-        || origin.password().is_some()
-        || origin.path() != "/"
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-    {
-        return false;
-    }
-    let Ok(request_origin) = reqwest::Url::parse(&format!("{}://{}", origin.scheme(), host)) else {
-        return false;
-    };
-    origin.host_str().is_some_and(|origin_host| {
-        request_origin.username().is_empty()
-            && request_origin.password().is_none()
-            && origin_host.eq_ignore_ascii_case(request_origin.host_str().unwrap_or_default())
-            && origin.port_or_known_default() == request_origin.port_or_known_default()
+    let Some(origin) = headers.get(header::ORIGIN) else { return true };
+    let site = origin.to_str().ok().and_then(crate::api::site_origin);
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
+    site.zip(host).is_some_and(|(site, host)| {
+        let base = format!("{}://{host}", site.scheme());
+        reqwest::Url::parse(&base).is_ok_and(|request| {
+            crate::egress::without_credentials(&request)
+                && site.host_str().zip(request.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                && site.port_or_known_default() == request.port_or_known_default()
+        })
     })
-}
-
-fn constant_time_eq(expected: &[u8; 32], actual: &[u8]) -> bool {
-    if actual.len() != expected.len() {
-        return false;
-    }
-    expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
@@ -397,6 +374,7 @@ scenarios! {
 
         fn app(enabled: bool) -> Shared {
             let mut app = crate::App::isolated();
+            use sha2::{Digest, Sha256};
             app.mcp = Config { enabled, token_hash: Some(Sha256::digest(TOKEN.as_bytes()).into()) };
             std::sync::Arc::new(app)
         }

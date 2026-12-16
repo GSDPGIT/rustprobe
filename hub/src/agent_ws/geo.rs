@@ -7,9 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tracing::{debug, warn};
-
-use crate::{db::{lock, Db}, Shared};
+use crate::{api::endpoint::{debug, warn}, db::{lock, Db}, Shared};
 
 static GEO_COOLDOWN: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(Default::default);
 const GEO_RETRY_GAP: Duration = Duration::from_secs(3_600);
@@ -53,59 +51,75 @@ pub(crate) fn forget_locate(node_id: i64) {
     lock(&GEO_COOLDOWN).remove(&node_id);
 }
 
-async fn country(app: &Shared, addr: &str, rir: bool) -> reqwest::Result<Option<String>> {
-    let url = if rir {
-        format!("https://stat.ripe.net/data/whois/data.json?resource={addr}")
-    } else {
-        format!("https://ipinfo.io/{addr}/country")
-    };
-    let text = app.http.get(url).send().await?.error_for_status()?.text().await?;
-    Ok(if rir { parse_ripestat_whois_country(&text) } else { iso2_country(&text) })
+// Keep each provider's response parser and destination together.
+struct Lookup {
+    endpoint: fn(&str) -> String,
+    parse: fn(&str) -> Option<String>,
+    label: &'static str,
+    store: fn(&Db, i64, &str, &str) -> anyhow::Result<()>,
+}
+
+const GEO: Lookup = Lookup {
+    endpoint: |addr| format!("https://ipinfo.io/{addr}/country"),
+    parse: iso2_country,
+    label: "country",
+    store: Db::set_country,
+};
+const RIR: Lookup = Lookup {
+    endpoint: |addr| format!("https://stat.ripe.net/data/whois/data.json?resource={addr}"),
+    parse: parse_ripestat_whois_country,
+    label: "WHOIS country",
+    store: Db::set_ip_rir_country,
+};
+
+impl Lookup {
+    async fn country(&self, app: &Shared, addr: &str) -> reqwest::Result<Option<String>> {
+        let response = app.http.get((self.endpoint)(addr)).send().await?.error_for_status()?;
+        response.text().await.map(|text| (self.parse)(&text))
+    }
+
+    fn save(&self, db: &Db, node: i64, addr: &str, response: reqwest::Result<Option<String>>) {
+        let label = self.label;
+        match response {
+            Ok(Some(cc)) => {
+                if let Err(err) = (self.store)(db, node, &cc, addr) {
+                    warn!("node {node}: storing {label} {cc} failed: {err:#}");
+                }
+            }
+            Ok(None) => debug!("node {node}: {addr} resolved to no {label}"),
+            Err(err) => debug!("node {node}: no {label} for {addr}: {err:#}"),
+        }
+    }
+}
+
+async fn locate(app: Shared, node: i64, addr: String) {
+    let (geo, whois) = tokio::join!(GEO.country(&app, &addr), RIR.country(&app, &addr));
+    GEO.save(&app.db, node, &addr, geo);
+    RIR.save(&app.db, node, &addr, whois);
 }
 
 pub(super) fn schedule_locate(app: &Shared, node_id: i64, addr: &str) {
-    {
-        let mut recent = lock(&GEO_COOLDOWN);
-        if recent.get(&node_id).is_some_and(|at| at.elapsed() < GEO_RETRY_GAP) {
-            return;
-        }
+    let mut recent = lock(&GEO_COOLDOWN);
+    if recent.get(&node_id).is_none_or(|at| at.elapsed() >= GEO_RETRY_GAP) {
         recent.insert(node_id, Instant::now());
+        drop(recent);
+        tokio::spawn(locate(app.clone(), node_id, addr.to_owned()));
     }
-
-    let app = app.clone();
-    let addr = addr.to_owned();
-    tokio::spawn(async move {
-        let (geo, whois) = tokio::join!(country(&app, &addr, false), country(&app, &addr, true));
-        let save = |result: reqwest::Result<Option<String>>, label: &str, write: fn(&Db, i64, &str, &str) -> anyhow::Result<()>| {
-            match result {
-                Ok(Some(cc)) => {
-                    if let Err(err) = write(&app.db, node_id, &cc, &addr) {
-                        warn!("node {node_id}: storing {label} {cc} failed: {err:#}");
-                    }
-                }
-                Ok(None) => debug!("node {node_id}: {addr} resolved to no {label}"),
-                Err(err) => debug!("node {node_id}: no {label} for {addr}: {err:#}"),
-            }
-        };
-        save(geo, "country", Db::set_country);
-        save(whois, "WHOIS country", Db::set_ip_rir_country);
-    });
 }
 
 pub(crate) async fn backfill_rir_countries(app: Shared) {
-    let pending = app.db_task(|db| {
-        let work = db.nodes()?.into_iter()
-            .filter(|node| node.ip_rir_country.is_empty() && !node.region().eq_ignore_ascii_case("CN"))
-            .filter_map(|node| {
-                let ip = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6)?;
-                Some((node.id, ip.to_string()))
-            })
-            .collect::<Vec<_>>();
-        Ok(work)
-    }).await;
-    let Ok(nodes) = pending else { return };
+    let candidates = |db: &Db| {
+        let inventory = db.nodes()?;
+        let nodes = inventory.into_iter().filter_map(|node| {
+            (node.ip_rir_country.is_empty() && !node.region().eq_ignore_ascii_case("CN")).then_some(())?;
+            let addr = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6)?;
+            Some((node.id, addr.to_string()))
+        });
+        Ok(nodes.collect::<Vec<_>>())
+    };
+    let Ok(nodes) = app.db_task(candidates).await else { return };
     for (id, source) in nodes {
-        if let Some(cc) = country(&app, &source, true).await.ok().flatten() {
+        if let Some(cc) = RIR.country(&app, &source).await.ok().flatten() {
             let _ = app.db_task(move |db| db.set_ip_rir_country(id, &cc, &source)).await;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -119,9 +133,9 @@ pub async fn refresh_node_rir_country(app: &Shared, node_id: i64) -> Option<Stri
         return Some("CN".to_owned());
     }
     let source = pick_lookup_ip(&node.ip, &node.ipv4, &node.ipv6)?.to_string();
-    let cc = country(app, &source, true).await.ok()??;
-    app.db_task(move |db| {
-        let changed = db.force_set_ip_rir_country(node_id, &cc, &source)?;
-        Ok(changed.then_some(cc))
-    }).await.ok()?
+    let cc = RIR.country(app, &source).await.ok()??;
+    let update = move |db: &Db| {
+        db.force_set_ip_rir_country(node_id, &cc, &source).map(|changed| changed.then_some(cc))
+    };
+    app.db_task(update).await.ok().flatten()
 }

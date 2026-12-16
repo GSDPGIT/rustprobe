@@ -103,8 +103,7 @@ impl Db {
                 "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
                  VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
                 params![token_hash, expires_at, id.to_string()],
-            )?;
-            Ok(true)
+            ).map(|()| true)
         })
     }
 
@@ -144,29 +143,29 @@ impl Db {
     }
 
     pub(crate) fn insert_passkey(&self, name: &str, cred_id: &str, alg: i64, public_key: &[u8], sign_count: i64) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        super::check_capacity(&tx, "passkey", Self::MAX_PASSKEYS, |cap| format!("Passkey 最多绑定 {cap} 把"))?;
-        let id = next_id(&tx, "passkey")?;
-        tx.execute(
-            "INSERT INTO passkey (id, name, cred_id, alg, public_key, sign_count, created_at, last_used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![id, name, cred_id, alg, public_key, sign_count, crate::unix_now()],
-        )
-        .map_err(super::constraint("这把安全密钥已经绑定过了"))?;
-        self.commit_issued(tx, "passkey", id)?;
-        self.has_passkeys.store(true, Ordering::Relaxed);
-        Ok(id)
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            super::check_capacity(&tx, "passkey", Self::MAX_PASSKEYS, |cap| format!("Passkey 最多绑定 {cap} 把"))?;
+            let id = next_id(&tx, "passkey")?;
+            tx.execute(
+                "INSERT INTO passkey (id, name, cred_id, alg, public_key, sign_count, created_at, last_used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                params![id, name, cred_id, alg, public_key, sign_count, crate::unix_now()],
+            )
+            .map_err(super::constraint("这把安全密钥已经绑定过了"))?;
+            self.commit_issued(tx, "passkey", id)?;
+            self.has_passkeys.store(true, Ordering::Relaxed);
+            Ok(id)
+        })
     }
 
     pub(crate) fn delete_passkey(&self, id: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
-        apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
-        let remaining = scalar(&tx, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
-        tx.commit()?;
-        self.has_passkeys.store(remaining, Ordering::Relaxed);
-        Ok(removed > 0)
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
+            apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
+            let remaining = scalar(&tx, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
+            tx.commit()?;
+            self.has_passkeys.store(remaining, Ordering::Relaxed);
+            Ok(removed > 0)
+        })
     }
 
     pub(crate) fn create_api_key(&self, name: &str, scopes: &str) -> Result<CreatedApiKey> {
@@ -237,8 +236,7 @@ impl Db {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
                     params![id, norm, password_hash, role, allowed_groups, crate::unix_now()],
                 )
-                .map_err(super::constraint("该用户名已存在"))?;
-                Ok(())
+                .map_err(super::constraint("该用户名已存在")).map(drop)
             },
         )
     }
@@ -284,30 +282,6 @@ impl Db {
             let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
             Ok(removed > 0)
         })
-    }
-}
-
-#[cfg(test)]
-impl Db {
-    pub(crate) fn create_session(&self, token_hash: &str, expires_at: i64) -> Result<()> {
-        self.create_user_session(token_hash, expires_at, 0, "admin", "admin", "")
-    }
-
-    pub(crate) fn create_user_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        user_id: i64,
-        username: &str,
-        role: &str,
-        allowed_groups: &str,
-    ) -> Result<()> {
-        apply_sql(
-            &self.conn(),
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
-            params![token_hash, expires_at, user_id, username, role, allowed_groups],
-        )
     }
 }
 

@@ -103,8 +103,25 @@ pub(crate) fn decode_key_text(text: &str) -> [u8; 32] {
     sha256_bytes(trimmed)
 }
 
+/// Both digests have a fixed length; compare every byte, including on mismatch.
+pub(crate) fn equal_digest(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter().zip(right).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
 pub(crate) fn sha256_bytes(input: impl AsRef<[u8]>) -> [u8; 32] {
     Sha256::digest(input).into()
+}
+
+// New keys, restores and upload chunks must be owner-only from creation.
+pub(crate) fn private_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts
+}
+
+pub(crate) fn private_file(path: impl AsRef<std::path::Path>) -> std::io::Result<fs::File> {
+    private_options().write(true).create_new(true).open(path)
 }
 
 // Apply the same owner-only policy to the key, database and WAL sidecars.
@@ -132,12 +149,7 @@ fn load_or_write_key_file(path: &str, ensure_new_key_safe: impl FnOnce() -> Resu
     ensure_new_key_safe()?;
     let generated = rand::random::<[u8; 32]>();
     let hex_text = hex::encode(generated);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-
-    match opts.open(path) {
+    match private_file(path) {
         Ok(mut file) => {
             file.write_all(hex_text.as_bytes())?;
             file.sync_all()?;

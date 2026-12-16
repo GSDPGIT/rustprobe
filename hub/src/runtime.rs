@@ -30,7 +30,6 @@ use crate::{
 
 pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     let CliOpts { listen, database, mut web } = options;
-    #[cfg(unix)]
     platform::raise_open_files();
     std::fs::create_dir_all(&web.themes)?;
     if let Err(err) = db::temp_files_beside(&database) {
@@ -92,10 +91,9 @@ fn log_time_zones(app: &App) {
     let hub_tz = app.db.hub_zone().describe();
     info!("dates follow {hub_tz}");
     for (zone, owner) in api::unresolved_zones(app) {
-        if let Some(node) = owner {
-            warn!("node {node}: billing zone {zone} missing from host zoneinfo; falling back to {hub_tz}");
-        } else {
-            warn!("time zone {zone} is missing from host zoneinfo; falling back to {hub_tz}");
+        match owner {
+            Some(node) => warn!("node {node}: billing zone {zone} missing from host zoneinfo; falling back to {hub_tz}"),
+            None => warn!("time zone {zone} is missing from host zoneinfo; falling back to {hub_tz}"),
         }
     }
 }
@@ -163,14 +161,14 @@ pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
 
 impl App {
     async fn commit_batches(self: Shared) {
-        let mut schedule = time::interval(db::BATCH);
-        loop {
-            schedule.tick().await;
+        // Never queue up redundant commits after an overloaded tick.
+        poll_while(db::BATCH, || async {
             let _ = self.db_task(|db| {
                 db.commit_batch();
                 Ok(())
             }).await;
-        }
+            true
+        }).await;
     }
 }
 
@@ -385,13 +383,10 @@ pub(crate) fn router(app: Shared) -> Router {
 }
 
 async fn wait_shutdown() {
-    #[cfg(unix)]
     select! {
         _ = signal::ctrl_c() => (),
         () = platform::terminated() => (),
     }
-    #[cfg(not(unix))]
-    let _ = signal::ctrl_c().await;
     info!("shutting down");
     db::halt();
 }
@@ -408,7 +403,6 @@ impl Connections {
     fn accept(&self, stream: TcpStream, peer: SocketAddr) {
         use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 
-        #[cfg(unix)]
         platform::set_timeout(&stream);
         let service = self.routes.clone().map_request(move |mut request: axum::http::Request<hyper::body::Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
@@ -458,6 +452,13 @@ async fn serve(listener: TcpListener, routes: Router) {
     drop((listener, connections));
     let _ = drain.send(());
     let _ = time::timeout(SHUTDOWN_DRAIN, drain.closed()).await;
+}
+
+#[cfg(not(unix))]
+mod platform {
+    pub(super) fn raise_open_files() {}
+    pub(super) fn set_timeout(_: &tokio::net::TcpStream) {}
+    pub(super) async fn terminated() { std::future::pending::<()>().await }
 }
 
 #[cfg(unix)]

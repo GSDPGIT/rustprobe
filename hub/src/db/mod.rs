@@ -104,6 +104,7 @@ use tokio::runtime::RuntimeFlavor;
 
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
+pub(crate) use status::PushClaim;
 pub(crate) use fleet::{MuteResult, Sequence};
 pub(crate) use models::{defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, Span, StatusPageRow, TaskSelection, Transfer};
 pub use models::{
@@ -180,8 +181,7 @@ fn check_capacity(
     limit: i64,
     message: impl FnOnce(i64) -> String,
 ) -> Result<()> {
-    require!(table_size(tx, table)? < limit, "{}", message(limit));
-    Ok(())
+    validate!(table_size(tx, table)? < limit, "{}", message(limit))
 }
 
 /// Sanitizes untrusted agent-reported text by stripping control and HTML/attribute metacharacters.
@@ -508,20 +508,6 @@ fn read_optional<T>(
     Ok(statement.query_row(params, decode).optional()?)
 }
 
-#[cfg(test)]
-impl Db {
-    #[track_caller]
-    pub(crate) fn memory() -> Self {
-        Self::open(":memory:").expect("initialize isolated test database")
-    }
-
-    #[track_caller]
-    pub(crate) fn seed_node(&self, name: &str, public: bool, token: &str) -> i64 {
-        let node = Node { name: name.to_owned(), public, ..Node::default() };
-        self.create_node(&node, token).expect("insert fixture node")
-    }
-}
-
 impl Db {
     pub(crate) fn open(path: &str) -> Result<Self> {
         let (conn, keyring) = schema::connect(path)?;
@@ -544,21 +530,34 @@ impl Db {
         self.reports.settled(self.current())
     }
 
+    // The callback owns the transaction. A rejected write drops it without
+    // committing; cache publication must finish before the writer is released.
+    fn with_tx<T>(
+        &self,
+        mode: TransactionBehavior,
+        run: impl FnOnce(Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut writer = self.conn();
+        let tx = writer.transaction_with_behavior(mode)?;
+        run(tx)
+    }
+
     // Writer still held: never publish rolled-back settings or allow an
     // older transaction to overwrite a later cache entry.
-    fn publish(
+    fn publish<T>(
         &self,
         tx: Transaction<'_>,
         values: impl IntoIterator<Item = (String, String)>,
-    ) -> Result<()> {
+        outcome: T,
+    ) -> Result<T> {
         tx.commit()?;
         self.settings_mut().extend(values);
-        Ok(())
+        Ok(outcome)
     }
 
     fn commit_issued(&self, tx: Transaction<'_>, table: &str, id: i64) -> Result<i64> {
         let issued = (format!("{table}_id_issued"), id.to_string());
-        self.publish(tx, [issued]).map(|()| id)
+        self.publish(tx, [issued], id)
     }
 
     // Some creates also return a value generated once inside the transaction.
@@ -566,11 +565,10 @@ impl Db {
     fn issue<T>(
         &self, table: &str, save: impl FnOnce(&Transaction<'_>) -> Result<(i64, T)>,
     ) -> Result<(i64, T)> {
-        let mut writer = self.conn();
-        let tx = writer.transaction()?;
-        let created = save(&tx)?;
-        self.commit_issued(tx, table, created.0)?;
-        Ok(created)
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let created = save(&tx)?;
+            self.commit_issued(tx, table, created.0).map(|_| created)
+        })
     }
 
     fn create_record(
@@ -612,13 +610,13 @@ impl Db {
         accepted: impl FnOnce(&T) -> bool,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut guard = self.conn();
-        let transaction = guard.transaction_with_behavior(mode)?;
-        let outcome = operation(&transaction)?;
-        if accepted(&outcome) {
-            transaction.commit()?;
-        }
-        Ok(outcome)
+        self.with_tx(mode, |tx| {
+            let outcome = operation(&tx)?;
+            if accepted(&outcome) {
+                tx.commit()?;
+            }
+            Ok(outcome)
+        })
     }
 
     fn snapshot<T>(&self, read: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
@@ -740,11 +738,11 @@ impl Db {
         &self,
         save: impl FnOnce(&Transaction<'_>, &mut Vec<(String, String)>) -> Result<T>,
     ) -> Result<T> {
-        let mut writer = self.conn();
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut updates = Vec::new();
-        let value = save(&tx, &mut updates)?;
-        self.publish(tx, updates).map(|()| value)
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let mut updates = Vec::new();
+            let value = save(&tx, &mut updates)?;
+            self.publish(tx, updates, value)
+        })
     }
 
     pub(crate) fn apply_settings(
@@ -856,11 +854,65 @@ impl Db {
             Ok(result)
         })
     }
+}
 
-    #[cfg(test)]
+// Fixture-only operations share one boundary: none are part of the live
+// database interface, including direct SQL, session seeding and raw reads.
+#[cfg(test)]
+impl Db {
+    #[track_caller]
+    pub(crate) fn memory() -> Self {
+        Self::open(":memory:").expect("initialize isolated test database")
+    }
+
+    #[track_caller]
+    pub(crate) fn seed_node(&self, name: &str, public: bool, token: &str) -> i64 {
+        let node = Node { name: name.to_owned(), public, ..Node::default() };
+        self.create_node(&node, token).expect("insert fixture node")
+    }
+
+    pub(crate) fn create_session(&self, token_hash: &str, expires_at: i64) -> Result<()> {
+        self.create_user_session(token_hash, expires_at, 0, "admin", "admin", "")
+    }
+
+    pub(crate) fn create_user_session(
+        &self,
+        token_hash: &str,
+        expires_at: i64,
+        user_id: i64,
+        username: &str,
+        role: &str,
+        allowed_groups: &str,
+    ) -> Result<()> {
+        apply_sql(
+            &self.conn(),
+            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
+            rusqlite::params![token_hash, expires_at, user_id, username, role, allowed_groups],
+        )
+    }
+
+    pub(crate) fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
+        self.update_nodes(&[id], patch)
+    }
+
+    pub(crate) fn stored_traffic(&self, node_id: i64) -> Traffic {
+        let sql = concat!("SELECT ", models::counter_columns!(), " FROM traffic t WHERE node_id = ?1");
+        let decode = |row: &rusqlite::Row<'_>| Traffic::read(row, 0, None);
+        self.conn().query_row(sql, [node_id], decode).expect("traffic row exists")
+    }
+
+    pub(crate) fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
+        self.push_check_in(&self.reader(), id, reveal_token)
+    }
+
     pub(crate) fn execute_for_test(&self, sql: &str) {
         let writer = self.conn();
         writer.execute_batch(sql).expect("execute fixture SQL");
         let _ = self.reload_caches(&writer);
+    }
+
+    pub(crate) fn insert_metric(&self, node_id: i64, sample: &crate::tsdb::MetricSample) -> Result<()> {
+        self.reports.begin()?.insert_metric(node_id, sample)
     }
 }

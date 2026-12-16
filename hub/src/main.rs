@@ -15,19 +15,33 @@ macro_rules! refuse {
     };
 }
 
-// Like ensure!, but with a message that the API may show to the user.
-macro_rules! require {
+// Validation errors that may be shown verbatim to the caller. Keep
+// formatting lazy: some messages describe the rejected input with I/O.
+macro_rules! validate {
     ($valid:expr, $($message:tt)+) => {
-        if !$valid {
-            refuse!($($message)+);
+        if $valid {
+            Ok::<(), anyhow::Error>(())
+        } else {
+            Err(anyhow::Error::new($crate::Shown(format!($($message)+))))
         }
     };
+}
+
+macro_rules! require {
+    ($($check:tt)+) => { validate!($($check)+)? };
 }
 
 // Decode-only by default: never derive Debug or Serialize on credentials.
 // Missing fields stay errors unless explicitly optional/defaulted. Keep
 // field-specific aliases together with the decoder they belong to.
 macro_rules! input_models {
+    // Query parameters are independently optional. Preserve missing values
+    // until the endpoint applies its own defaults and retention limits.
+    (@query $($vis:vis $name:ident { $($key:ident: $ty:ty,)+ })+) => {
+        input_models! {
+            $($vis $name + Default { $($key: Option<$ty>,)+ })+
+        }
+    };
     // Extractor types can be public without exporting every field.
     (@local $($vis:vis $name:ident $(+ $extra:ident)* $(=> ($($policy:tt)*))? {
         $($members:tt)*

@@ -377,6 +377,13 @@ macro_rules! traffic_model {
             #[serde(skip)]
             pub next_reset: i64,
         }
+
+        macro_rules! counter_columns {
+            () => {
+                concat!($("t.", stringify!($total), ", ",)+ $("t.", stringify!($month), ", ",)+
+                    "t.month_start" $(, ", t.", stringify!($day))+)
+            };
+        }
     };
 }
 
@@ -386,7 +393,28 @@ traffic_model! {
     day: day_rx, day_tx
 }
 
+pub(super) use counter_columns;
+
 impl Traffic {
+    // The list projection supplies a day-match flag after the counters.
+    // Accounting reads keep both pairs for rollover, without that extra column.
+    pub(super) fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
+        let pair = |index: usize| -> rusqlite::Result<(i64, i64)> {
+            Ok((row.get(index)?, row.get(index + 1)?))
+        };
+        let mut counters = Self { month_start: row.get(base + 4)?, ..Self::default() };
+        (counters.total_rx, counters.total_tx) = pair(base)?;
+        if let Some(period) = active.filter(|&p| p != counters.month_start) {
+            period.clone_into(&mut counters.month_start);
+        } else {
+            (counters.month_rx, counters.month_tx) = pair(base + 2)?;
+        }
+        if active.is_none() || row.get::<_, bool>(base + 7)? {
+            (counters.day_rx, counters.day_tx) = pair(base + 5)?;
+        }
+        Ok(counters)
+    }
+
     /// Keep the billed amount and the corresponding alert label in sync.
     pub fn monthly_meter(&self, mode: &str) -> (i64, &'static str) {
         let (rx, tx) = (self.month_rx, self.month_tx);
@@ -415,12 +443,12 @@ macro_rules! editor_input {
             )+
         }
 
+        editor_input!(@defaults $name { $($key,)+ $($field $(; $init)?,)+ });
+    };
+    (@defaults $name:ident { $($key:ident $(; $init:path)?,)+ }) => {
         impl Default for $name {
             fn default() -> Self {
-                Self {
-                    $($key: Default::default(),)+
-                    $($field: editor_input!(@init $($init)?),)+
-                }
+                Self { $($key: editor_input!(@init $($init)?),)+ }
             }
         }
     };
@@ -485,11 +513,7 @@ macro_rules! read_model {
             }
         }
 
-        impl Default for $name {
-            fn default() -> Self {
-                Self { $($field: editor_input!(@init $($init)?),)+ }
-            }
-        }
+        editor_input!(@defaults $name { $($field $(; $init)?,)+ });
     };
     // All ID-based records share an identity projection. Serialization is
     // explicit; private records never acquire it via the table they use.

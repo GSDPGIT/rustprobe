@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{ensure, Result};
 use chrono::DateTime;
-use serde_json::{value::RawValue, Number};
+use serde_json::Number;
 use tokio::sync::{mpsc, mpsc::Sender};
 
 use super::{
@@ -70,12 +70,9 @@ impl Transfer<&str> {
     // time is needed by the pending ledger but never by the rate divisor.
     fn rate(&self, slot: &mut Option<Transfer<String, Instant>>, emit: bool) -> Option<(i64, i64)> {
         let tick = self.arrival.tick;
-        let previous = match slot {
-            Some(point) if point.epoch == self.epoch => point,
-            baseline => {
-                *baseline = Some(self.save(tick));
-                return None;
-            }
+        let Some(previous) = slot.as_mut().filter(|p| p.epoch == self.epoch) else {
+            *slot = Some(self.save(tick));
+            return None;
         };
         emit.then(|| {
             let elapsed = tick.saturating_duration_since(previous.arrival);
@@ -440,13 +437,13 @@ impl Peer<'_> {
         let mut last_activity = Instant::now();
         let route = (self.id, session);
 
-        ws.send(Message::Text(capabilities_frame().into())).await?;
+        Self::send(&mut ws, Some(capabilities_frame())).await?;
         self.sync(&mut ws, true).await?;
 
         loop {
             tokio::select! {
                 request = tasks.recv() => {
-                    if request.is_none() { break; }
+                    if request.is_none() { return Ok(()); }
                     self.tasks(&mut ws).await?;
                 },
                 Some(frame) = commands.recv() => {
@@ -468,7 +465,7 @@ impl Peer<'_> {
                 },
                 msg = ws.recv() => {
                     let frame = match msg.transpose()? {
-                        None | Some(Message::Close(_)) => break,
+                        None | Some(Message::Close(_)) => return Ok(()),
                         Some(data) => data,
                     };
                     let stamp = Arrival::sample(Instant::now(), Utc::now());
@@ -477,11 +474,10 @@ impl Peer<'_> {
                 },
             }
             if let Some(ev_id) = self.state.pending_ssh_ack.take() {
-                let ack = json!({"method": "ssh_event_ack", "params": {"id": ev_id}}).to_string();
-                ws.send(Message::Text(ack.into())).await?;
+                let ack = json!({"method": "ssh_event_ack", "params": {"id": ev_id}});
+                Self::send(&mut ws, Some(ack.to_string())).await?;
             }
         }
-        Ok(())
     }
 
     fn receive(&mut self, frame: Message, at: Arrival) {
@@ -577,20 +573,22 @@ impl Inbound<'_> {
         let Self { app, node_id, arrival } = *self;
         let RpcEnvelope { method, params } = serde_json::from_str(raw)?;
         let params = params.map_or("null", RawValue::get);
-        if matches!(method.as_ref(), "path_capability" | "path_result") {
-            return state.session_id.map_or(Ok(None), |sid| {
+        // Path messages are session-scoped, not minute observations.
+        let method = method.as_ref();
+        if matches!(method, "path_capability" | "path_result") {
+            if let Some(sid) = state.session_id {
                 let peer = (node_id, sid);
-                match method.as_ref() {
+                match method {
                     "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
                     _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
                 }
-                Ok(None)
-            });
+            }
+            return Ok(None);
         }
 
         state.finish_minute(app, node_id, arrival.minute());
         let parse_val = || serde_json::from_str::<Value>(params);
-        match method.as_ref() {
+        match method {
             "hello" if state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) => {
                 state.deferred_hello = None;
                 let facts = parse_val()?;
@@ -927,20 +925,15 @@ pub fn push_node_config(app: &App, ids: &[i64]) {
     enqueue_commands(app, ids, CONFIG_DIRTY_SIGNAL);
 }
 
-pub fn send_ops_exec(
-    app: &App,
-    node_id: i64,
-    session: u64,
-    payload_b64: &str,
-    sig_b64: &str,
-    pubkey_b64: &str,
-) -> bool {
-    let params = json!({
-        "payload_b64": payload_b64,
-        "sig_b64": sig_b64,
-        "pubkey_b64": pubkey_b64,
-    });
-    let frame = rpc("ops_exec", params).to_string();
+#[derive(Serialize)]
+pub(crate) struct SignedCommand {
+    pub payload_b64: String,
+    pub sig_b64: String,
+    pub pubkey_b64: String,
+}
+
+pub(crate) fn send_ops_exec(app: &App, (node_id, session): (i64, u64), command: &SignedCommand) -> bool {
+    let frame = rpc("ops_exec", json!(command)).to_string();
     let agents = app.agents();
     agents
         .get(&node_id)
@@ -1359,7 +1352,11 @@ scenarios! {
             assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);
             let (wtx, mut wrx) = tokio::sync::oneshot::channel();
             app.fleet.replies.lock().unwrap().insert((id, 5, "r1".into()), wtx);
-            assert!(send_ops_exec(&app, id, 5, "p", "s", "k"));
+            let signed = SignedCommand {
+                payload_b64: "p".into(), sig_b64: "s".into(), pubkey_b64: "k".into(),
+            };
+            assert!(!send_ops_exec(&app, (id, 4), &signed));
+            assert!(send_ops_exec(&app, (id, 5), &signed));
             assert!(cmd_rx.try_recv().unwrap().contains("ops_exec"));
             feed(
                 &app,

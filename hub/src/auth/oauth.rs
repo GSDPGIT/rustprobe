@@ -17,12 +17,12 @@ const OIDC_MAX_BODY: usize = 64 * 1024;
 const OIDC_STATE_TTL: Duration = Duration::from_secs(300);
 const OIDC_MAX_PENDING: usize = 1024;
 
-input_models! { @local
-    pub(crate) Callback + Default {
-        code: Option<String>,
-        state: Option<String>,
-        error: Option<String>,
-        error_description: Option<String>,
+input_models! { @query
+    pub(crate) Callback {
+        code: String,
+        state: String,
+        error: String,
+        error_description: String,
     }
 }
 
@@ -99,8 +99,9 @@ impl Provider {
         with_cookies(Redirect::to("/admin/nodes"), [clear, cookie])
     }
 
-    fn signed_in(&self, app: &App, headers: &HeaderMap, remote: std::net::IpAddr, label: String, cookie: String) -> Response {
-        crate::notify::signed_in(app, &label, client_ip(app, headers, remote));
+    fn signed_in(&self, request: &PeerRequest, label: String, cookie: String) -> Response {
+        let (State(app), ConnectInfo(peer), headers) = request;
+        crate::notify::signed_in(app, &label, client_ip(app, headers, peer.ip()));
         self.finish(app.secure_cookies(headers), cookie)
     }
 
@@ -266,11 +267,9 @@ async fn gh_fetch_identity(app: &App, access_token: &str) -> Result<GhProfile> {
     Ok(profile)
 }
 
-pub(crate) async fn github_callback(
-    (State(app), ConnectInfo(peer), headers): PeerRequest,
-    Query(q): Query<Callback>,
-) -> Response {
-    let secure = app.secure_cookies(&headers);
+pub(crate) async fn github_callback(request: PeerRequest, Query(q): Query<Callback>) -> Response {
+    let (State(app), _, headers) = &request;
+    let secure = app.secure_cookies(headers);
     let unverified = |error| {
         app.github_callbacks.failed((), &error);
         GITHUB.reject(secure, error)
@@ -279,27 +278,17 @@ pub(crate) async fn github_callback(
         warn!("GitHub sign-in rejected: {error:#}");
         GITHUB.reject(secure, error)
     };
-    let code = match q.github_code(&headers) {
-        Ok(code) => code,
-        Err(error) => return unverified(error),
-    };
-    let epoch = match sso_epoch(&app, "github") {
-        Ok(snapshot) => snapshot,
-        Err(error) => return rejected(error),
-    };
-    let access = match gh_exchange_code(&app, code).await {
-        Ok(token) => token,
-        Err(error) => return unverified(error),
-    };
-    let identity =
-        gh_fetch_identity(&app, &access).await.and_then(|profile| profile.authorize(&app, &headers, &epoch));
-    match identity {
-        Err(error) => rejected(error),
-        Ok((login, session)) => {
-            app.github_callbacks.succeeded();
-            GITHUB.signed_in(&app, &headers, peer.ip(), format!("GitHub {login}"), session)
-        }
-    }
+    let attempt: ApiResult<_> = async {
+        let code = q.github_code(headers).map_err(unverified)?;
+        let epoch = sso_epoch(app, "github").map_err(rejected)?;
+        let access = gh_exchange_code(app, code).await.map_err(unverified)?;
+        let profile = gh_fetch_identity(app, &access).await.map_err(rejected)?;
+        profile.authorize(app, headers, &epoch).map_err(rejected)
+    }.await;
+    attempt.map_or_else(std::convert::identity, |(login, session)| {
+        app.github_callbacks.succeeded();
+        GITHUB.signed_in(&request, format!("GitHub {login}"), session)
+    })
 }
 
 // ---- Generic OIDC ----
@@ -515,21 +504,19 @@ fn verify_id_token(jwt: &str, jwks: JwkSet, issuer: &str, client_id: &str, nonce
     Ok(claims.sub)
 }
 
-pub async fn oidc_callback(
-    (State(app), ConnectInfo(peer), headers): PeerRequest,
-    Query(q): Query<Callback>,
-) -> Response {
+pub async fn oidc_callback(request: PeerRequest, Query(q): Query<Callback>) -> Response {
+    let (State(app), _, headers) = &request;
     let outcome: Result<(String, String)> = async {
         let state =
-            q.matching_state(&OIDC, &headers).context(Shown("登录已过期，请从登录页重新开始".into()))?;
+            q.matching_state(&OIDC, headers).context(Shown("登录已过期，请从登录页重新开始".into()))?;
         let pending = crate::db::lock(oidc_store())
             .remove(state)
             .filter(|p| p.created.elapsed() < OIDC_STATE_TTL)
             .context(Shown("登录已过期，请从登录页重新开始".into()))?;
         require!(q.error.is_none(), "身份提供方拒绝了登录");
-        if !oidc_enabled(&app)
-            || sso_epoch(&app, "oidc")? != pending.epoch
-            || oidc_callback_url(&app, &headers)? != pending.redirect_uri
+        if !oidc_enabled(app)
+            || sso_epoch(app, "oidc")? != pending.epoch
+            || oidc_callback_url(app, headers)? != pending.redirect_uri
         {
             refuse!("OIDC 配置已变化，请重新登录");
         }
@@ -538,7 +525,7 @@ pub async fn oidc_callback(
         };
         let client_id = app.db.auth_setting("oidc_client_id")?.unwrap_or_default();
         let client_secret = app.db.auth_setting("oidc_client_secret")?.unwrap_or_default();
-        if sso_epoch(&app, "oidc")? != pending.epoch {
+        if sso_epoch(app, "oidc")? != pending.epoch {
             refuse!("OIDC 配置已变化，请重新登录");
         }
 
@@ -574,7 +561,7 @@ pub async fn oidc_callback(
         let allowed = app.db.auth_setting("oidc_admin_subjects")?.unwrap_or_default();
         let listed = allowed.split(',').map(str::trim).any(|s| s == sub);
         require!(listed, "当前 SSO 账号不在允许登录的名单里");
-        let cookie = issue_sso_session(&app, &headers, "oidc", &sub, &pending.epoch)?;
+        let cookie = issue_sso_session(app, headers, "oidc", &sub, &pending.epoch)?;
         Ok((cookie, sub))
     }
     .await;
@@ -582,12 +569,12 @@ pub async fn oidc_callback(
     match outcome {
         Ok((cookie, sub)) => {
             let clean = crate::db::reported_text(&sub, 64);
-            let label = format!("{} ({clean})", oidc_name(&app));
-            OIDC.signed_in(&app, &headers, peer.ip(), label, cookie)
+            let label = format!("{} ({clean})", oidc_name(app));
+            OIDC.signed_in(&request, label, cookie)
         }
         Err(err) => {
             warn!("OIDC sign-in refused: {err:#}");
-            OIDC.reject(app.secure_cookies(&headers), err)
+            OIDC.reject(app.secure_cookies(headers), err)
         }
     }
 }

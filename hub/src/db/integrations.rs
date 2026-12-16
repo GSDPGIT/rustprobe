@@ -171,8 +171,7 @@ impl Db {
             tx,
             "INSERT INTO domain_watch (id, name, domain, port, expect_dns, interval_secs, alert_days, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![id, input.name, input.domain, i64::from(input.port), input.expect_dns, input.interval_secs, input.alert_days, crate::unix_now()],
-        )?;
-        Ok(id)
+        ).map(|()| id)
     }
 
     pub(crate) fn update_domain_watch(&self, id: i64, input: &DomainWatchInput) -> Result<bool> {
@@ -205,11 +204,6 @@ impl Db {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
-        self.push_check_in(&self.reader(), id, reveal_token)
-    }
-
     pub(super) fn push_check_in(
         &self,
         conn: &Connection,
@@ -240,8 +234,7 @@ impl Db {
             "INSERT INTO push_check (id, name, token_hash, token_enc, group_name, interval_secs, grace_secs, notify, created_at, public, node_id, chain, alert_after) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![id, input.name, digest, sealed, input.group_name, input.interval_secs, input.grace_secs, i64::from(input.notify), crate::unix_now(), i64::from(input.public), input.node_id, input.chain, input.alert_after.clamp(1, 20)],
-        )?;
-        Ok((id, token))
+        ).map(|()| (id, token))
     }
 
     pub(crate) fn update_push_check(&self, id: i64, input: &PushCheckInput) -> Result<bool> {

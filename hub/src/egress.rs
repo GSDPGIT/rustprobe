@@ -117,10 +117,19 @@ pub(crate) fn relay_client() -> Client {
     https_builder(Duration::from_secs(15)).redirect(policy).build().unwrap_or_default()
 }
 
+pub(crate) fn without_credentials(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none()
+}
+
+// Check components only. Each caller still enforces its own host and
+// scheme rules (in particular the passkey loopback exception).
+pub(crate) fn bare_authority(url: &Url) -> bool {
+    without_credentials(url) && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+}
+
 pub(crate) fn public_https_url(raw: &str) -> Option<Url> {
     Url::parse(raw).ok().filter(|url| {
-        let anonymous = url.username().is_empty() && url.password().is_none();
-        url.scheme() == "https" && anonymous && url.host_str().is_some_and(public_host)
+        url.scheme() == "https" && without_credentials(url) && url.host_str().is_some_and(public_host)
     })
 }
 

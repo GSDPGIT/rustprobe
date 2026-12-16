@@ -394,8 +394,7 @@ impl Db {
             let nodes = serde_json::to_string(node_ids)?;
             let tasks = serde_json::to_string(task_ids)?;
             let check = |sql, ids: &str, message: &str| -> Result<()> {
-                require!(!tx.prepare_cached(sql)?.exists([ids])?, "{message}");
-                Ok(())
+                validate!(!tx.prepare_cached(sql)?.exists([ids])?, "{message}")
             };
             check("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM node)", &nodes, "有节点已被删除，刷新后重试")?;
             if !bind {

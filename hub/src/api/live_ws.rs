@@ -25,10 +25,10 @@ const SEND_LIMIT: Duration = Duration::from_secs(10);
 static PUBLIC_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PUBLIC_LIMIT);
 static AUTH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AUTH_LIMIT);
 
-input_models! {
-    pub(crate) Stream + Default {
-        gzip: Option<String>,
-        delta: Option<String>,
+input_models! { @query
+    pub(crate) Stream {
+        gzip: String,
+        delta: String,
     }
 }
 
@@ -113,17 +113,11 @@ fn resolve_audience(app: &App, session: Option<&str>) -> Option<Audience> {
 pub async fn live_ws(
     ((State(app), headers), Query(options)): (SiteRequest, Query<Stream>),
     upgrade: WebSocketUpgrade,
-) -> Response {
-    let subscription = match options.subscribe(&app, &headers) {
-        Ok(stream) => stream,
-        Err(rejection) => return rejection,
-    };
+) -> ApiResult {
+    let subscription = options.subscribe(&app, &headers)?;
     let public = subscription.session.is_none();
     let upgraded = bounded_socket(upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
-    match public {
-        true => with_public_cors(upgraded),
-        false => upgraded,
-    }
+    Ok(if public { with_public_cors(upgraded) } else { upgraded })
 }
 
 // The per-Hub clock is lazy: a headless instance never allocates a channel.

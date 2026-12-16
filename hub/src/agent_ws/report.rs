@@ -239,16 +239,13 @@ report_lists! {
 }
 
 fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::Error> {
-    let Some(mut ups) = Option::<UpsInfo>::deserialize(d)? else {
-        return Ok(None);
-    };
-    ups.status = crate::db::reported_text(&ups.status, 32);
-    ups.charge_pct = ups.charge_pct.clamp(0.0, 100.0);
-    ups.load_pct = ups.load_pct.clamp(0.0, 200.0);
-    if ups.power_w.is_some_and(|w| !w.is_finite() || w < 0.0) {
-        ups.power_w = None;
-    }
-    Ok(Some(ups))
+    Option::<UpsInfo>::deserialize(d).map(|sample| sample.map(|mut ups| {
+        ups.status = crate::db::reported_text(&ups.status, 32);
+        ups.charge_pct = ups.charge_pct.clamp(0.0, 100.0);
+        ups.load_pct = ups.load_pct.clamp(0.0, 200.0);
+        ups.power_w = ups.power_w.filter(|w| w.is_finite() && *w >= 0.0);
+        ups
+    }))
 }
 
 macro_rules! define_report {

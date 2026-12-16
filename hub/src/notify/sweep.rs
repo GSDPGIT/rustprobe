@@ -215,12 +215,9 @@ pub(crate) fn group_allowed(app: &App, group: &str) -> bool {
 }
 
 fn required_sweeps(mins: i64) -> u8 {
-    if mins <= 0 {
-        BASE_HYSTERESIS
-    } else {
-        let step = SWEEP_PERIOD.as_secs().max(1) as i64;
-        (((mins * 60) / step).max(i64::from(BASE_HYSTERESIS))).clamp(1, 60) as u8
-    }
+    let step = SWEEP_PERIOD.as_secs().max(1) as i64;
+    let sweeps = mins.saturating_mul(60) / step;
+    sweeps.clamp(i64::from(BASE_HYSTERESIS), 60) as u8
 }
 
 type Rows<'a> = Vec<(&'a str, &'a str, String)>;
@@ -581,14 +578,18 @@ impl Cycle<'_> {
         let note = pack_note("traffic", "⚠️", "流量提醒", alerts);
 
         let serialized = serde_json::to_string(&tracker)?;
-        if raw_state.as_ref() != Some(&serialized) {
-            if let Err(err) = app.db.set(TRAFFIC_ALERTED, &serialized) {
-                st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
-                return Ok(None);
+        let changed = raw_state.as_ref() != Some(&serialized);
+        let published = changed.then(|| app.db.set(TRAFFIC_ALERTED, &serialized)).transpose();
+        Ok(match published {
+            Ok(_) => {
+                st.traffic_err.succeeded();
+                note
             }
-        }
-        st.traffic_err.succeeded();
-        Ok(note)
+            Err(err) => {
+                st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
+                None
+            }
+        })
     }
 }
 
@@ -637,16 +638,18 @@ impl<'a> Threshold<'a> {
 
     fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>) {
         let latch = &mut health.gauges[self.gauge as usize];
-        let Some(high) = latch.feed(pct, self.limit, self.required) else {
-            return;
-        };
-        let detail = match (self.gauge, source, high) {
-            (Gauge::Disk, Some(mount), true) => format!("分区 {mount} 已用 {pct:.1}%"),
-            (Gauge::Loss, Some(probe), _) => format!("{probe} 丢包 {pct:.1}%"),
-            _ => format!("当前 {pct:.1}%"),
-        };
-        let message = if high { format!("{detail}（阈值 {}%）", self.limit) } else { detail };
-        self.changes.record(node, high, message);
+        if let Some(high) = latch.feed(pct, self.limit, self.required) {
+            let mut detail = match (self.gauge, source, high) {
+                (Gauge::Disk, Some(mount), true) => format!("分区 {mount} 已用 {pct:.1}%"),
+                (Gauge::Loss, Some(probe), _) => format!("{probe} 丢包 {pct:.1}%"),
+                _ => format!("当前 {pct:.1}%"),
+            };
+            if high {
+                use std::fmt::Write;
+                let _ = write!(detail, "（阈值 {}%）", self.limit);
+            }
+            self.changes.record(node, high, detail);
+        }
     }
 }
 
@@ -670,13 +673,22 @@ fn disk_usage(rep: &Report, fallback: i64, limit: i64) -> Option<(f64, Option<&s
     worst
 }
 
-struct ItemSweep<'a> {
-    node_id: i64,
-    now: i64,
-    cooldowns: &'a mut HashMap<(i64, String), i64>,
+struct ItemSweep<'a, 'state> {
+    node: &'a Node,
+    sampled_at: i64,
+    cooldowns: &'state mut HashMap<(i64, String), i64>,
 }
 
-impl ItemSweep<'_> {
+impl<'a> ItemSweep<'a, '_> {
+    fn home(
+        &mut self, seen: &mut Failures, changes: &mut Changes<'a>,
+        key: &str, fault: bool, describe: impl FnOnce(bool) -> String,
+    ) {
+        if let Some(failed) = self.transition(seen, "h", key, fault) {
+            changes.record(self.node, failed, describe(failed));
+        }
+    }
+
     // Record even a suppressed failure. Recovery is independent of cooldown,
     // and a continuing failure must not re-fire when the cooldown expires.
     fn transition(&mut self, active: &mut Failures, kind: &str, key: &str, failed: bool) -> Option<bool> {
@@ -684,12 +696,12 @@ impl ItemSweep<'_> {
             return active.0.remove(key).map(|_| false);
         }
         active.mark(key).then_some(())?;
-        let item = (self.node_id, format!("{kind}:{key}"));
+        let item = (self.node.id, format!("{kind}:{key}"));
         // run_sweep prunes expired and future timestamps before checking items.
         match self.cooldowns.entry(item) {
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(self.now);
+                slot.insert(self.sampled_at);
                 Some(true)
             }
         }
@@ -784,7 +796,7 @@ impl Cycle<'_> {
                 threshold.read(health, node, rep);
             }
 
-            let mut items = ItemSweep { node_id: node.id, now, cooldowns: &mut st.cooldowns };
+            let mut items = ItemSweep { node, sampled_at: now, cooldowns: &mut st.cooldowns };
             if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
                 health.containers.inventory(list, |seen, c| {
                     if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, "c", &c.name, true).is_some() {
@@ -835,23 +847,18 @@ impl Cycle<'_> {
                 if let Some(ups) = rep.ups() {
                     let on_batt = ups.status.split_whitespace()
                         .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
-                    if let Some(failed) = items.transition(seen, "h", "ups", on_batt) {
+                    items.home(seen, &mut homelab, "ups", on_batt, |failed| {
                         let action = if failed { "切换电池供电/低电量" } else { "市电已恢复" };
-                        let msg = format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct);
-                        homelab.record(node, failed, msg);
-                    }
+                        format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct)
+                    });
                 }
                 for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
                     let key = format!("zfs:{}", pool.name);
                     let bad = !pool.health.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
-                    if let Some(failed) = items.transition(seen, "h", &key, bad) {
-                        let msg = if failed {
-                            format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors)
-                        } else {
-                            format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name)
-                        };
-                        homelab.record(node, failed, msg);
-                    }
+                    items.home(seen, &mut homelab, &key, bad, |failed| match failed {
+                        true => format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors),
+                        false => format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name),
+                    });
                 }
             }
         }

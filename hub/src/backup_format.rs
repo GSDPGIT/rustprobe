@@ -4,7 +4,8 @@
 use anyhow::{anyhow, bail, Result};
 use flate2::{bufread::GzDecoder, write::GzEncoder, Compression};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+use crate::crypto::private_file;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -14,14 +15,6 @@ const BLOCK: usize = 256 * 1024;
 const TAG: usize = 16;
 const MAX_ARCHIVE: u64 = crate::api::MAX_RESTORE;
 const MAX_COMPRESSED: u64 = MAX_ARCHIVE + 1024 * 1024;
-
-pub fn private_file(path: impl AsRef<Path>) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
 
 pub fn validate_passphrase(value: &str) -> Result<()> {
     if value.trim().chars().count() < 16 || value.len() > 1024 {
@@ -112,8 +105,7 @@ pub fn seal(snapshot: &Path, archive: &Path, passphrase: &str, db_key: &[u8; 32]
     if io::copy(&mut input, &mut gzip)? > MAX_ARCHIVE {
         bail!("数据库超过支持的备份大小");
     }
-    gzip.finish()?.finish()?;
-    Ok(())
+    gzip.finish()?.finish().map_err(Into::into)
 }
 
 fn copy_sqlite(input: impl Read, out: &mut File) -> Result<()> {
@@ -121,8 +113,7 @@ fn copy_sqlite(input: impl Read, out: &mut File) -> Result<()> {
     if io::copy(&mut input, out)? > MAX_ARCHIVE {
         bail!("数据库超过支持的恢复大小");
     }
-    out.sync_all()?;
-    Ok(())
+    out.sync_all().map_err(Into::into)
 }
 
 struct FrameReader<R> {

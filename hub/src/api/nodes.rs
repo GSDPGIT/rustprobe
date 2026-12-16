@@ -392,9 +392,9 @@ pub struct Selection<T> {
 }
 
 impl<T> Selection<T> {
-    fn read(body: super::BodyResult<Self>, invalid: &'static str) -> Result<(Vec<i64>, T), &'static str> {
-        let Json(batch) = body.map_err(|_| invalid)?;
-        let ids = selection(batch.ids).ok_or("没有选中节点")?;
+    fn read(body: super::BodyResult<Self>, invalid: &'static str) -> ApiResult<(Vec<i64>, T)> {
+        let batch = reply::input(body, invalid)?;
+        let ids = selection(batch.ids).ok_or_else(|| bad("没有选中节点"))?;
         Ok((ids, batch.command))
     }
 }
@@ -413,15 +413,11 @@ input_models! { @local
     }
 }
 
-pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<Edit>>) -> Response {
-    match Selection::read(body, "批量修改只支持分组和通知") {
-        Ok((ids, edit)) => {
-            let BatchPatch { group, notify } = edit.patch;
-            let patch = NodePatch { group, notify, ..Default::default() };
-            save_patch(&app, &ids, patch, PatchReply::Updated)
-        }
-        Err(reason) => bad(reason),
-    }
+pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<Edit>>) -> ApiResult {
+    let (ids, edit) = Selection::read(body, "批量修改只支持分组和通知")?;
+    let BatchPatch { group, notify } = edit.patch;
+    let patch = NodePatch { group, notify, ..Default::default() };
+    Ok(save_patch(&app, &ids, patch, PatchReply::Updated))
 }
 
 // Each action lists exactly the columns it may update. Keep the wire types
@@ -475,27 +471,22 @@ batch_edits! {
     }
 }
 
-async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> Response {
-    let changes = app.db_task(move |db| {
-        let count = db.delete_nodes(&ids)?;
-        Ok((ids, count))
-    }).await;
-    let applied = changes.map(|(ids, count)| {
-        app.fleet.discard(&ids);
-        count
-    });
-    applied.map_or_else(fail, |count| PatchReply::Affected.saved(&app, count))
+async fn batch_delete_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
+    let (ids, count) = app.db_task(move |db| {
+        db.delete_nodes(&ids).map(|count| (ids, count))
+    }).await.map_err(fail)?;
+    app.fleet.discard(&ids);
+    Ok(PatchReply::Affected.saved(&app, count))
 }
 
-async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
+async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
     if ids.len() > 64 {
-        return bad("单次最多同时重测 64 台节点");
+        return Err(bad("单次最多同时重测 64 台节点"));
     }
-    let present_ids = match app.db_task(move |db| db.present_nodes(&ids)).await {
-        Ok(list) if !list.is_empty() => list,
-        Ok(_) => return answer(StatusCode::NOT_FOUND, "选中的节点不存在或已被删除"),
-        Err(err) => return fail(err),
-    };
+    let present_ids = app.db_task(move |db| db.present_nodes(&ids)).await.map_err(fail)?;
+    if present_ids.is_empty() {
+        return Err(answer(StatusCode::NOT_FOUND, "选中的节点不存在或已被删除"));
+    }
 
     let agent_notified = agent_ws::push_reprobe(&app, &present_ids);
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
@@ -509,14 +500,14 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
         }));
     }
     let mut rir_updated = 0usize;
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+    let results = async {
         for handle in handles {
             if matches!(handle.await, Ok(true)) {
                 rir_updated += 1;
             }
         }
-    })
-    .await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(30), results).await;
     invalidate_snapshot(&app);
     let report = json!({
         "ok": true,
@@ -524,14 +515,14 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> Response {
         "rir_updated": rir_updated,
         "agent_notified": agent_notified,
     });
-    Json(report).into_response()
+    Ok(Json(report).into_response())
 }
 
 pub async fn batch_nodes_as(
     (actor, State(app)): OperatorRequest,
     body: super::BodyResult<Selection<BatchFields>>,
 ) -> ApiResult {
-    let (ids, mut fields) = Selection::read(body, "批量操作请求格式不对").map_err(bad)?;
+    let (ids, mut fields) = Selection::read(body, "批量操作请求格式不对")?;
     let action = std::mem::take(&mut fields.action);
     if actor.0.role != "admin" {
         if action != "set_mute" {
@@ -541,7 +532,7 @@ pub async fn batch_nodes_as(
     }
 
     Ok(match action.as_str() {
-        "delete" => batch_delete_nodes(app, ids).await,
+        "delete" => return batch_delete_nodes(app, ids).await,
         "bind_ping_tasks" | "unbind_ping_tasks" => {
             let bind = action == "bind_ping_tasks";
             if ids.len() > 256 {
@@ -555,7 +546,7 @@ pub async fn batch_nodes_as(
                 super::probes::distribute(&app, None, || PatchReply::Affected.saved(&app, count))
             })
         }
-        "reprobe" => batch_reprobe_nodes(app, ids).await,
+        "reprobe" => return batch_reprobe_nodes(app, ids).await,
         _ => save_patch(&app, &ids, fields.patch(&action).map_err(bad)?, PatchReply::Affected),
     })
 }

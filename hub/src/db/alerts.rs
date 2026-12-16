@@ -58,8 +58,7 @@ impl Db {
             &conn,
             "DELETE FROM alert_log WHERE id NOT IN (SELECT id FROM alert_log ORDER BY id DESC LIMIT ?1)",
             [Self::MAX_ALERT_LOGS],
-        )?;
-        Ok(id)
+        ).map(|()| id)
     }
 
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {

@@ -1,9 +1,7 @@
 //! Chunked upload transport and database maintenance endpoints (stats, backup, restore, vacuum).
 
 use crate::api::endpoint::*;
-use std::io::Write;
-use std::pin::Pin;
-use std::time::Instant;
+use std::{io::Write, pin::Pin, time::Instant};
 
 use anyhow::Context;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
@@ -12,9 +10,10 @@ use super::guard::{answer, bad, fail, Admin};
 use super::views::invalidate_snapshot;
 use crate::auth::{current_session, random_token};
 
-pub const MAX_CHUNK: usize = 8 * 1024 * 1024;
-pub const MAX_RESTORE: u64 = 1024 * 1024 * 1024;
-pub(super) const MAX_THEME: u64 = 32 * 1024 * 1024;
+const MIB: u64 = 1 << 20;
+pub const MAX_CHUNK: usize = (8 * MIB) as usize;
+pub const MAX_RESTORE: u64 = 1024 * MIB;
+pub(super) const MAX_THEME: u64 = 32 * MIB;
 
 input_models! {
     pub(crate) Chunk {
@@ -58,13 +57,63 @@ impl Lane {
         self.permits.try_acquire().map_err(|_| self.busy)
     }
 
+    // Only a completed upload hands the permit to the installer. Partial
+    // chunks reply here, leaving the session bound to the same lane.
     pub(super) async fn stage(
         &'static self, (Admin(app), Query(query), headers): Upload, body: Body,
         paths: impl FnOnce(&App) -> (String, String),
-    ) -> Result<(Shared, String, Permit), Response> {
+    ) -> ApiResult<(Shared, String, Permit)> {
         let permit = self.acquire().map_err(|msg| answer(StatusCode::CONFLICT, msg))?;
         let (incoming, staged) = paths(&app);
-        accept_chunk(&app, &headers, query, body, self, &incoming, &staged).await?;
+        let session = current_session(&headers)
+            .ok_or_else(|| answer(StatusCode::UNAUTHORIZED, "请重新登录"))?;
+        let chunk = &query.chunk;
+        if chunk.total == 0 || chunk.total > self.limit || chunk.offset >= chunk.total {
+            return Err(bad("分片位置或文件大小无效"));
+        }
+        let uid = &query.upload_id;
+        if uid.len() != 32 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("无效的上传标识"));
+        }
+
+        let mut guard = self.slot.lock().await;
+        if guard.as_ref().is_some_and(|slot| slot.touched.elapsed() > Duration::from_secs(300)) {
+            let _ = std::fs::remove_file(&incoming);
+            *guard = None;
+        }
+        if chunk.offset == 0 && guard.as_ref().is_none_or(|slot| slot.session == session) {
+            *guard = Some(UploadSlot {
+                id: uid.clone(),
+                session: session.clone(),
+                total: chunk.total,
+                touched: Instant::now(),
+            });
+        }
+        let active = guard.as_mut()
+            .filter(|slot| slot.id == *uid && slot.session == session && slot.total == chunk.total)
+            .ok_or_else(|| answer(StatusCode::CONFLICT, "分片不属于当前上传会话，请重新开始"))?;
+        active.touched = Instant::now();
+
+        let append = receive_chunk(&incoming, chunk, self.limit, body);
+        let size = tokio::time::timeout(Duration::from_secs(60), append).await.map_err(|_| {
+            let _ = std::fs::remove_file(&incoming);
+            *guard = None;
+            answer(StatusCode::REQUEST_TIMEOUT, "分片上传超时，请重新开始")
+        })?.map_err(fail)?;
+        if size < chunk.total {
+            return Err(Json(json!({ "received": size })).into_response());
+        }
+
+        if !app.db.session_meta(&session).is_some_and(|m| m.role == "admin") {
+            let _ = std::fs::remove_file(&incoming);
+            *guard = None;
+            return Err(answer(StatusCode::UNAUTHORIZED, "应用前会话已失效"));
+        }
+        *guard = None;
+        if let Err(err) = std::fs::rename(&incoming, &staged) {
+            let _ = std::fs::remove_file(&incoming);
+            return Err(fail(err));
+        }
         Ok((app, staged, permit))
     }
 }
@@ -93,87 +142,24 @@ async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body)
 }
 
 pub(super) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: Body) -> anyhow::Result<u64> {
-    require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / 1024 / 1024);
+    require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / MIB);
     require!(chunk.offset <= chunk.total, "分片位置越过了文件末尾");
     let initial = chunk.offset == 0;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(initial).truncate(initial).create(initial).append(!initial);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-
-    let mut file = opts.open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => anyhow::Error::msg(crate::Shown("这次上传已经不在了，请从头开始".into())),
-        _ => err.into(),
-    })?;
+    let mut file = crate::crypto::private_options()
+        .write(initial)
+        .truncate(initial)
+        .create(initial)
+        .append(!initial)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => anyhow::Error::msg(crate::Shown("这次上传已经不在了，请从头开始".into())),
+            _ => err.into(),
+        })?;
     let current_len = file.metadata()?.len();
     require!(current_len == chunk.offset, "分片接不上：已经收到 {current_len} 字节，这一片却从 {} 开始", chunk.offset);
     write_stream_chunk(&mut file, chunk, body).await
         .inspect_err(|_| { let _ = file.set_len(current_len); })
         .map(|added| current_len + added)
-}
-
-// Return a staged file only for a complete upload. Every other outcome
-// already has an HTTP response, including successful partial chunks.
-async fn accept_chunk(
-    app: &App,
-    headers: &HeaderMap,
-    query: ChunkRequest,
-    body: Body,
-    target: &Lane,
-    incoming: &str,
-    staged: &str,
-) -> Result<(), Response> {
-    let Some(session) = current_session(headers) else {
-        return Err(answer(StatusCode::UNAUTHORIZED, "请重新登录"));
-    };
-    let chunk = &query.chunk;
-    if chunk.total == 0 || chunk.total > target.limit || chunk.offset >= chunk.total {
-        return Err(bad("分片位置或文件大小无效"));
-    }
-    let uid = &query.upload_id;
-    if uid.len() != 32 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(bad("无效的上传标识"));
-    }
-
-    let mut guard = target.slot.lock().await;
-    if guard.as_ref().is_some_and(|slot| slot.touched.elapsed() > Duration::from_secs(300)) {
-        let _ = std::fs::remove_file(incoming);
-        *guard = None;
-    }
-    if chunk.offset == 0 && guard.as_ref().is_none_or(|slot| slot.session == session) {
-        *guard = Some(UploadSlot {
-            id: uid.clone(),
-            session: session.clone(),
-            total: chunk.total,
-            touched: Instant::now(),
-        });
-    }
-    let active = guard.as_mut()
-        .filter(|slot| slot.id == *uid && slot.session == session && slot.total == chunk.total)
-        .ok_or_else(|| answer(StatusCode::CONFLICT, "分片不属于当前上传会话，请重新开始"))?;
-    active.touched = Instant::now();
-
-    let append = receive_chunk(incoming, chunk, target.limit, body);
-    let size = tokio::time::timeout(Duration::from_secs(60), append).await.map_err(|_| {
-        let _ = std::fs::remove_file(incoming);
-        *guard = None;
-        answer(StatusCode::REQUEST_TIMEOUT, "分片上传超时，请重新开始")
-    })?.map_err(fail)?;
-    if size < chunk.total {
-        return Err(Json(json!({ "received": size })).into_response());
-    }
-
-    if !app.db.session_meta(&session).is_some_and(|m| m.role == "admin") {
-        let _ = std::fs::remove_file(incoming);
-        *guard = None;
-        return Err(answer(StatusCode::UNAUTHORIZED, "应用前会话已失效"));
-    }
-    *guard = None;
-    if let Err(err) = std::fs::rename(incoming, staged) {
-        let _ = std::fs::remove_file(incoming);
-        return Err(fail(err));
-    }
-    Ok(())
 }
 
 fn temp_beside_db(app: &App, tag: &str) -> String {

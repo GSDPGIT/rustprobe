@@ -467,11 +467,10 @@ impl FleetReadings {
             diag,
         );
         let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
-        let expires_in = if strip_hardware {
-            None
-        } else {
-            node.expiry_dates(now, hub_zone).map(|(end, today)| (end - today).num_days())
-        };
+        let expires_in = (!strip_hardware)
+            .then(|| node.expiry_dates(now, hub_zone))
+            .flatten()
+            .map(|(end, today)| (end - today).num_days());
 
         NodeView {
             node,
@@ -785,17 +784,17 @@ pub async fn nodes((State(app), headers): SiteRequest) -> Response {
     }
 }
 
-input_models! {
+input_models! { @query
     pub(crate) Window {
-        hours: Option<i64>,
-        points: Option<i64>,
-        series: Option<String>,
+        hours: i64,
+        points: i64,
+        series: String,
     }
     pub(crate) HistoryHours {
-        hours: Option<i64>,
+        hours: i64,
     }
     pub(crate) FocusProbesQuery {
-        limit: Option<usize>,
+        limit: usize,
     }
 }
 

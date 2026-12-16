@@ -72,14 +72,7 @@ fn resolve_origin(app: &App, headers: &HeaderMap) -> Result<ExpectedOrigin> {
         format!("{scheme}://{host}")
     });
     let parsed = reqwest::Url::parse(&raw).context(Shown("通行密钥站点地址无效".into()))?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        refuse!("通行密钥站点地址只能包含协议、主机和端口");
-    }
+    require!(crate::egress::bare_authority(&parsed), "通行密钥站点地址只能包含协议、主机和端口");
     let Some(host) = parsed.host_str() else {
         refuse!("通行密钥站点地址缺少主机");
     };

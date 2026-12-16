@@ -57,10 +57,8 @@ pub(super) fn check_password(plain: &str, encoded: &str) -> bool {
 }
 
 pub(crate) fn constant_eq(lhs: &[u8], rhs: &[u8]) -> bool {
-    let dl = Sha256::digest(lhs);
-    let dr = Sha256::digest(rhs);
-    let diff = u8::from(lhs.len() != rhs.len());
-    dl.iter().zip(dr.iter()).fold(diff, |acc, (a, b)| acc | (a ^ b)) == 0
+    let same_hash = crate::crypto::equal_digest(&crate::crypto::sha256_bytes(lhs), &crate::crypto::sha256_bytes(rhs));
+    same_hash & (lhs.len() == rhs.len())
 }
 
 pub(crate) struct Throttle {
@@ -339,8 +337,7 @@ pub async fn login(
     attempt.verified();
     let stored = issue_cookie(&app, &headers, |hash, expiry| {
         let valid = app.db.create_password_session(hash, expiry, &expected)?;
-        require!(valid, "登录凭据已变化，请重新登录");
-        Ok(())
+        validate!(valid, "登录凭据已变化，请重新登录")
     });
     stored.map_or_else(fail, |(_, cookie)| {
         attempt.complete("应急密码", cookie, json!({"ok": true, "role": "admin", "username": "admin"}))

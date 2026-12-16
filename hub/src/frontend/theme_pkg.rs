@@ -1,8 +1,6 @@
 //! Theme catalog listing, safe tar.gz installation with size/entry budgets,
 //! preview lookup, and deletion.
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashSet,
     fs::{self, DirEntry},
@@ -22,17 +20,11 @@ const MAX_TOTAL_EXPANDED: u64 = 64 << 20;
 const MAX_TRAILER_PAD: u64 = 1 << 20;
 const MAX_DECOMPRESSED_STREAM: u64 = MAX_TOTAL_EXPANDED + MAX_TRAILER_PAD + (8 << 20);
 const PREVIEW_FILE: &str = "preview.png";
+const BUILTIN: &str = "default";
 
 const ERR_CORRUPT: &str = "主题包损坏或不完整（可能没下载完），重新下载 theme.tar.gz 再试";
 const ERR_CONFLICT: &str = "主题包里有同名的文件和目录，或者文件名过长，包本身有问题，请联系主题作者";
 const ERR_NOT_GZIP: &str = "选的不是主题包：到主题仓库的 Releases 下载 theme.tar.gz，不要选 Source code";
-
-use rust_embed::RustEmbed;
-
-#[derive(RustEmbed)]
-#[folder = "../web-theme"]
-#[include = "preview.png"]
-struct EmbeddedPreview;
 
 // Only the update service needs to consume manifest values directly. Catalog
 // flags are maintained here; a package never controls builtin or preview.
@@ -126,7 +118,7 @@ fn read_inside(root: &Path, rel: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn external_theme_dist(themes_dir: &Path, short: &str) -> Option<ThemeDir> {
-    let key = if short.is_empty() { "default" } else { short };
+    let key = if short.is_empty() { BUILTIN } else { short };
     ThemeDir::open(themes_dir)?.package(key)?.dist()
 }
 
@@ -139,7 +131,7 @@ fn builtin_theme() -> Theme {
     let mut theme = serde_json::from_str(include_str!("../../../web-theme/theme.json"))
         .unwrap_or_else(|_| Theme {
             name: "Default".into(),
-            short: "default".into(),
+            short: BUILTIN.into(),
             version: "1.0.0".into(),
             ..Theme::default()
         });
@@ -160,7 +152,7 @@ pub fn themes(app: &App) -> io::Result<Vec<Theme>> {
     let mut replacement = None;
     for theme in catalog(app, None)? {
         match theme.short.as_str() {
-            "default" => replacement = Some(theme),
+            BUILTIN => replacement = Some(theme),
             _ => list.push(theme),
         }
     }
@@ -180,12 +172,11 @@ pub fn themes(app: &App) -> io::Result<Vec<Theme>> {
 }
 
 pub fn installed_theme(app: &App, short: &str) -> io::Result<Option<Theme>> {
-    let found = catalog(app, Some(short))?.next();
-    Ok(found.or_else(|| (short == "default").then(builtin_theme)))
+    Ok(catalog(app, Some(short))?.next().or_else(|| (short == BUILTIN).then(builtin_theme)))
 }
 
 pub(crate) fn selectable(app: &App, short: &str) -> bool {
-    short.is_empty() || short == "default" || installed_theme(app, short).is_ok_and(|t| t.is_some())
+    short.is_empty() || short == BUILTIN || installed_theme(app, short).is_ok_and(|t| t.is_some())
 }
 
 pub fn install<R: Read>(themes_dir: &Path, archive: R, expect: Option<&str>) -> Result<Theme> {
@@ -225,8 +216,7 @@ fn extract_tar_gz<R: Read>(reader: R, dest: &Path) -> Result<()> {
 
     require!(stream.limit() > 0, "主题包解压后超过 {} MiB", MAX_TOTAL_EXPANDED >> 20);
     unpacked?;
-    require!(extra_byte == 0, "主题包在 tar 结尾之后还有超过 1 MiB 的数据，包本身有问题，请联系主题作者");
-    Ok(())
+    validate!(extra_byte == 0, "主题包在 tar 结尾之后还有超过 1 MiB 的数据，包本身有问题，请联系主题作者")
 }
 
 fn unpack_bounded<R: Read>(archive: &mut tar::Archive<R>, dest: &Path) -> Result<()> {
@@ -282,7 +272,10 @@ fn compress_asset(path: &Path) -> Option<()> {
     let output = path.with_file_name(format!("{name}.gz"));
     fs::write(&output, gzip).ok()?;
     #[cfg(unix)]
-    fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
+    }
     Some(())
 }
 
@@ -320,9 +313,12 @@ fn promote_theme(themes_dir: &Path, staging: &Path, expect: Option<&str>) -> Res
     Ok(meta)
 }
 
+// Catalog probes do not read a PNG. Keep dev reloads from the source
+// tree, but embed just the single known file in production.
 enum Preview {
     Disk(fs::File),
-    Embedded(std::borrow::Cow<'static, [u8]>),
+    #[cfg(not(debug_assertions))]
+    Builtin,
 }
 
 fn open_preview(themes_dir: &Path, short: &str) -> Option<Preview> {
@@ -332,14 +328,21 @@ fn open_preview(themes_dir: &Path, short: &str) -> Option<Preview> {
             let path = ThemeDir::open(&pkg)?.file(PREVIEW_FILE)?;
             fs::File::open(path).ok().map(Preview::Disk)
         }
-        Err(_) if short == "default" => EmbeddedPreview::get(PREVIEW_FILE).map(|f| Preview::Embedded(f.data)),
+        #[cfg(debug_assertions)]
+        Err(_) if short == BUILTIN => {
+            let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../web-theme/preview.png");
+            fs::File::open(image).ok().map(Preview::Disk)
+        }
+        #[cfg(not(debug_assertions))]
+        Err(_) if short == BUILTIN => Some(Preview::Builtin),
         _ => None,
     }
 }
 
 pub fn preview(themes_dir: &Path, short: &str) -> Option<Vec<u8>> {
     match open_preview(themes_dir, short)? {
-        Preview::Embedded(bytes) => Some(bytes.into_owned()),
+        #[cfg(not(debug_assertions))]
+        Preview::Builtin => Some(include_bytes!("../../../web-theme/preview.png").to_vec()),
         Preview::Disk(mut file) => {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
@@ -442,6 +445,7 @@ scenarios! {
             assert_eq!(publish(sample(b"v1")).short, "sample");
             #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
                 let mode = fs::metadata(base.join("sample/dist/index.html")).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o644);
             }
