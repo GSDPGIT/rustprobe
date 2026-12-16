@@ -307,11 +307,16 @@ impl App {
     }
 }
 
+// Only commands that require asynchronous services reach runtime startup.
+enum Startup {
+    Check,
+    Verify(PathBuf),
+    Run(RunMode),
+}
+
 enum RunMode {
     Serve,
-    Healthcheck,
     ResetPassword,
-    VerifyBackup(PathBuf),
     UnsealBackup(PathBuf),
 }
 
@@ -329,7 +334,7 @@ struct CliOpts {
 
 // Help and version finish before runtime initialization. Keep the operation
 // separate from the server options so the server never re-dispatches a mode.
-fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, CliOpts)>> {
+fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(Startup, CliOpts)>> {
     let (mut listen_raw, mut db_raw, mut themes_dir) = (None, None, None);
     let mut site = String::new();
     let mut operation = None;
@@ -354,10 +359,10 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, 
                     Ok::<_, anyhow::Error>(PathBuf::from(text))
                 };
                 let next = match mode {
-                    "--healthcheck" => RunMode::Healthcheck,
-                    "--reset-password" => RunMode::ResetPassword,
-                    "--verify-backup" => RunMode::VerifyBackup(archive(value())?),
-                    "--unseal-backup" => RunMode::UnsealBackup(archive(value())?),
+                    "--healthcheck" => Startup::Check,
+                    "--reset-password" => Startup::Run(RunMode::ResetPassword),
+                    "--verify-backup" => Startup::Verify(archive(value())?),
+                    "--unseal-backup" => Startup::Run(RunMode::UnsealBackup(archive(value())?)),
                     _ => anyhow::bail!("unknown argument: {mode}"),
                 };
                 ensure!(operation.replace(next).is_none(), "choose one operational mode");
@@ -365,8 +370,8 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(RunMode, 
         }
     }
     let listen: SocketAddr = listen_raw.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?;
-    let mode = operation.unwrap_or(RunMode::Serve);
-    if matches!(mode, RunMode::UnsealBackup(_)) {
+    let mode = operation.unwrap_or(Startup::Run(RunMode::Serve));
+    if matches!(mode, Startup::Run(RunMode::UnsealBackup(_))) {
         ensure!(db_raw.as_ref().is_some_and(|path| !path.is_empty()), "--unseal-backup requires an explicit new --db path");
     }
     let database = db_raw.unwrap_or_else(|| "rustprobe.db".to_owned());
@@ -398,16 +403,11 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let Some((mode, options)) = parse_cli(std::env::args().skip(1))? else { return Ok(()) };
-    match mode {
-        RunMode::Healthcheck => probe_local_health(options.listen),
-        RunMode::VerifyBackup(archive) => backup_remote::verify_offline(&archive),
-        command => {
-            #[cfg(unix)]
-            let _ = rustix::thread::disable_transparent_huge_pages(true);
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            rt.block_on(dispatch(command, options))
-        }
+    match parse_cli(std::env::args().skip(1))? {
+        None => Ok(()),
+        Some((Startup::Check, options)) => probe_local_health(options.listen),
+        Some((Startup::Verify(file), _)) => backup_remote::verify_offline(&file),
+        Some((Startup::Run(command), options)) => runtime::start(dispatch(command, options)),
     }
 }
 
@@ -427,7 +427,6 @@ async fn dispatch(command: RunMode, options: CliOpts) -> Result<()> {
             println!("Emergency password: {password}");
         }
         RunMode::Serve => return runtime::launch(options).await,
-        RunMode::VerifyBackup(_) | RunMode::Healthcheck => unreachable!("handled before runtime startup"),
     }
     Ok(())
 }

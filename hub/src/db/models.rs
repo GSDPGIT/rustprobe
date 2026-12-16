@@ -71,11 +71,6 @@ impl Span {
         let since = (now - seconds).div_euclid(step) * step;
         Self { since, step, hourly }
     }
-
-    #[cfg(test)]
-    pub(crate) fn minutes(since: i64, step: i64) -> Self {
-        Self { since, step, hourly: false }
-    }
 }
 
 /// Shared input defaults for REST, GitOps and direct record creation. Node's

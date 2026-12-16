@@ -20,6 +20,20 @@ pub(crate) struct PushClaim<'a> {
     pub session: Option<&'a str>,
 }
 
+impl PushClaim<'_> {
+    // Rotation may move an endpoint to a fresh admin session. Status and
+    // cancellation must be bound to the original admin session as well.
+    fn lookup(&self, db: &Db, conn: &Connection, rotating: bool) -> Result<Option<(i64, bool)>> {
+        let sql = "SELECT id, auth FROM webpush_subscription WHERE scope = ?1 AND endpoint = ?2
+                   AND (?3 OR ?1 <> 'admin' OR admin_session = ?4)";
+        let args = (self.scope, self.endpoint, rotating, self.session.unwrap_or_default());
+        read_optional(conn, sql, args, |row| {
+            let secret = db.keyring.open(&row.get::<_, String>(1)?);
+            Ok((row.get(0)?, crate::auth::constant_eq(secret.as_bytes(), self.auth.as_bytes())))
+        })
+    }
+}
+
 fn subscription_limit(
     conn: &Connection,
     count: &str,
@@ -77,13 +91,9 @@ impl Db {
     }
 
     fn ensure_domain_available(conn: &Connection, domain: &str, owner: Option<i64>) -> Result<()> {
-        if !domain.is_empty() {
-            let sql = "SELECT 1 FROM status_page WHERE custom_domain = ?1 AND (?2 IS NULL OR id <> ?2)";
-            if conn.prepare_cached(sql)?.exists(params![domain, owner])? {
-                refuse!("该自定义域名已被其他状态页绑定");
-            }
-        }
-        Ok(())
+        let sql = "SELECT 1 FROM status_page WHERE custom_domain = ?1 AND (?2 IS NULL OR id <> ?2)";
+        validate!(domain.is_empty() || !conn.prepare_cached(sql)?.exists((domain, owner))?,
+            "该自定义域名已被其他状态页绑定")
     }
 
     pub(crate) fn update_status_page_in(tx: &Connection, id: i64, input: &StatusPageInput) -> Result<bool> {
@@ -300,16 +310,8 @@ impl Db {
                 [now],
             )?;
 
-            let existing: Option<(i64, String)> = read_optional(
-                tx,
-                "SELECT id, auth FROM webpush_subscription WHERE scope = ?1 AND endpoint = ?2",
-                (scope, endpoint),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            if let Some((id, stored_auth)) = existing {
-                if !crate::auth::constant_eq(self.keyring.open(&stored_auth).as_bytes(), auth.as_bytes()) {
-                    refuse!("订阅密钥与现有端点不符");
-                }
+            if let Some((id, verified)) = claim.lookup(self, tx, true)? {
+                require!(verified, "订阅密钥与现有端点不符");
                 apply_sql(
                     tx,
                     "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4 WHERE id = ?1",
@@ -361,18 +363,8 @@ impl Db {
 
     // On cancellation, the lookup and deletion must use the same writer.
     pub(crate) fn push_subscription(&self, claim: PushClaim<'_>, cancel: bool) -> Result<bool> {
-        let PushClaim { scope, endpoint, auth, session } = claim;
-        let owned = |conn: &Connection| -> Result<Option<i64>> {
-            let row: Option<(i64, String)> = read_optional(
-                conn,
-                "SELECT id, auth FROM webpush_subscription
-                 WHERE scope = ?1 AND endpoint = ?2 AND (?1 <> 'admin' OR admin_session = ?3)",
-                (scope, endpoint, session.unwrap_or_default()),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            Ok(row.and_then(|(id, sealed)| {
-                crate::auth::constant_eq(self.keyring.open(&sealed).as_bytes(), auth.as_bytes()).then_some(id)
-            }))
+        let owned = |conn: &Connection| {
+            claim.lookup(self, conn, false).map(|entry| entry.and_then(|(id, matched)| matched.then_some(id)))
         };
         if !cancel {
             return owned(&self.reader()).map(|id| id.is_some());

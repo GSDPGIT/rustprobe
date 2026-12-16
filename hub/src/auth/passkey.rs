@@ -534,8 +534,8 @@ pub async fn passkey_login_finish(
             return attempt.rejected(msg);
         }
     };
-    let stored = issue_cookie(&app, &headers, |hash, expires| {
-        app.db.create_passkey_session(hash, expires, rec.id, &rec.public_key, next_count)
+    let stored = issue_cookie(&app, &headers, |grant| {
+        grant.passkey(&app.db, rec.id, &rec.public_key, next_count)
     });
     match stored {
         Ok((true, cookie)) => {

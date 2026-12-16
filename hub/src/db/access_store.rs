@@ -7,7 +7,88 @@ use super::models::{
     ApiKeyInfo, CreatedApiKey, PanelUserInput, PanelUserRecord, PanelUserRow, PasskeyInfo,
     PasskeyRecord, SessionMeta,
 };
-use super::schema::{is_encrypted_setting, next_id, setting, sha256_hex};
+use super::schema::{next_id, setting, sha256_hex};
+
+// A grant contains only the digest and deadline. Consume it once, inside
+// the transaction that revalidates the corresponding login proof.
+pub(crate) struct SessionGrant<'a> {
+    digest: &'a str,
+    expires: i64,
+}
+
+impl<'a> SessionGrant<'a> {
+    pub(crate) fn new(digest: &'a str, expires: i64) -> Self {
+        Self { digest, expires }
+    }
+
+    pub(crate) fn password(self, conn: &Connection, expected_hash: &str) -> Result<bool> {
+        apply_changed(conn,
+            "INSERT INTO session (token_hash, expires_at, user_id, username, role, source)
+             SELECT ?1, ?2, 0, 'admin', 'admin', 'password'
+             WHERE EXISTS (SELECT 1 FROM setting WHERE key = 'admin_password_hash' AND value = ?3)",
+            (self.digest, self.expires, expected_hash),
+        )
+    }
+
+    pub(crate) fn panel_user(
+        self,
+        db: &Db,
+        user_id: i64,
+        expected_name: &str,
+        expected_hash: &str,
+    ) -> Result<Option<SessionMeta>> {
+        db.write(TransactionBehavior::Immediate, |tx| {
+            let inserted = apply_changed(tx,
+                "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
+                 SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
+                 FROM panel_user WHERE id = ?3 AND username = ?4 AND password_hash = ?5",
+                params![self.digest, self.expires, user_id, expected_name, expected_hash],
+            )?;
+            let session = inserted.then(|| tx.query_row(SessionMeta::ISSUED, [self.digest], SessionMeta::decode));
+            Ok(session.transpose()?)
+        })
+    }
+
+    pub(crate) fn sso(
+        self,
+        db: &Db,
+        provider: &str,
+        subject: &str,
+        expected_epoch: &str,
+    ) -> Result<bool> {
+        db.change_one(
+            "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
+             SELECT ?1, ?2, 0, 'admin', 'admin', ?3, ?4
+             WHERE COALESCE((SELECT value FROM setting WHERE key = ?3 || '_session_epoch'), '') = ?5",
+            params![self.digest, self.expires, provider, subject, expected_epoch],
+        )
+    }
+
+    pub(crate) fn passkey(
+        self,
+        db: &Db,
+        id: i64,
+        public_key: &[u8],
+        sign_count: i64,
+    ) -> Result<bool> {
+        db.commit_if(TransactionBehavior::Immediate, |&created| created, |tx| {
+            let matched = apply_changed(tx,
+                "UPDATE passkey SET sign_count = ?2, last_used = ?3
+                 WHERE id = ?1 AND public_key = ?4 AND ((sign_count = 0 AND ?2 = 0) OR sign_count < ?2)",
+                params![id, sign_count, crate::unix_now(), public_key],
+            )?;
+            if !matched {
+                return Ok(false);
+            }
+            apply_sql(
+                tx,
+                "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
+                 VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
+                params![self.digest, self.expires, id.to_string()],
+            ).map(|()| true)
+        })
+    }
+}
 
 impl Db {
     projections_api! {
@@ -22,89 +103,7 @@ impl Db {
     pub(crate) const MAX_PANEL_USERS: i64 = 64;
 
     pub(crate) fn auth_setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(setting(&self.auth_reader(), key)?
-            .map(|val| if is_encrypted_setting(key) { self.keyring.open(&val) } else { val }))
-    }
-
-    pub(crate) fn create_password_session(&self, token_hash: &str, expires_at: i64, expected_hash: &str) -> Result<bool> {
-        Self::insert_password_session(&self.conn(), token_hash, expires_at, expected_hash)
-    }
-
-    pub(super) fn insert_password_session(
-        conn: &rusqlite::Connection,
-        token_hash: &str,
-        expires_at: i64,
-        expected_hash: &str,
-    ) -> Result<bool> {
-        let inserted = conn.execute(
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, source)
-             SELECT ?1, ?2, 0, 'admin', 'admin', 'password'
-             WHERE EXISTS (SELECT 1 FROM setting WHERE key = 'admin_password_hash' AND value = ?3)",
-            params![token_hash, expires_at, expected_hash],
-        )?;
-        Ok(inserted > 0)
-    }
-
-    pub(crate) fn create_verified_user_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        user_id: i64,
-        expected_name: &str,
-        expected_hash: &str,
-    ) -> Result<Option<SessionMeta>> {
-        self.write(TransactionBehavior::Immediate, |tx| {
-            let inserted = tx.execute(
-                "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
-                 SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
-                 FROM panel_user WHERE id = ?3 AND username = ?4 AND password_hash = ?5",
-                params![token_hash, expires_at, user_id, expected_name, expected_hash],
-            )?;
-            let session = (inserted > 0).then(|| tx.query_row(SessionMeta::ISSUED, [token_hash], SessionMeta::decode));
-            Ok(session.transpose()?)
-        })
-    }
-
-    pub(crate) fn create_sso_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        provider: &str,
-        subject: &str,
-        expected_epoch: &str,
-    ) -> Result<bool> {
-        self.change_one(
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
-             SELECT ?1, ?2, 0, 'admin', 'admin', ?3, ?4
-             WHERE COALESCE((SELECT value FROM setting WHERE key = ?3 || '_session_epoch'), '') = ?5",
-            params![token_hash, expires_at, provider, subject, expected_epoch],
-        )
-    }
-
-    pub(crate) fn create_passkey_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        id: i64,
-        public_key: &[u8],
-        sign_count: i64,
-    ) -> Result<bool> {
-        self.commit_if(TransactionBehavior::Immediate, |&created| created, |tx| {
-            let matched = tx.execute(
-                "UPDATE passkey SET sign_count = ?2, last_used = ?3
-                 WHERE id = ?1 AND public_key = ?4 AND ((sign_count = 0 AND ?2 = 0) OR sign_count < ?2)",
-                params![id, sign_count, crate::unix_now(), public_key],
-            )?;
-            if matched == 0 {
-                return Ok(false);
-            }
-            apply_sql(
-                tx,
-                "INSERT INTO session (token_hash, expires_at, user_id, username, role, source, source_id)
-                 VALUES (?1, ?2, 0, 'admin', 'admin', 'passkey', ?3)",
-                params![token_hash, expires_at, id.to_string()],
-            ).map(|()| true)
-        })
+        Ok(setting(&self.auth_reader(), key)?.map(|val| super::decode_setting(&self.keyring, key, val)))
     }
 
     pub(crate) fn session_meta(&self, token_hash: &str) -> Option<SessionMeta> {
@@ -159,12 +158,12 @@ impl Db {
 
     pub(crate) fn delete_passkey(&self, id: i64) -> Result<bool> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
-            let removed = tx.execute("DELETE FROM passkey WHERE id = ?1", [id])?;
+            let removed = apply_changed(&tx, "DELETE FROM passkey WHERE id = ?1", [id])?;
             apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
             let remaining = scalar(&tx, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
             tx.commit()?;
             self.has_passkeys.store(remaining, Ordering::Relaxed);
-            Ok(removed > 0)
+            Ok(removed)
         })
     }
 
@@ -279,8 +278,7 @@ impl Db {
     pub(crate) fn delete_panel_user(&self, id: i64) -> Result<bool> {
         self.write(TransactionBehavior::Deferred, |tx| {
             apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
-            let removed = tx.execute("DELETE FROM panel_user WHERE id = ?1", [id])?;
-            Ok(removed > 0)
+            apply_changed(tx, "DELETE FROM panel_user WHERE id = ?1", [id])
         })
     }
 }
@@ -314,7 +312,7 @@ scenarios! {
             assert!(!db.has_passkeys());
             let pid = db.insert_passkey("YubiKey", "cred-1", -7, b"pk-bytes", 1).unwrap();
             assert!(db.has_passkeys());
-            assert!(db.create_passkey_session("pk-sess", Utc::now().timestamp() + 3_600, pid, b"pk-bytes", 2).unwrap());
+            assert!(SessionGrant::new("pk-sess", Utc::now().timestamp() + 3_600).passkey(&db, pid, b"pk-bytes", 2).unwrap());
             assert!(db.session_valid("pk-sess"));
             assert!(db.delete_passkey(pid).unwrap());
             assert!(!db.has_passkeys());
@@ -329,14 +327,14 @@ scenarios! {
             let running = Db::open(path).unwrap();
             running.replace_password("old-hash").unwrap();
             let exp = Utc::now().timestamp() + 3_600;
-            assert!(running.create_password_session("sess-1", exp, "old-hash").unwrap());
+            assert!(SessionGrant::new("sess-1", exp).password(&running.conn(), "old-hash").unwrap());
             assert!(running.session_valid("sess-1"));
 
             let cli = Db::open(path).unwrap();
             cli.replace_password("new-hash").unwrap();
             assert!(!running.session_valid("sess-1"));
-            assert!(!running.create_password_session("sess-2", exp, "old-hash").unwrap());
-            assert!(running.create_password_session("sess-3", exp, "new-hash").unwrap());
+            assert!(!SessionGrant::new("sess-2", exp).password(&running.conn(), "old-hash").unwrap());
+            assert!(SessionGrant::new("sess-3", exp).password(&running.conn(), "new-hash").unwrap());
         }
     }
 }

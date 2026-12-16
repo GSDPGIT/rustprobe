@@ -2,7 +2,7 @@
 
 use super::sql::*;
 use super::{ProbeScope, TaskSelection};
-use serde_json::Map;
+use serde::Serialize;
 
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
@@ -87,7 +87,7 @@ struct Lane {
 
 // The keys follow the existing JSON map order. No map or per-key strings
 // are allocated for the thousands of samples in a history response.
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub(crate) struct ProbePoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     band: Option<[i64; 2]>,
@@ -109,14 +109,69 @@ impl Lane {
     }
 }
 
+// Keep string keys (including their lexicographic order) on the wire.
+#[derive(Serialize)]
+struct TaskInfo {
+    card_pin: bool,
+    chain: String,
+    interval: i64,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct Bar {
+    ms: Option<i64>,
+    ok: bool,
+    ts: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FocusCard {
+    bars: Vec<Bar>,
+    chain: String,
+    fail_rate: f64,
+    interval: i64,
+    kind: String,
+    latest_ms: Option<i64>,
+    name: String,
+    source: &'static str,
+    task_id: i64,
+}
+
+impl FocusCard {
+    fn read(pin: &Row<'_>, node: i64, series: &mut rusqlite::Statement<'_>, limit: usize) -> Result<Self> {
+        let task_id = pin.get(1)?;
+        let mut bars = Vec::with_capacity(limit);
+        let mut failed = 0;
+        let mut samples = series.query([node, task_id, limit as i64])?;
+        while let Some(sample) = samples.next()? {
+            let latency: i64 = sample.get(1)?;
+            let ok = latency >= 0;
+            failed += usize::from(!ok);
+            bars.push(Bar { ts: sample.get(0)?, ms: ok.then_some(latency), ok });
+        }
+        bars.reverse();
+        let fail_rate = (failed as f64 * 1000.0 / bars.len().max(1) as f64).round() / 10.0;
+        Ok(Self {
+            latest_ms: bars.last().and_then(|bar| bar.ms),
+            name: pin.get(2)?,
+            source: "ping",
+            kind: pin.get(3)?,
+            chain: pin.get(4)?,
+            interval: pin.get(5)?,
+            bars, fail_rate, task_id,
+        })
+    }
+}
+
 // The chart always includes the same six keys, even for one selected series.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct NodeHistory {
-    loss: Map<String, Value>,
+    loss: BTreeMap<String, f64>,
     metrics: Vec<Value>,
     pub ping: Vec<ProbePoint>,
-    probe_meta: Map<String, Value>,
-    probes: Map<String, Value>,
+    probe_meta: BTreeMap<String, TaskInfo>,
+    probes: BTreeMap<String, String>,
     step: i64,
 }
 
@@ -138,22 +193,22 @@ impl History {
                      FROM ping_node n JOIN ping_task t ON t.id = n.task_id
                      WHERE n.node_id = ?1 ORDER BY t.sort, t.id";
         let mut indexes = HashMap::new();
-        let (mut names, mut meta) = (Some(Map::new()), Some(Map::new()));
+        let (mut names, mut meta) = (Some(BTreeMap::new()), Some(BTreeMap::new()));
         visit_rows(view, order, [node], |row| {
             let id: i64 = row.get(0)?;
             indexes.insert(id, indexes.len());
             let key = id.to_string();
             names = names.take().and_then(|mut map| {
-                map.insert(key.clone(), Value::String(row.get(1).ok()?));
+                map.insert(key.clone(), row.get(1).ok()?);
                 Some(map)
             });
             meta = meta.take().and_then(|mut map| {
-                map.insert(key, json!({
-                    "kind": row.get::<_, String>(2).ok()?,
-                    "chain": row.get::<_, String>(3).ok()?,
-                    "interval": row.get::<_, i64>(4).ok()?,
-                    "card_pin": row.get::<_, i64>(5).ok()? != 0,
-                }));
+                map.insert(key, TaskInfo {
+                    kind: row.get(2).ok()?,
+                    chain: row.get(3).ok()?,
+                    interval: row.get(4).ok()?,
+                    card_pin: row.get::<_, i64>(5).ok()? != 0,
+                });
                 Some(map)
             });
             Ok(())
@@ -222,7 +277,7 @@ impl History {
         for (id, index) in self.indexes {
             let lane = &self.lanes[index];
             if lane.missed != 0 {
-                out.loss.insert(id.to_string(), Value::from(100.0 * lane.missed as f64 / lane.samples as f64));
+                out.loss.insert(id.to_string(), 100.0 * lane.missed as f64 / lane.samples as f64);
             }
         }
         out.ping.reserve_exact(self.output.iter().map(Vec::len).sum());
@@ -273,33 +328,33 @@ enum Assignment {
 
 impl Assignment {
     fn reconcile(self, tx: &Transaction<'_>, base: &[i64], selected: &[i64]) -> Result<()> {
+        // Always bind the fixed side first. SQLite accepts either column
+        // order on INSERT, so both directions share one set-difference query.
+        macro_rules! edits {
+            ($owner:literal, $member:literal) => {
+                (concat!("DELETE FROM ping_node WHERE ", $owner, " = ?1 AND ", $member,
+                    " IN (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))"),
+                 concat!("INSERT OR IGNORE INTO ping_node(", $owner, ", ", $member, ")
+                    SELECT ?1, value FROM json_each(?3) EXCEPT SELECT ?1, value FROM json_each(?2)"))
+            };
+        }
         if base == selected {
             return Ok(());
         }
-        let (id, remove, add, missing) = match self {
-            Self::Task(id) => (id,
-                "DELETE FROM ping_node WHERE task_id = ?1 AND node_id IN
-                    (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
-                "INSERT OR IGNORE INTO ping_node(task_id, node_id)
-                    SELECT ?1, value FROM json_each(?3) EXCEPT SELECT ?1, value FROM json_each(?2)",
-                "勾选的节点里有已被删除的，等列表刷新后再保存"),
-            Self::Node(id) => (id,
-                "DELETE FROM ping_node WHERE node_id = ?1 AND task_id IN
-                    (SELECT value FROM json_each(?2) EXCEPT SELECT value FROM json_each(?3))",
-                "INSERT OR IGNORE INTO ping_node(task_id, node_id)
-                    SELECT value, ?1 FROM json_each(?3) EXCEPT SELECT value, ?1 FROM json_each(?2)",
-                TASK_REMOVED),
+        let (id, (remove, add), missing) = match self {
+            Self::Task(id) => (id, edits!("task_id", "node_id"), "勾选的节点里有已被删除的，等列表刷新后再保存"),
+            Self::Node(id) => (id, edits!("node_id", "task_id"), TASK_REMOVED),
         };
         let old = serde_json::to_string(base)?;
         let new = serde_json::to_string(selected)?;
         let args = (id, &old, &new);
         if !base.is_empty() {
-            tx.prepare_cached(remove)?.execute(args)?;
+            apply_sql(tx, remove, args)?;
         }
-        if !selected.is_empty() {
-            tx.prepare_cached(add)?.execute(args).map_err(super::constraint(missing))?;
+        match selected {
+            [] => Ok(()),
+            _ => tx.prepare_cached(add)?.execute(args).map(drop).map_err(super::constraint(missing)),
         }
-        Ok(())
     }
 }
 
@@ -361,10 +416,8 @@ impl Db {
 
     fn ensure_room(overloaded: Option<String>) -> Result<()> {
         let limit = Self::MAX_PROBES_PER_NODE;
-        if let Some(name) = overloaded {
-            refuse!("节点「{name}」会被分配超过 {limit} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉");
-        }
-        Ok(())
+        validate!(overloaded.is_none(), "节点「{}」会被分配超过 {limit} 个探测任务，agent 最多只跑这么多，多出来的会被静默丢掉",
+            overloaded.as_deref().unwrap_or_default())
     }
 
     // Check the union before writing the Cartesian product. Repeated IDs and
@@ -400,13 +453,13 @@ impl Db {
             if !bind {
                 let sql = "DELETE FROM ping_node WHERE task_id IN (SELECT value FROM json_each(?1))
                            AND node_id IN (SELECT value FROM json_each(?2))";
-                return Ok(tx.prepare_cached(sql)?.execute((&tasks, &nodes))?);
+                return apply_count(tx, sql, (&tasks, &nodes));
             }
             check("SELECT 1 FROM json_each(?1) WHERE value NOT IN (SELECT id FROM ping_task)", &tasks, TASK_REMOVED)?;
             Self::verify_links(tx, &nodes, &tasks)?;
             let sql = "INSERT OR IGNORE INTO ping_node (task_id, node_id)
                        SELECT t.value, n.value FROM json_each(?1) n CROSS JOIN json_each(?2) t";
-            Ok(tx.prepare_cached(sql)?.execute((&nodes, &tasks))?)
+            apply_count(tx, sql, (&nodes, &tasks))
         })
     }
 
@@ -485,14 +538,7 @@ impl Db {
         )
     }
 
-    pub(crate) fn focus_probes(&self, audience: ProbeScope, limit: usize) -> Result<Map<String, Value>> {
-        #[derive(serde::Serialize)]
-        struct Bar {
-            ts: i64,
-            ms: Option<i64>,
-            ok: bool,
-        }
-
+    pub(crate) fn focus_probes(&self, audience: ProbeScope, limit: usize) -> Result<BTreeMap<String, FocusCard>> {
         let limit = limit.clamp(12, 60);
         let pinned = "SELECT n.id, t.id, t.name, t.kind, t.chain, t.interval
                       FROM ping_node p JOIN node n ON n.id = p.node_id JOIN ping_task t ON t.id = p.task_id
@@ -501,43 +547,18 @@ impl Db {
         let samples = "SELECT ts, latency FROM ping_record
                        WHERE node_id = ?1 AND task_id = ?2 ORDER BY ts DESC LIMIT ?3";
         self.snapshot(|conn| {
-            let mut probes = Map::new();
             let mut series = conn.prepare_cached(samples)?;
             let mut previous = None;
             // The first pin in fleet order wins. Scoped readers can include
             // private nodes but only those that belong to their scope.
-            visit_rows(conn, pinned, [audience.include_private()], |pin| {
+            select_rows(conn, pinned, [audience.include_private()], |pin| {
                 let node: i64 = pin.get(0)?;
-                if previous.replace(node) == Some(node) || audience.selection().is_some_and(|ids| !ids.contains(&node)) {
-                    return Ok(());
-                }
-                let task = pin.get(1)?;
-                let mut bars = Vec::with_capacity(limit);
-                let mut failed = 0;
-                walk(&mut series, [node, task, limit as i64], |row| {
-                    let latency: i64 = row.get(1)?;
-                    let ok = latency >= 0;
-                    failed += usize::from(!ok);
-                    bars.push(Bar { ts: row.get(0)?, ms: ok.then_some(latency), ok });
-                    Ok(())
-                })?;
-                bars.reverse();
-                let fail_rate = (failed as f64 * 1000.0 / bars.len().max(1) as f64).round() / 10.0;
-                let card = json!({
-                    "source": "ping",
-                    "task_id": task,
-                    "name": pin.get::<_, String>(2)?,
-                    "kind": pin.get::<_, String>(3)?,
-                    "chain": pin.get::<_, String>(4)?,
-                    "interval": pin.get::<_, i64>(5)?,
-                    "latest_ms": bars.last().and_then(|bar| bar.ms),
-                    "fail_rate": fail_rate,
-                    "bars": bars,
-                });
-                probes.insert(node.to_string(), card);
-                Ok(())
-            })?;
-            Ok(probes)
+                let first = previous.replace(node) != Some(node);
+                let visible = audience.selection().is_none_or(|ids| ids.contains(&node));
+                (first && visible).then(|| {
+                    FocusCard::read(pin, node, &mut series, limit).map(|card| (node.to_string(), card))
+                }).transpose()
+            })
         })
     }
 
@@ -598,32 +619,26 @@ impl Db {
         Ok(out)
     }
 
-    // Each projection returns at most one row per node. No allocation per
-    // task on the diagnostic path, and only the winning name on the alert path.
+    // Keep the indexed time-range scan per node. Share its statement and
+    // snapshot across both the selected and the full-fleet iteration paths.
     fn probe_windows<T>(
-        &self,
-        selection: Option<&[i64]>,
-        now: i64,
-        minimum: i64,
-        sql: &str,
-        decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        &self, nodes: Option<&[i64]>, at: i64, threshold: i64, sql: &str,
+        project: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<HashMap<i64, T>> {
-        self.snapshot(|snapshot| {
-            let mut query = snapshot.prepare_cached(sql)?;
-            let low = minimum.clamp(60, 1_800);
-            let high = low.max(900);
-            let since = now.saturating_sub(high);
+        let low = threshold.clamp(60, 1_800);
+        let high = low.max(900);
+        let since = at.saturating_sub(high);
+        self.snapshot(|db| {
+            let mut query = db.prepare_cached(sql)?;
             let mut output = HashMap::new();
             let mut scan = |node| -> Result<()> {
-                let args = [node, since, now, low, high];
-                if let Some(summary) = query.query_row(args, &decode).optional()? {
-                    output.insert(node, summary);
-                }
+                let found = query.query_row([node, since, at, low, high], &project).optional()?;
+                output.extend(found.map(|summary| (node, summary)));
                 Ok(())
             };
-            match selection {
+            match nodes {
                 Some(ids) => ids.iter().copied().try_for_each(scan)?,
-                None => visit_rows(snapshot, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?))?,
+                None => visit_rows(db, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?))?,
             }
             Ok(output)
         })
@@ -654,20 +669,6 @@ impl Db {
                 tcp_http_dead: row.get(4)?,
             })
         })
-    }
-}
-
-#[cfg(test)]
-impl PingTask {
-    pub(crate) fn fixture(node: i64, name: &str, target: &str, kind: &str, interval: i64) -> Self {
-        Self {
-            name: name.into(),
-            target: target.into(),
-            kind: kind.into(),
-            nodes: vec![node],
-            interval,
-            ..Self::default()
-        }
     }
 }
 
@@ -737,6 +738,35 @@ scenarios! {
     }
 
     @check(db = crate::db::Db::open(":memory:")?) {
+        pinned_history_preserves_scope_nulls_and_order {
+            let node = db.seed_node("private", false, "secret");
+            let mut task = PingTask::fixture(node, "edge", "example.test", "tcp", 60);
+            task.card_pin = true;
+            let id = db.save_ping_task(&task)?;
+            let key = node.to_string();
+            let cards = || db.focus_probes(ProbeScope::All, 12).map(|map| json!(map));
+            assert!(db.focus_probes(ProbeScope::Public, 12)?.is_empty());
+            assert!(db.focus_probes(ProbeScope::Selected(HashSet::new()), 12)?.is_empty());
+            assert_eq!(cards()?[&key]["bars"], json!([]));
+            db.insert_pings(node, &[(id, 120, 9), (id, 180, -1)])?;
+            db.commit_batch();
+            let expected = json!({
+                "bars": [{"ts": 120, "ms": 9, "ok": true}, {"ts": 180, "ms": null, "ok": false}],
+                "chain": "", "fail_rate": 50.0, "interval": 60, "kind": "tcp",
+                "latest_ms": null, "name": "edge", "source": "ping", "task_id": id,
+            });
+            assert_eq!(cards()?[&key], expected);
+            let raw = serde_json::to_vec(&db.focus_probes(ProbeScope::All, 12)?)?;
+            assert_eq!(raw, serde_json::to_vec(&cards()?)?);
+            let chart = json!(db.node_history(node, Span::minutes(60, 60), Some("ping"))?);
+            let idx = id.to_string();
+            assert_eq!(chart["loss"][&idx], 50.0);
+            assert_eq!(chart["probes"][&idx], "edge");
+            assert_eq!(chart["probe_meta"][&idx], json!({
+                "card_pin": true, "chain": "", "interval": 60, "kind": "tcp",
+            }));
+        }
+
         edited_assignments_preserve_concurrent_links_and_roll_back_missing_targets {
             let a = db.create_node(&Node::default(), "a")?;
             let b = db.create_node(&Node::default(), "b")?;

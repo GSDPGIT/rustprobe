@@ -115,11 +115,19 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    pub(crate) fn new(session: u64, tx: Sender<()>, cmd_tx: Option<Sender<String>>) -> Self {
-        Self {
+    // Hand the receiver back to the owner that installed this generation.
+    // Refresh pulses coalesce on a single slot in production; fixtures can
+    // observe several queued pulses without running a WebSocket.
+    pub(crate) fn attach(
+        app: &App, id: i64, session: u64, slots: usize, cmd_tx: Option<Sender<String>>,
+    ) -> mpsc::Receiver<()> {
+        let (tx, inbox) = mpsc::channel(slots);
+        let live = Agent {
             session, tx, cmd_tx, path: None, ops_identity: None, metrics: None,
             history: MinuteState::default(),
-        }
+        };
+        app.agents_mut().insert(id, live);
+        inbox
     }
 
     pub(crate) fn reported_at(&self) -> Option<i64> {
@@ -141,11 +149,6 @@ impl Agent {
             Some(slot) => *slot = sample,
             None => self.metrics = Some(Arc::new(sample)),
         }
-    }
-
-    #[cfg(test)]
-    pub fn metrics_json(&self) -> Value {
-        self.metrics.as_deref().map_or(Value::Null, |m| json!(m))
     }
 }
 
@@ -352,10 +355,8 @@ struct Inbox {
 
 fn register_session(app: &App, id: i64, credential: &str) -> Option<Inbox> {
     let session = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    let (refresh, tasks) = mpsc::channel(1);
     let (outbound, commands) = mpsc::channel(32);
-    let agent = Agent::new(session, refresh, Some(outbound));
-    app.agents_mut().insert(id, agent);
+    let tasks = Agent::attach(app, id, session, 1, Some(outbound));
     match app.db.node_by_token(credential) {
         Ok(Some(known)) if known == id => Some(Inbox { session, tasks, commands }),
         failure => {
@@ -719,29 +720,34 @@ impl<'a> Inbound<'a> {
             number("jitter_ms").filter(|v| (0..=60_000).contains(v)),
         ];
         let chain = params.get("chain_ok").and_then(Value::as_bool);
-        let has_meta = meta.iter().any(Option::is_some);
-        if !has_meta && chain.is_none() {
-            return Ok(());
+        let details = meta.iter().any(Option::is_some).then_some(meta);
+        let source = db::ProbeOrigin { node: node_id, task: task_id };
+        match (details, chain) {
+            (None, None) => Ok(()),
+            (details, chain) => run_blocking(|| {
+                if let Some(fields) = details {
+                    if let Err(err) = app.db.update_ping_task_meta(&source, fields) {
+                        state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
+                    }
+                }
+                chain.map_or(Ok(()), |ok| source.check_chain(app, ok, now))
+            }),
         }
-        run_blocking(|| {
-            let source = db::ProbeOrigin { node: node_id, task: task_id };
-            if has_meta {
-                if let Err(err) = app.db.update_ping_task_meta(&source, meta) {
-                    state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
-                }
+    }
+}
+
+impl db::ProbeOrigin {
+    fn check_chain(&self, app: &App, ok: bool, now: i64) -> Result<()> {
+        if app.db.apply_chain_alert(self, ok, now)? {
+            if let Some(node) = app.db.alert_node(self.node)? {
+                crate::notify::emit(
+                    app, "cert", &node.name, &node.group,
+                    format!("TLS 证书链不完整：{}", node.name),
+                    format!("节点「{}」的 HTTP 拨测任务 #{} 未通过 TLS 证书链校验", node.name, self.task),
+                );
             }
-            let Some(ok) = chain else { return Ok(()) };
-            if app.db.apply_chain_alert(&source, ok, now)? {
-                if let Some(node) = app.db.alert_node(node_id)? {
-                    crate::notify::emit(
-                        app, "cert", &node.name, &node.group,
-                        format!("TLS 证书链不完整：{}", node.name),
-                        format!("节点「{}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验", node.name),
-                    );
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
@@ -951,6 +957,12 @@ scenarios! {
         };
         use crate::db::{Node, NodePatch, PingTask, Span, TrafficPatch};
 
+        impl Agent {
+            fn metrics_json(&self) -> Value {
+                self.metrics.as_deref().map_or(Value::Null, |m| json!(m))
+            }
+        }
+
         fn add_node(app: &App) -> i64 {
             let node = Node { name: "n".into(), traffic_reset_day: 1, ..Node::default() };
             app.db.create_node(&node, &crate::auth::random_token()).unwrap()
@@ -958,9 +970,7 @@ scenarios! {
 
         fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
             let id = add_node(app);
-            let (tx, rx) = mpsc::channel(4);
-            app.agents_mut().insert(id, Agent::new(1, tx, None));
-            (id, rx)
+            (id, Agent::attach(app, id, 1, 4, None))
         }
 
         fn connected() -> (App, i64, mpsc::Receiver<()>, ConnState) {
@@ -1038,7 +1048,8 @@ scenarios! {
         }
 
         publishing_reuses_private_storage_and_preserves_inflight_samples {
-            let mut agent = Agent::new(1, mpsc::channel(1).0, None);
+            let (app, id, _inbox, _) = connected();
+            let mut agent = app.agents_mut().remove(&id).unwrap();
             agent.publish_report(Report::parse(r#"{"cpu":1}"#)?);
             let slot = Arc::as_ptr(agent.metrics.as_ref().unwrap());
             agent.publish_report(Report::parse(r#"{"cpu":2}"#)?);
@@ -1118,10 +1129,9 @@ scenarios! {
             assert!(register_session(&app, id, &tok).is_none());
 
             // Stale release must never evict newer session
-            let (t1, _) = mpsc::channel(1);
-            let (t2, _) = mpsc::channel(1);
-            app.agents_mut().insert(id, Agent::new(1, t1, None));
-            app.agents_mut().insert(id, Agent::new(2, t2, None));
+            for session in [1, 2] {
+                drop(Agent::attach(&app, id, session, 1, None));
+            }
             assert!(unregister_session(&app, id, 1).is_none());
             assert!(app.agents().contains_key(&id));
         }
@@ -1342,9 +1352,8 @@ scenarios! {
             assert!(m.get("ssh_alert_ip").is_none());
 
             // Ops command & node config
-            let (tx, _rx2) = mpsc::channel(2);
             let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
-            app.agents_mut().insert(id, Agent::new(5, tx, Some(cmd_tx)));
+            let _rx2 = Agent::attach(&app, id, 5, 2, Some(cmd_tx));
             st.session_id = Some(5);
             push_node_config(&app, &[id]);
             assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);

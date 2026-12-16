@@ -11,7 +11,6 @@ use super::{halted, let_waiters_in, DETAIL_DAYS, LATE, ROLLED};
 use crate::tsdb::{decode_chunk, encode_chunk, MetricSample};
 use crate::calendar_zone::Zone;
 
-const DETAIL_TABLES: &[&str] = &["metric", "ping_record"];
 const HUB_RESTART_GRACE_SECS: i64 = 180;
 const HUB_RESTARTS_KEY: &str = "hub_restarts";
 const HUB_LAST_STOP_KEY: &str = "hub_last_stop";
@@ -20,26 +19,27 @@ pub(super) fn rolled_watermark(conn: &Connection) -> Result<Option<i64>> {
     Ok(setting(conn, ROLLED)?.and_then(|mark| mark.parse().ok()))
 }
 
-pub(super) fn oldest_timestamp(conn: &Connection, tables: &[&str]) -> Result<Option<i64>> {
-    boundary_timestamp(conn, tables, false, i64::MIN)
+// Keep one index seek per node and table. Only three combinations are
+// needed; build them once, rather than formatting a query every hour.
+macro_rules! boundary {
+    ($agg:ident, $first:ident $(, $other:ident)*) => {
+        concat!("SELECT ", stringify!($agg), "(ts) FROM (",
+            boundary!(@seek $agg, $first),
+            $(" UNION ALL ", boundary!(@seek $agg, $other),)*
+            ")")
+    };
+    (@seek $agg:ident, $table:ident) => {
+        concat!("SELECT (SELECT ", stringify!($agg), "(ts) FROM ", stringify!($table),
+                " WHERE node_id = n.id AND ts >= ?1) AS ts FROM node n")
+    };
 }
 
-fn newest_timestamp(conn: &Connection, tables: &[&str]) -> Result<Option<i64>> {
-    boundary_timestamp(conn, tables, true, i64::MIN)
-}
+const FIRST_DETAIL: &str = boundary!(MIN, metric, ping_record);
+const LAST_DETAIL: &str = boundary!(MAX, metric, ping_record);
 
-fn boundary_timestamp(conn: &Connection, tables: &[&str], latest: bool, from_ts: i64) -> Result<Option<i64>> {
-    let agg = if latest { "MAX" } else { "MIN" };
-    use std::fmt::Write;
-    let mut sql = format!("SELECT {agg}(ts) FROM (");
-    for (i, table) in tables.iter().enumerate() {
-        if i > 0 {
-            sql.push_str(" UNION ALL ");
-        }
-        write!(sql, "SELECT (SELECT {agg}(ts) FROM {table} WHERE node_id = n.id AND ts >= ?1) AS ts FROM node n")?;
-    }
-    sql.push(')');
-    scalar(conn, &sql, [from_ts])
+pub(super) fn oldest_timestamp(conn: &Connection) -> Result<Option<i64>> {
+    let all = boundary!(MIN, metric_hour, ping_hour, metric, ping_record);
+    scalar(conn, all, [i64::MIN])
 }
 
 fn archive_bound(db: &Connection, cutoff: i64) -> Result<i64> {
@@ -393,11 +393,11 @@ impl Db {
     fn rollup_limit(&self, now: i64) -> Result<Option<i64>> {
         let mut writer = self.conn();
         if rolled_watermark(&writer)?.is_none() {
-            if let Some(first) = oldest_timestamp(&writer, DETAIL_TABLES)? {
+            if let Some(first) = scalar::<Option<i64>>(&writer, FIRST_DETAIL, [i64::MIN])? {
                 self.commit_watermark(writer.transaction()?, hour_start(first))?;
             }
         }
-        Ok(newest_timestamp(&writer, DETAIL_TABLES)?.map(|last| (now - LATE).min(last) - 3_600))
+        Ok(scalar::<Option<i64>>(&writer, LAST_DETAIL, [i64::MIN])?.map(|last| (now - LATE).min(last) - 3_600))
     }
 
     pub(crate) fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
@@ -408,10 +408,10 @@ impl Db {
             let batch = writer.transaction()?;
             let next = rolled_watermark(&batch)?.map(|stamp| floor.max(stamp));
             let Some(hour) = next.filter(|stamp| *stamp <= limit) else { return Ok(None) };
-            let rows = batch.prepare_cached(REDUCE_HOUR)?.execute([hour])? + archive_hour(&batch, hour)?;
+            let rows = apply_count(&batch, REDUCE_HOUR, [hour])? + archive_hour(&batch, hour)?;
             let end = hour + 3_600;
             let next = match rows {
-                0 => boundary_timestamp(&batch, DETAIL_TABLES, false, end)?.map_or(end, |ts| end.max(hour_start(ts))),
+                0 => scalar::<Option<i64>>(&batch, FIRST_DETAIL, [end])?.map_or(end, |ts| end.max(hour_start(ts))),
                 _ => end,
             };
             self.commit_watermark(batch, next)?;
@@ -456,8 +456,7 @@ impl Db {
                     let first = scalar::<Option<i64>>(&writer, oldest, [node])?;
                     let Some(start) = first.filter(|&ts| ts < bound) else { return Ok(None) };
                     let end = if *detail { bound.min(start.saturating_add(86_400)) } else { bound };
-                    let rows = writer.prepare_cached(delete)?.execute([node, end])?;
-                    Ok(Some(rows))
+                    apply_count(&writer, delete, [node, end]).map(Some)
                 })?;
             }
             if !halted() {
@@ -467,8 +466,8 @@ impl Db {
             Ok(count)
         })?;
         if !halted() {
-            removed += self.conn().prepare_cached("DELETE FROM push_sample WHERE ts < ?1")?
-                .execute([now.saturating_sub(7 * 86_400)])?;
+            removed += apply_count(&self.conn(), "DELETE FROM push_sample WHERE ts < ?1",
+                [now.saturating_sub(7 * 86_400)])?;
         }
         Ok(removed)
     }
@@ -477,8 +476,7 @@ impl Db {
         let db = self.conn();
         let end = archive_bound(&db, cutoff)?;
         let sql = "DELETE FROM metric_chunk WHERE node_id = ?1 AND hour_ts < ?2";
-        let rows = db.prepare_cached(sql)?.execute([node, end])?;
-        Ok(rows)
+        apply_count(&db, sql, [node, end])
     }
 
     fn archived_hours(&self, node: i64, cutoff: i64) -> Result<Vec<i64>> {
@@ -493,22 +491,22 @@ impl Db {
 
     fn compact_hour(tx: &Connection, node: i64, hour: i64) -> Result<Option<usize>> {
         let key = [node, hour];
-        let decoded = {
-            let mut chunks = tx.prepare_cached("SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2")?;
-            let mut rows = chunks.query(key)?;
-            let Some(row) = rows.next()? else { return Ok(None) };
-            verify_metric_chunk(hour, row.get(0)?, row.get_ref(1)?.as_blob()?)
-        };
-        let Ok(samples) = decoded else {
-            warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}");
-            return Ok(None);
-        };
+        let sql = "SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2";
+        let candidates = read_optional(tx, sql, key, |row| {
+            Ok(verify_metric_chunk(hour, row.get(0)?, row.get_ref(1)?.as_blob()?))
+        })?;
         // A late replacement can leave the count unchanged. Only remove exact matches.
-        if !matches_archive(tx, node, hour, &samples)? {
-            return Ok(None);
+        match candidates {
+            Some(Ok(samples)) if matches_archive(tx, node, hour, &samples)? => {
+                let delete = "DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600";
+                apply_count(tx, delete, key).map(Some)
+            }
+            Some(Err(_)) => {
+                warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}");
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        let mut delete = tx.prepare_cached("DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600")?;
-        Ok(Some(delete.execute(key)?))
     }
 
     pub(crate) fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {

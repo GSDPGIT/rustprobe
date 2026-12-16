@@ -28,6 +28,11 @@ use crate::{
     path_probe, relay, webpush, App, CliOpts, Shared,
 };
 
+pub(super) fn start(command: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    platform::prepare_threads();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(command)
+}
+
 pub(crate) async fn launch(options: CliOpts) -> Result<()> {
     let CliOpts { listen, database, mut web } = options;
     platform::raise_open_files();
@@ -456,6 +461,7 @@ async fn serve(listener: TcpListener, routes: Router) {
 
 #[cfg(not(unix))]
 mod platform {
+    pub(super) fn prepare_threads() {}
     pub(super) fn raise_open_files() {}
     pub(super) fn set_timeout(_: &tokio::net::TcpStream) {}
     pub(super) async fn terminated() { std::future::pending::<()>().await }
@@ -465,6 +471,10 @@ mod platform {
 mod platform {
     use rustix::{net::sockopt, process::{self, Resource::Nofile}};
     use tokio::{net::TcpStream, signal::unix::{signal, SignalKind}};
+
+    pub(super) fn prepare_threads() {
+        let _ = rustix::thread::disable_transparent_huge_pages(true);
+    }
 
     pub(super) async fn terminated() {
         match signal(SignalKind::terminate()) {
@@ -743,8 +753,7 @@ scenarios! {
             };
             let up_id = expired("up", "u");
             let dn_id = expired("dn", "d");
-            let (tx, _rx) = tokio::sync::mpsc::channel(1);
-            app.agents_mut().insert(up_id, Agent::new(1, tx, None));
+            let _rx = Agent::attach(&app, up_id, 1, 1, None);
             renew_online_nodes(&app).unwrap();
             assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
             assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);

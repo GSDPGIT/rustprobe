@@ -129,23 +129,22 @@ impl Catalog {
                            UNION ALL SELECT value FROM json_each(?2) WHERE value IN (SELECT id FROM node)
                        )
                    ) ORDER BY sort, id";
-        let mut catalog = Self { tasks: Vec::new(), jitter: HashMap::new() };
-        visit_rows(db, sql, (full, scope), |task| {
-            if task.get::<_, String>(6)?.trim().starts_with("push:") {
-                return Ok(());
+        let mut jitter = HashMap::new();
+        let tasks = select_rows(db, sql, (full, scope), |task| {
+            if task.get_ref(6)?.as_str()?.trim().starts_with("push:") {
+                return Ok(None);
             }
             let id = task.get(0)?;
             let days = task.get::<_, Option<i64>>(4)?;
-            let jitter = task.get(5)?;
-            catalog.jitter.insert(id, jitter);
-            catalog.tasks.push(json!({
+            let last = task.get(5)?;
+            jitter.insert(id, last);
+            Ok(Some(json!({
                 "id": id, "name": task.get::<_, String>(1)?, "kind": task.get::<_, String>(2)?,
                 "last_status": task.get::<_, Option<i64>>(3)?,
-                "last_cert_days": days, "cert_days": days, "last_jitter": jitter,
-            }));
-            Ok(())
+                "last_cert_days": days, "cert_days": days, "last_jitter": last,
+            })))
         })?;
-        Ok(catalog)
+        Ok(Self { tasks, jitter })
     }
 }
 
@@ -168,16 +167,8 @@ impl ProbeScope {
     pub(super) fn include_private(&self) -> bool { !matches!(self, Self::Public) }
 }
 
-macro_rules! series_sql {
-    ($fields:literal, $table:ident, $end:literal) => {
-        concat!("SELECT task_id, ", $fields, " FROM ", stringify!($table),
-            " WHERE node_id = ?1 AND ts >= ?2 ", $end,
-            " AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts")
-    };
-}
-
-const HOURLY: &str = series_sql!("answered, lost, latency, hi", ping_hour, "AND ts < ?3");
-const DETAIL: &str = series_sql!("latency", ping_record, "");
+const HOURLY: &str = ping_series!("task_id, answered, lost, latency, hi", ping_hour, " AND ts < ?3");
+const DETAIL: &str = ping_series!("task_id, latency", ping_record);
 
 impl Db {
     pub(crate) fn latency_matrix(&self, duration: i64, audience: ProbeScope, at: i64) -> Result<Value> {

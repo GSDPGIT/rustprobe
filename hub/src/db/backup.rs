@@ -6,8 +6,8 @@ use std::path::Path;
 use anyhow::Context;
 
 use super::schema::{
-    check_encrypted_credentials, columns_of, TABLE_COLUMNS, issued, managed_tables, migrate, preserve_ids, ID_TABLES,
-    initialize, SCHEMA_VERSION, V1_TABLES,
+    check_encrypted_credentials, columns_of, issued, managed_tables, migrate, preserve_ids, issued_tables,
+    initialize, SCHEMA_VERSION, required_tables,
 };
 use super::telemetry::oldest_timestamp;
 use super::{disk_usage, file_bytes, load_caches, main_file, open_read_only, schema_version, truncate_wal};
@@ -20,7 +20,7 @@ fn page_bytes(db: &Connection) -> Result<i64> {
 fn storage_usage(db: &Connection, retention_days: i64, compact: bool) -> Result<Value> {
     let path = main_file(db);
     let pages: i64 = scalar(db, "PRAGMA freelist_count", [])?;
-    let first = oldest_timestamp(db, &["metric_hour", "ping_hour", "metric", "ping_record"])?;
+    let first = oldest_timestamp(db)?;
     let counts: BTreeMap<_, i64> = managed_tables().map(|table| {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         Ok((table, scalar(db, &sql, [])?))
@@ -98,7 +98,7 @@ impl Db {
             let mut present = candidate.prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             )?;
-            for required in V1_TABLES {
+            for required in required_tables() {
                 require!(present.exists([required])?, "{INVALID_MSG}：缺少 {required} 表");
             }
         }
@@ -121,16 +121,11 @@ impl Db {
         let ref_keyring = Keyring::from_bytes([0u8; 32])?;
         migrate(&reference, SCHEMA_VERSION, &ref_keyring)?;
         for table in managed_tables() {
-            let mut required = columns_of(&reference, table)?;
-            super::visit_rows(&candidate, TABLE_COLUMNS, [table], |column| {
-                required.remove(column.get_ref(0)?.as_str()?);
-                Ok(())
-            })?;
-            if !required.is_empty() {
-                let mut missing: Vec<_> = required.into_iter().collect();
-                missing.sort_unstable();
-                refuse!("{INVALID_MSG}：{table} 表缺少字段 {}", missing.join("、"));
-            }
+            let required = columns_of(&reference, table)?;
+            let supplied = columns_of(&candidate, table)?;
+            let mut missing: Vec<_> = required.difference(&supplied).map(String::as_str).collect();
+            missing.sort_unstable();
+            require!(missing.is_empty(), "{INVALID_MSG}：{table} 表缺少字段 {}", missing.join("、"));
         }
 
         load_caches(&candidate, keyring).map(drop)
@@ -139,9 +134,9 @@ impl Db {
     /// Replaces the live database page-by-page from a validated backup while preserving ID high-water marks.
     pub(crate) fn restore_from(&self, src: &str) -> Result<()> {
         let mut conn = self.conn();
-        let prev_marks = ID_TABLES.map(|table| issued(&conn, table));
+        let prev_marks = issued_tables().map(|table| (table, issued(&conn, table))).collect::<Vec<_>>();
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
-        for (table, prev) in ID_TABLES.into_iter().zip(prev_marks) {
+        for (table, prev) in prev_marks {
             let preserved = prev.and_then(|mark| preserve_ids(&conn, table, Some(mark)));
             if let Err(err) = preserved {
                 warn!("preserving {table} id high mark across restore failed: {err:#}");

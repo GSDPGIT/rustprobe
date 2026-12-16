@@ -216,7 +216,10 @@ impl Db {
     }
 
     pub(crate) fn create_push_check(&self, input: &PushCheckInput) -> Result<(i64, String)> {
-        self.issue("push_check", |tx| self.create_push_check_in(tx, input))
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let (id, token) = self.create_push_check_in(&tx, input)?;
+            self.commit_issued(tx, "push_check", id).map(|saved| (saved, token))
+        })
     }
 
     pub(crate) fn create_push_check_in(
@@ -319,8 +322,7 @@ impl Db {
             });
             let Some(check) = check else { return Ok(None) };
             let visible = check.node_id.filter(|&node| {
-                viewer.is_some() || read_optional(conn, "SELECT public FROM node WHERE id = ?1", [node], |r| r.get(0))
-                    .ok().flatten().unwrap_or(false)
+                viewer.is_some() || scalar(conn, "SELECT public FROM node WHERE id = ?1", [node]).unwrap_or(false)
             });
             let mut card = check.card(now, visible);
             card["public"] = json!(check.public);
@@ -375,22 +377,6 @@ impl Db {
     }
 
     delete_by_id!(delete_ddns_rule, ddns_rule);
-}
-
-#[cfg(test)]
-impl PushCheckInput {
-    pub(crate) fn linked(name: &str, group: &str, node: i64, chain: &str, threshold: i64) -> Self {
-        Self {
-            name: name.to_owned(),
-            group_name: group.to_owned(),
-            interval_secs: 60,
-            public: true,
-            node_id: Some(node),
-            chain: chain.to_owned(),
-            alert_after: threshold,
-            ..Self::default()
-        }
-    }
 }
 
 scenarios! {

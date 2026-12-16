@@ -31,7 +31,7 @@ impl Sequence {
             "UPDATE {table} SET sort = chosen.key FROM json_each(?1) AS chosen
              WHERE {table}.id = chosen.value"
         );
-        let count = tx.prepare_cached(&sql)?.execute([serde_json::to_string(ids)?])?;
+        let count = apply_count(tx, &sql, [serde_json::to_string(ids)?])?;
         Self::check_len(ids, count)
     }
 
@@ -195,14 +195,12 @@ fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option
     if crate::api::left_of(until, crate::unix_now()) == 0 {
         return Ok(Some(Registration::Closed));
     }
-    let stored = setting(conn, "register_key_hash")?.unwrap_or_default();
-    if stored.is_empty() {
-        return Ok(Some(Registration::Closed));
-    }
-    if !crate::auth::constant_eq(stored.as_bytes(), token_hash.as_bytes()) {
-        return Ok(Some(Registration::WrongKey));
-    }
-    Ok(None)
+    let stored = setting(conn, "register_key_hash")?;
+    Ok(match stored.as_deref() {
+        None | Some("") => Some(Registration::Closed),
+        Some(hash) if crate::auth::constant_eq(hash.as_bytes(), token_hash.as_bytes()) => None,
+        Some(_) => Some(Registration::WrongKey),
+    })
 }
 
 pub(crate) enum MuteResult {
@@ -263,9 +261,8 @@ impl Db {
             if until < 0 {
                 return Ok(MuteResult::NegativeTime);
             }
-            let affected = tx.prepare_cached(
-                "UPDATE node SET mute_until = ?2 WHERE id IN (SELECT value FROM json_each(?1))"
-            )?.execute((&selection, until))?;
+            let sql = "UPDATE node SET mute_until = ?2 WHERE id IN (SELECT value FROM json_each(?1))";
+            let affected = apply_count(tx, sql, (&selection, until))?;
             Ok(if super::covers_selection(ids, affected) { MuteResult::Updated } else { MuteResult::NotFound })
         })
     }
@@ -282,14 +279,10 @@ impl Db {
 
     // Matrix and focus queries need group membership only, not host details.
     pub(crate) fn visible_node_ids(&self, viewer: &SessionMeta) -> Result<HashSet<i64>> {
-        let mut ids = HashSet::new();
-        visit_rows(&self.conn(), "SELECT id, group_name FROM node", [], |row| {
-            if viewer.allows_group(row.get_ref(1)?.as_str()?) {
-                ids.insert(row.get(0)?);
-            }
-            Ok(())
-        })?;
-        Ok(ids)
+        select_rows(&self.conn(), "SELECT id, group_name FROM node", [], |row| {
+            let allowed = viewer.allows_group(row.get_ref(1)?.as_str()?);
+            Ok(allowed.then(|| row.get(0)).transpose()?)
+        })
     }
 
     // Existence checks must not decode a full node or open its sealed fields.
@@ -361,9 +354,8 @@ impl Db {
 
     fn check_unique(conn: &Connection, digest: &str, owner: Option<i64>) -> Result<()> {
         const DUPLICATE: &str = "SELECT 1 FROM node WHERE token_hash = ?1 AND (?2 IS NULL OR id <> ?2)";
-        if !digest.is_empty() && conn.prepare_cached(DUPLICATE)?.exists((digest, owner))? {
-            anyhow::bail!("duplicate node token");
-        }
+        anyhow::ensure!(digest.is_empty() || !conn.prepare_cached(DUPLICATE)?.exists((digest, owner))?,
+            "duplicate node token");
         Ok(())
     }
 
@@ -527,10 +519,10 @@ impl Db {
     pub(crate) fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
         self.write(TransactionBehavior::Deferred, |tx| {
             let selection = serde_json::to_string(ids)?;
-            let execute = |sql| tx.prepare_cached(sql)?.execute([&selection]);
+            let execute = |sql| apply_count(tx, sql, [&selection]);
             execute("DELETE FROM ping_record WHERE node_id IN (SELECT value FROM json_each(?1))")?;
             execute("UPDATE push_check SET node_id = NULL WHERE node_id IN (SELECT value FROM json_each(?1))")?;
-            Ok(execute("DELETE FROM node WHERE id IN (SELECT value FROM json_each(?1))")?)
+            execute("DELETE FROM node WHERE id IN (SELECT value FROM json_each(?1))")
         })
     }
 

@@ -209,10 +209,10 @@ pub(crate) fn issued_at(expires_at: i64) -> i64 {
 // Keep the clear token local until the database accepts its digest. Callers
 // retain their own transaction and credential revalidation rules.
 pub(super) fn issue_cookie<T>(
-    app: &App, headers: &HeaderMap, store: impl FnOnce(&str, i64) -> Result<T>,
+    app: &App, headers: &HeaderMap, store: impl FnOnce(crate::db::SessionGrant<'_>) -> Result<T>,
 ) -> Result<(T, String)> {
     let token = random_token();
-    let saved = store(&sha256(&token), crate::unix_now() + SESSION_TTL)?;
+    let saved = store(crate::db::SessionGrant::new(&sha256(&token), crate::unix_now() + SESSION_TTL))?;
     let cookie = format_cookie(COOKIE, &token, SESSION_TTL, app.secure_cookies(headers));
     Ok((saved, cookie))
 }
@@ -227,8 +227,8 @@ pub(crate) fn save_panel_settings(
         app.db.apply_settings(edits, None)?;
         return Ok(String::new());
     };
-    let (_, cookie) = issue_cookie(app, headers, |hash, expires| {
-        let change = crate::db::PasswordChange { digest, replacement: Some((hash, expires)) };
+    let (_, cookie) = issue_cookie(app, headers, |grant| {
+        let change = crate::db::PasswordChange { digest, replacement: Some(grant) };
         app.db.apply_settings(edits, Some(change))
     })?;
     Ok(cookie)
@@ -245,8 +245,8 @@ pub(super) fn issue_sso_session(
     subject: &str,
     epoch: &str,
 ) -> Result<String> {
-    let (accepted, cookie) = issue_cookie(app, headers, |hash, expires| {
-        app.db.create_sso_session(hash, expires, provider, subject, epoch)
+    let (accepted, cookie) = issue_cookie(app, headers, |grant| {
+        grant.sso(&app.db, provider, subject, epoch)
     })?;
     require!(accepted, "身份提供方配置已变化，请重新登录");
     Ok(cookie)
@@ -335,8 +335,8 @@ pub async fn login(
     }
 
     attempt.verified();
-    let stored = issue_cookie(&app, &headers, |hash, expiry| {
-        let valid = app.db.create_password_session(hash, expiry, &expected)?;
+    let stored = issue_cookie(&app, &headers, |grant| {
+        let valid = grant.password(&app.db.conn(), &expected)?;
         validate!(valid, "登录凭据已变化，请重新登录")
     });
     stored.map_or_else(fail, |(_, cookie)| {
@@ -372,8 +372,8 @@ async fn login_sub_account(attempt: SignIn<'_>, uname: &str, pw: String) -> Resp
     let Some(user) = record.filter(|_| ok) else {
         return attempt.rejected("用户名或密码错误");
     };
-    let created = issue_cookie(app, attempt.headers, |hash, expiry| {
-        app.db.create_verified_user_session(hash, expiry, user.id, uname, &user.password_hash)
+    let created = issue_cookie(app, attempt.headers, |grant| {
+        grant.panel_user(&app.db, user.id, uname, &user.password_hash)
     });
     let (meta, cookie) = match created {
         Ok((Some(meta), cookie)) => (meta, cookie),

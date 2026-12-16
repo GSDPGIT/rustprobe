@@ -21,8 +21,8 @@ macro_rules! sealed_resource {
                     );
                     tx.prepare_cached(sql)?
                         .execute(params![id, crate::unix_now(), sealed, $($value,)+])
-                        .map_err($error)?;
-                    Ok(())
+                        .map(drop)
+                        .map_err($error)
                 },
             )
         }
@@ -73,8 +73,25 @@ macro_rules! projections_api {
     (@fetch Option, $($args:tt)+) => { read_optional($($args)+) };
 }
 
+// The dashboard and matrix share a restricted, ordered source. Only the
+// bucketed dashboard projection needs a timestamp divisor.
+macro_rules! ping_series {
+    ($fields:literal, $table:ident $(, $bound:literal)?) => {
+        concat!("SELECT ", $fields, " FROM ", stringify!($table),
+            " WHERE node_id = ?1 AND ts >= ?2", $($bound,)?
+            " AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts")
+    };
+}
+
+const PING_ROWS: &str = ping_series!("ts/?3, task_id, latency", ping_record);
+const PING_HOURS: &str = ping_series!("ts/?3, task_id, answered, lost, latency, lo, hi", ping_hour, " AND ts < ?4");
+
+#[cfg(test)]
+mod fixtures;
+
 mod alerts; mod access_store; mod backup; mod fleet; mod integrations;
 mod latency_grid; mod models; mod probes; mod schema; mod status; mod telemetry;
+pub(crate) use access_store::SessionGrant;
 pub(crate) use integrations::Heartbeat;
 pub(crate) use probes::{NodeHistory, ProbeOrigin};
 pub(crate) use latency_grid::ProbeScope;
@@ -89,7 +106,7 @@ mod sql {
     pub(super) use std::collections::{BTreeMap, HashMap, HashSet};
     pub(super) use tracing::{info, warn};
 
-    pub(super) use super::{verified_lookup, apply_changed, apply_sql, read_optional, read_rows, scalar, visit_rows, walk, Db};
+    pub(super) use super::{verified_lookup, apply_changed, apply_count, apply_sql, read_optional, read_rows, select_rows, scalar, visit_rows, walk, Db};
 }
 
 use std::{
@@ -98,9 +115,9 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
-use tokio::runtime::RuntimeFlavor;
+use sql::{Connection, Result, Transaction, TransactionBehavior};
+use rusqlite::OpenFlags;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
@@ -130,19 +147,6 @@ pub(crate) const ROLLED: &str = "history_rolled";
 const LATE: i64 = 3_600 + 60;
 
 const READER_POOL_SIZE: usize = 4;
-
-// The two cursors must use the same assignment filter and ordering:
-// a removed task must disappear from both raw and archived series.
-macro_rules! ping_series {
-    ($fields:literal, $table:ident $(, $bound:literal)?) => {
-        concat!("SELECT ts/?3, task_id, ", $fields, " FROM ", stringify!($table),
-            " WHERE node_id = ?1 AND ts >= ?2", $($bound,)?
-            " AND task_id IN (SELECT task_id FROM ping_node WHERE node_id = ?1) ORDER BY ts")
-    };
-}
-
-const PING_ROWS: &str = ping_series!("latency", ping_record);
-const PING_HOURS: &str = ping_series!("answered, lost, latency, lo, hi", ping_hour, " AND ts < ?4");
 
 static HALTED: AtomicBool = AtomicBool::new(false);
 
@@ -208,10 +212,9 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) fn db_blocking<R>(work: impl FnOnce() -> R) -> R {
-    if tokio::runtime::Handle::try_current().is_ok_and(|rt| matches!(rt.runtime_flavor(), RuntimeFlavor::MultiThread)) {
-        tokio::task::block_in_place(work)
-    } else {
-        work()
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -305,11 +308,14 @@ pub(crate) struct CachedState {
     has_passkeys: bool,
 }
 
+fn decode_setting(keyring: &Keyring, key: &str, raw: String) -> String {
+    if schema::is_encrypted_setting(key) { keyring.open(&raw) } else { raw }
+}
+
 pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<CachedState> {
     let settings = read_rows(conn, "SELECT key, value FROM setting", [], |row| {
         let key: String = row.get(0)?;
-        let raw: String = row.get(1)?;
-        let value = if schema::is_encrypted_setting(&key) { keyring.open(&raw) } else { raw };
+        let value = decode_setting(keyring, &key, row.get(1)?);
         Ok((key, value))
     })?;
     let has_passkeys = scalar(conn, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
@@ -395,7 +401,7 @@ impl Drop for Batch<'_> {
 /// Optional replacement session is issued by the interactive password change only.
 pub(crate) struct PasswordChange<'a> {
     pub digest: &'a str,
-    pub replacement: Option<(&'a str, i64)>,
+    pub replacement: Option<SessionGrant<'a>>,
 }
 
 /// Main database handle.
@@ -419,13 +425,16 @@ fn covers_selection(ids: &[i64], affected: usize) -> bool {
 
 // One prepared write path for both the live writer and transactions.
 // Decide from this statement's row count, never a connection-wide counter.
+fn apply_count(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<usize> {
+    Ok(conn.prepare_cached(sql)?.execute(values)?)
+}
+
 fn apply_changed(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<bool> {
-    let mut statement = conn.prepare_cached(sql)?;
-    Ok(statement.execute(values)? != 0)
+    apply_count(conn, sql, values).map(|rows| rows != 0)
 }
 
 fn apply_sql(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<()> {
-    apply_changed(conn, sql, values).map(drop)
+    apply_count(conn, sql, values).map(drop)
 }
 
 // The caller chooses a read snapshot or the writer (which flushes pending
@@ -465,13 +474,9 @@ fn schema_version(conn: &Connection) -> Result<i64> {
 fn walk(
     query: &mut rusqlite::Statement<'_>,
     args: impl rusqlite::Params,
-    mut consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
+    consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut rows = query.query(args)?;
-    while let Some(row) = rows.next()? {
-        consume(row)?;
-    }
-    Ok(())
+    query.query_and_then(args, consume)?.collect()
 }
 
 fn visit_rows(
@@ -495,6 +500,18 @@ fn read_rows<T, Rows: FromIterator<T>>(
     let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(params, decode)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// None is an intentional exclusion; a failed row must still abort the scan.
+fn select_rows<T, Rows: FromIterator<T>>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl FnMut(&rusqlite::Row<'_>) -> Result<Option<T>>,
+) -> Result<Rows> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_and_then(params, decode)?;
+    rows.filter_map(Result::transpose).collect()
 }
 
 fn read_optional<T>(
@@ -556,25 +573,17 @@ impl Db {
     }
 
     fn commit_issued(&self, tx: Transaction<'_>, table: &str, id: i64) -> Result<i64> {
-        let issued = (format!("{table}_id_issued"), id.to_string());
+        let issued = (schema::issued_key(table), id.to_string());
         self.publish(tx, [issued], id)
-    }
-
-    // Some creates also return a value generated once inside the transaction.
-    // The watermark must be published before the writer becomes available.
-    fn issue<T>(
-        &self, table: &str, save: impl FnOnce(&Transaction<'_>) -> Result<(i64, T)>,
-    ) -> Result<(i64, T)> {
-        self.with_tx(TransactionBehavior::Deferred, |tx| {
-            let created = save(&tx)?;
-            self.commit_issued(tx, table, created.0).map(|_| created)
-        })
     }
 
     fn create_record(
         &self, table: &str, insert: impl FnOnce(&Transaction<'_>) -> Result<i64>,
     ) -> Result<i64> {
-        self.issue(table, |tx| insert(tx).map(|id| (id, ()))).map(|(id, ())| id)
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let id = insert(&tx)?;
+            self.commit_issued(tx, table, id)
+        })
     }
 
     // These inserts have no secondary cache to update after commit.
@@ -588,8 +597,7 @@ impl Db {
         self.create_record(table, |tx| {
             check_capacity(tx, table, limit, message)?;
             let allocated = schema::next_id(tx, table)?;
-            insert(tx, allocated)?;
-            Ok(allocated)
+            insert(tx, allocated).map(|()| allocated)
         })
     }
 
@@ -763,7 +771,7 @@ impl Db {
                 let encrypted = schema::is_encrypted_setting(key);
                 if let Some(provider) = provider {
                     let previous = schema::setting(tx, key)?
-                        .map(|old| if encrypted { self.keyring.open(&old) } else { old });
+                        .map(|old| decode_setting(&self.keyring, key, old));
                     if previous.as_deref() != Some(value) {
                         Self::rotate_sso_epoch(tx, provider)?;
                     }
@@ -784,8 +792,8 @@ impl Db {
                 let key = "admin_password_hash";
                 schema::put_setting(tx, key, change.digest)?;
                 apply_sql(tx, "DELETE FROM session", [])?;
-                if let Some((token, expires)) = change.replacement {
-                    anyhow::ensure!(Self::insert_password_session(tx, token, expires, change.digest)?);
+                if let Some(grant) = change.replacement {
+                    anyhow::ensure!(grant.password(tx, change.digest)?);
                 }
                 updates.push((key.to_owned(), change.digest.to_owned()));
             }
@@ -822,16 +830,14 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let allowed = crate::auth::allowed_logins(&list);
-        if let Ok(uid) = id.parse::<u64>() {
-            if allowed.iter().filter_map(|e| crate::auth::github_id(e)).any(|x| x == uid) {
-                return Ok(Some(id.to_owned()));
-            }
-        }
-        Ok(allowed
-            .iter()
-            .any(|name| name == login)
-            .then(|| crate::auth::bound_id(&bindings, login).map(str::to_owned))
-            .flatten())
+        let direct = id.parse::<u64>().is_ok_and(|uid| {
+            allowed.iter().any(|name| crate::auth::github_id(name) == Some(uid))
+        });
+        let account = direct.then_some(id).or_else(|| {
+            allowed.iter().find(|name| *name == login)?;
+            crate::auth::bound_id(&bindings, login)
+        });
+        Ok(account.map(str::to_owned))
     }
 
     pub(crate) fn apply_configuration<T>(
@@ -840,79 +846,11 @@ impl Db {
     ) -> Result<T> {
         self.publish_settings(|tx, updates| {
             let result = apply(tx)?;
-            for table in ["node", "ping_task", "domain_watch", "push_check", "status_page"] {
-                let key = format!("{table}_id_issued");
-                if let Some(val) = schema::setting(tx, &key)? {
-                    updates.push((key, val));
-                }
-            }
-            let sql = "SELECT key, value FROM setting WHERE key GLOB 'theme_config:*'";
-            visit_rows(tx, sql, [], |row| {
-                updates.push((row.get(0)?, row.get(1)?));
-                Ok(())
-            })?;
+            // Read the post-apply cache delta with one prepared statement.
+            let marks = ["node", "ping_task", "domain_watch", "push_check", "status_page"].map(schema::issued_key);
+            let sql = "SELECT key, value FROM setting WHERE key IN (?1, ?2, ?3, ?4, ?5) OR key GLOB 'theme_config:*'";
+            *updates = read_rows(tx, sql, rusqlite::params_from_iter(marks), |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(result)
         })
-    }
-}
-
-// Fixture-only operations share one boundary: none are part of the live
-// database interface, including direct SQL, session seeding and raw reads.
-#[cfg(test)]
-impl Db {
-    #[track_caller]
-    pub(crate) fn memory() -> Self {
-        Self::open(":memory:").expect("initialize isolated test database")
-    }
-
-    #[track_caller]
-    pub(crate) fn seed_node(&self, name: &str, public: bool, token: &str) -> i64 {
-        let node = Node { name: name.to_owned(), public, ..Node::default() };
-        self.create_node(&node, token).expect("insert fixture node")
-    }
-
-    pub(crate) fn create_session(&self, token_hash: &str, expires_at: i64) -> Result<()> {
-        self.create_user_session(token_hash, expires_at, 0, "admin", "admin", "")
-    }
-
-    pub(crate) fn create_user_session(
-        &self,
-        token_hash: &str,
-        expires_at: i64,
-        user_id: i64,
-        username: &str,
-        role: &str,
-        allowed_groups: &str,
-    ) -> Result<()> {
-        apply_sql(
-            &self.conn(),
-            "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test')",
-            rusqlite::params![token_hash, expires_at, user_id, username, role, allowed_groups],
-        )
-    }
-
-    pub(crate) fn update_node(&self, id: i64, patch: &NodePatch) -> Result<bool> {
-        self.update_nodes(&[id], patch)
-    }
-
-    pub(crate) fn stored_traffic(&self, node_id: i64) -> Traffic {
-        let sql = concat!("SELECT ", models::counter_columns!(), " FROM traffic t WHERE node_id = ?1");
-        let decode = |row: &rusqlite::Row<'_>| Traffic::read(row, 0, None);
-        self.conn().query_row(sql, [node_id], decode).expect("traffic row exists")
-    }
-
-    pub(crate) fn push_check(&self, id: i64, reveal_token: bool) -> Result<Option<PushCheckRow>> {
-        self.push_check_in(&self.reader(), id, reveal_token)
-    }
-
-    pub(crate) fn execute_for_test(&self, sql: &str) {
-        let writer = self.conn();
-        writer.execute_batch(sql).expect("execute fixture SQL");
-        let _ = self.reload_caches(&writer);
-    }
-
-    pub(crate) fn insert_metric(&self, node_id: i64, sample: &crate::tsdb::MetricSample) -> Result<()> {
-        self.reports.begin()?.insert_metric(node_id, sample)
     }
 }

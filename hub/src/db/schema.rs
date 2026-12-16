@@ -29,7 +29,7 @@ pub(super) fn connect(path: &str) -> Result<(Connection, Keyring)> {
     initialize(&writer)?;
     super::restrict_db_files(path);
     migrate(&writer, if empty { SCHEMA_VERSION } else { version }, &key)?;
-    for name in ID_TABLES {
+    for name in issued_tables() {
         preserve_ids(&writer, name, None)?;
     }
     Ok((writer, key))
@@ -42,29 +42,32 @@ pub const ENCRYPTED_SETTINGS: [&str; 12] = [
     "backup_s3_secret_key", "backup_webdav_password", "backup_telegram_token", "backup_passphrase",
 ];
 
-/// Minimum set required before migration of a v1 backup.
-pub(super) const V1_TABLES: [&str; 8] = [
-    "setting", "node", "traffic", "metric", "ping_task", "ping_node", "ping_record", "session",
+// Restore order, minimum backup contents and ID preservation are facets
+// of the same inventory. A table should never be added to just one list.
+// The second column marks monotone IDs, not merely an integer primary key.
+const ORIGINAL: &[(&str, bool)] = &[
+    ("setting", false), ("node", true), ("traffic", false), ("metric", false),
+    ("ping_task", true), ("ping_node", false), ("ping_record", false), ("session", false),
+];
+const EXTENSIONS: &[(&str, bool)] = &[
+    ("metric_hour", false), ("ping_hour", false), ("notify_channel", true), ("passkey", true),
+    ("alert_log", false), ("status_page", true), ("incident", true), ("api_key", true),
+    ("metric_chunk", false), ("domain_watch", true), ("push_check", true), ("push_sample", false),
+    ("panel_user", true), ("status_subscriber", true), ("ddns_rule", true),
+    ("webpush_sub", true), ("webpush_subscription", true), ("agent_event", false),
 ];
 
-pub(super) fn managed_tables() -> impl Iterator<Item = &'static str> {
-    V1_TABLES.into_iter().chain(ADDED_TABLES)
+pub(super) fn required_tables() -> impl Iterator<Item = &'static str> {
+    ORIGINAL.iter().map(|&(name, _)| name)
 }
 
-/// Tables introduced after v1.0.0 so legacy backups missing them remain restorable.
-const ADDED_TABLES: [&str; 18] = [
-    "metric_hour", "ping_hour", "notify_channel", "passkey", "alert_log", "status_page",
-    "incident", "api_key", "metric_chunk", "domain_watch", "push_check", "push_sample",
-    "panel_user", "status_subscriber", "ddns_rule", "webpush_sub", "webpush_subscription",
-    "agent_event",
-];
+pub(super) fn managed_tables() -> impl Iterator<Item = &'static str> {
+    required_tables().chain(EXTENSIONS.iter().map(|&(name, _)| name))
+}
 
-/// Tables whose primary keys are allocated monotonically via `next_id` so deleted IDs are never reused.
-pub(crate) const ID_TABLES: [&str; 14] = [
-    "node", "ping_task", "notify_channel", "passkey", "status_page", "incident", "api_key",
-    "domain_watch", "push_check", "panel_user", "status_subscriber", "ddns_rule",
-    "webpush_sub", "webpush_subscription",
-];
+pub(super) fn issued_tables() -> impl Iterator<Item = &'static str> {
+    ORIGINAL.iter().chain(EXTENSIONS).filter_map(|&(name, monotone)| monotone.then_some(name))
+}
 
 pub(super) fn is_encrypted_setting(key: &str) -> bool {
     ENCRYPTED_SETTINGS.contains(&key)
@@ -82,8 +85,12 @@ pub(super) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<(
 
 // Startup, restore and transactional allocation must all honor the same
 // high-water mark, including when the latest row has since been deleted.
+pub(super) fn issued_key(table: &str) -> String {
+    format!("{table}_id_issued")
+}
+
 fn watermark(conn: &Connection, table: &str) -> Result<(String, i64)> {
-    let key = format!("{table}_id_issued");
+    let key = issued_key(table);
     let saved = "SELECT CAST(value AS INTEGER) FROM setting WHERE key = ?1";
     let sql = format!("SELECT MAX(COALESCE(({saved}), 0), COALESCE(MAX(id), 0)) FROM {table}");
     let high = scalar(conn, &sql, [&key])?;
@@ -107,7 +114,7 @@ pub(super) fn next_id(tx: &Transaction<'_>, table: &str) -> Result<i64> {
     Ok(next)
 }
 
-pub(super) const TABLE_COLUMNS: &str = "SELECT name FROM pragma_table_info(?1)";
+const TABLE_COLUMNS: &str = "SELECT name FROM pragma_table_info(?1)";
 
 pub(super) fn columns_of(conn: &Connection, table: &str) -> Result<HashSet<String>> {
     read_rows(conn, TABLE_COLUMNS, [table], |row| row.get(0))
@@ -162,7 +169,7 @@ pub(super) fn prepare_credentials<T>(
     }
     apply_sql(&tx,
         "UPDATE setting SET key = 'push_check_id_issued' WHERE key = ?1",
-        [format!("{table}_id_issued")],
+        [issued_key(&table)],
     )?;
     apply_sql(&tx,
         "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
@@ -210,12 +217,7 @@ pub(super) fn visit_encrypted_credentials(
 
 pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) -> Result<()> {
     visit_encrypted_credentials(conn, |table, sealed| {
-        if keyring.open_checked(sealed).is_err() {
-            return Err(anyhow::Error::msg(crate::Shown(format!(
-                "数据库 {table} 中的加密凭据无法验证，请核对数据库密钥"
-            ))));
-        }
-        Ok(())
+        validate!(keyring.open_checked(sealed).is_ok(), "数据库 {table} 中的加密凭据无法验证，请核对数据库密钥")
     })
 }
 
@@ -464,22 +466,14 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
 }
 
 fn seal_existing(value: &str, keyring: &Keyring) -> Result<Option<String>> {
-    if value.is_empty() || value.starts_with(ENC_PREFIX) {
-        Ok(None)
-    } else {
-        Ok(Some(keyring.seal(value)?))
-    }
+    (!value.is_empty() && !value.starts_with(ENC_PREFIX)).then(|| keyring.seal(value)).transpose()
 }
 
 fn seal_settings(conn: &Connection, keyring: &Keyring, keys: &[&str]) -> Result<()> {
-    for &name in keys {
-        if let Some(value) = setting(conn, name)? {
-            if let Some(sealed) = seal_existing(&value, keyring)? {
-                put_setting(conn, name, &sealed)?;
-            }
-        }
-    }
-    Ok(())
+    keys.iter().try_for_each(|&name| {
+        let Some(current) = setting(conn, name)? else { return Ok(()) };
+        seal_existing(&current, keyring)?.map_or(Ok(()), |value| put_setting(conn, name, &value))
+    })
 }
 
 // A migration owns one schema snapshot per touched table. Update only
