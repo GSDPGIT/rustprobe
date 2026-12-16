@@ -182,7 +182,7 @@ function region(code: string, offset: number) {
 }
 
 function rankRegions(fleet: readonly Node[]) {
-  const index = new Map<string, ReturnType<typeof region>>()
+  const index = new Map<string, Region>()
   let unmapped = 0
   for (const node of fleet) {
     const code = (node.country || "UN").toUpperCase()
@@ -202,8 +202,10 @@ function rankRegions(fleet: readonly Node[]) {
   }
   const clusters = [...index.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx) || b.nodes.length - a.nodes.length)
   let totalRx = 0, totalTx = 0
-  const active: ReturnType<typeof region>[] = []
+  const active: Region[] = []
+  const markers: ReturnType<typeof beacon>[] = []
   for (const c of clusters) {
+    markers.push(beacon(c))
     totalRx += c.rx
     totalTx += c.tx
     if (c.online > 0 && c.code !== "UN") active.push(c)
@@ -214,7 +216,7 @@ function rankRegions(fleet: readonly Node[]) {
       arcs.push(arcBetween(active[i], active[j]))
     }
   }
-  return { index, clusters, arcs, totalRx, totalTx }
+  return { index, clusters, arcs, markers, totalRx, totalTx }
 }
 
 type Region = ReturnType<typeof region>
@@ -231,6 +233,19 @@ function beacon({ code, nodes, online, maint, offline, x, y }: Region) {
   const dot = { cx: x, cy: y, fill: `var(--${tone})` }
   return { code, radius, transform, dot, count: nodes.length }
 }
+
+const drawBeacon = (
+  { code, dot, radius, count, transform }: ReturnType<typeof beacon>, selected: boolean, toggle: (code: string) => void,
+) => (
+  <g key={code} className="cursor-pointer" onClick={() => toggle(code)}>
+    <circle {...dot} r={radius + (selected ? 9 : 5)} fill-opacity={selected ? 0.28 : 0.16} />
+    <circle {...dot} r={radius} stroke="var(--card)" stroke-width="1.8" />
+    <g transform={transform}>
+      <rect {...badge} stroke={selected ? dot.fill : "var(--border)"} stroke-width={selected ? "1.4" : "0.9"} />
+      <text {...caption}>{code} · {count}</text>
+    </g>
+  </g>
+)
 
 function drawingContext(canvas: HTMLCanvasElement) {
   try {
@@ -315,8 +330,8 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
   ), [dotsPatternId, arcGradId])
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
 
-  const { clusters, arcs, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
-  const markers = useMemo(() => clusters.map(beacon), [clusters])
+  const { clusters, arcs, markers, index, totalRx, totalTx } = useMemo(() => rankRegions(nodes), [nodes])
+  const toggle = (code: string) => setSelectedCode(prev => prev === code ? null : code)
   const activeCluster = selectedCode === null ? null : index.get(selectedCode)
 
   const { t } = useI18n()
@@ -437,20 +452,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
             </g>
 
             {/* Glowing Country Cluster Beacons */}
-            {markers.map(({ code, dot, radius, count, transform }) => {
-              const selected = selectedCode === code
-              const toggle = () => setSelectedCode(prev => prev === code ? null : code)
-              return (
-                <g key={code} className="cursor-pointer" onClick={toggle}>
-                  <circle {...dot} r={radius + (selected ? 9 : 5)} fill-opacity={selected ? 0.28 : 0.16} />
-                  <circle {...dot} r={radius} stroke="var(--card)" stroke-width="1.8" />
-                  <g transform={transform}>
-                    <rect {...badge} stroke={selected ? dot.fill : "var(--border)"} stroke-width={selected ? "1.4" : "0.9"} />
-                    <text {...caption}>{code} · {count}</text>
-                  </g>
-                </g>
-              )
-            })}
+            {markers.map(marker => drawBeacon(marker, marker.code === selectedCode, toggle))}
           </svg>
         </div>
 

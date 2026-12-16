@@ -49,17 +49,21 @@ export function AppHeader({
 }) {
   const { t } = useI18n()
   const [menuOpen, setMenuOpen] = useState(false)
+  const closeMenu = () => setMenuOpen(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!menuOpen) return
-    const onOutside = (e: PointerEvent) => { if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) setMenuOpen(false) }
-    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuOpen(false) }
+    const onOutside = (e: PointerEvent) => { if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) closeMenu() }
+    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") closeMenu() }
     document.addEventListener("pointerdown", onOutside)
     document.addEventListener("keydown", onEsc)
     return () => { document.removeEventListener("pointerdown", onOutside); document.removeEventListener("keydown", onEsc) }
   }, [menuOpen])
 
+  const themeLabel = t(isDarkTheme ? "themeLight" : "themeDark")
+  const accountLabel = t(me.authed ? "console" : "login")
+  const shareLabel = t("statusBadge")
   const views = [["grid", t("viewGrid"), IconGrid], ["compact", t("viewCompact"), IconRows], ["table", t("viewTable"), IconTable], ["matrix", t("viewMatrix"), IconMatrix], ["map", t("viewMap"), IconGlobe]] as const
 
   return (
@@ -87,21 +91,21 @@ export function AppHeader({
 
         <Flow fixed gap={1.5} className="sm:gap-2">
           {!inDetail && (
-            <Action title={t("statusBadge")} onClick={onOpenShare}
+            <Action title={shareLabel} onClick={onOpenShare}
               className="hidden h-8 items-center gap-1 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground shadow-2xs transition-colors hover:bg-accent sm:inline-flex">
-              <IconShare className="size-3.5 text-brand" /><span className="hidden xl:inline">{t("statusBadge")}</span>
+              <IconShare className="size-3.5 text-brand" /><span className="hidden xl:inline">{shareLabel}</span>
             </Action>
           )}
           <div className="hidden sm:inline-flex"><LangSwitcher /></div>
           <SkinDrawerTrigger activeLayout={activeLayout} open={skinDrawerOpen} onToggle={onToggleSkinDrawer} />
           <ThemeSwitch desktop value={themePref} onChange={onThemeToggle} />
-          <Action layout="icon" title={isDarkTheme ? t("themeLight") : t("themeDark")} aria-label={isDarkTheme ? t("themeLight") : t("themeDark")}
+          <Action layout="icon" title={themeLabel} aria-label={themeLabel}
             onClick={() => onThemeToggle(isDarkTheme ? "light" : "dark")}
             className="rounded-lg border bg-card text-foreground shadow-2xs transition-colors hover:bg-accent sm:hidden">
             {isDarkTheme ? <IconSun className="size-3.5 text-warn" /> : <IconMoon className="size-3.5 text-brand" />}
           </Action>
           <a href="/admin/" className="hidden h-8 items-center gap-1.5 rounded-lg border bg-card px-2.5 text-xs leading-none font-medium text-foreground shadow-2xs transition-colors hover:bg-accent sm:inline-flex">
-            <IconSettings className="size-3.5 text-muted-foreground" /><span>{me.authed ? t("console") : t("login")}</span>
+            <IconSettings className="size-3.5 text-muted-foreground" /><span>{accountLabel}</span>
           </a>
           <div ref={menuRef} className="relative sm:hidden">
             <Action layout="icon" aria-label="更多操作" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}
@@ -112,12 +116,12 @@ export function AppHeader({
               <Stack space={2} className="absolute right-0 top-10 z-50 w-48 rounded-xl border bg-popover p-2.5 text-xs shadow-lg">
                 <Flow split className="px-1"><span className="text-[11px] text-muted-foreground">语言</span><LangSwitcher /></Flow>
                 {!inDetail && (
-                  <Action onClick={() => { setMenuOpen(false); onOpenShare() }} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent">
-                    <IconShare className="size-3.5 text-brand" /><span>{t("statusBadge")}</span>
+                  <Action onClick={() => { closeMenu(); onOpenShare() }} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent">
+                    <IconShare className="size-3.5 text-brand" /><span>{shareLabel}</span>
                   </Action>
                 )}
-                <a href="/admin/" onClick={() => setMenuOpen(false)} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 font-medium text-foreground transition-colors hover:bg-accent">
-                  <IconSettings className="size-3.5 text-muted-foreground" /><span>{me.authed ? t("console") : t("login")}</span>
+                <a href="/admin/" onClick={closeMenu} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 font-medium text-foreground transition-colors hover:bg-accent">
+                  <IconSettings className="size-3.5 text-muted-foreground" /><span>{accountLabel}</span>
                 </a>
               </Stack>
             )}
@@ -133,6 +137,12 @@ const BANNER_THEMES = [
   { wrap: "border-maint/35 bg-maint/[0.06]", icon: "text-maint", badge: "bg-maint/16 text-maint", label: "计划维护" },
   { wrap: "border-brand/35 bg-brand/[0.06]", icon: "text-brand", badge: "bg-brand/14 text-brand", label: "常规通知" },
 ] as const
+
+const dismiss = (title: string, onClick: () => void) => (
+  <Action title={title} onClick={onClick} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
+    <IconX className="size-3.5" />
+  </Action>
+)
 
 export function SystemBanners({
   hasNodes, syncDegraded, error, lastSyncedAt, onRetry, activeIncidents, activeIncKey, dismissedIncKey, onDismissIncidents, notice, showNotice, onDismissNotice,
@@ -174,7 +184,7 @@ export function SystemBanners({
               {activeIncidents.length > 1 && <span className="tnum shrink-0 text-[11px] text-muted-foreground">(+{activeIncidents.length - 1} 项)</span>}
               {collapsed ? <IconChevronRight className="size-3.5 shrink-0 text-muted-foreground" /> : <IconChevronDown className="size-3.5 shrink-0 text-muted-foreground" />}
             </Action>
-            <Action title="隐藏当前事件提示" onClick={onDismissIncidents} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></Action>
+            {dismiss("隐藏当前事件提示", onDismissIncidents)}
           </Flow>
           {!collapsed && (
             <Stack space={1.5} className="mt-2 border-t border-border/60 pt-2">
@@ -192,7 +202,7 @@ export function SystemBanners({
       {showNotice && notice && (
         <Flow split align="start" gap={3} className="surface border-brand/25 bg-brand/[0.05] px-4 py-2.5 text-xs dark:border-brand/35 dark:bg-brand/[0.08]">
           <Flow align="start" gap={2.5} className="leading-relaxed"><IconMegaphone className="mt-0.5 size-4 shrink-0 text-brand" /><p className="whitespace-pre-wrap text-foreground/95">{notice}</p></Flow>
-          <Action title="折叠公告" onClick={onDismissNotice} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></Action>
+          {dismiss("折叠公告", onDismissNotice)}
         </Flow>
       )}
 
@@ -201,31 +211,28 @@ export function SystemBanners({
   )
 }
 
-export function SiteFooter() {
-  const year = Math.max(2026, new Date().getFullYear())
-  return (
-    <footer className="relative z-10 mx-auto mt-10 w-full max-w-[1440px] px-4 sm:px-6">
-      <div aria-hidden="true" className="h-px w-full" style={{ background: "linear-gradient(90deg, transparent 0%, var(--border) 18%, var(--border) 82%, transparent 100%)" }} />
-      <Flow column split gap={3} className="py-5 text-xs text-muted-foreground sm:flex-row">
-        <Flow wrap gap={0} className="justify-center gap-x-2 gap-y-1 sm:justify-start">
-          <span className="inline-flex items-center gap-1.5 font-semibold tracking-tight text-foreground"><span className="size-1.5 rounded-full bg-online/90" />RustProbe</span>
-          <span aria-hidden="true" className="opacity-35">/</span>
-          <span className="tnum">© {year} <strong className="font-semibold tracking-wide text-foreground">GSDP</strong></span>
-          <span aria-hidden="true" className="hidden opacity-35 sm:inline">·</span>
-          <span className="hidden text-[11px] tracking-wide opacity-80 sm:inline">All rights reserved</span>
-        </Flow>
-        <a href="https://github.com/GSDPGIT/rustprobe" target="_blank" rel="noopener noreferrer" title="GitHub Repository · GSDPGIT/rustprobe"
-          className="group inline-flex items-center gap-2 rounded-full border border-border/80 bg-card/75 px-3.5 py-1.5 text-[11.5px] font-medium text-foreground/90 shadow-2xs backdrop-blur-xs transition-all duration-200 hover:border-brand/50 hover:bg-card hover:text-foreground hover:shadow-sm">
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-brand">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-          </svg>
-          <span className="font-mono text-[11px] tracking-tight">GSDPGIT/rustprobe</span>
-          <span aria-hidden="true" className="text-[11px] leading-none text-muted-foreground transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-brand">↗</span>
-        </a>
+export const SiteFooter = () => (
+  <footer className="relative z-10 mx-auto mt-10 w-full max-w-[1440px] px-4 sm:px-6">
+    <div aria-hidden="true" className="h-px w-full" style={{ background: "linear-gradient(90deg, transparent 0%, var(--border) 18%, var(--border) 82%, transparent 100%)" }} />
+    <Flow column split gap={3} className="py-5 text-xs text-muted-foreground sm:flex-row">
+      <Flow wrap gap={0} className="justify-center gap-x-2 gap-y-1 sm:justify-start">
+        <span className="inline-flex items-center gap-1.5 font-semibold tracking-tight text-foreground"><span className="size-1.5 rounded-full bg-online/90" />RustProbe</span>
+        <span aria-hidden="true" className="opacity-35">/</span>
+        <span className="tnum">© {Math.max(2026, new Date().getFullYear())} <strong className="font-semibold tracking-wide text-foreground">GSDP</strong></span>
+        <span aria-hidden="true" className="hidden opacity-35 sm:inline">·</span>
+        <span className="hidden text-[11px] tracking-wide opacity-80 sm:inline">All rights reserved</span>
       </Flow>
-    </footer>
-  )
-}
+      <a href="https://github.com/GSDPGIT/rustprobe" target="_blank" rel="noopener noreferrer" title="GitHub Repository · GSDPGIT/rustprobe"
+        className="group inline-flex items-center gap-2 rounded-full border border-border/80 bg-card/75 px-3.5 py-1.5 text-[11.5px] font-medium text-foreground/90 shadow-2xs backdrop-blur-xs transition-all duration-200 hover:border-brand/50 hover:bg-card hover:text-foreground hover:shadow-sm">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-brand">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+        </svg>
+        <span className="font-mono text-[11px] tracking-tight">GSDPGIT/rustprobe</span>
+        <span aria-hidden="true" className="text-[11px] leading-none text-muted-foreground transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-brand">↗</span>
+      </a>
+    </Flow>
+  </footer>
+)
 
 export function DemoBannerPill({ onClose }: { onClose: () => void }) {
   const { en, ja } = useI18n()

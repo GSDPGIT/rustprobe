@@ -13,37 +13,30 @@ import {
   money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, splitRemarks, trafficResetCountdown,
 } from "@/lib/readings"
 
-type SummaryProps = {
+type Reading = {
   label: string
-  children: ComponentChildren
+  value: ComponentChildren
   hint?: ComponentChildren
-  highlight?: boolean
-  traffic?: boolean
-  arrows?: boolean
+  mode?: "traffic" | "rate" | "credit"
+  hardware?: { tip?: string; subTip?: string; upper?: boolean }
 }
 
-function Summary({ label, children, hint, highlight, traffic, arrows }: SummaryProps) {
-  const muted = "text-[10px] text-muted-foreground"
-  const inline = arrows && "flex items-center gap-1"
-  return (
-    <div className="rounded-md bg-muted/45 px-2.5 py-1.5">
-      <div className={muted}>{label}</div>
-      <div className={cn(traffic && "mt-0.5", inline, "font-semibold", highlight ? "text-online" : "text-foreground")}>
-        {children}
-      </div>
-      {hint && <div className={cn(inline, muted)}>{hint}</div>}
-    </div>
-  )
+const caption = "text-[10px] text-muted-foreground"
+function summary({ label, value, hint, mode, hardware }: Reading) {
+  const inline = mode === "rate" && "flex items-center gap-1"
+  const emphasis = mode === "credit" ? "text-online" : "text-foreground"
+  const main = hardware ? "truncate font-medium text-foreground"
+    : cn((mode === "traffic" || mode === "rate") && "mt-0.5", inline, "font-semibold", emphasis)
+  const sub = hardware ? cn("truncate", caption, hardware.upper && "uppercase") : cn(inline, caption)
+  return <div key={label} className="rounded-md bg-muted/45 px-2.5 py-1.5">
+    <div className={caption}>{label}</div>
+    <div className={main} title={hardware?.tip}>{value}</div>
+    {hint && <div className={sub} title={hardware?.subTip}>{hint}</div>}
+  </div>
 }
 
-function TrafficSummary({ label, rx, tx, base }: { label: string; rx: number; tx: number; base: 1000 | 1024 }) {
-  const format = (value: number) => bytes(value, undefined, base)
-  return (
-    <Summary traffic label={label} hint={`↓${format(rx)} · ↑${format(tx)}`}>
-      {format(rx + tx)}
-    </Summary>
-  )
-}
+const summaryGrid = (rows: Reading[]) =>
+  <Tiles className="tnum text-[11px] sm:grid-cols-4">{rows.map(summary)}</Tiles>
 
 const Block = ({ title, badge, extra, children, className }: { title: string; badge?: string | null; extra?: ComponentChildren; children: ComponentChildren; className?: string }) => (
   <div className={cn("rounded-lg border border-border/70 bg-card/70 p-3", className)}>
@@ -57,10 +50,12 @@ const Block = ({ title, badge, extra, children, className }: { title: string; ba
   </div>
 )
 
-function collectAlerts(node: Node): { tone: "danger" | "warn"; title: string; detail: string }[] {
-  const out: { tone: "danger" | "warn"; title: string; detail: string }[] = []
-  const m = liveMetrics(node)
-  if (!node.online) out.push({ tone: isInMaintenance(node) ? "warn" : "danger", title: isInMaintenance(node) ? "节点维护中" : "节点离线", detail: isInMaintenance(node) ? "处于计划维护静音窗口" : "心跳超时，暂未收到实时上报" })
+type Alert = { tone: "danger" | "warn"; title: string; detail: string }
+function collectAlerts(node: Node, m: ReturnType<typeof liveMetrics>) {
+  const out: Alert[] = []
+  if (!node.online) out.push(isInMaintenance(node)
+    ? { tone: "warn", title: "节点维护中", detail: "处于计划维护静音窗口" }
+    : { tone: "danger", title: "节点离线", detail: "心跳超时，暂未收到实时上报" })
   if (node.net_diag === "ip_blocked") out.push({ tone: "danger", title: "跨境 IP 疑似被墙", detail: "ICMP/TCP 跨境不可达，节点本身仍在线" })
   else if (node.net_diag === "port_blocked") out.push({ tone: "warn", title: "服务端口阻断", detail: "ICMP 可达但目标服务端口不可连接" })
   if (node.rbl_hits?.length) out.push({ tone: "danger", title: `DNSBL 黑名单命中 ×${node.rbl_hits.length}`, detail: node.rbl_hits.join(", ") })
@@ -93,7 +88,11 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
   )
   useEscape(onClose)
   const m = liveMetrics(node), base = baseOf(node), routes = m?.routes ?? [], unlocks = m?.unlocks ?? []
-  const alerts = hoverConfig.hover_show_alerts ? collectAlerts(node) : []
+  const volume = (n: number) => bytes(n, undefined, base)
+  const traffic = (label: string, rx: number, tx: number): Reading => ({
+    label, mode: "traffic", value: volume(rx + tx), hint: `↓${volume(rx)} · ↑${volume(tx)}`,
+  })
+  const alerts = hoverConfig.hover_show_alerts ? collectAlerts(node, m) : []
   const mUsed = monthUsage(node), resetDays = trafficResetCountdown(node.traffic_reset_day)
   const remVal = remainingValue(node, targetCurrency), moCost = monthlyCost(node, targetCurrency), expDays = expiresIn(node)
   const remarkTags = splitRemarks(node.public_remark || node.remark)
@@ -196,20 +195,14 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
 
           {hoverConfig.hover_show_hardware && (
             <Block title="硬件与系统规格" badge={node.agent_version ? `Agent v${node.agent_version}` : null}>
-              <Tiles className="tnum text-[11px] sm:grid-cols-4">
-                {[
-                  { k: "处理器", v: node.cpu_name ? cpuName(node.cpu_name) : "—", sub: `${node.cpu_cores} 核 · ${node.arch || "—"}`, tip: node.cpu_name },
-                  { k: "内存 / Swap", v: bytes(node.mem_total), sub: `Swap ${bytes(node.swap_total)}` },
-                  { k: "磁盘与虚拟化", v: bytes(node.disk_total), sub: node.virt || "Baremetal", upper: true },
-                  { k: "操作系统 / 内核", v: node.os ? osName(node.os) : "—", sub: node.kernel || "—", tip: node.os, subTip: node.kernel },
-                ].map((item) => (
-                  <div key={item.k} className="rounded-md bg-muted/45 px-2.5 py-1.5">
-                    <div className="text-[10px] text-muted-foreground">{item.k}</div>
-                    <div className="truncate font-medium text-foreground" title={item.tip}>{item.v}</div>
-                    <div className={cn("truncate text-[10px] text-muted-foreground", item.upper && "uppercase")} title={item.subTip}>{item.sub}</div>
-                  </div>
-                ))}
-              </Tiles>
+              {summaryGrid([
+                { label: "处理器", value: node.cpu_name ? cpuName(node.cpu_name) : "—",
+                  hint: `${node.cpu_cores} 核 · ${node.arch || "—"}`, hardware: { tip: node.cpu_name } },
+                { label: "内存 / Swap", value: bytes(node.mem_total), hint: `Swap ${bytes(node.swap_total)}`, hardware: {} },
+                { label: "磁盘与虚拟化", value: bytes(node.disk_total), hint: node.virt || "Baremetal", hardware: { upper: true } },
+                { label: "操作系统 / 内核", value: node.os ? osName(node.os) : "—", hint: node.kernel || "—",
+                  hardware: { tip: node.os, subTip: node.kernel } },
+              ])}
               {m?.gpus && m.gpus.length > 0 && (
                 <Flow wrap align="stretch" gap={1.5} className="mt-2 text-[10.5px]">
                   {m.gpus.map((g, i) => <span key={i} className="tnum rounded bg-brand/10 px-2 py-0.5 font-medium text-brand">GPU: {g.name} · {Math.round(g.util ?? 0)}%{g.temp != null && Number.isFinite(g.temp) ? ` · ${Math.round(g.temp)}°C` : ""}</span>)}
@@ -220,21 +213,16 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
 
           {hoverConfig.hover_show_traffic && (
             <Block title="实时速率与流量汇总" badge={resetDays !== null ? (resetDays === 0 ? "今日重置" : `${resetDays} 天后重置`) : null}>
-              <Tiles className="tnum text-[11px] sm:grid-cols-4">
-                <Summary traffic arrows label="实时带宽" hint={
-                  <><IconArrowUp className="size-3 text-brand" />{m ? rate(m.net_tx) : "—"}</>
-                }>
-                  <IconArrowDown className="size-3 text-online" />{m ? rate(m.net_rx) : "—"}
-                </Summary>
-                <TrafficSummary label="今日流量" rx={node.day_rx} tx={node.day_tx} base={base} />
-                <Summary traffic label="当月用量" hint={node.traffic_limit > 0
-                  ? `${percent(mUsed, node.traffic_limit).toFixed(1)}% 限额`
-                  : "不限月流量"
-                }>
-                  {node.traffic_limit > 0 ? pair(mUsed, node.traffic_limit, base) : bytes(mUsed, undefined, base)}
-                </Summary>
-                <TrafficSummary label="累计总流量" rx={node.total_rx} tx={node.total_tx} base={base} />
-              </Tiles>
+              {summaryGrid([
+                { label: "实时带宽", mode: "rate",
+                  value: <><IconArrowDown className="size-3 text-online" />{m ? rate(m.net_rx) : "—"}</>,
+                  hint: <><IconArrowUp className="size-3 text-brand" />{m ? rate(m.net_tx) : "—"}</> },
+                traffic("今日流量", node.day_rx, node.day_tx),
+                { label: "当月用量", mode: "traffic",
+                  value: node.traffic_limit > 0 ? pair(mUsed, node.traffic_limit, base) : volume(mUsed),
+                  hint: node.traffic_limit > 0 ? `${percent(mUsed, node.traffic_limit).toFixed(1)}% 限额` : "不限月流量" },
+                traffic("累计总流量", node.total_rx, node.total_tx),
+              ])}
             </Block>
           )}
 
@@ -273,20 +261,14 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
 
           {hoverConfig.hover_show_billing && (
             <Block title="资产与账单估值" badge={targetCurrency}>
-              <Tiles className="tnum text-[11px] sm:grid-cols-4">
-                <Summary label="续费价格">
-                  {node.price > 0 ? `${money(node.price, node.currency)} / ${cycle(node.billing_cycle)}` : "免费"}
-                </Summary>
-                <Summary label="折算月均 / 年费" hint={moCost > 0 && `年 ${shortMoney(moCost * 12, targetCurrency)}`}>
-                  {moCost > 0 ? `${shortMoney(moCost, targetCurrency)}/月` : "—"}
-                </Summary>
-                <Summary label="剩余价值" highlight>
-                  {remVal !== null && remVal > 0 ? shortMoney(remVal, targetCurrency) : "—"}
-                </Summary>
-                <Summary label="到期状态" hint={node.expires_at}>
-                  {expDays === null ? FOREVER : expDays < 0 ? `已过期 ${-expDays} 天` : expDays === 0 ? "今日到期" : `剩 ${expDays} 天`}
-                </Summary>
-              </Tiles>
+              {summaryGrid([
+                { label: "续费价格", value: node.price > 0 ? `${money(node.price, node.currency)} / ${cycle(node.billing_cycle)}` : "免费" },
+                { label: "折算月均 / 年费", value: moCost > 0 ? `${shortMoney(moCost, targetCurrency)}/月` : "—",
+                  hint: moCost > 0 && `年 ${shortMoney(moCost * 12, targetCurrency)}` },
+                { label: "剩余价值", mode: "credit", value: remVal !== null && remVal > 0 ? shortMoney(remVal, targetCurrency) : "—" },
+                { label: "到期状态", hint: node.expires_at,
+                  value: expDays === null ? FOREVER : expDays < 0 ? `已过期 ${-expDays} 天` : expDays === 0 ? "今日到期" : `剩 ${expDays} 天` },
+              ])}
             </Block>
           )}
 

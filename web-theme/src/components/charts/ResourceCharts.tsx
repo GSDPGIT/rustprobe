@@ -14,6 +14,14 @@ interface ResourceWindow extends TimeWindow<ResourceRow> {
   connectGaps: boolean
 }
 
+// Resolve the gradient and stroke separately: both network fills must
+// remain behind the first line, even when the graph has missing samples.
+type Curve = ReturnType<typeof buildCurveAndArea>
+const area = ({ area }: Curve, id: string) =>
+  area && <path d={area} fill={`url(#grad-${id})`} />
+const line = (path: Curve | null, stroke: string, width = 1.65, dashed = false) =>
+  path?.line && <path d={path.line} fill="none" stroke={stroke} stroke-width={width} stroke-dasharray={dashed ? "3 3" : undefined} />
+
 const linearScale = (top: number) => ({ top, ticks: quarters(top) })
 
 const C = {
@@ -57,6 +65,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
   const shared = { ...view, rows, gapped, connectGaps }
   const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
     useTimePlot(shared, panelW, compact ? 128 : 172, { minWidth: 90, ticks: panelW < 420 ? 4 : 6 })
+  const activeTime = activeRow && TIME_SHORT.format(activeRow.ts)
   const yLin = (v: number, top: number) => linearY(v, top, baseY, plotH)
   const yLog = (v: number, dom: [number, number]) => logY(v, dom, baseY, plotH)
 
@@ -120,7 +129,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
 
       <Tracks gap={4} className="lg:grid-cols-2">
         <SyncChartCard {...panelProps("cpu")} measureRef={measureRef} title="处理器负载 (CPU)"
-          readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.cpu.toFixed(1)}%${activeRow.cpu_max ? ` (峰 ${activeRow.cpu_max.toFixed(1)}%)` : ""}${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}` : "均值曲线 · 峰值波段 · Steal 监测"}
+          readout={activeRow ? `${activeTime} · ${activeRow.cpu.toFixed(1)}%${activeRow.cpu_max ? ` (峰 ${activeRow.cpu_max.toFixed(1)}%)` : ""}${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}` : "均值曲线 · 峰值波段 · Steal 监测"}
           yTicks={scales.cpu.ticks.map((t) => ({ y: yLin(t, scales.cpu.top), label: `${Math.round(t)}%` }))}
           tooltip={activeKey === "cpu" && activeRow ? [
             { color: C.cpu, label: "CPU 均值", val: `${activeRow.cpu.toFixed(1)}%` },
@@ -130,30 +139,30 @@ export function ResourceCharts(props: ResourceChartsProps) {
           ] : null}>
           <defs><AreaGradient id={`grad-cpu-${uid}`} color={C.cpu} topOpacity={0.28} baseY={baseY} /></defs>
           {geos.cpu.band && <path d={geos.cpu.band} fill={C.cpuBand} />}
-          {geos.cpu.main.area && <path d={geos.cpu.main.area} fill={`url(#grad-cpu-${uid})`} />}
-          {geos.cpu.main.line && <path d={geos.cpu.main.line} fill="none" stroke={C.cpu} stroke-width={1.65} />}
-          {geos.cpu.steal.line && <path d={geos.cpu.steal.line} fill="none" stroke={C.steal} stroke-width={1.4} stroke-dasharray="3 3" />}
+          {area(geos.cpu.main, `cpu-${uid}`)}
+          {line(geos.cpu.main, C.cpu)}
+          {line(geos.cpu.steal, C.steal, 1.4, true)}
           {geos.cpu.main.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2} fill={C.cpu} />)}
           {activeRow && syncX !== null && <FocusDot x={syncX} y={yLin(activeRow.cpu, scales.cpu.top)} fill={C.cpu} />}
         </SyncChartCard>
 
         <SyncChartCard {...panelProps("mem")} title={`物理内存 · ${bytes(memTotal)}`}
-          readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${bytes(activeRow.mem_used)}${activeRow.swap_used ? ` · Swap ${bytes(activeRow.swap_used)}` : ""}` : "容量封顶比例尺 · 含 Swap 曲线"}
+          readout={activeRow ? `${activeTime} · ${bytes(activeRow.mem_used)}${activeRow.swap_used ? ` · Swap ${bytes(activeRow.swap_used)}` : ""}` : "容量封顶比例尺 · 含 Swap 曲线"}
           yTicks={scales.mem.ticks.map((t) => ({ y: yLin(t, scales.mem.top), label: axisBytes(t) }))}
           tooltip={activeKey === "mem" && activeRow ? [
             { color: C.mem, label: "已用内存", val: bytes(activeRow.mem_used) },
             ...(activeRow.swap_used ? [{ color: C.swap, label: "交换分区", val: bytes(activeRow.swap_used) }] : []),
           ] : null}>
           <defs><AreaGradient id={`grad-mem-${uid}`} color={C.mem} topOpacity={0.28} baseY={baseY} /></defs>
-          {geos.mem.main.area && <path d={geos.mem.main.area} fill={`url(#grad-mem-${uid})`} />}
-          {geos.mem.main.line && <path d={geos.mem.main.line} fill="none" stroke={C.mem} stroke-width={1.65} />}
-          {geos.mem.swap.line && <path d={geos.mem.swap.line} fill="none" stroke={C.swap} stroke-width={1.3} stroke-dasharray="3 3" />}
+          {area(geos.mem.main, `mem-${uid}`)}
+          {line(geos.mem.main, C.mem)}
+          {line(geos.mem.swap, C.swap, 1.3, true)}
           {geos.mem.main.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2} fill={C.mem} />)}
           {activeRow && syncX !== null && <FocusDot x={syncX} y={yLin(activeRow.mem_used, scales.mem.top)} fill={C.mem} />}
         </SyncChartCard>
 
         <SyncChartCard {...panelProps("net")} title="实时吞吐网速 (对数坐标)"
-          readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ↓ ${rate(activeRow.net_rx)} · ↑ ${rate(activeRow.net_tx)}` : peakNet ? `窗口峰值 ↓ ${rate(peakNet.rx)} · ↑ ${rate(peakNet.tx)}` : "下行翠绿 · 上行电光蓝 · 峰值波段"}
+          readout={activeRow ? `${activeTime} · ↓ ${rate(activeRow.net_rx)} · ↑ ${rate(activeRow.net_tx)}` : peakNet ? `窗口峰值 ↓ ${rate(peakNet.rx)} · ↑ ${rate(peakNet.tx)}` : "下行翠绿 · 上行电光蓝 · 峰值波段"}
           yTicks={scales.net.ticks.map((t) => ({ y: yLog(t, scales.net.domain), label: `${axisBytes(t)}/s` }))}
           tooltip={activeKey === "net" && activeRow ? [
             { color: C.rx, label: "下行吞吐", val: activeRow.net_rx_max !== undefined ? `${rate(activeRow.net_rx)} (峰 ${rate(activeRow.net_rx_max)})` : rate(activeRow.net_rx) },
@@ -165,30 +174,30 @@ export function ResourceCharts(props: ResourceChartsProps) {
           </defs>
           {geos.net.rxBand && <path d={geos.net.rxBand} fill="oklch(0.68 0.17 160 / 0.14)" stroke="oklch(0.68 0.17 160 / 0.45)" stroke-width={0.8} stroke-dasharray="2 2" />}
           {geos.net.txBand && <path d={geos.net.txBand} fill="oklch(0.62 0.19 255 / 0.14)" stroke="oklch(0.62 0.19 255 / 0.45)" stroke-width={0.8} stroke-dasharray="2 2" />}
-          {geos.net.rx.area && <path d={geos.net.rx.area} fill={`url(#grad-rx-${uid})`} />}
-          {geos.net.tx.area && <path d={geos.net.tx.area} fill={`url(#grad-tx-${uid})`} />}
-          {geos.net.rx.line && <path d={geos.net.rx.line} fill="none" stroke={C.rx} stroke-width={1.65} />}
-          {geos.net.tx.line && <path d={geos.net.tx.line} fill="none" stroke={C.tx} stroke-width={1.5} />}
+          {area(geos.net.rx, `rx-${uid}`)}
+          {area(geos.net.tx, `tx-${uid}`)}
+          {line(geos.net.rx, C.rx)}
+          {line(geos.net.tx, C.tx, 1.5)}
           {activeRow && syncX !== null && (<><FocusDot x={syncX} y={yLog(activeRow.rxLift, scales.net.domain)} fill={C.rx} /><FocusDot x={syncX} y={yLog(activeRow.txLift, scales.net.domain)} fill={C.tx} /></>)}
         </SyncChartCard>
 
         <SyncChartCard {...panelProps("disk")} title={diskMode === "io" ? "磁盘读写吞吐 (I/O)" : `存储空间占用 · ${bytes(diskTotal)}`}
-          readout={activeRow ? (diskMode === "io" ? `${TIME_SHORT.format(activeRow.ts)} · 读 ${rate(activeRow.disk_read ?? 0)} · 写 ${rate(activeRow.disk_write ?? 0)}` : `${TIME_SHORT.format(activeRow.ts)} · 已用 ${bytes(activeRow.disk_used)}`) : (diskMode === "io" ? "块设备物理读取与写入吞吐速率" : "总存储空间占用趋势")}
+          readout={activeRow ? (diskMode === "io" ? `${activeTime} · 读 ${rate(activeRow.disk_read ?? 0)} · 写 ${rate(activeRow.disk_write ?? 0)}` : `${activeTime} · 已用 ${bytes(activeRow.disk_used)}`) : (diskMode === "io" ? "块设备物理读取与写入吞吐速率" : "总存储空间占用趋势")}
           headerExtra={hasDiskIo ? <ModePillSwitch value={diskMode} options={[["io", "读写 I/O"], ["usage", "空间占用"]]} onChange={setDiskView} /> : null}
           yTicks={diskMode === "io" ? scales.io.ticks.map((t) => ({ y: yLog(t, scales.io.domain), label: `${axisBytes(t)}/s` })) : scales.disk.ticks.map((t) => ({ y: yLin(t, scales.disk.top), label: axisBytes(t) }))}
           tooltip={activeKey === "disk" && activeRow ? (diskMode === "io" ? [{ color: C.read, label: "读取速率", val: rate(activeRow.disk_read ?? 0) }, { color: C.write, label: "写入速率", val: rate(activeRow.disk_write ?? 0) }] : [{ color: C.disk, label: "已用空间", val: bytes(activeRow.disk_used) }]) : null}>
           <defs><AreaGradient id={`grad-disk-${uid}`} color={C.disk} topOpacity={0.26} baseY={baseY} /></defs>
           {geos.disk.mode === "io" ? (
             <>
-              {geos.disk.read.area && <path d={geos.disk.read.area} fill={`url(#grad-disk-${uid})`} />}
-              {geos.disk.read.line && <path d={geos.disk.read.line} fill="none" stroke={C.read} stroke-width={1.6} />}
-              {geos.disk.write.line && <path d={geos.disk.write.line} fill="none" stroke={C.write} stroke-width={1.5} />}
+              {area(geos.disk.read, `disk-${uid}`)}
+              {line(geos.disk.read, C.read, 1.6)}
+              {line(geos.disk.write, C.write, 1.5)}
               {activeRow && syncX !== null && (<><FocusDot x={syncX} y={yLog(activeRow.drLift, scales.io.domain)} fill={C.read} /><FocusDot x={syncX} y={yLog(activeRow.dwLift, scales.io.domain)} fill={C.write} /></>)}
             </>
           ) : (
             <>
-              {geos.disk.used.area && <path d={geos.disk.used.area} fill={`url(#grad-disk-${uid})`} />}
-              {geos.disk.used.line && <path d={geos.disk.used.line} fill="none" stroke={C.disk} stroke-width={1.65} />}
+              {area(geos.disk.used, `disk-${uid}`)}
+              {line(geos.disk.used, C.disk)}
               {activeRow && syncX !== null && <FocusDot x={syncX} y={yLin(activeRow.disk_used, scales.disk.top)} fill={C.disk} />}
             </>
           )}
@@ -210,6 +219,7 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
 
   const { minTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
     useTimePlot(window, panelW, 154, { minWidth: 90, ticks: panelW < 360 ? 3 : 5 })
+  const activeTime = activeRow && TIME_SHORT.format(activeRow.ts)
   const yLin = (v: number, top: number) => linearY(v, Math.max(top, 1), baseY, plotH)
 
   const scales = useMemo(() => {
@@ -246,30 +256,30 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
   const thirdStroke = thirdMode === "temp" ? C.hot : C.amber
   return tracks({ gap: 4, className: "lg:grid-cols-3" },
     <SyncChartCard {...panelProps("conn")} measureRef={measureRef} title="网络连接数 (TCP / UDP)"
-      readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
+      readout={activeRow ? `${activeTime} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
       yTicks={scales.conn.ticks.map((t) => ({ y: yLin(t, scales.conn.top), label: `${Math.round(t)}` }))}
       tooltip={activeKey === "conn" && activeRow ? [{ color: C.tcp, label: "TCP 连接", val: `${activeRow.tcp ?? 0}` }, { color: C.udp, label: "UDP 连接", val: `${activeRow.udp ?? 0}` }] : null}>
       <defs><AreaGradient id={`grad-tcp-${uid}`} color={C.tcp} topOpacity={0.22} baseY={baseY} /></defs>
-      {geos.tcp.area && <path d={geos.tcp.area} fill={`url(#grad-tcp-${uid})`} />}
-      {geos.tcp.line && <path d={geos.tcp.line} fill="none" stroke={C.tcp} stroke-width={1.6} />}
-      {geos.udp.line && <path d={geos.udp.line} fill="none" stroke={C.udp} stroke-width={1.45} />}
+      {area(geos.tcp, `tcp-${uid}`)}
+      {line(geos.tcp, C.tcp, 1.6)}
+      {line(geos.udp, C.udp, 1.45)}
       {activeRow && syncX !== null && (<>{activeRow.tcp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.tcp, scales.conn.top)} fill={C.tcp} r={3.2} />}{activeRow.udp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.udp, scales.conn.top)} fill={C.udp} r={3.2} />}</>)}
     </SyncChartCard>,
     <SyncChartCard {...panelProps("procs")} title="活跃进程数 (Procs)"
-      readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.procs ?? 0} 个进程` : "系统活跃进程与线程数趋势"}
+      readout={activeRow ? `${activeTime} · ${activeRow.procs ?? 0} 个进程` : "系统活跃进程与线程数趋势"}
       yTicks={scales.procs.ticks.map((t) => ({ y: yLin(t, scales.procs.top), label: `${Math.round(t)}` }))}
       tooltip={activeKey === "procs" && activeRow ? [{ color: C.procs, label: "活跃进程", val: `${activeRow.procs ?? 0}` }] : null}>
       <defs><AreaGradient id={`grad-procs-${uid}`} color={C.procs} topOpacity={0.24} baseY={baseY} /></defs>
-      {geos.procs.area && <path d={geos.procs.area} fill={`url(#grad-procs-${uid})`} />}
-      {geos.procs.line && <path d={geos.procs.line} fill="none" stroke={C.procs} stroke-width={1.6} />}
+      {area(geos.procs, `procs-${uid}`)}
+      {line(geos.procs, C.procs, 1.6)}
       {activeRow && syncX !== null && activeRow.procs !== undefined && <FocusDot x={syncX} y={yLin(activeRow.procs, scales.procs.top)} fill={C.procs} r={3.2} />}
     </SyncChartCard>,
     <SyncChartCard {...panelProps("third")}
       title={thirdMode === "swap" ? `Swap 交换区使用${swapTotal > 0 ? ` · ${bytes(swapTotal)}` : ""}` : thirdMode === "temp" ? "核心温度趋势 (°C)" : "CPU 峰值与超售趋势"}
       readout={activeRow
-        ? (thirdMode === "swap" ? `${TIME_SHORT.format(activeRow.ts)} · Swap ${bytes(activeRow.swap_used ?? 0)}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}`
-          : thirdMode === "temp" ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—"}`
-          : `${TIME_SHORT.format(activeRow.ts)} · 峰 ${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}`)
+        ? (thirdMode === "swap" ? `${activeTime} · Swap ${bytes(activeRow.swap_used ?? 0)}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}`
+          : thirdMode === "temp" ? `${activeTime} · ${activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—"}`
+          : `${activeTime} · 峰 ${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}`)
         : (thirdMode === "swap" ? "交换空间占用历史趋势" : thirdMode === "temp" ? "传感器核心温度变化" : "CPU 区间峰值与 Steal 趋势")}
       headerExtra={hasSwap && hasTemp ? <ModePillSwitch value={thirdMode as "swap" | "temp"} options={[["swap", "Swap"], ["temp", "温度"]]} onChange={setThirdTab} /> : null}
       yTicks={thirdMode === "swap" ? scales.swap.ticks.map((t) => ({ y: yLin(t, scales.swap.top), label: axisBytes(t) })) : thirdMode === "temp" ? scales.temp.ticks.map((t) => ({ y: yLin(t, scales.temp.top), label: `${Math.round(t)}°C` })) : scales.steal.ticks.map((t) => ({ y: yLin(t, scales.steal.top), label: `${Math.round(t)}%` }))}
@@ -279,9 +289,9 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
           : [{ color: C.amber, label: "CPU 峰值", val: `${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%` }, ...(activeRow.cpu_steal !== undefined ? [{ color: C.hot, label: "Steal 超售", val: `${activeRow.cpu_steal.toFixed(2)}%` }] : [])]
       ) : null}>
       <defs><AreaGradient id={`grad-ext3-${uid}`} color={thirdStroke} topOpacity={0.24} baseY={baseY} /></defs>
-      {geos.third.primary.area && <path d={geos.third.primary.area} fill={`url(#grad-ext3-${uid})`} />}
-      {geos.third.primary.line && <path d={geos.third.primary.line} fill="none" stroke={thirdStroke} stroke-width={1.6} />}
-      {geos.third.secondary?.line && <path d={geos.third.secondary.line} fill="none" stroke={C.hot} stroke-width={1.35} stroke-dasharray="3 3" />}
+      {area(geos.third.primary, `ext3-${uid}`)}
+      {line(geos.third.primary, thirdStroke, 1.6)}
+      {line(geos.third.secondary, C.hot, 1.35, true)}
       {activeRow && syncX !== null && (thirdMode !== "temp" || (activeRow.temp ?? 0) > 0) && (
         <FocusDot x={syncX} y={thirdMode === "swap" ? yLin(activeRow.swap_used ?? 0, scales.swap.top) : thirdMode === "temp" ? yLin(activeRow.temp ?? 0, scales.temp.top) : yLin(activeRow.cpu_max ?? activeRow.cpu, scales.steal.top)} fill={thirdStroke} r={3.2} />
       )}
