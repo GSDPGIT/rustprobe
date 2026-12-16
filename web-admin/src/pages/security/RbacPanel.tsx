@@ -1,10 +1,9 @@
-import { SettingsList, Flow, Columns, Stack, flow } from "@/components/ui/layout"
-import { Badge, Button, Input } from "@/components/ui"
-import { useCollection } from "@/lib/useCollection"
-import { Pencil, Plus, Trash2, Users } from "lucide-react"
+import { RowActions } from "@/pages/shared/PagePrimitives"
+import { type RowEditor, useCollection, useConfirmDelete, useDraft, useFormSave, useRowEditor } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, Input, SettingsList, Stack, flow } from "@/components/ui"
+import { Plus, Users } from "lucide-react"
 import { SegmentField, LiteralField, foldSection, ConfirmDialog, fieldBody, editorDialog, PasswordField } from "@/components/FieldKit"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
-import { type RowEditor, useDraft, useFormSave, useRowEditor, useConfirmDelete } from "@/lib/useDialogSave"
 
 const ROLES: readonly { key: UserRole; label: string; desc: string; cls: string }[] = [
   { key: "admin", label: "Admin", desc: "全权管理员：拥有面板完整管理、安全设置与节点增删权限", cls: "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300" },
@@ -114,8 +113,7 @@ export function RbacUsersFold() {
               <div className="tnum text-muted-foreground">创建于 {new Date(acct.created_at * 1000).toLocaleString("zh-CN")} · {acct.last_login_at ? `最近登录 ${new Date(acct.last_login_at * 1000).toLocaleString("zh-CN")}` : "尚未登录"}</div>
             </Stack>,
             <Flow gap={1}>
-              <Button size="icon" variant="ghost" title="编辑子账号" aria-label="编辑子账号" onClick={() => setDraft(acct)}><Pencil className="size-3.5" /></Button>
-              <Button size="icon" variant="ghost" title="删除子账号" aria-label="删除子账号" onClick={() => setToDelete(acct)}><Trash2 className="size-3.5 text-destructive" /></Button>
+              <RowActions edit={["编辑子账号", () => setDraft(acct), "编辑子账号"]} remove={["删除子账号", () => setToDelete(acct), "删除子账号"]} />
             </Flow>,
           )
         })}

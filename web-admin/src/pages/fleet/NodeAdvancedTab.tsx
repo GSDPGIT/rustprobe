@@ -1,11 +1,8 @@
-import { Flow, Columns, Stack, SettingsList, Tracks, flow } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
-import { useCallback, useState } from "react"
+import { showFailure, toast, useCallback, useDialogSave, usePendingAction, useState } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, SettingsList, Stack, Tracks, flow } from "@/components/ui"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
-import { toast } from "sonner"
 import { SegmentField, LiteralField, CatalogField, foldSection, PasswordField } from "@/components/FieldKit"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
-import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
 
 const EXTRA_FLAGS = [

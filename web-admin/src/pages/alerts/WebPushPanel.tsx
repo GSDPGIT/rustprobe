@@ -1,10 +1,8 @@
-import { Flow } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
-import { useCallback, useEffect, useState } from "react"
+import { savedNotice, showFailure, useCallback, useDialogSave, useEffect, useState } from "@/lib/editor"
+import { Badge, Button, Flow } from "@/components/ui"
 import { BellRing, Send } from "lucide-react"
 import { foldSection } from "@/components/FieldKit"
 import { api, getVapidPublicKey, subscribeWebPush, testWebPush } from "@/lib/controlClient"
-import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
 import { fromBase64Url } from "@/lib/webauthn"
 
 export function WebPushFold() {

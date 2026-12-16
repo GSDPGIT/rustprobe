@@ -1,14 +1,11 @@
-import { Flow, Stack, SettingsSection } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
+import { useAssignment, useDraft, useFormSave, useMemo, useState } from "@/lib/editor"
+import { Badge, Button, Flow, SettingsSection, Stack } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
-import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
 import { SegmentField, OptionRow, editorDialog, TextField } from "@/components/FieldKit"
 import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope, nodeHeading } from "@/components/ScopePickers"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
-import { useAssignment } from "@/lib/useAssignment"
-import { useDraft, useFormSave } from "@/lib/useDialogSave"
 
 export interface HttpProbePreset { label: string; name: string; url: string; expectCode: number; chain: string }
 

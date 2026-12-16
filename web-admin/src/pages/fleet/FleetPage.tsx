@@ -1,20 +1,20 @@
+import {
+  orderSaved, savedNotice, showFailure, toast, useConfirmDelete,
+  useCallback, useDialogSave, useEffect, useLayoutEffect, useMemo, useRef,
+  useResource, useSelection, useState,
+} from "@/lib/editor"
 import { Flow, stack } from "@/components/ui/layout"
 import { DataGrid, TableHead } from "@/components/ui/DataGrid"
 import { Button, Card } from "@/components/ui"
-import { useResource } from "@/lib/useCollection"
 import { flushSync } from "react-dom"
 import { onWindow, watchFullDocument } from "../../../../web-shared/viewport"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
-import { toast } from "sonner"
 import { buttonProps } from "@/components/ui/ActionButton"
 import { Segments } from "@/components/QuickControls"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
 import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/fleetClient"
-import { useSelection } from "@/lib/useAssignment"
-import { savedNotice, orderSaved, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import type { CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
 import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetAccess, fleetRows, createFleetWindow, fleetSymbols, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
@@ -130,8 +130,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const chosenIds = useMemo(() => [...rawPicked].filter(id => rankMap?.has(id)), [rawPicked, rankMap])
   const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
   const selection = selectionState(visible, rawPicked)
-  const masterCheck = useRef<HTMLInputElement>(null)
-  useEffect(() => { if (masterCheck.current) masterCheck.current.indeterminate = selection === "partial" }, [selection])
+  const masterCheck = useCallback((input: HTMLInputElement | null) => {
+    if (input) input.indeterminate = selection === "partial"
+  }, [selection])
   useEffect(() => {
     const tgt = scrollPendingRef.current
     if (!tgt) return
@@ -234,6 +235,17 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     refresh()
   }
   const batchForm = { ids: chosenIds, onClose: closeBatch, onDone: finishBatch }
+  const batchButton = (Icon: typeof Eye, label: string, onClick: () => void, danger = false) => (
+    <Button size="xs" variant={danger ? "destructive" : "outline"} disabled={batchRunning} onClick={onClick}>
+      <Icon className="size-3.5" /> {label}
+    </Button>
+  )
+  const visibility = (on: boolean) => runBatch(
+    { ids: chosenIds, action: "set_public", public: on }, `已将 ${chosenIds.length} 台设为${on ? "公开" : "私有"}`,
+  )
+  const notify = (on: boolean) => runBatch(
+    { ids: chosenIds, action: "set_notify", notify: on }, `已${on ? "开启" : "关闭"} ${chosenIds.length} 台节点的告警通知`,
+  )
   const runBatch = (req: Parameters<typeof batchNodes>[0], msg: string) => {
     if (!chosenIds.length || batchRunning) return
     return applyBatch(async () => {
@@ -324,11 +336,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         <span className="mx-0.5 h-4 w-px bg-border" />
         {isAdmin && (
           <>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: true }, `已将 ${chosenIds.length} 台设为公开`)}><Eye className="size-3.5" /> 公开</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: false }, `已将 ${chosenIds.length} 台设为私有`)}><EyeOff className="size-3.5" /> 私有</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("group")}><FolderInput className="size-3.5" /> 分组</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: true }, `已开启 ${chosenIds.length} 台节点的告警通知`)}><Bell className="size-3.5" /> 开告警</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: false }, `已关闭 ${chosenIds.length} 台节点的告警通知`)}><BellOff className="size-3.5" /> 关告警</Button>
+            {batchButton(Eye, "公开", () => visibility(true))}
+            {batchButton(EyeOff, "私有", () => visibility(false))}
+            {batchButton(FolderInput, "分组", () => setBatchDlg("group"))}
+            {batchButton(Bell, "开告警", () => notify(true))}
+            {batchButton(BellOff, "关告警", () => notify(false))}
           </>
         )}
         <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel
@@ -340,11 +352,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
         />
         {isAdmin && (
           <>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ping-bind")}><Link2 className="size-3.5" /> 绑定探测</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "reprobe" }, `已触发 ${chosenIds.length} 台节点的 IP 原生归属与流媒体解锁重测`)}><Sparkles className="size-3.5" /> 重测 IP/解锁</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("billing")}><CreditCard className="size-3.5" /> 计费/币种</Button>
-            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ops-upgrade")}><ShieldCheck className="size-3.5" /> 滚动升级 Agent</Button>
-            <Button size="xs" variant="destructive" disabled={batchRunning} onClick={() => setBatchDlg("delete")}><Trash2 className="size-3.5" /> 删除</Button>
+            {batchButton(Link2, "绑定探测", () => setBatchDlg("ping-bind"))}
+            {batchButton(Sparkles, "重测 IP/解锁", () => void runBatch({ ids: chosenIds, action: "reprobe" }, `已触发 ${chosenIds.length} 台节点的 IP 原生归属与流媒体解锁重测`))}
+            {batchButton(CreditCard, "计费/币种", () => setBatchDlg("billing"))}
+            {batchButton(ShieldCheck, "滚动升级 Agent", () => setBatchDlg("ops-upgrade"))}
+            {batchButton(Trash2, "删除", () => setBatchDlg("delete"), true)}
           </>
         )}
       </Flow>

@@ -1,11 +1,9 @@
-import { FlexItem, Flow, Stack, SettingsList, Tracks, flow } from "@/components/ui/layout"
+import { choices } from "@/components/ui/ChoiceMenu"
+import { Badge, Button, FlexItem, Flow, Input, SettingsList, Stack, Tracks, flow } from "@/components/ui"
 import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
-import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
-import { SelectItem } from "@/components/ui/ChoiceMenu"
-import { Badge, Button, Input } from "@/components/ui"
-import { useEffect, useMemo, useState } from "react"
+import { TableCell, TableHead, TableRow, DataGrid } from "@/components/ui/DataGrid"
+import { useCallback, useMemo, useResource, useState, toast } from "@/lib/editor"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
-import { toast } from "sonner"
 import { ChoiceField, LiteralField, MultilineField, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import { api, type Node, type OpsExecResponse, type OpsPort, type OpsProcess } from "@/lib/controlClient"
@@ -13,6 +11,12 @@ import { verifyOpsEnvelope, type OpsAction, type OpsIdentity, type SignedOpsEnve
 import { bytes } from "@/lib/displayUnits"
 import { StatusPill } from "./fleet/fleetUi"
 import { runRollout, type UpgradeJob, type UpgradeStatus } from "@/lib/rollout"
+
+const serviceOptions = choices([
+  ["docker", "Docker / Podman 容器"],
+  ["systemd", "Linux systemd 服务"],
+  ["win_svc", "Windows 系统服务"],
+])
 
 type ActionTab = "inspect" | "restart" | "upgrade"
 type SortCol = "cpu" | "mem" | "pid" | "name"
@@ -22,19 +26,17 @@ const UNIT_RE = /^[A-Za-z0-9._@-]+$/
 const PROC_COLS: readonly [SortCol, string, string][] = [["pid", "PID", "w-20"], ["name", "进程名", ""], ["cpu", "CPU %", "w-28 text-right"], ["mem", "物理内存", "w-32 text-right"]]
 const cleanVer = (s: string) => s.trim().replace(/^v/i, "")
 
+const identityFor = (id: number) => api<OpsIdentity>(`/nodes/${id}/ops`)
+
 export function OpsModal({ node, onClose }: { node: Node; onClose: () => void }) {
-  const [identity, setIdentity] = useState<OpsIdentity | null>(null), [envelopeText, setEnvelopeText] = useState(""), [idError, setIdError] = useState("")
+  const { id, online } = node
+  const { data: identity, error } = useResource(useCallback(() => identityFor(id), [id]), online)
+  const [envelopeText, setEnvelopeText] = useState("")
   const [tab, setTab] = useState<ActionTab>("inspect"), [busy, setBusy] = useState(false), [errMsg, setErrMsg] = useState(""), [okMsg, setOkMsg] = useState("")
   const [procs, setProcs] = useState<OpsProcess[] | null>(null), [ports, setPorts] = useState<OpsPort[] | null>(null)
   const [sortBy, setSortBy] = useState<SortCol>("cpu"), [portQuery, setPortQuery] = useState("")
   const [svcKind, setSvcKind] = useState<ServiceKind>(/windows/i.test(node.os) ? "win_svc" : "systemd")
   const [svcName, setSvcName] = useState(""), [targetVer, setTargetVer] = useState("")
-
-  useEffect(() => {
-    let alive = true
-    if (node.online) void api<OpsIdentity>(`/nodes/${node.id}/ops`).then((res) => { if (alive) setIdentity(res) }).catch((err: Error) => { if (alive) setIdError(err.message) })
-    return () => { alive = false }
-  }, [node.id, node.online])
 
   const discoveredUnits = useMemo(() => [
     ...(node.metrics?.containers ?? []).filter((c) => UNIT_RE.test(c.name)).map((c) => ({ kind: "docker" as ServiceKind, name: c.name, label: `docker:${c.name}` })),
@@ -92,7 +94,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
             <textarea id="signed-ops-envelope" rows={3} className={TEXTAREA} placeholder="粘贴包含 payload_b64、sig_b64 和 pubkey_b64 的 JSON" value={envelopeText} onChange={(e) => setEnvelopeText(e.target.value)} />
           </Stack>
         )}
-        {idError && <p role="alert" className="text-xs text-destructive">{idError}</p>}
+        {error?.message && <p role="alert" className="text-xs text-destructive">{error.message}</p>}
 
         <Flow wrap split>
           <Segments label="轻运维动作" value={tab} onPick={(next) => { setTab(next); setErrMsg(""); setOkMsg("") }} options={[{ key: "inspect", label: "Top 15 进程 & 端口" }, { key: "restart", label: "重启容器 / 服务" }, { key: "upgrade", label: "升级 Agent" }]} />
@@ -155,7 +157,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                 value={svcKind}
                 onValueChange={(v) => setSvcKind(v as ServiceKind)}
               >
-                <SelectItem value="docker">Docker / Podman 容器</SelectItem><SelectItem value="systemd">Linux systemd 服务</SelectItem><SelectItem value="win_svc">Windows 系统服务</SelectItem>
+                {serviceOptions}
               </ChoiceField>
               <LiteralField
                 label="容器或服务名称"
@@ -209,21 +211,20 @@ function parseBatchEnvelopes(raw: string): SignedOpsEnvelope[] | null {
 }
 
 export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]; onClose: () => void; onDone: () => void }) {
-  const [identities, setIdentities] = useState<Record<number, OpsIdentity | null>>({}), [probing, setProbing] = useState(true)
   const [batchText, setBatchText] = useState(""), [executing, setExecuting] = useState(false), [rowStates, setRowStates] = useState<Record<number, UpgradeStatus>>({})
   const keySig = useMemo(() => nodes.map((n) => `${n.id}:${n.online ? 1 : 0}`).join(","), [nodes])
 
-  useEffect(() => {
-    let alive = true
-    const entries = keySig.split(",").filter(Boolean).map((s) => { const [id, flag] = s.split(":"); return { id: Number(id), online: flag === "1" } })
-    Promise.all(entries.map(async (e) => {
-      if (!e.online) return [e.id, null] as const
-      try { return [e.id, await api<OpsIdentity>(`/nodes/${e.id}/ops`)] as const } catch { return [e.id, null] as const }
-    })).then((pairs) => { if (alive) { setIdentities(Object.fromEntries(pairs)); setProbing(false) } })
-    return () => { alive = false }
+  const load = useCallback(async () => {
+    const pairs = await Promise.all(keySig.split(",").filter(Boolean).map(async entry => {
+      const [id, flag] = entry.split(":")
+      const value = flag === "1" ? await identityFor(Number(id)).catch(() => null) : null
+      return [id, value] as const
+    }))
+    return Object.fromEntries(pairs)
   }, [keySig])
-
-  const readyNodes = useMemo(() => nodes.filter((n) => Boolean(identities[n.id])), [nodes, identities])
+  const { data: identities } = useResource(load)
+  const probing = !identities
+  const readyNodes = useMemo(() => nodes.filter((n) => Boolean(identities?.[n.id])), [nodes, identities])
 
   async function executeBatch() {
     const raw = batchText.trim()
@@ -235,7 +236,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
       try {
         const body = await verifyOpsEnvelope(env)
         if (body.v !== 2 || body.action !== "upgrade_agent") continue
-        const hit = readyNodes.find((n) => identities[n.id]?.node === body.node && identities[n.id]?.deployment === body.deployment)
+        const hit = readyNodes.find((n) => identities?.[n.id]?.node === body.node && identities?.[n.id]?.deployment === body.deployment)
         if (hit) matched.set(hit.id, { id: hit.id, env, target: body.target, exp: body.exp })
       } catch { /* ignore invalid entries */ }
     }
@@ -264,7 +265,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
       <Stack space={3} className="min-h-0 flex-1 overflow-y-auto pr-1 text-xs">
         <SettingsList variant="bordered">
           {nodes.map((node) => {
-            const id = identities[node.id], st = rowStates[node.id]
+            const id = identities?.[node.id], st = rowStates[node.id]
             return flow({ wrap: true, split: true, key: node.id, className: "px-3 py-2" },
               <FlexItem>
                 <Flow><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Flow>

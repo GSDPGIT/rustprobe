@@ -1,24 +1,27 @@
+import { useAssignment, useDraft, useFormSave, useMemo, useState, useTextField } from "@/lib/editor"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
 import { Copy } from "lucide-react"
-import { FlexItem, Flow, Columns, Stack, Tiles, SettingsSection, Tracks } from "@/components/ui/layout"
+import { Button, Columns, FlexItem, Flow, Input, Label, SettingsSection, Stack, Tiles, Tracks } from "@/components/ui"
 import { Modal } from "@/components/ui/ModalFrame"
-import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
-import { Label, Button, Input } from "@/components/ui"
-import { useMemo, useState } from "react"
+import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import type { BatchForm } from "./BatchActions"
 import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, fieldBody, OptionRow, Segments, editorDialog, EditorForm, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { SuggestInput, ZoneInput } from "@/components/CompletionField"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
-import { useAssignment } from "@/lib/useAssignment"
 import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
 } from "@/lib/nodeDraft"
-import { useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { MUTE_WINDOWS } from "./fleetUi"
 import { NodeAdvancedSecurityAndDdns } from "./NodeAdvancedTab"
+
+const expiryOptions = choices([
+  ["months", "月"],
+  ["years", "年"],
+  ["once", "一次性"],
+])
 
 export { BatchBillingModal, BatchPingBindModal } from "./BatchActions"
 
@@ -49,7 +52,9 @@ export function RemoveNodes({ site, platform, onPlatformChange, batch, ...dialog
 
 const splitField = "col-span-2 sm:col-span-1"
 const baseUnits = [1024, 1000].map(mb => ({ key: String(mb), label: `1 GB = ${mb} MB` }))
-const TRAFFIC_MODES: [string, string][] = [["sum", "上下行相加"], ["max", "取较大值"], ["up", "仅上行"], ["down", "仅下行"]]
+const trafficOptions = choices([
+  ["sum", "上下行相加"], ["max", "取较大值"], ["up", "仅上行"], ["down", "仅下行"],
+])
 const ISO_HINTS = ["中国 CN", "中国香港 HK", "中国台湾 TW", "日本 JP", "新加坡 SG", "韩国 KR", "美国 US", "德国 DE"]
 const FX_HINTS = ["美元 USD", "人民币 CNY", "港币 HKD", "新台币 TWD", "欧元 EUR", "日元 JPY"]
 const WATCH_EXAMPLES = ["systemd:nginx", "systemd:docker", "proc:xray", "port:80", "port:443", "win_svc:W3SVC"]
@@ -252,7 +257,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
         <Tiles gap={4}>
           <TextField label="每月额度 (GB)" type="number" {...field("limitStr")} placeholder="不限" />
           <ChoiceField label="计算方式" value={form.traffic_mode} onValueChange={(v) => setField("traffic_mode", v)}>
-            {TRAFFIC_MODES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}
+            {trafficOptions}
           </ChoiceField>
           <SegmentField label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2" options={baseUnits} value={form.traffic_base === 1000 ? "1000" : "1024"} onPick={(v) => changeBase(Number(v))} />
           {fieldBody({ label: "每月重置", hint: "按商家时区，可精确到秒；改后本月重算", className: splitField },
@@ -290,7 +295,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           <Flow align="stretch">
             {unitKind !== "once" && <Input type="number" min="1" step="1" aria-label="周期长度" className="w-16 shrink-0" {...input("unitQty")} />}
             <Choice triggerClass="min-w-0 flex-1" value={unitKind} onValueChange={(v) => setField("unitKind", v)}>
-              <SelectItem value="months">月</SelectItem><SelectItem value="years">年</SelectItem><SelectItem value="once">一次性</SelectItem>
+              {expiryOptions}
             </Choice>
           </Flow>
         )}

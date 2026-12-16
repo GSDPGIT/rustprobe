@@ -1,11 +1,8 @@
-import { Flow, Columns, Stack } from "@/components/ui/layout"
-import { Badge, Button, Input, Switch } from "@/components/ui"
-import { useState } from "react"
-import { useCollection } from "@/lib/useCollection"
+import { savedNotice, type RowEditor, useCollection, useFormSave, usePendingAction, useRowEditor, useState, useTextField } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, Input, Stack, Switch } from "@/components/ui"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
 import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField, settingsPanel } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
-import { type RowEditor, useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
 interface PlatformSpec {
   label: string; badgeCls: string; targetLbl: string; targetPh: string; targetHint: string

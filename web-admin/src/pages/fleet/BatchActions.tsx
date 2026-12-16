@@ -1,13 +1,11 @@
-import { Flow, Columns, Stack } from "@/components/ui/layout"
-import { SelectItem } from "@/components/ui/ChoiceMenu"
-import { Badge, Button } from "@/components/ui"
-import { useState } from "react"
-import { useCollection } from "@/lib/useCollection"
+import { choices } from "@/components/ui/ChoiceMenu"
+import { useCollection, useFormSave, useSelection, useState, useTextField } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, Stack } from "@/components/ui"
 import { ChoiceField, LiteralField, Segments, editorDialog } from "@/components/FieldKit"
 import { batchNodes, fetchPingTasks, type BatchNodesRequest } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
-import { useSelection } from "@/lib/useAssignment"
-import { useFormSave, useTextField } from "@/lib/useDialogSave"
+
+const billingItems = choices(billingOptions.map(({ key, title }) => [key, title]))
 
 export type BatchForm = Pick<BatchNodesRequest, "ids"> & {
   onClose(): void
@@ -31,7 +29,7 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
   },
     <Columns>
         <ChoiceField label="计费周期" value={cycle} onValueChange={setCycle}>
-          {billingOptions.map(({ key, title }) => <SelectItem key={key} value={key}>{title}</SelectItem>)}
+          {billingItems}
         </ChoiceField>
         <LiteralField
           {...currency.input}

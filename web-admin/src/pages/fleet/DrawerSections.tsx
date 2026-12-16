@@ -1,5 +1,4 @@
-import { SettingsSection, FlexItem, Flow, Columns, Stack, flow, settingsSection } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
+import { Badge, Button, Columns, FlexItem, Flow, SettingsSection, Stack, flow, settingsSection } from "@/components/ui"
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/FieldKit"

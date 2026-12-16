@@ -1,7 +1,6 @@
-import { Flow, Stack, Tracks, stack } from "@/components/ui/layout"
+import { Button, Card, Flow, Skeleton, Stack, Tracks, panelCard, stack } from "@/components/ui"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
-import { Button, Card, Skeleton, panelCard } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowUp, Download, Network, Play, RefreshCw, X } from "lucide-react"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"

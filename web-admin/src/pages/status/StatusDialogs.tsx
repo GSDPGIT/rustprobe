@@ -1,14 +1,10 @@
-import { Flow, Columns, Stack, SettingsList, SettingsSection } from "@/components/ui/layout"
+import { type RowEditor, useCollection, useConfirmDelete, useDraft, useFormSave, useSelection, useState, useTextField } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, SettingsList, SettingsSection, Stack } from "@/components/ui"
 import { SelectItem } from "@/components/ui/ChoiceMenu"
-import { Badge, Button } from "@/components/ui"
-import { useState } from "react"
-import { useCollection } from "@/lib/useCollection"
 import { BellRing, Clock, Trash2 } from "lucide-react"
 import { ChoiceField, LiteralField, CatalogField, foldSection, ConfirmDialog, MultilineField, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { deleteStatusSubscriber, listStatusSubscribers, saveIncident, saveStatusPage, type IncidentItem, type IncidentSeverity, type IncidentStatus, type Node, type StatusPageItem, type StatusSubscriber } from "@/lib/controlClient"
-import { useSelection } from "@/lib/useAssignment"
-import { type RowEditor, useConfirmDelete, useDraft, useFormSave, useTextField } from "@/lib/useDialogSave"
 import { EmptyBox, formatTs, type StatusTone } from "@/pages/shared/PagePrimitives"
 
 const GLOBAL_KEY = "__all__", SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/, RESERVED = new Set(["api", "admin"])

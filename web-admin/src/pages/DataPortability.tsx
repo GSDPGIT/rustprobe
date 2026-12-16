@@ -1,9 +1,6 @@
-import { Flow, Columns, Tiles, stack } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
-import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { showFailure, toast, useDialogSave, usePendingAction, useRef, useState, useResource, useLoadFailure, savedNotice } from "@/lib/editor"
+import { Badge, Button, Columns, Flow, Tiles, stack } from "@/components/ui"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
-import { toast } from "sonner"
 import { useFileChoice, SegmentField, foldSection, ConfirmDialog, copy, MultilineField, Segments, TextField, SettingsPanel, PasswordField } from "@/components/FieldKit"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
@@ -185,33 +182,34 @@ function GitopsSection() {
   </>)
 }
 
+const readDbInfo = () => api<DbInfo>("/db")
+
 export default function Data() {
-  const [info, setInfo] = useState<DbInfo | null>(null)
-  const [op, setOp] = useState<"" | "vacuum" | "restore">("")
+  const { data: info, error, refresh } = useResource(readDbInfo)
+  useLoadFailure(error, false)
+  const [vacuuming, vacuum] = useDialogSave()
+  const [restoring, setRestoring] = useState(false)
+  const busy = vacuuming || restoring
   const [confirmVac, setConfirmVac] = useState(false)
   const [pendingDb, setPendingDb] = useState<File | null>(null)
   const [sentBytes, setSentBytes] = useState(0)
   const ctrlRef = useRef<AbortController | null>(null)
   const database = useFileChoice(".db,application/octet-stream")
 
-  const load = useCallback(() => { api<DbInfo>("/db").then(setInfo).catch(error => showFailure(error)) }, [])
-  useEffect(() => { load() }, [load])
-
-  const doVacuum = async () => {
-    setOp("vacuum")
-    try { const r = await api<{ pruned: number; freed: number }>("/db/vacuum", { method: "POST" }); toast.success(`已清理 ${r.pruned} 行，回收 ${bytes(r.freed)}`); load() }
-    catch (e) { showFailure(e) } finally { setOp(""); setConfirmVac(false) }
-  }
+  const doVacuum = () => vacuum(async () => {
+    const { pruned, freed } = await api<{ pruned: number; freed: number }>("/db/vacuum", { method: "POST" })
+    savedNotice(`已清理 ${pruned} 行，回收 ${bytes(freed)}`, refresh)
+  }, { onSettled: () => setConfirmVac(false) })
 
   const doRestore = async (f: File) => {
-    setOp("restore"); setSentBytes(0); ctrlRef.current = new AbortController()
+    setRestoring(true); setSentBytes(0); ctrlRef.current = new AbortController()
     try { await upload("/db/restore", f, setSentBytes, ctrlRef.current.signal); toast.success("已恢复，请使用备份中的账号重新登录"); setTimeout(() => location.reload(), 800) }
-    catch (e) { if ((e as Error).name === "AbortError") toast.info("已取消，数据库没有改动"); else showFailure(e); setOp("") }
+    catch (e) { if ((e as Error).name === "AbortError") toast.info("已取消，数据库没有改动"); else showFailure(e); setRestoring(false) }
     setPendingDb(null)
   }
 
   if (!info) return null
-  const committing = op === "restore" && Boolean(pendingDb) && sentBytes + CHUNK >= (pendingDb?.size ?? 0)
+  const committing = restoring && Boolean(pendingDb) && sentBytes + CHUNK >= (pendingDb?.size ?? 0)
   const chunks = (info.metric_chunks ?? info.rows?.metric_chunk ?? 0).toLocaleString()
   const metrics = [
     { label: "文件大小", val: bytes(info.size ?? 0) },
@@ -235,26 +233,26 @@ export default function Data() {
     <SettingsPanel title="回收空间" relaxed
       description="清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。"
     >
-      <div><Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => setConfirmVac(true)}>{op === "vacuum" ? "回收中…" : "立即回收"}</Button></div>
+      <div><Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirmVac(true)}>{vacuuming ? "回收中…" : "立即回收"}</Button></div>
     </SettingsPanel>,
     <SettingsPanel title="备份" relaxed
       description={<>导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</>}
     >
       <Flow wrap align="stretch">
         <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
-        <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={database.open}><Upload /> 导入备份</Button>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={database.open}><Upload /> 导入备份</Button>
         {database.input(setPendingDb, () => setPendingDb(null))}
       </Flow>
     </SettingsPanel>,
     <OffsiteBackupSection />,
     <GitopsSection />,
-    confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={op === "vacuum" ? "回收中…" : "开始回收"} busy={Boolean(op)} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />,
+    confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={vacuuming ? "回收中…" : "开始回收"} busy={busy} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />,
     pendingDb && (
       <ConfirmDialog
         title="用备份覆盖当前数据？"
         description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
-        confirmLabel={op !== "restore" ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
-        busy={Boolean(op)} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
+        confirmLabel={!restoring ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
+        busy={busy} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
       />
     ),
   )

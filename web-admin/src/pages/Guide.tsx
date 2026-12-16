@@ -1,8 +1,7 @@
 import { choiceButton } from "@/components/QuickControls"
 import { SearchBox } from "@/components/ScopePickers"
-import { FlexItem, Flow, Columns, Stack, stack, tracks } from "@/components/ui/layout"
-import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
-import { Badge, Button, Card } from "@/components/ui"
+import { Badge, Button, Card, Columns, FlexItem, Flow, Stack, flow, stack, tracks } from "@/components/ui"
+import { TableCell, TableHead, TableRow, DataGrid } from "@/components/ui/DataGrid"
 import { onWindow } from "../../../web-shared/viewport"
 import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
@@ -50,11 +49,12 @@ function CodeBlock({ title, lang, code, site }: { title?: string; lang?: string;
 
 function CalloutBlock({ tone, title, text }: { tone: "tip" | "warning" | "info"; title: string; text: string }) {
   const { box, ico, Icon } = CALLOUT_THEME[tone]
-  return (
-    <div className={`flex gap-3 rounded-lg border border-l-4 px-3.5 py-3 text-sm ${box}`}>
-      <Icon className={`mt-0.5 size-4 shrink-0 ${ico}`} />
-      <Stack space={1} className="min-w-0"><div className="font-medium leading-snug">{title}</div><p className="text-xs leading-relaxed opacity-90">{text}</p></Stack>
-    </div>
+  return flow({ align: "stretch", gap: 3, className: `rounded-lg border border-l-4 px-3.5 py-3 text-sm ${box}` },
+    <Icon className={`mt-0.5 size-4 shrink-0 ${ico}`} />,
+    <Stack space={1} className="min-w-0">
+      <div className="font-medium leading-snug">{title}</div>
+      <p className="text-xs leading-relaxed opacity-90">{text}</p>
+    </Stack>,
   )
 }
 

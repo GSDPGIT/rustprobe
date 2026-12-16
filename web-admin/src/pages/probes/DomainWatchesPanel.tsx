@@ -1,10 +1,12 @@
-import { SettingsList, Flow, Columns, Stack, flow } from "@/components/ui/layout"
-import { Badge, Button } from "@/components/ui"
-import { useCollection } from "@/lib/useCollection"
-import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
+import { RowActions } from "@/pages/shared/PagePrimitives"
+import {
+  savedNotice, type RowEditor, useCollection, useConfirmDelete, useFormSave,
+  useIntegerField, usePendingAction, useRowEditor, useTextField,
+} from "@/lib/editor"
+import { Badge, Button, Columns, Flow, SettingsList, Stack, flow } from "@/components/ui"
+import { GlobeLock, Play, Plus } from "lucide-react"
 import { LiteralField, foldSection, ConfirmDialog, editorDialog, TextField } from "@/components/FieldKit"
 import { checkDomainWatch, createDomainWatch, deleteDomainWatch, listDomainWatches, updateDomainWatch, type DomainWatch } from "@/lib/controlClient"
-import { type RowEditor, useRowEditor, savedNotice, useConfirmDelete, useTextField, useFormSave, useIntegerField, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 import { CertDaysBadge } from "./ProbeDialogs"
 
@@ -119,8 +121,7 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
             isAdmin && (
               <Flow fixed gap={1}>
                 <Button size="xs" variant="outline" disabled={probingId === item.id} onClick={() => probe(item)}><Play className="size-3" /> {probingId === item.id ? "检测中…" : "立即检测"}</Button>
-                <Button size="icon" variant="ghost" title="编辑" aria-label="编辑域名监控" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
-                <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+                <RowActions edit={["编辑", () => setDraft(item), "编辑域名监控"]} remove={["删除", () => setToDelete(item), "删除域名监控"]} />
               </Flow>
             ),
           )

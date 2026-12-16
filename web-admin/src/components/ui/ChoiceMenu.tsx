@@ -98,3 +98,8 @@ export const SelectItem = ({ className, children, ...rest }: ComponentProps<type
     <RadixSelect.ItemText>{children}</RadixSelect.ItemText>
   </RadixSelect.Item>
 )
+
+// Build immutable options once for fixed menus. Custom swatches and node
+// labels continue to use SelectItem directly.
+export const choices = (options: readonly (readonly [string, string])[]) =>
+  options.map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)

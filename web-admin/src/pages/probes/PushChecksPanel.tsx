@@ -1,16 +1,21 @@
+import { RowActions } from "@/pages/shared/PagePrimitives"
+import { useCollection, useConfirmDelete, useDraft, useFormSave, useIntegerField, useMemo, useState, useTextField } from "@/lib/editor"
 import { pushCheckCurl, pushCheckE2EScript } from "@/lib/examples"
-import { Flow, Stack, Tiles, SettingsList, Tracks, stack } from "@/components/ui/layout"
-import { SelectItem } from "@/components/ui/ChoiceMenu"
-import { Badge, Button, Input } from "@/components/ui"
-import { useMemo, useState } from "react"
-import { useCollection } from "@/lib/useCollection"
-import { Copy, HeartPulse, Pencil, Plus, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react"
+import { Badge, Button, Flow, Input, SettingsList, Stack, Tiles, Tracks, stack } from "@/components/ui"
+import { SelectItem, choices } from "@/components/ui/ChoiceMenu"
+import { Copy, HeartPulse, Plus, RefreshCw, Sparkles, Terminal } from "lucide-react"
 import { ChoiceField, foldSection, Command, ConfirmDialog, copy, OptionRow, Segments, editorDialog, TextField } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { createPushCheck, deletePushCheck, listPushChecks, updatePushCheck, type Node, type PushCheck } from "@/lib/controlClient"
-import { useConfirmDelete, useDraft, useTextField, useFormSave, useIntegerField } from "@/lib/useDialogSave"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 import { HTTP_PROBE_PRESETS } from "./ProbeDialogs"
+
+const placementOptions = choices([
+  ["standard", "常驻顶部关键链路栏（若绑定节点则卡片同步显示）"],
+  ["card", "仅显示在关联节点卡片（不占顶部栏位置 · 推荐）"],
+  ["active", "顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）"],
+  ["exit", "顶部备用出口（主出口切到同标签时自动隐身）"],
+])
 
 type PlaceKind = "standard" | "card" | "active" | "exit"
 
@@ -123,10 +128,7 @@ function PushCheckFormDialog({ initial, nodes, onClose, onSaved }: { initial: Pa
       />
       <OptionRow title="公开展示到首页" hint="开启后按下方「展示位置」呈现在首页顶部「关键链路监控」栏或对应节点卡片" checked={draft.visible} onChange={value => set("visible", value)} />
       <ChoiceField label="首页展示位置与模式" hint="自由控制显示在顶部关键链路栏、仅显示在某张节点卡片，或开启顶栏活跃出口自动去重" triggerLabel="展示位置与模式" value={placement} onValueChange={(v) => set("mode", v as PlaceKind)}>
-        <SelectItem value="standard">常驻顶部关键链路栏（若绑定节点则卡片同步显示）</SelectItem>
-        <SelectItem value="card">仅显示在关联节点卡片（不占顶部栏位置 · 推荐）</SelectItem>
-        <SelectItem value="active">顶部动态主出口（配合 ?title= 括号内标签自动去重备用出口）</SelectItem>
-        <SelectItem value="exit">顶部备用出口（主出口切到同标签时自动隐身）</SelectItem>
+        {placementOptions}
       </ChoiceField>
       {placement === "exit" && <TextField
         label="备用出口匹配标签"
@@ -236,8 +238,7 @@ export function PushChecksFold({ site, nodes, isAdmin }: { site: string; nodes: 
                 <Flow fixed gap={1}>
                   {Boolean(item.token || item.push_url || item.url) && <Button size="xs" variant="outline" onClick={() => copy(pushCheckCurl(origin, item), "已复制打卡 curl 命令")}><Copy className="size-3" /> 复制 curl</Button>}
                   <Button size="xs" variant={open ? "secondary" : "outline"} onClick={() => setOpenSnippetId(open ? null : item.id)}><Terminal className="size-3" /> {open ? "收起脚本" : "E2E 脚本"}</Button>
-                  <Button size="icon" variant="ghost" title="编辑看门狗" aria-label="编辑看门狗" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
-                  <Button size="icon" variant="ghost" title="删除看门狗" aria-label="删除看门狗" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+                  <RowActions edit={["编辑看门狗", () => setDraft(item), "编辑看门狗"]} remove={["删除看门狗", () => setToDelete(item), "删除看门狗"]} />
                 </Flow>
               )}
             </Flow>,

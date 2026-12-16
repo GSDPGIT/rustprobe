@@ -1,6 +1,5 @@
-import { Copy } from "lucide-react"
-import { FlexItem, Flow, Stack } from "@/components/ui/layout"
-import { Button, Badge } from "@/components/ui"
+import { Copy, Pencil, Trash2 } from "lucide-react"
+import { Badge, Button, FlexItem, Flow, Stack } from "@/components/ui"
 import type { ReactNode } from "react"
 import { copy, Command, Segments } from "@/components/FieldKit"
 import type { CommandPlatform } from "@/lib/agentCommands"
@@ -63,3 +62,14 @@ export function downloadBlobFile(filename: string, content: string, mime: string
 }
 
 export const formatTs = (unixSec: number): string => new Date(unixSec * 1000).toLocaleString("zh-CN")
+
+type Action = [title: string, click: () => void, label?: string]
+
+export const RowActions = ({ edit, remove }: { edit: Action; remove: Action }) => <>
+  <Button size="icon" variant="ghost" title={edit[0]} aria-label={edit[2]} onClick={edit[1]}>
+    <Pencil className="size-3.5" />
+  </Button>
+  <Button size="icon" variant="ghost" title={remove[0]} aria-label={remove[2]} onClick={remove[1]}>
+    <Trash2 className="size-3.5 text-destructive" />
+  </Button>
+</>

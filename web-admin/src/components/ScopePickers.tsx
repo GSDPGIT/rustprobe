@@ -1,5 +1,5 @@
 import { Flow, stack } from "@/components/ui/layout"
-import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
+import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
 import { Badge, Button, Input } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
@@ -42,15 +42,15 @@ export function ScopeFields({ scope, className, beforeChange }: {
     beforeChange?.()
     change(value)
   }
-  const options = groups.length
-    ? [["all", "全部分组"], ...groups.map(g => [`=${g}`, g]), ["none", "未分组"]]
+  const options: [string, string][] = groups.length
+    ? [["all", "全部分组"], ...groups.map((g): [string, string] => [`=${g}`, g]), ["none", "未分组"]]
     : []
   return (
     <>
       <SearchBox className={className} value={query} onChange={apply(setQuery)} label="搜索节点" placeholder="名称/地址/地区/分组" />
       {options.length > 0 && (
         <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>
-          {options.map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
+          {choices(options)}
         </Choice>
       )}
     </>

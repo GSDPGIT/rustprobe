@@ -1,12 +1,9 @@
-import { Flow, Columns, Stack, stack } from "@/components/ui/layout"
-import { Badge, Button, Card, panelCard } from "@/components/ui"
-import { useState } from "react"
-import { useCollection } from "@/lib/useCollection"
-import { CheckCircle2, ExternalLink, Globe, Megaphone, Pencil, Plus, Rss, Trash2 } from "lucide-react"
+import { savedNotice, useCollection, useDialogSave, useRowEditor, useState } from "@/lib/editor"
+import { Badge, Button, Card, Columns, Flow, Stack, panelCard, stack } from "@/components/ui"
+import { CheckCircle2, ExternalLink, Globe, Megaphone, Plus, Rss } from "lucide-react"
 import { ConfirmDialog, copy, Segments } from "@/components/FieldKit"
 import { incidents as incidentApi, saveIncident, statusPages, type IncidentItem, type StatusPageItem, useStaticNodes } from "@/lib/controlClient"
-import { useRowEditor, savedNotice, useDialogSave } from "@/lib/useDialogSave"
-import { formatTs, StatusTag } from "@/pages/shared/PagePrimitives"
+import { formatTs, StatusTag, RowActions } from "@/pages/shared/PagePrimitives"
 import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPageModal, StatusSubscribersFold } from "@/pages/status/StatusDialogs"
 
 export default function StatusPages({ site }: { site: string }) {
@@ -61,8 +58,7 @@ export default function StatusPages({ site }: { site: string }) {
                 <Button size="xs" variant="ghost" title={feedUrl} onClick={() => copy(feedUrl, `已复制 /s/${item.slug} 的 RSS 订阅链接`)}><Rss className="size-3" /> 复制 RSS</Button>
               </Flow>
               <Flow gap={1}>
-                <Button size="icon" variant="ghost" title="编辑状态页" onClick={() => setPageDraft(item)}><Pencil className="size-3.5" /></Button>
-                <Button size="icon" variant="ghost" title="删除状态页" onClick={() => setPageToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+                <RowActions edit={["编辑状态页", () => setPageDraft(item)]} remove={["删除状态页", () => setPageToDelete(item)]} />
               </Flow>
             </Flow>,
           )
@@ -91,8 +87,7 @@ export default function StatusPages({ site }: { site: string }) {
                     <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" /> 标记已恢复
                   </Button>
                 )}
-                <Button size="icon" variant="ghost" title="编辑时间轴" onClick={() => setIncidentDraft(item)}><Pencil className="size-3.5" /></Button>
-                <Button size="icon" variant="ghost" title="删除公告" onClick={() => setIncidentToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+                <RowActions edit={["编辑时间轴", () => setIncidentDraft(item)]} remove={["删除公告", () => setIncidentToDelete(item)]} />
               </Flow>
             </Flow>,
             item.body && <pre className="rounded-lg border bg-muted/25 px-3.5 py-2.5 font-sans text-xs leading-relaxed whitespace-pre-wrap text-foreground/90">{item.body}</pre>,
