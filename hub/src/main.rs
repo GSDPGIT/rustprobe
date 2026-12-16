@@ -53,11 +53,12 @@ macro_rules! input_models {
         }
     };
     // Extractor types can be public without exporting every field.
-    (@local $($vis:vis $name:ident $(+ $extra:ident)* $(=> ($($policy:tt)*))? {
+    (@local $($(#[$meta:meta])* $vis:vis $name:ident $(+ $extra:ident)* $(=> ($($policy:tt)*))? {
         $($members:tt)*
     })+) => {
         $(
             #[derive(serde::Deserialize $(, $extra)*)]
+            $(#[$meta])*
             $(#[serde($($policy)*)])?
             $vis struct $name { $($members)* }
         )+

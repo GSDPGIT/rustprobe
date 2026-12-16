@@ -145,8 +145,8 @@ macro_rules! node_projection {
     ($cells:ident, $keys:ident; $id:ident: $pk:ty; $(
         $(#[$attr:meta])* $name:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,
     )+) => {
-        /// Stored configuration, billing metadata and last reported host facts.
         input_models! { @local
+            /// Stored configuration, billing metadata and last reported host facts.
             pub Node + Serialize + Debug + Clone + Default {
                 #[serde(default)] pub $id: $pk,
                 $($(#[$attr])* pub $name: $ty,)+
