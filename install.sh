@@ -204,7 +204,22 @@ release_lock() {
 	[ -z "$USED_MKDIR_LOCK" ] || rmdir "$LOCK_DIR"
 }
 
-trap '[ -z "$NEW_SVC_FILE" ] || rm -f "$NEW_SVC_FILE"; [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"; release_lock' EXIT
+on_install_exit() {
+	exit_rc=$?
+	trap - EXIT HUP INT TERM
+	if [ -n "$TX_SWAPPED" ] && ! rollback_agent; then
+		echo "automatic rollback failed; backup kept in $STAGE_DIR/prev" >&2
+		release_lock
+		exit 1
+	fi
+	[ -z "$NEW_SVC_FILE" ] || rm -f "$NEW_SVC_FILE"
+	[ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
+	release_lock
+	exit "$exit_rc"
+}
+
+PREV_RUNNING="" TX_SWAPPED=""
+trap 'on_install_exit' EXIT
 trap 'exit 1' HUP INT TERM
 
 for existing in "$AGENT_BIN" "$ENV_PATH" "$VER_FILE"; do
@@ -336,8 +351,9 @@ localhost | ::1) IS_LOOPBACK=1 ;;
 127.[0-9]*.[0-9]*.[0-9]*) IS_LOOPBACK=1 ;;
 esac
 case "$OPT_SERVER" in
-https://*) ;;
+https://*) PROTO_SPEC='=https' ;;
 http://*)
+	PROTO_SPEC='=http,https'
 	if [ -z "$IS_LOOPBACK" ]; then
 		[ -n "$OPT_INSECURE" ] || fail "refusing plain http:// to a remote hub; pass --insecure or use https://" 2
 		echo "warning: --insecure over plaintext HTTP to $OPT_SERVER" >&2
@@ -425,6 +441,17 @@ decode_sig_header() {
 	printf '%s' "$raw_val" | "$BIN_OPENSSL" base64 -d -A >"$2"
 }
 
+# The same three proofs accompany the binary on every signed channel.
+stage_proof() {
+	case "$proof_source" in
+	bundle) cp "$OPT_BUNDLE/$ASSET_NAME.$1" "$STAGE_DIR/$2" || fail "missing bundle asset: $ASSET_NAME.$1" ;;
+	relay) decode_sig_header "$3" "$STAGE_DIR/$2" ;;
+	github)
+		"$BIN_CURL" -fsSL --proto '=https' --proto-redir '=https' --max-time 30 \
+			"$RELEASE_FALLBACK.$1" -o "$STAGE_DIR/$2" || exit 1 ;;
+	esac
+}
+
 verify_signed_agent() {
 	for pair in "rustprobe-agent binary.sig" "agent.release agent.release.sig"; do
 		"$BIN_OPENSSL" pkeyutl -verify -rawin -pubin -inkey "$STAGE_DIR/release.pem" \
@@ -456,17 +483,14 @@ else
 	"OpenSSL "[3-9].* | "OpenSSL "[1-9][0-9].*) ;;
 	*) fail "OpenSSL 3+ is required; pass --openssl /path/to/openssl" ;;
 	esac
-	PROTO_SPEC='=https'
-	case "$OPT_SERVER" in http://*) PROTO_SPEC='=http,https' ;; esac
 	printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$PINNED_PUBKEY" '-----END PUBLIC KEY-----' >"$STAGE_DIR/release.pem"
 
 	if [ -n "$OPT_BUNDLE" ]; then
-		for pair in "$ASSET_NAME rustprobe-agent" "$ASSET_NAME.sig binary.sig" \
-			"$ASSET_NAME.release agent.release" "$ASSET_NAME.release.sig agent.release.sig"; do
-			cp "$OPT_BUNDLE/${pair% *}" "$STAGE_DIR/${pair#* }" || fail "missing bundle asset: ${pair% *}"
-		done
+		proof_source=bundle
+		cp "$OPT_BUNDLE/$ASSET_NAME" "$STAGED_BIN" || fail "missing bundle asset: $ASSET_NAME"
 	else
 		echo "downloading rustprobe-agent ($KERNEL_OS/$CPU_ARCH)"
+		proof_source=relay
 		for attempt in 1 2 3 4 5 6; do
 			fetch_agent "$PROTO_SPEC" "$RELAY_URL" -D "$STAGE_DIR/download.headers"
 			[ "$attempt" -lt 6 ] || break
@@ -480,21 +504,15 @@ else
 		done
 		if [ "$dl_code" = "404" ]; then
 			echo "hub lacks $KERNEL_OS binary; fetching $ASSET_NAME from GitHub releases"
+			proof_source=github
 			fetch_agent '=https' "$RELEASE_FALLBACK"
-			if [ "$dl_rc" = 0 ] && [ "$dl_code" = 200 ]; then
-				for pair in "sig binary.sig" "release agent.release" "release.sig agent.release.sig"; do
-					"$BIN_CURL" -fsSL --proto '=https' --proto-redir '=https' --max-time 30 \
-						"$RELEASE_FALLBACK.${pair% *}" -o "$STAGE_DIR/${pair#* }" || exit 1
-				done
-			fi
-		elif [ "$dl_rc" = 0 ] && [ "$dl_code" = 200 ]; then
-			decode_sig_header x-rustprobe-signature "$STAGE_DIR/binary.sig"
-			decode_sig_header x-rustprobe-release "$STAGE_DIR/agent.release"
-			decode_sig_header x-rustprobe-release-signature "$STAGE_DIR/agent.release.sig"
 		fi
 		[ "$dl_rc" = 0 ] || fail "download failed (curl exit $dl_rc); try uploading $ASSET_NAME and passing --binary"
 		[ "$dl_code" = 200 ] || fail "download failed (HTTP $dl_code): $(head -n 1 "$STAGED_BIN" | cut -c1-200)"
 	fi
+	stage_proof sig binary.sig x-rustprobe-signature
+	stage_proof release agent.release x-rustprobe-release
+	stage_proof release.sig agent.release.sig x-rustprobe-release-signature
 	verify_signed_agent
 fi
 
@@ -579,11 +597,15 @@ emit_env_loader_snippet() {
 SNIPPET
 }
 
+stage_service() {
+	SVC_TARGET=$1
+	NEW_SVC_FILE=$(mktemp "$SVC_TARGET.install-XXXXXX")
+}
+
 case "$INIT_SYS" in
 launchd)
 	mkdir -p /Library/LaunchDaemons
-	SVC_TARGET="$MAC_PLIST"
-	NEW_SVC_FILE=$(mktemp "$MAC_PLIST.install-XXXXXX")
+	stage_service "$MAC_PLIST"
 	cat >"$NEW_SVC_FILE" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -604,8 +626,7 @@ PLIST
 	chmod 0600 "$NEW_SVC_FILE" ;;
 freebsd_rc)
 	mkdir -p /usr/local/etc/rc.d
-	SVC_TARGET="$BSD_SCRIPT"
-	NEW_SVC_FILE=$(mktemp "$BSD_SCRIPT.install-XXXXXX")
+	stage_service "$BSD_SCRIPT"
 	{
 		cat <<BSDRC
 #!/bin/sh
@@ -634,8 +655,7 @@ run_rc_command "$1"
 BSDRC_END
 	} >"$NEW_SVC_FILE" ;;
 openrc)
-	SVC_TARGET="$INITD_SCRIPT"
-	NEW_SVC_FILE=$(mktemp "$INITD_SCRIPT.install-XXXXXX")
+	stage_service "$INITD_SCRIPT"
 	{
 		cat <<RC_HEAD
 #!/sbin/openrc-run
@@ -661,8 +681,7 @@ RC_HEAD
 		printf '}\n'
 	} >"$NEW_SVC_FILE" ;;
 procd)
-	SVC_TARGET="$INITD_SCRIPT"
-	NEW_SVC_FILE=$(mktemp "$INITD_SCRIPT.install-XXXXXX")
+	stage_service "$INITD_SCRIPT"
 	{
 		cat <<PROCD_HEAD
 #!/bin/sh /etc/rc.common
@@ -685,8 +704,7 @@ PROCD_HEAD
 PROCD_TAIL
 	} >"$NEW_SVC_FILE" ;;
 *)
-	SVC_TARGET="$SYSTEMD_UNIT"
-	NEW_SVC_FILE=$(mktemp "$SYSTEMD_UNIT.install-XXXXXX")
+	stage_service "$SYSTEMD_UNIT"
 	emit_unit Agent \
 		"EnvironmentFile=$ENV_PATH" \
 		"ExecStart=$AGENT_BIN $AGENT_FLAGS" \
@@ -743,9 +761,7 @@ restore_if_present() {
 }
 
 rollback_agent() {
-	if [ "$INIT_SYS" = systemd ] && [ -f "$SVC_TARGET" ]; then
-		svc_transition stop || return 1
-	elif svc_running; then
+	if { [ "$INIT_SYS" = systemd ] && [ -f "$SVC_TARGET" ]; } || svc_running; then
 		svc_transition stop || return 1
 	fi
 	restore_if_present "$STAGE_DIR/prev/binary" "$AGENT_BIN" &&
@@ -760,22 +776,6 @@ rollback_agent() {
 	echo "restored previous agent binary, env, and service file" >&2
 }
 
-on_install_exit() {
-	exit_rc=$?
-	trap - EXIT HUP INT TERM
-	if [ -n "$TX_SWAPPED" ] && ! rollback_agent; then
-		echo "automatic rollback failed; backup kept in $STAGE_DIR/prev" >&2
-		release_lock
-		exit 1
-	fi
-	[ -z "$NEW_SVC_FILE" ] || rm -f "$NEW_SVC_FILE"
-	rm -rf "$STAGE_DIR"
-	release_lock
-	exit "$exit_rc"
-}
-
-PREV_RUNNING="" TX_SWAPPED=""
-trap 'on_install_exit' EXIT
 mkdir "$STAGE_DIR/prev"
 [ ! -f "$AGENT_BIN" ] || cp -p "$AGENT_BIN" "$STAGE_DIR/prev/binary"
 [ ! -f "$ENV_PATH" ] || cp -p "$ENV_PATH" "$STAGE_DIR/prev/env"

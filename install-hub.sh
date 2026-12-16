@@ -482,23 +482,7 @@ do_reset_pw() {
 	log_kv "密码" "$pw"
 }
 
-do_uninstall() {
-	if [ ! -f "$HUB_BIN" ] && [ ! -f "$UNIT_PATH" ]; then
-		if [ -n "$OPT_PURGE" ] && [ -e "$DATA_DIR" ]; then
-			ask_yes "服务已卸载，确认永久删除 $DATA_DIR 数据？" || return 0
-			rm -rf "$DATA_DIR" "$ROLLBACK_DIR"
-			rmdir "$HUB_ROOT" 2>/dev/null || true
-			log_ok "数据" "已清理"
-			return 0
-		fi
-		[ ! -e "$DATA_DIR" ] || abort "服务已卸载，数据保留在 $DATA_DIR（追加 --purge 可一并删除）"
-		abort "本机未安装 RustProbe Hub"
-	fi
-	if [ -n "$OPT_PURGE" ]; then
-		ask_yes "卸载 RustProbe Hub 并永久删除 $DATA_DIR 数据？" || return 0
-	else
-		ask_yes "卸载 RustProbe Hub？（保留 $DATA_DIR 数据）" || return 0
-	fi
+remove_service() {
 	if [ -f "$UNIT_PATH" ]; then
 		systemctl stop "$SVC_NAME"
 		! systemctl is-enabled --quiet "$SVC_NAME" || systemctl disable "$SVC_NAME"
@@ -506,10 +490,25 @@ do_uninstall() {
 	rm -f "$UNIT_PATH" "$HUB_BIN" "$HUB_BIN.old" "$VER_RECORD" "$UNIT_PATH".install-*
 	reload_units
 	log_ok "服务" "已移除"
+}
+
+do_uninstall() {
+	if [ -f "$HUB_BIN" ] || [ -f "$UNIT_PATH" ]; then
+		question="卸载 RustProbe Hub？（保留 $DATA_DIR 数据）"
+		[ -z "$OPT_PURGE" ] || question="卸载 RustProbe Hub 并永久删除 $DATA_DIR 数据？"
+		ask_yes "$question" || return 0
+		remove_service
+		purge_label="已删除"
+	else
+		[ -e "$DATA_DIR" ] || abort "本机未安装 RustProbe Hub"
+		[ -n "$OPT_PURGE" ] || abort "服务已卸载，数据保留在 $DATA_DIR（追加 --purge 可一并删除）"
+		ask_yes "服务已卸载，确认永久删除 $DATA_DIR 数据？" || return 0
+		purge_label="已清理"
+	fi
 	if [ -n "$OPT_PURGE" ]; then
 		rm -rf "$DATA_DIR" "$ROLLBACK_DIR"
 		rmdir "$HUB_ROOT" 2>/dev/null || true
-		log_ok "数据" "已删除"
+		log_ok "数据" "$purge_label"
 	else
 		log_kv "数据" "保留在 $DATA_DIR"
 	fi
@@ -583,18 +582,16 @@ for tool in curl sha256sum flock; do
 	available "$tool" || abort "缺少必要工具：$tool"
 done
 
-require_systemd() {
-	[ ! -d /run/systemd/system ] || return 0
+if [ "$OPT_ACTION" != reset ] && [ ! -d /run/systemd/system ]; then
 	! available systemctl || log_warn "systemd 已安装但未运行"
 	abort "此安装器仅支持运行中的 systemd 环境"
-}
+fi
 
 case "$OPT_ACTION" in
-uninstall) require_systemd; show_banner; (acquire_hub_lock; do_uninstall) ;;
+uninstall) show_banner; (acquire_hub_lock; do_uninstall) ;;
 reset) show_banner; (acquire_hub_lock; do_reset_pw) ;;
-rollback) require_systemd; show_banner; do_rollback ;;
+rollback) show_banner; do_rollback ;;
 *)
-	require_systemd
 	available openssl || abort "需要 OpenSSL 3+ 以验证发行签名"
 	if [ -t 0 ] && [ -z "$OPT_YES$OPT_VERSION$OPT_BUNDLE" ]; then
 		interactive_menu

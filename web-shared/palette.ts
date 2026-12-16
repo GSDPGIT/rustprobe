@@ -59,18 +59,19 @@ export function palette(admin: boolean) {
   const tokens = Object.entries(admin ? consoleColors : dashboard)
   const variables = (mode: 0 | 1) =>
     tokens.filter(([, pair]) => pair[mode] !== null).map(([key, pair]) => `--${key}: ${pair[mode]};`).join("\n")
-  const light = variables(0)
-  const dark = "color-scheme: dark;\n" + variables(1)
   const aliases = tokens.filter(([key]) => key !== "focus-blue" && key !== "switch-off")
     .map(([key]) => `--color-${key}: var(--${key});`).join("\n")
+  const light = variables(0)
+  const colors = `
+    .dark { color-scheme: dark; ${variables(1)} }
+    @theme inline { ${aliases} }
+  `
   return {
     name: "rustprobe-palette",
     enforce: "pre" as const,
     transform(css: string, id: string) {
       if (!id.split("?", 1)[0].endsWith(admin ? "/src/console.css" : "/src/dashboard.css")) return
-      return css.replace("@rustprobe light;", light)
-        .replace("@rustprobe dark;", dark)
-        .replace("@rustprobe aliases;", aliases)
+      return css.replace("@rustprobe light;", light).replace("@rustprobe theme;", colors)
     },
   }
 }

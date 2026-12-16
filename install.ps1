@@ -187,6 +187,11 @@ function Get-LegacyAgentTask {
     Get-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" -ErrorAction SilentlyContinue
 }
 
+function Suspend-LegacyAgentTask([bool]$Enabled, [bool]$Running) {
+    if ($Enabled) { Disable-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" | Out-Null }
+    if ($Running) { Stop-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" }
+}
+
 function Wait-AgentServiceState([string]$State) {
     $limit = [DateTime]::UtcNow.AddSeconds(30)
     do {
@@ -372,19 +377,18 @@ function Save-AgentRelease([string]$StageExe, [string]$Arch) {
     } catch {
         Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
     }
-    if ($download) {
-        foreach ($proof in $proofs) {
-            $header, $proofPath = $proof[0], $proof[2]
-            $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
-            if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
-            [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
-        }
-    } else {
+    if (-not $download) {
         Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300 | Out-Null
-        foreach ($proof in $proofs) {
-            $suffix, $proofPath = $proof[1], $proof[2]
+    }
+    foreach ($proof in $proofs) {
+        $header, $suffix, $proofPath = $proof
+        if (-not $download) {
             Invoke-WebRequest -Uri "$GhDownloadUrl$suffix" -OutFile $proofPath -UseBasicParsing -TimeoutSec 30 | Out-Null
+            continue
         }
+        $encoded = [string]($download.Headers[$header] | Select-Object -First 1)
+        if (-not $encoded) { throw "hub omitted $header; upgrade the hub first" }
+        [IO.File]::WriteAllBytes($proofPath, [Convert]::FromBase64String($encoded))
     }
     foreach ($proof in @(@($StageExe, $SigFile), @($ManifestFile, $ManifestSig))) {
         if ((Get-Item -LiteralPath $proof[1]).Length -ne 64) { throw "invalid Ed25519 release signature length" }
@@ -442,8 +446,7 @@ try {
         }
         $legacy = Get-LegacyAgentTask
         if ($legacy) {
-            if ($legacy.Settings.Enabled) { Disable-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" | Out-Null }
-            if ($legacy.State -eq "Running") { Stop-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" }
+            Suspend-LegacyAgentTask $legacy.Settings.Enabled ($legacy.State -eq "Running")
             Unregister-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" -Confirm:$false
         }
         Get-Process -Name "rustprobe-agent" -ErrorAction SilentlyContinue |
@@ -628,8 +631,7 @@ try {
 
     Save-AgentTransaction $snapshot $Stage
     try {
-        if ($snapshot.LegacyEnabled) { Disable-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" | Out-Null }
-        if ($snapshot.LegacyRunning) { Stop-ScheduledTask -TaskName $LegacyTaskName -TaskPath "\" }
+        Suspend-LegacyAgentTask $snapshot.LegacyEnabled $snapshot.LegacyRunning
         Stop-AgentService
         Start-AgentReplacement
         Set-AgentFile $StageExe $BinPath

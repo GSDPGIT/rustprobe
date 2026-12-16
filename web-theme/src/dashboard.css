@@ -1,7 +1,5 @@
 @import "tailwindcss" source("./");
 @source "../index.html";
-@source "../../web-shared";
-@source not "../../web-shared/palette.ts";
 
 @import "../../web-shared/foundation.css";
 
@@ -14,13 +12,10 @@
   --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-.dark {
-  @rustprobe dark;
-}
+@rustprobe theme;
 
 @theme inline {
   --font-sans: "SF Pro Display", "SF Pro Text", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
-  @rustprobe aliases;
 }
 
 @layer base {
