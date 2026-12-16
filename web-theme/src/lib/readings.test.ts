@@ -304,13 +304,9 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     // Verify slow arrays & SLA fields are 100% preserved!
     expect(merged1.sla_30d).toBe(99.98)
     expect(merged1.uptime_bars).toHaveLength(30)
-    expect(merged1.metrics?.disks).toEqual(n1.metrics?.disks)
-    expect(merged1.metrics?.containers).toEqual(n1.metrics?.containers)
-    expect(merged1.metrics?.gpus).toEqual(n1.metrics?.gpus)
-    expect(merged1.metrics?.smart).toEqual(n1.metrics?.smart)
-    expect(merged1.metrics?.routes).toEqual(n1.metrics?.routes)
-    expect(merged1.metrics?.unlocks).toEqual(n1.metrics?.unlocks)
-    expect(merged1.metrics?.services).toEqual(n1.metrics?.services)
+    for (const field of ["disks", "containers", "gpus", "smart", "routes", "unlocks", "services"] as const) {
+      expect(merged1.metrics?.[field], field).toEqual(n1.metrics?.[field])
+    }
     expect(merged1.metrics?.load).toEqual([0.42, 0.38, 0.31])
     expect(afterFast.incidents).toBeUndefined()
 
@@ -406,15 +402,14 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
   })
 
   it("validates wallpaper_url strictly and clamps blur / card_opacity", () => {
-    expect(isValidWallpaperUrl("")).toBe(false)
-    expect(isValidWallpaperUrl("https://")).toBe(false)
-    expect(isValidWallpaperUrl("https://a.com/a b.png")).toBe(false)
-    expect(isValidWallpaperUrl("http://insecure.example/bg.jpg")).toBe(false)
-    expect(isValidWallpaperUrl("//protocol-relative.example/bg.jpg")).toBe(false)
-    expect(isValidWallpaperUrl('https://cdn.example/a.jpg")')).toBe(false)
-    expect(isValidWallpaperUrl("https://images.example.com/rustprobe.webp")).toBe(true)
-    expect(isValidWallpaperUrl("/img.png")).toBe(true)
-    expect(isValidWallpaperUrl("/wallpapers/rustprobe.jpg")).toBe(true)
+    const invalid = [
+      "", "https://", "https://a.com/a b.png", "http://insecure.example/bg.jpg",
+      "//protocol-relative.example/bg.jpg", 'https://cdn.example/a.jpg")',
+    ]
+    for (const value of invalid) expect(isValidWallpaperUrl(value), value).toBe(false)
+    for (const value of ["https://images.example.com/rustprobe.webp", "/img.png", "/wallpapers/rustprobe.jpg"]) {
+      expect(isValidWallpaperUrl(value), value).toBe(true)
+    }
 
     const wpCfg = normalizeConfig({
       wallpaper_url: " https://images.example.com/bg.webp ",
@@ -975,18 +970,12 @@ describe("hover intent popover layout & directional bridge", () => {
 
 describe("OpenAI latency & 30d SLA gradient telemetry bars", () => {
   it("scales latency bar height and gradient tier across 50ms / 200ms / 320ms / 500ms", () => {
-    const low = normalizeLatencySamples([{ ms: 55, ok: true }], 1)[0]
-    const mid = normalizeLatencySamples([{ ms: 200, ok: true }], 1)[0]
-    const high = normalizeLatencySamples([{ ms: 340, ok: true }], 1)[0]
-    const severe = normalizeLatencySamples([{ ms: 500, ok: true }], 1)[0]
-    expect(low.pct).toBeLessThan(mid.pct)
-    expect(mid.pct).toBeLessThan(high.pct)
-    expect(high.pct).toBeLessThan(severe.pct)
-
-    const cLow = latencyGradientFor(55, true, "2,132,199", "16,185,129")
-    const cMid = latencyGradientFor(200, true, "2,132,199", "16,185,129")
-    const cHigh = latencyGradientFor(340, true, "2,132,199", "16,185,129")
-    const cSevere = latencyGradientFor(500, true, "2,132,199", "16,185,129")
+    const samples = [55, 200, 340, 500]
+    const heights = samples.map(ms => normalizeLatencySamples([{ ms, ok: true }], 1)[0].pct)
+    for (let i = 1; i < heights.length; i++) {
+      expect(heights[i - 1], `latency at ${samples[i]}ms`).toBeLessThan(heights[i])
+    }
+    const [cLow, cMid, cHigh, cSevere] = samples.map(ms => latencyGradientFor(ms, true, "2,132,199", "16,185,129"))
     expect(cLow.topRgb).not.toBe(cMid.topRgb)
     expect(cMid.topRgb).toBe("2,132,199")
     expect(cHigh.topRgb).toBe("245,158,11")

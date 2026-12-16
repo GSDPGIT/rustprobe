@@ -267,7 +267,7 @@ scenarios! {
 
             let full = serde_json::to_value(&sample).unwrap();
             for key in ["boot_id", "iface", "mem_total", "swap_total", "disk_total", "smart"] {
-                let mut one = StickyEncoder::from_keys(vec![key.into(), key.into()]);
+                let mut one = StickyEncoder::from_keys(&[key, key]);
                 let first = decode(one.encode_report(&sample, &mut buf, true).unwrap());
                 assert_eq!(first, full, "first report for {key}");
                 let mut expected = full.clone();
@@ -279,7 +279,7 @@ scenarios! {
                 }
             }
 
-            let mut enc = StickyEncoder::from_keys(vec!["boot_id".into(), "disk_total".into(), "smart".into()]);
+            let mut enc = StickyEncoder::from_keys(&["boot_id", "disk_total", "smart"]);
             let f1 = decode(enc.encode_report(&sample, &mut buf, true).unwrap());
             assert_eq!(f1["boot_id"], "b");
             assert!(f1.get("smart").is_some());

@@ -1,9 +1,9 @@
 import { cn, focusOutline } from "@/lib/mergeClasses"
-import { FlexItem, Flow, Stack, flow } from "@/components/ui/layout"
+import { FlexItem, Flow, Stack, flow, stack } from "@/components/ui/layout"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Button, Card, Input, Label, Switch, panelCard } from "@/components/ui"
 import { HintBubble } from "@/components/ui/HintBubble"
-import { DialogFooter, Modal, type Dismiss } from "@/components/ui/ModalFrame"
+import { CloseFooter, Modal, type Dismiss } from "@/components/ui/ModalFrame"
 import { useRef, useId, useState, type ComponentProps, type ReactNode } from "react"
 import { ChevronRight, CircleQuestionMark } from "lucide-react"
 import { Segments, type SegmentProps, type SinglePick } from "./QuickControls"
@@ -160,14 +160,13 @@ export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Ca
   const labelId = useId()
   return flow({ align: "start" },
     <Switch aria-labelledby={labelId} {...{ checked, disabled }} onCheckedChange={onChange} className="mt-0.5" />,
-    <Stack space={1}>
+    stack({ space: 1 },
       <div className="text-sm leading-snug text-balance">
         <span id={labelId}>{caption.label}</span>
         {caption.help && <span className="ml-1.5 inline-flex align-middle">{helpFor(caption)}</span>}
-      </div>
-      {hintFor(caption)}
-      {extra}
-    </Stack>,
+      </div>,
+      hintFor(caption), extra,
+    ),
   )
 }
 
@@ -214,19 +213,10 @@ type Actions = Dismiss & {
   inset?: boolean
 }
 
-function actions({ onClose, locked, inset, tools, primary }: Actions) {
-  const layout = tools ? "flex-row flex-wrap items-center gap-1.5 border-t pt-4" : inset ? "border-t px-6 py-4" : "border-t pt-4"
-  return <DialogFooter className={layout}>
-    {tools}
-    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>取消</Button>
-    {primary}
-  </DialogFooter>
-}
-
 export const EditorForm = ({ onClose, locked, inset, tools, primary, children, ...form }: Actions & Omit<ComponentProps<"form">, keyof Actions>) =>
   <form {...form}>
     {children}
-    {actions({ onClose, locked, inset, tools, primary })}
+    <CloseFooter variant={inset ? "inset" : "editor"} {...{ onClose, locked, tools }}>{primary}</CloseFooter>
   </form>
 
 // Pass the submit lock and handler together, including for edits where
@@ -262,10 +252,9 @@ type ConfirmProps = Dismiss & React.PropsWithChildren<{
 export const ConfirmDialog = ({ confirmLabel, busy, onConfirm, children, ...modal }: ConfirmProps) => (
   <Modal {...modal} className="sm:max-w-md" descriptionClass="leading-relaxed">
     {children}
-    {actions({
-      onClose: modal.onClose, locked: modal.locked,
-      primary: <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>,
-    })}
+    <CloseFooter variant="editor" onClose={modal.onClose} locked={modal.locked}>
+      <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
+    </CloseFooter>
   </Modal>
 )
 

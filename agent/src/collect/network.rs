@@ -4,6 +4,7 @@
 use super::{accumulate, CounterWindow};
 use std::{
     net::{IpAddr, Ipv6Addr},
+    sync::Arc,
     time::Instant,
 };
 
@@ -14,12 +15,13 @@ const WARP_V6_PREFIX: [u16; 2] = [0x2606, 0x4700];
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
-/// Parsed `--iface` traffic filter specification.
+/// Normalized wire spelling and indices into the same buffer. Exclusions
+/// take precedence even when the same name was previously included.
 #[derive(Default)]
 pub struct Ifaces {
-    pub(in crate::collect) spec: String,
-    pub(in crate::collect) only: Vec<String>,
-    pub(in crate::collect) skip: Vec<String>,
+    pub(super) spec: Arc<str>,
+    only: Vec<std::ops::Range<usize>>,
+    skip: Vec<std::ops::Range<usize>>,
 }
 
 pub(in crate::collect) fn valid_iface_name(candidate: &str, allow_spaces: bool) -> bool {
@@ -30,31 +32,37 @@ pub(in crate::collect) fn valid_iface_name(candidate: &str, allow_spaces: bool) 
 
 impl Ifaces {
     pub fn parse(raw_spec: &str) -> Result<Self, String> {
-        let mut result = Self::default();
+        let mut spec = String::with_capacity(raw_spec.len());
+        let (mut only, mut skip) = (Vec::new(), Vec::new());
         for token in raw_spec.split(',').map(str::trim).filter(|part| !part.is_empty()) {
             let (bucket, name) = match token.strip_prefix('-') {
-                Some(name) => (&mut result.skip, name),
-                None => (&mut result.only, token),
+                Some(name) => (&mut skip, name),
+                None => (&mut only, token),
             };
             if !valid_iface_name(name, cfg!(windows)) {
                 let hint = "give full names separated by commas";
                 return Err(format!("--iface: {token:?} is not an interface name; {hint}"));
             }
-            bucket.push(name.to_owned());
-            if !result.spec.is_empty() {
-                result.spec.push(',');
+            if !spec.is_empty() {
+                spec.push(',');
             }
-            result.spec.push_str(token);
+            spec.push_str(token);
+            let end = spec.len();
+            bucket.push(end - name.len()..end);
         }
-        Ok(result)
+        Ok(Self { spec: spec.into(), only, skip })
     }
 
-    pub(in crate::collect) fn matches_explicit(&self, iface: &str) -> Option<bool> {
-        let includes = |items: &[String]| items.iter().any(|name| name == iface);
-        match (includes(&self.skip), self.only.is_empty()) {
-            (true, _) => Some(false),
-            (false, true) => None,
-            (false, false) => Some(includes(&self.only)),
+    pub(super) fn names(&self, excluded: bool) -> impl Iterator<Item = &str> {
+        let ranges = if excluded { &self.skip } else { &self.only };
+        ranges.iter().map(|range| &self.spec[range.clone()])
+    }
+
+    pub(super) fn matches_explicit(&self, iface: &str) -> Option<bool> {
+        match self.names(true).any(|name| name == iface) {
+            true => Some(false),
+            false if self.only.is_empty() => None,
+            false => Some(self.names(false).any(|name| name == iface)),
         }
     }
 }
@@ -63,45 +71,27 @@ pub use net_policy::is_public;
 
 // BSD excludes these from accounting too. Other skip_iface rules
 // govern address selection, not BSD traffic counters.
+fn prefixed(iface: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| iface.starts_with(prefix))
+}
+
 pub(super) fn virtual_link(iface: &str) -> bool {
-    match iface.as_bytes().first() {
-        Some(b'd') => iface.starts_with("docker"),
-        Some(b'l') => iface.starts_with("lo"),
-        Some(b't') => iface.starts_with("tap") || iface.starts_with("tun") || iface.starts_with("tailscale"),
-        Some(b'u') => iface.starts_with("utun"),
-        Some(b'w') => iface.starts_with("wg"),
-        _ => false,
-    }
+    prefixed(iface, &["docker", "lo", "tap", "tun", "tailscale", "utun", "wg"])
 }
 
 pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
-    // Only compare virtual-interface prefixes sharing the first byte. This
-    // keeps a short path for common physical eth/en/wlan device names.
+    // Common physical paths only check prefixes with their own first letter.
     match iface.as_bytes().first() {
-        Some(b'b') => iface.starts_with("br-"),
-        Some(b'c') => {
-            iface.starts_with("clash")
-                || iface.starts_with("cni")
-                || iface.starts_with("cali")
-                || iface.starts_with("cilium")
-        }
+        Some(b'c') => prefixed(iface, &["clash", "cni", "cali", "cilium"]),
         Some(b'e') => iface.starts_with("erspan"),
-        Some(b'f') => {
-            iface.starts_with("flannel")
-                || iface.starts_with("fwbr")
-                || iface.starts_with("fwpr")
-                || iface.starts_with("fwln")
-        }
-        Some(b'g') => iface.starts_with("gretap"),
-        Some(b'i') => iface.starts_with("ifb"),
-        Some(b'k') => iface.starts_with("kube"),
-        Some(b'l') if iface.starts_with("lxc") => true,
+        Some(b'f') => prefixed(iface, &["flannel", "fwbr", "fwpr", "fwln"]),
         Some(b'm' | b'M') => iface.eq_ignore_ascii_case("meta") || iface.starts_with("mihomo"),
-        Some(b'n') => iface.starts_with("nerdctl"),
-        Some(b'p') => iface.starts_with("podman"),
-        Some(b'v') => iface.starts_with("veth") || iface.starts_with("virbr"),
-        Some(b'z') => iface.starts_with("zt"),
-        _ => virtual_link(iface),
+        Some(b'v') => prefixed(iface, &["veth", "virbr"]),
+        Some(b'b' | b'g' | b'i' | b'k' | b'n' | b'p' | b'z') =>
+            prefixed(iface, &["br-", "gretap", "ifb", "kube", "nerdctl", "podman", "zt"]),
+        Some(b'l') => iface.starts_with("lxc") || virtual_link(iface),
+        Some(b'd' | b't' | b'u' | b'w') => virtual_link(iface),
+        _ => false,
     }
 }
 
@@ -163,11 +153,7 @@ impl Addresses {
     }
 }
 
-pub(in crate::collect) fn epoch<'a>(boot_id: &str, iface_names: impl Iterator<Item = &'a str>) -> String {
-    format!("{boot_id}/{:016x}", fingerprint(iface_names))
-}
-
-fn fingerprint<'a>(iface_names: impl Iterator<Item = &'a str>) -> u64 {
+pub(in crate::collect) fn epoch<'a>(boot_id: &str, iface_names: impl Iterator<Item = &'a str>) -> Arc<str> {
     let mut sorted: Vec<&str> = iface_names.collect();
     sorted.sort_unstable();
     let mut hash = FNV_OFFSET;
@@ -180,13 +166,13 @@ fn fingerprint<'a>(iface_names: impl Iterator<Item = &'a str>) -> u64 {
         }
         iface.bytes().for_each(&mut feed);
     }
-    hash
+    format!("{boot_id}/{hash:016x}").into()
 }
 
 #[derive(Default)]
 pub(super) struct NetRateTracker {
     window: CounterWindow,
-    membership: Option<u64>,
+    membership: Option<Arc<str>>,
 }
 
 impl NetRateTracker {
@@ -197,7 +183,7 @@ impl NetRateTracker {
         boot: &str,
         sample: Option<&[(N, u64, u64)]>,
         now: Instant,
-    ) -> (String, u64, u64, u64, u64) {
+    ) -> (Arc<str>, u64, u64, u64, u64) {
         let window = &mut self.window;
         let mut total = [0, 0];
         let Some(rows) = sample else {
@@ -235,11 +221,17 @@ impl NetRateTracker {
         (id, total[0], total[1], rx, tx)
     }
 
-    fn epoch(&mut self, boot: &str) -> String {
-        let hash = self
-            .membership
-            .get_or_insert_with(|| fingerprint(self.window.devices.keys().map(String::as_str)));
-        format!("{boot}/{hash:016x}")
+    // Retain the complete label, not just the hash. No sorting, formatting
+    // or per-frame string allocation while this set and boot stay current.
+    fn epoch(&mut self, boot: &str) -> Arc<str> {
+        if let Some(id) = &self.membership {
+            if id.rsplit_once('/').is_some_and(|(prefix, _)| prefix == boot) {
+                return Arc::clone(id);
+            }
+        }
+        let id = epoch(boot, self.window.devices.keys().map(String::as_str));
+        self.membership = Some(Arc::clone(&id));
+        id
     }
 
     #[cfg(test)]

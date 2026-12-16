@@ -3,8 +3,8 @@ import { type ThemePref } from "./shell/appearance"
 import { lazyWidget, usePolling, useCallback, useEffect, useMemo, useState } from "@/lib/lifetime"
 import { download, reportContext, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
 import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
-import { api, bucketBy, displayOrder, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
-import { CountryFlag, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
+import { api, displayOrder, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
+import { nodeHeading, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
 import {
   IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
   IconRss, IconShield, OsIcon,
@@ -60,10 +60,10 @@ export const incidentStatusMeta = (status: string) =>
 
 export const incidentSeverityMeta = (severity?: string) => SEVERITY_MAP[(severity || "").toLowerCase()] ?? null
 
-function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | null) {
+function exportSlaCsv(data: StatusPageData, { nodes, online, fleetSla }: ReturnType<typeof statusSnapshot>) {
   const stamp = new Date().toISOString(), csvRow = (cols: string[]) => cols.map(escapeCsvCell).join(",")
   const header = csvRow(["节点名称", "国家/地区", "分组", "当前状态", "30天SLA(%)", "守护服务状态", "统计时间"])
-  const summary = csvRow([`[全站汇总] ${data.page.title}`, "—", `共 ${nodes.length} 节点`, `在线 ${nodes.filter((n) => n.online).length}/${nodes.length}`, fleetSla != null ? fleetSla.toFixed(2) : "—", `事件数 ${data.incidents.length}`, stamp])
+  const summary = csvRow([`[全站汇总] ${data.page.title}`, "—", `共 ${nodes.length} 节点`, `在线 ${online}/${nodes.length}`, fleetSla != null ? fleetSla.toFixed(2) : "—", `事件数 ${data.incidents.length}`, stamp])
   const rows = nodes.map((n) => {
     const status = isInMaintenance(n) ? "维护中" : n.online ? "在线" : deployed(n) ? "离线" : "未接入"
     const svcs = n.metrics?.services
@@ -74,7 +74,7 @@ function exportSlaCsv(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   download(url, `${data.page.slug}-sla-report-${stamp.slice(0, 7)}.csv`, 2000)
 }
 
-function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | null, heroTitle: string, heroColor: string) {
+function exportSlaPng(data: StatusPageData, { nodes, online, fleetSla }: ReturnType<typeof statusSnapshot>, heroTitle: string, heroColor: string) {
   const shown = nodes.slice(0, 18), scale = 2, W = 760, rowH = 34, padX = 28
   const H = 228 + shown.length * rowH + (nodes.length > shown.length ? 28 : 0)
   const ctx = reportContext(W, H, scale)
@@ -101,7 +101,7 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.stroke()
   ctx.beginPath(); ctx.arc(padX + 18, 127, 4.5, 0, Math.PI * 2); ctx.fillStyle = heroColor; ctx.fill()
   put(heroTitle, padX + 32, 131.5, "600 13px", "#f1f5f9")
-  const rightSummary = `在线节点 ${nodes.filter((n) => n.online).length}/${nodes.length} · 近 30 天事件 ${data.incidents.length} 起`
+  const rightSummary = `在线节点 ${online}/${nodes.length} · 近 30 天事件 ${data.incidents.length} 起`
   ctx.font = `500 11.5px ${sans}`; ctx.fillStyle = "#94a3b8"
   ctx.fillText(rightSummary, W - padX - ctx.measureText(rightSummary).width - 14, 131)
 
@@ -137,6 +137,58 @@ function exportSlaPng(data: StatusPageData, nodes: Node[], fleetSla: number | nu
   download(ctx.canvas.toDataURL("image/png"), `${data.page.slug}-sla-report-${new Date().toISOString().slice(0, 7)}.png`)
 }
 
+const banners = {
+  outage: { en: "Major System Outage", label: "spOutage", hex: "#f43f5e", border: "border-danger/35 bg-gradient-to-r from-danger/[0.09] via-card to-card", dot: "bg-danger", badge: "bg-danger/14 text-danger ring-danger/30" },
+  maint: { en: "Scheduled Maintenance", label: "spMaint", hex: "#38bdf8", border: "border-maint/35 bg-gradient-to-r from-maint/[0.09] via-card to-card", dot: "bg-maint", badge: "bg-maint/14 text-maint ring-maint/30" },
+  degraded: { en: "Partial System Degradation", label: "spDegraded", hex: "#f59e0b", border: "border-warn/35 bg-gradient-to-r from-warn/[0.09] via-card to-card", dot: "bg-warn", badge: "bg-warn/15 text-warn ring-warn/32" },
+  ok: { en: "All Systems Operational", label: "spAllOk", hex: "#10b981", border: "border-online/30 bg-gradient-to-r from-online/[0.08] via-card to-card", dot: "bg-online dot-pulse", badge: "bg-online/12 text-online ring-online/25" },
+} as const
+
+
+// One pass per successful poll. Changing language, toggling a dialog or
+// exporting the report should not recount every service on every node.
+function statusSnapshot(data?: StatusPageData | null) {
+  const nodes = data?.nodes ?? [], incidents = data?.incidents ?? []
+  const active = incidents.filter(isIncidentActive)
+  const groups = new Map<string, { online: number; rows: { node: Node; downSvc: number }[] }>()
+  let total = 0, samples = 0, online = 0, down = 0, tracked = 0
+  let maintenance = false, unhealthy = false
+  for (const node of nodes) {
+    const name = node.group?.trim() || "核心服务节点"
+    let group = groups.get(name)
+    if (!group) {
+      group = { online: 0, rows: [] }
+      groups.set(name, group)
+    }
+    if (typeof node.sla_30d === "number") {
+      total += node.sla_30d
+      samples++
+    }
+    if (deployed(node) || node.online || node.sla_30d != null) {
+      tracked++
+      if (isInMaintenance(node)) maintenance = true
+      else if (!node.online) down++
+    }
+    if (node.online) {
+      online++
+      group.online++
+    }
+    const downSvc = liveMetrics(node)?.services?.reduce((sum, service) => service.ok ? sum : sum + 1, 0) ?? 0
+    unhealthy ||= downSvc > 0
+    group.rows.push({ node, downSvc })
+  }
+  const given = data?.fleet_sla_30d
+  const fleetSla = given != null && Number.isFinite(given) ? given : samples ? total / samples : null
+  const outage = (tracked > 0 && down * 2 >= tracked) || active.some(i => i.severity?.toLowerCase() === "critical")
+  const planned = maintenance || (active.length && active.every(i =>
+    ["scheduled", "maintenance"].includes(i.status.toLowerCase()) || i.severity?.toLowerCase() === "maintenance"))
+  const hero = outage ? banners.outage
+    : down || unhealthy ? banners.degraded
+    : planned ? banners.maint
+    : active.length ? banners.degraded : banners.ok
+  return { nodes, incidents, active, fleetSla, hero, online, groupedNodes: [...groups], matrix: matrixScope(nodes, data?.matrix) }
+}
+
 export default function StatusPage({ slug, themePref, onThemeChange }: { slug: string; themePref: ThemePref; onThemeChange: (next: ThemePref) => void }) {
   const { t } = useI18n()
   const [logoFailed, setLogoFailed] = useState(false)
@@ -155,58 +207,14 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   }, [slug], { singleFlight: true, reset: () => setLogoFailed(false) })
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
 
-  const nodes = useMemo(() => data?.nodes ?? [], [data])
-  const incidents = useMemo(() => data?.incidents ?? [], [data])
-  const activeIncidents = useMemo(() => incidents.filter(isIncidentActive), [incidents])
-  const { fleetSla, groupedNodes, down, tracked, maintenance, hasSvcDown, online } = useMemo(() => {
-    let total = 0, samples = 0
-    let down = 0, tracked = 0, maintenance = 0, online = 0
-    let hasSvcDown = false
-    const groups = bucketBy(nodes, node => {
-      if (typeof node.sla_30d === "number") {
-        total += node.sla_30d
-        samples++
-      }
-      if (deployed(node) || node.online || node.sla_30d != null) {
-        tracked++
-        if (isInMaintenance(node)) maintenance++
-        else if (!node.online) down++
-      }
-      if (node.online) {
-        online++
-        hasSvcDown ||= Boolean(node.metrics?.services?.some(s => !s.ok))
-      }
-      return node.group?.trim() || "核心服务节点"
-    })
-    const given = data?.fleet_sla_30d
-    const fleetSla = given != null && Number.isFinite(given) ? given : samples ? total / samples : null
-    return { fleetSla, groupedNodes: [...groups], down, tracked, maintenance, hasSvcDown, online }
-  }, [data, nodes])
-
-  const hero = useMemo(() => {
-    const hasCrit = activeIncidents.some((inc) => (inc.severity || "").toLowerCase() === "critical")
-    const maintOnly = !down && !hasSvcDown && (maintenance > 0 || (activeIncidents.length > 0 &&
-      activeIncidents.every((i) => ["scheduled", "maintenance"].includes(i.status.toLowerCase()) || (i.severity || "").toLowerCase() === "maintenance")))
-    if (hasCrit || (tracked > 0 && down >= Math.ceil(tracked / 2))) {
-      return { tone: "outage" as const, en: "Major System Outage", zh: t("spOutage"), hex: "#f43f5e", border: "border-danger/35 bg-gradient-to-r from-danger/[0.09] via-card to-card", dot: "bg-danger", badge: "bg-danger/14 text-danger ring-danger/30" }
-    }
-    if (maintOnly) {
-      return { tone: "maint" as const, en: "Scheduled Maintenance", zh: t("spMaint"), hex: "#38bdf8", border: "border-maint/35 bg-gradient-to-r from-maint/[0.09] via-card to-card", dot: "bg-maint", badge: "bg-maint/14 text-maint ring-maint/30" }
-    }
-    if (down > 0 || hasSvcDown || activeIncidents.length > 0) {
-      return { tone: "degraded" as const, en: "Partial System Degradation", zh: t("spDegraded"), hex: "#f59e0b", border: "border-warn/35 bg-gradient-to-r from-warn/[0.09] via-card to-card", dot: "bg-warn", badge: "bg-warn/15 text-warn ring-warn/32" }
-    }
-    return { tone: "ok" as const, en: "All Systems Operational", zh: t("spAllOk"), hex: "#10b981", border: "border-online/30 bg-gradient-to-r from-online/[0.08] via-card to-card", dot: "bg-online dot-pulse", badge: "bg-online/12 text-online ring-online/25" }
-  }, [down, tracked, maintenance, hasSvcDown, activeIncidents, t])
-
-  const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = useMemo(
-    () => matrixScope(nodes, data?.matrix), [nodes, data?.matrix],
-  )
+  const report = useMemo(() => statusSnapshot(data), [data])
+  const { nodes, incidents, active: activeIncidents, fleetSla, hero, online, groupedNodes } = report
+  const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = report.matrix
 
   const triggerExport = (kind: "png" | "csv") => {
     if (!data || err) return
-    if (kind === "png") exportSlaPng(data, nodes, fleetSla, `${hero.en} · ${hero.zh}`, hero.hex)
-    else exportSlaCsv(data, nodes, fleetSla)
+    if (kind === "png") exportSlaPng(data, report, `${hero.en} · ${t(hero.label)}`, hero.hex)
+    else exportSlaCsv(data, report)
     setExportedKind(kind)
     setTimeout(() => setExportedKind((k) => (k === kind ? "" : k)), 2200)
   }
@@ -282,7 +290,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                   <Flow wrap gap={2.5}>
                     <span className="relative flex size-3.5 items-center justify-center"><span className={cn("size-3 rounded-full", hero.dot)} /></span>
                     <span className="text-lg font-bold tracking-tight text-foreground sm:text-xl">{hero.en}</span>
-                    <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset", hero.badge)}>{hero.zh}</span>
+                    <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset", hero.badge)}>{t(hero.label)}</span>
                   </Flow>
                   {summaryText(`当前监控 ${nodes.length} 个服务节点 · 在线 ${online}/${nodes.length}` +
                     (activeIncidents.length ? ` · ${activeIncidents.length} 项进行中事件` : ""))}
@@ -352,20 +360,19 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
               </Surface>
             )}
 
-            {groupedNodes.map(([groupName, groupList]) => (
+            {groupedNodes.map(([groupName, group]) => (
               <Surface section key={groupName} divided>
                 <Flow split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
                   <span className="font-semibold text-foreground">{groupName}</span>
-                  <span className="tnum text-[11px] text-muted-foreground">在线 {groupList.filter((n) => n.online).length} / {groupList.length}</span>
+                  <span className="tnum text-[11px] text-muted-foreground">在线 {group.online} / {group.rows.length}</span>
                 </Flow>
-                {groupList.map((node) => {
-                  const m = liveMetrics(node), services = m?.services ?? [], downSvc = services.filter((s) => !s.ok).length, showHw = data.page.show_hardware
+                {group.rows.map(({ node, downSvc }) => {
+                  const m = liveMetrics(node), services = m?.services ?? [], showHw = data.page.show_hardware
                   return stack({ key: node.id, space: 2.5, className: "px-4 py-3.5 transition-colors hover:bg-accent/35" },
                     <Flow column split align="stretch" gap={2.5} className="sm:flex-row sm:items-center">
                       <Stack space={1} className="min-w-0">
                         <Flow wrap>
-                          <CountryFlag code={node.country} />
-                          <span className="truncate text-[13.5px] font-semibold text-foreground">{node.name}</span>
+                          {nodeHeading(node, "truncate text-[13.5px] font-semibold text-foreground")}
                           {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
                           {services.length > 0 && (
                             <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>

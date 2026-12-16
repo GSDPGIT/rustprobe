@@ -39,32 +39,25 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     setDraftOrder([])
   }
 
-  function persistOrder(nextIds: number[]) {
-    if (pointerRef.current) pointerRef.current.before = nextIds
-    const write = async () => {
-      try {
-        await api(`/${endpoint}/order`, jsonInit("PUT", { ids: nextIds }))
-        return true
-      } catch (error) {
-        setDraftOrder([])
-        showFailure(error)
-        return false
-      } finally {
-        reload()
-      }
-    }
-    const pending = saveChainRef.current.then(write)
-    saveChainRef.current = pending
-    return pending
-  }
-
   function preview(next: number[], body: HTMLTableSectionElement | null) {
     flipRows(body, () => setDraftOrder(next))
   }
 
-  function arrange(next: number[], body: HTMLTableSectionElement | null) {
-    preview(next, body)
-    return persistOrder(next)
+  // Pointer moves already have a preview. Menu, undo and keyboard
+  // moves supply their table so we animate them before queuing the write.
+  function arrange(ids: number[], body?: HTMLTableSectionElement | null) {
+    if (body !== undefined) preview(ids, body)
+    if (pointerRef.current) pointerRef.current.before = ids
+    const pending = saveChainRef.current
+      .then(() => api(`/${endpoint}/order`, jsonInit("PUT", { ids })))
+      .then(() => true, error => {
+        setDraftOrder([])
+        showFailure(error)
+        return false
+      })
+      .finally(() => { reload() })
+    saveChainRef.current = pending
+    return pending
   }
 
   useEffect(() => {
@@ -80,7 +73,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       const original = new Set(p.before)
       let cursor = 0
       const moved = ids.some(id => original.has(id) && id !== p.before[cursor++])
-      if (moved || cursor !== p.before.length) void persistOrder(ids).then(ok => ok && orderSaved())
+      if (moved || cursor !== p.before.length) void arrange(ids).then(ok => ok && orderSaved())
     }
 
     const withinTable = () => {

@@ -207,13 +207,17 @@ pub(super) fn read_cpu_counters() -> Option<CpuSample> {
 
 pub(super) fn parse_cpu_line(content: &str) -> Option<CpuSample> {
     let tail = content.lines().next()?.strip_prefix("cpu ")?;
-    let mut values = tail.split_ascii_whitespace().map(str::parse::<u64>);
-    let mut next = || values.next()?.ok();
-    let (user, nice, system, idle, wait) = (next()?, next()?, next()?, next()?, next()?);
-    let irq = values.next().transpose().ok()?.unwrap_or_default();
-    let soft_irq = values.next().transpose().ok()?.unwrap_or_default();
-    let stolen = values.next().transpose().ok()?;
-    let total = user + nice + system + idle + wait + irq + soft_irq + stolen.unwrap_or_default();
+    // Guest ticks are already included in user and nice. Only the first
+    // five fields are required; missing steal must stay distinct from zero.
+    let mut fields = tail.split_ascii_whitespace().map(str::parse::<u64>);
+    let mut ticks = [0; 5];
+    for value in &mut ticks {
+        *value = fields.next()?.ok()?;
+    }
+    let [_, _, _, idle, wait] = ticks;
+    let irq = fields.by_ref().take(2).sum::<Result<u64, _>>().ok()?;
+    let stolen = fields.next().transpose().ok()?;
+    let total = ticks.into_iter().sum::<u64>() + irq + stolen.unwrap_or_default();
     Some(CpuSample { total, idle: idle.saturating_add(wait), wait: Some(wait), stolen })
 }
 

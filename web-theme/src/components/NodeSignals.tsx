@@ -1,7 +1,7 @@
 import { IconSun, IconMoon, IconSystem } from "./Glyphs"
 import { type ThemePref } from "./shell/appearance"
-import { Inline, Action, Flow, flow, inlineRow } from "@/components/Layout"
-import { useState } from "preact/hooks"
+import { Inline, actionButton, Flow, flow, inlineRow, type ComponentChildren } from "@/components/Layout"
+import { useState } from "@/lib/lifetime"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
@@ -34,38 +34,43 @@ export function CountryFlag({ code, className }: FlagProps) {
   return <img src={`/assets/flags/${cc}.svg`} alt={cc} title={cc} loading="lazy" decoding="async" onError={() => setErr(true)} className={cn("h-3.5 w-[21px] shrink-0 rounded-[3px] object-cover ring-1 ring-black/10 dark:ring-white/15", className)} />
 }
 
+// Preserve the same country fallback and pairing in tables and popovers.
+// Only the clipped table headings need a native tooltip.
+export const nodeHeading = (node: Node, className: string, tooltip = false) => <>
+  <CountryFlag code={node.country} />
+  <span className={className} title={tooltip ? node.name : undefined}>{node.name}</span>
+</>
+
 const modes = [
   ["light", "themeLight", IconSun], ["dark", "themeDark", IconMoon], ["system", "themeSystem", IconSystem],
 ] as const
 
+function preferenceButtons<T extends string>(current: T, choose: (value: T) => void, size: string) {
+  return (key: T, title: string, content: ComponentChildren) => {
+    const active = current === key
+    const tone = active ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
+    return actionButton({
+      key, title, "aria-pressed": active, onClick: () => choose(key),
+      className: cn("inline-flex items-center justify-center rounded-md transition-all", size, tone),
+    }, content)
+  }
+}
+
 type Preference = { value: ThemePref; onChange: (value: ThemePref) => void; desktop?: boolean }
-export const ThemeSwitch = ({ value, onChange, desktop }: Preference) => (
-  <div role="group" aria-label="Theme" className={cn(desktop ? "hidden h-8 sm:inline-flex" : "inline-flex", "items-center rounded-lg border bg-muted/60 p-0.5")}>
-    {modes.map(([mode, tip, Icon]) => (
-      <Action key={mode} title={translate(tip)} aria-pressed={value === mode} onClick={() => onChange(mode)}
-        className={cn("inline-flex items-center justify-center rounded-md transition-all", desktop ? "h-full w-7" : "size-7",
-          value === mode ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
-        <Icon className="size-3.5" />
-      </Action>
-    ))}
+export function ThemeSwitch({ value, onChange, desktop }: Preference) {
+  const option = preferenceButtons(value, onChange, desktop ? "h-full w-7" : "size-7")
+  return <div role="group" aria-label="Theme" className={cn(desktop ? "hidden h-8 sm:inline-flex" : "inline-flex", "items-center rounded-lg border bg-muted/60 p-0.5")}>
+    {modes.map(([mode, tip, Icon]) => option(mode, translate(tip), <Icon className="size-3.5" />))}
   </div>
-)
+}
 
 export function LangSwitcher() {
   const { lang, setLang } = useI18n()
+  const option = preferenceButtons(lang, setLang, "h-full px-2 font-semibold leading-none")
   return flow({
-    inline: true,
-    gap: 0,
-    role: "group",
-    "aria-label": "Language",
+    inline: true, gap: 0, role: "group", "aria-label": "Language",
     className: "h-8 rounded-lg border bg-muted/60 p-0.5 text-[11px]",
-  },
-    LANGS.map(([code, short, title]) => (
-      <Action key={code} title={title} aria-pressed={lang === code} onClick={() => void setLang(code)} className={cn("inline-flex h-full items-center justify-center rounded-md px-2 font-semibold leading-none transition-all", lang === code ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
-        {short}
-      </Action>
-    )),
-  )
+  }, LANGS.map(([code, short, title]) => option(code, title, short)))
 }
 
 type BadgeProps = { node: Node; compact?: boolean }

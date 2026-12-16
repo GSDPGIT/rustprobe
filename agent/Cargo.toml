@@ -24,9 +24,10 @@ net-policy = { path = "../net-policy" }
 wire-codec = { path = "../wire-codec" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

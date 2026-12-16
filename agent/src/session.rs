@@ -430,7 +430,7 @@ async fn run_single_session(
                         }
                     }
                     "capabilities" => {
-                        sticky.negotiate(rpc.params);
+                        sticky.negotiate(&rpc.params);
                     }
                     "node_config" => {
                         if let Some(revision) = survey.configure(rpc.params, tls_cfg, svc.homelab_state) {

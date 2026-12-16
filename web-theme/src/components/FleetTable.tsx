@@ -3,7 +3,7 @@ import { memo } from "@/lib/renderCache"
 import { useCallback, useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
-import { BillingBadges, CountryFlag, compactSignals, RemarkPills, RouteUnlockPills } from "@/components/NodeSignals"
+import { BillingBadges, nodeHeading, compactSignals, RemarkPills, RouteUnlockPills } from "@/components/NodeSignals"
 import { IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "@/components/Glyphs"
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
 import { resourceBars } from "@/components/MiniBar"
@@ -89,8 +89,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling
           <Flow>
             <span className="text-muted-foreground">{expanded ? <IconChevronDown className="size-3.5" /> : <IconChevronRight className="size-3.5" />}</span>
             <span className={cn("size-2 shrink-0 rounded-full", muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40")} />
-            <CountryFlag code={node.country} />
-            <span className="max-w-44 truncate font-medium text-foreground" title={node.name}>{node.name}</span>
+            {nodeHeading(node, "max-w-44 truncate font-medium text-foreground", true)}
             {compactSignals(node, live?.temp)}
           </Flow>
         </td>

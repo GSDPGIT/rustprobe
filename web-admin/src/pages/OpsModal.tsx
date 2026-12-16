@@ -1,7 +1,7 @@
 import { choices } from "@/components/ui/ChoiceMenu"
 import { Badge, Button, FlexItem, Flow, Input, SettingsList, Stack, Tracks, flow } from "@/components/ui"
 import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
-import { TableCell, TableHead, TableRow, DataGrid } from "@/components/ui/DataGrid"
+import { TableCell, TableHead, TableRow, FramedGrid } from "@/components/ui/FramedGrid"
 import { useCallback, useMemo, useResource, useState, toast } from "@/lib/editor"
 import { ArrowDownUp, RefreshCw, RotateCcw, Terminal } from "lucide-react"
 import { ChoiceField, LiteralField, MultilineField, Segments, TEXTAREA, TextField } from "@/components/FieldKit"
@@ -111,30 +111,26 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
               <>
                 <Stack space={2}>
                   <h4 className="text-xs font-medium">Top {orderedProcs.length} 活跃进程（点击表头排序）</h4>
-                  <div className="overflow-x-auto rounded-xl border">
-                    <DataGrid columns={
-                      PROC_COLS.map(([col, lbl, cls]) => <TableHead key={col} className={cls}><button type="button" onClick={() => setSortBy(col)} className="inline-flex items-center gap-1 hover:text-foreground"><span>{lbl}</span>{sortBy === col && <ArrowDownUp className="size-3" />}</button></TableHead>)
-                    }>
-                      {orderedProcs.map((p) => <TableRow key={`${p.pid}-${p.name}`}><TableCell className="tnum font-mono text-xs text-muted-foreground">{p.pid}</TableCell><TableCell className="font-mono text-xs font-medium">{p.name}</TableCell><TableCell className="tnum text-right text-xs">{p.cpu.toFixed(1)}%</TableCell><TableCell className="tnum text-right text-xs">{bytes(p.mem)}</TableCell></TableRow>)}
-                      {!orderedProcs.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">无进程数据</TableCell></TableRow>}
-                    </DataGrid>
-                  </div>
+                  <FramedGrid frameStyle="wide" columns={
+                    PROC_COLS.map(([col, lbl, cls]) => <TableHead key={col} className={cls}><button type="button" onClick={() => setSortBy(col)} className="inline-flex items-center gap-1 hover:text-foreground"><span>{lbl}</span>{sortBy === col && <ArrowDownUp className="size-3" />}</button></TableHead>)
+                  }>
+                    {orderedProcs.map((p) => <TableRow key={`${p.pid}-${p.name}`}><TableCell className="tnum font-mono text-xs text-muted-foreground">{p.pid}</TableCell><TableCell className="font-mono text-xs font-medium">{p.name}</TableCell><TableCell className="tnum text-right text-xs">{p.cpu.toFixed(1)}%</TableCell><TableCell className="tnum text-right text-xs">{bytes(p.mem)}</TableCell></TableRow>)}
+                    {!orderedProcs.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">无进程数据</TableCell></TableRow>}
+                  </FramedGrid>
                 </Stack>
                 <Stack space={2}>
                   <Flow wrap split>
                     <h4 className="text-xs font-medium">监听端口列表 ({visiblePorts.length})</h4>
                     <Input value={portQuery} onChange={(e) => setPortQuery(e.target.value)} placeholder="按端口号或进程名过滤…" className="h-7 w-48 text-xs" />
                   </Flow>
-                  <div className="max-h-60 overflow-y-auto rounded-xl border [scrollbar-gutter:stable]">
-                    <DataGrid columns={
-                      <>
-                        <TableHead className="w-20">协议</TableHead><TableHead>监听地址</TableHead><TableHead className="w-24">PID</TableHead><TableHead>所属进程</TableHead>
-                      </>
-                    }>
-                      {visiblePorts.map((pt, idx) => <TableRow key={`${pt.proto}-${pt.local}-${idx}`}><TableCell><Badge variant="outline" className="px-1.5 py-0 text-[10px] uppercase">{pt.proto}</Badge></TableCell><TableCell className="tnum font-mono text-xs">{pt.local}</TableCell><TableCell className="tnum font-mono text-xs text-muted-foreground">{pt.pid || "—"}</TableCell><TableCell className="font-mono text-xs">{pt.name || "—"}</TableCell></TableRow>)}
-                      {!visiblePorts.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">没有匹配的监听端口</TableCell></TableRow>}
-                    </DataGrid>
-                  </div>
+                  <FramedGrid frameStyle="scroll" columns={
+                    <>
+                      <TableHead className="w-20">协议</TableHead><TableHead>监听地址</TableHead><TableHead className="w-24">PID</TableHead><TableHead>所属进程</TableHead>
+                    </>
+                  }>
+                    {visiblePorts.map((pt, idx) => <TableRow key={`${pt.proto}-${pt.local}-${idx}`}><TableCell><Badge variant="outline" className="px-1.5 py-0 text-[10px] uppercase">{pt.proto}</Badge></TableCell><TableCell className="tnum font-mono text-xs">{pt.local}</TableCell><TableCell className="tnum font-mono text-xs text-muted-foreground">{pt.pid || "—"}</TableCell><TableCell className="font-mono text-xs">{pt.name || "—"}</TableCell></TableRow>)}
+                    {!visiblePorts.length && <TableRow><TableCell colSpan={4} className="py-6 text-center text-xs text-muted-foreground">没有匹配的监听端口</TableCell></TableRow>}
+                  </FramedGrid>
                 </Stack>
               </>
             )}

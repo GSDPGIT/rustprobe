@@ -85,7 +85,7 @@ impl StickyBit<'_> {
 // with its cache. The registry below owns the wire name, order and bit.
 macro_rules! field_value {
     (copy, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, $v) };
-    (text, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.project($b, $c, $v.as_str()) };
+    (text, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.project($b, $c, $v.as_ref()) };
     (slice, $s:ident, $b:expr, $c:expr, $v:expr) => {
         if $v.is_empty() { None } else { $s.project($b, $c, $v.as_slice()) }
     };
@@ -109,6 +109,7 @@ macro_rules! field_value {
 // The sampled value and the comparison cache differ for rounded and
 // optional numbers. All other inputs use the cache type directly.
 macro_rules! input_type {
+    (text, $t:ty) => { std::sync::Arc<str> };
     (rounded, $t:ty) => { f32 };
     (optional_round, $t:ty) => { Option<f32> };
     (load, $t:ty) => { [f32; 3] };
@@ -125,7 +126,7 @@ macro_rules! snapshot_field {
     (shared, $v:expr) => { $v.as_deref() };
     (slice, $v:expr) => { (!$v.is_empty()).then_some($v.as_slice()) };
     (copy, $v:expr) => { Some($v) };
-    (text, $v:expr) => { Some($v.as_str()) };
+    (text, $v:expr) => { Some($v.as_ref()) };
     ($kind:ident, $v:expr) => { $v.as_ref() };
 }
 
@@ -159,10 +160,10 @@ macro_rules! define_sticky_codec {
             }
         }
 
-        fn bit_for_key(key: &str) -> Option<u64> {
+        fn bit_for_key(key: &str) -> u64 {
             match key {
-                $( stringify!($field) => Some(1u64 << $bit), )+
-                _ => None,
+                $( stringify!($field) => 1u64 << $bit, )+
+                _ => 0,
             }
         }
 
@@ -242,19 +243,19 @@ define_sticky_codec! {
 impl StickyEncoder {
     /// Ignore malformed negotiations without discarding the last good cache.
     /// An omitted sticky list in a valid offer clears the negotiation.
-    pub fn negotiate(&mut self, params: serde_json::Value) {
+    pub fn negotiate(&mut self, params: &serde_json::Value) {
         #[derive(serde::Deserialize)]
-        struct Offer {
-            #[serde(default)]
-            sticky: Vec<String>,
+        struct Offer<'a> {
+            #[serde(default, borrow)]
+            sticky: Vec<&'a str>,
         }
-        if let Ok(offer) = serde_json::from_value::<Offer>(params) {
-            *self = Self::from_keys(offer.sticky);
+        if let Ok(Offer { sticky }) = serde::Deserialize::deserialize(params) {
+            *self = Self::from_keys(&sticky);
         }
     }
 
-    pub fn from_keys(keys: Vec<String>) -> Self {
-        let mask = keys.iter().filter_map(|key| bit_for_key(key)).fold(0, std::ops::BitOr::bitor);
+    pub fn from_keys(keys: &[&str]) -> Self {
+        let mask = keys.iter().fold(0, |mask, key| mask | bit_for_key(key));
         Self { mask, ..Self::default() }
     }
 
@@ -276,6 +277,15 @@ impl StickyEncoder {
 
 scenarios!(@group check {
     full_and_delta_keep_their_distinct_zero_and_order_policies {
+        let mut probe = StickyEncoder::from_keys(&["cpu"]);
+        let expected = probe.mask;
+        probe.negotiate(&serde_json::json!({"sticky":["unknown", "cpu", "cpu"]}));
+        assert_eq!(probe.mask, expected);
+        probe.negotiate(&serde_json::json!({"sticky":["uptime", null]}));
+        assert_eq!(probe.mask, expected);
+        probe.negotiate(&serde_json::json!({}));
+        assert_eq!(probe.mask, 0);
+
         let mut sample = Metrics {
             cpu: 12.346,
             ssh_failed: Some(0),
@@ -290,7 +300,7 @@ scenarios!(@group check {
             ..Metrics::default()
         };
         let full = serde_json::to_string(&sample)?;
-        let mut encoder = StickyEncoder::from_keys(vec!["cpu".into(), "ups".into()]);
+        let mut encoder = StickyEncoder::from_keys(&["cpu", "ups"]);
         let first = serde_json::to_string(&encoder.delta(&sample))?;
         for raw in [&full, &first] {
             assert!(raw.contains(r#""cpu":12.35"#));

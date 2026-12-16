@@ -4,9 +4,11 @@ import { ActionMenu } from "@/components/ui/AnchorPanel"
 import { Badge, Button, Input } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
 import { Search } from "lucide-react"
-import { adornedInput, itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
+import { adornedInput, itemDivider, PickList, pickEntry, PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/fleetClient"
+
+const searchKeys = ["name", "ip", "ipv4", "ipv6", "ipv4_pin", "ipv6_pin", "country", "group"] as const
 
 function useSearchText() {
   const [query, setQuery] = useState("")
@@ -16,7 +18,12 @@ function useSearchText() {
 export function useNodeScope(nodes: Node[], order = nodes) {
   const { query, setQuery, needle } = useSearchText()
   const [requested, setGroup] = useState("all")
-  const groups = useMemo(() => groupsOf(nodes), [nodes])
+  const { groups, options } = useMemo(() => {
+    const groups = groupsOf(nodes)
+    const entries = groups.map((g): [string, string] => [`=${g}`, g])
+    const options = groups.length ? choices([["all", "全部分组"], ...entries, ["none", "未分组"]]) : null
+    return { groups, options }
+  }, [nodes])
   const valid = requested === "all" || (requested === "none" ? groups.length > 0 : groups.includes(requested.slice(1)))
   const group = valid ? requested : "all"
   if (!valid) setGroup(group)
@@ -24,12 +31,9 @@ export function useNodeScope(nodes: Node[], order = nodes) {
   const visible = useMemo(() => {
     const rows = inGroup(order, group)
     if (!needle) return rows
-    return rows.filter((n) =>
-      [n.name, n.ip, n.ipv4, n.ipv6, n.ipv4_pin, n.ipv6_pin, n.country, n.group]
-        .some((v) => v?.toLowerCase().includes(needle)),
-    )
+    return rows.filter(node => searchKeys.some(key => node[key]?.toLowerCase().includes(needle)))
   }, [order, group, needle])
-  return { query, setQuery, groups, group, setGroup, visible }
+  return { query, setQuery, groups, group, options, setGroup, visible }
 }
 
 export function ScopeFields({ scope, className, beforeChange }: {
@@ -37,16 +41,11 @@ export function ScopeFields({ scope, className, beforeChange }: {
   className: string
   beforeChange?: () => void
 }) {
-  const { query, setQuery, group, groups, setGroup } = scope
+  const { query, setQuery, group, options, setGroup } = scope
   const apply = (change: (next: string) => void) => (value: string) => {
     beforeChange?.()
     change(value)
   }
-  const options = useMemo(() => {
-    if (!groups.length) return null
-    const entries = groups.map((g): [string, string] => [`=${g}`, g])
-    return choices([["all", "全部分组"], ...entries, ["none", "未分组"]])
-  }, [groups])
   return <>
     <SearchBox className={className} value={query} onChange={apply(setQuery)} label="搜索节点" placeholder="名称/地址/地区/分组" />
     {options && <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>{options}</Choice>}
@@ -128,15 +127,11 @@ export const NodePicker = memo(function NodePicker({ nodes, ...selection }: Sele
 })
 
 function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selected: string; showAuto: boolean; autoOn: boolean; autoCode?: string; autoLabel: string; emptyHint: string; compact?: boolean; onSelect: (code: string) => void }) {
-  const textSz = p.compact ? "text-xs" : "text-sm"
-  const rowClass = `relative flex cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-7 pl-2 ${textSz} hover:bg-accent`
-  const option = (code: string, selected: boolean, icon: ReactNode, caption: ReactNode) => (
-    <PickEntry small key={code} selected={selected} onClick={() => p.onSelect(code)} className={rowClass}>
-      {icon}
-      {caption}
-      {code && <span className={`tnum shrink-0 ${p.compact ? "text-[11px]" : "text-xs"} text-muted-foreground`}>{code}</span>}
-    </PickEntry>
-  )
+  const option = (code: string, selected: boolean, icon: ReactNode, caption: ReactNode) =>
+    pickEntry({ region: true, compact: p.compact, key: code, selected, onClick: () => p.onSelect(code) },
+      icon, caption,
+      code && <span className={`tnum shrink-0 ${p.compact ? "text-[11px]" : "text-xs"} text-muted-foreground`}>{code}</span>,
+    )
   return <PickList id={p.id} label={p.ariaLabel} compact={p.compact}>
     {p.showAuto && option("", p.autoOn,
       p.autoCode ? <CountryFlag code={p.autoCode} className="h-3 w-[18px] opacity-65" /> : <span className="w-[18px]" />,

@@ -1,5 +1,6 @@
 import { useAssignment, useDraft, useFormSave, useMemo, useState } from "@/lib/editor"
 import { Badge, iconAction, Flow, SettingsSection, Stack } from "@/components/ui"
+import { createElement } from "react"
 import { tableView } from "@/components/ui/DataGrid"
 import { Pencil } from "lucide-react"
 import { SegmentField, OptionRow, editorDialog, TextField } from "@/components/FieldKit"
@@ -26,9 +27,23 @@ const NET_PRESETS = [
   { label: "腾讯 DNSPod 119.29.29.29", name: "腾讯公共 DNS", tcp: "119.29.29.29:53", icmp: "119.29.29.29" },
 ] as const
 
-const PROTOCOL_MODES: { key: PingKind; label: string }[] = [
-  { key: "tcp", label: "TCP 端口" }, { key: "icmp", label: "ICMP Ping" }, { key: "http", label: "HTTP(S) 服务与证书" },
-]
+const protocols = {
+  tcp: {
+    label: "TCP 端口", example: "上海电信", target: "目标地址", placeholder: "1.1.1.1:443",
+    hint: "host:port，各节点独立发起 TCP 握手测速",
+  },
+  icmp: {
+    label: "ICMP Ping", example: "骨干网网关", target: "目标主机 (IP / 域名)", placeholder: "1.1.1.1",
+    hint: "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动",
+  },
+  http: {
+    label: "HTTP(S) 服务与证书", example: "主站 HTTPS", target: "请求 URL", placeholder: HTTP_PROBE_PRESETS[0].url,
+    hint: "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期",
+  },
+}
+const PROTOCOL_MODES = (Object.keys(protocols) as PingKind[]).map(key => ({ key, label: protocols[key].label }))
+const selectionHeader = (title: string, selected: number, total: number) =>
+  <Flow split align="baseline"><h3 className="text-sm font-medium">{title}</h3><span className="tnum text-xs text-muted-foreground">已选 {selected} / {total}</span></Flow>
 
 const chipCls = (on: boolean) =>
   `rounded-md border px-2 py-1 text-[11px] transition-colors disabled:pointer-events-none disabled:opacity-50 ${
@@ -53,15 +68,21 @@ export const StatusBadge = ({ code, expectCode = 0 }: { code: number; expectCode
 export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<PingTask>; nodes: Node[]; onClose: () => void; onSaved: () => void }) {
   const { draft, update, field: bind } = useDraft(() => editProbe(task))
   const { kind } = draft
+  const protocol = protocols[kind]
   const selection = useAssignment(nodes, () => task.nodes ?? [], Boolean(task.auto_join))
   const { ids: selectedIds, chosen } = selection
   const { domesticIds, overseasIds, unknownCount } = useMemo(() => regionChoices(nodes), [nodes])
-  const samePick = (ids: number[]) => ids.length === selectedIds.length && ids.every((id) => chosen.has(id))
+  const region = (ids: number[], label: string, title?: string) => {
+    const active = ids.length > 0 && ids.length === selectedIds.length && ids.every(id => chosen.has(id))
+    return <button type="button" disabled={!ids.length} title={title} onClick={() => selection.select(ids)}
+      className={chipCls(active)}>{label} ({ids.length})</button>
+  }
 
-  const field = (
-    key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain",
-    props: Omit<React.ComponentProps<typeof TextField>, "value" | "onValue">,
-  ) => <TextField {...props} {...bind(key)} />
+  type Field = [key: "name" | "target" | "interval" | "code" | "expect_keyword" | "chain",
+    props: Omit<React.ComponentProps<typeof TextField>, "value" | "onValue">]
+  const field = (...[key, props]: Field) => <TextField {...props} {...bind(key)} />
+  const group = (className: string, ...fields: Field[]) =>
+    createElement("section", { className }, ...fields.map(args => field(...args)))
 
   const formSave = useFormSave(onClose, (commit) => {
     const result = prepareProbe(draft, selection)
@@ -79,72 +100,42 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
   },
     <Stack space={5}>
         <SegmentField label="探测协议" groupLabel="探测协议类型" value={kind} onPick={(kind) => update({ kind })} options={PROTOCOL_MODES} />
-        <section className="grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]">
-          {field("name", {
-            label: "名称",
-            fieldClassName: "col-span-full sm:col-span-1",
-            autoFocus: !task.id,
-            maxLength: 64,
-            placeholder: kind === "http" ? "主站 HTTPS" : kind === "icmp" ? "骨干网网关" : "上海电信",
-          })}
-          {field("target", {
-            label: kind === "http" ? "请求 URL" : kind === "icmp" ? "目标主机 (IP / 域名)" : "目标地址",
-            hint: kind === "http" ? "输入 https:// 或 http:// 地址；HTTPS 自动检测 SSL 证书有效期" : kind === "icmp" ? "填纯 IP 或域名（若含 :port 保存时自动剥离端口），测量真实 ICMP 往返与抖动" : "host:port，各节点独立发起 TCP 握手测速",
-            placeholder: kind === "http" ? "https://cp.cloudflare.com/generate_204" : kind === "icmp" ? "1.1.1.1" : "1.1.1.1:443",
-            maxLength: 260,
-            spellCheck: false,
-          })}
-          {field("interval", {
-            label: "间隔（秒）",
-            hint: `${INTERVAL_SECONDS.min}–${INTERVAL_SECONDS.max}`,
-            type: "number",
-            className: "tnum",
-            ...INTERVAL_SECONDS,
-          })}
-        </section>
+        {group("grid grid-cols-[1fr_6.5rem] gap-4 sm:grid-cols-[1fr_1.5fr_6.5rem]",
+          ["name", {
+            label: "名称", fieldClassName: "col-span-full sm:col-span-1",
+            autoFocus: !task.id, maxLength: 64, placeholder: protocol.example,
+          }],
+          ["target", { label: protocol.target, hint: protocol.hint, placeholder: protocol.placeholder, maxLength: 260, spellCheck: false }],
+          ["interval", {
+            label: "间隔（秒）", hint: `${INTERVAL_SECONDS.min}–${INTERVAL_SECONDS.max}`,
+            type: "number", className: "tnum", ...INTERVAL_SECONDS,
+          }],
+        )}
 
         <Stack space={1.5}>
           <div className="text-[11px] font-medium text-muted-foreground">常见探测地址一键填入（也可在上方输入框自由自定义）：</div>
           <Flow wrap align="stretch" gap={1.5}>
-            {(kind === "http" ? HTTP_PROBE_PRESETS : NET_PRESETS).map((preset) => {
-              const target = "url" in preset ? preset.url : kind === "icmp" ? preset.icmp : preset.tcp
+            {(kind === "http" ? HTTP_PROBE_PRESETS : NET_PRESETS).map(preset => {
+              const target = "url" in preset ? preset.url : preset[kind === "icmp" ? "icmp" : "tcp"]
+              const key = "url" in preset ? preset.url : preset.tcp
               const apply = () => update({
-                target,
-                name: draft.name.trim() ? draft.name : preset.name,
-                ...("url" in preset && {
-                  chain: draft.chain.trim() ? draft.chain : preset.chain,
-                  code: String(preset.expectCode),
-                }),
+                target, name: draft.name.trim() ? draft.name : preset.name,
+                ...("url" in preset && { chain: draft.chain.trim() ? draft.chain : preset.chain, code: String(preset.expectCode) }),
               })
-              return (
-                <button key={"url" in preset ? preset.url : preset.tcp} type="button" onClick={apply} className={chipCls(draft.target.trim() === target)}>
-                  {preset.label}
-                </button>
-              )
+              return <button key={key} type="button" onClick={apply} className={chipCls(draft.target.trim() === target)}>{preset.label}</button>
             })}
           </Flow>
         </Stack>
 
-        {kind === "http" && (
-          <section className="grid gap-4 rounded-xl border bg-muted/25 p-4 sm:grid-cols-2">
-            {field("code", {
-              label: "期望状态码",
-              hint: "留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配",
-              type: "number",
-              min: 0,
-              max: HTTP_STATUS.max,
-              className: "tnum bg-background",
-              placeholder: "0（2xx / 3xx 均通过）",
-            })}
-            {field("expect_keyword", {
-              label: "响应关键词断言",
-              hint: "非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败",
-              maxLength: 128,
-              spellCheck: false,
-              className: "bg-background",
-              placeholder: "可选，例如 ok 或 healthy",
-            })}
-          </section>
+        {kind === "http" && group("grid gap-4 rounded-xl border bg-muted/25 p-4 sm:grid-cols-2",
+          ["code", {
+            label: "期望状态码", hint: "留空或填 0 表示 2xx / 3xx（200–399）均正常；填具体码（如 200）精确匹配",
+            type: "number", min: 0, max: HTTP_STATUS.max, className: "tnum bg-background", placeholder: "0（2xx / 3xx 均通过）",
+          }],
+          ["expect_keyword", {
+            label: "响应关键词断言", hint: "非空时要求响应体前 16 KiB 包含此子串，不匹配则判定探测失败",
+            maxLength: 128, spellCheck: false, className: "bg-background", placeholder: "可选，例如 ok 或 healthy",
+          }],
         )}
 
         {field("chain", {
@@ -155,12 +146,12 @@ export function PingForm({ task, nodes, onClose, onSaved }: { task: Partial<Ping
         })}
 
         <SettingsSection className="border-t pt-4">
-          <Flow split align="baseline"><h3 className="text-sm font-medium">运行节点</h3><span className="tnum text-xs text-muted-foreground">已选 {selectedIds.length} / {nodes.length}</span></Flow>
+          {selectionHeader("运行节点", selectedIds.length, nodes.length)}
           <Stack space={1.5}>
             <Flow wrap gap={1.5}>
               <span className="text-[11px] font-medium text-muted-foreground">按区域快选：</span>
-              <button type="button" disabled={!overseasIds.length} title="排除中国大陆 / 香港 / 澳门及尚未识别地区的节点" onClick={() => selection.select(overseasIds)} className={chipCls(overseasIds.length > 0 && samePick(overseasIds))}>仅海外节点 ({overseasIds.length})</button>
-              <button type="button" disabled={!domesticIds.length} onClick={() => selection.select(domesticIds)} className={chipCls(domesticIds.length > 0 && samePick(domesticIds))}>仅国内/港澳 ({domesticIds.length})</button>
+              {region(overseasIds, "仅海外节点", "排除中国大陆 / 香港 / 澳门及尚未识别地区的节点")}
+              {region(domesticIds, "仅国内/港澳")}
               <button type="button" disabled={!nodes.length} onClick={() => selection.select(nodes.map((n) => n.id))} className={chipCls(nodes.length > 0 && selectedIds.length === nodes.length)}>全选</button>
               <button type="button" disabled={!selectedIds.length} onClick={() => selection.select([])} className={chipCls(false)}>清空</button>
             </Flow>
@@ -190,10 +181,10 @@ function NodeProbesDialog({ node, tasks, onClose, onSaved }: { node: Node; tasks
     title: `「${nameText(node.name)}」的探测任务`, width: "xl", manual: true, onClose, save: formSave,
     submitLabel: "保存",
   },
-    <section className="min-w-0 space-y-3">
-        <Flow split align="baseline"><h3 className="text-sm font-medium">运行的监控</h3><span className="tnum text-xs text-muted-foreground">已选 {ids.length} / {tasks.length}</span></Flow>
-        <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />
-      </section>
+    <SettingsSection className="min-w-0">
+      {selectionHeader("运行的监控", ids.length, tasks.length)}
+      <ProbePicker tasks={tasks} chosen={chosen} onPick={toggle} />
+    </SettingsSection>
   )
 }
 

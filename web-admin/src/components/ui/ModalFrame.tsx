@@ -42,7 +42,7 @@ type ModalProps = Dismiss & {
 type FrameProps = Dismiss & Pick<ModalProps, "preventAutoFocus" | "nestedDialog" | "className" | "children"> & { drawer?: boolean }
 
 export const DialogFrame = ({
-  className, children, nestedDialog, onClose, locked, preventAutoFocus, drawer,
+  className, nestedDialog, onClose, locked, preventAutoFocus, drawer, ...content
 }: FrameProps) => (
   <RadixDialog.Root data-slot={drawer ? undefined : "dialog"} open onOpenChange={open => { if (!open && !locked) onClose() }}>
     <RadixDialog.Portal data-slot={drawer ? undefined : "dialog-portal"}>
@@ -51,9 +51,8 @@ export const DialogFrame = ({
         data-slot={drawer ? undefined : "dialog-content"}
         className={drawer ? className : cn(CONTENT_CLS, className)}
         onOpenAutoFocus={preventAutoFocus ? (event) => event.preventDefault() : undefined}
-      >
-        {children}
-      </RadixDialog.Content>
+        {...content}
+      />
     </RadixDialog.Portal>
     {nestedDialog}
   </RadixDialog.Root>
@@ -89,11 +88,24 @@ export const DialogFooter = ({ className, ...props }: ComponentProps<"div">) => 
   />
 )
 
-type CloseActions = React.PropsWithChildren<Dismiss & { variant: "operations" | "deployment" }>
+type CloseActions = React.PropsWithChildren<Dismiss & {
+  variant: "operations" | "deployment" | "editor" | "inset"
+  tools?: ReactNode
+}>
 
-export const CloseFooter = ({ onClose, locked, variant, children }: CloseActions) => (
-  <DialogFooter className={variant === "operations" ? "border-t pt-3" : undefined}>
-    <Button type={variant === "operations" ? "button" : undefined} variant="ghost" disabled={locked} onClick={onClose}>关闭</Button>
+const footers = {
+  operations: "border-t pt-3",
+  deployment: undefined,
+  editor: "border-t pt-4",
+  inset: "border-t px-6 py-4",
+}
+
+export const CloseFooter = ({ onClose, locked, variant, tools, children }: CloseActions) => (
+  <DialogFooter className={tools ? "flex-row flex-wrap items-center gap-1.5 border-t pt-4" : footers[variant]}>
+    {tools}
+    <Button type={variant === "deployment" ? undefined : "button"} variant="ghost" disabled={locked} onClick={onClose}>
+      {variant === "editor" || variant === "inset" ? "取消" : "关闭"}
+    </Button>
     {children}
   </DialogFooter>
 )

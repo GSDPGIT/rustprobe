@@ -1,11 +1,10 @@
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { defineConfig } from "vite"
-import { palette } from "../web-shared/palette.ts"
 import { dashboard } from "../web-shared/dashboard.ts"
 
 const preferred = "CN HK TW MO JP SG KR US DE GB NL FR CA AU RU".split(" ")
-const { config, flags } = dashboard(import.meta.dirname, preferred)
+const configure = dashboard(import.meta.dirname, preferred)
 
 // Keep tiny shared glyphs from fragmenting every deferred panel.
 const groups = [
@@ -17,8 +16,7 @@ const groups = [
 ]
 
 export default defineConfig({
-  ...config,
-  plugins: [palette(true), react(), tailwindcss(), flags],
+  ...configure(react(), tailwindcss()),
   build: {
     rolldownOptions: { output: { codeSplitting: { groups } } },
     chunkSizeWarningLimit: 900,

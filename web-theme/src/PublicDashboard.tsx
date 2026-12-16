@@ -262,7 +262,7 @@ export const App = () => {
       onHoverEnter: hoverOn ? hover.onCardEnter : undefined,
       onHoverLeave: hoverOn ? hover.onCardLeave : undefined,
     }
-    const options = { view, density, windowed, probes, pushByNode }
+    const options = { view, geometry: skin.id + density, windowed, probes, pushByNode }
     return (
       <div data-density={density} className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
         {list.map(n => <TelemetryCard key={n.id} node={n} options={options} eager={eager.has(n.id)} />)}

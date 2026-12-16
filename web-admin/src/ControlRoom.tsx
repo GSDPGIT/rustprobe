@@ -15,7 +15,7 @@ import "./console.css"
 
 clearSessionPrivateKey()
 
-const SystemDisplay = () => (
+const systemDisplay = (
   <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
     fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <rect x="2" y="3" width="20" height="14" rx="2" />
@@ -26,9 +26,9 @@ const SystemDisplay = () => (
 type ThemeChoice = "light" | "dark" | "system"
 const ROLE_LABELS: Record<UserRole, string> = { admin: "Admin", operator: "Operator", viewer: "Viewer" }
 const themes = {
-  light: { next: "dark", icon: Sun, title: "主题：亮色（点击切换暗色）" },
-  dark: { next: "system", icon: Moon, title: "主题：暗色（点击切换跟随系统）" },
-  system: { next: "light", icon: SystemDisplay, title: "主题：跟随系统（点击切换亮色）" },
+  light: { next: "dark", icon: <Sun />, title: "主题：亮色（点击切换暗色）" },
+  dark: { next: "system", icon: <Moon />, title: "主题：暗色（点击切换跟随系统）" },
+  system: { next: "light", icon: systemDisplay, title: "主题：跟随系统（点击切换亮色）" },
 } as const
 const SYS_DARK_MQ = matchMedia("(prefers-color-scheme: dark)")
 
@@ -81,7 +81,7 @@ function useThemeToggle() {
   const osDark = useSyncExternalStore(watchDark, () => SYS_DARK_MQ.matches)
   const isDark = choice === "system" ? osDark : choice === "dark"
   useEffect(() => applyTheme(isDark), [isDark])
-  const { next, title, icon: Icon } = themes[choice]
+  const { next, title, icon } = themes[choice]
   function step() {
     attempt(() => {
       if (next === "system") localStorage.removeItem(storageKey)
@@ -89,7 +89,7 @@ function useThemeToggle() {
     })
     setChoice(next)
   }
-  return { title, Icon, isDark, step }
+  return { isDark, toggle: iconAction(title, step, icon) }
 }
 
 const adminBadge = <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
@@ -137,7 +137,7 @@ const pendingAccount = (error: Error | null, retry: () => void) => (
 
 function App() {
   const [path, go] = useRouteState()
-  const { title, Icon, isDark, step } = useThemeToggle()
+  const { toggle, isDark } = useThemeToggle()
   const { data: me, error, refresh: reloadMe } = useResource(loadAccount)
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
@@ -171,7 +171,7 @@ function App() {
         <FlexItem grow />
         <Button variant={path === guidePath ? "secondary" : "ghost"} size="sm" onClick={() => go(guidePath)} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
         {statusPanel}
-        {iconAction(title, step, <Icon />)}
+        {toggle}
         {iconAction("退出登录", signOut, <LogOut />)}
       </Flow>
     </header>

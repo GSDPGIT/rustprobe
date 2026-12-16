@@ -235,7 +235,11 @@ scenarios! {
         cpu_deltas_and_initial_sample_work {
             let a = parse_cpu_line("cpu  100 0 50 800 30 0 0 20 0 0\n").unwrap();
             let b = parse_cpu_line("cpu  160 0 60 890 50 0 0 40 0 0\n").unwrap();
-            assert!(parse_cpu_line("bad").is_none());
+            for invalid in ["bad", "cpu 1 2 3 4", "cpu 1 2 3 4 5 x", "cpu 1 2 3 4 5 6 7 x"] {
+                assert!(parse_cpu_line(invalid).is_none(), "{invalid}");
+            }
+            let old = parse_cpu_line("cpu 1 2 3 4 5").unwrap();
+            assert_eq!((old.total, old.idle, old.stolen), (15, 9, None));
             let (busy, iow, stl) = b.delta(a);
             assert_eq!((round2(busy), iow.map(round2), stl.map(round2)), (45.0, Some(10.0), Some(10.0)));
             assert_eq!(a.delta(b).0, 0.0);

@@ -4,7 +4,7 @@ import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChil
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
-import { carrierName, CountryFlag, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, RemarkPills, routePillClass, StatusBadge, unlockShortLabel } from "@/components/NodeSignals"
+import { carrierName, nodeHeading, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, RemarkPills, routePillClass, StatusBadge, unlockShortLabel } from "@/components/NodeSignals"
 import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconArrowDown, IconArrowUp, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -111,8 +111,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
       <Flow column align="stretch" gap={0} className="surface overflow-hidden shadow-2xl ring-1 ring-border/80" style={{ maxHeight: `${layout.maxHeight}px`, backgroundColor: "var(--popover)", backgroundImage: "none" }}>
         <Flow wrap split className="border-b border-border/75 px-4 py-2.5">
           <Flow shrinkable>
-            <CountryFlag code={node.country} />
-            <span className="truncate text-sm font-semibold text-foreground">{node.name}</span>
+            {nodeHeading(node, "truncate text-sm font-semibold text-foreground")}
             <StatusBadge node={node} />
             <span className="hidden truncate text-[11px] text-muted-foreground md:inline">
               {[distroShort(node.os), node.cpu_name ? `${cpuName(node.cpu_name)} ×${node.cpu_cores}核` : `${node.cpu_cores}核`].filter(Boolean).join(" · ")}

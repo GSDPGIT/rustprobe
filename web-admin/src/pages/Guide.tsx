@@ -1,10 +1,10 @@
 import { choiceButton } from "@/components/QuickControls"
 import { SearchBox } from "@/components/ScopePickers"
-import { Badge, Button, Card, Columns, FlexItem, Flow, Stack, flow, stack, tracks } from "@/components/ui"
-import { TableCell, TableHead, TableRow, DataGrid } from "@/components/ui/DataGrid"
+import { Badge, Button, panelCard, Columns, FlexItem, Flow, Stack, flow, stack, tracks } from "@/components/ui"
+import { TableCell, TableHead, TableRow, FramedGrid } from "@/components/ui/FramedGrid"
 import { onWindow } from "../../../web-shared/viewport"
 import { AlertTriangle, ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Copy, ExternalLink, Info, Lightbulb, X } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "@/lib/editor"
 import { copy } from "@/components/FieldKit"
 import type { UserRole } from "@/lib/controlClient"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
@@ -63,11 +63,14 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
   const [query, setQuery] = useState(""), [activeId, setActiveId] = useState<string>(hashSectionId)
   useEffect(() => onWindow("hashchange", () => setActiveId(hashSectionId())), [])
 
-  const filtered = useMemo(() => filterGuideSections(query), [query])
-  const groups = useMemo(() => GUIDE_GROUPS
-    .map(group => ({ group, items: filtered.filter(section => section.group === group) }))
-    .filter(({ items }) => items.length), [filtered])
-  const section = useMemo(() => filtered.find((s) => s.id === activeId) ?? filtered[0] ?? GUIDE_SECTIONS[0], [filtered, activeId])
+  const { filtered, groups } = useMemo(() => {
+    const filtered = filterGuideSections(query)
+    const groups = GUIDE_GROUPS.map(group => ({
+      group, items: filtered.filter(section => section.group === group),
+    })).filter(({ items }) => items.length)
+    return { filtered, groups }
+  }, [query])
+  const section = filtered.find(s => s.id === activeId) ?? filtered[0] ?? GUIDE_SECTIONS[0]
   const idxAll = GUIDE_SECTIONS.findIndex((s) => s.id === section.id)
   const prevSec = idxAll > 0 ? GUIDE_SECTIONS[idxAll - 1] : null
   const nextSec = idxAll >= 0 && idxAll < GUIDE_SECTIONS.length - 1 ? GUIDE_SECTIONS[idxAll + 1] : null
@@ -97,13 +100,11 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
     if (b.type === "callout") return <CalloutBlock key={idx} tone={b.tone} title={b.title} text={b.text} />
     if (b.type === "code") return <CodeBlock key={idx} title={b.title} lang={b.lang} code={b.code} site={site} />
     if (b.type === "table") return (
-      <div key={idx} className="overflow-x-auto rounded-lg border">
-        <DataGrid columns={
-          b.headers.map((h) => <TableHead key={h} className="whitespace-nowrap text-xs">{h}</TableHead>)
-        }>
-          {b.rows.map((row, r) => <TableRow key={r}>{row.map((c, j) => <TableCell key={j} className={`text-xs leading-relaxed ${j === 0 ? "font-medium text-foreground" : "text-muted-foreground"}`}>{c}</TableCell>)}</TableRow>)}
-        </DataGrid>
-      </div>
+      <FramedGrid key={idx} frameStyle="compact" columns={
+        b.headers.map((h) => <TableHead key={h} className="whitespace-nowrap text-xs">{h}</TableHead>)
+      }>
+        {b.rows.map((row, r) => <TableRow key={r}>{row.map((c, j) => <TableCell key={j} className={`text-xs leading-relaxed ${j === 0 ? "font-medium text-foreground" : "text-muted-foreground"}`}>{c}</TableCell>)}</TableRow>)}
+      </FramedGrid>
     )
     if (b.type === "steps") return stack({ key: idx, space: 2.5 },
       b.items.map((item, s) => (
@@ -152,7 +153,7 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
               className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${query === kw ? "border-primary bg-primary/10 font-medium text-primary" : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{kw}</button>
           ))}
         </Flow>
-        <Card className="gap-0 py-3">
+        {panelCard({ className: "gap-0 py-3" },
           <Stack className="px-2.5">
             {!filtered.length ? (
               <Stack space={2} className="px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></Stack>
@@ -170,11 +171,11 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
               </Stack>
             ))}
           </Stack>
-        </Card>
+        )}
       </aside>
 
       <Stack className="min-w-0 flex-1">
-        <Card className="gap-0 py-0">
+        {panelCard({ className: "gap-0 py-0" },
           <Stack space={3} className="border-b px-6 py-5">
             <Flow wrap>
               <Badge variant="outline" className="font-normal">{section.group}</Badge>
@@ -186,9 +187,9 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
                 {section.primaryActions.filter((a) => !a.adminOnly || isAdmin).map((a) => <Button key={a.path} size="sm" className="h-8 gap-1.5" onClick={() => runAction(a)}>{a.label}<ArrowRight className="size-3.5" /></Button>)}
               </Flow>
             )}
-          </Stack>
+          </Stack>,
           <Stack className="px-6 py-5">{section.blocks.map(renderBlock)}</Stack>
-        </Card>
+        )}
 
         <Columns gap={3}>
           {chapterLink(prevSec, true)}

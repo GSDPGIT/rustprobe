@@ -1,7 +1,7 @@
 import type { MatrixCell, MatrixTask, Node } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"
 import { type ComponentChildren, Action, Flow, Inline } from "./Layout"
-import { CountryFlag } from "./NodeSignals"
+import { nodeHeading } from "./NodeSignals"
 import { isInMaintenance } from "@/lib/readings"
 import { IconRefresh } from "./Glyphs"
 
@@ -36,8 +36,7 @@ export function matrixRow(node: Node, tasks: MatrixTask[], cells?: Record<string
     <td onPointerEnter={detail?.warm} onClick={open && (() => open(node.id))} className={heading}>
       <Flow>
         {dot && <span className={cn("size-2 shrink-0 rounded-full", dot)} />}
-        <CountryFlag code={node.country} />
-        <span className={detail ? "max-w-32 truncate sm:max-w-44" : "max-w-44 truncate"} title={detail && node.name}>{node.name}</span>
+        {nodeHeading(node, detail ? "max-w-32 truncate sm:max-w-44" : "max-w-44 truncate", Boolean(detail))}
       </Flow>
     </td>
     {summary}

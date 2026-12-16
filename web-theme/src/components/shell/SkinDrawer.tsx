@@ -1,5 +1,5 @@
 import { useSearchText, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
-import { Action } from "@/components/Layout"
+import { Action, type ComponentChildren } from "@/components/Layout"
 import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
 import { EDITIONS } from "@/lib/collection"
 import { IconPalette, IconX } from "@/components/Glyphs"
@@ -10,6 +10,8 @@ import "./skinLibrary.css"
 const editions = new Set<string>(EDITIONS.map(item => item.id))
 const library = [...STUDIO_SKINS.filter(item => editions.has(item.id)), ...STUDIO_SKINS.filter(item => !editions.has(item.id))]
 const groups = ["all", "multi", "wide"] as const
+const caption = (hint: string, name: ComponentChildren) =>
+  <div><small>{hint}</small>{name}</div>
 type Group = typeof groups[number]
 
 const includesSkin = (skin: StudioSkinDef, group: Group) =>
@@ -115,6 +117,8 @@ export function SkinDrawerPanel(props: DrawerProps) {
     const next = index < 0 ? (step < 0 ? pool.length - 1 : 0) : (index + step + pool.length) % pool.length
     onSelectLayout(pool[next].id)
   }
+  const spacing = (mode: Density, title: string) =>
+    <Action key={mode} data-spacing={mode} aria-pressed={props.density === mode} onClick={() => props.onDensity(mode)}>{title}</Action>
   const labels = [label("全部", "All", "すべて"), label("多列", "Grid", "グリッド"), label("宽行", "Wide", "ワイド")]
   const hint = label("搜索皮肤名称或风格…", "Search theme name or layout…", "テーマ名・スタイルを検索…")
 
@@ -123,31 +127,23 @@ export function SkinDrawerPanel(props: DrawerProps) {
     <aside className="rp-library" id="skin-library" ref={panel} tabIndex={-1} role="dialog" aria-modal="true"
       aria-label={label("右侧精选皮肤切换栏", "Curated Theme Switcher", "テーマを選ぶ")}>
       <header>
-        <div>
-          <small>RustProbe / {label("外观", "Appearance", "外観")}</small>
-          <h2>{label("皮肤库", "Themes", "テーマ")} <span>{library.length}</span></h2>
-        </div>
+        {caption(`RustProbe / ${label("外观", "Appearance", "外観")}`,
+          <h2>{label("皮肤库", "Themes", "テーマ")} <span>{library.length}</span></h2>)}
         <Action aria-label={label("收起皮肤栏", "Close theme drawer", "閉じる")} onClick={() => setOpen(false)}>
           <IconX className="size-4" />
         </Action>
       </header>
       <div className="rp-active-skin">
         <SampleTile skin={current} />
-        <div>
-          <small>{label("当前皮肤", "Current", "適用中")}</small>
-          <strong>{en ? current.nameEn : current.shortName}</strong>
-        </div>
+        {caption(label("当前皮肤", "Current", "適用中"), <strong>{en ? current.nameEn : current.shortName}</strong>)}
         <Action title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</Action>
         <Action title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</Action>
       </div>
       <div className="rp-density" role="group" aria-label={label("卡片密度", "Card density", "カード密度")}>
         <span>{label("卡片密度", "Density", "密度")}</span>
-        {(["comfortable", "standard", "compact"] as const).map((mode, i) =>
-          <Action key={mode} data-spacing={mode} aria-pressed={props.density === mode}
-            onClick={() => props.onDensity(mode)}>
-            {[label("舒适", "Roomy", "ゆったり"), label("标准", "Normal", "標準"), label("紧凑", "Dense", "コンパクト")][i]}
-          </Action>
-        )}
+        {spacing("comfortable", label("舒适", "Roomy", "ゆったり"))}
+        {spacing("standard", label("标准", "Normal", "標準"))}
+        {spacing("compact", label("紧凑", "Dense", "コンパクト"))}
       </div>
       <div className="rp-library-tools">
         <input type="search" value={query} aria-label={hint} placeholder={hint}

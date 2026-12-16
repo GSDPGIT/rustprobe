@@ -29,6 +29,8 @@ type SummaryInput = {
   nodes: Node[]; site: string; fxRates: FxRates | null
   stats: ReturnType<typeof summarizeFleet>
 }
+const amount = (content: ReactNode, title?: string) =>
+  <div title={title} className={title == null ? "tnum text-lg font-semibold tracking-tight" : "tnum truncate text-lg font-semibold tracking-tight"}>{content}</div>
 const mutedDot = <span className="text-muted-foreground">·</span>
 const subtleDot = <span className="text-sm font-normal text-muted-foreground">·</span>
 
@@ -51,11 +53,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, stats }: SummaryInput) {
           <Share2 className="size-3" /> 徽章
         </button>
       ),
-      value: (
-        <div className="tnum text-lg font-semibold tracking-tight">
-          {nodes.length - stats.offline} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span>
-        </div>
-      ),
+      value: amount(<>{nodes.length - stats.offline} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></>),
       detail: <>公开 {nodes.length - stats.private} · 私有 {stats.private}
         {stats.muted > 0 && <span className="text-cyan-600 dark:text-cyan-400"> · 维护 {stats.muted}</span>}
       </>,
@@ -89,12 +87,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, stats }: SummaryInput) {
       label: "月度总支出估算",
       title: spend.rateHint,
       action: <Wallet className="size-3.5 opacity-70" />,
-      value: (
-        <div className="tnum truncate text-lg font-semibold tracking-tight"
-          title={spend.rateHint ? `${spend.totalText}（${spend.rateHint}）` : spend.totalText}>
-          {spend.totalText}
-        </div>
-      ),
+      value: amount(spend.totalText, spend.rateHint ? `${spend.totalText}（${spend.rateHint}）` : spend.totalText),
       truncate: true,
       detail: spend.breakdownText,
       detailTitle: spend.breakdownText,

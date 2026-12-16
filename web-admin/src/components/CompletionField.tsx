@@ -1,6 +1,6 @@
 import { AnchorPanel } from "@/components/ui/AnchorPanel"
 import { Input } from "@/components/ui"
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
+import { createElement, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { Check, ChevronDown } from "lucide-react"
 import { zoneNames, zoneOffset } from "@/lib/displayUnits"
 
@@ -11,13 +11,20 @@ export const PickList = ({ compact, label, ...list }: ListProps) => (
   />
 )
 
-type EntryProps = React.ComponentProps<"div"> & { selected: boolean; small?: boolean }
-export const PickEntry = ({ selected, small, children, ...props }: EntryProps) => (
-  <div role="option" aria-selected={selected} {...props}>
-    {children}
-    {selected && <Check className={small ? "absolute right-2 size-3.5" : "absolute right-2 size-4"} />}
-  </div>
-)
+// Produce the native option directly. The ISO menu can have hundreds
+// of rows, but none of them own state or need their own component.
+type EntryProps = Pick<React.ComponentProps<"div">, "key" | "id" | "onMouseEnter" | "onClick"> & {
+  selected: boolean; active?: boolean; region?: boolean; compact?: boolean
+}
+export function pickEntry({ selected, active, region, compact, ...events }: EntryProps, ...cells: React.ReactNode[]) {
+  const style = region
+    ? `cursor-pointer pr-7 ${compact ? "text-xs" : "text-sm"} hover:bg-accent`
+    : `cursor-default pr-8 text-sm select-none ${active ? "bg-accent text-accent-foreground" : ""}`
+  const className = `relative flex items-center gap-2 rounded-sm py-1.5 pl-2 ${style}`
+  return createElement("div", { ...events, className, role: "option", "aria-selected": selected },
+    ...cells, selected && <Check className={region ? "absolute right-2 size-3.5" : "absolute right-2 size-4"} />)
+}
+
 export const itemDivider = <div className="my-1 h-px bg-border" />
 
 const preventFocus = (event: { preventDefault: () => void }) => event.preventDefault()
@@ -113,10 +120,13 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
         {rows.map((opt, idx) => (
           <div key={opt.value || "\0"}>
             {opt.value === "" && itemDivider}
-            <PickEntry id={`${menuId}-${idx}`} selected={opt.value === clean} onMouseEnter={() => focus(idx)} onClick={() => select(opt.value)} className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${idx === active ? "bg-accent text-accent-foreground" : ""}`}>
-              <span className={`truncate ${opt.value ? "" : "text-muted-foreground"}`}>{opt.value || p.empty}</span>
-              {opt.note && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{opt.note}</span>}
-            </PickEntry>
+            {pickEntry({
+              id: `${menuId}-${idx}`, selected: opt.value === clean, active: idx === active,
+              onMouseEnter: () => focus(idx), onClick: () => select(opt.value),
+            },
+              <span className={`truncate ${opt.value ? "" : "text-muted-foreground"}`}>{opt.value || p.empty}</span>,
+              opt.note && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{opt.note}</span>,
+            )}
           </div>
         ))}
         {novel && p.fresh && <p className="px-2 py-1.5 text-xs text-muted-foreground">{p.fresh(clean)}</p>}

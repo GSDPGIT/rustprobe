@@ -293,12 +293,11 @@ impl CpuSample {
     }
 
     fn delta(self, before: Self) -> CpuLoad {
-        let elapsed = self.total.saturating_sub(before.total);
-        if elapsed == 0 {
-            return (0.0, self.wait.map(|_| 0.0), self.stolen.map(|_| 0.0));
-        }
-        let ticks = elapsed as f32;
-        let percent = |amount: f32| (amount / ticks * 100.0).clamp(0.0, 100.0);
+        let ticks = self.total.saturating_sub(before.total) as f32;
+        let percent = |amount: f32| match ticks {
+            0.0 => 0.0,
+            _ => (amount / ticks * 100.0).clamp(0.0, 100.0),
+        };
         let extra = |current: Option<u64>, old: Option<u64>| {
             current.map(|n| percent(n.saturating_sub(old.unwrap_or(n)) as f32))
         };
@@ -314,8 +313,8 @@ impl CpuSample {
 }
 
 scenarios! {
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
     shared {
+        use anyhow::Context;
         use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
 
         use super::network::{epoch, valid_iface_name};
@@ -358,7 +357,7 @@ scenarios! {
                 (1.995, Some(2.104), Some(0.456)), [0.15, 0.12, 7.0], (1024, 512, Some(256)),
             );
 
-            let serialized = serde_json::to_value(&base).unwrap().to_string();
+            let serialized = serde_json::to_value(&base)?.to_string();
             for expected in [r#""cpu":2.0,"#, r#""cpu_steal":0.46,"#, r#""cpu_iowait":2.1,"#, r#""load":[0.15,0.12,7.0]"#, r#""mem_cached":256"#] {
                 assert!(serialized.contains(expected), "missing {expected} in {serialized}");
             }
@@ -397,8 +396,11 @@ scenarios! {
                 power_hours: None,
             }]);
             let copy = base.clone();
-            assert!(Arc::ptr_eq(copy.gpus.as_ref().unwrap(), base.gpus.as_ref().unwrap()));
-            let rich = serde_json::to_value(&base).unwrap().to_string();
+            assert!(Arc::ptr_eq(
+                copy.gpus.as_ref().context("copy lost GPU samples")?,
+                base.gpus.as_ref().context("missing source GPUs")?,
+            ));
+            let rich = serde_json::to_value(&base)?.to_string();
             for expected in [r#""containers_running":1"#, r#""cpu":1.26"#, r#""util":78.54"#, r#""temp":64.13"#] {
                 assert!(rich.contains(expected), "{rich}");
             }
@@ -406,8 +408,12 @@ scenarios! {
         }
 
         iface_spec_parsing_and_validation {
-            let parsed = Ifaces::parse(" wan , -eth0 , lan ,").unwrap();
-            assert_eq!(Collector::new(parsed).collect().iface, "wan,-eth0,lan");
+            let parsed = Ifaces::parse(" wan , -eth0 , lan ,").map_err(anyhow::Error::msg)?;
+            assert_eq!(Collector::new(parsed).collect().iface.as_ref(), "wan,-eth0,lan");
+            let mixed = Ifaces::parse("网卡,wan,-网卡,-lo").map_err(anyhow::Error::msg)?;
+            assert_eq!(mixed.matches_explicit("网卡"), Some(false));
+            assert_eq!(mixed.matches_explicit("wan"), Some(true));
+            assert_eq!(mixed.matches_explicit("eth0"), Some(false));
 
             #[cfg(not(windows))]
             for invalid in ["eth0 eth1", "eth0\t1", "-", "eth0,-", "--eth0"] {
@@ -415,10 +421,10 @@ scenarios! {
             }
             #[cfg(windows)]
             {
-                let win = Ifaces::parse(" Ethernet 2 , -Wi-Fi 2 , Local Area Connection ").unwrap();
-                assert_eq!(win.spec, "Ethernet 2,-Wi-Fi 2,Local Area Connection");
-                assert_eq!(win.only, vec!["Ethernet 2", "Local Area Connection"]);
-                assert_eq!(win.skip, vec!["Wi-Fi 2"]);
+                let win = Ifaces::parse(" Ethernet 2 , -Wi-Fi 2 , Local Area Connection ").map_err(anyhow::Error::msg)?;
+                assert_eq!(win.spec.as_ref(), "Ethernet 2,-Wi-Fi 2,Local Area Connection");
+                assert_eq!(win.names(false).collect::<Vec<_>>(), vec!["Ethernet 2", "Local Area Connection"]);
+                assert_eq!(win.names(true).collect::<Vec<_>>(), vec!["Wi-Fi 2"]);
                 for invalid in ["Ethernet\t2", "Wi-Fi\n2", "-", "Ethernet 2,-", "--Ethernet 2"] {
                     assert!(Ifaces::parse(invalid).is_err(), "{invalid:?} should fail");
                 }
@@ -441,21 +447,24 @@ scenarios! {
         }
 
         wireguard_and_warp_address_policy {
-            let parse = |s: &str| s.parse::<IpAddr>().unwrap();
-            assert!(lends_address("wg0", parse("2401:b60:1c::5")));
-            assert!(!lends_address("wg0", parse("203.0.113.9")));
-            assert!(!lends_address("wg0", parse("10.0.0.2")));
-            assert!(!lends_address("wg0", parse("fd00::2")));
-            assert!(!lends_address("docker0", parse("2001:db8::1")));
-            assert!(!lends_address("tailscale0", parse("2401:b60:1c::5")));
-            for iface in ["wgcf", "warp", "CloudflareWARP"] {
-                assert!(!lends_address(iface, parse("2606:4700:110:8a36::1")));
+            for (iface, raw, accepted) in [
+                ("wg0", "2401:b60:1c::5", true),
+                ("wg0", "203.0.113.9", false),
+                ("wg0", "10.0.0.2", false),
+                ("wg0", "fd00::2", false),
+                ("docker0", "2001:db8::1", false),
+                ("tailscale0", "2401:b60:1c::5", false),
+                ("warp", "2401:b60:1c::6", true),
+            ] {
+                assert_eq!(lends_address(iface, raw.parse()?), accepted, "{iface}: {raw}");
             }
-            assert!(lends_address("warp", parse("2401:b60:1c::6")));
+            for iface in ["wgcf", "warp", "CloudflareWARP"] {
+                assert!(!lends_address(iface, "2606:4700:110:8a36::1".parse()?));
+            }
 
             let mut pool = Addresses::default();
             for (iface, raw) in [("eth0", "10.0.0.2"), ("wg0", "10.9.0.2"), ("wg0", "2401:b60:1c::5")] {
-                let ip = parse(raw);
+                let ip = raw.parse()?;
                 if lends_address(iface, ip) {
                     pool.consider(ip, &[]);
                 }
@@ -526,6 +535,7 @@ scenarios! {
             let first = tracker.report("boot", Some(&[("eth0", 1000, 200)]), at);
             assert_eq!(tracker.report::<&str>("boot", None, at + Duration::from_secs(1)), first);
             let next = tracker.report("boot", Some(&[("eth0", 3000, 600)]), at + Duration::from_secs(2));
+            assert!(Arc::ptr_eq(&first.0, &next.0));
             assert_eq!(next, (first.0.clone(), 3000, 600, 1000, 200));
             let removed = tracker.report::<&str>("boot", Some(&[]), at + Duration::from_secs(3));
             assert_ne!(removed.0, first.0);

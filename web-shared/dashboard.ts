@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { readdirSync, readFileSync } from "node:fs"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { join } from "node:path"
+import { palette } from "./palette.ts"
 
 type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void
 type Asset = { type: "asset"; fileName: string; source: Uint8Array }
@@ -56,11 +57,11 @@ export function dashboard(root: string, adminFlags?: readonly string[]) {
   if (admin) proxy["/favicon.svg"] = target
   // Keep the admin selector in display order without rebuilding it on every boot.
   const catalog = adminFlags && [...new Set([...adminFlags.filter(c => codes.includes(c)), ...codes])].join(" ")
-  const config = {
+  return <Renderer, Styles>(renderer: Renderer, styles: Styles) => ({
+    plugins: [palette(admin), renderer, styles, flags],
     base,
     resolve: { alias: { "@": join(root, "src") } },
     server: { proxy },
     define: admin ? { __FLAG_CATALOG__: JSON.stringify({ path: base + path, catalog }) } : {},
-  }
-  return { config, flags }
+  })
 }
