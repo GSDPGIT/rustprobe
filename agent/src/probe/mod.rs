@@ -171,22 +171,24 @@ scenarios! {
 
         async fn serve(tls: Option<TlsAcceptor>) -> SocketAddr {
             let (listener, addr) = loopback().await;
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    match &tls {
-                        None => reply(stream, false).await,
-                        Some(server) => {
-                            let accept = server.accept(stream);
-                            tokio::spawn(async move {
-                                if let Ok(socket) = accept.await {
-                                    reply(socket, true).await;
-                                }
-                            });
-                        }
-                    }
-                }
-            });
+            tokio::spawn(accept_connections(listener, tls));
             addr
+        }
+
+        async fn accept_connections(listener: tokio::net::TcpListener, tls: Option<TlsAcceptor>) {
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Some(server) = &tls {
+                    tokio::spawn(reply_tls(server.accept(stream)));
+                } else {
+                    reply(stream, false).await;
+                }
+            }
+        }
+
+        async fn reply_tls(handshake: tokio_rustls::Accept<TcpStream>) {
+            if let Ok(socket) = handshake.await {
+                reply(socket, true).await;
+            }
         }
 
         async fn reply(mut socket: impl AsyncReadExt + AsyncWriteExt + Unpin, secure: bool) {

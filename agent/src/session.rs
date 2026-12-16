@@ -672,14 +672,12 @@ impl Replies {
         let mut warning = Some(HANDSHAKE_DEADLINE.as_millis());
         while !self.tx.is_closed() {
             ticks.tick().await;
-            match schedule.sample().await {
-                Some(sample) if !self.post(method, &sample).await => break,
-                Some(_) => {}
-                None => {
-                    if let Some(ms) = warning.take() {
-                        eprintln!("{}: DNS resolution exceeded {ms}ms; omitting sample", schedule.target());
-                    }
+            if let Some(sample) = schedule.sample().await {
+                if !self.post(method, &sample).await {
+                    break;
                 }
+            } else if let Some(ms) = warning.take() {
+                eprintln!("{}: DNS resolution exceeded {ms}ms; omitting sample", schedule.target());
             }
         }
     }

@@ -425,6 +425,12 @@ impl<S: AsyncRead + Unpin> Body<S> {
 }
 
 scenarios! {
+    shared {
+        async fn chunked(data: &str) -> Body<std::io::Cursor<Vec<u8>>> {
+            let bytes = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{data}");
+            Body::read_headers(std::io::Cursor::new(bytes.into_bytes())).await.expect("valid fixture headers")
+        }
+    }
     @check {
         configuration_accepts_only_named_local_targets_and_advertises_modes {
             let local: ExitTargets = serde_json::from_str(
@@ -532,21 +538,18 @@ scenarios! {
         }
 
         chunked_body_counts_payload_and_reports_short_and_malformed_samples {
-            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=bar\r\none\r\n4\r\ntwo!\r\n0\r\n\r\n";
-            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            let mut body = chunked("3;foo=bar\r\none\r\n4\r\ntwo!\r\n0\r\n\r\n").await;
             assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES);
             assert_eq!(body.next().await.unwrap(), 3);
             assert_eq!(body.next().await.unwrap(), 4);
             assert!(matches!(body.next().await, Err(ExitError::Incomplete)));
             assert_eq!(body.remaining, MAX_DOWNLOAD_BYTES - 7);
 
-            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n";
-            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            let mut body = chunked("3\r\none\r\n").await;
             body.chunk_framing_left = 2;
             assert!(matches!(body.next().await, Err(ExitError::Response)));
 
-            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\noneXX4\r\ntwo!";
-            let mut body = Body::read_headers(&response[..]).await.unwrap();
+            let mut body = chunked("3\r\noneXX4\r\ntwo!").await;
             assert_eq!(body.next().await.unwrap(), 3);
             assert!(matches!(body.next().await, Err(ExitError::Response)));
 

@@ -149,7 +149,7 @@
   }
 
   // Stable metadata and uptime bars are shared by history, matrix and live frames.
-  const FLEET = Array.from({ length: 30 }, (_, idx) => {
+  const blueprint = idx => {
     const id = idx + 1
     const spec = FLEET_BLUEPRINT[idx % FLEET_BLUEPRINT.length]
     const wave = Math.floor(idx / FLEET_BLUEPRINT.length) + 1
@@ -158,23 +158,27 @@
     const up = spec.state === "ok" || (spec.state === "maint" && !maint)
     const sla = spec.state === "fresh" ? { sla_30d: null, uptime_bars: null } : slaSeriesOf(id, spec.state)
     return { ...spec, id, name, maint, up, sla, host: OS_PROFILES[idx % OS_PROFILES.length], ...capacityOf(id) }
-  })
+  }
 
   const servicesFor = id => SVC_PRESETS[id === 5 ? 2 : id]
-  const extrasForNode = (id, now) => {
+  const gpuSample = (id, now) => {
     const slot = Math.floor(now / 2)
-    const out = {}
     if (id === 1 || id === 13) {
       const util = +(62 + 26 * prng(id, 201, slot)).toFixed(1)
-      out.gpus = [{ name: "NVIDIA GeForce RTX 4090", util, mem_used: Math.round(18.4 * GB), mem_total: 24 * GB, temp: +(56 + util * 0.22).toFixed(1), power_w: +(265 + util * 1.1).toFixed(0) }]
+      return [{ name: "NVIDIA GeForce RTX 4090", util, mem_used: Math.round(18.4 * GB), mem_total: 24 * GB, temp: +(56 + util * 0.22).toFixed(1), power_w: +(265 + util * 1.1).toFixed(0) }]
     } else if (id === 7) {
       const u0 = +(45 + 35 * prng(id, 202, slot)).toFixed(1)
       const u1 = +(38 + 30 * prng(id, 203, slot)).toFixed(1)
-      out.gpus = [
+      return [
         { name: "NVIDIA Tesla T4 #0", util: u0, mem_used: Math.round(11.2 * GB), mem_total: 16 * GB, temp: +(52 + u0 * 0.2).toFixed(1), power_w: 58 },
         { name: "NVIDIA Tesla T4 #1", util: u1, mem_used: Math.round(9.6 * GB), mem_total: 16 * GB, temp: +(49 + u1 * 0.2).toFixed(1), power_w: 52 },
       ]
     }
+  }
+
+  // Inventory is static in the preview. Only GPU readings depend on the clock.
+  const inventory = id => {
+    const out = {}
     const cRows = CONTAINER_PRESETS[id === 5 ? 2 : id]
     if (cRows) {
       out.containers = cRows.map(([name, image, state, status, cpu, memMb]) => ({ name, image, state, status, cpu, mem: memMb * MB }))
@@ -219,52 +223,77 @@
     return cc === "AU" ? 155 + tid * 15 : 195 + tid * 18
   }
 
-  const renderNode = (entry, now, fast = false) => {
+  // One projection per wire shape; never copy slow hardware into the two-second frame.
+  const project = (...keys) => row => {
+    const fields = {}
+    for (const key of keys) fields[key] = row[key]
+    return fields
+  }
+  const readings = project("uptime", "cpu", "cpu_steal", "cpu_iowait", "load", "mem_used", "mem_cached",
+    "net_rx", "net_tx", "disk_used", "disk_read", "disk_write", "swap_used", "tcp", "udp", "procs", "temp", "oom_kills")
+  const transfer = project("day_rx", "day_tx", "month_rx", "month_tx", "month_used", "total_rx", "total_tx")
+
+  const FLEET = Array.from({ length: 30 }, (_, index) => {
+    const entry = blueprint(index)
     const { country, group, cycle, currency, price, expires, remark, state, up, maint, sla, memCap, diskCap } = entry
     const base = entry.id % 3 === 0 ? 1000 : 1024
     const monthRx = 2 * Math.round(prng(entry.id, 8) * 400) * GB
     const totalRx = monthRx * 6
-    const smp = synthSample(entry.id, now)
     const memUsed = Math.round(memCap * (0.22 + 0.48 * prng(entry.id, 9)))
     const memCached = Math.round((memCap - memUsed) * (0.35 + 0.35 * prng(entry.id, 31)))
     const diskUsed = Math.round(diskCap * (0.14 + 0.78 * prng(entry.id, 10)))
-    const disks = !fast && up && (diskCap >= 200 * GB
+    const disks = up && (diskCap >= 200 * GB
         ? [
             { mount: "/", fs: "ext4", total: 40 * GB, used: Math.round(40 * GB * (0.25 + 0.35 * prng(entry.id, 32))) },
             { mount: country === "CN" ? "/mnt/zfs-pool" : "/data", fs: country === "CN" ? "zfs" : "xfs", total: diskCap - 40 * GB, used: Math.max(0, diskUsed - Math.round(12 * GB)) },
           ]
         : [{ mount: "/", fs: "ext4", total: diskCap, used: diskUsed }])
 
-    const metrics = up
-      ? {
-          cpu: smp.cpu, cpu_steal: smp.cpu_steal, cpu_iowait: smp.cpu_iowait,
-          disk_read: smp.disk_read, disk_write: smp.disk_write, disk_total: diskCap, disk_used: diskUsed, disks,
-          load: [+(smp.cpu / 45).toFixed(2), +(smp.cpu / 55).toFixed(2), +(smp.cpu / 65).toFixed(2)],
-          mem_cached: memCached, mem_total: memCap, mem_used: memUsed,
-          month_rx: monthRx, month_tx: monthRx / 2, net_rx: smp.rx, net_tx: smp.tx,
-          procs: 90 + entry.id, swap_total: GB, swap_used: Math.round(GB * 0.12),
-          tcp: 24 + entry.id * 2, temp: smp.temp, total_rx: totalRx, total_tx: totalRx / 2,
-          udp: 6 + (entry.id % 9), uptime: 86400 * (12 + entry.id) + (now % 86400),
-          ...(fast ? { oom_kills: servicesFor(entry.id)?.[0] } : extrasForNode(entry.id, now)),
-        }
-      : null
+    const devices = up ? inventory(entry.id) : null
+    const quick = { oom_kills: devices?.oom_kills }
+    const metrics = (now, fast, smp = synthSample(entry.id, now)) => ({
+      cpu: smp.cpu, cpu_steal: smp.cpu_steal, cpu_iowait: smp.cpu_iowait,
+      disk_read: smp.disk_read, disk_write: smp.disk_write, disk_total: diskCap, disk_used: diskUsed, disks,
+      load: [+(smp.cpu / 45).toFixed(2), +(smp.cpu / 55).toFixed(2), +(smp.cpu / 65).toFixed(2)],
+      mem_cached: memCached, mem_total: memCap, mem_used: memUsed,
+      month_rx: monthRx, month_tx: monthRx / 2, net_rx: smp.rx, net_tx: smp.tx,
+      procs: 90 + entry.id, swap_total: GB, swap_used: Math.round(GB * 0.12),
+      tcp: 24 + entry.id * 2, temp: smp.temp, total_rx: totalRx, total_tx: totalRx / 2,
+      udp: 6 + (entry.id % 9), uptime: 86400 * (12 + entry.id) + (now % 86400),
+      ...(fast ? quick : { gpus: gpuSample(entry.id, now), ...devices }),
+    })
 
-    return {
-      id: entry.id, name: entry.name, sort: entry.id, public: true, online: up, mute_until: maint ? now + 7200 : 0,
+    const mute = now => maint ? now + 7200 : 0
+    const seen = now => state === "fresh"
+      ? { last_seen: 0, last_seen_ago: null }
+      : { last_seen: up ? now : now - DOWN_SEC, last_seen_ago: up ? 0 : DOWN_SEC }
+    const traffic = {
+      month_rx: monthRx, month_tx: monthRx / 2, month_used: monthRx * 1.5,
+      day_rx: Math.round(monthRx / 20), day_tx: Math.round(monthRx / 40), total_rx: totalRx, total_tx: totalRx / 2,
+    }
+    const totals = transfer(traffic)
+    const render = now => ({
+      id: entry.id, name: entry.name, sort: entry.id, public: true, online: up, mute_until: mute(now),
       ...(entry.id === 2 ? { net_diag: "port_blocked", rbl_hits: ["bl.spamcop.net"] } : {}),
       ...(entry.id === 3 ? { net_diag: "ip_blocked" } : {}),
-      metrics, country, group, public_remark: remark, ...sla, ...entry.host,
+      metrics: up ? metrics(now, false) : null, country, group, public_remark: remark, ...sla, ...entry.host,
       cpu_name: entry.id % 2 === 0 ? "AMD EPYC 9654 96-Core Processor" : "Intel(R) Xeon(R) Gold 6430",
       cpu_cores: 2 + (entry.id % 8), mem_total: memCap, swap_total: GB, disk_total: diskCap, agent_version: "0.1.0",
-      ...(state === "fresh" ? { last_seen: 0, last_seen_ago: null } : { last_seen: up ? now : now - DOWN_SEC, last_seen_ago: up ? 0 : DOWN_SEC }),
+      ...seen(now),
       billing_cycle: cycle, currency, price, expires_at: expires === null ? null : isoDate(expires), expires_in: expires,
       traffic_limit: entry.id === 12 ? 0 : base === 1000 ? 1e12 : 1024 * GB,
       traffic_base: base, traffic_mode: "sum", traffic_reset_day: (entry.id % 28) + 1,
       month_start: `${isoDate(0).slice(0, 8)}01`,
-      month_rx: monthRx, month_tx: monthRx / 2, month_used: monthRx * 1.5,
-      day_rx: Math.round(monthRx / 20), day_tx: Math.round(monthRx / 40), total_rx: totalRx, total_tx: totalRx / 2,
+      ...traffic,
+    })
+    const delta = (now, full) => {
+      const patch = { id: entry.id, online: up, ...seen(now), mute_until: mute(now), ...totals }
+      if (full) patch.node = render(now)
+      else patch.fast = up ? readings(metrics(now, true)) : null
+      return patch
     }
-  }
+    return Object.assign(entry, { render, delta })
+  })
 
   const incidentList = (now) => [
     {
@@ -325,7 +354,7 @@
   const statusPageData = (slug, url, now = unixNow(), roster = FLEET.slice(0, 10)) => {
     const page = pageInfo(slug, url)
     const nodes = roster.map(entry => {
-      const row = renderNode(entry, now)
+      const row = entry.render(now)
       return page.show_hardware ? row : stripHardware(row)
     })
     return { page, fleet_sla_30d: +meanSla(nodes, 99.96), nodes, incidents: incidentList(now), matrix: matrixPayload(url, roster) }
@@ -344,28 +373,12 @@
 
   const fleetSnapshot = () => {
     const now = unixNow()
-    return { admin: false, nodes: FLEET.map((e) => renderNode(e, now)), incidents: incidentList(now) }
+    return { admin: false, nodes: FLEET.map((e) => e.render(now)), incidents: incidentList(now) }
   }
 
-  // One projection per wire shape; never copy slow hardware into the two-second frame.
-  const project = (...keys) => row => {
-    const fields = {}
-    for (const key of keys) fields[key] = row[key]
-    return fields
-  }
-  const counters = project("id", "online", "last_seen", "last_seen_ago", "mute_until",
-    "day_rx", "day_tx", "month_rx", "month_tx", "month_used", "total_rx", "total_tx")
-  const readings = project("uptime", "cpu", "cpu_steal", "cpu_iowait", "load", "mem_used", "mem_cached",
-    "net_rx", "net_tx", "disk_used", "disk_read", "disk_write", "swap_used", "tcp", "udp", "procs", "temp", "oom_kills")
   const deltaPayload = fullSync => {
     const ts = unixNow()
-    const upserts = FLEET.map(entry => {
-      const node = renderNode(entry, ts, !fullSync)
-      const patch = counters(node)
-      if (fullSync) patch.node = node
-      else patch.fast = node.metrics && readings(node.metrics)
-      return patch
-    })
+    const upserts = FLEET.map(entry => entry.delta(ts, fullSync))
     return { type: "delta", ts, upserts, removed: [] }
   }
 
@@ -584,7 +597,7 @@
       const target = FLEET.find((x) => x.id === +hit[1])
       if (!target) return respondText(404, "节点不存在")
       const now = unixNow()
-      const row = renderNode(target, now)
+      const row = target.render(now)
       const maint = row.mute_until > now
       const dot = maint ? "#38bdf8" : row.online ? "#10b981" : "#f43f5e"
       const m = row.metrics

@@ -20,40 +20,42 @@ impl Refresh {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-use super::{shared, GpuInfo, Samples, SmartInfo};
+pub(super) use sensors::{device_poll, DeviceFeed, GPU_CADENCE};
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) const GPU_CADENCE: Duration = Duration::from_secs(3);
+mod sensors {
+    use super::{Background, Duration, Instant, Refresh};
+    use crate::collect::{shared, GpuInfo, Samples, SmartInfo};
 
-#[cfg(any(windows, target_os = "macos"))]
-type Devices = (Samples<GpuInfo>, Samples<SmartInfo>, Option<f32>);
+    pub(in crate::collect) const GPU_CADENCE: Duration = Duration::from_secs(3);
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(super) type DeviceFeed = Background<Devices>;
+    type Devices = (Samples<GpuInfo>, Samples<SmartInfo>, Option<f32>);
 
-// None means the driver skipped this poll; Some(empty) clears a device list.
-// Both the background slot and outgoing metrics borrow the same sample storage.
-#[cfg(any(windows, target_os = "macos"))]
-pub(super) fn device_poll(
-    mut read: impl FnMut(Instant, bool) -> (Option<Vec<GpuInfo>>, Option<Vec<SmartInfo>>),
-) -> impl FnMut(Instant) -> Devices {
-    let mut refresh = Refresh::default();
-    let mut sensors = Devices::default();
-    move |now| {
-        let (video, storage) = read(now, refresh.due(now, Duration::from_secs(600)));
-        if video.is_some() || storage.is_some() {
-            let (gpus, disks, hottest) = &mut sensors;
-            if let Some(list) = video {
-                *gpus = shared(list);
+    pub(in crate::collect) type DeviceFeed = Background<Devices>;
+
+    // None means the driver skipped this poll; Some(empty) clears a device list.
+    // Both the background slot and outgoing metrics borrow the same sample storage.
+    pub(in crate::collect) fn device_poll(
+        mut read: impl FnMut(Instant, bool) -> (Option<Vec<GpuInfo>>, Option<Vec<SmartInfo>>),
+    ) -> impl FnMut(Instant) -> Devices {
+        let mut refresh = Refresh::default();
+        let mut sensors = Devices::default();
+        move |now| {
+            let (video, storage) = read(now, refresh.due(now, Duration::from_secs(600)));
+            if video.is_some() || storage.is_some() {
+                let (gpus, disks, hottest) = &mut sensors;
+                if let Some(list) = video {
+                    *gpus = shared(list);
+                }
+                if let Some(list) = storage {
+                    *disks = shared(list);
+                }
+                let gpu = gpus.iter().flat_map(|list| list.iter().filter_map(|g| g.temp));
+                let disk = disks.iter().flat_map(|list| list.iter().filter_map(|s| s.temp));
+                *hottest = gpu.chain(disk).reduce(f64::max).map(|t| t as f32);
             }
-            if let Some(list) = storage {
-                *disks = shared(list);
-            }
-            let gpu = gpus.iter().flat_map(|list| list.iter().filter_map(|g| g.temp));
-            let disk = disks.iter().flat_map(|list| list.iter().filter_map(|s| s.temp));
-            *hottest = gpu.chain(disk).reduce(f64::max).map(|t| t as f32);
+            sensors.clone()
         }
-        sensors.clone()
     }
 }
 

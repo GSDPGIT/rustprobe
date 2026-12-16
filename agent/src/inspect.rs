@@ -5,7 +5,7 @@
 
 use crate::{
     collect::{RouteInfo, ServiceStatus, UnlockInfo},
-    session::periodic,
+    session::cadence,
     transport::*,
 };
 use std::{
@@ -95,42 +95,42 @@ pub fn respawn_inspector(
     }
 
     if !targets.is_empty() {
-        let state = shared.clone();
-        handles.spawn(periodic(Duration::ZERO, SERVICE_CHECK_INTERVAL, async move || {
-            let fresh = check_all_services(&targets).await;
-            if let Ok(mut snapshot) = state.lock() {
-                snapshot.services = fresh;
-            }
-        }));
+        let sample = async move || check_all_services(&targets).await;
+        handles.spawn(refresh(shared.clone(), Feed::Services, sample, |s| &mut s.services));
     }
 
-    let delay = |seconds| if immediate { Duration::ZERO } else { Duration::from_secs(seconds) };
+    let deep = |seconds| Feed::Deep(if immediate { Duration::ZERO } else { Duration::from_secs(seconds) });
     if cfg.enable_route_check {
-        handles.spawn(refresh_deep(shared.clone(), delay(12), probe_carrier_routes, |s| &mut s.routes));
+        handles.spawn(refresh(shared.clone(), deep(12), probe_carrier_routes, |s| &mut s.routes));
     }
     if cfg.enable_unlock_check {
-        let (state, tls, wait) = (shared.clone(), tls_cfg.clone(), delay(16));
-        handles.spawn(async move {
-            refresh_deep(state, wait, || probe_unlocks(&tls), |s| &mut s.unlocks).await;
-        });
+        let tls = tls_cfg.clone();
+        let sample = async move || probe_unlocks(&tls).await;
+        handles.spawn(refresh(shared.clone(), deep(16), sample, |s| &mut s.unlocks));
     }
 }
 
-// Retain the last successful deep snapshot on an empty sample. Services
-// deliberately differ: their current snapshot may legitimately be empty.
-async fn refresh_deep<T, F: std::future::Future<Output = Vec<T>>>(
+enum Feed {
+    Services,
+    Deep(Duration),
+}
+
+// A deep poll retains the last good snapshot on empty reads. An empty service
+// list is itself a result. Never hold the shared lock across a poll.
+async fn refresh<T>(
     state: SharedInspector,
-    delay: Duration,
-    read: impl Fn() -> F,
+    feed: Feed,
+    read: impl AsyncFn() -> Vec<T>,
     field: fn(&mut InspectorSnapshot) -> &mut Vec<T>,
 ) {
-    // The TLS reader borrows its configuration for the whole worker.
-    // Await that reader directly rather than lending it to a nested future.
-    let mut timer = crate::session::cadence(delay, DEEP_PROBE_INTERVAL);
+    let mut timer = match feed {
+        Feed::Services => cadence(Duration::ZERO, SERVICE_CHECK_INTERVAL),
+        Feed::Deep(delay) => cadence(delay, DEEP_PROBE_INTERVAL),
+    };
     loop {
         timer.tick().await;
         let fresh = read().await;
-        if !fresh.is_empty() {
+        if !fresh.is_empty() || matches!(feed, Feed::Services) {
             if let Ok(mut snapshot) = state.lock() {
                 *field(&mut snapshot) = fresh;
             }
@@ -140,7 +140,7 @@ async fn refresh_deep<T, F: std::future::Future<Output = Vec<T>>>(
 
 // ---- 1. Service / Process / Port Health Watcher ----
 
-fn is_safe_identifier(s: &str) -> bool {
+pub(crate) fn is_safe_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && !s.starts_with('-')

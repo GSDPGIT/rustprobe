@@ -286,6 +286,10 @@ pub fn installation_id(dir: &Path, create: bool) -> anyhow::Result<String> {
     Ok(id.to_owned())
 }
 
+fn valid_identity(identity: &OpsIdentity) -> bool {
+    valid_audience(&identity.node) && valid_audience(&identity.deployment)
+}
+
 fn valid_audience(value: &str) -> bool {
     value.len() == 43 && URL_SAFE_NO_PAD.decode(value).is_ok_and(|bytes| bytes.len() == 32)
 }
@@ -337,7 +341,7 @@ impl OpsVerifier {
             .and_then(|v| v.get("req_id").and_then(|r| r.as_str()).map(str::to_owned))
             .unwrap_or_default();
 
-        if !valid_audience(&self.identity.node) || !valid_audience(&self.identity.deployment) {
+        if !valid_identity(&self.identity) {
             return Err(OpsResult::err(untrusted_req_id, "Agent signing identity is unavailable"));
         }
         let Some(pubkey) = self.pinned_pubkey else {
@@ -439,23 +443,23 @@ pub fn generate_signing_key(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn supported_operation(action: &str, target: &str) -> bool {
+    match action {
+        "inspect_top" => target.is_empty(),
+        "restart_unit" => matches!(
+            target.split_once(':'),
+            Some(("docker" | "systemd" | "win_svc", name)) if valid_unit_token(name)
+        ),
+        "upgrade_agent" => target.is_empty() || parse_semver(target).is_some(),
+        _ => false,
+    }
+}
+
 pub fn sign_operation(key: &Path, identity_path: &Path, action: &str, target: &str) -> anyhow::Result<()> {
-    let identity: OpsIdentity = serde_json::from_reader(fs::File::open(identity_path)?)?;
-    anyhow::ensure!(
-        valid_audience(&identity.node) && valid_audience(&identity.deployment),
-        "invalid node or deployment audience in the trusted identity file"
-    );
-    anyhow::ensure!(
-        (action == "inspect_top" && target.is_empty())
-            || (action == "restart_unit"
-                && target.split_once(':').is_some_and(|(kind, name)| {
-                    matches!(kind, "docker" | "systemd" | "win_svc")
-                        && valid_unit_token(name)
-                        && !name.starts_with('-')
-                }))
-            || (action == "upgrade_agent" && (target.is_empty() || parse_semver(target).is_some())),
-        "unsupported operation or target"
-    );
+    use anyhow::ensure;
+    let identity = serde_json::from_reader(fs::File::open(identity_path)?)?;
+    ensure!(valid_identity(&identity), "invalid node or deployment audience in the trusted identity file");
+    ensure!(supported_operation(action, target), "unsupported operation or target");
     let text = fs::read_to_string(key)?;
     let encoded: String = text.lines().filter(|line| !line.starts_with("-----")).map(str::trim).collect();
     let pkcs8 = B64_STD.decode(encoded)?;
@@ -1021,11 +1025,7 @@ async fn netstat() -> Vec<OpsPort> {
 // ---- Action 2: Safe Whitelisted Unit / Container Restart ----
 
 fn valid_unit_token(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && s.len() <= 64
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+    !matches!(s, "." | "..") && crate::inspect::is_safe_identifier(s)
 }
 
 enum RestartFailure {
@@ -1055,7 +1055,7 @@ async fn restart_whitelisted_unit(raw_target: &str, allowlist: &[String]) -> Res
         .ok_or_else(|| "重启目标格式须为 docker:<容器名>、systemd:<服务名> 或 win_svc:<服务名>".to_owned())?;
 
     let name = name.trim();
-    if !valid_unit_token(name) || name.starts_with('-') {
+    if !valid_unit_token(name) {
         return Err("目标名称包含非法字符".into());
     }
 
@@ -1173,6 +1173,22 @@ async fn restart_container_socket(name: &str) -> Result<String, RestartFailure> 
 scenarios! {
     #[allow(clippy::unwrap_used)]
     shared {
+        fn test_key() -> (Ed25519KeyPair, [u8; 32]) {
+            let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+            let public = key.public_key().as_ref().try_into().unwrap();
+            (key, public)
+        }
+
+        fn signed(key: &Ed25519KeyPair, public: &str, payload: &OpsPayload) -> OpsExecParams {
+            let bytes = serde_json::to_vec(payload).unwrap();
+            OpsExecParams {
+                payload_b64: URL_SAFE_NO_PAD.encode(&bytes),
+                sig_b64: URL_SAFE_NO_PAD.encode(key.sign(&bytes).as_ref()),
+                pubkey_b64: public.to_owned(),
+            }
+        }
+
         async fn handle_ops_exec(verifier: &OpsVerifier, params: OpsExecParams) -> OpsResult {
             handle_ops_exec_with_upgrade(verifier, params, None).await.0
         }
@@ -1180,17 +1196,10 @@ scenarios! {
 
     @task {
         a_recorded_request_can_be_retried_after_agent_restart {
-            let rng = SystemRandom::new();
-            let mut random_name = [0u8; 16];
-            rng.fill(&mut random_name).unwrap();
-            let dir =
-                std::env::temp_dir().join(format!("rustprobe-ops-test-{}", URL_SAFE_NO_PAD.encode(random_name)));
-            fs::create_dir(&dir).unwrap();
-            let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
-            let public_key = pair.public_key().as_ref().try_into().unwrap();
+            let dir = crate::scratch::TempDir::new("ops-test");
+            let (pair, public_key) = test_key();
             let identity = identity_for("node-token", "wss://example.com/api/agent/ws", "install-fixture");
-            let verifier = || OpsVerifier::new(Some(public_key), identity.clone(), Some(dir.clone()), vec![]);
+            let verifier = || OpsVerifier::new(Some(public_key), identity.clone(), Some(dir.0.clone()), vec![]);
             let payload = OpsPayload {
                 v: 2,
                 req_id: "durable-fixture".into(),
@@ -1200,15 +1209,7 @@ scenarios! {
                 target: "systemd:fixture.service".into(),
                 exp: unix_now() + 120,
             };
-            let sign = |payload: &OpsPayload| {
-                let bytes = serde_json::to_vec(payload).unwrap();
-                OpsExecParams {
-                    payload_b64: URL_SAFE_NO_PAD.encode(&bytes),
-                    sig_b64: URL_SAFE_NO_PAD.encode(pair.sign(&bytes).as_ref()),
-                    pubkey_b64: String::new(),
-                }
-            };
-
+            let sign = |payload: &OpsPayload| signed(&pair, "", payload);
             let first = handle_ops_exec(&verifier(), sign(&payload)).await;
             assert_eq!(first.status, "finished");
             assert!(first.error.contains("ALLOWLIST"));
@@ -1217,16 +1218,12 @@ scenarios! {
             let different = OpsPayload { target: "systemd:other.service".into(), ..payload };
             let rejected = handle_ops_exec(&verifier(), sign(&different)).await;
             assert_eq!(rejected.status, "rejected");
-            fs::remove_dir_all(dir).unwrap();
         }
     }
 
     @check {
         ed25519_ops_verifies_signature_audience_and_max_ttl {
-            let rng = SystemRandom::new();
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            let (kp, pub_bytes) = test_key();
             let pub_b64 = URL_SAFE_NO_PAD.encode(pub_bytes);
 
             let parsed_pub = parse_admin_pubkey(&pub_b64).unwrap();
@@ -1245,13 +1242,7 @@ scenarios! {
                 target: String::new(),
                 exp: now + 60,
             };
-            let payload_bytes = serde_json::to_vec(&payload).unwrap();
-            let sig = kp.sign(&payload_bytes);
-            let valid_env = OpsExecParams {
-                payload_b64: URL_SAFE_NO_PAD.encode(&payload_bytes),
-                sig_b64: URL_SAFE_NO_PAD.encode(sig.as_ref()),
-                pubkey_b64: pub_b64.clone(),
-            };
+            let valid_env = signed(&kp, &pub_b64, &payload);
             assert!(unpinned.verify(&valid_env, now).is_err());
 
             let verifier = OpsVerifier::new(Some(pub_bytes), identity, None, vec![]);
@@ -1280,14 +1271,8 @@ scenarios! {
             assert!(verifier.verify(&tampered_env, now).is_err());
 
             // Old signatures can retrieve journal entries after expiration, but future TTL is bounded.
-            let expired_bytes =
-                serde_json::to_vec(&OpsPayload { req_id: "req-003".into(), exp: now + 600, ..payload }).unwrap();
-            let exp_sig = kp.sign(&expired_bytes);
-            let expired_env = OpsExecParams {
-                payload_b64: URL_SAFE_NO_PAD.encode(&expired_bytes),
-                sig_b64: URL_SAFE_NO_PAD.encode(exp_sig.as_ref()),
-                pubkey_b64: pub_b64,
-            };
+            let expired = OpsPayload { req_id: "req-003".into(), exp: now + 600, ..payload };
+            let expired_env = signed(&kp, &pub_b64, &expired);
             let exp_err = verifier.verify(&expired_env, now).unwrap_err();
             assert!(exp_err.error.contains("300s"), "{}", exp_err.error);
         }
@@ -1297,13 +1282,15 @@ scenarios! {
             assert!(!valid_unit_token(""));
             assert!(!valid_unit_token("."));
             assert!(!valid_unit_token(".."));
+            for name in ["-n", "x/y", "x:y", "x ", "服务"] {
+                assert!(!valid_unit_token(name), "{name}");
+            }
+            assert!(supported_operation("restart_unit", "systemd:proxy@1.service"));
+            assert!(!supported_operation("restart_unit", "systemd:-n"));
         }
 
         signed_release_verifier_enforces_ed25519_sha256_and_semver {
-            let rng = SystemRandom::new();
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+            let (kp, pub_bytes) = test_key();
 
             let binary = b"\x7fELFfake-rustprobe-agent-binary";
             let asset = "rustprobe-agent-x86_64-unknown-linux-musl";
