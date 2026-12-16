@@ -1,6 +1,6 @@
 import { lazyWidget, poll, useSearchText, useShortcut, useOnMount } from "@/lib/lifetime"
 import { onWindow, whileVisible } from "../../web-shared/viewport"
-import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack } from "@/components/Layout"
+import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack, stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { CSSProperties } from "preact"
 import { api, bucketBy, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
@@ -275,20 +275,18 @@ export const App = () => {
       const byReg = bucketBy(visibleNodes, (n) => normalizeRegionCode(n.country))
       const secs = [...byReg.entries()].sort((a, b) => (a[0] === "" && b[0] !== "" ? 1 : b[0] === "" && a[0] !== "" ? -1 : b[1].length - a[1].length || a[0].localeCompare(b[0])))
       if (secs.length >= 2) {
-        return (
-          <Stack space={5}>
-            {secs.map(([cc, list]) => (
-              <section key={`sec=${cc}`} className="space-y-2.5">
-                <Flow split className="px-1">
-                  <Flow className="text-xs font-semibold text-foreground">
-                    {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
-                    <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
-                  </Flow>
+        return stack({ space: 5 },
+          secs.map(([cc, list]) => (
+            <section key={`sec=${cc}`} className="space-y-2.5">
+              <Flow split className="px-1">
+                <Flow className="text-xs font-semibold text-foreground">
+                  {cc && <CountryFlag code={cc} />}<span>{cc ? countryDisplayName(cc, lang) : t("unknownRegion")}</span>{cc && <span className="font-mono text-[10px] font-normal text-muted-foreground">{cc}</span>}
+                  <span className="tnum rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">{list.filter((n) => n.online).length}/{list.length} {t("online")}</span>
                 </Flow>
-                {cardsOf(list)}
-              </section>
-            ))}
-          </Stack>
+              </Flow>
+              {cardsOf(list)}
+            </section>
+          )),
         )
       }
     }

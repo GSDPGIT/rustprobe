@@ -139,38 +139,39 @@ pub(super) fn run_cmd_bounded(program: &str, args: &[&str], deadline: Duration) 
     None
 }
 
-#[test]
-fn polling_deadlines_follow_actual_samples_and_changed_intervals() {
-    let mut refresh = Refresh::default();
-    let start = Instant::now();
-    let gap = Duration::from_secs(10);
-    assert!(refresh.due(start, gap));
-    assert!(!refresh.due(start + gap / 2, gap));
-    assert!(refresh.due(start + gap, gap));
-    assert!(!refresh.due(start, gap));
-    assert!(refresh.due(start + gap * 3, gap));
-    assert!(!refresh.due(start + gap * 3, gap));
-    assert!(refresh.due(start + gap * 3 + gap / 2, gap / 2));
-}
+scenarios!(@group check (mut refresh = Refresh::default()) {
+    polling_deadlines_follow_actual_samples_and_changed_intervals {
+        let start = Instant::now();
+        let gap = Duration::from_secs(10);
+        assert!(refresh.due(start, gap));
+        assert!(!refresh.due(start + gap / 2, gap));
+        assert!(refresh.due(start + gap, gap));
+        assert!(!refresh.due(start, gap));
+        assert!(refresh.due(start + gap * 3, gap));
+        assert!(!refresh.due(start + gap * 3, gap));
+        assert!(refresh.due(start + gap * 3 + gap / 2, gap / 2));
+    }
+});
 
 #[cfg(any(windows, target_os = "macos"))]
-#[test]
-fn device_cache_expires_at_ten_minutes_and_accepts_an_empty_refresh() {
-    let start = Instant::now();
-    let mut poll = device_poll(|at, due| {
-        let disks = due.then(|| {
-            let sample = super::hw_parsers::parse_smartctl_json(
-                "fixture",
-                br#"{"model_name":"disk","temperature":{"current":41}}"#,
-            );
-            sample.filter(|_| at == start).into_iter().collect()
+scenarios!(@group check {
+    device_cache_expires_at_ten_minutes_and_accepts_an_empty_refresh {
+        let start = Instant::now();
+        let mut poll = device_poll(|at, due| {
+            let disks = due.then(|| {
+                let sample = super::hw_parsers::parse_smartctl_json(
+                    "fixture",
+                    br#"{"model_name":"disk","temperature":{"current":41}}"#,
+                );
+                sample.filter(|_| at == start).into_iter().collect()
+            });
+            (None, disks)
         });
-        (None, disks)
-    });
-    let first = poll(start);
-    let cached = poll(start + Duration::from_secs(599));
-    assert_eq!(first.2, Some(41.0));
-    assert_eq!(cached.2, Some(41.0));
-    assert!(Arc::ptr_eq(&first.1.unwrap(), &cached.1.unwrap()));
-    assert_eq!(poll(start + Duration::from_secs(600)).2, None);
-}
+        let first = poll(start);
+        let cached = poll(start + Duration::from_secs(599));
+        assert_eq!(first.2, Some(41.0));
+        assert_eq!(cached.2, Some(41.0));
+        assert!(Arc::ptr_eq(&first.1.unwrap(), &cached.1.unwrap()));
+        assert_eq!(poll(start + Duration::from_secs(600)).2, None);
+    }
+});

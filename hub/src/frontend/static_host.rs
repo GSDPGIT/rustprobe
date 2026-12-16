@@ -452,8 +452,12 @@ scenarios! {
         use crate::frontend::fixture::{app_at, manifest, Package};
         use crate::frontend::theme_pkg::{install, themes};
 
-        fn runtime() -> tokio::runtime::Runtime {
-            tokio::runtime::Builder::new_current_thread().build().unwrap()
+        fn accept(offer: &'static str) -> HeaderMap {
+            let mut request = HeaderMap::new();
+            if !offer.is_empty() {
+                request.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(offer));
+            }
+            request
         }
 
         fn header_value(res: &Response, key: header::HeaderName) -> Option<String> {
@@ -465,18 +469,17 @@ scenarios! {
         }
     }
 
-    @check {
+    @task {
         precompressed_asset_negotiates_encoding {
             let plain_js = b"console.log('packed');".repeat(40);
-            let compressed = crate::api::gzip_bytes(&plain_js).expect("gzip fixture");
-            let gzip: &'static [u8] = Box::leak(compressed.to_vec().into_boxed_slice());
+            static SCRIPT: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+            let gzip = SCRIPT.get_or_init(|| crate::api::gzip_bytes(&plain_js).expect("gzip fixture")).as_ref();
             let br = b"brotli bytes".as_slice();
             let tbl = &[
                 ("assets/a.js", Body::Packed { br, gzip }),
                 ("assets/b.png", Body::Plain(b"png bytes")),
             ];
 
-            let rt = runtime();
             for (offer, encoding, payload) in [
                 ("gzip, deflate, br, zstd", Some("br"), br),
                 ("gzip, deflate", Some("gzip"), gzip),
@@ -486,23 +489,21 @@ scenarios! {
                 ("br;q=0, gzip;q=0", None, &plain_js),
                 ("*", None, &plain_js),
             ] {
-                let mut headers = HeaderMap::new();
-                if !offer.is_empty() {
-                    headers.insert(header::ACCEPT_ENCODING, offer.parse().unwrap());
-                }
-                let response = serve_precompressed(tbl, "assets/a.js", &headers).unwrap();
+                let response = serve_precompressed(tbl, "assets/a.js", &accept(offer)).unwrap();
                 let actual = header_value(&response, header::CONTENT_ENCODING);
                 assert_eq!(actual.as_deref(), encoding, "offer={offer}");
                 assert_eq!(response.headers()[header::VARY], "accept-encoding");
                 assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript");
-                assert_eq!(rt.block_on(response_bytes(response)).as_ref(), payload, "offer={offer}");
+                assert_eq!(response_bytes(response).await.as_ref(), payload, "offer={offer}");
             }
 
             let png = serve_precompressed(tbl, "assets/b.png", &HeaderMap::new()).unwrap();
             assert!(png.headers().get(header::CONTENT_ENCODING).is_none());
             assert!(serve_precompressed(tbl, "assets/none.js", &HeaderMap::new()).is_none());
         }
+    }
 
+    @check {
         etag_revalidation_and_icon_validation_and_stamping {
             let etag_of = |res: &Response| header_value(res, header::ETAG);
             let r1 = build_file_response("index.html", b"<html>default</html>".to_vec(), None);
@@ -540,7 +541,7 @@ scenarios! {
             let render = || String::from_utf8(stamp_icons(&app, tpl.to_vec())).unwrap();
             let before = render();
             assert!(before.contains("href=\"/favicon.svg?v=") && before.contains("href=\"/apple-touch-icon.png?v="));
-            app.db.set("favicon", "data:image/png;base64,iVBORw0KGgo=").unwrap();
+            app.db.set("favicon", "data:image/png;base64,iVBORw0KGgo=")?;
             let after = render();
             assert_ne!(after, before);
             assert_eq!(
@@ -550,9 +551,8 @@ scenarios! {
         }
     }
 
-    @task {
+    @task(tmp = crate::TempDir::new("sandbox-theme")) {
         sandbox_shim_csp_and_sidecar_gzip_for_external_theme {
-            let tmp = crate::TempDir::new("sandbox-theme");
             let base = &tmp.0;
             let html = b"<!doctype html><html><head><title>RustProbe</title></head><body>ok</body></html>";
             let js = b"console.log('sample theme bundle');".repeat(32);
@@ -563,7 +563,7 @@ scenarios! {
             assert!(base.join("sample/dist/assets/app-123.js.gz").is_file());
 
             let shared = app_at(base);
-            shared.db.set("theme", "sample").unwrap();
+            shared.db.set("theme", "sample")?;
             let get = |path: &str, headers| serve((State(shared.clone()), headers), path.parse().unwrap());
             let doc_res = get("/", HeaderMap::new()).await;
             let csp = doc_res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
@@ -576,9 +576,7 @@ scenarios! {
             assert!(doc_text.contains("<head><script>(function(){"));
             assert!(doc_text.contains("localStorage") && doc_text.contains("pushState"));
 
-            let mut gz_hdr = HeaderMap::new();
-            gz_hdr.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-            let js_res = get("/assets/app-123.js", gz_hdr).await;
+            let js_res = get("/assets/app-123.js", accept("gzip")).await;
             assert_eq!(js_res.headers()[header::CONTENT_ENCODING], "gzip");
             assert_eq!(js_res.headers()[header::VARY], "accept-encoding");
             let js_gz = response_bytes(js_res).await;
@@ -591,7 +589,7 @@ scenarios! {
         }
     }
 
-    @check(tmp = crate::scratch::TempDir::new("ext-fallback")) {
+    @task(tmp = crate::TempDir::new("ext-fallback")) {
         external_theme_fallback_and_symlink_escape_rejection {
             let base = tmp.0.join("themes");
             let mk_manifest = |short: &str| manifest(short, short, "1");
@@ -609,34 +607,34 @@ scenarios! {
             tmp.write("outside/dist/index.html", b"<html>inner</html>");
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
-                std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
+                for (src, dest) in [("escape", "escape"), ("dist", "inner/dist")] {
+                    std::os::unix::fs::symlink(tmp.0.join("outside").join(src), base.join(dest))?;
+                }
             }
 
             let shared = app_at(&base);
-            let rt = runtime();
-            let fetch = |path: &str| {
-                let request = serve((State(shared.clone()), HeaderMap::new()), path.parse().unwrap());
-                let response = rt.block_on(request);
-                let st = response.status();
-                let b = rt.block_on(response_bytes(response));
-                (st, String::from_utf8_lossy(&b).into_owned(), b.to_vec())
+            let fetch = async |path: &str| {
+                let request = (State(shared.clone()), HeaderMap::new());
+                let response = serve(request, path.parse().unwrap()).await;
+                let status = response.status();
+                let body = response_bytes(response).await;
+                (status, String::from_utf8_lossy(&body).into_owned(), body)
             };
-            let builtin_html = fetch("/").1;
-            let builtin_ico = fetch("/favicon.svg").2;
+            let builtin_html = fetch("/").await.1;
+            let builtin_ico = fetch("/favicon.svg").await.2;
 
-            shared.db.set("theme", "sample").unwrap();
-            assert_eq!(fetch("/apple-touch-icon.png").1, "sample icon");
-            assert_eq!(fetch("/favicon.svg").2, builtin_ico);
-            assert!(fetch("/node/7").1.starts_with("<html>sample"));
-            assert_eq!(fetch("/assets/app-1.js").1, r#"icon("/favicon.svg")"#);
-            assert_eq!(fetch("/assets/stale.js").0, StatusCode::NOT_FOUND);
+            shared.db.set("theme", "sample")?;
+            assert_eq!(fetch("/apple-touch-icon.png").await.1, "sample icon");
+            assert_eq!(fetch("/favicon.svg").await.2, builtin_ico);
+            assert!(fetch("/node/7").await.1.starts_with("<html>sample"));
+            assert_eq!(fetch("/assets/app-1.js").await.1, r#"icon("/favicon.svg")"#);
+            assert_eq!(fetch("/assets/stale.js").await.0, StatusCode::NOT_FOUND);
 
             let shorts: Vec<_> = themes(&shared).unwrap().into_iter().map(|t| t.short).collect();
             assert_eq!(shorts, ["default", "sample"]);
             for bad in ["broken", "escape", "inner"] {
-                shared.db.set("theme", bad).unwrap();
-                assert_eq!(fetch("/").1, builtin_html);
+                shared.db.set("theme", bad)?;
+                assert_eq!(fetch("/").await.1, builtin_html);
                 assert!(themes(&shared).unwrap()[0].selected);
             }
         }

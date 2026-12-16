@@ -164,24 +164,25 @@ pub(crate) fn backup_client() -> anyhow::Result<&'static Client> {
     client(&CLIENT, Duration::from_secs(600))
 }
 
-#[test]
-fn only_https_and_public_destinations_are_eligible() {
-    assert!(public_https_url("https://api.example.com/delivery").is_some());
-    assert!(public_https_url("https://[2606:4700::1]/delivery").is_some());
-    assert!(public_https_url("https://[2001:3::1]/delivery").is_some());
-    assert!(public_https_url("https://192.0.0.9/delivery").is_some());
-    for url in [
-        "http://api.example.com/delivery",
-        "https://name:password@api.example.com/delivery",
-        "https://api.localhost./delivery",
-        "https://127.0.0.1/delivery",
-        "https://[::ffff:10.0.0.1]/delivery",
-        "https://[fec0::1]/delivery",
-        "https://[2d00::1]/delivery",
-        "https://[3000::1]/delivery",
-        "https://[3fff:1000::1]/delivery",
-        "https://192.0.0.4/delivery",
-    ] {
-        assert!(public_https_url(url).is_none(), "{url}");
+scenarios!(@group check {
+    only_https_and_public_destinations_are_eligible {
+        assert!(public_https_url("https://api.example.com/delivery").is_some());
+        assert!(public_https_url("https://[2606:4700::1]/delivery").is_some());
+        assert!(public_https_url("https://[2001:3::1]/delivery").is_some());
+        assert!(public_https_url("https://192.0.0.9/delivery").is_some());
+        for url in [
+            "http://api.example.com/delivery",
+            "https://name:password@api.example.com/delivery",
+            "https://api.localhost./delivery",
+            "https://127.0.0.1/delivery",
+            "https://[::ffff:10.0.0.1]/delivery",
+            "https://[fec0::1]/delivery",
+            "https://[2d00::1]/delivery",
+            "https://[3000::1]/delivery",
+            "https://[3fff:1000::1]/delivery",
+            "https://192.0.0.4/delivery",
+        ] {
+            assert!(public_https_url(url).is_none(), "{url}");
+        }
     }
-}
+});

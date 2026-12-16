@@ -233,7 +233,7 @@ pub(crate) fn let_waiters_in() {
 
 fn restrict_db_files(path: &str) {
     for suffix in ["", "-wal", "-shm"] {
-        crate::crypto::restrict_owner_file(&format!("{path}{suffix}"));
+        crate::storage_io::restrict_owner_file(&format!("{path}{suffix}"));
     }
 }
 

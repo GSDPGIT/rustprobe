@@ -137,11 +137,11 @@ export function IncidentModal({ initial, editing, pages, onClose, onSaved }: Row
 export function StatusSubscribersFold() {
   const { items, refresh } = useCollection(listStatusSubscribers, true)
 
-  const [pending, setPending, deletion] = useConfirmDelete<StatusSubscriber>(
-    deleteStatusSubscriber,
-    () => "已移除该访客故障订阅",
-    refresh,
-  )
+  const [pending, setPending, deletion] = useConfirmDelete<StatusSubscriber>({
+    remove: deleteStatusSubscriber,
+    message: "已移除该访客故障订阅",
+    reload: refresh,
+  })
 
   return foldSection({
     title: "访客故障订阅列表", summary: "查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）",

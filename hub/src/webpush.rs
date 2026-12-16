@@ -518,45 +518,42 @@ Script.complete();
         .into_response()
 }
 
-#[test]
-fn vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames() {
-    let db = Db::memory();
-    let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
-    let pub_raw = B64_URL.decode(pub_b64.as_bytes()).unwrap();
-    assert_eq!(pub_raw.len(), 65);
-    assert_eq!(pub_raw[0], 0x04);
+scenarios!(@group check (db = Db::memory()) {
+    vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames {
+        let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
+        let pub_raw = B64_URL.decode(pub_b64.as_bytes())?;
+        assert_eq!(pub_raw.len(), 65);
+        assert_eq!(pub_raw[0], 0x04);
 
-    let auth_hdr = build_vapid_authorization(
-        &pkcs8,
-        "https://fcm.googleapis.com/fcm/send/abc",
-        "https://probe.example.com",
-        1_700_000_000,
-    )
-    .unwrap();
-    assert!(auth_hdr.starts_with("vapid t="));
-    assert!(auth_hdr.contains(&format!(", k={pub_b64}")));
-    let jwt = auth_hdr
-        .strip_prefix("vapid t=")
-        .unwrap()
-        .split(',')
-        .next()
-        .unwrap();
-    let parts: Vec<&str> = jwt.split('.').collect();
-    assert_eq!(parts.len(), 3);
-    let sig_bytes = B64_URL.decode(parts[2].as_bytes()).unwrap();
-    assert_eq!(sig_bytes.len(), 64, "ES256 JWS signature must be 64-byte raw R||S");
+        let auth_hdr = build_vapid_authorization(
+            &pkcs8,
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://probe.example.com",
+            1_700_000_000,
+        )?;
+        assert!(auth_hdr.starts_with("vapid t="));
+        assert!(auth_hdr.contains(&format!(", k={pub_b64}")));
+        let jwt = auth_hdr
+            .strip_prefix("vapid t=")
+            .and_then(|text| text.split(',').next())
+            .ok_or_else(|| anyhow::anyhow!("missing VAPID token"))?;
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let sig_bytes = B64_URL.decode(parts[2].as_bytes())?;
+        assert_eq!(sig_bytes.len(), 64, "ES256 JWS signature must be 64-byte raw R||S");
 
-    // Simulate browser subscriber P-256 ECDH public key + 16-byte auth secret
-    let rng = SystemRandom::new();
-    let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
-    let ua_pub = ua_priv.compute_public_key().unwrap();
-    let auth_sec = [0x42u8; 16];
+        // Simulate browser subscriber P-256 ECDH public key + 16-byte auth secret
+        let rng = SystemRandom::new();
+        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let ua_pub = ua_priv.compute_public_key().unwrap();
+        let auth_sec = [0x42u8; 16];
 
-    let plaintext = br#"{"title":"Alert","body":"HK-01 offline"}"#;
-    let encrypted = encrypt_rfc8291_aes128gcm(ua_pub.as_ref(), &auth_sec, plaintext).unwrap();
-    // 86-byte aes128gcm header + plaintext + 1 delimiter byte + 16-byte GCM tag
-    assert_eq!(encrypted.len(), 86 + plaintext.len() + 1 + 16);
-    assert_eq!(&encrypted[16..20], &4096u32.to_be_bytes());
-    assert_eq!(encrypted[20], 65);
-    assert_eq!(encrypted[21], 0x04);
-}
+        let plaintext = br#"{"title":"Alert","body":"HK-01 offline"}"#;
+        let encrypted = encrypt_rfc8291_aes128gcm(ua_pub.as_ref(), &auth_sec, plaintext).unwrap();
+        // 86-byte aes128gcm header + plaintext + 1 delimiter byte + 16-byte GCM tag
+        assert_eq!(encrypted.len(), 86 + plaintext.len() + 1 + 16);
+        assert_eq!(&encrypted[16..20], &4096u32.to_be_bytes());
+        assert_eq!(encrypted[20], 65);
+        assert_eq!(encrypted[21], 0x04);
+    }
+});

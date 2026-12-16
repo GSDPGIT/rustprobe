@@ -1,4 +1,4 @@
-import { Surface, Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
+import { Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles, type ComponentChildren, surfaceBox, tracks, stack, flow } from "@/components/Layout"
 import type { Node } from "@/lib/fleetClient"
 import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"
@@ -39,23 +39,21 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
   const days = bars?.length === 30 ? bars : Array.from({ length: 30 }, (_, i) => (i === 29 ? (online ? 100 : 0) : 255))
   const now = Date.now()
   const tone = sla == null ? "text-muted-foreground" : sla >= 99 ? "text-online" : sla >= 95 ? "text-warn" : "text-danger"
-  return (
-    <Surface className="p-4">
-      <Flow split className="mb-2.5">
-        <Flow>
-          <span className="text-xs font-medium text-foreground">{t("sla30dTitle")}</span>
-          <span className="text-[11px] text-muted-foreground">30d SLA</span>
-        </Flow>
-        <span className={cn("tnum text-sm font-semibold", tone)}>{sla != null ? `${sla.toFixed(2)}%` : "统计中"}</span>
+  return surfaceBox({ className: "p-4" },
+    <Flow split className="mb-2.5">
+      <Flow>
+        <span className="text-xs font-medium text-foreground">{t("sla30dTitle")}</span>
+        <span className="text-[11px] text-muted-foreground">30d SLA</span>
       </Flow>
-      <Tracks gap={1} className="grid-cols-30">
-        {days.map((val, idx) => {
-          const day = new Date(now - (29 - idx) * 86_400_000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
-          return <div key={idx} title={val === 255 ? `${day} · 未建档` : `${day} · 在线率 ${val}%`} className={cn("group relative h-7 rounded-[3px] transition-transform hover:scale-y-115", slaBarTone(val))} />
-        })}
-      </Tracks>
-      <Flow split align="stretch" gap={0} className="mt-1.5 text-[11px] text-muted-foreground"><span>29 天前</span><span>今日</span></Flow>
-    </Surface>
+      <span className={cn("tnum text-sm font-semibold", tone)}>{sla != null ? `${sla.toFixed(2)}%` : "统计中"}</span>
+    </Flow>,
+    <Tracks gap={1} className="grid-cols-30">
+      {days.map((val, idx) => {
+        const day = new Date(now - (29 - idx) * 86_400_000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
+        return <div key={idx} title={val === 255 ? `${day} · 未建档` : `${day} · 在线率 ${val}%`} className={cn("group relative h-7 rounded-[3px] transition-transform hover:scale-y-115", slaBarTone(val))} />
+      })}
+    </Tracks>,
+    <Flow split align="stretch" gap={0} className="mt-1.5 text-[11px] text-muted-foreground"><span>29 天前</span><span>今日</span></Flow>,
   )
 }
 
@@ -71,108 +69,105 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
     ["ip_blocked", t("ipBlocked"), "Agent 在线但跨境全阻断"],
   ] as const
 
-  return (
-    <Tracks gap={3.5} className={cn(showHomelab && showNetSec ? "lg:grid-cols-2" : "grid-cols-1")}>
-      {showHomelab && m && (
-        <SectionFrame icon={<IconServer className="size-4 text-brand" />} title={t("homelabTitle")}
-          meta={<span className="text-[11px] text-muted-foreground">{[m.pve && "Proxmox VE", m.ups && "NUT/APC UPS", m.zfs?.length && "ZFS Pool"].filter(Boolean).join(" · ")}</span>}>
-          <Columns gap={3}>
-            {m.pve && (
-              <Stack space={2.5} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
-                <Flow split>
-                  <span className="font-semibold text-foreground">Proxmox VE 虚拟化实例</span>
-                  <span className="tnum rounded bg-brand/12 px-1.5 py-0.5 text-[10px] font-semibold text-brand">{m.pve.lxc_running + m.pve.qemu_running} / {m.pve.lxc_total + m.pve.qemu_total} 运行</span>
-                </Flow>
-                <Tiles gap={3}>
-                  <Meter label="LXC 容器" pct={m.pve.lxc_total > 0 ? percent(m.pve.lxc_running, m.pve.lxc_total) : 0} foot={`${m.pve.lxc_running} / ${m.pve.lxc_total}`} />
-                  <Meter label="QEMU 虚拟机" pct={m.pve.qemu_total > 0 ? percent(m.pve.qemu_running, m.pve.qemu_total) : 0} foot={`${m.pve.qemu_running} / ${m.pve.qemu_total}`} />
-                </Tiles>
-              </Stack>
-            )}
-            {m.ups && (() => {
-              const st = m.ups.status.toUpperCase()
-              const upsCls = st.includes("LB") ? "bg-danger/15 text-danger ring-danger/30" : st.includes("OB") ? "bg-warn/16 text-warn ring-warn/32" : "bg-online/12 text-online ring-online/25"
-              const foot = [m.ups.runtime_secs != null && `续航 ${uptime(m.ups.runtime_secs)}`, m.ups.load_pct != null && `负载 ${Math.round(m.ups.load_pct)}%`, m.ups.power_w != null && `${Math.round(m.ups.power_w)}W`].filter(Boolean).join(" · ")
-              return (
-                <Stack space={2.5} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
-                  <Flow split>
-                    <span className="font-semibold text-foreground">UPS 不间断电源</span>
-                    <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", upsCls)}>{st.includes("OB") ? t("upsOnBattery") : `⚡ ${m.ups.status}`}</span>
-                  </Flow>
-                  <Meter label="电池电量" pct={m.ups.charge_pct ?? 100} foot={foot || "市电稳压保护中"} />
-                </Stack>
-              )
-            })()}
-          </Columns>
-          {m.zfs && m.zfs.length > 0 && (
-            <Columns gap={2.5}>
-              {m.zfs.map((pool) => {
-                const state = (pool.health || "ONLINE").toUpperCase()
-                const cls = state === "ONLINE" ? "bg-online/12 text-online ring-online/25" : state === "DEGRADED" ? "bg-warn/16 text-warn ring-warn/32" : "bg-danger/15 text-danger ring-danger/30"
-                return (
-                  <Stack key={pool.name} space={2} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
-                    <Flow split>
-                      <span className="font-mono font-semibold text-foreground">zpool · {pool.name}</span>
-                      <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", cls)}>{state}</span>
-                    </Flow>
-                    <Meter label="阵列已分配容量" pct={percent(pool.alloc, pool.size)} foot={pair(pool.alloc, pool.size)} />
-                  </Stack>
-                )
-              })}
-            </Columns>
-          )}
-        </SectionFrame>
-      )}
-
-      {showNetSec && (
-        <SectionFrame icon={<IconShield className="size-4 text-warn" />} title={t("netSecTitle")}
-          meta={<span className="text-[11px] text-muted-foreground">跨境可达性 / RBL 信誉 / SSH 审计</span>}>
-          {node.net_diag && node.net_diag !== "ok" && (
-            <Stack space={2} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
+  return tracks({ gap: 3.5, className: cn(showHomelab && showNetSec ? "lg:grid-cols-2" : "grid-cols-1") },
+    showHomelab && m && (
+      <SectionFrame icon={<IconServer className="size-4 text-brand" />} title={t("homelabTitle")}
+        meta={<span className="text-[11px] text-muted-foreground">{[m.pve && "Proxmox VE", m.ups && "NUT/APC UPS", m.zfs?.length && "ZFS Pool"].filter(Boolean).join(" · ")}</span>}>
+        <Columns gap={3}>
+          {m.pve && (
+            <Stack space={2.5} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
               <Flow split>
-                <span className="font-semibold text-foreground">跨境连通性三态诊断</span>
-                <IconAlert className="size-3.5 text-warn" />
+                <span className="font-semibold text-foreground">Proxmox VE 虚拟化实例</span>
+                <span className="tnum rounded bg-brand/12 px-1.5 py-0.5 text-[10px] font-semibold text-brand">{m.pve.lxc_running + m.pve.qemu_running} / {m.pve.lxc_total + m.pve.qemu_total} 运行</span>
               </Flow>
-              <Tiles columns={3}>
-                {diagStates.map(([key, label, desc]) => {
-                  const active = node.net_diag === key
-                  const boxCls = active ? (key === "port_blocked" ? "border-warn/45 bg-warn/12 text-warn" : "border-danger/45 bg-danger/12 text-danger") : "border-border/60 bg-background/40 text-muted-foreground opacity-55"
-                  return (
-                    <div key={key} className={cn("rounded-lg border p-2 transition-colors", boxCls)}>
-                      <div className="font-semibold">{label}</div>
-                      <div className="mt-0.5 text-[10px] leading-snug opacity-85">{desc}</div>
-                    </div>
-                  )
-                })}
+              <Tiles gap={3}>
+                <Meter label="LXC 容器" pct={m.pve.lxc_total > 0 ? percent(m.pve.lxc_running, m.pve.lxc_total) : 0} foot={`${m.pve.lxc_running} / ${m.pve.lxc_total}`} />
+                <Meter label="QEMU 虚拟机" pct={m.pve.qemu_total > 0 ? percent(m.pve.qemu_running, m.pve.qemu_total) : 0} foot={`${m.pve.qemu_running} / ${m.pve.qemu_total}`} />
               </Tiles>
             </Stack>
           )}
-          {node.rbl_hits && node.rbl_hits.length > 0 && (
-            <Stack space={2} className="rounded-xl border border-danger/30 bg-danger/[0.04] p-3 text-xs">
+          {m.ups && (() => {
+            const st = m.ups.status.toUpperCase()
+            const upsCls = st.includes("LB") ? "bg-danger/15 text-danger ring-danger/30" : st.includes("OB") ? "bg-warn/16 text-warn ring-warn/32" : "bg-online/12 text-online ring-online/25"
+            const foot = [m.ups.runtime_secs != null && `续航 ${uptime(m.ups.runtime_secs)}`, m.ups.load_pct != null && `负载 ${Math.round(m.ups.load_pct)}%`, m.ups.power_w != null && `${Math.round(m.ups.power_w)}W`].filter(Boolean).join(" · ")
+            return stack({ space: 2.5, className: "rounded-xl border border-border/70 bg-muted/25 p-3 text-xs" },
               <Flow split>
-                <span className="font-semibold text-foreground">IP 国际信誉黑名单 (RBL/DNSBL)</span>
-                <span className="tnum rounded bg-danger/15 px-1.5 py-0.5 text-[10px] font-semibold text-danger">命中 {node.rbl_hits.length} 项</span>
-              </Flow>
-              <Flow wrap align="stretch" gap={1.5}>
-                {node.rbl_hits.map((zone) => <span key={zone} className="rounded-md bg-danger/14 px-2 py-0.5 font-mono text-[11px] font-medium text-danger ring-1 ring-inset ring-danger/28">{zone}</span>)}
-              </Flow>
-            </Stack>
-          )}
-          {m?.ssh_failed !== undefined && m.ssh_failed > 0 && (
-            <Flow split gap={3} className="rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs">
-              <Flow>
-                <IconShield className="size-4 text-online" />
-                <div>
-                  <div className="font-semibold text-foreground">{t("sshBlockedLabel")}</div>
-                  <div className="text-[10.5px] text-muted-foreground">/var/log/btmp · auth.log 实时安全审计</div>
-                </div>
-              </Flow>
-              <span className="tnum rounded-lg bg-warn/15 px-2.5 py-1 text-sm font-bold text-warn ring-1 ring-inset ring-warn/30">{m.ssh_failed.toLocaleString("en-US")} 次</span>
+                <span className="font-semibold text-foreground">UPS 不间断电源</span>
+                <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", upsCls)}>{st.includes("OB") ? t("upsOnBattery") : `⚡ ${m.ups.status}`}</span>
+              </Flow>,
+              <Meter label="电池电量" pct={m.ups.charge_pct ?? 100} foot={foot || "市电稳压保护中"} />,
+            )
+          })()}
+        </Columns>
+        {m.zfs && m.zfs.length > 0 && (
+          <Columns gap={2.5}>
+            {m.zfs.map((pool) => {
+              const state = (pool.health || "ONLINE").toUpperCase()
+              const cls = state === "ONLINE" ? "bg-online/12 text-online ring-online/25" : state === "DEGRADED" ? "bg-warn/16 text-warn ring-warn/32" : "bg-danger/15 text-danger ring-danger/30"
+              return stack({
+                key: pool.name,
+                space: 2,
+                className: "rounded-xl border border-border/70 bg-muted/25 p-3 text-xs",
+              },
+                <Flow split>
+                  <span className="font-mono font-semibold text-foreground">zpool · {pool.name}</span>
+                  <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", cls)}>{state}</span>
+                </Flow>,
+                <Meter label="阵列已分配容量" pct={percent(pool.alloc, pool.size)} foot={pair(pool.alloc, pool.size)} />,
+              )
+            })}
+          </Columns>
+        )}
+      </SectionFrame>
+    ),
+    showNetSec && (
+      <SectionFrame icon={<IconShield className="size-4 text-warn" />} title={t("netSecTitle")}
+        meta={<span className="text-[11px] text-muted-foreground">跨境可达性 / RBL 信誉 / SSH 审计</span>}>
+        {node.net_diag && node.net_diag !== "ok" && (
+          <Stack space={2} className="rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
+            <Flow split>
+              <span className="font-semibold text-foreground">跨境连通性三态诊断</span>
+              <IconAlert className="size-3.5 text-warn" />
             </Flow>
-          )}
-        </SectionFrame>
-      )}
-    </Tracks>
+            <Tiles columns={3}>
+              {diagStates.map(([key, label, desc]) => {
+                const active = node.net_diag === key
+                const boxCls = active ? (key === "port_blocked" ? "border-warn/45 bg-warn/12 text-warn" : "border-danger/45 bg-danger/12 text-danger") : "border-border/60 bg-background/40 text-muted-foreground opacity-55"
+                return (
+                  <div key={key} className={cn("rounded-lg border p-2 transition-colors", boxCls)}>
+                    <div className="font-semibold">{label}</div>
+                    <div className="mt-0.5 text-[10px] leading-snug opacity-85">{desc}</div>
+                  </div>
+                )
+              })}
+            </Tiles>
+          </Stack>
+        )}
+        {node.rbl_hits && node.rbl_hits.length > 0 && (
+          <Stack space={2} className="rounded-xl border border-danger/30 bg-danger/[0.04] p-3 text-xs">
+            <Flow split>
+              <span className="font-semibold text-foreground">IP 国际信誉黑名单 (RBL/DNSBL)</span>
+              <span className="tnum rounded bg-danger/15 px-1.5 py-0.5 text-[10px] font-semibold text-danger">命中 {node.rbl_hits.length} 项</span>
+            </Flow>
+            <Flow wrap align="stretch" gap={1.5}>
+              {node.rbl_hits.map((zone) => <span key={zone} className="rounded-md bg-danger/14 px-2 py-0.5 font-mono text-[11px] font-medium text-danger ring-1 ring-inset ring-danger/28">{zone}</span>)}
+            </Flow>
+          </Stack>
+        )}
+        {m?.ssh_failed !== undefined && m.ssh_failed > 0 && (
+          <Flow split gap={3} className="rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs">
+            <Flow>
+              <IconShield className="size-4 text-online" />
+              <div>
+                <div className="font-semibold text-foreground">{t("sshBlockedLabel")}</div>
+                <div className="text-[10.5px] text-muted-foreground">/var/log/btmp · auth.log 实时安全审计</div>
+              </div>
+            </Flow>
+            <span className="tnum rounded-lg bg-warn/15 px-2.5 py-1 text-sm font-bold text-warn ring-1 ring-inset ring-warn/30">{m.ssh_failed.toLocaleString("en-US")} 次</span>
+          </Flow>
+        )}
+      </SectionFrame>
+    ),
   )
 }
 
@@ -182,58 +177,60 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
   const ipNative = ipNativeStatus(node), hasCross = hasDnsCrossRegionUnlock(node, unlocks)
   const okCount = unlocks.filter((u) => u.status === "ok" || u.status === "org").length
 
-  return (
-    <Tracks gap={3.5} className={cn(routes.length > 0 && unlocks.length > 0 ? "lg:grid-cols-2" : "grid-cols-1")}>
-      {routes.length > 0 && (
-        <SectionFrame icon={<IconRoute className="size-4 text-[oklch(0.74_0.15_80)]" />} title={`三网回程路由指纹 (${routes.length} 线路)`}
-          meta={<span className="text-[11px] text-muted-foreground">回程 ASN / 下一跳指纹</span>}>
-          <Columns columns={3} gap={2.5}>
-            {routes.map((route, idx) => (
-              <Flow column split align="stretch" key={`${route.carrier}-${idx}`} className="rounded-xl border border-border/70 bg-muted/25 p-3">
-                <Flow split gap={1.5}>
-                  <span className="text-xs font-semibold text-foreground">{carrierName(route.carrier)} ({route.carrier})</span>
-                  {route.rtt_ms != null && <span className="tnum rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground/85">{route.rtt_ms} ms</span>}
-                </Flow>
-                <div><span className={cn("inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset", routePillClass(route.line))}>{route.line}</span></div>
-                <div className="truncate font-mono text-[10.5px] text-muted-foreground" title={route.detail}>{route.detail || "直连路由"}</div>
+  return tracks({
+    gap: 3.5,
+    className: cn(routes.length > 0 && unlocks.length > 0 ? "lg:grid-cols-2" : "grid-cols-1"),
+  },
+    routes.length > 0 && (
+      <SectionFrame icon={<IconRoute className="size-4 text-[oklch(0.74_0.15_80)]" />} title={`三网回程路由指纹 (${routes.length} 线路)`}
+        meta={<span className="text-[11px] text-muted-foreground">回程 ASN / 下一跳指纹</span>}>
+        <Columns columns={3} gap={2.5}>
+          {routes.map((route, idx) => (
+            <Flow column split align="stretch" key={`${route.carrier}-${idx}`} className="rounded-xl border border-border/70 bg-muted/25 p-3">
+              <Flow split gap={1.5}>
+                <span className="text-xs font-semibold text-foreground">{carrierName(route.carrier)} ({route.carrier})</span>
+                {route.rtt_ms != null && <span className="tnum rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground/85">{route.rtt_ms} ms</span>}
               </Flow>
-            ))}
-          </Columns>
-        </SectionFrame>
-      )}
-
-      {unlocks.length > 0 && (
-        <Stack space={3} className="surface p-4">
-          <Flow wrap split className="text-xs">
-            <Flow wrap>
-              <span className="inline-flex items-center gap-1.5 font-semibold text-foreground"><IconSparkles className="size-4 text-online" />流媒体与 AI 解锁检测</span>
-              <IpNativeBadge node={node} />
-              {hasCross && <span title="部分流媒体 / AI 解锁地区与节点地区不同，通常为 DNS 解锁或跨区出口" className="inline-flex items-center rounded-full bg-brand/12 px-2 py-0.5 text-[10.5px] font-semibold text-brand ring-1 ring-inset ring-brand/28">DNS 跨区解锁</span>}
+              <div><span className={cn("inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset", routePillClass(route.line))}>{route.line}</span></div>
+              <div className="truncate font-mono text-[10.5px] text-muted-foreground" title={route.detail}>{route.detail || "直连路由"}</div>
             </Flow>
-            <span className="tnum text-[11px] text-muted-foreground">已解锁 {okCount} / {unlocks.length}</span>
+          ))}
+        </Columns>
+      </SectionFrame>
+    ),
+    unlocks.length > 0 && (
+      <Stack space={3} className="surface p-4">
+        <Flow wrap split className="text-xs">
+          <Flow wrap>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-foreground"><IconSparkles className="size-4 text-online" />流媒体与 AI 解锁检测</span>
+            <IpNativeBadge node={node} />
+            {hasCross && <span title="部分流媒体 / AI 解锁地区与节点地区不同，通常为 DNS 解锁或跨区出口" className="inline-flex items-center rounded-full bg-brand/12 px-2 py-0.5 text-[10.5px] font-semibold text-brand ring-1 ring-inset ring-brand/28">DNS 跨区解锁</span>}
           </Flow>
-          <Tiles className="sm:grid-cols-3">
-            {unlocks.map((u, idx) => {
-              const ok = u.status === "ok", org = u.status === "org", cross = isCrossRegionUnlock(node, u)
-              const desc = ok ? (cross ? "跨区 / DNS 解锁" : ipNative?.kind === "native" ? "原生全量解锁" : "全量解锁") : org ? "仅自制剧 (Org)" : "未解锁"
-              const cardCls = ok ? (cross ? "border-brand/28 bg-brand/[0.04]" : "border-online/25 bg-online/[0.04]") : org ? "border-warn/30 bg-warn/[0.04]" : "border-border/70 bg-muted/20 opacity-75"
-              const tagCls = ok ? (cross ? "bg-brand/14 text-brand ring-brand/28" : "bg-online/14 text-online ring-online/28") : org ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/12 text-danger ring-danger/25"
-              return (
-                <Flow key={`${u.service}-${idx}`} split className={cn("rounded-xl border px-3 py-2.5 text-xs", cardCls)}>
-                  <FlexItem>
-                    <div className="truncate font-semibold text-foreground">{u.service}</div>
-                    <div className="mt-0.5 text-[10px] text-muted-foreground">{desc}</div>
-                  </FlexItem>
-                  <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", tagCls)}>
-                    {ok ? (u.region ? `✓ ${u.region}` : "✓ OK") : org ? (u.region || "ORG") : "✕ NO"}
-                  </span>
-                </Flow>
-              )
-            })}
-          </Tiles>
-        </Stack>
-      )}
-    </Tracks>
+          <span className="tnum text-[11px] text-muted-foreground">已解锁 {okCount} / {unlocks.length}</span>
+        </Flow>
+        <Tiles className="sm:grid-cols-3">
+          {unlocks.map((u, idx) => {
+            const ok = u.status === "ok", org = u.status === "org", cross = isCrossRegionUnlock(node, u)
+            const desc = ok ? (cross ? "跨区 / DNS 解锁" : ipNative?.kind === "native" ? "原生全量解锁" : "全量解锁") : org ? "仅自制剧 (Org)" : "未解锁"
+            const cardCls = ok ? (cross ? "border-brand/28 bg-brand/[0.04]" : "border-online/25 bg-online/[0.04]") : org ? "border-warn/30 bg-warn/[0.04]" : "border-border/70 bg-muted/20 opacity-75"
+            const tagCls = ok ? (cross ? "bg-brand/14 text-brand ring-brand/28" : "bg-online/14 text-online ring-online/28") : org ? "bg-warn/15 text-warn ring-warn/30" : "bg-danger/12 text-danger ring-danger/25"
+            return flow({
+              key: `${u.service}-${idx}`,
+              split: true,
+              className: cn("rounded-xl border px-3 py-2.5 text-xs", cardCls),
+            },
+              <FlexItem>
+                <div className="truncate font-semibold text-foreground">{u.service}</div>
+                <div className="mt-0.5 text-[10px] text-muted-foreground">{desc}</div>
+              </FlexItem>,
+              <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", tagCls)}>
+                {ok ? (u.region ? `✓ ${u.region}` : "✓ OK") : org ? (u.region || "ORG") : "✕ NO"}
+              </span>,
+            )
+          })}
+        </Tiles>
+      </Stack>
+    ),
   )
 }
 
@@ -306,20 +303,18 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
               <Columns gap={3}>
                 {smart.map((disk) => {
                   const badge = smartTone(disk.health), wear = disk.wear_pct ?? 0
-                  return (
-                    <Stack key={disk.device} space={2.5} className="rounded-xl border border-border/70 bg-muted/25 p-3">
-                      <Flow split align="start">
-                        <FlexItem>
-                          <div className="truncate text-xs font-semibold text-foreground" title={disk.model}>{disk.model || disk.device}</div>
-                          <div className="tnum mt-0.5 text-[11px] text-muted-foreground">/dev/{disk.device} · 通电 {powerHoursText(disk.power_hours)}</div>
-                        </FlexItem>
-                        <Flow fixed gap={1}>
-                          {disk.temp !== undefined && disk.temp > 0 && <TempBadge temp={disk.temp} />}
-                          <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", badge.cls)}>{badge.text}</span>
-                        </Flow>
+                  return stack({ key: disk.device, space: 2.5, className: "rounded-xl border border-border/70 bg-muted/25 p-3" },
+                    <Flow split align="start">
+                      <FlexItem>
+                        <div className="truncate text-xs font-semibold text-foreground" title={disk.model}>{disk.model || disk.device}</div>
+                        <div className="tnum mt-0.5 text-[11px] text-muted-foreground">/dev/{disk.device} · 通电 {powerHoursText(disk.power_hours)}</div>
+                      </FlexItem>
+                      <Flow fixed gap={1}>
+                        {disk.temp !== undefined && disk.temp > 0 && <TempBadge temp={disk.temp} />}
+                        <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", badge.cls)}>{badge.text}</span>
                       </Flow>
-                      {disk.wear_pct !== undefined && <Meter label="闪存/介质磨损度" pct={wear} foot={`已磨损 ${wear}% · 剩余寿命 ${Math.max(0, 100 - wear)}%`} />}
-                    </Stack>
+                    </Flow>,
+                    disk.wear_pct !== undefined && <Meter label="闪存/介质磨损度" pct={wear} foot={`已磨损 ${wear}% · 剩余寿命 ${Math.max(0, 100 - wear)}%`} />,
                   )
                 })}
               </Columns>
@@ -334,23 +329,27 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
           <Columns gap={2} className="lg:grid-cols-3 xl:grid-cols-4">
             {containers.map((item) => {
               const up = item.state === "running"
-              return (
-                <Flow key={item.name} column split align="stretch" className={cn("rounded-xl border p-3 text-xs transition-colors", up ? "border-border/70 bg-muted/20 hover:bg-muted/35" : "border-warn/35 bg-warn/[0.04]")}>
-                  <Flow split align="start">
-                    <FlexItem>
-                      <Flow gap={1.5}>
-                        <span className={cn("size-2 shrink-0 rounded-full", up ? "bg-online dot-pulse" : "bg-warn")} />
-                        <span className="truncate font-semibold text-foreground" title={item.name}>{item.name}</span>
-                      </Flow>
-                      {item.image && <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={item.image}>{item.image}</div>}
-                    </FlexItem>
-                    <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] font-medium", up ? "bg-online/12 text-online" : "bg-warn/15 text-warn")}>{item.state}</span>
-                  </Flow>
-                  <Flow split gap={0} className="tnum border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
-                    <span className="truncate">{item.status || "—"}</span>
-                    <span className="shrink-0 font-medium text-foreground/90">CPU {item.cpu.toFixed(1)}% · {bytes(item.mem)}</span>
-                  </Flow>
-                </Flow>
+              return flow({
+                key: item.name,
+                column: true,
+                split: true,
+                align: "stretch",
+                className: cn("rounded-xl border p-3 text-xs transition-colors", up ? "border-border/70 bg-muted/20 hover:bg-muted/35" : "border-warn/35 bg-warn/[0.04]"),
+              },
+                <Flow split align="start">
+                  <FlexItem>
+                    <Flow gap={1.5}>
+                      <span className={cn("size-2 shrink-0 rounded-full", up ? "bg-online dot-pulse" : "bg-warn")} />
+                      <span className="truncate font-semibold text-foreground" title={item.name}>{item.name}</span>
+                    </Flow>
+                    {item.image && <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={item.image}>{item.image}</div>}
+                  </FlexItem>
+                  <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] font-medium", up ? "bg-online/12 text-online" : "bg-warn/15 text-warn")}>{item.state}</span>
+                </Flow>,
+                <Flow split gap={0} className="tnum border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
+                  <span className="truncate">{item.status || "—"}</span>
+                  <span className="shrink-0 font-medium text-foreground/90">CPU {item.cpu.toFixed(1)}% · {bytes(item.mem)}</span>
+                </Flow>,
               )
             })}
           </Columns>

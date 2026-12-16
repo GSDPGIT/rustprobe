@@ -395,8 +395,7 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
             slug: "vip".into(),
             title: "VIP".into(),
             ..Default::default()
-        })
-        .unwrap();
+        })?;
     db.create_status_subscriber("vip", "webhook", "https://hooks.example.com/a").unwrap();
     let claim = |auth| PushClaim {
         scope: "status:vip", endpoint: "https://push.example.com/1", auth, session: None,
@@ -409,8 +408,7 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
     db.update_status_page(
         sp_id,
         &StatusPageInput { slug: "vip2".into(), title: "VIP2".into(), ..Default::default() },
-    )
-    .unwrap();
+    )?;
     assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
     assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
 });

@@ -1,3 +1,4 @@
+import { createElement } from "react"
 import { Flow } from "@/components/ui/layout"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
 import { Badge } from "@/components/ui"
@@ -40,9 +41,12 @@ export const SectionHeader = ({ icon, title, right }: { icon?: ReactNode; title:
   <Flow split><h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</h3>{right}</Flow>
 )
 
-export const InfoCard = ({ className = "", title, children }: { className?: string; title?: string; children: ReactNode }) => (
-  <div title={title} className={`rounded-lg border bg-muted/20 p-3 text-xs ${className}`.trim()}>{children}</div>
-)
+type InfoProps = Pick<React.ComponentProps<"div">, "title" | "className" | "key" | "children">
+export const InfoCard = (props: InfoProps) => infoCard(props)
+export function infoCard({ className = "", ...rest }: InfoProps, ...slots: ReactNode[]) {
+  const style = `rounded-lg border bg-muted/20 p-3 text-xs ${className}`.trim()
+  return createElement("div", { className: style, ...rest }, ...slots)
+}
 
 export const MuteMenuPopover = ({ includeCancel = true, align = "end", side, widthClass = "w-36", onSelect, trigger }: {
   includeCancel?: boolean; align?: "start" | "center" | "end"

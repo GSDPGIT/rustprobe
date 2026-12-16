@@ -1,3 +1,4 @@
+import { api } from "./http.ts"
 import { useRef, useState } from "react"
 import { toast } from "sonner"
 
@@ -142,12 +143,13 @@ export function useRowEditor<T extends { id: number }>(onSaved: () => void) {
 }
 
 // Keep the confirmation open on failure. Refresh only after the success toast and close.
-export function useConfirmDelete<T extends { id: number }>(
-  remove: (id: number) => Promise<unknown>,
-  message: (target: T) => string,
-  refresh: () => void,
-  afterRemove?: (target: T) => void,
-) {
+type DeletePlan<T> = {
+  remove: `/${string}` | ((id: number) => Promise<unknown>)
+  message: string | ((target: T) => string)
+  reload: () => void
+  afterRemove?: (target: T) => void
+}
+export function useConfirmDelete<T extends { id: number }>({ remove, message, reload, afterRemove }: DeletePlan<T>) {
   const [target, setTarget] = useState<T | null>(null)
   const { busy, writing, commit } = useCommit(() => {
     if (target) afterRemove?.(target)
@@ -155,7 +157,10 @@ export function useConfirmDelete<T extends { id: number }>(
   })
   const confirm = () => {
     if (!target || writing.current) return
-    return commit(() => remove(target.id), () => message(target), refresh)
+    const request = () => typeof remove === "string"
+      ? api(`${remove}/${target.id}`, { method: "DELETE" })
+      : remove(target.id)
+    return commit(request, () => typeof message === "string" ? message : message(target), reload)
   }
   const dialog = { busy, onClose: () => setTarget(null), onConfirm: confirm }
   return [target, setTarget, dialog] as const

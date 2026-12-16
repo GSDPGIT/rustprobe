@@ -142,39 +142,38 @@ macro_rules! projections {
 }
 
 macro_rules! node_projection {
-    ($cells:ident, $keys:ident; $(
+    ($cells:ident, $keys:ident; $id:ident: $pk:ty; $(
         $(#[$attr:meta])* $name:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,
     )+) => {
         /// Stored configuration, billing metadata and last reported host facts.
-        #[derive(Serialize, Deserialize, Debug, Clone, Default)]
-        pub struct Node {
-            #[serde(default)]
-            pub id: i64,
-            $(
-                $(#[$attr])*
-                pub $name: $ty,
-            )+
+        input_models! { @local
+            pub Node + Serialize + Debug + Clone + Default {
+                #[serde(default)] pub $id: $pk,
+                $($(#[$attr])* pub $name: $ty,)+
+            }
         }
 
-        projections!(Node, concat!("id", $(", ", column!($name $(as $col)?)),+), node, {
+        projections!(Node, concat!(stringify!($id), $(", ", column!($name $(as $col)?)),+), node, {
             ORDERED: "ORDER BY sort, id",
             BY_ID: "WHERE id = ?1",
         });
 
-        projections!(Node, concat!("id", $(", ", column!(published $name $(as $col)?)),+), node, {
+        projections!(Node, concat!(stringify!($id), $(", ", column!(published $name $(as $col)?)),+), node, {
             WATCH: "ORDER BY sort, id",
             PAGE: "WHERE public <> 0 AND (?1 OR id IN (SELECT value FROM json_each(?2))
                      OR lower(group_name) IN (SELECT value FROM json_each(?3))) ORDER BY sort, id",
         });
 
-        pub(super) fn map_node_row(row: &Row<'_>, $keys: &Keyring) -> Node {
-            let mut $cells = StrictCursor(row, 0);
-            let node = Node {
-                id: $cells.next().unwrap_or_default(),
-                $($name: node_projection!(@cell $cells $(, $read)?),)+
-            };
-            debug_assert_eq!($cells.1, row.as_ref().column_count());
-            node
+        impl Node {
+            pub(super) fn decode(row: &Row<'_>, $keys: &Keyring) -> Self {
+                let mut $cells = StrictCursor(row, 0);
+                let item = Self {
+                    $id: $cells.next().unwrap_or_default(),
+                    $($name: node_projection!(@cell $cells $(, $read)?),)+
+                };
+                debug_assert_eq!($cells.1, row.as_ref().column_count());
+                item
+            }
         }
     };
     (@cell $cells:ident) => { $cells.next().unwrap_or_default() };
@@ -185,13 +184,12 @@ macro_rules! node_projection {
 // their bind parameters prevents column drift when adding a setting.
 macro_rules! node_changes {
     ($($(#[$attr:meta])* $field:ident: $ty:ty $(as $col:ident)? $(=> $read:expr)?,)+) => {
-        #[derive(Deserialize, Default, PartialEq)]
-        #[serde(default)]
-        pub struct NodePatch {
-            /// Omission preserves the expiry; an explicit null clears it.
-            #[serde(default, deserialize_with = "decode_optional_expiry")]
-            pub expires_at: Option<Option<String>>,
-            $(pub $field: Option<$ty>,)+
+        input_models! {
+            pub NodePatch + Default + PartialEq {
+                // Omission preserves expiry; explicit null clears it.
+                expires_at: Option<Option<String>> => (default, deserialize_with = "decode_optional_expiry"),
+                $($field: Option<$ty>,)+
+            }
         }
 
         impl NodePatch {
@@ -225,7 +223,7 @@ macro_rules! node_changes {
 // the same declarations. Expiry has its own explicit-null handling above.
 macro_rules! node_layout {
     ($row:ident, $vault:ident; $(bulk { $($edit:tt)* } stored { $($other:tt)* })+) => {
-        node_projection! { $row, $vault; $($($edit)* $($other)*)+ }
+        node_projection! { $row, $vault; id: i64; $($($edit)* $($other)*)+ }
         node_changes! { $($($edit)*)+ }
     };
 }
@@ -344,11 +342,12 @@ impl<E, Clock> Transfer<E, Clock> {
 // binding. Monthly counters may only carry over within the same period.
 // Day counters and reset times are never deserialized as manual inputs.
 macro_rules! traffic_model {
-    (total: $($total:ident),+; period: $($month:ident),+; day: $($day:ident),+) => {
-        #[derive(Deserialize, Default)]
-        pub struct TrafficPatch {
-            $(pub $total: Option<i64>,)+
-            $(pub $month: Option<i64>,)+
+    (total: $($total:ident),+; period $start:ident: $($month:ident),+; day: $($day:ident),+; cache: $reset:ident) => {
+        input_models! { @query
+            pub TrafficPatch {
+                $($total: i64,)+
+                $($month: i64,)+
+            }
         }
 
         impl TrafficPatch {
@@ -372,48 +371,52 @@ macro_rules! traffic_model {
         pub struct Traffic {
             $(pub $total: i64,)+
             $(pub $month: i64,)+
-            pub month_start: String,
+            pub $start: String,
             $(pub $day: i64,)+
             #[serde(skip)]
-            pub next_reset: i64,
+            pub $reset: i64,
         }
 
+        // The same declaration fixes the order for the three different
+        // joins. The list query alone appends a day-match flag.
         macro_rules! counter_columns {
             () => {
-                concat!($("t.", stringify!($total), ", ",)+ $("t.", stringify!($month), ", ",)+
-                    "t.month_start" $(, ", t.", stringify!($day))+)
+                concat!($("t.", stringify!($total), ", ",)+
+                        $("t.", stringify!($month), ", ",)+
+                        "t.", stringify!($start) $(, ", ", "t.", stringify!($day))+)
             };
         }
         pub(super) use counter_columns;
+
+        impl Traffic {
+            pub(super) fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
+                let mut cells = StrictCursor(row, base);
+                let mut value = Self { $($total: cells.next()?,)+ ..Self::default() };
+                // Don't decode stale values: a reset period may contain legacy cells.
+                let mut month = cells.take([$(stringify!($month)),+].len());
+                value.$start = cells.next()?;
+                match active {
+                    Some(period) if period != value.$start => period.clone_into(&mut value.$start),
+                    _ => { $(value.$month = month.next()?;)+ }
+                }
+                let mut day = cells.take([$(stringify!($day)),+].len());
+                if active.is_none() || cells.next::<bool>()? {
+                    $(value.$day = day.next()?;)+
+                }
+                Ok(value)
+            }
+        }
     };
 }
 
 traffic_model! {
     total: total_rx, total_tx;
-    period: month_rx, month_tx;
-    day: day_rx, day_tx
+    period month_start: month_rx, month_tx;
+    day: day_rx, day_tx;
+    cache: next_reset
 }
 
 impl Traffic {
-    // The list projection supplies a day-match flag after the counters.
-    // Accounting reads keep both pairs for rollover, without that extra column.
-    pub(super) fn read(row: &Row<'_>, base: usize, active: Option<&str>) -> rusqlite::Result<Self> {
-        let pair = |index: usize| -> rusqlite::Result<(i64, i64)> {
-            Ok((row.get(index)?, row.get(index + 1)?))
-        };
-        let mut counters = Self { month_start: row.get(base + 4)?, ..Self::default() };
-        (counters.total_rx, counters.total_tx) = pair(base)?;
-        if let Some(period) = active.filter(|&p| p != counters.month_start) {
-            period.clone_into(&mut counters.month_start);
-        } else {
-            (counters.month_rx, counters.month_tx) = pair(base + 2)?;
-        }
-        if active.is_none() || row.get::<_, bool>(base + 7)? {
-            (counters.day_rx, counters.day_tx) = pair(base + 5)?;
-        }
-        Ok(counters)
-    }
-
     /// Keep the billed amount and the corresponding alert label in sync.
     pub fn monthly_meter(&self, mode: &str) -> (i64, &'static str) {
         let (rx, tx) = (self.month_rx, self.month_tx);
@@ -429,6 +432,16 @@ impl Traffic {
 // Keep required fields explicit. Optional fields can use separate wire
 // defaults and direct-construction defaults (e.g. channel.enabled).
 macro_rules! editor_input {
+    // Named resources share a required display name, independent of
+    // which of their other columns have REST or import defaults.
+    (named $name:ident $(+ $extra:ident)* { required { $($req:tt)* } optional $optional:tt }) => {
+        editor_input! {
+            $name $(+ $extra)* {
+                required { name: String, $($req)* }
+                optional $optional
+            }
+        }
+    };
     ($name:ident $(+ $derive:ident)* {
         required { $($key:ident: $kind:ty,)+ }
         optional { $($field:ident: $ty:ty $(= $fallback:literal)? $( [$($rule:tt)*] )? $(; $init:path)?,)+ }
@@ -480,9 +493,8 @@ editor_input! {
 }
 
 editor_input! {
-    NotifyChannelInput {
+    named NotifyChannelInput {
         required {
-            name: String,
             kind: String,
             target: String,
         }
@@ -848,9 +860,8 @@ impl DomainWatchRow {
 }
 
 editor_input! {
-    DomainWatchInput + Serialize {
+    named DomainWatchInput + Serialize {
         required {
-            name: String,
             domain: String,
         }
         optional {
@@ -913,10 +924,8 @@ read_model! {
 macro_rules! push_input {
     ($name:ident, $link:ident: $ty:ty $(, aliases $every:literal, $grace:literal)?) => {
         editor_input! {
-            $name + Serialize {
-                required {
-                    name: String,
-                }
+            named $name + Serialize {
+                required {}
                 optional {
                     group_name: String,
                     interval_secs: i64 = "defaults::push_interval" $([alias = $every])?; defaults::push_interval,
@@ -935,21 +944,21 @@ macro_rules! push_input {
 push_input!(PushCheckInput, node_id: Option<i64>);
 push_input!(GitOpsPushCheck, node_name: String, aliases "interval_s", "grace_s");
 
-#[test]
-fn editor_defaults_preserve_required_fields_and_rest_names() -> serde_json::Result<()> {
-    use serde_json::{from_value, json};
-    let aliases = json!({"name": "day", "interval_s": 42, "grace_s": 11});
-    let git: GitOpsPushCheck = from_value(aliases.clone())?;
-    let rest: PushCheckInput = from_value(aliases)?;
-    assert_eq!((git.interval_secs, git.grace_secs), (42, 11));
-    assert_eq!((rest.interval_secs, rest.grace_secs, rest.notify), (300, 60, true));
-    assert!(from_value::<PushCheckInput>(json!({})).is_err());
-    assert!(from_value::<NotifyChannelInput>(json!({"kind":"mail", "target":"box"})).is_err());
-    let page: StatusPageInput = from_value(json!({"title":"Home", "slug":"home"}))?;
-    assert!(page.show_matrix && !page.show_hardware && page.groups.is_none());
-    assert!(!StatusPageInput::default().show_matrix);
-    Ok(())
-}
+scenarios!(@group check {
+    editor_defaults_preserve_required_fields_and_rest_names {
+        use serde_json::{from_value, json};
+        let aliases = json!({"name": "day", "interval_s": 42, "grace_s": 11});
+        let git: GitOpsPushCheck = from_value(aliases.clone())?;
+        let rest: PushCheckInput = from_value(aliases)?;
+        assert_eq!((git.interval_secs, git.grace_secs), (42, 11));
+        assert_eq!((rest.interval_secs, rest.grace_secs, rest.notify), (300, 60, true));
+        assert!(from_value::<PushCheckInput>(json!({})).is_err());
+        assert!(from_value::<NotifyChannelInput>(json!({"kind":"mail", "target":"box"})).is_err());
+        let page: StatusPageInput = from_value(json!({"title":"Home", "slug":"home"}))?;
+        assert!(page.show_matrix && !page.show_hardware && page.groups.is_none());
+        assert!(!StatusPageInput::default().show_matrix);
+    }
+});
 
 impl PushCheckInput {
     pub(crate) fn bounded(mut self) -> Self {
@@ -1057,6 +1066,12 @@ pub(super) fn mask_subscriber_target(target: &str) -> String {
 struct StrictCursor<'a>(&'a Row<'a>, usize);
 
 impl<'a> StrictCursor<'a> {
+    fn take(&mut self, count: usize) -> Self {
+        let start = self.1;
+        self.1 += count;
+        Self(self.0, start)
+    }
+
     fn next<T: rusqlite::types::FromSql>(&mut self) -> rusqlite::Result<T> {
         let i = self.1;
         self.1 += 1;

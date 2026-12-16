@@ -801,19 +801,19 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
                 "VAR a ups.status OL\nVAR a ups.power 99\nVAR a ups.realpower 42.6\n\
              VAR a ups.realpower NaN\nVAR a ups.power 16",
             )
-            .unwrap();
+            .ok_or_else(|| anyhow::anyhow!("NUT fixture yielded no UPS readings"))?;
             assert_eq!(nut.power_w, Some(43));
             let apc = parse_apcupsd_status(
                 "STATUS: ON BATT\nTIMELEFT: 23 Sec\nLOADPCT: 12.45 %\nNOMPOWER: 1000 W\nLOADW: -1",
             )
-            .unwrap();
+            .ok_or_else(|| anyhow::anyhow!("APC fixture yielded no UPS readings"))?;
             assert_eq!((apc.runtime_secs, apc.load_pct, apc.power_w), (Some(23), Some(12), Some(125)));
         }
     }
 
     @task {
         nut_tcp_protocol_and_apcupsd_parsers_extract_ups_telemetry {
-            let (listener, endpoint) = crate::loopback().await;
+            let (listener, endpoint) = crate::tests::loopback().await;
             let addr = endpoint.to_string();
             tokio::spawn(async move {
                 if let Ok((mut sock, _)) = listener.accept().await {

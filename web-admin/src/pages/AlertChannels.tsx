@@ -1,9 +1,9 @@
 import { choiceButton } from "@/components/QuickControls"
-import { Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
+import { Flow, Columns, Stack, Tracks, stack } from "@/components/ui/layout"
 import { Badge, Button, Card, Input, Switch } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { Disclosure, SegmentField, foldSection, fieldBody, MultilineField, OptionRow, Segments, TextField, SettingsPanel } from "@/components/FieldKit"
+import { Disclosure, SegmentField, foldSection, fieldBody, MultilineField, OptionRow, Segments, TextField, SettingsPanel, settingsPanel } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
@@ -45,11 +45,9 @@ function PreviewBox({ tpl, site, isJson = false }: { tpl: string; site: string; 
     try { out = JSON.stringify(JSON.parse(out), null, 2) }
     catch { return <p className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">代入后不是合法 JSON，保存会被拒绝。占位符要写在引号里，例如 "text": "{"{{title}}"}"</p> }
   }
-  return (
-    <Stack space={1}>
-      <div className="text-xs text-muted-foreground">预览（以一条离线通知为例）</div>
-      <pre className="overflow-x-auto rounded-md bg-muted/50 px-3 py-2 font-mono text-xs whitespace-pre-wrap break-all">{out}</pre>
-    </Stack>
+  return stack({ space: 1 },
+    <div className="text-xs text-muted-foreground">预览（以一条离线通知为例）</div>,
+    <pre className="overflow-x-auto rounded-md bg-muted/50 px-3 py-2 font-mono text-xs whitespace-pre-wrap break-all">{out}</pre>,
   )
 }
 
@@ -82,17 +80,17 @@ function NodeNotifyMatrix({ nodes, refresh }: ReturnType<typeof useStaticNodes>)
 
   const diffNotes = [onIds.length && `打开 ${onIds.length} 台`, offIds.length && `关闭 ${offIds.length} 台`].filter(Boolean)
 
-  return (
-    <SettingsPanel title="启用告警的节点" numeric
-      description={<>离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {enabled} / {nodes.length} 台
-          {diffNotes.length > 0 && <span className="text-foreground">，待保存：{diffNotes.join("、")}</span>}</>}
-    >
-      <NodePicker nodes={nodes} chosen={chosen} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />
-      <Flow align="stretch" className="justify-end">
-        <Button size="sm" variant="ghost" disabled={!dirty || saving} onClick={() => setEdits(new Map())}>撤销</Button>
-        <Button size="sm" disabled={!dirty || saving} onClick={commit}>保存节点开关</Button>
-      </Flow>
-    </SettingsPanel>
+  return settingsPanel({
+    title: "启用告警的节点",
+    numeric: true,
+    description: <>离线通知、系统资源超限、容器异常退出与硬盘健康告警按节点启用（处于维护静默期的节点自动抑制告警）。已开启 {enabled} / {nodes.length} 台
+          {diffNotes.length > 0 && <span className="text-foreground">，待保存：{diffNotes.join("、")}</span>}</>,
+  },
+    <NodePicker nodes={nodes} chosen={chosen} disabled={saving} onPick={(list, on) => setEdits((prev) => { const next = new Map(prev); list.forEach((n) => next.set(n.id, on)); return next })} />,
+    <Flow align="stretch" className="justify-end">
+      <Button size="sm" variant="ghost" disabled={!dirty || saving} onClick={() => setEdits(new Map())}>撤销</Button>
+      <Button size="sm" disabled={!dirty || saving} onClick={commit}>保存节点开关</Button>
+    </Flow>,
   )
 }
 
@@ -152,126 +150,124 @@ export default function Notify() {
     save({ ...res.patch, notify_groups: [...new Set(pickedGroups)].join(","), ...flags }, "负载、服务守护与安全/宿主机规则已保存")
   }
 
-  return (
-    <Stack>
-      <Flow wrap split>
-        <Segments label="通知中心视图" value={view} onPick={setView} options={[{ key: "config", label: "通知路由与告警规则" }, { key: "logs", label: <span className="inline-flex items-center gap-1"><FileText className="size-3.5" /> 告警投递审计日志</span> }]} />
-      </Flow>
-      {view === "logs" ? <AlertLogsPanel /> : (
-        <>
-          <MultiChannelMatrix />
-          <WebPushFold />
-          <SettingsPanel relaxed
-            title="每日 / 每周舰队管家简报"
-            icon={<CalendarClock className="size-4 text-muted-foreground" />}
-            description="按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。"
-            actions={<Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
-                <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
-              </Button>}
-          >
-            <Tracks gap={4} align="end" className="sm:grid-cols-[auto_10rem_1fr]">
-              <SegmentField label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} />
-              <TextField label="推送整点（0–23 时）" {...digestHour} />
-              <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
-            </Tracks>
-          </SettingsPanel>
+  return stack({},
+    <Flow wrap split>
+      <Segments label="通知中心视图" value={view} onPick={setView} options={[{ key: "config", label: "通知路由与告警规则" }, { key: "logs", label: <span className="inline-flex items-center gap-1"><FileText className="size-3.5" /> 告警投递审计日志</span> }]} />
+    </Flow>,
+    view === "logs" ? <AlertLogsPanel /> : (
+      <>
+        <MultiChannelMatrix />
+        <WebPushFold />
+        <SettingsPanel relaxed
+          title="每日 / 每周舰队管家简报"
+          icon={<CalendarClock className="size-4 text-muted-foreground" />}
+          description="按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。"
+          actions={<Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
+              <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
+            </Button>}
+        >
+          <Tracks gap={4} align="end" className="sm:grid-cols-[auto_10rem_1fr]">
+            <SegmentField label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} />
+            <TextField label="推送整点（0–23 时）" {...digestHour} />
+            <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
+          </Tracks>
+        </SettingsPanel>
 
-          <NodeNotifyMatrix {...fleet} />
+        <NodeNotifyMatrix {...fleet} />
 
-          <SettingsPanel title="节点离线、流量与账单提醒"
-            description={<>控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</>}
-          >
-            <Columns columns={3}>
-              {fields(NOTIFY_BASE_RULES)}
-            </Columns>
-            <Flow className="text-sm">
-              <Switch aria-labelledby="notify-login-label" checked={login.checked} onCheckedChange={login.onChange} />
-              <span id="notify-login-label">登录管理后台时发送安全提醒</span>
-            </Flow>
-            <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
-          </SettingsPanel>
+        <SettingsPanel title="节点离线、流量与账单提醒"
+          description={<>控制节点掉线宽限时间、月度流量配额预警以及账单续期汇总提醒，填 <code>0</code> 关闭对应提醒。</>}
+        >
+          <Columns columns={3}>
+            {fields(NOTIFY_BASE_RULES)}
+          </Columns>
+          <Flow className="text-sm">
+            <Switch aria-labelledby="notify-login-label" checked={login.checked} onCheckedChange={login.onChange} />
+            <span id="notify-login-label">登录管理后台时发送安全提醒</span>
+          </Flow>
+          <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
+        </SettingsPanel>
 
-          <SettingsPanel title="系统负载、网络质量与容器 / 硬盘健康告警" relaxed
-            description={<>数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</>}
-          >
-            <Columns className="lg:grid-cols-3">
-              {fields(NOTIFY_RESOURCE_RULES, true)}
-            </Columns>
-            {fieldBody({ label: "全局告警生效节点分组（留空表示全部节点分组）", hint: "逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）" },
-              <Stack space={2}>
-                <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
-                {allGroups.length > 0 && (
-                  <Flow wrap align="stretch" gap={1.5}>
-                    {allGroups.map(group => {
-                      const name = group.toLowerCase()
-                      const selected = pickedGroups.some(x => x.toLowerCase() === name)
-                      const toggle = () => {
-                        const next = selected ? pickedGroups.filter(x => x.toLowerCase() !== name) : [...pickedGroups, group]
-                        set("notify_groups", next.join(","))
-                      }
-                      return choiceButton(chipStyle, group, selected, toggle, (selected ? "✓ " : "+ ") + group)
-                    })}
-                    {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
-                  </Flow>
-                )}
-              </Stack>
-            )}
-            <Columns gap={3} className="pt-1">
-              {MAIN_TOGGLES.map(switchField)}
-            </Columns>
-            {foldSection({
-              variant: "inline", title: "安全审计、域名看门狗与宿主机深采事件开关",
-              summary: "控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒",
-            }, <Columns gap={3}>
-                {EXTRA_TOGGLES.map(switchField)}
-              </Columns>)}
-            <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>
-          </SettingsPanel>
+        <SettingsPanel title="系统负载、网络质量与容器 / 硬盘健康告警" relaxed
+          description={<>数值项填 <code>0</code> 关闭。当资源占用、探测丢包持续超阈值，或容器意外退出、物理盘 S.M.A.R.T. 寿命告警时推送通知。</>}
+        >
+          <Columns className="lg:grid-cols-3">
+            {fields(NOTIFY_RESOURCE_RULES, true)}
+          </Columns>
+          {fieldBody({ label: "全局告警生效节点分组（留空表示全部节点分组）", hint: "逗号分隔分组名；仅属于所选分组的节点会触发离线、流量、丢包与负载告警（点击下方胶囊快速切换）" },
+            <Stack space={2}>
+              <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
+              {allGroups.length > 0 && (
+                <Flow wrap align="stretch" gap={1.5}>
+                  {allGroups.map(group => {
+                    const name = group.toLowerCase()
+                    const selected = pickedGroups.some(x => x.toLowerCase() === name)
+                    const toggle = () => {
+                      const next = selected ? pickedGroups.filter(x => x.toLowerCase() !== name) : [...pickedGroups, group]
+                      set("notify_groups", next.join(","))
+                    }
+                    return choiceButton(chipStyle, group, selected, toggle, <>{selected ? "✓ " : "+ "}{group}</>)
+                  })}
+                  {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
+                </Flow>
+              )}
+            </Stack>
+          )}
+          <Columns gap={3} className="pt-1">
+            {MAIN_TOGGLES.map(switchField)}
+          </Columns>
+          {foldSection({
+            variant: "inline", title: "安全审计、域名看门狗与宿主机深采事件开关",
+            summary: "控制 SSH 爆破/Root 登录、IP 黑名单 (RBL)、域名证书链、心跳看门狗与 PVE/ZFS/UPS 异常提醒",
+          }, <Columns gap={3}>
+              {EXTRA_TOGGLES.map(switchField)}
+            </Columns>)}
+          <div><Button size="sm" onClick={saveMetrics}>保存负载与硬件规则</Button></div>
+        </SettingsPanel>
 
-          <Stack space={3} className="pt-2">
-            <Flow wrap split className="px-1">
-              <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
-              <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}>
-                <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
-              </Button>
-            </Flow>
-            <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
-              <Columns>
-                <TextField
-                  label="Bot Token"
-                  {...secret("notify_telegram_token", "123456:ABC-DEF…")}
-                />
-                <TextField
-                  label="Chat ID"
-                  hint="数字 ID，群组是负数；公开频道可填 @频道名"
-                  {...text("notify_telegram_chat")}
-                  placeholder="-1001234567890"
-                />
-              </Columns>
-              <MultilineField label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`} rows={3} {...text("notify_telegram_text")} />
-              <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />
-              <Flow align="stretch">
-                <Button size="sm" onClick={() => save({ notify_telegram_chat: get("notify_telegram_chat"), notify_telegram_text: get("notify_telegram_text"), ...secretPatch("notify_telegram_token") })}>保存默认 Telegram</Button>
-                {s.notify_telegram_token_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_telegram_token: "", notify_telegram_chat: "" }, "已清除默认 Telegram")}>清除</Button>}
-              </Flow>
-            </LegacyFold>
-            <LegacyFold title="默认 Webhook（JSON 模板自定义）" active={Boolean(s.notify_webhook_url_set)}>
+        <Stack space={3} className="pt-2">
+          <Flow wrap split className="px-1">
+            <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
+            <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}>
+              <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
+            </Button>
+          </Flow>
+          <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
+            <Columns>
               <TextField
-                label="URL"
-                {...secret("notify_webhook_url", "https://…")}
+                label="Bot Token"
+                {...secret("notify_telegram_token", "123456:ABC-DEF…")}
               />
-              <MultilineField label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`} rows={2} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} {...text("notify_webhook_headers")} />
-              <MultilineField label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`} rows={4} {...text("notify_webhook_body")} />
-              <PreviewBox tpl={get("notify_webhook_body")} site={get("site_name") || "RustProbe"} isJson />
-              <Flow align="stretch">
-                <Button size="sm" onClick={() => save({ notify_webhook_body: get("notify_webhook_body"), ...secretPatch("notify_webhook_url", "notify_webhook_headers") })}>保存默认 Webhook</Button>
-                {s.notify_webhook_headers_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_headers: "" }, "已清除请求头")}>清除请求头</Button>}
-                {s.notify_webhook_url_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_url: "", notify_webhook_headers: "" }, "已清除默认 Webhook")}>清除</Button>}
-              </Flow>
-            </LegacyFold>
-          </Stack>
-        </>
-      )}
-    </Stack>
+              <TextField
+                label="Chat ID"
+                hint="数字 ID，群组是负数；公开频道可填 @频道名"
+                {...text("notify_telegram_chat")}
+                placeholder="-1001234567890"
+              />
+            </Columns>
+            <MultilineField label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`} rows={3} {...text("notify_telegram_text")} />
+            <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />
+            <Flow align="stretch">
+              <Button size="sm" onClick={() => save({ notify_telegram_chat: get("notify_telegram_chat"), notify_telegram_text: get("notify_telegram_text"), ...secretPatch("notify_telegram_token") })}>保存默认 Telegram</Button>
+              {s.notify_telegram_token_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_telegram_token: "", notify_telegram_chat: "" }, "已清除默认 Telegram")}>清除</Button>}
+            </Flow>
+          </LegacyFold>
+          <LegacyFold title="默认 Webhook（JSON 模板自定义）" active={Boolean(s.notify_webhook_url_set)}>
+            <TextField
+              label="URL"
+              {...secret("notify_webhook_url", "https://…")}
+            />
+            <MultilineField label="请求头" hint={`可选，一行一个。${s.notify_webhook_headers_set ? "已设置，留空不变" : ""}`} rows={2} placeholder={s.notify_webhook_headers_set ? "••••••••" : "Authorization: Bearer xxx"} {...text("notify_webhook_headers")} />
+            <MultilineField label="请求体" hint={`以 POST 发送，Content-Type 为 application/json。占位符 ${VARS_HINT}，须写在引号内`} rows={4} {...text("notify_webhook_body")} />
+            <PreviewBox tpl={get("notify_webhook_body")} site={get("site_name") || "RustProbe"} isJson />
+            <Flow align="stretch">
+              <Button size="sm" onClick={() => save({ notify_webhook_body: get("notify_webhook_body"), ...secretPatch("notify_webhook_url", "notify_webhook_headers") })}>保存默认 Webhook</Button>
+              {s.notify_webhook_headers_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_headers: "" }, "已清除请求头")}>清除请求头</Button>}
+              {s.notify_webhook_url_set && <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_url: "", notify_webhook_headers: "" }, "已清除默认 Webhook")}>清除</Button>}
+            </Flow>
+          </LegacyFold>
+        </Stack>
+      </>
+    ),
   )
 }

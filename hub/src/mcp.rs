@@ -522,8 +522,7 @@ scenarios! {
                         status: "sent",
                         http_code: 200,
                         error_msg: "",
-                    })
-                    .unwrap();
+                    })?;
             }
 
             for (name, arguments) in [

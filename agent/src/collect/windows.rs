@@ -473,11 +473,12 @@ fn utf16_z(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end]).trim().to_owned()
 }
 
-#[test]
-fn windows_boot_id_comes_from_the_kernel() {
-    let first = compute_boot_id();
-    let guid = first.strip_prefix("win-").unwrap();
-    assert_eq!(guid.len(), 32);
-    assert!(guid.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(compute_boot_id(), first);
-}
+scenarios!(@group check {
+    windows_boot_id_comes_from_the_kernel {
+        let first = compute_boot_id();
+        let guid = first.strip_prefix("win-").unwrap();
+        assert_eq!(guid.len(), 32);
+        assert!(guid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(compute_boot_id(), first);
+    }
+});

@@ -160,12 +160,10 @@ impl Measurement {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct Reply<'a> {
+input_models! { @borrowed pub(crate) Reply<'a> + Debug {
     id: &'a str,
-    #[serde(borrow)]
     result: Option<&'a RawValue>,
-}
+} }
 
 #[derive(Default, Debug)]
 pub struct Probes {
@@ -450,7 +448,7 @@ scenarios! {
         fn attach(app: &App, alias: &str, session: u64, download: bool) -> (Peer, mpsc::Receiver<String>) {
             let id = app.db.seed_node(alias, false, &format!("token-{session}"));
             let (cmd_tx, rx) = mpsc::channel(2);
-            app.agents_mut().insert(id, Agent::with_cmd(session, mpsc::channel(1).0, cmd_tx));
+            app.agents_mut().insert(id, Agent::new(session, mpsc::channel(1).0, Some(cmd_tx)));
             let capability =
                 Capability { alias: alias.to_owned(), targets: vec![Target { id: "public".into(), download }] };
             let peer = (id, session);

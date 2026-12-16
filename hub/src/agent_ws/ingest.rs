@@ -13,6 +13,7 @@ use std::{
 use anyhow::{ensure, Result};
 use chrono::DateTime;
 use serde_json::Number;
+pub(crate) use wire_codec::SignedCommand;
 use tokio::sync::{mpsc, mpsc::Sender};
 
 use super::{
@@ -40,8 +41,8 @@ struct Arrival {
 }
 
 impl Arrival {
-    fn sample(tick: Instant, at: DateTime<Utc>) -> Self {
-        Self { tick, at }
+    fn now() -> Self {
+        Self { tick: Instant::now(), at: Utc::now() }
     }
 
     fn minute(self) -> i64 {
@@ -114,15 +115,11 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    pub(crate) fn new(session: u64, tx: Sender<()>) -> Self {
+    pub(crate) fn new(session: u64, tx: Sender<()>, cmd_tx: Option<Sender<String>>) -> Self {
         Self {
-            session, tx, cmd_tx: None, path: None, ops_identity: None, metrics: None,
+            session, tx, cmd_tx, path: None, ops_identity: None, metrics: None,
             history: MinuteState::default(),
         }
-    }
-
-    pub fn with_cmd(session: u64, tx: Sender<()>, cmd_tx: Sender<String>) -> Self {
-        Self { cmd_tx: Some(cmd_tx), ..Self::new(session, tx) }
     }
 
     pub(crate) fn reported_at(&self) -> Option<i64> {
@@ -285,13 +282,10 @@ impl ConnState {
     }
 }
 
-#[derive(Deserialize)]
-struct RpcEnvelope<'a> {
-    #[serde(borrow)]
+input_models! { @borrowed RpcEnvelope<'a> {
     method: Cow<'a, str>,
-    #[serde(borrow, default)]
     params: Option<&'a RawValue>,
-}
+} }
 
 pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -360,7 +354,7 @@ fn register_session(app: &App, id: i64, credential: &str) -> Option<Inbox> {
     let session = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (refresh, tasks) = mpsc::channel(1);
     let (outbound, commands) = mpsc::channel(32);
-    let agent = Agent::with_cmd(session, refresh, outbound);
+    let agent = Agent::new(session, refresh, Some(outbound));
     app.agents_mut().insert(id, agent);
     match app.db.node_by_token(credential) {
         Ok(Some(known)) if known == id => Some(Inbox { session, tasks, commands }),
@@ -468,7 +462,7 @@ impl Peer<'_> {
                         None | Some(Message::Close(_)) => return Ok(()),
                         Some(data) => data,
                     };
-                    let stamp = Arrival::sample(Instant::now(), Utc::now());
+                    let stamp = Arrival::now();
                     last_activity = stamp.tick;
                     self.receive(frame, stamp);
                 },
@@ -482,7 +476,7 @@ impl Peer<'_> {
 
     fn receive(&mut self, frame: Message, at: Arrival) {
         let id = self.id;
-        let packet = Inbound { app: self.app, node_id: id, arrival: at };
+        let packet = Inbound::new(self.app, id, at);
         let mut dispatch = |raw: &str| packet.dispatch(&self.address, raw, &mut self.state);
         let (kind, outcome) = match frame {
             Message::Text(text) => ("", dispatch(&text)),
@@ -568,16 +562,20 @@ struct Inbound<'a> {
     arrival: Arrival,
 }
 
-impl Inbound<'_> {
+impl<'a> Inbound<'a> {
+    fn new(app: &'a App, node_id: i64, arrival: Arrival) -> Self {
+        Self { app, node_id, arrival }
+    }
+
     fn dispatch(&self, conn_ip: &str, raw: &str, state: &mut ConnState) -> Result<Option<String>> {
         let Self { app, node_id, arrival } = *self;
         let RpcEnvelope { method, params } = serde_json::from_str(raw)?;
         let params = params.map_or("null", RawValue::get);
-        // Path messages are session-scoped, not minute observations.
         let method = method.as_ref();
+        // A path response is tied to the active session, not a minute.
         if matches!(method, "path_capability" | "path_result") {
-            if let Some(sid) = state.session_id {
-                let peer = (node_id, sid);
+            let peer = state.session_id.map(|sid| (node_id, sid));
+            if let Some(peer) = peer {
                 match method {
                     "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
                     _ => app.path_probes.complete(peer, serde_json::from_str(params)?),
@@ -589,23 +587,8 @@ impl Inbound<'_> {
         state.finish_minute(app, node_id, arrival.minute());
         let parse_val = || serde_json::from_str::<Value>(params);
         match method {
-            "hello" if state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) => {
-                state.deferred_hello = None;
-                let facts = parse_val()?;
-                return run_blocking(|| persist_facts(app, node_id, conn_ip, &facts));
-            }
-            "hello" => {
-                debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
-                state.deferred_hello = Some(parse_val()?);
-            }
-            "report" if state.reports.admit(arrival.tick, REPORT_MIN_GAP, 1) => {
-                let sample = state.sticky.decode(params)?;
-                ingest_report(app, node_id, sample, arrival)?;
-            }
-            "report" => {
-                state.sticky.remember(params);
-                debug!("node {node_id}: a report within {REPORT_MIN_GAP:?} of the last was dropped");
-            }
+            "hello" => return self.hello(state, conn_ip, params),
+            "report" => self.report(state, params)?,
             "ping.result" | "ping" if state.probe_budget.admit(arrival.tick, PROBE_WINDOW, PROBE_CAP) => {
                 self.ping(parse_val()?, state)?;
             }
@@ -648,12 +631,68 @@ impl Inbound<'_> {
         Ok(None)
     }
 
+    fn hello(&self, state: &mut ConnState, peer: &str, raw: &str) -> Result<Option<String>> {
+        let Self { app, node_id, arrival } = *self;
+        let admitted = state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1);
+        if admitted {
+            state.deferred_hello = None;
+            let facts = serde_json::from_str(raw)?;
+            return run_blocking(|| persist_facts(app, node_id, peer, &facts));
+        }
+        debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
+        state.deferred_hello = Some(serde_json::from_str(raw)?);
+        Ok(None)
+    }
+
+    fn ingest(&self, mut rep: Report) -> Result<()> {
+        let Self { app, node_id, arrival } = *self;
+        let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
+        let now = arrival.at.timestamp();
+
+        rep.check_numbers()?;
+        let transfer = rep.transfer_at(arrival);
+        if let Some(sample) = &transfer {
+            let uptime = rep.uptime().and_then(Number::as_i64).filter(|&seconds| seconds > 0);
+            record_reading(app, node_id, sample, uptime.map(|seconds| now - seconds))?;
+        }
+
+        let write = {
+            let mut fleet = app.agents_mut();
+            let Some(live) = fleet.get_mut(&node_id) else { return Ok(()) };
+            let pending = live.history.observe(node_id, arrival, &rep, transfer);
+            live.publish_report(rep);
+            pending
+        };
+
+        match (write, ssh_ip) {
+            (None, None) => Ok(()),
+            (work, event) => run_blocking(|| {
+                if let Some(HistoryWrite { row, capacity }) = work {
+                    app.db.record_report(node_id, now, capacity, row.as_ref())?;
+                }
+                if let Some(ip) = event {
+                    notify_root_login(app, node_id, &ip, now);
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    fn report(&self, state: &mut ConnState, raw: &str) -> Result<()> {
+        if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP, 1) {
+            return self.ingest(state.sticky.decode(raw)?);
+        }
+        state.sticky.remember(raw);
+        debug!("node {}: a report within {REPORT_MIN_GAP:?} of the last was dropped", self.node_id);
+        Ok(())
+    }
+
     // Persist and notify on the same blocking lane. A repeated event still
     // receives its acknowledgement, but a failed write must never be acked.
     fn login_event(&self, state: &mut ConnState, event: Value) -> Result<()> {
         let id = event["id"].as_str().filter(|s| url_id(s, 22));
         let ip = event["ip"].as_str().and_then(|s| s.parse::<IpAddr>().ok());
-        if let Some((key, source)) = id.zip(ip) {
+        id.zip(ip).map_or(Ok(()), |(key, source)| {
             let Self { app, node_id, arrival } = *self;
             let now = arrival.at.timestamp();
             let address = source.to_string();
@@ -662,9 +701,8 @@ impl Inbound<'_> {
                     notify_root_login(app, node_id, &address, now);
                 }
                 state.pending_ssh_ack = Some(key.to_owned());
-            }))?;
-        }
-        Ok(())
+            }))
+        })
     }
 
     fn ping(&self, params: Value, state: &mut ConnState) -> Result<()> {
@@ -827,39 +865,6 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
     }
 }
 
-fn ingest_report(app: &App, node_id: i64, mut rep: Report, arrival: Arrival) -> Result<()> {
-    let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
-    let now = arrival.at.timestamp();
-
-    rep.check_numbers()?;
-    let transfer = rep.transfer_at(arrival);
-    if let Some(sample) = &transfer {
-        let uptime = rep.uptime().and_then(Number::as_i64).filter(|&seconds| seconds > 0);
-        record_reading(app, node_id, sample, uptime.map(|seconds| now - seconds))?;
-    }
-
-    let write = {
-        let mut fleet = app.agents_mut();
-        let Some(live) = fleet.get_mut(&node_id) else { return Ok(()) };
-        let pending = live.history.observe(node_id, arrival, &rep, transfer);
-        live.publish_report(rep);
-        pending
-    };
-
-    match (write, ssh_ip) {
-        (None, None) => Ok(()),
-        (work, event) => run_blocking(|| {
-            if let Some(HistoryWrite { row, capacity }) = work {
-                app.db.record_report(node_id, now, capacity, row.as_ref())?;
-            }
-            if let Some(ip) = event {
-                notify_root_login(app, node_id, &ip, now);
-            }
-            Ok(())
-        }),
-    }
-}
-
 fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
     let enabled = app.db.read_settings(crate::notify::AlertPolicy::notify_ssh);
     if let Some(node) = enabled.then(|| app.db.alert_node(node_id).ok().flatten()).flatten() {
@@ -925,13 +930,6 @@ pub fn push_node_config(app: &App, ids: &[i64]) {
     enqueue_commands(app, ids, CONFIG_DIRTY_SIGNAL);
 }
 
-#[derive(Serialize)]
-pub(crate) struct SignedCommand {
-    pub payload_b64: String,
-    pub sig_b64: String,
-    pub pubkey_b64: String,
-}
-
 pub(crate) fn send_ops_exec(app: &App, (node_id, session): (i64, u64), command: &SignedCommand) -> bool {
     let frame = rpc("ops_exec", json!(command)).to_string();
     let agents = app.agents();
@@ -961,7 +959,7 @@ scenarios! {
         fn connect_node(app: &App) -> (i64, mpsc::Receiver<()>) {
             let id = add_node(app);
             let (tx, rx) = mpsc::channel(4);
-            app.agents_mut().insert(id, Agent::new(1, tx));
+            app.agents_mut().insert(id, Agent::new(1, tx, None));
             (id, rx)
         }
 
@@ -974,10 +972,10 @@ scenarios! {
         fn arrival_ms(ms: u64) -> Arrival {
             static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
             let wall = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
-            Arrival::sample(
-                *EPOCH + Duration::from_millis(ms),
-                (wall + Offset::milliseconds(ms as i64)).with_timezone(&Utc),
-            )
+            Arrival {
+                tick: *EPOCH + Duration::from_millis(ms),
+                at: (wall + Offset::milliseconds(ms as i64)).with_timezone(&Utc),
+            }
         }
 
         fn arrival_sec(secs: u64) -> Arrival {
@@ -985,7 +983,7 @@ scenarios! {
         }
 
         fn feed(app: &App, id: i64, st: &mut ConnState, secs: u64, frame: &str) -> Result<Option<String>> {
-            Inbound { app, node_id: id, arrival: arrival_sec(secs) }.dispatch("ip", frame, st)
+            Inbound::new(app, id, arrival_sec(secs)).dispatch("ip", frame, st)
         }
 
         fn mk_report(boot: &str, rx: i64, tx: i64) -> String {
@@ -1040,7 +1038,7 @@ scenarios! {
         }
 
         publishing_reuses_private_storage_and_preserves_inflight_samples {
-            let mut agent = Agent::new(1, mpsc::channel(1).0);
+            let mut agent = Agent::new(1, mpsc::channel(1).0, None);
             agent.publish_report(Report::parse(r#"{"cpu":1}"#)?);
             let slot = Arc::as_ptr(agent.metrics.as_ref().unwrap());
             agent.publish_report(Report::parse(r#"{"cpu":2}"#)?);
@@ -1122,8 +1120,8 @@ scenarios! {
             // Stale release must never evict newer session
             let (t1, _) = mpsc::channel(1);
             let (t2, _) = mpsc::channel(1);
-            app.agents_mut().insert(id, Agent::new(1, t1));
-            app.agents_mut().insert(id, Agent::new(2, t2));
+            app.agents_mut().insert(id, Agent::new(1, t1, None));
+            app.agents_mut().insert(id, Agent::new(2, t2, None));
             assert!(unregister_session(&app, id, 1).is_none());
             assert!(app.agents().contains_key(&id));
         }
@@ -1214,7 +1212,7 @@ scenarios! {
                 json!([]),
             ] {
                 assert!(Report::parse(&bad.to_string())
-                    .and_then(|r| ingest_report(&app, id, r, arrival_sec(15)))
+                    .and_then(|r| Inbound::new(&app, id, arrival_sec(15)).ingest(r))
                     .is_err());
                 assert_eq!(app.agents()[&id].metrics_json(), snap);
             }
@@ -1224,7 +1222,7 @@ scenarios! {
             app.db.set_traffic(id, &totals)?;
             for (second, count) in [(120, 0), (180, i64::MAX)] {
                 let input = json!({"boot_id": "sat", "net_rx_total": count, "net_tx_total": 0});
-                ingest_report(&app, id, Report::parse(&input.to_string())?, arrival_sec(second))?;
+                Inbound::new(&app, id, arrival_sec(second)).ingest(Report::parse(&input.to_string())?)?;
             }
             assert_eq!(rx_total(&app, id), i64::MAX);
 
@@ -1272,7 +1270,7 @@ scenarios! {
             // Sticky fields survive dropped & refused reports
             let mut send = |ms, params: Value| {
                 let frame = json!({"method":"report", "params": params}).to_string();
-                Inbound { app: &app, node_id: id, arrival: arrival_ms(ms) }.dispatch("ip", &frame, &mut st)
+                Inbound::new(&app, id, arrival_ms(ms)).dispatch("ip", &frame, &mut st)
             };
             for (millis, cpu, counter, extra) in [
                 (0, 1.0, 10, json!({
@@ -1346,7 +1344,7 @@ scenarios! {
             // Ops command & node config
             let (tx, _rx2) = mpsc::channel(2);
             let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
-            app.agents_mut().insert(id, Agent::with_cmd(5, tx, cmd_tx));
+            app.agents_mut().insert(id, Agent::new(5, tx, Some(cmd_tx)));
             st.session_id = Some(5);
             push_node_config(&app, &[id]);
             assert_eq!(cmd_rx.try_recv().unwrap(), CONFIG_DIRTY_SIGNAL);
@@ -1364,8 +1362,7 @@ scenarios! {
                 &mut st,
                 12,
                 &json!({"method":"ops_result","params":{"req_id":"r1","ok":true,"data":{"ok":1}}}).to_string(),
-            )
-            .unwrap();
+            )?;
             assert!(wrx.try_recv().unwrap().ok);
 
             // SSH event ack & dedup

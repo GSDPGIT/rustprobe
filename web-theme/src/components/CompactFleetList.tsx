@@ -1,4 +1,4 @@
-import { Surface, Tracks, Flow, Tiles } from "@/components/Layout"
+import { Tracks, Flow, Tiles, surfaceBox } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -17,17 +17,15 @@ export function CompactFleetList({ nodes, showBilling, targetCurrency, onOpen, o
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency; onOpen: (id: number) => void; onWarmDetail: () => void
 }) {
   const { lang, t } = useI18n(), cols = showBilling ? COLS_BILL : COLS_STD, isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
-  return (
-    <Surface divided>
-      <div className={cn("hidden items-center gap-x-3 bg-muted/35 px-3.5 py-2 text-[11px] font-semibold tracking-wide text-muted-foreground lg:grid", cols)}>
-        <span>{isEn ? "Node" : isJa ? "ノード" : "节点"}</span>
-        <Tiles columns={4} gap={1.5} className="text-center"><span>CPU</span><span>{t("mem")}</span><span>{t("storage")}</span><span>{t("monthTraffic")}</span></Tiles>
-        <Tiles gap={1.5} className="text-right"><span>↓ RX</span><span>↑ TX</span></Tiles>
-        <span className="text-right">30d SLA</span>
-        {showBilling && <span className="text-right">{t("sortValue")}</span>}
-      </div>
-      {nodes.map((item) => <FleetCompactItem key={item.id} node={item} cols={cols} showBilling={showBilling} targetCurrency={targetCurrency} isEn={isEn} isJa={isJa} onOpen={onOpen} onWarmDetail={onWarmDetail} />)}
-    </Surface>
+  return surfaceBox({ divided: true },
+    <div className={cn("hidden items-center gap-x-3 bg-muted/35 px-3.5 py-2 text-[11px] font-semibold tracking-wide text-muted-foreground lg:grid", cols)}>
+      <span>{isEn ? "Node" : isJa ? "ノード" : "节点"}</span>
+      <Tiles columns={4} gap={1.5} className="text-center"><span>CPU</span><span>{t("mem")}</span><span>{t("storage")}</span><span>{t("monthTraffic")}</span></Tiles>
+      <Tiles gap={1.5} className="text-right"><span>↓ RX</span><span>↑ TX</span></Tiles>
+      <span className="text-right">30d SLA</span>
+      {showBilling && <span className="text-right">{t("sortValue")}</span>}
+    </div>,
+    nodes.map((item) => <FleetCompactItem key={item.id} node={item} cols={cols} showBilling={showBilling} targetCurrency={targetCurrency} isEn={isEn} isJa={isJa} onOpen={onOpen} onWarmDetail={onWarmDetail} />),
   )
 }
 

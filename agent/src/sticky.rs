@@ -279,40 +279,41 @@ impl StickyEncoder {
     }
 }
 
-#[test]
-fn full_and_delta_keep_their_distinct_zero_and_order_policies() {
-    let mut sample = Metrics {
-        cpu: 12.346,
-        ssh_failed: Some(0),
-        ssh_status: Some("file"),
-        ups: Some(UpsInfo {
-            charge_pct: Some(99),
-            load_pct: None,
-            power_w: None,
-            runtime_secs: None,
-            status: "online".into(),
-        }),
-        ..Metrics::default()
-    };
-    let full = serde_json::to_string(&sample).unwrap();
-    let mut encoder = StickyEncoder::from_keys(vec!["cpu".into(), "ups".into()]);
-    let first = serde_json::to_string(&encoder.delta(&sample)).unwrap();
-    for raw in [&full, &first] {
-        assert!(raw.contains(r#""cpu":12.35"#));
-        assert!(raw.contains(r#""ups":{"charge_pct":99,"status":"online"}"#));
-    }
-    assert!(full.contains(r#""ssh_failed":0,"ssh_status":"file","ups":"#));
-    assert!(!first.contains("ssh_failed"));
-    assert!(first.ends_with(r#""ssh_status":"file"}"#));
-    let later = serde_json::to_value(encoder.delta(&sample)).unwrap();
-    assert!(later.get("cpu").is_none() && later.get("ups").is_none());
-    assert_eq!(later["ssh_status"], "file");
+scenarios!(@group check {
+    full_and_delta_keep_their_distinct_zero_and_order_policies {
+        let mut sample = Metrics {
+            cpu: 12.346,
+            ssh_failed: Some(0),
+            ssh_status: Some("file"),
+            ups: Some(UpsInfo {
+                charge_pct: Some(99),
+                load_pct: None,
+                power_w: None,
+                runtime_secs: None,
+                status: "online".into(),
+            }),
+            ..Metrics::default()
+        };
+        let full = serde_json::to_string(&sample)?;
+        let mut encoder = StickyEncoder::from_keys(vec!["cpu".into(), "ups".into()]);
+        let first = serde_json::to_string(&encoder.delta(&sample))?;
+        for raw in [&full, &first] {
+            assert!(raw.contains(r#""cpu":12.35"#));
+            assert!(raw.contains(r#""ups":{"charge_pct":99,"status":"online"}"#));
+        }
+        assert!(full.contains(r#""ssh_failed":0,"ssh_status":"file","ups":"#));
+        assert!(!first.contains("ssh_failed"));
+        assert!(first.ends_with(r#""ssh_status":"file"}"#));
+        let later = serde_json::to_value(encoder.delta(&sample))?;
+        assert!(later.get("cpu").is_none() && later.get("ups").is_none());
+        assert_eq!(later["ssh_status"], "file");
 
-    // Missing optional fields do not invalidate the last delivered value.
-    let mut device = sample.ups.take().unwrap();
-    assert!(encoder.delta(&sample).ups.is_none());
-    device.charge_pct = Some(75);
-    sample.ups = Some(device);
-    assert_eq!(encoder.delta(&sample).ups.unwrap().charge_pct, Some(75));
-    assert!(encoder.delta(&sample).ups.is_none());
-}
+        // Missing optional fields do not invalidate the last delivered value.
+        let mut device = sample.ups.take().unwrap();
+        assert!(encoder.delta(&sample).ups.is_none());
+        device.charge_pct = Some(75);
+        sample.ups = Some(device);
+        assert_eq!(encoder.delta(&sample).ups.unwrap().charge_pct, Some(75));
+        assert!(encoder.delta(&sample).ups.is_none());
+    }
+});

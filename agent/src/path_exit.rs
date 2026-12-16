@@ -432,8 +432,7 @@ scenarios! {
             "first_site": {"host":"WWW.Example.com.", "download_url":"https://cdn.example.com/file?a=b"},
             "second-1": {"host":"2001:4860:4860::8888"}
         }"#,
-            )
-            .unwrap();
+            )?;
             let capabilities: Vec<_> =
                 local.capabilities().into_iter().map(|cap| (cap.id, cap.download)).collect();
             assert_eq!(

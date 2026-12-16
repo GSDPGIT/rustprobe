@@ -3,7 +3,7 @@ import { Badge, Button, Input, Switch } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
-import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField, SettingsPanel } from "@/components/FieldKit"
+import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField, settingsPanel } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
 import { type RowEditor, useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
@@ -163,47 +163,45 @@ export function MultiChannelMatrix() {
     })
   }
 
-  return (
-    <SettingsPanel relaxed
-      title="多通道分组告警路由"
-      icon={<Route className="size-4 text-muted-foreground" />}
-      adornment={channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>}
-      width="grow"
-      description="支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。"
-      actions={<Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>}
-    >
-
-      {channels && channels.length > 0 ? (
-        <Columns gap={3}>
-          {channels.map((ch) => {
-            const spec = PLATFORMS[ch.kind] ?? PLATFORMS.webhook, grps = splitCsvList(ch.groups), evLabels = splitCsvList(ch.events).map((k) => EVENT_NAMES.get(k) ?? k)
-            return (
-              <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
-                <Stack space={2.5}>
-                  <Flow split align="start">
-                    <Stack space={1} className="min-w-0">
-                      <Flow wrap gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Flow>
-                      <p className="tnum truncate font-mono text-[11px] text-muted-foreground" title={ch.target}>{ch.target}</p>
-                    </Stack>
-                    <Switch checked={ch.enabled} disabled={busyId === ch.id} aria-label={`启用 ${ch.name}`} onCheckedChange={(v) => toggleChannel(ch, v)} />
-                  </Flow>
-                  <Flow wrap align="stretch" gap={1} className="text-[11px]">
-                    {grps.length ? grps.map((g) => <Badge key={g} variant="secondary" className="font-normal">分组: {g}</Badge>) : <Badge variant="secondary" className="font-normal">全站节点</Badge>}
-                    {evLabels.length ? evLabels.map((lbl) => <Badge key={lbl} variant="outline" className="font-normal text-muted-foreground">{lbl}</Badge>) : <Badge variant="outline" className="font-normal text-muted-foreground">全部事件</Badge>}
-                  </Flow>
-                </Stack>
-                <Flow gap={1} className="justify-end border-t pt-2.5">
-                  <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>
-                  <Button size="xs" variant="ghost" onClick={() => setDraft(ch)}><Pencil className="size-3" /> 编辑</Button>
-                  <Button size="xs" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setToDelete(ch)}><Trash2 className="size-3" /> 删除</Button>
+  return settingsPanel({
+    relaxed: true,
+    title: "多通道分组告警路由",
+    icon: <Route className="size-4 text-muted-foreground" />,
+    adornment: channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>,
+    width: "grow",
+    description: "支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。",
+    actions: <Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>,
+  },
+    channels && channels.length > 0 ? (
+      <Columns gap={3}>
+        {channels.map((ch) => {
+          const spec = PLATFORMS[ch.kind] ?? PLATFORMS.webhook, grps = splitCsvList(ch.groups), evLabels = splitCsvList(ch.events).map((k) => EVENT_NAMES.get(k) ?? k)
+          return (
+            <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
+              <Stack space={2.5}>
+                <Flow split align="start">
+                  <Stack space={1} className="min-w-0">
+                    <Flow wrap gap={1.5}><Badge variant="outline" className={`font-normal ${spec.badgeCls}`}>{spec.label}</Badge><span className="truncate text-sm font-medium">{ch.name}</span></Flow>
+                    <p className="tnum truncate font-mono text-[11px] text-muted-foreground" title={ch.target}>{ch.target}</p>
+                  </Stack>
+                  <Switch checked={ch.enabled} disabled={busyId === ch.id} aria-label={`启用 ${ch.name}`} onCheckedChange={(v) => toggleChannel(ch, v)} />
                 </Flow>
-              </div>
-            )
-          })}
-        </Columns>
-      ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null}
-      {draft && <ChannelEditorDialog {...draft} knownGroups={knownGroups} />}
-      {toDelete && <ConfirmDialog title={`删除通知通道「${toDelete.name}」？`} description="删除后该通道将不再接收任何告警通知。" confirmLabel="确认删除" busy={busyId === toDelete.id} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
-    </SettingsPanel>
+                <Flow wrap align="stretch" gap={1} className="text-[11px]">
+                  {grps.length ? grps.map((g) => <Badge key={g} variant="secondary" className="font-normal">分组: {g}</Badge>) : <Badge variant="secondary" className="font-normal">全站节点</Badge>}
+                  {evLabels.length ? evLabels.map((lbl) => <Badge key={lbl} variant="outline" className="font-normal text-muted-foreground">{lbl}</Badge>) : <Badge variant="outline" className="font-normal text-muted-foreground">全部事件</Badge>}
+                </Flow>
+              </Stack>
+              <Flow gap={1} className="justify-end border-t pt-2.5">
+                <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>
+                <Button size="xs" variant="ghost" onClick={() => setDraft(ch)}><Pencil className="size-3" /> 编辑</Button>
+                <Button size="xs" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setToDelete(ch)}><Trash2 className="size-3" /> 删除</Button>
+              </Flow>
+            </div>
+          )
+        })}
+      </Columns>
+    ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null,
+    draft && <ChannelEditorDialog {...draft} knownGroups={knownGroups} />,
+    toDelete && <ConfirmDialog title={`删除通知通道「${toDelete.name}」？`} description="删除后该通道将不再接收任何告警通知。" confirmLabel="确认删除" busy={busyId === toDelete.id} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />,
   )
 }

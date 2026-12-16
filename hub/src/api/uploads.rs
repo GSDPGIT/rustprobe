@@ -145,7 +145,7 @@ pub(super) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: B
     require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / MIB);
     require!(chunk.offset <= chunk.total, "分片位置越过了文件末尾");
     let initial = chunk.offset == 0;
-    let mut file = crate::crypto::private_options()
+    let mut file = crate::storage_io::private_options()
         .write(initial)
         .truncate(initial)
         .create(initial)

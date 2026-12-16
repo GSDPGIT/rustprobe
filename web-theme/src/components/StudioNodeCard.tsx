@@ -1,5 +1,5 @@
 import { useMemo } from "preact/hooks"
-import { spark, Tracks, Action, FlexItem, Flow, Tiles, type ComponentChildren } from "@/components/Layout"
+import { spark, Tracks, Action, FlexItem, Flow, Tiles, type ComponentChildren, flow, tracks } from "@/components/Layout"
 import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
@@ -132,17 +132,15 @@ function SparkArea({ samples, stroke, fillRgb, h = 28 }: { samples: Sample[]; st
 
 function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: { pctVal: number | null; size?: number; stroke?: number; track: string; fill: string; fg: string; label: string }) {
   const v = clampPct(pctVal), r = (size - stroke) / 2, c = 2 * Math.PI * r
-  return (
-    <Flow column gap={1}>
-      <Flow gap={0} className="relative justify-center" style={{ width: size, height: size }}>
-        <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }} aria-hidden="true">
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={track} stroke-width={stroke} />
-          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={fill} stroke-width={stroke} stroke-linecap="round" stroke-dasharray={c.toFixed(1)} stroke-dashoffset={(c * (1 - v / 100)).toFixed(1)} />
-        </svg>
-        <span className="tnum absolute text-[10.5px] font-bold" style={{ color: fg }}>{pctVal === null ? "—" : `${v}%`}</span>
-      </Flow>
-      <span className="text-[10px] font-medium opacity-75" style={{ color: fg }}>{label}</span>
-    </Flow>
+  return flow({ column: true, gap: 1 },
+    <Flow gap={0} className="relative justify-center" style={{ width: size, height: size }}>
+      <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }} aria-hidden="true">
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={track} stroke-width={stroke} />
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={fill} stroke-width={stroke} stroke-linecap="round" stroke-dasharray={c.toFixed(1)} stroke-dashoffset={(c * (1 - v / 100)).toFixed(1)} />
+      </svg>
+      <span className="tnum absolute text-[10.5px] font-bold" style={{ color: fg }}>{pctVal === null ? "—" : `${v}%`}</span>
+    </Flow>,
+    <span className="text-[10px] font-medium opacity-75" style={{ color: fg }}>{label}</span>,
   )
 }
 
@@ -258,16 +256,14 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
         secondary ? g2 : g1,
       )
     }
-    return (
-      <Flow column align="stretch">
-        {r1On && strip(false)}
-        {r2Show && strip(true)}
-        {showSla && row(r1On || r2Show,
-          <span className="flex items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.slaHex }} /><span className="font-semibold" style={{ color: skin.fg }}>{en ? "30d Uptime" : "30 天在线率"}</span></span>,
-          <span className="tnum font-bold" style={{ color: skin.slaHex }}>{slaVal != null ? `${slaVal.toFixed(2)}%` : "—"}</span>,
-          g3,
-        )}
-      </Flow>
+    return flow({ column: true, align: "stretch" },
+      r1On && strip(false),
+      r2Show && strip(true),
+      showSla && row(r1On || r2Show,
+        <span className="flex items-center gap-1.5"><span className="size-[6px] shrink-0 rounded-full" style={{ backgroundColor: skin.slaHex }} /><span className="font-semibold" style={{ color: skin.fg }}>{en ? "30d Uptime" : "30 天在线率"}</span></span>,
+        <span className="tnum font-bold" style={{ color: skin.slaHex }}>{slaVal != null ? `${slaVal.toFixed(2)}%` : "—"}</span>,
+        g3,
+      ),
     )
   }
 
@@ -427,14 +423,12 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
             const c = clampPct(v), crit = !isRem && c >= 90, warn = !isRem && c >= 75
             const bg = crit ? "linear-gradient(90deg, rgba(251,113,133,0.42) 0%, #fb7185 68%, #ffe4e6 100%)" : warn ? "linear-gradient(90deg, rgba(251,191,36,0.40) 0%, #fbbf24 68%, #fef3c7 100%)" : isRem ? (skin.dark ? `linear-gradient(90deg, rgba(${skin.okRgb},0.30) 0%, rgba(${skin.okRgb},0.86) 68%, #ecfdf5 100%)` : `linear-gradient(90deg, rgba(${skin.okRgb},0.55) 0%, ${skin.okHex} 100%)`) : (skin.dark ? `linear-gradient(90deg, rgba(${skin.barBotRgb},0.30) 0%, rgba(${skin.barTopRgb},0.88) 68%, #ffffff 100%)` : `linear-gradient(90deg, rgba(${skin.barBotRgb},0.55) 0%, rgb(${skin.barTopRgb}) 100%)`)
             const glow = !skin.dark ? "none" : crit ? "0 0 10px rgba(251,113,133,0.52)" : warn ? "0 0 10px rgba(251,191,36,0.45)" : `0 0 10px rgba(${isRem ? skin.okRgb : skin.barTopRgb},0.46)`
-            return (
-              <Tracks key={k} gap={1.5} align="center" className="grid-cols-[26px_1fr_28px]">
-                <span className="font-semibold tracking-wider" style={{ color: skin.muted }}>{k}</span>
-                <div className="relative h-[6px] overflow-hidden rounded-[2px]" style={{ backgroundColor: skin.trackBg, boxShadow: skin.dark ? "inset 0 1px 2px rgba(0,0,0,0.55)" : "inset 0 1px 2px rgba(15,23,42,0.12)" }}>
-                  {c > 0 && <div className="relative h-full rounded-[2px] transition-all duration-300" style={{ width: `${Math.max(5, c)}%`, background: bg, boxShadow: glow }}>{skin.dark && <span aria-hidden="true" className="absolute inset-y-0 right-0 w-[2px]" style={{ backgroundColor: "#ffffff", boxShadow: "0 0 6px #ffffff" }} />}</div>}
-                </div>
-                <span className="text-right font-bold" style={{ color: skin.fg }}>{v !== null ? `${c}%` : "—"}</span>
-              </Tracks>
+            return tracks({ key: k, gap: 1.5, align: "center", className: "grid-cols-[26px_1fr_28px]" },
+              <span className="font-semibold tracking-wider" style={{ color: skin.muted }}>{k}</span>,
+              <div className="relative h-[6px] overflow-hidden rounded-[2px]" style={{ backgroundColor: skin.trackBg, boxShadow: skin.dark ? "inset 0 1px 2px rgba(0,0,0,0.55)" : "inset 0 1px 2px rgba(15,23,42,0.12)" }}>
+                {c > 0 && <div className="relative h-full rounded-[2px] transition-all duration-300" style={{ width: `${Math.max(5, c)}%`, background: bg, boxShadow: glow }}>{skin.dark && <span aria-hidden="true" className="absolute inset-y-0 right-0 w-[2px]" style={{ backgroundColor: "#ffffff", boxShadow: "0 0 6px #ffffff" }} />}</div>}
+              </div>,
+              <span className="text-right font-bold" style={{ color: skin.fg }}>{v !== null ? `${c}%` : "—"}</span>,
             )
           })}
         </Tiles>

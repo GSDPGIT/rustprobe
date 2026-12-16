@@ -1,4 +1,4 @@
-import { FlexItem, Flow, Stack, SettingsList, Tracks } from "@/components/ui/layout"
+import { FlexItem, Flow, Stack, SettingsList, Tracks, flow } from "@/components/ui/layout"
 import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
 import { SelectItem } from "@/components/ui/ChoiceMenu"
@@ -198,7 +198,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
           </Stack>
         )}
       </Stack>
-      <CloseFooter separated onClose={onClose} />
+      <CloseFooter variant="operations" onClose={onClose} />
     </Modal>
   )
 }
@@ -265,25 +265,23 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
         <SettingsList variant="bordered">
           {nodes.map((node) => {
             const id = identities[node.id], st = rowStates[node.id]
-            return (
-              <Flow wrap split key={node.id} className="px-3 py-2">
-                <FlexItem>
-                  <Flow><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Flow>
-                  {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
-                </FlexItem>
-                <div className="shrink-0">
-                  {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
-                    : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
-                    : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
-                    : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
-                </div>
-              </Flow>
+            return flow({ wrap: true, split: true, key: node.id, className: "px-3 py-2" },
+              <FlexItem>
+                <Flow><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Flow>
+                {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
+              </FlexItem>,
+              <div className="shrink-0">
+                {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
+                  : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
+                  : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
+                  : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
+              </div>,
             )
           })}
         </SettingsList>
         <MultilineField label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。" rows={5} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onValue={setBatchText} />
       </Stack>
-      <CloseFooter separated onClose={onClose} locked={executing}>
+      <CloseFooter variant="operations" onClose={onClose} locked={executing}>
         <Button type="button" disabled={executing || probing || !readyNodes.length || !batchText.trim()} onClick={executeBatch}><RefreshCw className={`size-3.5 ${executing ? "animate-spin" : ""}`} />{executing ? "灰度升级执行中…" : "开始并发灰度升级 (×2)"}</Button>
       </CloseFooter>
     </Modal>

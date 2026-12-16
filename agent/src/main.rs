@@ -24,7 +24,7 @@ mod session;
 mod sticky;
 mod transport;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context};
 use tokio::sync::watch;
 
 fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -34,7 +34,7 @@ fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn main() -> Result<()> {
+fn main() -> anyhow::Result<()> {
     cli::init_crypto();
     let args: Vec<_> = std::env::args().skip(1).collect();
     let identity_only = match args.first().map(String::as_str) {
@@ -56,9 +56,8 @@ fn main() -> Result<()> {
         let dir = cfg.ops_state_dir.as_deref().context("set RUSTPROBE_OPS_STATE_DIR")?;
         let install_id = ops::installation_id(dir, false)
             .context("run the Agent once before exporting its operations identity")?;
-        let id = ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &install_id);
-        println!("{}", serde_json::to_string(&id)?);
-        return Ok(());
+        let id = ops::identity_for(&cfg.hub.token, &cfg.hub.url, &install_id);
+        return write_identity(&mut std::io::stdout().lock(), &id);
     }
 
     #[cfg(windows)]
@@ -73,41 +72,28 @@ fn main() -> Result<()> {
     serve(cfg, stop_rx)
 }
 
-fn serve(cfg: cli::AgentConfig, stop_rx: watch::Receiver<bool>) -> Result<()> {
+fn write_identity(out: &mut impl std::io::Write, identity: &ops::OpsIdentity) -> anyhow::Result<()> {
+    serde_json::to_writer(&mut *out, identity)?;
+    out.write_all(b"\n").map_err(Into::into)
+}
+
+fn serve(cfg: cli::AgentConfig, stop_rx: watch::Receiver<bool>) -> anyhow::Result<()> {
     let rt = agent_runtime().context("tokio runtime")?;
     #[cfg(windows)]
     let service = cfg.service;
-    let result = rt.block_on(session::run_agent_loop(cfg, stop_rx));
+    let session = session::run_agent_loop(cfg, stop_rx);
     #[cfg(windows)]
     if service {
+        let outcome = rt.block_on(session);
         rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        return outcome;
     }
-    result
+    rt.block_on(session)
 }
-
-#[cfg(test)]
-use tests::loopback;
 
 scenarios! {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     shared {
-        #[tokio::test]
-        async fn dual_stack_dial_prefers_ipv4_without_rewriting_ipv6_literals() {
-            let (_v4, endpoint) = loopback().await;
-            let port = endpoint.port();
-            let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
-                return eprintln!("skipped: no IPv6 loopback on the same port");
-            };
-            assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
-            let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port)).await.unwrap().collect();
-            if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
-                return eprintln!("skipped: localhost is not dual-stack");
-            }
-            let native = dial_hub("localhost", port, false).await.unwrap();
-            assert_eq!(native.peer_addr().unwrap(), addresses[0]);
-            assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
-        }
-
         pub(crate) async fn loopback() -> (tokio::net::TcpListener, SocketAddr) {
             let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let address = socket.local_addr().unwrap();
@@ -156,6 +142,13 @@ scenarios! {
     }
 
     @check {
+        identity_export_writes_one_complete_record {
+            let id = ops::identity_for("demo", "wss://example.com", "fixture");
+            let mut out = Vec::new();
+            write_identity(&mut out, &id)?;
+            assert_eq!(out, format!("{}\n", serde_json::to_string(&id)?).as_bytes());
+        }
+
         backoff_glimpse_url_and_env_parsing {
             let mut secs = 0;
             for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
@@ -310,6 +303,24 @@ scenarios! {
     }
 
     @task {
+        dual_stack_dial_prefers_ipv4_without_rewriting_ipv6_literals {
+            let (_v4, endpoint) = loopback().await;
+            let port = endpoint.port();
+            let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
+                eprintln!("skipped: no IPv6 loopback on the same port");
+                return Ok(());
+            };
+            assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
+            let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port)).await?.collect();
+            if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
+                eprintln!("skipped: localhost is not dual-stack");
+                return Ok(());
+            }
+            let native = dial_hub("localhost", port, false).await?;
+            assert_eq!(native.peer_addr().unwrap(), addresses[0]);
+            assert!(dial_hub("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
+        }
+
         tcp_ping_dial_and_fallback_behavior {
             let (srv, addr) = loopback().await;
             tokio::spawn(async move { while srv.accept().await.is_ok() {} });

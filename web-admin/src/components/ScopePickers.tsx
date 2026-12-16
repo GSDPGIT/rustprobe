@@ -1,4 +1,4 @@
-import { Flow, Stack } from "@/components/ui/layout"
+import { Flow, stack } from "@/components/ui/layout"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
 import { Badge, Button, Input } from "@/components/ui"
@@ -216,12 +216,10 @@ function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
 function FlagSearch({ code, pinned, auto, onPick }: FlagChoice) {
   const { query, setQuery, needle } = useSearchText()
   const selected = pinned ? code.trim().toUpperCase() : ""
-  return (
-    <Stack space={2}>
-      <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>
-      <SearchBox compact value={query} onChange={setQuery} placeholder="搜中文名或代码，如 香港 / JP" />
-      <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={onPick} />
-    </Stack>
+  return stack({ space: 2 },
+    <div className="text-xs font-medium">修改节点国旗 / 国家地区</div>,
+    <SearchBox compact value={query} onChange={setQuery} placeholder="搜中文名或代码，如 香港 / JP" />,
+    <IsoMenuList ariaLabel="选择国旗" codes={matchIso(needle)} selected={selected} showAuto={!needle} autoOn={!pinned} autoCode={auto} autoLabel={`按 IP 自动识别（${auto ? regionName(auto) : "无"}）`} emptyHint="未找到匹配的地区" compact onSelect={onPick} />,
   )
 }
 

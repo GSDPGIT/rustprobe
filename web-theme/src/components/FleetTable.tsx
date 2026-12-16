@@ -1,4 +1,4 @@
-import { Surface, Inline, Action, Flow, MatrixTable, Columns, Stack } from "@/components/Layout"
+import { Inline, Action, Flow, MatrixTable, Columns, surfaceBox, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useCallback, useMemo, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
@@ -57,15 +57,13 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
         <Inline>{label}<IconSort className={cn("size-3 opacity-45", sortCol === col && "text-brand opacity-100")} /></Inline>
       </th>)
 
-  return (
-    <Surface className="overflow-x-auto">
-      <MatrixTable wide columns={headers}>
-        {ordered.map((node) => (
-          <FleetTableRow key={node.id} node={node} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
-            isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
-        ))}
-      </MatrixTable>
-    </Surface>
+  return surfaceBox({ className: "overflow-x-auto" },
+    <MatrixTable wide columns={headers}>
+      {ordered.map((node) => (
+        <FleetTableRow key={node.id} node={node} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
+          isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
+      ))}
+    </MatrixTable>,
   )
 }
 
@@ -142,42 +140,40 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
     ...(showBilling ? [{ label: pick("Plan: ", "プラン：", "账单详情："), value: `${node.price > 0 ? `${money(node.price, node.currency)} / ${cycle(node.billing_cycle)}` : isEn ? "Free" : "免费"}${residual !== null && residual > 0 ? ` · ${isEn ? "Rem" : "剩"} ${shortMoney(residual, targetCurrency)}` : ""}${expiryDays !== null ? ` (${expiryDays < 0 ? `${-expiryDays}d overdue` : `${expiryDays}d`})` : ""}` }] : []),
   ]
 
-  return (
-    <Stack space={3} className="text-xs">
-      <Flow wrap split>
-        <Flow wrap>
-          <span className="font-semibold text-foreground">{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}C` : `${node.cpu_cores}C CPU`}</span>
-          <span className="text-muted-foreground">·</span>
-          <span className="text-muted-foreground">{[osName(node.os), node.kernel, node.virt !== "none" && node.virt, node.arch].filter(Boolean).join(" / ")}</span>
-          <RemarkPills node={node} />
-          {live && <RouteUnlockPills routes={live.routes} unlocks={live.unlocks} />}
-        </Flow>
-        <Flow>
-          <Action layout="compact" onClick={(ev) => { ev.stopPropagation(); onShare() }}
-            className="border bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
-            <IconShare className="size-3.5 text-brand" />{pick("Share Card", "共有カード", "分享 / 出鸡卡")}
-          </Action>
-          <Action layout="compact" onClick={(ev) => { ev.stopPropagation(); onOpen() }}
-            className="bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">
-            {pick("Full Telemetry →", "詳細を開く →", "进入完整详情 →")}
-          </Action>
-        </Flow>
+  return stack({ space: 3, className: "text-xs" },
+    <Flow wrap split>
+      <Flow wrap>
+        <span className="font-semibold text-foreground">{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}C` : `${node.cpu_cores}C CPU`}</span>
+        <span className="text-muted-foreground">·</span>
+        <span className="text-muted-foreground">{[osName(node.os), node.kernel, node.virt !== "none" && node.virt, node.arch].filter(Boolean).join(" / ")}</span>
+        <RemarkPills node={node} />
+        {live && <RouteUnlockPills routes={live.routes} unlocks={live.unlocks} />}
       </Flow>
-      <Columns gap={0} className="tnum gap-x-6 gap-y-1.5 lg:grid-cols-4">
-        {specCells.map((cell) => <div key={cell.label}><span className="text-muted-foreground">{cell.label}</span>{cell.value}</div>)}
-      </Columns>
-      {live?.disks && live.disks.length > 0 && (
-        <Flow wrap align="stretch" className="pt-1">
-          {live.disks.map((part) => (
-            <Inline key={part.mount} numeric gap={1.5} className="rounded-md border bg-card px-2 py-0.5 text-[11px]">
-              <span className="font-medium text-foreground">{part.mount}</span>
-              <span className="text-muted-foreground">({part.fs})</span>
-              <span>{pair(part.used, part.total)}</span>
-            </Inline>
-          ))}
-        </Flow>
-      )}
-      <LazyLatencyPanel nodeId={node.id} />
-    </Stack>
+      <Flow>
+        <Action layout="compact" onClick={(ev) => { ev.stopPropagation(); onShare() }}
+          className="border bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
+          <IconShare className="size-3.5 text-brand" />{pick("Share Card", "共有カード", "分享 / 出鸡卡")}
+        </Action>
+        <Action layout="compact" onClick={(ev) => { ev.stopPropagation(); onOpen() }}
+          className="bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">
+          {pick("Full Telemetry →", "詳細を開く →", "进入完整详情 →")}
+        </Action>
+      </Flow>
+    </Flow>,
+    <Columns gap={0} className="tnum gap-x-6 gap-y-1.5 lg:grid-cols-4">
+      {specCells.map((cell) => <div key={cell.label}><span className="text-muted-foreground">{cell.label}</span>{cell.value}</div>)}
+    </Columns>,
+    live?.disks && live.disks.length > 0 && (
+      <Flow wrap align="stretch" className="pt-1">
+        {live.disks.map((part) => (
+          <Inline key={part.mount} numeric gap={1.5} className="rounded-md border bg-card px-2 py-0.5 text-[11px]">
+            <span className="font-medium text-foreground">{part.mount}</span>
+            <span className="text-muted-foreground">({part.fs})</span>
+            <span>{pair(part.used, part.total)}</span>
+          </Inline>
+        ))}
+      </Flow>
+    ),
+    <LazyLatencyPanel nodeId={node.id} />,
   )
 }

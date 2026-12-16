@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Result};
 use flate2::{bufread::GzDecoder, write::GzEncoder, Compression};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::fs::File;
-use crate::crypto::private_file;
+use crate::storage_io::private_file;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 

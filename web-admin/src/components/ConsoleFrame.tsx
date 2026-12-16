@@ -1,5 +1,5 @@
 import { choiceButton } from "@/components/QuickControls"
-import { FlexItem, Flow } from "@/components/ui/layout"
+import { FlexItem, flow } from "@/components/ui/layout"
 import { Skeleton } from "@/components/ui"
 import { lazy, memo, Suspense, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
@@ -92,19 +92,17 @@ export function Admin(props: FrameProps) {
 
   const render = (current ?? menu[0])[4]
   const content = render({ ...props, role, versions, reload })
-  return (
-    <Flow column align="stretch" gap={6} className="md:flex-row">
-      <nav ref={navEl} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
-        {routes.map(([to, label, Icon]) => choiceButton(routeStyle, to, route === to, () => go(to),
-          <>
-            <Icon className="size-4" />{label}
-            {to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}
-          </>, "page"
-        ))}
-      </nav>
-      <FlexItem grow>
-        <Suspense fallback={<Skeleton className="h-64" />}>{content}</Suspense>
-      </FlexItem>
-    </Flow>
+  return flow({ column: true, align: "stretch", gap: 6, className: "md:flex-row" },
+    <nav ref={navEl} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
+      {routes.map(([to, label, Icon]) => choiceButton(routeStyle, to, route === to, () => go(to),
+        <>
+          <Icon className="size-4" />{label}
+          {to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}
+        </>, "page"
+      ))}
+    </nav>,
+    <FlexItem grow>
+      <Suspense fallback={<Skeleton className="h-64" />}>{content}</Suspense>
+    </FlexItem>,
   )
 }

@@ -744,7 +744,7 @@ scenarios! {
             let up_id = expired("up", "u");
             let dn_id = expired("dn", "d");
             let (tx, _rx) = tokio::sync::mpsc::channel(1);
-            app.agents_mut().insert(up_id, Agent::new(1, tx));
+            app.agents_mut().insert(up_id, Agent::new(1, tx, None));
             renew_online_nodes(&app).unwrap();
             assert!(app.db.node(up_id).unwrap().unwrap().expires_at.unwrap() > yesterday);
             assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);

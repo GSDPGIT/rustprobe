@@ -1,6 +1,6 @@
 import { ActionForm } from "@/components/FieldKit"
 import { Flow, Stack } from "@/components/ui/layout"
-import { Button, Card, Input, Label } from "@/components/ui"
+import { Button, Input, Label, panelCard } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
 import type { Me } from "@/ControlRoom"
@@ -79,24 +79,22 @@ export default function Login({ me, onDone, notice, clearNotice }: {
     </Button>
   </ActionForm>
 
-  return (
-    <Card className="w-full max-w-sm gap-5 p-6">
-      <Stack space={1}>
-        <h1 className="text-lg font-semibold">登录后台</h1>
-        {me.site_name && <p className="text-xs text-muted-foreground">{me.site_name}</p>}
-      </Stack>
-      {err && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>}
-      {ssoOn && (
-        <>
-          <Stack space={2.5}>
-            {pkOn && <Button type="button" className="w-full" disabled={!!pending} onClick={() => authenticate("passkey")}><Fingerprint className="size-4" />{pkLoading ? "正在验证 Passkey…" : "🔑 使用 Passkey 面容 / 指纹登录"}</Button>}
-            {oidcOn && <Button asChild variant={pkOn ? "outline" : "default"} className="w-full"><a href="/api/auth/oidc"><ShieldCheck className="size-4" /> 使用 {me.oidc_name?.trim() || "SSO"} 单点登录</a></Button>}
-            {ghOn && <Button asChild variant="outline" className="w-full"><a href="/api/auth/github"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden className="size-4"><path d={GH_MARK} /></svg>使用 GitHub 登录</a></Button>}
-          </Stack>
-          <div className="relative"><div role="none" data-slot="separator" data-orientation="horizontal" className="h-px w-full shrink-0 bg-border" /><span className="absolute inset-0 -top-2 mx-auto w-fit bg-card px-2 text-xs text-muted-foreground">或使用应急密码</span></div>
-        </>
-      )}
-      {credentials}
-    </Card>
+  return panelCard({ className: "w-full max-w-sm gap-5 p-6" },
+    <Stack space={1}>
+      <h1 className="text-lg font-semibold">登录后台</h1>
+      {me.site_name && <p className="text-xs text-muted-foreground">{me.site_name}</p>}
+    </Stack>,
+    err && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>,
+    ssoOn && (
+      <>
+        <Stack space={2.5}>
+          {pkOn && <Button type="button" className="w-full" disabled={!!pending} onClick={() => authenticate("passkey")}><Fingerprint className="size-4" />{pkLoading ? "正在验证 Passkey…" : "🔑 使用 Passkey 面容 / 指纹登录"}</Button>}
+          {oidcOn && <Button asChild variant={pkOn ? "outline" : "default"} className="w-full"><a href="/api/auth/oidc"><ShieldCheck className="size-4" /> 使用 {me.oidc_name?.trim() || "SSO"} 单点登录</a></Button>}
+          {ghOn && <Button asChild variant="outline" className="w-full"><a href="/api/auth/github"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden className="size-4"><path d={GH_MARK} /></svg>使用 GitHub 登录</a></Button>}
+        </Stack>
+        <div className="relative"><div role="none" data-slot="separator" data-orientation="horizontal" className="h-px w-full shrink-0 bg-border" /><span className="absolute inset-0 -top-2 mx-auto w-fit bg-card px-2 text-xs text-muted-foreground">或使用应急密码</span></div>
+      </>
+    ),
+    credentials,
   )
 }

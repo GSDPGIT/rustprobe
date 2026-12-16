@@ -54,10 +54,14 @@ const small = { 2: "sm:grid-cols-2", 3: "sm:grid-cols-3", 4: "sm:grid-cols-4" }
 
 // The caller supplies the native div renderer. Remaining attributes, including
 // children, event handlers and accessibility attributes, pass through untouched.
-export function layouts<Native, Output>(render: (props: Native, classes: string) => Output) {
-  function Flow({
+// For dynamic rows render the native element directly, avoiding a component
+// and a children array in props. JSX and row renderers share the same styles.
+export function layouts<Native, Child, Output>(
+  render: (props: Native, classes: string, ...slots: Child[]) => Output,
+) {
+  function flow({
     gap = 2, align = "center", numeric, inline, column, wrap, split, shrinkable, fixed, ...attrs
-  }: Native & Line) {
+  }: Native & Line, ...slots: Child[]) {
     let classes = inline ? "inline-flex" : "flex"
     if (numeric) classes += " tnum"
     if (column) classes += " flex-col"
@@ -67,16 +71,16 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
     if (gap) classes += " " + gaps[gap]
     if (shrinkable) classes += " min-w-0"
     if (fixed) classes += " shrink-0"
-    return render(attrs as Native, classes)
+    return render(attrs as Native, classes, ...slots)
   }
 
   // Unequal column tracks and nested charts still need the same gap scale.
-  function Tracks({ gap, align = "stretch", numeric, ...attrs }: Native & Pick<Line, "gap" | "align" | "numeric">) {
+  function tracks({ gap, align = "stretch", numeric, ...attrs }: Native & Pick<Line, "gap" | "align" | "numeric">, ...slots: Child[]) {
     let base = "grid"
     if (numeric) base += " tnum"
     if (gap) base += " " + gaps[gap]
     if (items[align]) base += " " + items[align]
-    return render(attrs as Native, base)
+    return render(attrs as Native, base, ...slots)
   }
 
   // A text or chart cell must be allowed to shrink inside a flex/grid line.
@@ -84,8 +88,8 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
     return render(attrs as Native, grow ? "min-w-0 flex-1" : "min-w-0")
   }
 
-  function Stack({ space = 4, ...attrs }: Native & Space) {
-    return render(attrs as Native, spaces[space])
+  function stack({ space = 4, ...attrs }: Native & Space, ...slots: Child[]) {
+    return render(attrs as Native, spaces[space], ...slots)
   }
 
   function grid(responsive: boolean) {
@@ -97,11 +101,14 @@ export function layouts<Native, Output>(render: (props: Native, classes: string)
   }
 
   return {
-    Flow,
+    flow,
+    Flow: (props: Parameters<typeof flow>[0]) => flow(props),
     FlexItem,
-    Stack,
+    stack,
+    Stack: (props: Parameters<typeof stack>[0]) => stack(props),
     Columns: grid(true),
     Tiles: grid(false),
-    Tracks,
+    tracks,
+    Tracks: (props: Parameters<typeof tracks>[0]) => tracks(props),
   }
 }

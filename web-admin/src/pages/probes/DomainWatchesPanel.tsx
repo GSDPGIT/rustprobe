@@ -1,4 +1,4 @@
-import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
+import { SettingsList, Flow, Columns, Stack, flow } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { useCollection } from "@/lib/useCollection"
 import { GlobeLock, Pencil, Play, Plus, Trash2 } from "lucide-react"
@@ -75,11 +75,11 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
     await checkDomainWatch(item.id)
     savedNotice(`已完成「${item.domain}」即时巡检`, refresh)
   })
-  const [toDelete, setToDelete, deletion] = useConfirmDelete<DomainWatch>(
-    deleteDomainWatch,
-    (item) => `已删除域名监控「${item.name}」`,
-    refresh,
-  )
+  const [toDelete, setToDelete, deletion] = useConfirmDelete<DomainWatch>({
+    remove: deleteDomainWatch,
+    message: (item) => `已删除域名监控「${item.name}」`,
+    reload: refresh,
+  })
 
   const warnCnt = rows.filter((w) => w.chain_ok === false || w.chain_ok === 0 || w.dns_ok === false || w.dns_ok === 0 || (typeof w.domain_days === "number" && w.domain_days <= w.alert_days) || (typeof w.cert_days === "number" && w.cert_days <= w.alert_days)).length
   return foldSection({
@@ -95,36 +95,34 @@ export function DomainWatchesFold({ isAdmin }: { isAdmin: boolean }) {
       <SettingsList>
         {rows.map((item) => {
           const hasDom = typeof item.domain_days === "number", hasCert = typeof item.cert_days === "number"
-          return (
-            <Flow wrap split key={item.id} gap={3} className="py-3 text-xs">
-              <Stack space={1.5} className="min-w-0 flex-1">
-                <Flow wrap>
-                  <span className="text-sm font-medium">{item.name}</span>
-                  <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.domain}:{item.port}</code>
-                  {item.expect_dns && <span className="tnum text-muted-foreground">期望 IP: {item.expect_dns}</span>}
-                </Flow>
-                <Flow wrap gap={1.5}>
-                  {hasDom && <DomainDaysTag days={item.domain_days!} alertDays={item.alert_days} />}
-                  {hasCert && <CertDaysBadge days={item.cert_days!} />}
-                  <FlagCheckTag value={item.chain_ok} okText="证书链完整" failText="证书链缺失/异常" />
-                  <FlagCheckTag value={item.dns_ok} okText="DNS 正常" failText="DNS 偏离/劫持" />
-                  {!hasDom && !hasCert && item.chain_ok == null && item.dns_ok == null && <span className="text-muted-foreground">等待首次检测</span>}
-                </Flow>
-                {(item.resolved_ips || item.last_error) && (
-                  <Flow wrap className="tnum text-[11px] text-muted-foreground">
-                    {item.resolved_ips && <span>解析结果: {item.resolved_ips}</span>}
-                    {item.last_error && <span className="text-over">异常: {item.last_error}</span>}
-                  </Flow>
-                )}
-              </Stack>
-              {isAdmin && (
-                <Flow fixed gap={1}>
-                  <Button size="xs" variant="outline" disabled={probingId === item.id} onClick={() => probe(item)}><Play className="size-3" /> {probingId === item.id ? "检测中…" : "立即检测"}</Button>
-                  <Button size="icon" variant="ghost" title="编辑" aria-label="编辑域名监控" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
-                  <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+          return flow({ wrap: true, split: true, key: item.id, gap: 3, className: "py-3 text-xs" },
+            <Stack space={1.5} className="min-w-0 flex-1">
+              <Flow wrap>
+                <span className="text-sm font-medium">{item.name}</span>
+                <code className="tnum rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{item.domain}:{item.port}</code>
+                {item.expect_dns && <span className="tnum text-muted-foreground">期望 IP: {item.expect_dns}</span>}
+              </Flow>
+              <Flow wrap gap={1.5}>
+                {hasDom && <DomainDaysTag days={item.domain_days!} alertDays={item.alert_days} />}
+                {hasCert && <CertDaysBadge days={item.cert_days!} />}
+                <FlagCheckTag value={item.chain_ok} okText="证书链完整" failText="证书链缺失/异常" />
+                <FlagCheckTag value={item.dns_ok} okText="DNS 正常" failText="DNS 偏离/劫持" />
+                {!hasDom && !hasCert && item.chain_ok == null && item.dns_ok == null && <span className="text-muted-foreground">等待首次检测</span>}
+              </Flow>
+              {(item.resolved_ips || item.last_error) && (
+                <Flow wrap className="tnum text-[11px] text-muted-foreground">
+                  {item.resolved_ips && <span>解析结果: {item.resolved_ips}</span>}
+                  {item.last_error && <span className="text-over">异常: {item.last_error}</span>}
                 </Flow>
               )}
-            </Flow>
+            </Stack>,
+            isAdmin && (
+              <Flow fixed gap={1}>
+                <Button size="xs" variant="outline" disabled={probingId === item.id} onClick={() => probe(item)}><Play className="size-3" /> {probingId === item.id ? "检测中…" : "立即检测"}</Button>
+                <Button size="icon" variant="ghost" title="编辑" aria-label="编辑域名监控" onClick={() => setDraft(item)}><Pencil className="size-3.5" /></Button>
+                <Button size="icon" variant="ghost" title="删除" aria-label="删除域名监控" onClick={() => setToDelete(item)}><Trash2 className="size-3.5 text-destructive" /></Button>
+              </Flow>
+            ),
           )
         })}
       </SettingsList>

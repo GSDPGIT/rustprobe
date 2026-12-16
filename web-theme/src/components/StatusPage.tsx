@@ -2,7 +2,7 @@ import { matrixCells, Refresh } from "./MatrixCells"
 import { type ThemePref } from "./shell/appearance"
 import { lazyWidget, usePolling } from "@/lib/lifetime"
 import { download, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles } from "@/components/Layout"
+import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks"
 import { api, bucketBy, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
 import { CountryFlag, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
@@ -360,49 +360,47 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                 </Flow>
                 {groupList.map((node) => {
                   const m = liveMetrics(node), services = m?.services ?? [], downSvc = services.filter((s) => !s.ok).length, showHw = data.page.show_hardware
-                  return (
-                    <Stack key={node.id} space={2.5} className="px-4 py-3.5 transition-colors hover:bg-accent/35">
-                      <Flow column split align="stretch" gap={2.5} className="sm:flex-row sm:items-center">
-                        <Stack space={1} className="min-w-0">
-                          <Flow wrap>
-                            <CountryFlag code={node.country} />
-                            <span className="truncate text-[13.5px] font-semibold text-foreground">{node.name}</span>
-                            {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
-                            {services.length > 0 && (
-                              <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>
-                                {downSvc > 0 ? `${downSvc} 服务异常` : `${services.length}/${services.length} 守护正常`}
-                              </span>
-                            )}
-                            <RemarkPills node={node} max={3} />
-                            <EdgeTelemetryPills node={node} compact />
-                          </Flow>
-                          {m && (m.routes?.length || m.unlocks?.length) ? <RouteUnlockPills routes={m.routes} unlocks={m.unlocks} compact /> : null}
-                          {showHw && (node.cpu_name || node.cpu_cores > 0) && (
-                            <Flow wrap gap={3} className="tnum text-[11px] text-muted-foreground">
-                              <span>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核`}</span>
-                              {node.mem_total > 0 && <span>内存 {bytes(node.mem_total)}</span>}
-                              {m && (
-                                <Inline gap={2} className="text-foreground/85">
-                                  <span className="inline-flex items-center gap-0.5"><IconArrowDown className="size-3 text-online" />{compactRate(m.net_rx)}</span>
-                                  <span className="inline-flex items-center gap-0.5"><IconArrowUp className="size-3 text-brand" />{compactRate(m.net_tx)}</span>
-                                </Inline>
-                              )}
-                            </Flow>
+                  return stack({ key: node.id, space: 2.5, className: "px-4 py-3.5 transition-colors hover:bg-accent/35" },
+                    <Flow column split align="stretch" gap={2.5} className="sm:flex-row sm:items-center">
+                      <Stack space={1} className="min-w-0">
+                        <Flow wrap>
+                          <CountryFlag code={node.country} />
+                          <span className="truncate text-[13.5px] font-semibold text-foreground">{node.name}</span>
+                          {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
+                          {services.length > 0 && (
+                            <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>
+                              {downSvc > 0 ? `${downSvc} 服务异常` : `${services.length}/${services.length} 守护正常`}
+                            </span>
                           )}
-                        </Stack>
-                        <Flow wrap split gap={3} className="sm:justify-end">
-                          {nodeUptime(node)}
-                          <StatusBadge node={node} compact />
+                          <RemarkPills node={node} max={3} />
+                          <EdgeTelemetryPills node={node} compact />
                         </Flow>
+                        {m && (m.routes?.length || m.unlocks?.length) ? <RouteUnlockPills routes={m.routes} unlocks={m.unlocks} compact /> : null}
+                        {showHw && (node.cpu_name || node.cpu_cores > 0) && (
+                          <Flow wrap gap={3} className="tnum text-[11px] text-muted-foreground">
+                            <span>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核`}</span>
+                            {node.mem_total > 0 && <span>内存 {bytes(node.mem_total)}</span>}
+                            {m && (
+                              <Inline gap={2} className="text-foreground/85">
+                                <span className="inline-flex items-center gap-0.5"><IconArrowDown className="size-3 text-online" />{compactRate(m.net_rx)}</span>
+                                <span className="inline-flex items-center gap-0.5"><IconArrowUp className="size-3 text-brand" />{compactRate(m.net_tx)}</span>
+                              </Inline>
+                            )}
+                          </Flow>
+                        )}
+                      </Stack>
+                      <Flow wrap split gap={3} className="sm:justify-end">
+                        {nodeUptime(node)}
+                        <StatusBadge node={node} compact />
                       </Flow>
-                      {showHw && m && (
-                        <Tiles columns={3} gap={3} className="pt-1 sm:max-w-lg">
-                          <Meter label="CPU" pct={m.cpu} foot={`Load ${m.load[0].toFixed(2)}`} />
-                          <Meter label="内存" pct={percent(m.mem_used, m.mem_total)} foot={pair(m.mem_used, m.mem_total)} />
-                          <Meter label="存储" pct={percent(m.disk_used, m.disk_total)} foot={pair(m.disk_used, m.disk_total)} />
-                        </Tiles>
-                      )}
-                    </Stack>
+                    </Flow>,
+                    showHw && m && (
+                      <Tiles columns={3} gap={3} className="pt-1 sm:max-w-lg">
+                        <Meter label="CPU" pct={m.cpu} foot={`Load ${m.load[0].toFixed(2)}`} />
+                        <Meter label="内存" pct={percent(m.mem_used, m.mem_total)} foot={pair(m.mem_used, m.mem_total)} />
+                        <Meter label="存储" pct={percent(m.disk_used, m.disk_total)} foot={pair(m.disk_used, m.disk_total)} />
+                      </Tiles>
+                    ),
                   )
                 })}
               </Surface>

@@ -1,4 +1,4 @@
-import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
+import { SettingsList, Flow, Columns, Stack, flow } from "@/components/ui/layout"
 import { Badge, Button, Input } from "@/components/ui"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
@@ -85,11 +85,11 @@ export function RbacUsersFold() {
   const { items: accounts, refresh } = useCollection(listUsers, true)
   const [draft, setDraft] = useRowEditor<PanelUser>(refresh)
 
-  const [toDelete, setToDelete, deletion] = useConfirmDelete<PanelUser>(
-    deleteUser,
-    (user) => `已删除子账号「${user.username}」`,
-    refresh,
-  )
+  const [toDelete, setToDelete, deletion] = useConfirmDelete<PanelUser>({
+    remove: deleteUser,
+    message: (user) => `已删除子账号「${user.username}」`,
+    reload: refresh,
+  })
 
   return foldSection({
     title: "多用户分权与分组隔离 (RBAC)", summary: "为团队运维或外部客户签发 Admin / Operator / Viewer 子账号，按节点分组隔离可见范围",
@@ -104,21 +104,19 @@ export function RbacUsersFold() {
       <SettingsList>
         {accounts.map((acct) => {
           const meta = roleDetails(acct.role), grps = normalizeGroupsCsv(acct.allowed_groups).split(",").filter(Boolean)
-          return (
-            <Flow wrap split key={acct.id} gap={3} className="py-2.5 text-xs">
-              <Stack space={1} className="min-w-0">
-                <Flow wrap>
-                  <span className="text-sm font-medium">{acct.username}</span>
-                  <Badge variant="outline" className={`px-1.5 py-0 text-[10px] font-normal ${meta.cls}`}>{meta.label}</Badge>
-                  {acct.role === "admin" || !grps.length ? <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">全部分组</Badge> : grps.map((g) => <Badge key={g} variant="outline" className="px-1.5 py-0 text-[10px] font-normal">分组: {g}</Badge>)}
-                </Flow>
-                <div className="tnum text-muted-foreground">创建于 {new Date(acct.created_at * 1000).toLocaleString("zh-CN")} · {acct.last_login_at ? `最近登录 ${new Date(acct.last_login_at * 1000).toLocaleString("zh-CN")}` : "尚未登录"}</div>
-              </Stack>
-              <Flow gap={1}>
-                <Button size="icon" variant="ghost" title="编辑子账号" aria-label="编辑子账号" onClick={() => setDraft(acct)}><Pencil className="size-3.5" /></Button>
-                <Button size="icon" variant="ghost" title="删除子账号" aria-label="删除子账号" onClick={() => setToDelete(acct)}><Trash2 className="size-3.5 text-destructive" /></Button>
+          return flow({ wrap: true, split: true, key: acct.id, gap: 3, className: "py-2.5 text-xs" },
+            <Stack space={1} className="min-w-0">
+              <Flow wrap>
+                <span className="text-sm font-medium">{acct.username}</span>
+                <Badge variant="outline" className={`px-1.5 py-0 text-[10px] font-normal ${meta.cls}`}>{meta.label}</Badge>
+                {acct.role === "admin" || !grps.length ? <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">全部分组</Badge> : grps.map((g) => <Badge key={g} variant="outline" className="px-1.5 py-0 text-[10px] font-normal">分组: {g}</Badge>)}
               </Flow>
-            </Flow>
+              <div className="tnum text-muted-foreground">创建于 {new Date(acct.created_at * 1000).toLocaleString("zh-CN")} · {acct.last_login_at ? `最近登录 ${new Date(acct.last_login_at * 1000).toLocaleString("zh-CN")}` : "尚未登录"}</div>
+            </Stack>,
+            <Flow gap={1}>
+              <Button size="icon" variant="ghost" title="编辑子账号" aria-label="编辑子账号" onClick={() => setDraft(acct)}><Pencil className="size-3.5" /></Button>
+              <Button size="icon" variant="ghost" title="删除子账号" aria-label="删除子账号" onClick={() => setToDelete(acct)}><Trash2 className="size-3.5 text-destructive" /></Button>
+            </Flow>,
           )
         })}
       </SettingsList>

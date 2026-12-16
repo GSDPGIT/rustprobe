@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
-import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
+import { fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
 import { useCollection, useResource, useLoadFailure } from "@/lib/useCollection"
 import { useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
@@ -55,11 +55,11 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
   const health = useMemo(() => summarizeLatencyHealth(nodes, matrix), [nodes, matrix])
   const drag = useDragOrder(tasks ?? [], "ping-tasks", reload)
 
-  const [removing, setRemoving, deletion] = useConfirmDelete<PingTask>(
-    (id) => api(`/ping-tasks/${id}`, { method: "DELETE" }),
-    () => "监控已删除",
-    () => void reload(),
-  )
+  const [removing, setRemoving, deletion] = useConfirmDelete<PingTask>({
+    remove: "/ping-tasks",
+    message: "监控已删除",
+    reload: () => void reload(),
+  })
 
   return !isAdmin && !tasks ? null : (
     <Stack>

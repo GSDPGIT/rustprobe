@@ -1,4 +1,4 @@
-import { Flow, Columns, Stack, Tiles } from "@/components/ui/layout"
+import { Flow, Columns, Tiles, stack } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
@@ -223,41 +223,39 @@ export default function Data() {
     { label: "Gorilla 压缩块", val: chunks },
   ]
 
-  return (
-    <Stack>
-      <SettingsPanel title="数据库" summary={
-        info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>
-      }>
-        <Tiles gap={4} className="sm:grid-cols-5">
-          {metrics.map((c) => <div key={c.label} className={c.cls}><div className="text-xs text-muted-foreground">{c.label}</div><div className="tnum mt-0.5 text-sm">{c.val}</div></div>)}
-        </Tiles>
-        <p className="truncate text-xs text-muted-foreground" title={info.path}><code>{info.path}</code></p>
-      </SettingsPanel>
-      <SettingsPanel title="回收空间" relaxed
-        description="清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。"
-      >
-        <div><Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => setConfirmVac(true)}>{op === "vacuum" ? "回收中…" : "立即回收"}</Button></div>
-      </SettingsPanel>
-      <SettingsPanel title="备份" relaxed
-        description={<>导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</>}
-      >
-        <Flow wrap align="stretch">
-          <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
-          <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={database.open}><Upload /> 导入备份</Button>
-          {database.input(setPendingDb, () => setPendingDb(null))}
-        </Flow>
-      </SettingsPanel>
-      <OffsiteBackupSection />
-      <GitopsSection />
-      {confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={op === "vacuum" ? "回收中…" : "开始回收"} busy={Boolean(op)} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />}
-      {pendingDb && (
-        <ConfirmDialog
-          title="用备份覆盖当前数据？"
-          description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
-          confirmLabel={op !== "restore" ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
-          busy={Boolean(op)} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
-        />
-      )}
-    </Stack>
+  return stack({},
+    <SettingsPanel title="数据库" summary={
+      info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>
+    }>
+      <Tiles gap={4} className="sm:grid-cols-5">
+        {metrics.map((c) => <div key={c.label} className={c.cls}><div className="text-xs text-muted-foreground">{c.label}</div><div className="tnum mt-0.5 text-sm">{c.val}</div></div>)}
+      </Tiles>
+      <p className="truncate text-xs text-muted-foreground" title={info.path}><code>{info.path}</code></p>
+    </SettingsPanel>,
+    <SettingsPanel title="回收空间" relaxed
+      description="清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。"
+    >
+      <div><Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={() => setConfirmVac(true)}>{op === "vacuum" ? "回收中…" : "立即回收"}</Button></div>
+    </SettingsPanel>,
+    <SettingsPanel title="备份" relaxed
+      description={<>导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。<br />请用这里导出的文件恢复：直接复制 <code>rustprobe.db</code> 会丢掉预写日志里还没落盘的那部分。</>}
+    >
+      <Flow wrap align="stretch">
+        <Button size="sm" asChild><a href="/api/db/backup" download><Download /> 导出备份</a></Button>
+        <Button size="sm" variant="secondary" disabled={Boolean(op)} onClick={database.open}><Upload /> 导入备份</Button>
+        {database.input(setPendingDb, () => setPendingDb(null))}
+      </Flow>
+    </SettingsPanel>,
+    <OffsiteBackupSection />,
+    <GitopsSection />,
+    confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={op === "vacuum" ? "回收中…" : "开始回收"} busy={Boolean(op)} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />,
+    pendingDb && (
+      <ConfirmDialog
+        title="用备份覆盖当前数据？"
+        description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
+        confirmLabel={op !== "restore" ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
+        busy={Boolean(op)} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
+      />
+    ),
   )
 }

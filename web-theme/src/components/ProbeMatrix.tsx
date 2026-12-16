@@ -4,7 +4,7 @@ import { usePolling, observeSize } from "@/lib/lifetime"
 import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
-import { Surface, EmptyPanel, Skeleton, Action, Flow, MatrixTable, Stack } from "@/components/Layout"
+import { Surface, EmptyPanel, Skeleton, Action, Flow, MatrixTable, stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { api, bucketBy, matrixScope, type LatencyMatrixResponse, type MatrixCell, type Node } from "@/lib/fleetClient"
 import { buildDemoLatencyMatrix, isDemoShowcaseHost } from "@/lib/demoPreviewNodes"
@@ -219,135 +219,131 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
 
   const sortArrow = (on: boolean) => <span aria-hidden="true" className={cn("text-[10px] leading-none transition-opacity", on ? "font-bold text-brand opacity-100" : "text-muted-foreground/45 opacity-0 group-hover:opacity-100")}>{on ? (sortDir === "asc" ? "↑" : "↓") : "↕"}</span>
 
-  return (
-    <Stack space={3}>
-      <Flow wrap split gap={3} className="surface px-4 py-2.5 text-xs">
-        <Flow wrap gap={3}>
-          <span className="font-semibold text-foreground">三网延迟与服务可用性矩阵</span>
-          <Flow wrap className="text-[11px] text-muted-foreground">
-            {([["bg-online", "<50ms 极速"], ["bg-[oklch(0.68_0.14_205)]", "50–120ms 良好"], ["bg-warn", "120–220ms 偏高"], ["bg-danger", "≥220ms / 丢包"]] as const).map(([bg, txt]) => (
-              <span key={txt} className="inline-flex items-center gap-1"><span className={`size-2 rounded-xs ${bg}`} /> {txt}</span>
-            ))}
-            <span className="text-muted-foreground/75">· ±ms 为往返抖动 · 点击列头排序</span>
-          </Flow>
-        </Flow>
-        <Flow wrap>
-          {ready && (
-            <Action onClick={() => renderMatrixSnapshotPng({ nodes: sorted, tasks, cellMap, taskIds, hoursLabel: WINDOWS.find((w) => w.hours === hours)?.label ?? `${hours}小时`, carrierLabel: CARRIERS.find((c) => c.key === activeCarrier)?.label ?? "全部", fleetAvgScore: overview.fleetAvgScore })} title="导出当前矩阵为高清对比图 (PNG)" className="inline-flex h-7 items-center gap-1.5 rounded-lg border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-brand/50 hover:text-brand">
-              <IconDownload className="size-3.5" /><span>导出对比图</span>
-            </Action>
-          )}
-          <Flow inline align="stretch" gap={0} role="group" aria-label="统计时间窗口" className="rounded-lg bg-muted p-0.5">
-            {timeChoices("full", undefined, true)}
-          </Flow>
-          <Refresh compact title="刷新矩阵" loading={loading} onClick={() => load()} />
+  return stack({ space: 3 },
+    <Flow wrap split gap={3} className="surface px-4 py-2.5 text-xs">
+      <Flow wrap gap={3}>
+        <span className="font-semibold text-foreground">三网延迟与服务可用性矩阵</span>
+        <Flow wrap className="text-[11px] text-muted-foreground">
+          {([["bg-online", "<50ms 极速"], ["bg-[oklch(0.68_0.14_205)]", "50–120ms 良好"], ["bg-warn", "120–220ms 偏高"], ["bg-danger", "≥220ms / 丢包"]] as const).map(([bg, txt]) => (
+            <span key={txt} className="inline-flex items-center gap-1"><span className={`size-2 rounded-xs ${bg}`} /> {txt}</span>
+          ))}
+          <span className="text-muted-foreground/75">· ±ms 为往返抖动 · 点击列头排序</span>
         </Flow>
       </Flow>
-
-      {ready && (
-        <Flow column align="stretch" gap={2.5} className="surface px-4 py-2.5 text-xs">
-          <Flow wrap split>
-            <Flow wrap gap={1.5} role="group" aria-label="线路运营商筛选">
-              {CARRIERS.filter(c => families.has(c.key)).map((c) => {
-                const on = activeCarrier === c.key
-                return <Action key={c.key} aria-pressed={on} onClick={() => setCarrier(c.key)} className={cn("inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors", on ? "bg-primary text-primary-foreground shadow-2xs" : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground")}><span>{c.label}</span><span className={cn("tnum text-[10.5px]", on ? "opacity-85" : "opacity-65")}>{families.get(c.key)?.length}</span></Action>
-              })}
+      <Flow wrap>
+        {ready && (
+          <Action onClick={() => renderMatrixSnapshotPng({ nodes: sorted, tasks, cellMap, taskIds, hoursLabel: WINDOWS.find((w) => w.hours === hours)?.label ?? `${hours}小时`, carrierLabel: CARRIERS.find((c) => c.key === activeCarrier)?.label ?? "全部", fleetAvgScore: overview.fleetAvgScore })} title="导出当前矩阵为高清对比图 (PNG)" className="inline-flex h-7 items-center gap-1.5 rounded-lg border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-brand/50 hover:text-brand">
+            <IconDownload className="size-3.5" /><span>导出对比图</span>
+          </Action>
+        )}
+        <Flow inline align="stretch" gap={0} role="group" aria-label="统计时间窗口" className="rounded-lg bg-muted p-0.5">
+          {timeChoices("full", undefined, true)}
+        </Flow>
+        <Refresh compact title="刷新矩阵" loading={loading} onClick={() => load()} />
+      </Flow>
+    </Flow>,
+    ready && (
+      <Flow column align="stretch" gap={2.5} className="surface px-4 py-2.5 text-xs">
+        <Flow wrap split>
+          <Flow wrap gap={1.5} role="group" aria-label="线路运营商筛选">
+            {CARRIERS.filter(c => families.has(c.key)).map((c) => {
+              const on = activeCarrier === c.key
+              return <Action key={c.key} aria-pressed={on} onClick={() => setCarrier(c.key)} className={cn("inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11.5px] font-medium transition-colors", on ? "bg-primary text-primary-foreground shadow-2xs" : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground")}><span>{c.label}</span><span className={cn("tnum text-[10.5px]", on ? "opacity-85" : "opacity-65")}>{families.get(c.key)?.length}</span></Action>
+            })}
+          </Flow>
+          {overview.fleetAvgScore !== null && (
+            <Flow wrap>
+              <span className={cn("tnum inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset", healthTone(overview.fleetAvgScore))}><span>全网健康均分</span><span>{overview.fleetAvgScore}</span></span>
+              <Flow wrap gap={1} title="节点健康热力条（点击直达详情）">
+                {overview.items.map(({ node, health }) => <Action key={node.id} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} title={`${node.name} · 健康分 ${health.score}/100${health.avgMs !== null ? ` · 均延迟 ${Math.round(health.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(health.avgJitter)}ms · 丢包 ${health.avgLoss.toFixed(1)}%`} className={cn("h-4 w-2.5 rounded-[3px] transition-transform hover:scale-125", swatchTone(health.score))} aria-label={`${node.name} 健康分 ${health.score}`} />)}
+              </Flow>
             </Flow>
-            {overview.fleetAvgScore !== null && (
-              <Flow wrap>
-                <span className={cn("tnum inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset", healthTone(overview.fleetAvgScore))}><span>全网健康均分</span><span>{overview.fleetAvgScore}</span></span>
-                <Flow wrap gap={1} title="节点健康热力条（点击直达详情）">
-                  {overview.items.map(({ node, health }) => <Action key={node.id} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} title={`${node.name} · 健康分 ${health.score}/100${health.avgMs !== null ? ` · 均延迟 ${Math.round(health.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(health.avgJitter)}ms · 丢包 ${health.avgLoss.toFixed(1)}%`} className={cn("h-4 w-2.5 rounded-[3px] transition-transform hover:scale-125", swatchTone(health.score))} aria-label={`${node.name} 健康分 ${health.score}`} />)}
-                </Flow>
+          )}
+        </Flow>
+        {(overview.topJitter.length > 0 || overview.topLoss.length > 0) && (
+          <Flow wrap gap={0} className="gap-x-4 gap-y-1.5 border-t border-border/60 pt-2 text-[11px]">
+            {overview.topJitter.length > 0 && (
+              <Flow wrap gap={1.5}>
+                <span className="font-medium text-muted-foreground">抖动最大 Top {overview.topJitter.length}:</span>
+                {overview.topJitter.map(({ node, health }) => <Action key={`jit-${node.id}`} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="tnum inline-flex items-center gap-1 rounded-md bg-warn/12 px-1.5 py-0.5 font-medium text-warn ring-1 ring-inset ring-warn/25 transition-colors hover:bg-warn/20"><span className="max-w-28 truncate">{node.name}</span><span>±{Math.round(health.avgJitter)}ms</span></Action>)}
+              </Flow>
+            )}
+            {overview.topLoss.length > 0 && (
+              <Flow wrap gap={1.5}>
+                <span className="font-medium text-muted-foreground">丢包偏高 Top {overview.topLoss.length}:</span>
+                {overview.topLoss.map(({ node, health }) => <Action key={`loss-${node.id}`} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="tnum inline-flex items-center gap-1 rounded-md bg-danger/12 px-1.5 py-0.5 font-medium text-danger ring-1 ring-inset ring-danger/25 transition-colors hover:bg-danger/20"><span className="max-w-28 truncate">{node.name}</span><span>{health.avgLoss.toFixed(1)}%</span></Action>)}
               </Flow>
             )}
           </Flow>
-          {(overview.topJitter.length > 0 || overview.topLoss.length > 0) && (
-            <Flow wrap gap={0} className="gap-x-4 gap-y-1.5 border-t border-border/60 pt-2 text-[11px]">
-              {overview.topJitter.length > 0 && (
-                <Flow wrap gap={1.5}>
-                  <span className="font-medium text-muted-foreground">抖动最大 Top {overview.topJitter.length}:</span>
-                  {overview.topJitter.map(({ node, health }) => <Action key={`jit-${node.id}`} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="tnum inline-flex items-center gap-1 rounded-md bg-warn/12 px-1.5 py-0.5 font-medium text-warn ring-1 ring-inset ring-warn/25 transition-colors hover:bg-warn/20"><span className="max-w-28 truncate">{node.name}</span><span>±{Math.round(health.avgJitter)}ms</span></Action>)}
-                </Flow>
-              )}
-              {overview.topLoss.length > 0 && (
-                <Flow wrap gap={1.5}>
-                  <span className="font-medium text-muted-foreground">丢包偏高 Top {overview.topLoss.length}:</span>
-                  {overview.topLoss.map(({ node, health }) => <Action key={`loss-${node.id}`} onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="tnum inline-flex items-center gap-1 rounded-md bg-danger/12 px-1.5 py-0.5 font-medium text-danger ring-1 ring-inset ring-danger/25 transition-colors hover:bg-danger/20"><span className="max-w-28 truncate">{node.name}</span><span>{health.avgLoss.toFixed(1)}%</span></Action>)}
-                </Flow>
-              )}
-            </Flow>
-          )}
-        </Flow>
-      )}
-
-      {err ? (
-        <EmptyPanel size="small" error>获取延迟矩阵失败：{err}<Action onClick={() => load()} className="ml-2 underline">重试</Action></EmptyPanel>
-      ) : !data && loading ? <Skeleton height="h-64" />
-      : !data || !data.tasks.length ? <EmptyPanel>暂未配置探测任务，可在管理后台「探测任务」中添加三网 TCP / ICMP 或 HTTPS 服务监控。</EmptyPanel>
-      : !tracked.length || !tasks.length ? <EmptyPanel>当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</EmptyPanel>
-      : (
-        <Surface className="relative overflow-hidden">
-          {overflow && <Flow split gap={0} className="border-b border-border/60 bg-muted/25 px-3 py-1.5 text-[11px] text-muted-foreground sm:hidden"><span>共 {tasks.length} 条线路 · 点击列头可排序</span><span className="font-medium text-brand">{moreRight ? "左右滑动 →" : "已滑到底"}</span></Flow>}
-          <div ref={scrollerRef} onScroll={syncScroll} className="overflow-x-auto">
-            <MatrixTable columns={
-              <>
-                <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-3 text-left font-semibold text-foreground backdrop-blur-xs">监控节点 ({sorted.length})</th>
-                {([["health", "健康分", "0–100", "点击按节点综合健康评分 (0–100) 排序", "min-w-20 bg-muted/45 px-2 py-2.5 text-center align-top"], ["avg", "综合均值", "跨线路平均", "点击按各节点综合均延迟排序", "min-w-26 border-r border-border/60 bg-muted/45 px-2.5 py-2.5 text-center align-top"]] as const).map(([key, title, sub, tip, thCls]) => {
-                  const on = activeSort === key
-                  return (
-                    <th key={key} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className={thCls}>
-                      <Action onClick={() => toggleSort(key)} title={tip} className={cn("group mx-auto flex w-full flex-col items-center gap-0.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
-                        <span className="flex items-center gap-1 font-semibold text-foreground"><span>{title}</span>{sortArrow(on)}</span>
-                        <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
-                      </Action>
-                    </th>
-                  )
-                })}
-                {tasks.map((t) => {
-                  const on = activeSort === t.id
-                  return (
-                    <th key={t.id} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className="min-w-34 px-2 py-2 text-center align-top sm:min-w-36 sm:px-2.5 sm:py-2.5">
-                      <Action onClick={() => toggleSort(t.id)} title={`点击按「${t.name}」延迟排序`} className={cn("group mx-auto flex w-full flex-col items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
-                        <Flow gap={1} className="font-semibold text-foreground"><span>{t.name}</span><span className={cn("rounded px-1.5 py-px text-[9px] font-semibold uppercase", protoStyle(t.kind))}>{t.kind}</span>{sortArrow(on)}</Flow>
-                        {(t.last_status !== null || t.cert_days !== null || t.last_jitter != null) && (
-                          <Flow wrap gap={1} className="tnum justify-center text-[10px]">
-                            {t.last_status !== null && <span className={cn("rounded px-1.5 py-px font-medium ring-1 ring-inset", httpStyle(t.last_status))}>{t.last_status} {t.last_status >= 200 && t.last_status < 300 ? "OK" : ""}</span>}
-                            {t.cert_days !== null && <span title={`HTTPS TLS 证书剩余有效期 ${t.cert_days} 天`} className={cn("inline-flex items-center gap-0.5 rounded px-1.5 py-px font-medium ring-1 ring-inset", t.cert_days < 0 ? "bg-danger/15 text-danger ring-danger/30" : t.cert_days < 14 ? "bg-warn/18 text-warn ring-warn/35" : "bg-muted/80 text-muted-foreground ring-border")}><IconLock className="size-2.5" />{t.cert_days < 0 ? `过期${-t.cert_days}天` : `${t.cert_days}天`}</span>}
-                            {t.last_jitter != null && t.last_status === null && <span className="text-muted-foreground">均值抖动 ±{Math.round(t.last_jitter)}ms</span>}
-                          </Flow>
-                        )}
-                      </Action>
-                    </th>
-                  )
-                })}
-              </>
-            }>
-              {sorted.map((node) => {
-                const cells = cellMap.get(node.id) ?? {}
-                const maint = isInMaintenance(node)
-                const { health: rh, average: ra } = readings.get(node.id) ?? {}
-                const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
+        )}
+      </Flow>
+    ),
+    err ? (
+      <EmptyPanel size="small" error>获取延迟矩阵失败：{err}<Action onClick={() => load()} className="ml-2 underline">重试</Action></EmptyPanel>
+    ) : !data && loading ? <Skeleton height="h-64" />
+    : !data || !data.tasks.length ? <EmptyPanel>暂未配置探测任务，可在管理后台「探测任务」中添加三网 TCP / ICMP 或 HTTPS 服务监控。</EmptyPanel>
+    : !tracked.length || !tasks.length ? <EmptyPanel>当前筛选节点暂未绑定探测任务，可在管理后台「探测任务」中为节点勾选监控项。</EmptyPanel>
+    : (
+      <Surface className="relative overflow-hidden">
+        {overflow && <Flow split gap={0} className="border-b border-border/60 bg-muted/25 px-3 py-1.5 text-[11px] text-muted-foreground sm:hidden"><span>共 {tasks.length} 条线路 · 点击列头可排序</span><span className="font-medium text-brand">{moreRight ? "左右滑动 →" : "已滑到底"}</span></Flow>}
+        <div ref={scrollerRef} onScroll={syncScroll} className="overflow-x-auto">
+          <MatrixTable columns={
+            <>
+              <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-3 text-left font-semibold text-foreground backdrop-blur-xs">监控节点 ({sorted.length})</th>
+              {([["health", "健康分", "0–100", "点击按节点综合健康评分 (0–100) 排序", "min-w-20 bg-muted/45 px-2 py-2.5 text-center align-top"], ["avg", "综合均值", "跨线路平均", "点击按各节点综合均延迟排序", "min-w-26 border-r border-border/60 bg-muted/45 px-2.5 py-2.5 text-center align-top"]] as const).map(([key, title, sub, tip, thCls]) => {
+                const on = activeSort === key
                 return (
-                  <tr key={node.id} className="transition-colors hover:bg-accent/40">
-                    <td onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand">
-                      <Flow><span className={cn("size-2 shrink-0 rounded-full", maint ? "bg-maint" : node.online ? "bg-online" : "bg-danger")} /><CountryFlag code={node.country} /><span className="max-w-32 truncate sm:max-w-44" title={node.name}>{node.name}</span></Flow>
-                    </td>
-                    <td className="bg-muted/15 p-1.5 text-center">
-                      {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
-                    </td>
-                    <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
-                      {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
-                    </td>
-                    {matrixCells(node, tasks, cells, onOpen)}
-                  </tr>
+                  <th key={key} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className={thCls}>
+                    <Action onClick={() => toggleSort(key)} title={tip} className={cn("group mx-auto flex w-full flex-col items-center gap-0.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
+                      <span className="flex items-center gap-1 font-semibold text-foreground"><span>{title}</span>{sortArrow(on)}</span>
+                      <span className="text-[10px] font-normal text-muted-foreground">{sub}</span>
+                    </Action>
+                  </th>
                 )
               })}
-            </MatrixTable>
-          </div>
-          {moreRight && <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card/90 to-transparent sm:hidden" />}
-        </Surface>
-      )}
-    </Stack>
+              {tasks.map((t) => {
+                const on = activeSort === t.id
+                return (
+                  <th key={t.id} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className="min-w-34 px-2 py-2 text-center align-top sm:min-w-36 sm:px-2.5 sm:py-2.5">
+                    <Action onClick={() => toggleSort(t.id)} title={`点击按「${t.name}」延迟排序`} className={cn("group mx-auto flex w-full flex-col items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
+                      <Flow gap={1} className="font-semibold text-foreground"><span>{t.name}</span><span className={cn("rounded px-1.5 py-px text-[9px] font-semibold uppercase", protoStyle(t.kind))}>{t.kind}</span>{sortArrow(on)}</Flow>
+                      {(t.last_status !== null || t.cert_days !== null || t.last_jitter != null) && (
+                        <Flow wrap gap={1} className="tnum justify-center text-[10px]">
+                          {t.last_status !== null && <span className={cn("rounded px-1.5 py-px font-medium ring-1 ring-inset", httpStyle(t.last_status))}>{t.last_status} {t.last_status >= 200 && t.last_status < 300 ? "OK" : ""}</span>}
+                          {t.cert_days !== null && <span title={`HTTPS TLS 证书剩余有效期 ${t.cert_days} 天`} className={cn("inline-flex items-center gap-0.5 rounded px-1.5 py-px font-medium ring-1 ring-inset", t.cert_days < 0 ? "bg-danger/15 text-danger ring-danger/30" : t.cert_days < 14 ? "bg-warn/18 text-warn ring-warn/35" : "bg-muted/80 text-muted-foreground ring-border")}><IconLock className="size-2.5" />{t.cert_days < 0 ? `过期${-t.cert_days}天` : `${t.cert_days}天`}</span>}
+                          {t.last_jitter != null && t.last_status === null && <span className="text-muted-foreground">均值抖动 ±{Math.round(t.last_jitter)}ms</span>}
+                        </Flow>
+                      )}
+                    </Action>
+                  </th>
+                )
+              })}
+            </>
+          }>
+            {sorted.map((node) => {
+              const cells = cellMap.get(node.id) ?? {}
+              const maint = isInMaintenance(node)
+              const { health: rh, average: ra } = readings.get(node.id) ?? {}
+              const avgCell: MatrixCell | undefined = ra ? { latest: ra.validCount ? ra.avg : null, avg: ra.validCount ? ra.avg : null, loss: ra.validCount ? ra.loss : 100, jitter: null } : undefined
+              return (
+                <tr key={node.id} className="transition-colors hover:bg-accent/40">
+                  <td onPointerEnter={onWarmDetail} onClick={() => onOpen(node.id)} className="sticky left-0 z-1 cursor-pointer bg-card/95 px-3.5 py-2.5 font-medium text-foreground backdrop-blur-xs hover:text-brand">
+                    <Flow><span className={cn("size-2 shrink-0 rounded-full", maint ? "bg-maint" : node.online ? "bg-online" : "bg-danger")} /><CountryFlag code={node.country} /><span className="max-w-32 truncate sm:max-w-44" title={node.name}>{node.name}</span></Flow>
+                  </td>
+                  <td className="bg-muted/15 p-1.5 text-center">
+                    {rh ? <div onClick={() => onOpen(node.id)} title={`${node.name} 健康评分: ${rh.score}/100${rh.avgMs !== null ? ` · 均值 ${Math.round(rh.avgMs)}ms` : " · 全超时"} · 抖动 ±${Math.round(rh.avgJitter)}ms · 丢包 ${rh.avgLoss.toFixed(1)}%`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center rounded-md px-2 py-1.5 font-bold ring-1 ring-inset transition-transform hover:scale-[1.03]", healthTone(rh.score))}>{rh.score}</div> : <span className="text-muted-foreground/45">—</span>}
+                  </td>
+                  <td className="border-r border-border/60 bg-muted/15 p-1.5 text-center">
+                    {ra ? <div onClick={() => onOpen(node.id)} title={ra.validCount ? `${node.name} 综合均延迟: ${Math.round(ra.avg)} ms (${ra.validCount}/${ra.totalCount} 条有效线路 · 平均丢包 ${ra.loss.toFixed(1)}%)` : `${node.name} 所有已绑定线路均超时`} className={cn("tnum mx-auto flex cursor-pointer items-center justify-center gap-1 rounded-md px-2 py-1.5 font-semibold ring-1 ring-inset transition-transform hover:scale-[1.02]", cellStyle(avgCell))}><span>{ra.validCount ? `${Math.round(ra.avg)} ms` : "超时"}</span></div> : <span className="text-muted-foreground/45">—</span>}
+                  </td>
+                  {matrixCells(node, tasks, cells, onOpen)}
+                </tr>
+              )
+            })}
+          </MatrixTable>
+        </div>
+        {moreRight && <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card/90 to-transparent sm:hidden" />}
+      </Surface>
+    ),
   )
 }

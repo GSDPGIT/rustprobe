@@ -1,4 +1,4 @@
-import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { Flow, Columns, stack } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
@@ -35,80 +35,75 @@ export default function Security({ site, totpEnabled, reloadMe }: { site: string
     void save(body).then((ok) => ok && reloadMe())
   }
 
-  return (
-    <Stack>
-      <SessionsCard rows={sessions.rows} reload={sessions.load} />
-      <PasskeysCard onChanged={reloadMe} />
-      <TotpCard enabled={totpEnabled} onChanged={reloadMe} />
-      <RbacUsersFold />
-
-      <SettingsPanel title="OIDC 单点登录"
-        adornment={<Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge>}
-        caption={<RedirectUriLine lead="配置支持 RS256 ID Token 的 OIDC 提供方。回调地址：" url={`${site}/api/auth/oidc/callback`} toastText="已复制 OIDC 回调地址" />}
-      >
-        <Columns>
-          <TextField
-            label="登录按钮显示名称"
-            hint="显示在登录页按钮上，如 Pocket ID、企业 SSO"
-            {...text("oidc_name")}
-            placeholder="SSO"
-          />
-          <TextField
-            label="Client ID"
-            {...text("oidc_client_id")}
-            placeholder="rustprobe-admin"
-          />
-          <TextField
-            label="OIDC 发行者 (Issuer)"
-            hint="填入发现文档里的 issuer，Hub 会发现 HTTPS 端点并校验 RS256 ID Token"
-            {...text("oidc_issuer")}
-            placeholder="https://idp.example.com/realms/example"
-          />
-          <TextField
-            label="Client Secret"
-            {...secret("oidc_client_secret")}
-          />
-        </Columns>
+  return stack({},
+    <SessionsCard rows={sessions.rows} reload={sessions.load} />,
+    <PasskeysCard onChanged={reloadMe} />,
+    <TotpCard enabled={totpEnabled} onChanged={reloadMe} />,
+    <RbacUsersFold />,
+    <SettingsPanel title="OIDC 单点登录"
+      adornment={<Badge variant={oidcActive ? "secondary" : "outline"}>{oidcActive ? "已配置" : "未配置"}</Badge>}
+      caption={<RedirectUriLine lead="配置支持 RS256 ID Token 的 OIDC 提供方。回调地址：" url={`${site}/api/auth/oidc/callback`} toastText="已复制 OIDC 回调地址" />}
+    >
+      <Columns>
         <TextField
-          label="允许登录的管理员 sub（必填）"
-          hint="填写该发行者签发的稳定 sub，区分大小写，以逗号分隔。留空会关闭登录。名单中的身份拥有管理员权限。"
-          {...text("oidc_admin_subjects")}
-          placeholder="8f1c1f54-3d6d-48ac-ba1e-e6d2282285b5"
+          label="登录按钮显示名称"
+          hint="显示在登录页按钮上，如 Pocket ID、企业 SSO"
+          {...text("oidc_name")}
+          placeholder="SSO"
         />
-        <Flow wrap align="stretch">
-          <Button size="sm" onClick={commitOidc}>保存 OIDC 设置</Button>
-          {(oidcActive || Boolean(s.oidc_client_secret_set)) && <Button size="sm" variant="ghost" onClick={wipeOidc}>清除 OIDC</Button>}
-        </Flow>
-      </SettingsPanel>
-
-      <SettingsPanel title="GitHub 单点登录"
-        caption={<RedirectUriLine lead="OAuth App 回调地址" url={`${site}/api/auth/github/callback`} toastText="已复制 GitHub 回调地址" />}
-      >
-        <Columns>
-          <TextField label="Client ID" {...text("github_client_id")} />
-          <TextField
-            label="Client Secret"
-            {...secret("github_client_secret", "", "github_secret_set")}
-          />
-        </Columns>
-        {get("github_client_id") !== "" && get("github_allowed_users").trim() === "" && (
-          <p className="flex items-center gap-2 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"><ShieldAlert className="size-4 shrink-0" />白名单为空，GitHub 登录已关闭。填入已核验的数字账号 ID 并保存。</p>
-        )}
         <TextField
-          label="允许登录的 GitHub 账号 ID"
-          hint="填入 id:数字账号 ID，多个用逗号分隔。已绑定的旧用户名仍可使用。留空关闭登录。"
-          {...text("github_allowed_users")}
-          placeholder="id:12345678"
+          label="Client ID"
+          {...text("oidc_client_id")}
+          placeholder="rustprobe-admin"
         />
-        <div><Button size="sm" onClick={commitGithub}>保存 GitHub 设置</Button></div>
-      </SettingsPanel>
-
-      <SettingsPanel title="应急密码"
-        description="单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。"
-      >
-        <TextField label="新密码" hint="至少 12 位" type="password" value={pwd} onValue={setPwd} autoComplete="new-password" />
-        <div><Button size="sm" disabled={pwd.length < 12} onClick={() => void save({ admin_password: pwd }, "密码已修改").then((ok) => { if (ok) { setPwd(""); sessions.load() } })}>修改密码</Button></div>
-      </SettingsPanel>
-    </Stack>
+        <TextField
+          label="OIDC 发行者 (Issuer)"
+          hint="填入发现文档里的 issuer，Hub 会发现 HTTPS 端点并校验 RS256 ID Token"
+          {...text("oidc_issuer")}
+          placeholder="https://idp.example.com/realms/example"
+        />
+        <TextField
+          label="Client Secret"
+          {...secret("oidc_client_secret")}
+        />
+      </Columns>
+      <TextField
+        label="允许登录的管理员 sub（必填）"
+        hint="填写该发行者签发的稳定 sub，区分大小写，以逗号分隔。留空会关闭登录。名单中的身份拥有管理员权限。"
+        {...text("oidc_admin_subjects")}
+        placeholder="8f1c1f54-3d6d-48ac-ba1e-e6d2282285b5"
+      />
+      <Flow wrap align="stretch">
+        <Button size="sm" onClick={commitOidc}>保存 OIDC 设置</Button>
+        {(oidcActive || Boolean(s.oidc_client_secret_set)) && <Button size="sm" variant="ghost" onClick={wipeOidc}>清除 OIDC</Button>}
+      </Flow>
+    </SettingsPanel>,
+    <SettingsPanel title="GitHub 单点登录"
+      caption={<RedirectUriLine lead="OAuth App 回调地址" url={`${site}/api/auth/github/callback`} toastText="已复制 GitHub 回调地址" />}
+    >
+      <Columns>
+        <TextField label="Client ID" {...text("github_client_id")} />
+        <TextField
+          label="Client Secret"
+          {...secret("github_client_secret", "", "github_secret_set")}
+        />
+      </Columns>
+      {get("github_client_id") !== "" && get("github_allowed_users").trim() === "" && (
+        <p className="flex items-center gap-2 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"><ShieldAlert className="size-4 shrink-0" />白名单为空，GitHub 登录已关闭。填入已核验的数字账号 ID 并保存。</p>
+      )}
+      <TextField
+        label="允许登录的 GitHub 账号 ID"
+        hint="填入 id:数字账号 ID，多个用逗号分隔。已绑定的旧用户名仍可使用。留空关闭登录。"
+        {...text("github_allowed_users")}
+        placeholder="id:12345678"
+      />
+      <div><Button size="sm" onClick={commitGithub}>保存 GitHub 设置</Button></div>
+    </SettingsPanel>,
+    <SettingsPanel title="应急密码"
+      description="单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。"
+    >
+      <TextField label="新密码" hint="至少 12 位" type="password" value={pwd} onValue={setPwd} autoComplete="new-password" />
+      <div><Button size="sm" disabled={pwd.length < 12} onClick={() => void save({ admin_password: pwd }, "密码已修改").then((ok) => { if (ok) { setPwd(""); sessions.load() } })}>修改密码</Button></div>
+    </SettingsPanel>,
   )
 }

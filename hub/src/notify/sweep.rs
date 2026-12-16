@@ -936,7 +936,7 @@ scenarios! {
         }
 
         fn online(app: &App, id: i64) {
-            app.agents_mut().insert(id, Agent::new(1, tokio::sync::mpsc::channel(1).0));
+            app.agents_mut().insert(id, Agent::new(1, tokio::sync::mpsc::channel(1).0, None));
         }
 
         fn arm(app: &App) {

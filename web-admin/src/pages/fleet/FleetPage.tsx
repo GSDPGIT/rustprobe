@@ -1,4 +1,4 @@
-import { Flow, Stack } from "@/components/ui/layout"
+import { Flow, stack } from "@/components/ui/layout"
 import { DataGrid, TableHead } from "@/components/ui/DataGrid"
 import { Button, Card } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
@@ -70,11 +70,11 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const [panel, show] = useState<Panel | null>(null)
   const closePanel = () => show(null)
-  const [delTarget, setDelTarget, deletion] = useConfirmDelete<Node>(
-    (id) => api(`/nodes/${id}`, { method: "DELETE" }),
-    () => "已删除",
-    refresh,
-  )
+  const [delTarget, setDelTarget, deletion] = useConfirmDelete<Node>({
+    remove: "/nodes",
+    message: "已删除",
+    reload: refresh,
+  })
   const [unPlat, setUnPlat] = useState<CommandPlatform>("unix")
 
   const { chosen: rawPicked, toggle: pick, replace: unpick } = useSelection()
@@ -287,96 +287,90 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     />
   )])
 
-  return (
-    <Stack className={chosenIds.length ? "pb-20" : undefined}>
-      {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
-      <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} stats={stats} />
-
-      <Flow wrap className="justify-end">
-        <Flow align="stretch" className={`mr-auto w-full sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
-          <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
-        </Flow>
-        {showChips && (
-          <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
-            {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => { snapshotColumns(); setBadgeKey(badgeKey === k ? "all" : k) }} options={chipList} />}
-          </div>
-        )}
+  return stack({ className: chosenIds.length ? "pb-20" : undefined },
+    refusal && <p className="text-sm text-muted-foreground">{refusal}</p>,
+    <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} stats={stats} />,
+    <Flow wrap className="justify-end">
+      <Flow align="stretch" className={`mr-auto w-full sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
+        <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
+      </Flow>
+      {showChips && (
+        <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
+          {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => { snapshotColumns(); setBadgeKey(badgeKey === k ? "all" : k) }} options={chipList} />}
+        </div>
+      )}
+      {isAdmin && (
+        <>
+          <Button variant="outline" disabled={!nodes.length} onClick={() => show({ kind: "groups" })}><Layers /> 分组</Button>
+          <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); show({ kind: "register" }) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
+          <Button disabled={Boolean(refusal)} onClick={() => show({ kind: "add" })}><Plus /> 添加节点</Button>
+        </>
+      )}
+    </Flow>,
+    <Card variant="table">
+      {fleetSymbols}
+      <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef}
+        columns={headers.map(([className, content, title], index) => (
+          <TableHead key={index} className={className} style={colW(index)} title={title}>{content}</TableHead>
+        ))}>
+        <FleetPolicy value={policy}>{tableRows}</FleetPolicy>
+      </DataGrid>
+      {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
+    </Card>,
+    canOp && chosenIds.length > 0 && (
+      <Flow wrap role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
+        <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
+        <Button size="xs" variant="ghost" onClick={() => unpick()} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
+        <span className="mx-0.5 h-4 w-px bg-border" />
         {isAdmin && (
           <>
-            <Button variant="outline" disabled={!nodes.length} onClick={() => show({ kind: "groups" })}><Layers /> 分组</Button>
-            <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); show({ kind: "register" }) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
-            <Button disabled={Boolean(refusal)} onClick={() => show({ kind: "add" })}><Plus /> 添加节点</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: true }, `已将 ${chosenIds.length} 台设为公开`)}><Eye className="size-3.5" /> 公开</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: false }, `已将 ${chosenIds.length} 台设为私有`)}><EyeOff className="size-3.5" /> 私有</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("group")}><FolderInput className="size-3.5" /> 分组</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: true }, `已开启 ${chosenIds.length} 台节点的告警通知`)}><Bell className="size-3.5" /> 开告警</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: false }, `已关闭 ${chosenIds.length} 台节点的告警通知`)}><BellOff className="size-3.5" /> 关告警</Button>
+          </>
+        )}
+        <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel
+          trigger={{ ...batchMute, disabled: batchRunning }}
+          onSelect={(hrs) => void runBatch(
+            { ids: chosenIds, action: "set_mute", mute_until: muteUntil(hrs) },
+            hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`,
+          )}
+        />
+        {isAdmin && (
+          <>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ping-bind")}><Link2 className="size-3.5" /> 绑定探测</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "reprobe" }, `已触发 ${chosenIds.length} 台节点的 IP 原生归属与流媒体解锁重测`)}><Sparkles className="size-3.5" /> 重测 IP/解锁</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("billing")}><CreditCard className="size-3.5" /> 计费/币种</Button>
+            <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ops-upgrade")}><ShieldCheck className="size-3.5" /> 滚动升级 Agent</Button>
+            <Button size="xs" variant="destructive" disabled={batchRunning} onClick={() => setBatchDlg("delete")}><Trash2 className="size-3.5" /> 删除</Button>
           </>
         )}
       </Flow>
-
-      <Card variant="table">
-        {fleetSymbols}
-        <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef}
-          columns={headers.map(([className, content, title], index) => (
-            <TableHead key={index} className={className} style={colW(index)} title={title}>{content}</TableHead>
-          ))}>
-          <FleetPolicy value={policy}>{tableRows}</FleetPolicy>
-        </DataGrid>
-        {!visible.length && <p className="py-10 text-center text-sm text-muted-foreground">{!nodes.length ? "还没有节点，右上角添加" : curBucket && byGroup.length ? `当前没有${curBucket.label}的节点` : "没有匹配的节点"}</p>}
-      </Card>
-
-      {canOp && chosenIds.length > 0 && (
-        <Flow wrap role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
-          <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
-          <Button size="xs" variant="ghost" onClick={() => unpick()} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
-          <span className="mx-0.5 h-4 w-px bg-border" />
-          {isAdmin && (
-            <>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: true }, `已将 ${chosenIds.length} 台设为公开`)}><Eye className="size-3.5" /> 公开</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_public", public: false }, `已将 ${chosenIds.length} 台设为私有`)}><EyeOff className="size-3.5" /> 私有</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("group")}><FolderInput className="size-3.5" /> 分组</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: true }, `已开启 ${chosenIds.length} 台节点的告警通知`)}><Bell className="size-3.5" /> 开告警</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "set_notify", notify: false }, `已关闭 ${chosenIds.length} 台节点的告警通知`)}><BellOff className="size-3.5" /> 关告警</Button>
-            </>
-          )}
-          <MuteMenuPopover side="top" align="center" widthClass="w-40" includeCancel
-            trigger={{ ...batchMute, disabled: batchRunning }}
-            onSelect={(hrs) => void runBatch(
-              { ids: chosenIds, action: "set_mute", mute_until: muteUntil(hrs) },
-              hrs > 0 ? `已为 ${chosenIds.length} 台节点开启 ${hrs} 小时维护静默` : `已取消 ${chosenIds.length} 台节点的维护窗口`,
-            )}
-          />
-          {isAdmin && (
-            <>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ping-bind")}><Link2 className="size-3.5" /> 绑定探测</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => void runBatch({ ids: chosenIds, action: "reprobe" }, `已触发 ${chosenIds.length} 台节点的 IP 原生归属与流媒体解锁重测`)}><Sparkles className="size-3.5" /> 重测 IP/解锁</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("billing")}><CreditCard className="size-3.5" /> 计费/币种</Button>
-              <Button size="xs" variant="outline" disabled={batchRunning} onClick={() => setBatchDlg("ops-upgrade")}><ShieldCheck className="size-3.5" /> 滚动升级 Agent</Button>
-              <Button size="xs" variant="destructive" disabled={batchRunning} onClick={() => setBatchDlg("delete")}><Trash2 className="size-3.5" /> 删除</Button>
-            </>
-          )}
-        </Flow>
-      )}
-
-      {panel?.kind === "inspect" && (
-        detailPanel(m => <m.FleetDetailDrawer nodeId={panel.node.id} initialNode={panel.node} nodes={nodes} site={site}
-          onOpenOps={isAdmin ? node => show({ kind: "ops", node }) : undefined} onRefresh={refresh} onClose={closePanel} />)
-      )}
-      {isAdmin && panel?.kind === "ops" && (
-        opsPanel(m => <m.OpsModal node={nodes.find(n => n.id === panel.node.id) ?? panel.node} onClose={closePanel} />)
-      )}
-      {batchDlg === "ops-upgrade" && opsPanel(m => <m.BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />)}
-      {batchDlg === "ping-bind" && editorPanel(m => <m.BatchPingBindModal {...batchForm} />)}
-      {batchDlg === "group" && editorPanel(m => <m.BatchGroupModal nodes={nodes} {...batchForm} />)}
-      {batchDlg === "billing" && editorPanel(m => <m.BatchBillingModal {...batchForm} />)}
-      {batchDlg === "delete" && (
-        editorPanel(m => <m.RemoveNodes {...removal} batch title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)} />)
-      )}
-      {panel?.kind === "add" && editorPanel(m => <m.CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />)}
-      {panel?.kind === "edit" && editorPanel(m => <m.NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />)}
-      {panel?.kind === "sort" && editorPanel(m => <m.ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />)}
-      {panel?.kind === "groups" && editorPanel(m => <m.GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />)}
-      {panel?.kind === "register" && setupPanel(m => <m.RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />)}
-      {panel?.kind === "install" && setupPanel(m => <m.InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />)}
-      {delTarget && (
-        editorPanel(m => <m.RemoveNodes {...removal} title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" {...deletion} />)
-      )}
-    </Stack>
+    ),
+    panel?.kind === "inspect" && (
+      detailPanel(m => <m.FleetDetailDrawer nodeId={panel.node.id} initialNode={panel.node} nodes={nodes} site={site}
+        onOpenOps={isAdmin ? node => show({ kind: "ops", node }) : undefined} onRefresh={refresh} onClose={closePanel} />)
+    ),
+    isAdmin && panel?.kind === "ops" && (
+      opsPanel(m => <m.OpsModal node={nodes.find(n => n.id === panel.node.id) ?? panel.node} onClose={closePanel} />)
+    ),
+    batchDlg === "ops-upgrade" && opsPanel(m => <m.BatchOpsUpgradeModal nodes={picked} onClose={closeBatch} onDone={refresh} />),
+    batchDlg === "ping-bind" && editorPanel(m => <m.BatchPingBindModal {...batchForm} />),
+    batchDlg === "group" && editorPanel(m => <m.BatchGroupModal nodes={nodes} {...batchForm} />),
+    batchDlg === "billing" && editorPanel(m => <m.BatchBillingModal {...batchForm} />),
+    batchDlg === "delete" && (
+      editorPanel(m => <m.RemoveNodes {...removal} batch title={`批量删除 ${chosenIds.length} 台节点？`} description={`将删除「${pickedNames}」及其全部历史监控指标、流量记录与连接凭证，操作不可撤销。`} confirmLabel={batchRunning ? "删除中…" : `确认删除 (${chosenIds.length} 台)`} busy={batchRunning} onClose={closeBatch} onConfirm={() => void runBatch({ ids: chosenIds, action: "delete" }, `已批量删除 ${chosenIds.length} 台节点`)} />)
+    ),
+    panel?.kind === "add" && editorPanel(m => <m.CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />),
+    panel?.kind === "edit" && editorPanel(m => <m.NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />),
+    panel?.kind === "sort" && editorPanel(m => <m.ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />),
+    panel?.kind === "groups" && editorPanel(m => <m.GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />),
+    panel?.kind === "register" && setupPanel(m => <m.RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />),
+    panel?.kind === "install" && setupPanel(m => <m.InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />),
+    delTarget && (
+      editorPanel(m => <m.RemoveNodes {...removal} title={`删除节点「${delTarget.name}」？`} description="历史指标、流量记录和凭证一并删除，不可恢复。" confirmLabel="删除节点" {...deletion} />)
+    ),
   )
 }

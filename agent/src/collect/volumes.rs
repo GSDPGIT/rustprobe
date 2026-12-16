@@ -134,20 +134,20 @@ impl<'a> ZfsUsage<'a> {
     }
 }
 
-#[test]
-fn datasets_share_free_space_and_keep_the_first_shortest_mount() {
-    let mut usage = ZfsUsage::default();
-    let table = "a/data /long/path zfs\na/data /repeat zfs\na@snap /snap zfs\na/log /a\\040b zfs\na/etc /etc zfs";
-    for (dev, path, _) in iter_mount_entries(table) {
-        usage.record(dev, path, |mount| match mount {
-            "/long/path" => Some((10, 20)),
-            "/a b" => Some((15, 40)),
-            "/etc" => Some((5, 30)),
-            _ => unreachable!(),
-        });
+scenarios!(@group check (mut usage = ZfsUsage::default()) {
+    datasets_share_free_space_and_keep_the_first_shortest_mount {
+        let table = "a/data /long/path zfs\na/data /repeat zfs\na@snap /snap zfs\na/log /a\\040b zfs\na/etc /etc zfs";
+        for (dev, path, _) in iter_mount_entries(table) {
+            usage.record(dev, path, |mount| match mount {
+                "/long/path" => Some((10, 20)),
+                "/a b" => Some((15, 40)),
+                "/etc" => Some((5, 30)),
+                _ => unreachable!(),
+            });
+        }
+        let mut pools = usage.pools();
+        let (name, pool) = pools.next().expect("one ZFS pool");
+        assert_eq!((name, pool.mount.as_ref(), pool.used, pool.size()), ("a", "/a b", 30, 70));
+        assert!(pools.next().is_none());
     }
-    let mut pools = usage.pools();
-    let (name, pool) = pools.next().expect("one ZFS pool");
-    assert_eq!((name, pool.mount.as_ref(), pool.used, pool.size()), ("a", "/a b", 30, 70));
-    assert!(pools.next().is_none());
-}
+});

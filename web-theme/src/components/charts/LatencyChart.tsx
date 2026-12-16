@@ -1,5 +1,5 @@
 import { useHoverKey } from "@/lib/lifetime"
-import { Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
+import { Action, Flow, Columns, Stack, Tiles, type ComponentChildren, stack, actionButton } from "@/components/Layout"
 import { useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
@@ -231,29 +231,30 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id), st = s.stats
             const lossTone = st.loss <= 0 ? "bg-online/12 text-online" : st.loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
-            return (
-              <Action key={s.id} {...legend(s.id, active)}
-                style={{ borderColor: active ? `color-mix(in oklab, ${s.color} 38%, var(--border))` : undefined, backgroundColor: active ? `color-mix(in oklab, ${s.color} 5%, var(--card))` : undefined }}
-                className={cn("flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition-all", active ? "shadow-2xs hover:shadow-xs" : "border-border/60 bg-muted/35 opacity-45 hover:opacity-70", focusedId === s.id && active && "ring-1 ring-brand/40")}>
-                <Flow split>
-                  <Flow shrinkable gap={1.5}>
-                    <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: s.color }} />
-                    <span className="truncate text-xs font-semibold text-foreground" title={s.name}>{s.name}</span>
-                    {s.kind && <span className="rounded bg-muted px-1 py-px font-mono text-[9px] uppercase text-muted-foreground">{s.kind}</span>}
-                  </Flow>
-                  <span className="tnum shrink-0 text-sm font-bold" style={{ color: active && st.latest !== null ? s.color : undefined }}>{formatMs(st.latest)}</span>
+            return actionButton({
+              key: s.id,
+              ...legend(s.id, active),
+              style: { borderColor: active ? `color-mix(in oklab, ${s.color} 38%, var(--border))` : undefined, backgroundColor: active ? `color-mix(in oklab, ${s.color} 5%, var(--card))` : undefined },
+              className: cn("flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition-all", active ? "shadow-2xs hover:shadow-xs" : "border-border/60 bg-muted/35 opacity-45 hover:opacity-70", focusedId === s.id && active && "ring-1 ring-brand/40"),
+            },
+              <Flow split>
+                <Flow shrinkable gap={1.5}>
+                  <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: s.color }} />
+                  <span className="truncate text-xs font-semibold text-foreground" title={s.name}>{s.name}</span>
+                  {s.kind && <span className="rounded bg-muted px-1 py-px font-mono text-[9px] uppercase text-muted-foreground">{s.kind}</span>}
                 </Flow>
-                <Flow wrap split gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
-                  <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
-                  <span className={cn("rounded px-1.5 py-px font-medium", lossTone)}>{s.kind === "http" ? "失败" : "丢包"} {st.loss.toFixed(1)}%</span>
-                </Flow>
-                <Tiles columns={3} gap={1} className="tnum border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
-                  <div>P99 <span className="font-medium text-foreground">{formatMs(st.p99)}</span></div>
-                  <div>抖动 <span className="font-medium text-foreground">{st.jitter !== null ? `±${Math.round(st.jitter)}ms` : "—"}</span></div>
-                  <div className="text-right">{st.count}点{st.interval ? ` · ${st.interval}s` : ""}</div>
-                  <Flow split gap={0} className="col-span-3 text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></Flow>
-                </Tiles>
-              </Action>
+                <span className="tnum shrink-0 text-sm font-bold" style={{ color: active && st.latest !== null ? s.color : undefined }}>{formatMs(st.latest)}</span>
+              </Flow>,
+              <Flow wrap split gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
+                <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
+                <span className={cn("rounded px-1.5 py-px font-medium", lossTone)}>{s.kind === "http" ? "失败" : "丢包"} {st.loss.toFixed(1)}%</span>
+              </Flow>,
+              <Tiles columns={3} gap={1} className="tnum border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
+                <div>P99 <span className="font-medium text-foreground">{formatMs(st.p99)}</span></div>
+                <div>抖动 <span className="font-medium text-foreground">{st.jitter !== null ? `±${Math.round(st.jitter)}ms` : "—"}</span></div>
+                <div className="text-right">{st.count}点{st.interval ? ` · ${st.interval}s` : ""}</div>
+                <Flow split gap={0} className="col-span-3 text-[10px] opacity-85"><span>min {formatMs(st.min)}</span><span>max {formatMs(st.max)}</span></Flow>
+              </Tiles>,
             )
           })}
         </Columns>
@@ -309,14 +310,15 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         <Flow wrap className="mt-3 justify-center border-t pt-3">
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id)
-            return (
-              <Action key={s.id} {...legend(s.id, active)}
-                className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-all", active ? "bg-card text-foreground shadow-2xs hover:border-brand/50" : "border-border/60 bg-muted/40 text-muted-foreground opacity-65")}>
-                <span className="size-2.5 rounded-full transition-transform" style={{ backgroundColor: s.color, opacity: active ? 1 : 0.35, transform: focusedId === s.id ? "scale(1.25)" : undefined }} />
-                <span className="font-medium">{s.name}</span>
-                {s.stats.jitter !== null && <span className="tnum text-[10px] text-muted-foreground" title="窗口平均往返抖动 (Jitter)">±{Math.round(s.stats.jitter)}ms</span>}
-                {s.stats.loss > 0 && <span className="tnum rounded bg-danger/12 px-1 py-px text-[10px] font-medium text-danger">丢 {s.stats.loss < 1 ? "<1" : s.stats.loss.toFixed(1)}%</span>}
-              </Action>
+            return actionButton({
+              key: s.id,
+              ...legend(s.id, active),
+              className: cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-all", active ? "bg-card text-foreground shadow-2xs hover:border-brand/50" : "border-border/60 bg-muted/40 text-muted-foreground opacity-65"),
+            },
+              <span className="size-2.5 rounded-full transition-transform" style={{ backgroundColor: s.color, opacity: active ? 1 : 0.35, transform: focusedId === s.id ? "scale(1.25)" : undefined }} />,
+              <span className="font-medium">{s.name}</span>,
+              s.stats.jitter !== null && <span className="tnum text-[10px] text-muted-foreground" title="窗口平均往返抖动 (Jitter)">±{Math.round(s.stats.jitter)}ms</span>,
+              s.stats.loss > 0 && <span className="tnum rounded bg-danger/12 px-1 py-px text-[10px] font-medium text-danger">丢 {s.stats.loss < 1 ? "<1" : s.stats.loss.toFixed(1)}%</span>,
             )
           })}
         </Flow>
@@ -359,46 +361,44 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     return <div className="rounded-xl border border-border/60 bg-muted/20 py-10 text-center text-xs text-muted-foreground">该时间窗口暂无端到端响应采样记录</div>
   }
 
-  return (
-    <Stack space={2.5}>
-      <Flow wrap split className="text-[11px] text-muted-foreground">
-        <Flow wrap className="tnum">
-          {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "push",
-            failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>
-          )}
-        </Flow>
-        <Flow gap={1.5}>
-          <ToggleChip checked={smooth} label="平滑曲线" compactPadding onChange={setSmooth} />
-          <ToggleChip checked={connectGaps} label="断点连线" compactPadding onChange={setConnectGaps} />
-        </Flow>
-      </Flow>
-      <PlotBox measure={boxRef}>
-        {activePoint && syncX !== null && !drag && (
-          <PlotTip detail={popover.check} left={flipLeft} ts={activePoint.ts}>
-            <Flow split gap={3} className="tnum">
-              <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
-              <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
-                {activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}
-              </span>
-            </Flow>
-            {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
-          </PlotTip>
+  return stack({ space: 2.5 },
+    <Flow wrap split className="text-[11px] text-muted-foreground">
+      <Flow wrap className="tnum">
+        {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "push",
+          failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>
         )}
-        <Plot width={width} height={height} sizing="h-[256px]" {...handlers}>
-          <defs><AreaGradient id={`grad-e2e-${uid}`} color={color} topOpacity={0.26} baseY={baseY} /></defs>
-          {axes}
-          {geo.area && <path d={geo.area} fill={`url(#grad-e2e-${uid})`} />}
-          {geo.line && <path d={geo.line} fill="none" stroke={color} stroke-width={1.85} stroke-linecap="round" stroke-linejoin="round" />}
-          {geo.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2.2} fill={color} />)}
-          {failedXs.map((fx, i) => <FailCross key={`ef-${i}`} x={fx} y={baseY - 6} half={3} strokeW={1.7} />)}
-          <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
-          {activePoint && syncX !== null && (
-            activePoint.ok
-              ? <circle cx={syncX} cy={activePoint.val !== null ? yOf(activePoint.val) : baseY - 6} r={activePoint.val !== null ? 3.8 : 3.5} fill={activePoint.val !== null ? color : "var(--online)"} stroke="var(--card)" stroke-width={1.6} />
-              : <circle cx={syncX} cy={baseY - 6} r={4} fill="var(--danger)" fill-opacity={0.25} stroke="var(--danger)" stroke-width={1.4} />
-          )}
-        </Plot>
-      </PlotBox>
-    </Stack>
+      </Flow>
+      <Flow gap={1.5}>
+        <ToggleChip checked={smooth} label="平滑曲线" compactPadding onChange={setSmooth} />
+        <ToggleChip checked={connectGaps} label="断点连线" compactPadding onChange={setConnectGaps} />
+      </Flow>
+    </Flow>,
+    <PlotBox measure={boxRef}>
+      {activePoint && syncX !== null && !drag && (
+        <PlotTip detail={popover.check} left={flipLeft} ts={activePoint.ts}>
+          <Flow split gap={3} className="tnum">
+            <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
+            <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
+              {activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}
+            </span>
+          </Flow>
+          {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
+        </PlotTip>
+      )}
+      <Plot width={width} height={height} sizing="h-[256px]" {...handlers}>
+        <defs><AreaGradient id={`grad-e2e-${uid}`} color={color} topOpacity={0.26} baseY={baseY} /></defs>
+        {axes}
+        {geo.area && <path d={geo.area} fill={`url(#grad-e2e-${uid})`} />}
+        {geo.line && <path d={geo.line} fill="none" stroke={color} stroke-width={1.85} stroke-linecap="round" stroke-linejoin="round" />}
+        {geo.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2.2} fill={color} />)}
+        {failedXs.map((fx, i) => <FailCross key={`ef-${i}`} x={fx} y={baseY - 6} half={3} strokeW={1.7} />)}
+        <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
+        {activePoint && syncX !== null && (
+          activePoint.ok
+            ? <circle cx={syncX} cy={activePoint.val !== null ? yOf(activePoint.val) : baseY - 6} r={activePoint.val !== null ? 3.8 : 3.5} fill={activePoint.val !== null ? color : "var(--online)"} stroke="var(--card)" stroke-width={1.6} />
+            : <circle cx={syncX} cy={baseY - 6} r={4} fill="var(--danger)" fill-opacity={0.25} stroke="var(--danger)" stroke-width={1.4} />
+        )}
+      </Plot>
+    </PlotBox>,
   )
 }

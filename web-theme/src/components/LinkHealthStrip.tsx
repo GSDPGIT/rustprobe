@@ -1,5 +1,5 @@
 import { useHoverKey } from "@/lib/lifetime"
-import { Surface, Action, FlexItem, Flow } from "@/components/Layout"
+import { Action, FlexItem, Flow, surfaceBox } from "@/components/Layout"
 import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -62,101 +62,98 @@ export function LinkHealthStrip({
   const visible = selectTopStripChecks(checks)
   if (visible.length === 0) return null
 
-  return (
-    <Surface section aria-label={title}
-      className="px-2.5 py-2">
-      <Flow wrap gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
-        <Flow fixed inline gap={1.5} className="whitespace-nowrap text-xs font-semibold text-foreground">
-          <IconActivity className="size-3.5 text-brand" />
-          <span>{title}</span>
-        </Flow>
-
-        <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 md:block" />
-
-        <Flow wrap shrinkable gap={1} className="flex-1 md:flex-nowrap">
-          {visible.map((m, idx) => {
-            const st = checkStatus(m, isEn, isJa)
-            const clockText = formatPushClock(m.last_push_at)
-            const clickable = m.node_id !== null && m.node_id > 0
-
-            const pillClass = cn(
-              "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none",
-              clickable && "transition-all hover:ring-1 hover:ring-brand/40", st.badgeClass,
-            )
-            const pillContent = (
-              <>
-                <span className={cn("size-2 shrink-0 rounded-full", st.dotClass)} />
-                <span className="min-w-0 truncate font-medium text-foreground">{m.name}</span>
-                <span className="tnum shrink-0 font-semibold">{st.text}</span>
-                {clockText && (
-                  <span className="tnum hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
-                    {clockText}
-                    <span className="hidden xl:inline">{isEn ? "" : " 更新"}</span>
-                  </span>
-                )}
-                {clickable && (
-                  <IconChevronRight className="size-3 shrink-0 text-muted-foreground opacity-70" />
-                )}
-              </>
-            )
-
-            const popoverAlign =
-              idx === 0
-                ? "left-0"
-                : idx === visible.length - 1
-                  ? "right-0"
-                  : "left-1/2 -translate-x-1/2"
-
-            return (
-              <FlexItem
-                key={m.id}
-                className="relative max-w-full flex-auto"
-                onPointerEnter={hoverKey.enter(m.id)}
-                onPointerLeave={hoverKey.leaveIf(m.id)}
-              >
-                {clickable
-                  ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(m.node_id!, "e2e")} className={pillClass}>{pillContent}</Action>
-                  : <div className={pillClass}>{pillContent}</div>}
-
-                {hoveredId === m.id && (
-                  <div
-                    className={cn(
-                      "pointer-events-none absolute top-full z-30 mt-1.5 hidden w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border/80 bg-popover p-2.5 text-[11px] shadow-xl backdrop-blur-xs sm:block",
-                      popoverAlign,
-                    )}
-                  >
-                    <Flow split>
-                      <span className="truncate font-semibold text-foreground">{m.name}</span>
-                      <span className={cn("tnum shrink-0 font-semibold", st.ink)}>
-                        {st.text}
-                      </span>
-                    </Flow>
-                    {clockText && (
-                      <div className="tnum mt-0.5 text-[10px] text-muted-foreground">
-                        {isEn ? `Updated: ${clockText}` : isJa ? `最終更新：${clockText}` : `最近上报：${clockText}`}
-                      </div>
-                    )}
-                    {m.chain && (
-                      <div className="mt-1 rounded-md bg-muted/60 px-2 py-1 text-[10.5px] leading-snug text-foreground/90">
-                        {m.chain}
-                      </div>
-                    )}
-                    {m.last_msg && (
-                      <div className="mt-1 truncate text-[10.5px] text-muted-foreground">
-                        {isEn ? `Reply: ${m.last_msg}` : isJa ? `応答：${m.last_msg}` : `返回：${m.last_msg}`}
-                      </div>
-                    )}
-                    <Flow wrap split gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
-                      <span>{isEn ? `Every ${m.interval_secs}s · Grace ${m.grace_secs}s` : isJa ? `間隔 ${m.interval_secs}s · 猶予 ${m.grace_secs}s` : `周期 ${m.interval_secs}s · 宽限 ${m.grace_secs}s`}</span>
-                      <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>
-                    </Flow>
-                  </div>
-                )}
-              </FlexItem>
-            )
-          })}
-        </Flow>
+  return surfaceBox({ section: true, "aria-label": title, className: "px-2.5 py-2" },
+    <Flow wrap gap={0} className="gap-x-1.5 gap-y-1.5 md:flex-nowrap">
+      <Flow fixed inline gap={1.5} className="whitespace-nowrap text-xs font-semibold text-foreground">
+        <IconActivity className="size-3.5 text-brand" />
+        <span>{title}</span>
       </Flow>
-    </Surface>
+
+      <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border/70 md:block" />
+
+      <Flow wrap shrinkable gap={1} className="flex-1 md:flex-nowrap">
+        {visible.map((m, idx) => {
+          const st = checkStatus(m, isEn, isJa)
+          const clockText = formatPushClock(m.last_push_at)
+          const clickable = m.node_id !== null && m.node_id > 0
+
+          const pillClass = cn(
+            "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none",
+            clickable && "transition-all hover:ring-1 hover:ring-brand/40", st.badgeClass,
+          )
+          const pillContent = (
+            <>
+              <span className={cn("size-2 shrink-0 rounded-full", st.dotClass)} />
+              <span className="min-w-0 truncate font-medium text-foreground">{m.name}</span>
+              <span className="tnum shrink-0 font-semibold">{st.text}</span>
+              {clockText && (
+                <span className="tnum hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
+                  {clockText}
+                  <span className="hidden xl:inline">{isEn ? "" : " 更新"}</span>
+                </span>
+              )}
+              {clickable && (
+                <IconChevronRight className="size-3 shrink-0 text-muted-foreground opacity-70" />
+              )}
+            </>
+          )
+
+          const popoverAlign =
+            idx === 0
+              ? "left-0"
+              : idx === visible.length - 1
+                ? "right-0"
+                : "left-1/2 -translate-x-1/2"
+
+          return (
+            <FlexItem
+              key={m.id}
+              className="relative max-w-full flex-auto"
+              onPointerEnter={hoverKey.enter(m.id)}
+              onPointerLeave={hoverKey.leaveIf(m.id)}
+            >
+              {clickable
+                ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(m.node_id!, "e2e")} className={pillClass}>{pillContent}</Action>
+                : <div className={pillClass}>{pillContent}</div>}
+
+              {hoveredId === m.id && (
+                <div
+                  className={cn(
+                    "pointer-events-none absolute top-full z-30 mt-1.5 hidden w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border/80 bg-popover p-2.5 text-[11px] shadow-xl backdrop-blur-xs sm:block",
+                    popoverAlign,
+                  )}
+                >
+                  <Flow split>
+                    <span className="truncate font-semibold text-foreground">{m.name}</span>
+                    <span className={cn("tnum shrink-0 font-semibold", st.ink)}>
+                      {st.text}
+                    </span>
+                  </Flow>
+                  {clockText && (
+                    <div className="tnum mt-0.5 text-[10px] text-muted-foreground">
+                      {isEn ? `Updated: ${clockText}` : isJa ? `最終更新：${clockText}` : `最近上报：${clockText}`}
+                    </div>
+                  )}
+                  {m.chain && (
+                    <div className="mt-1 rounded-md bg-muted/60 px-2 py-1 text-[10.5px] leading-snug text-foreground/90">
+                      {m.chain}
+                    </div>
+                  )}
+                  {m.last_msg && (
+                    <div className="mt-1 truncate text-[10.5px] text-muted-foreground">
+                      {isEn ? `Reply: ${m.last_msg}` : isJa ? `応答：${m.last_msg}` : `返回：${m.last_msg}`}
+                    </div>
+                  )}
+                  <Flow wrap split gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
+                    <span>{isEn ? `Every ${m.interval_secs}s · Grace ${m.grace_secs}s` : isJa ? `間隔 ${m.interval_secs}s · 猶予 ${m.grace_secs}s` : `周期 ${m.interval_secs}s · 宽限 ${m.grace_secs}s`}</span>
+                    <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>
+                  </Flow>
+                </div>
+              )}
+            </FlexItem>
+          )
+        })}
+      </Flow>
+    </Flow>,
   )
 }

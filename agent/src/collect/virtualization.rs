@@ -49,11 +49,12 @@ pub(super) fn firmware(fields: [Option<String>; 2]) -> Option<&'static str> {
     })
 }
 
-#[test]
-fn mixed_firmware_keeps_the_platform_priority() {
-    let classify = |product: &str| firmware([None, Some(product.to_owned())]);
-    assert_eq!(classify("QEMU"), Some("kvm"));
-    assert_eq!(classify("unlisted"), None);
-    let expected = if cfg!(windows) { "vmware" } else { "kvm" };
-    assert_eq!(classify("VMware Amazon EC2"), Some(expected));
-}
+scenarios!(@group check {
+    mixed_firmware_keeps_the_platform_priority {
+        let classify = |product: &str| firmware([None, Some(product.to_owned())]);
+        assert_eq!(classify("QEMU"), Some("kvm"));
+        assert_eq!(classify("unlisted"), None);
+        let expected = if cfg!(windows) { "vmware" } else { "kvm" };
+        assert_eq!(classify("VMware Amazon EC2"), Some(expected));
+    }
+});

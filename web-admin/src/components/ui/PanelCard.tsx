@@ -1,3 +1,4 @@
+import { createElement } from "react"
 import type { ComponentProps } from "react"
 import { cn } from "@/lib/mergeClasses"
 
@@ -15,5 +16,8 @@ const variants = {
 
 type CardProps = ComponentProps<"div"> & { variant?: keyof typeof variants }
 
-export const Card = ({ variant = "default", className, ...rest }: CardProps) =>
-  <div data-slot="card" className={cn(CARD_BASE, variants[variant], className)} {...rest} />
+export const Card = (props: CardProps) => panelCard(props)
+export function panelCard({ variant = "default", className, ...rest }: CardProps, ...slots: React.ReactNode[]) {
+  const classes = cn(CARD_BASE, variants[variant], className)
+  return createElement("div", { "data-slot": "card", className: classes, ...rest }, ...slots)
+}

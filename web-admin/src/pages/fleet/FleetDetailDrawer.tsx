@@ -1,4 +1,4 @@
-import { SettingsSection, Flow, Columns, Stack } from "@/components/ui/layout"
+import { Flow, Columns, Stack, settingsSection, flow } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
 import { DialogFrame } from "@/components/ui/ModalFrame"
@@ -186,51 +186,47 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
     const cell = matRow?.cells[String(task.id)]
     return cell === undefined ? [] : [{ ...task, cell }]
   })
-  return (
-    <SettingsSection divided>
-      <Flow wrap split>
-        <h3 className="text-sm font-medium">历史趋势曲线</h3>
-        <Flow>
-          <Segments label="时间范围" value={span.key} onPick={key => { if (key !== span.key) select({ span: SPANS.find(s => s.key === key) ?? SPANS[2] }) }} options={SPAN_OPTS} />
-          <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
-        </Flow>
+  return settingsSection({ divided: true },
+    <Flow wrap split>
+      <h3 className="text-sm font-medium">历史趋势曲线</h3>
+      <Flow>
+        <Segments label="时间范围" value={span.key} onPick={key => { if (key !== span.key) select({ span: SPANS.find(s => s.key === key) ?? SPANS[2] }) }} options={SPAN_OPTS} />
+        <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
       </Flow>
-      {err && <p className="text-xs text-destructive">读取历史数据失败：{err}</p>}
-      <Stack space={3}>
-        <TrendChart title="CPU 使用率" subtitle={peakTemp > 0 ? `最高温度 ${peakTemp.toFixed(1)}°C` : undefined} timestamps={tsList} hours={span.hours} fixedMax={100} formatValue={(v) => `${v.toFixed(1)}%`} series={[{ label: "CPU", color: "#3b82f6", fill: true, values: rows.map((r) => r.cpu) }, ...(hasSteal ? [{ label: "Steal", color: "#f59e0b", values: rows.map((r) => r.cpu_steal ?? 0) }] : [])]} />
-        <TrendChart title="内存占用" subtitle={memCap > 0 ? `总量 ${bytes(memCap)}` : undefined} timestamps={tsList} hours={span.hours} fixedMax={memCap > 0 ? 100 : undefined} formatValue={(v) => (memCap > 0 ? `${v.toFixed(1)}%` : bytes(v))} series={[{ label: "内存", color: "#8b5cf6", fill: true, values: rows.map((r) => (memCap > 0 ? Math.min(100, (r.mem_used / memCap) * 100) : r.mem_used)) }, ...(swapCap > 0 ? [{ label: "Swap", color: "#64748b", values: rows.map((r) => Math.min(100, (r.swap_used / swapCap) * 100)) }] : [])]} />
-        <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
-        {pingPlot && <TrendChart title="探测延迟曲线" timestamps={pingPlot.ts} hours={span.hours} formatValue={(v) => `${Math.round(v)} ms`} series={pingPlot.series} />}
-        {matTasks.length > 0 && (
-          <div className={chartFrame}>
-            <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
-            <Columns gap={2}>
-              {matTasks.map(({ cell: c, ...t }) => {
-                const jit = c.jitter ?? t.last_jitter ?? null
-                const hasDetails = t.last_status !== null || t.cert_days !== null
-                const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
-                return (
-                  <Flow split key={t.id} className="rounded-lg border bg-background/60 px-3 py-2 text-xs">
-                    <Stack space={0.5} className="min-w-0">
-                      <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
-                      {hasDetails && (
-                        <Flow className="tnum text-[11px] text-muted-foreground">
-                          {t.last_status !== null && <span>HTTP {t.last_status}</span>}
-                          {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
-                        </Flow>
-                      )}
-                    </Stack>
-                    <div className="tnum shrink-0 text-right">
-                      <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
-                      <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
-                    </div>
-                  </Flow>
-                )
-              })}
-            </Columns>
-          </div>
-        )}
-      </Stack>
-    </SettingsSection>
+    </Flow>,
+    err && <p className="text-xs text-destructive">读取历史数据失败：{err}</p>,
+    <Stack space={3}>
+      <TrendChart title="CPU 使用率" subtitle={peakTemp > 0 ? `最高温度 ${peakTemp.toFixed(1)}°C` : undefined} timestamps={tsList} hours={span.hours} fixedMax={100} formatValue={(v) => `${v.toFixed(1)}%`} series={[{ label: "CPU", color: "#3b82f6", fill: true, values: rows.map((r) => r.cpu) }, ...(hasSteal ? [{ label: "Steal", color: "#f59e0b", values: rows.map((r) => r.cpu_steal ?? 0) }] : [])]} />
+      <TrendChart title="内存占用" subtitle={memCap > 0 ? `总量 ${bytes(memCap)}` : undefined} timestamps={tsList} hours={span.hours} fixedMax={memCap > 0 ? 100 : undefined} formatValue={(v) => (memCap > 0 ? `${v.toFixed(1)}%` : bytes(v))} series={[{ label: "内存", color: "#8b5cf6", fill: true, values: rows.map((r) => (memCap > 0 ? Math.min(100, (r.mem_used / memCap) * 100) : r.mem_used)) }, ...(swapCap > 0 ? [{ label: "Swap", color: "#64748b", values: rows.map((r) => Math.min(100, (r.swap_used / swapCap) * 100)) }] : [])]} />
+      <TrendChart title="网络吞吐速率" timestamps={tsList} hours={span.hours} formatValue={(v) => rate(v)} series={[{ label: "下行", color: "#06b6d4", fill: true, values: rows.map((r) => r.net_rx) }, { label: "上行", color: "#10b981", fill: true, values: rows.map((r) => r.net_tx) }]} />
+      {pingPlot && <TrendChart title="探测延迟曲线" timestamps={pingPlot.ts} hours={span.hours} formatValue={(v) => `${Math.round(v)} ms`} series={pingPlot.series} />}
+      {matTasks.length > 0 && (
+        <div className={chartFrame}>
+          <h4 className="mb-2.5 text-xs font-medium">服务拨测与三网延迟（近 {span.label}）</h4>
+          <Columns gap={2}>
+            {matTasks.map(({ cell: c, ...t }) => {
+              const jit = c.jitter ?? t.last_jitter ?? null
+              const hasDetails = t.last_status !== null || t.cert_days !== null
+              const lossCls = c.loss >= 10 ? "text-over font-medium" : c.loss > 0 ? "text-near" : ""
+              return flow({ split: true, key: t.id, className: "rounded-lg border bg-background/60 px-3 py-2 text-xs" },
+                <Stack space={0.5} className="min-w-0">
+                  <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
+                  {hasDetails && (
+                    <Flow className="tnum text-[11px] text-muted-foreground">
+                      {t.last_status !== null && <span>HTTP {t.last_status}</span>}
+                      {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
+                    </Flow>
+                  )}
+                </Stack>,
+                <div className="tnum shrink-0 text-right">
+                  <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
+                  <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
+                </div>,
+              )
+            })}
+          </Columns>
+        </div>
+      )}
+    </Stack>,
   )
 })

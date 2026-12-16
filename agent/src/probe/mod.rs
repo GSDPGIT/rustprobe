@@ -31,27 +31,6 @@ pub(crate) struct PingTask {
     http: http::Expectations,
 }
 
-#[cfg(test)]
-pub(crate) const UTC_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/utc-time.pem");
-
-#[cfg(test)]
-impl PingTask {
-    pub(crate) fn with_interval(mut self, seconds: u64) -> Self {
-        self.interval = seconds;
-        self
-    }
-
-    pub(crate) fn fixture(id: i64, target: impl Into<String>, interval: u64) -> Self {
-        Self {
-            id,
-            target: target.into(),
-            interval,
-            kind: default_probe_kind(),
-            http: http::Expectations::default(),
-        }
-    }
-}
-
 // Compile endpoints once per installed schedule. DNS, reachability and
 // certificate state are deliberately re-evaluated on every observation.
 pub(crate) struct Schedule<'a> {
@@ -153,11 +132,14 @@ pub async fn handshake(addrs: impl Iterator<Item = SocketAddr>) -> i32 {
     -1
 }
 
+#[cfg(test)]
+pub(crate) use tests::UTC_CERT_PEM;
+
 scenarios! {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     shared {
         use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        use crate::loopback;
+        use crate::tests::loopback;
         use tokio_rustls::TlsAcceptor;
 
         use super::http::{body_contains_keyword, parse_target_url};
@@ -169,6 +151,22 @@ scenarios! {
             cert_days_at, cert_is_self_issued, cert_not_after_unix, parse_asn1_utc, peer_chain_complete,
         };
 
+        // Go through the same decoder as a Hub assignment. In particular these
+        // fixtures also exercise omitted protocol and HTTP expectation defaults.
+        impl PingTask {
+            pub(crate) fn fixture(id: i64, target: impl Into<String>, interval: u64) -> Self {
+                let target: String = target.into();
+                let task = serde_json::json!({ "id": id, "target": target, "interval": interval });
+                serde_json::from_value(task).expect("default probe assignment")
+            }
+
+            pub(crate) fn with_interval(mut self, seconds: u64) -> Self {
+                self.interval = seconds;
+                self
+            }
+        }
+
+        pub(crate) const UTC_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/utc-time.pem");
         const GEN_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/generalized-time.pem");
 
         async fn serve(tls: Option<TlsAcceptor>) -> SocketAddr {
@@ -255,8 +253,8 @@ scenarios! {
             }
             assert_eq!(jitter.update(52), Some(0));
 
-            let utc = CertificateDer::from_pem_slice(UTC_CERT_PEM).unwrap();
-            let gen = CertificateDer::from_pem_slice(GEN_CERT_PEM).unwrap();
+            let utc = CertificateDer::from_pem_slice(UTC_CERT_PEM)?;
+            let gen = CertificateDer::from_pem_slice(GEN_CERT_PEM)?;
             assert_eq!(cert_not_after_unix(utc.as_ref()), Some(2_111_490_504));
             assert_eq!(cert_not_after_unix(gen.as_ref()), Some(2_746_530_504));
             assert_eq!(cert_days_at(utc.as_ref(), 2_111_490_504 - 68 * 86_400 - 3600), Some(68));
@@ -311,21 +309,8 @@ scenarios! {
             let http_addr = serve(None).await;
 
             let mut roots = rustls::RootCertStore::empty();
-            let ca = CertificateDer::from_pem_slice(
-                b"-----BEGIN CERTIFICATE-----\n\
-MIIBhzCCAS2gAwIBAgIUWiFVBT4cWbTSfuG9rtgfqIPKHSYwCgYIKoZIzj0EAwIw\n\
-ETEPMA0GA1UEAwwGVGVzdENBMB4XDTI2MTIwMTE0NDQ1MVoXDTQ2MTEyNjE0NDQ1\n\
-MVowETEPMA0GA1UEAwwGVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n\
-g+I8yzfddeYsb0d+wGUU9UFF6pD4kzzM/df91SSSOPYSQXeOrK2U8vpCijMoa6c2\n\
-o353s6xJf8z5N5XRs/75MKNjMGEwHQYDVR0OBBYEFIGZFS+9CUqKi6zYWvaJqZiJ\n\
-HFYqMB8GA1UdIwQYMBaAFIGZFS+9CUqKi6zYWvaJqZiJHFYqMA8GA1UdEwEB/wQF\n\
-MAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIFCCeMFDGqpx\n\
-IanTT9v9izDA8ghw/++XCW+xXEzwEG6YAiEA+bJD4wiQgXdUE04ebjHd9wivtY43\n\
-fmnA/nslrOwEVUw=\n\
------END CERTIFICATE-----\n",
-            )
-            .unwrap();
-            roots.add(ca).unwrap();
+            let ca = CertificateDer::from_pem_slice(include_bytes!("../../tests/fixtures/loopback-ca.pem"))?;
+            roots.add(ca)?;
             let cfg = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
 
             let http_task = |id, url: String, code, keyword: &str| PingTask {
@@ -353,31 +338,10 @@ fmnA/nslrOwEVUw=\n\
                 }
             }
 
-            let leaf = CertificateDer::from_pem_slice(
-                b"-----BEGIN CERTIFICATE-----\n\
-MIIBujCCAWCgAwIBAgIUFneQ1KuZ6FGyh8Wo5NH7layBSwUwCgYIKoZIzj0EAwIw\n\
-ETEPMA0GA1UEAwwGVGVzdENBMB4XDTI2MTIwMTE0NDQ1MVoXDTM2MTEyODE0NDQ1\n\
-MVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\n\
-QgAEj/A+bLdYCxFSt7H6V7xumuNZEtVmMnWgEx8+wg8mD0kq70dBJnUhGk5OqdCe\n\
-6RZUwaVF3SSNfbVu8DWKYyyXd6OBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB\n\
-/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhv\n\
-c3SHBH8AAAEwHQYDVR0OBBYEFApJMWIKu17ikI83J8uuiw1J2eYJMB8GA1UdIwQY\n\
-MBaAFIGZFS+9CUqKi6zYWvaJqZiJHFYqMAoGCCqGSM49BAMCA0gAMEUCICY9dQDI\n\
-I9RBTwYi4LR5m/GHUPn1Bh11Sena8sAv+Z0IAiEA2Tcnw1v+yz7P+Sof6j+3E+VY\n\
-HNXCIH3noDzEfjEeWQE=\n\
------END CERTIFICATE-----\n",
-            )
-            .unwrap();
-            let key = PrivateKeyDer::from_pem_slice(
-                b"-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgScy8bIoUO7V/A2u6\n\
-EmBz1n8qvcjqeH+GM9712AMRvOShRANCAASP8D5st1gLEVK3sfpXvG6a41kS1WYy\n\
-daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
------END PRIVATE KEY-----\n",
-            )
-            .unwrap();
+            let leaf = CertificateDer::from_pem_slice(include_bytes!("../../tests/fixtures/loopback-leaf.pem"))?;
+            let key = PrivateKeyDer::from_pem_slice(include_bytes!("../../tests/fixtures/loopback-key.pem"))?;
             let srv_cfg = Arc::new(
-                rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf.clone()], key).unwrap(),
+                rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf.clone()], key)?,
             );
             let tls_addr = serve(Some(TlsAcceptor::from(srv_cfg))).await;
 
@@ -392,7 +356,7 @@ daATHz7CDyYPSSrvR0EmdSEaTk6p0J7pFlTBpUXdJI19tW7wNYpjLJd3\n\
             let untrusted = https_t.schedule(true, &empty_cfg).sample().await.unwrap();
             assert!(untrusted.latency_ms == -1 && untrusted.chain_ok == Some(false));
 
-            let root_cert = CertificateDer::from_pem_slice(UTC_CERT_PEM).unwrap();
+            let root_cert = CertificateDer::from_pem_slice(UTC_CERT_PEM)?;
             assert!(cert_is_self_issued(root_cert.as_ref()));
             assert!(!cert_is_self_issued(leaf.as_ref()));
             assert!(peer_chain_complete(std::slice::from_ref(&root_cert)));

@@ -89,11 +89,11 @@ export const DialogFooter = ({ className, ...props }: ComponentProps<"div">) => 
   />
 )
 
-type CloseActions = React.PropsWithChildren<Dismiss & { separated?: boolean }>
+type CloseActions = React.PropsWithChildren<Dismiss & { variant: "operations" | "deployment" }>
 
-export const CloseFooter = ({ onClose, locked, separated, children }: CloseActions) => (
-  <DialogFooter className={separated ? "border-t pt-3" : undefined}>
-    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>关闭</Button>
+export const CloseFooter = ({ onClose, locked, variant, children }: CloseActions) => (
+  <DialogFooter className={variant === "operations" ? "border-t pt-3" : undefined}>
+    <Button type={variant === "operations" ? "button" : undefined} variant="ghost" disabled={locked} onClick={onClose}>关闭</Button>
     {children}
   </DialogFooter>
 )

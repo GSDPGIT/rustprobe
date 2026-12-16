@@ -579,36 +579,35 @@ pub async fn oidc_callback(request: PeerRequest, Query(q): Query<Callback>) -> R
     }
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn github_callback_guards_and_account_admission() {
-    use crate::auth::{fixture, session::{COOKIE, FAILURE_COOKIE}};
-    let app = std::sync::Arc::new(App::for_test(crate::db::Db::memory()));
+scenarios!(@group task (app = crate::Shared::new(crate::App::isolated())) {
+    github_callback_guards_and_account_admission {
+        use crate::auth::{fixture, session::{COOKIE, FAILURE_COOKIE}};
 
-    app.db.set("github_allowed_users", "Alice,bob,id:2121").unwrap();
-    app.db.set(GITHUB_IDS, "alice:1001").unwrap();
-    for (name, id, allowed) in [
-        ("renamed", "2121", true),
-        ("ALICE", "1001", true),
-        ("bob", "3434", false),
-        ("alice", "2002", false),
-        ("stranger", "9999", false),
-    ] {
-        assert_eq!(admit_gh_account(&app, name, id).is_ok(), allowed, "{name} / {id}");
+        app.db.set("github_allowed_users", "Alice,bob,id:2121")?;
+        app.db.set(GITHUB_IDS, "alice:1001")?;
+        for (name, id, allowed) in [
+            ("renamed", "2121", true),
+            ("ALICE", "1001", true),
+            ("bob", "3434", false),
+            ("alice", "2002", false),
+            ("stranger", "9999", false),
+        ] {
+            assert_eq!(admit_gh_account(&app, name, id).is_ok(), allowed, "{name} / {id}");
+        }
+
+        // Missing or mismatched OAuth state never issues session cookie
+        let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
+        let res = github_callback(fixture::peer(&app, HeaderMap::new()), Query(q)).await;
+        assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
+        let has_cookie = |name: &str| fixture::cookies(&res).any(|c| c.starts_with(&format!("{name}=")));
+        assert!(!has_cookie(COOKIE));
+        assert!(has_cookie(FAILURE_COOKIE));
+
+        let state = format!("{GH_STATE_COOKIE}=abc").parse().unwrap();
+        let headers = HeaderMap::from_iter([(header::COOKIE, state)]);
+        let denied = Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
+        let res = github_callback(fixture::peer(&app, headers), Query(denied)).await;
+        let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
+        assert!(fixture::cookies(&res).any(|c| c.starts_with(&expected)));
     }
-
-    // Missing or mismatched OAuth state never issues session cookie
-    let q = Callback { code: Some("c".into()), state: Some("abc".into()), ..Default::default() };
-    let res = github_callback(fixture::peer(&app, HeaderMap::new()), Query(q)).await;
-    assert_eq!(res.headers()[header::LOCATION], "/admin/nodes");
-    let has_cookie = |name: &str| fixture::cookies(&res).any(|c| c.starts_with(&format!("{name}=")));
-    assert!(!has_cookie(COOKIE));
-    assert!(has_cookie(FAILURE_COOKIE));
-
-    let state = format!("{GH_STATE_COOKIE}=abc").parse().unwrap();
-    let headers = HeaderMap::from_iter([(header::COOKIE, state)]);
-    let denied = Callback { error: Some("access_denied".into()), state: Some("abc".into()), ..Default::default() };
-    let res = github_callback(fixture::peer(&app, headers), Query(denied)).await;
-    let expected = format!("{FAILURE_COOKIE}={};", percent_encode("在 GitHub 上取消了授权"));
-    assert!(fixture::cookies(&res).any(|c| c.starts_with(&expected)));
-}
+});

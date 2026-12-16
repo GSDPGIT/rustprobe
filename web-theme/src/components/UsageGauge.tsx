@@ -1,6 +1,6 @@
 import { useHoverKey } from "@/lib/lifetime"
 import { type Node } from "@/lib/fleetClient"
-import { drawing, Inline, Flow, Stack, type ComponentChildren } from "@/components/Layout"
+import { drawing, Inline, Flow, type ComponentChildren, stack, flow } from "@/components/Layout"
 import type { SlaStyle } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
 import { slaDayIndex } from "@/lib/telemetryBars"
@@ -25,21 +25,19 @@ export function Meter({ label, badge, pct, secondaryPct, foot, empty = "—", to
   const extra = pct !== null && secondaryPct ? clamp(secondaryPct, 0, 100 - main) : 0
   const fillCls = main >= 90 ? "bg-danger" : main >= 75 ? "bg-warn" : "bg-gradient-to-r from-brand to-[oklch(0.64_0.16_185)]"
   const numCls = pct === null ? "text-foreground" : pct >= 90 ? "text-danger" : pct >= 75 ? "text-warn" : "text-foreground"
-  return (
-    <Stack space={1.5} className="min-w-0" title={tooltip}>
-      <Flow split gap={1.5} className="text-xs">
-        <Inline shrinkable className="truncate text-muted-foreground">
-          <span className="truncate font-medium text-foreground/85">{label}</span>
-          {badge && <span className="tnum shrink-0 rounded bg-warn/15 px-1 py-px text-[10px] font-medium text-warn">{badge}</span>}
-        </Inline>
-        <span className={cn("tnum shrink-0 font-medium", numCls)}>{pct === null ? empty : `${pct.toFixed(pct >= 100 ? 0 : 1)}%`}</span>
-      </Flow>
-      <div data-tone={tone} className="meter-track relative h-1.5 w-full overflow-hidden rounded-full bg-bar-track">
-        {extra > 0 && <div data-tone={tone} className="meter-sec absolute inset-0 origin-left rounded-full bg-brand/28 dark:bg-brand/35 transition-transform duration-300 ease-out will-change-transform" style={{ transform: `scaleX(${(main + extra) / 100})` }} />}
-        <div data-tone={tone} className={cn("meter-fill relative h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", fillCls)} style={{ transform: `scaleX(${main / 100})` }} />
-      </div>
-      <div className="tnum truncate text-[11px] text-muted-foreground">{foot}</div>
-    </Stack>
+  return stack({ space: 1.5, className: "min-w-0", title: tooltip },
+    <Flow split gap={1.5} className="text-xs">
+      <Inline shrinkable className="truncate text-muted-foreground">
+        <span className="truncate font-medium text-foreground/85">{label}</span>
+        {badge && <span className="tnum shrink-0 rounded bg-warn/15 px-1 py-px text-[10px] font-medium text-warn">{badge}</span>}
+      </Inline>
+      <span className={cn("tnum shrink-0 font-medium", numCls)}>{pct === null ? empty : `${pct.toFixed(pct >= 100 ? 0 : 1)}%`}</span>
+    </Flow>,
+    <div data-tone={tone} className="meter-track relative h-1.5 w-full overflow-hidden rounded-full bg-bar-track">
+      {extra > 0 && <div data-tone={tone} className="meter-sec absolute inset-0 origin-left rounded-full bg-brand/28 dark:bg-brand/35 transition-transform duration-300 ease-out will-change-transform" style={{ transform: `scaleX(${(main + extra) / 100})` }} />}
+      <div data-tone={tone} className={cn("meter-fill relative h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", fillCls)} style={{ transform: `scaleX(${main / 100})` }} />
+    </div>,
+    <div className="tnum truncate text-[11px] text-muted-foreground">{foot}</div>,
   )
 }
 
@@ -87,20 +85,16 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
 
   if (mode === "pill_bar") {
     const ratio = sla != null ? clamp(sla, 0, 100) : online ? 100 : 0
-    return (
-      <Flow className="tnum w-full text-[10.5px]" title={tip}>
-        <Flow fixed gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="font-medium text-muted-foreground">30d SLA</span></Flow>
-        <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-bar-track"><div className={cn("h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", pal.bar)} style={{ transform: `scaleX(${ratio / 100})` }} /></div>
-        <span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span>
-      </Flow>
+    return flow({ className: "tnum w-full text-[10.5px]", title: tip },
+      <Flow fixed gap={1.5}><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span className="font-medium text-muted-foreground">30d SLA</span></Flow>,
+      <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-bar-track"><div className={cn("h-full w-full origin-left rounded-full transition-transform duration-300 ease-out will-change-transform", pal.bar)} style={{ transform: `scaleX(${ratio / 100})` }} /></div>,
+      <span className={cn("shrink-0 font-semibold", pal.text)}>{pctLbl}</span>,
     )
   }
   if (mode === "badge_only") {
-    return (
-      <Flow split className="tnum w-full text-[11px]" title={tip}>
-        <span className="inline-flex items-center gap-1.5 text-muted-foreground"><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span>近 30 天在线率</span></span>
-        <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[10.5px] leading-none font-semibold ring-1 ring-inset", pal.badge)}>{pctLbl}</span>
-      </Flow>
+    return flow({ split: true, className: "tnum w-full text-[11px]", title: tip },
+      <span className="inline-flex items-center gap-1.5 text-muted-foreground"><span className={cn("size-1.5 shrink-0 rounded-full", pal.dot)} /><span>近 30 天在线率</span></span>,
+      <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[10.5px] leading-none font-semibold ring-1 ring-inset", pal.badge)}>{pctLbl}</span>,
     )
   }
   const raw30 = bars && bars.length === DAYS ? bars : Array.from({ length: DAYS }, (_, i) => (i === DAYS - 1 ? (online ? 100 : 0) : 255))

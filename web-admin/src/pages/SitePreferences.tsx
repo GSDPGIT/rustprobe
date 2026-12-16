@@ -1,4 +1,4 @@
-import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { Flow, Columns, Stack, stack } from "@/components/ui/layout"
 import { Badge, Button, Card } from "@/components/ui"
 import { showFailure } from "@/lib/useDialogSave"
 import { useState } from "react"
@@ -106,54 +106,52 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
     if (saved) onSaved()
   }
 
-  return (
-    <Stack>
-      <Card variant="panel">
-        <Columns>
-          {general.map(({ key, ...input }) => <TextField key={key} {...input} {...text(key)} />)}
-          {fieldBody({ label: "站点图标", hint: "标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留" },
-            <Flow>
-              {!hasIcon && <span className="text-sm text-muted-foreground">默认</span>}
-              <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
-              <Button size="sm" variant="outline" onClick={siteIcon.open}><Upload /> 选择图标</Button>
-              {hasIcon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
-              {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}
-            </Flow>
-          )}
-          {fieldBody({ label: "时区", hint: `今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}` },
-            <>
-              <ZoneInput zones={zones} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
-              {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
-              {hubOffset !== browser.offset && (
-                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
-                  <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browser.offset)}</span>
-                  {matchedZone && s.timezone !== matchedZone && <Button size="xs" variant="outline" onClick={() => set("timezone", matchedZone)}>改用 {matchedZone}</Button>}
-                </p>
-              )}
-          </>
-          )}
-          <TextField {...proxy} />
-        </Columns>
-        <Stack>
-          <SwitchRow label="开放公开状态页" hint="关闭后所有页面需登录" {...toggle("public_page", true)} />
-          <SwitchRow
-            label="信任已签名的代理客户端地址"
-            hint={s.proxy_ip_secret_configured === true ? "代理签名密钥已配置" : "未配置签名密钥时始终使用连接对端地址"}
-            extra={<p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>当前用于登录和订阅限额的地址</span><code className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-foreground select-all">{str("your_address", "未知")}</code></p>}
-            helpWidth="max-w-62 min-[392px]:max-w-90 min-[440px]:max-w-104"
-            help={<><p>先在 Hub 服务环境设置 RUSTPROBE_TRUSTED_PROXY_SECRET，长度至少 32 字节。代理需从可信边界取得客户端 IP，并生成该地址的 HMAC-SHA256 签名。</p><p>可用 openssl rand -hex 32 生成密钥。代理发送单值 X-RustProbe-Client-IP 和 X-RustProbe-Client-IP-Signature，签名内容为 rustprobe-client-ip-v1: 后接规范化 IP，密钥使用环境变量的原始文本。</p><p>Hub 仅接受有效签名。缺少签名、签名错误或重复头时按 TCP 连接对端限流。</p></>}
-            {...toggle("origin_cdn_only", false)}
-          />
-        </Stack>
-        <div><Button size="sm" onClick={saveGeneral}>保存站点设置</Button></div>
-      </Card>
-      <OpsPubkeyCard pubkey={str("ops_pubkey")} onChangePubkey={(v) => set("ops_pubkey", v)} onSavePubkey={(hex) => save({ ops_pubkey: hex }, hex ? "零信任运维公钥已保存" : "已清除零信任运维公钥")} />
-      <ReadonlyApiKeysCard site={siteBase} onKeyIssued={setIssuedKey} />
-      {foldSection({
-        title: "公网 IP 黑名单自动巡检 (RBL)", summary: "由 Hub 低频自动校验各公开节点 IPv4 是否被主流反垃圾邮件与反欺诈黑名单收录",
-        badge: <Badge variant={s.rbl_enable === "on" ? "secondary" : "outline"} className="font-normal">{s.rbl_enable === "on" ? "已开启" : "未开启"}</Badge>,
-      }, <SwitchRow label="启用全站节点 IP 定期 RBL 信誉巡检 (rbl_enable)" hint="开启后定期对公网节点执行 DNSBL 查询，命中黑名单时在节点详情展示并触发 RBL 告警通知" checked={s.rbl_enable === "on"} onChange={(v) => { const flag = v ? "on" : "off"; set("rbl_enable", flag); void save({ rbl_enable: flag }, v ? "已开启全局 RBL 自动巡检" : "已关闭全局 RBL 自动巡检") }} />)}
-      <ScriptableWidgetFold key={issuedKey || "default"} site={siteBase} initialKey={issuedKey} />
-    </Stack>
+  return stack({},
+    <Card variant="panel">
+      <Columns>
+        {general.map(({ key, ...input }) => <TextField key={key} {...input} {...text(key)} />)}
+        {fieldBody({ label: "站点图标", hint: "标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留" },
+          <Flow>
+            {!hasIcon && <span className="text-sm text-muted-foreground">默认</span>}
+            <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
+            <Button size="sm" variant="outline" onClick={siteIcon.open}><Upload /> 选择图标</Button>
+            {hasIcon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
+            {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}
+          </Flow>
+        )}
+        {fieldBody({ label: "时区", hint: `今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}` },
+          <>
+            <ZoneInput zones={zones} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
+            {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
+            {hubOffset !== browser.offset && (
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
+                <span>hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browser.offset)}</span>
+                {matchedZone && s.timezone !== matchedZone && <Button size="xs" variant="outline" onClick={() => set("timezone", matchedZone)}>改用 {matchedZone}</Button>}
+              </p>
+            )}
+        </>
+        )}
+        <TextField {...proxy} />
+      </Columns>
+      <Stack>
+        <SwitchRow label="开放公开状态页" hint="关闭后所有页面需登录" {...toggle("public_page", true)} />
+        <SwitchRow
+          label="信任已签名的代理客户端地址"
+          hint={s.proxy_ip_secret_configured === true ? "代理签名密钥已配置" : "未配置签名密钥时始终使用连接对端地址"}
+          extra={<p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"><span>当前用于登录和订阅限额的地址</span><code className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-foreground select-all">{str("your_address", "未知")}</code></p>}
+          helpWidth="max-w-62 min-[392px]:max-w-90 min-[440px]:max-w-104"
+          help={<><p>先在 Hub 服务环境设置 RUSTPROBE_TRUSTED_PROXY_SECRET，长度至少 32 字节。代理需从可信边界取得客户端 IP，并生成该地址的 HMAC-SHA256 签名。</p><p>可用 openssl rand -hex 32 生成密钥。代理发送单值 X-RustProbe-Client-IP 和 X-RustProbe-Client-IP-Signature，签名内容为 rustprobe-client-ip-v1: 后接规范化 IP，密钥使用环境变量的原始文本。</p><p>Hub 仅接受有效签名。缺少签名、签名错误或重复头时按 TCP 连接对端限流。</p></>}
+          {...toggle("origin_cdn_only", false)}
+        />
+      </Stack>
+      <div><Button size="sm" onClick={saveGeneral}>保存站点设置</Button></div>
+    </Card>,
+    <OpsPubkeyCard pubkey={str("ops_pubkey")} onChangePubkey={(v) => set("ops_pubkey", v)} onSavePubkey={(hex) => save({ ops_pubkey: hex }, hex ? "零信任运维公钥已保存" : "已清除零信任运维公钥")} />,
+    <ReadonlyApiKeysCard site={siteBase} onKeyIssued={setIssuedKey} />,
+    foldSection({
+      title: "公网 IP 黑名单自动巡检 (RBL)", summary: "由 Hub 低频自动校验各公开节点 IPv4 是否被主流反垃圾邮件与反欺诈黑名单收录",
+      badge: <Badge variant={s.rbl_enable === "on" ? "secondary" : "outline"} className="font-normal">{s.rbl_enable === "on" ? "已开启" : "未开启"}</Badge>,
+    }, <SwitchRow label="启用全站节点 IP 定期 RBL 信誉巡检 (rbl_enable)" hint="开启后定期对公网节点执行 DNSBL 查询，命中黑名单时在节点详情展示并触发 RBL 告警通知" checked={s.rbl_enable === "on"} onChange={(v) => { const flag = v ? "on" : "off"; set("rbl_enable", flag); void save({ rbl_enable: flag }, v ? "已开启全局 RBL 自动巡检" : "已关闭全局 RBL 自动巡检") }} />),
+    <ScriptableWidgetFold key={issuedKey || "default"} site={siteBase} initialKey={issuedKey} />,
   )
 }

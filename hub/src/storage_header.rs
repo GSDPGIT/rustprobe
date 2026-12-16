@@ -13,12 +13,13 @@ pub(super) fn version(header: &[u8], kind: &[u8; 2]) -> Option<u8> {
     }
 }
 
-#[test]
-fn accepts_known_formats_only() {
-    assert_eq!(version(b"RPBK2", b"BK"), Some(2));
-    assert_eq!(version(b"RPTS1", b"TS"), Some(1));
-    assert_eq!(version(b"RPTS1", b"BK"), None);
-    assert_eq!(version(b"XXBK2", b"BK"), None);
-    assert_eq!(version(b"RPBK3", b"BK"), None);
-    assert_eq!(version(b"RP", b"BK"), None);
-}
+scenarios!(@group check {
+    accepts_known_formats_only {
+        assert_eq!(version(b"RPBK2", b"BK"), Some(2));
+        assert_eq!(version(b"RPTS1", b"TS"), Some(1));
+        assert_eq!(version(b"RPTS1", b"BK"), None);
+        assert_eq!(version(b"XXBK2", b"BK"), None);
+        assert_eq!(version(b"RPBK3", b"BK"), None);
+        assert_eq!(version(b"RP", b"BK"), None);
+    }
+});

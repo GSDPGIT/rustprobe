@@ -1,3 +1,4 @@
+import { h } from "preact"
 import type { ComponentChildren, JSX } from "preact"
 import { gaps, layouts, type Line } from "../../../web-shared/layout"
 import { cn } from "@/lib/classNames"
@@ -8,15 +9,17 @@ type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "ali
   className?: string
 }
 
-export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks } = layouts(
-  ({ className, ...attrs }: Box, base) => <div className={cn(base, className)} {...attrs} />,
+export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks, flow, stack, tracks } = layouts(
+  ({ className, ...attrs }: Box, base, ...slots: ComponentChildren[]) =>
+    h("div", { className: cn(base, className), ...attrs }, ...slots),
 )
 
 type SurfaceProps = Box & { section?: boolean; divided?: boolean }
 
-export function Surface({ section, divided, className, ...attrs }: SurfaceProps) {
+export const Surface = (props: SurfaceProps) => surfaceBox(props)
+export function surfaceBox({ section, divided, className, ...attrs }: SurfaceProps, ...slots: ComponentChildren[]) {
   const panel = cn("surface", divided && "divide-y divide-border/70 overflow-hidden", className)
-  return section ? <section className={panel} {...attrs} /> : <div className={panel} {...attrs} />
+  return h(section ? "section" : "div", { className: panel, ...attrs }, ...slots)
 }
 
 const paddings = { normal: "py-14", large: "py-16", small: "py-12" }
@@ -53,17 +56,20 @@ type ActionProps = Omit<JSX.IntrinsicElements["button"], "type" | "className"> &
 }
 
 // These controls never submit the surrounding form, even when reused in a modal.
-export const Action = ({ layout, className, ...attrs }: ActionProps) => (
-  <button type="button" className={layout ? cn(actionLayout[layout], className) : className} {...attrs} />
-)
+export const Action = (props: ActionProps) => actionButton(props)
+export function actionButton({ layout, className, ...attrs }: ActionProps, ...slots: ComponentChildren[]) {
+  const style = layout ? cn(actionLayout[layout], className) : className
+  return h("button", { type: "button", className: style, ...attrs }, ...slots)
+}
 
 type InlineProps = Omit<JSX.HTMLAttributes<HTMLSpanElement>, "class" | "className" | "ref">
   & Pick<Line, "gap" | "numeric" | "fixed" | "shrinkable">
   & { className?: string }
 
-export function Inline({ gap = 1, numeric, fixed, shrinkable, className, ...attrs }: InlineProps) {
+export const Inline = (props: InlineProps) => inlineRow(props)
+export function inlineRow({ gap = 1, numeric, fixed, shrinkable, className, ...attrs }: InlineProps, ...slots: ComponentChildren[]) {
   const style = cn("inline-flex items-center", gaps[gap], numeric && "tnum", fixed && "shrink-0", shrinkable && "min-w-0", className)
-  return <span className={style} {...attrs} />
+  return h("span", { className: style, ...attrs }, ...slots)
 }
 
 // Share the SVG coordinate space and a11y contract, without mounting an

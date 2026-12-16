@@ -24,7 +24,7 @@ const BACKUP_RETRY_DELAY: i64 = 900;
 static BACKUP_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub use format::validate_passphrase;
-use crate::crypto::private_file;
+use crate::storage_io::{private_dir, private_file, sync_directory};
 
 struct HkdfLen32;
 
@@ -40,10 +40,7 @@ impl ScratchDir {
     fn new(parent: &Path) -> Result<Self> {
         let nonce = hex::encode(rand::random::<[u8; 16]>());
         let path = parent.join(format!(".rustprobe-backup-{nonce}"));
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-        builder.create(&path).context("无法创建备份工作目录")?;
+        private_dir(&path).context("无法创建备份工作目录")?;
         Ok(Self(path))
     }
 }
@@ -561,15 +558,6 @@ fn require_absent(path: &Path) -> Result<()> {
     }
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
-    // Persist the directory entries in order on Unix, including across power loss.
-    #[cfg(unix)]
-    std::fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 fn recover_to(
     archive: &Path,
     database: &Path,
@@ -699,25 +687,25 @@ scenarios! {
             let snapshot = tmp.0.join("snapshot.db");
             let archive = tmp.0.join("snapshot.rpbk");
             let recovered = tmp.0.join("recovered.db");
-            let source = crate::db::Db::open(source.to_str().unwrap()).unwrap();
-            source.set("backup_s3_secret_key", "test-provider-credential").unwrap();
-            source.create_session("inactive", crate::unix_now() + 3600).unwrap();
-            source.backup_into(snapshot.to_str().unwrap()).unwrap();
+            let source = crate::db::Db::open(source.to_str().unwrap())?;
+            source.set("backup_s3_secret_key", "test-provider-credential")?;
+            source.create_session("inactive", crate::unix_now() + 3600)?;
+            source.backup_into(snapshot.to_str().unwrap())?;
             let passphrase = "valid test backup password";
             format::seal(&snapshot, &archive, passphrase, source.keyring().raw_bytes()).unwrap();
-            let contents = std::fs::read(&archive).unwrap();
-            let verified = verify_in(&archive, &tmp.0, Some(passphrase), None).unwrap();
+            let contents = std::fs::read(&archive)?;
+            let verified = verify_in(&archive, &tmp.0, Some(passphrase), None)?;
             assert_eq!(verified.format, "RPBK2");
             assert_eq!(verified.bytes, contents.len() as u64);
             assert_eq!(verified.sha256, hex::encode(Sha256::digest(&contents)));
             assert!(!recovered.exists());
             assert!(!appended_path(&recovered, ".key").exists());
-            recover_to(&archive, &recovered, Some(passphrase), None).unwrap();
-            let database = crate::db::Db::open(recovered.to_str().unwrap()).unwrap();
+            recover_to(&archive, &recovered, Some(passphrase), None)?;
+            let database = crate::db::Db::open(recovered.to_str().unwrap())?;
             assert_eq!(database.get("backup_s3_secret_key").as_deref(), Some("test-provider-credential"));
             assert!(!database.session_valid("inactive"));
             assert!(source.session_valid("inactive"));
-            let original = std::fs::read(&recovered).unwrap();
+            let original = std::fs::read(&recovered)?;
             assert!(recover_to(&archive, &recovered, Some(passphrase), None).is_err());
             assert_eq!(std::fs::read(&recovered).unwrap(), original);
             #[cfg(unix)]
@@ -728,31 +716,29 @@ scenarios! {
         });
 
         storage_case!(offline_recovery_rejects_wrong_password_truncation_and_trailing_data, "recover-damaged", |tmp| {
-            let source = crate::db::Db::open(tmp.0.join("source.db").to_str().unwrap()).unwrap();
+            let source = crate::db::Db::open(tmp.0.join("source.db").to_str().unwrap())?;
             let snapshot = tmp.0.join("snapshot");
-            source.backup_into(snapshot.to_str().unwrap()).unwrap();
+            source.backup_into(snapshot.to_str().unwrap())?;
             let archive = tmp.0.join("archive");
             let recovered = tmp.0.join("restored.db");
             let passphrase = "valid test backup password";
             format::seal(&snapshot, &archive, passphrase, source.keyring().raw_bytes()).unwrap();
             assert!(recover_to(&archive, &recovered, Some("another valid password"), None).is_err());
 
-            let original = std::fs::read(&archive).unwrap();
-            let truncated = &original[..original.len() - 1];
-            std::fs::write(&archive, truncated).unwrap();
+            let original = std::fs::read(&archive)?;
+            std::fs::write(&archive, &original[..original.len() - 1])?;
             assert!(verify_in(&archive, &tmp.0, Some(passphrase), None).is_err());
             let mut trailing = original.clone();
             trailing.push(1);
-            std::fs::write(&archive, &trailing).unwrap();
+            std::fs::write(&archive, &trailing)?;
             assert!(verify_in(&archive, &tmp.0, Some(passphrase), None).is_err());
             let mut modified = original;
             modified[40] ^= 1;
-            std::fs::write(&archive, &modified).unwrap();
+            std::fs::write(&archive, &modified)?;
             assert!(recover_to(&archive, &recovered, Some(passphrase), None).is_err());
             assert!(!recovered.exists());
             assert!(!appended_path(&recovered, ".key").exists());
-            assert!(!std::fs::read_dir(&tmp.0)
-                .unwrap()
+            assert!(!std::fs::read_dir(&tmp.0)?
                 .any(|entry| { entry.unwrap().file_name().to_string_lossy().starts_with(".rustprobe-backup-") }));
         });
 
@@ -761,11 +747,11 @@ scenarios! {
             let recovered = tmp.0.join("restored.db");
             for suffix in ["", ".key", "-journal", "-wal", "-shm"] {
                 let path = appended_path(&recovered, suffix);
-                std::fs::write(&path, "existing file").unwrap();
+                std::fs::write(&path, "existing file")?;
                 let error = recover_to(&archive, &recovered, None, None).unwrap_err();
                 assert!(error.to_string().contains("恢复目标已有文件或链接"));
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing file");
-                std::fs::remove_file(path).unwrap();
+                std::fs::remove_file(path)?;
             }
             #[cfg(unix)]
             {
@@ -781,19 +767,18 @@ scenarios! {
 
         storage_case!(offline_legacy_verification_requires_the_original_database_key, "recover-legacy", |tmp| {
             let db_path = tmp.0.join("source.db");
-            let source = crate::db::Db::open(db_path.to_str().unwrap()).unwrap();
-            source.set("github_client_secret", "legacy-provider-credential").unwrap();
+            let source = crate::db::Db::open(db_path.to_str().unwrap())?;
+            source.set("github_client_secret", "legacy-provider-credential")?;
             let snapshot = tmp.0.join("snapshot");
-            source.backup_into(snapshot.to_str().unwrap()).unwrap();
+            source.backup_into(snapshot.to_str().unwrap())?;
             let archive = tmp.0.join("legacy.rpbk");
             let passphrase = "legacy archive password";
             std::fs::write(
                 &archive,
-                encrypt_backup_blob(&std::fs::read(&snapshot).unwrap(), passphrase.as_bytes()).unwrap(),
-            )
-            .unwrap();
+                encrypt_backup_blob(&std::fs::read(&snapshot)?, passphrase.as_bytes())?,
+            )?;
             let wrong_key = tmp.0.join("wrong.key");
-            std::fs::write(&wrong_key, hex::encode([0u8; 32])).unwrap();
+            std::fs::write(&wrong_key, hex::encode([0u8; 32]))?;
             assert!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&wrong_key))
                 .unwrap_err()
                 .to_string()
@@ -802,32 +787,31 @@ scenarios! {
             assert_eq!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&key_path)).unwrap().format, "RPBK1");
 
             let raw_key_archive = tmp.0.join("legacy-key-only.rpbk");
-            let raw_db = std::fs::read(&snapshot).unwrap();
-            std::fs::write(&raw_key_archive, encrypt_backup_blob(&raw_db, source.keyring().raw_bytes()).unwrap())
-                .unwrap();
+            let raw_db = std::fs::read(&snapshot)?;
+            std::fs::write(&raw_key_archive, encrypt_backup_blob(&raw_db, source.keyring().raw_bytes())?)?;
             let restored = tmp.0.join("legacy-restored.db");
-            recover_to(&raw_key_archive, &restored, None, Some(&key_path)).unwrap();
-            let recovered = crate::db::Db::open(restored.to_str().unwrap()).unwrap();
+            recover_to(&raw_key_archive, &restored, None, Some(&key_path))?;
+            let recovered = crate::db::Db::open(restored.to_str().unwrap())?;
             assert_eq!(recovered.get("github_client_secret").as_deref(), Some("legacy-provider-credential"));
         });
 
         storage_case!(database_startup_refuses_missing_and_wrong_keys, "check-startup-key", |tmp| {
             let db_path = tmp.0.join("db");
             let db_name = db_path.to_str().unwrap();
-            let store = crate::db::Db::open(db_name).unwrap();
-            store.set("backup_passphrase", "sample recovery passphrase").unwrap();
+            let store = crate::db::Db::open(db_name)?;
+            store.set("backup_passphrase", "sample recovery passphrase")?;
             drop(store);
             let key_path = appended_path(&db_path, ".key");
-            let raw = std::fs::read(&key_path).unwrap();
-            std::fs::remove_file(&key_path).unwrap();
+            let raw = std::fs::read(&key_path)?;
+            std::fs::remove_file(&key_path)?;
             let error = crate::db::Db::open(db_name).err().unwrap();
             assert!(error.to_string().contains("数据库已有加密凭据"));
             assert!(!key_path.exists());
-            std::fs::write(&key_path, hex::encode([0u8; 32])).unwrap();
+            std::fs::write(&key_path, hex::encode([0u8; 32]))?;
             let error = crate::db::Db::open(db_name).err().unwrap();
             assert!(error.to_string().contains("加密凭据无法验证"));
-            std::fs::write(&key_path, &raw).unwrap();
-            let reopened = crate::db::Db::open(db_name).unwrap();
+            std::fs::write(&key_path, &raw)?;
+            let reopened = crate::db::Db::open(db_name)?;
             assert_eq!(reopened.get("backup_passphrase").as_deref(), Some("sample recovery passphrase"));
         });
 
@@ -835,19 +819,17 @@ scenarios! {
             let path = tmp.0.join("db");
             let name = path.to_str().unwrap();
             drop(crate::db::Db::open(name).unwrap());
-            let sql = rusqlite::Connection::open(&path).unwrap();
+            let sql = rusqlite::Connection::open(&path)?;
             sql.execute_batch(
                 "PRAGMA user_version = 21;
             INSERT INTO setting (key, value) VALUES ('github_client_secret', 'legacy-oauth-value');",
-            )
-            .unwrap();
+            )?;
             drop(sql);
-            let store = crate::db::Db::open(name).unwrap();
+            let store = crate::db::Db::open(name)?;
             assert_eq!(store.get("github_client_secret").as_deref(), Some("legacy-oauth-value"));
-            let sql = rusqlite::Connection::open(&path).unwrap();
+            let sql = rusqlite::Connection::open(&path)?;
             let stored: String = sql
-                .query_row("SELECT value FROM setting WHERE key = 'github_client_secret'", [], |row| row.get(0))
-                .unwrap();
+                .query_row("SELECT value FROM setting WHERE key = 'github_client_secret'", [], |row| row.get(0))?;
             assert!(stored.starts_with(crate::crypto::ENC_PREFIX));
             assert!(!stored.contains("legacy-oauth-value"));
         });
@@ -857,16 +839,15 @@ scenarios! {
         rpbk1_chacha20_poly1305_envelope_and_aws_sigv4_put_work {
             let raw = b"SQLite format 3\0synthetic-snapshot-pages-for-v5-test";
             let pass = b"correct-horse-battery-staple";
-            let sealed = encrypt_backup_blob(raw, pass).unwrap();
+            let sealed = encrypt_backup_blob(raw, pass)?;
             assert_eq!(&sealed[..5], b"RPBK1");
             assert!(!sealed.windows(15).any(|w| w == b"SQLite format 3"));
 
-            let opened = decrypt_backup_blob(&sealed, pass).unwrap();
+            let opened = decrypt_backup_blob(&sealed, pass)?;
             assert_eq!(opened, raw);
             assert!(decrypt_backup_blob(&sealed, b"wrong-passphrase").is_err());
 
-            let url =
-                reqwest::Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/backups/test.rpbk").unwrap();
+            let url = reqwest::Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/backups/test.rpbk")?;
             let sig = sign_aws_v4_put(
                 &url,
                 "us-east-1",
@@ -875,8 +856,7 @@ scenarios! {
                 hex::encode(Sha256::digest(b"hello-backup")),
                 "20261202T030000Z",
                 "20261202",
-            )
-            .unwrap();
+            )?;
             assert!(sig
                 .authorization
                 .starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261202/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));

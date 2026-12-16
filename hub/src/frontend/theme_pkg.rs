@@ -270,13 +270,7 @@ fn compress_asset(path: &Path) -> Option<()> {
     let raw = fs::read(path).ok().filter(|bytes| !bytes.is_empty())?;
     let gzip = crate::api::gzip_bytes(&raw).filter(|bytes| bytes.len() < raw.len())?;
     let output = path.with_file_name(format!("{name}.gz"));
-    fs::write(&output, gzip).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(output, fs::Permissions::from_mode(0o644)).ok()?;
-    }
-    Some(())
+    crate::storage_io::write_asset(&output, &gzip).ok()
 }
 
 fn promote_theme(themes_dir: &Path, staging: &Path, expect: Option<&str>) -> Result<Theme> {
@@ -371,9 +365,8 @@ scenarios! {
         path_containment_blocks_traversal_and_symlinks {
             let base = &tmp.0;
             let dist = base.join("pkg/dist");
-            fs::create_dir_all(dist.join("assets")).unwrap();
-            fs::write(dist.join("assets/ok.js"), "ok").unwrap();
-            fs::write(base.join("secret"), "nope").unwrap();
+            tmp.write("pkg/dist/assets/ok.js", b"ok");
+            tmp.write("secret", b"nope");
 
             assert_eq!(read_inside(&dist, "assets/ok.js").unwrap(), b"ok");
             for outside in ["../../secret", "/etc/passwd"] {

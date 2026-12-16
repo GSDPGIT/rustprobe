@@ -1,6 +1,6 @@
 import { choiceButton } from "@/components/QuickControls"
 import { SearchBox } from "@/components/ScopePickers"
-import { FlexItem, Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
+import { FlexItem, Flow, Columns, Stack, stack, tracks } from "@/components/ui/layout"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
 import { Badge, Button, Card } from "@/components/ui"
 import { onWindow } from "../../../web-shared/viewport"
@@ -105,103 +105,96 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
         </DataGrid>
       </div>
     )
-    if (b.type === "steps") return (
-      <Stack key={idx} space={2.5}>
-        {b.items.map((item, s) => (
-          <Flow align="stretch" gap={3} key={s} className="rounded-lg border bg-card/60 p-3.5">
-            <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">{s + 1}</span>
-            <Stack space={1.5} className="min-w-0 flex-1">
-              <div className="text-sm font-medium leading-snug">{item.title}</div>
-              <p className="text-xs leading-relaxed text-muted-foreground">{item.detail}</p>
-              {item.action && (!item.action.adminOnly || isAdmin) && (
-                <div className="pt-0.5"><Button variant="outline" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => runAction(item.action!)}>{item.action.label}<ChevronRight className="size-3.5" /></Button></div>
-              )}
-            </Stack>
-          </Flow>
-        ))}
-      </Stack>
+    if (b.type === "steps") return stack({ key: idx, space: 2.5 },
+      b.items.map((item, s) => (
+        <Flow align="stretch" gap={3} key={s} className="rounded-lg border bg-card/60 p-3.5">
+          <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">{s + 1}</span>
+          <Stack space={1.5} className="min-w-0 flex-1">
+            <div className="text-sm font-medium leading-snug">{item.title}</div>
+            <p className="text-xs leading-relaxed text-muted-foreground">{item.detail}</p>
+            {item.action && (!item.action.adminOnly || isAdmin) && (
+              <div className="pt-0.5"><Button variant="outline" size="sm" className="h-7 gap-1 px-2.5 text-xs" onClick={() => runAction(item.action!)}>{item.action.label}<ChevronRight className="size-3.5" /></Button></div>
+            )}
+          </Stack>
+        </Flow>
+      )),
     )
-    return (
-      <Tracks key={idx} gap={2.5}>
-        {b.items.map((item, i) => (
-          <Flow column split align="stretch" gap={2.5} key={i} className="rounded-lg border bg-card/70 p-3.5 transition-colors hover:bg-muted/30 sm:flex-row sm:items-center">
-            <Stack space={1} className="min-w-0">
-              <Flow wrap><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</Flow>
-              <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">入口：</span>{item.location}</div>
-              <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">要点：</span>{item.keySetting}</div>
-            </Stack>
-            {(!item.adminOnly || isAdmin) && <Button variant="secondary" size="sm" className="h-8 shrink-0 gap-1 self-start sm:self-center" onClick={() => go(item.path)}>直达设置<ArrowRight className="size-3.5" /></Button>}
-          </Flow>
-        ))}
-      </Tracks>
+    return tracks({ key: idx, gap: 2.5 },
+      b.items.map((item, i) => (
+        <Flow column split align="stretch" gap={2.5} key={i} className="rounded-lg border bg-card/70 p-3.5 transition-colors hover:bg-muted/30 sm:flex-row sm:items-center">
+          <Stack space={1} className="min-w-0">
+            <Flow wrap><span className="text-sm font-medium">{item.feature}</span>{item.adminOnly && !isAdmin && <Badge variant="outline" className="text-[10px] font-normal">需管理员权限</Badge>}</Flow>
+            <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">入口：</span>{item.location}</div>
+            <div className="text-xs text-muted-foreground"><span className="font-medium text-foreground/80">要点：</span>{item.keySetting}</div>
+          </Stack>
+          {(!item.adminOnly || isAdmin) && <Button variant="secondary" size="sm" className="h-8 shrink-0 gap-1 self-start sm:self-center" onClick={() => go(item.path)}>直达设置<ArrowRight className="size-3.5" /></Button>}
+        </Flow>
+      )),
     )
   }
 
-  return (
-    <Stack space={5}>
-      <Flow wrap split gap={3}>
-        <Stack space={1}>
-          <Flow><BookOpen className="size-5 text-primary" /><h1 className="text-xl font-semibold tracking-tight">使用指南与功能地图</h1><Badge variant="secondary" className="font-normal">离线内置 · 与 GitHub 同步</Badge></Flow>
-          <p className="text-sm text-muted-foreground">按场景分章整理的完整中文操作手册，支持关键词秒搜、一键复制命令与直达对应后台配置页。</p>
-        </Stack>
-        <Button variant="outline" size="sm" asChild><a href={`${GITHUB_GUIDE_BASE}/${section.githubFile}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" />在 GitHub 查看本章</a></Button>
-      </Flow>
-
-      <Flow column align="stretch" gap={5} className="lg:flex-row lg:items-start">
-        <aside className="space-y-3 lg:sticky lg:top-20 lg:w-64 lg:shrink-0">
-          <SearchBox value={query} onChange={setQuery} placeholder="搜功能：回程、解锁、卡片…"
-            label="搜索使用指南" clear={<X className="size-3.5" />}
-          />
-          <Flow wrap align="stretch" gap={1.5}>
-            {HOT_TERMS.map((kw) => (
-              <button key={kw} type="button" onClick={() => setQuery(query === kw ? "" : kw)}
-                className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${query === kw ? "border-primary bg-primary/10 font-medium text-primary" : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{kw}</button>
-            ))}
-          </Flow>
-          <Card className="gap-0 py-3">
-            <Stack className="px-2.5">
-              {!filtered.length ? (
-                <Stack space={2} className="px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></Stack>
-              ) : groups.map(({ group, items }) => (
-                <Stack key={group} space={1}>
-                  <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
-                  <Stack space={0.5}>
-                    {items.map(sec => choiceButton(chapterStyle, sec.id, sec.id === section.id, () => openSec(sec.id),
-                      <>
-                        <span className="truncate">{sec.shortTitle}</span>
-                        {sec.id === section.id && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
-                      </>
-                    ))}
-                  </Stack>
+  return stack({ space: 5 },
+    <Flow wrap split gap={3}>
+      <Stack space={1}>
+        <Flow><BookOpen className="size-5 text-primary" /><h1 className="text-xl font-semibold tracking-tight">使用指南与功能地图</h1><Badge variant="secondary" className="font-normal">离线内置 · 与 GitHub 同步</Badge></Flow>
+        <p className="text-sm text-muted-foreground">按场景分章整理的完整中文操作手册，支持关键词秒搜、一键复制命令与直达对应后台配置页。</p>
+      </Stack>
+      <Button variant="outline" size="sm" asChild><a href={`${GITHUB_GUIDE_BASE}/${section.githubFile}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" />在 GitHub 查看本章</a></Button>
+    </Flow>,
+    <Flow column align="stretch" gap={5} className="lg:flex-row lg:items-start">
+      <aside className="space-y-3 lg:sticky lg:top-20 lg:w-64 lg:shrink-0">
+        <SearchBox value={query} onChange={setQuery} placeholder="搜功能：回程、解锁、卡片…"
+          label="搜索使用指南" clear={<X className="size-3.5" />}
+        />
+        <Flow wrap align="stretch" gap={1.5}>
+          {HOT_TERMS.map((kw) => (
+            <button key={kw} type="button" onClick={() => setQuery(query === kw ? "" : kw)}
+              className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${query === kw ? "border-primary bg-primary/10 font-medium text-primary" : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"}`}>{kw}</button>
+          ))}
+        </Flow>
+        <Card className="gap-0 py-3">
+          <Stack className="px-2.5">
+            {!filtered.length ? (
+              <Stack space={2} className="px-2 py-4 text-center text-xs text-muted-foreground"><p>未找到包含「{query}」的章节</p><Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setQuery("")}>重置搜索</Button></Stack>
+            ) : groups.map(({ group, items }) => (
+              <Stack key={group} space={1}>
+                <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
+                <Stack space={0.5}>
+                  {items.map(sec => choiceButton(chapterStyle, sec.id, sec.id === section.id, () => openSec(sec.id),
+                    <>
+                      <span className="truncate">{sec.shortTitle}</span>
+                      {sec.id === section.id && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
+                    </>
+                  ))}
                 </Stack>
-              ))}
-            </Stack>
-          </Card>
-        </aside>
+              </Stack>
+            ))}
+          </Stack>
+        </Card>
+      </aside>
 
-        <Stack className="min-w-0 flex-1">
-          <Card className="gap-0 py-0">
-            <Stack space={3} className="border-b px-6 py-5">
-              <Flow wrap>
-                <Badge variant="outline" className="font-normal">{section.group}</Badge>
-                {section.entryBreadcrumbs?.map((crumb) => <span key={crumb} className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"><Compass className="size-3 text-primary" />{crumb}</span>)}
+      <Stack className="min-w-0 flex-1">
+        <Card className="gap-0 py-0">
+          <Stack space={3} className="border-b px-6 py-5">
+            <Flow wrap>
+              <Badge variant="outline" className="font-normal">{section.group}</Badge>
+              {section.entryBreadcrumbs?.map((crumb) => <span key={crumb} className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"><Compass className="size-3 text-primary" />{crumb}</span>)}
+            </Flow>
+            <Stack space={1}><h2 className="text-lg font-semibold leading-tight tracking-tight">{section.title}</h2><p className="text-sm leading-relaxed text-muted-foreground">{section.summary}</p></Stack>
+            {section.primaryActions && section.primaryActions.length > 0 && (
+              <Flow wrap align="stretch" className="pt-1">
+                {section.primaryActions.filter((a) => !a.adminOnly || isAdmin).map((a) => <Button key={a.path} size="sm" className="h-8 gap-1.5" onClick={() => runAction(a)}>{a.label}<ArrowRight className="size-3.5" /></Button>)}
               </Flow>
-              <Stack space={1}><h2 className="text-lg font-semibold leading-tight tracking-tight">{section.title}</h2><p className="text-sm leading-relaxed text-muted-foreground">{section.summary}</p></Stack>
-              {section.primaryActions && section.primaryActions.length > 0 && (
-                <Flow wrap align="stretch" className="pt-1">
-                  {section.primaryActions.filter((a) => !a.adminOnly || isAdmin).map((a) => <Button key={a.path} size="sm" className="h-8 gap-1.5" onClick={() => runAction(a)}>{a.label}<ArrowRight className="size-3.5" /></Button>)}
-                </Flow>
-              )}
-            </Stack>
-            <Stack className="px-6 py-5">{section.blocks.map(renderBlock)}</Stack>
-          </Card>
+            )}
+          </Stack>
+          <Stack className="px-6 py-5">{section.blocks.map(renderBlock)}</Stack>
+        </Card>
 
-          <Columns gap={3}>
-            {chapterLink(prevSec, true)}
-            {chapterLink(nextSec, false)}
-          </Columns>
-        </Stack>
-      </Flow>
-    </Stack>
+        <Columns gap={3}>
+          {chapterLink(prevSec, true)}
+          {chapterLink(nextSec, false)}
+        </Columns>
+      </Stack>
+    </Flow>,
   )
 }

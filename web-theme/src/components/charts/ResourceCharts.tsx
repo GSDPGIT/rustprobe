@@ -1,4 +1,4 @@
-import { Tracks, Action, Flow, Stack, type ComponentChildren } from "@/components/Layout"
+import { Tracks, Action, Flow, Stack, type ComponentChildren, tracks } from "@/components/Layout"
 import { useId, useMemo, useState } from "preact/hooks"
 import type { MetricPoint } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"
@@ -244,51 +244,47 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
   }, [gapped, thirdMode, scales, plotW, minTs, spanTs, connectGaps])
 
   const thirdStroke = thirdMode === "temp" ? C.hot : C.amber
-  return (
-    <Tracks gap={4} className="lg:grid-cols-3">
-      <SyncChartCard {...panelProps("conn")} measureRef={measureRef} title="网络连接数 (TCP / UDP)"
-        readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
-        yTicks={scales.conn.ticks.map((t) => ({ y: yLin(t, scales.conn.top), label: `${Math.round(t)}` }))}
-        tooltip={activeKey === "conn" && activeRow ? [{ color: C.tcp, label: "TCP 连接", val: `${activeRow.tcp ?? 0}` }, { color: C.udp, label: "UDP 连接", val: `${activeRow.udp ?? 0}` }] : null}>
-        <defs><AreaGradient id={`grad-tcp-${uid}`} color={C.tcp} topOpacity={0.22} baseY={baseY} /></defs>
-        {geos.tcp.area && <path d={geos.tcp.area} fill={`url(#grad-tcp-${uid})`} />}
-        {geos.tcp.line && <path d={geos.tcp.line} fill="none" stroke={C.tcp} stroke-width={1.6} />}
-        {geos.udp.line && <path d={geos.udp.line} fill="none" stroke={C.udp} stroke-width={1.45} />}
-        {activeRow && syncX !== null && (<>{activeRow.tcp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.tcp, scales.conn.top)} fill={C.tcp} r={3.2} />}{activeRow.udp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.udp, scales.conn.top)} fill={C.udp} r={3.2} />}</>)}
-      </SyncChartCard>
-
-      <SyncChartCard {...panelProps("procs")} title="活跃进程数 (Procs)"
-        readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.procs ?? 0} 个进程` : "系统活跃进程与线程数趋势"}
-        yTicks={scales.procs.ticks.map((t) => ({ y: yLin(t, scales.procs.top), label: `${Math.round(t)}` }))}
-        tooltip={activeKey === "procs" && activeRow ? [{ color: C.procs, label: "活跃进程", val: `${activeRow.procs ?? 0}` }] : null}>
-        <defs><AreaGradient id={`grad-procs-${uid}`} color={C.procs} topOpacity={0.24} baseY={baseY} /></defs>
-        {geos.procs.area && <path d={geos.procs.area} fill={`url(#grad-procs-${uid})`} />}
-        {geos.procs.line && <path d={geos.procs.line} fill="none" stroke={C.procs} stroke-width={1.6} />}
-        {activeRow && syncX !== null && activeRow.procs !== undefined && <FocusDot x={syncX} y={yLin(activeRow.procs, scales.procs.top)} fill={C.procs} r={3.2} />}
-      </SyncChartCard>
-
-      <SyncChartCard {...panelProps("third")}
-        title={thirdMode === "swap" ? `Swap 交换区使用${swapTotal > 0 ? ` · ${bytes(swapTotal)}` : ""}` : thirdMode === "temp" ? "核心温度趋势 (°C)" : "CPU 峰值与超售趋势"}
-        readout={activeRow
-          ? (thirdMode === "swap" ? `${TIME_SHORT.format(activeRow.ts)} · Swap ${bytes(activeRow.swap_used ?? 0)}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}`
-            : thirdMode === "temp" ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—"}`
-            : `${TIME_SHORT.format(activeRow.ts)} · 峰 ${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}`)
-          : (thirdMode === "swap" ? "交换空间占用历史趋势" : thirdMode === "temp" ? "传感器核心温度变化" : "CPU 区间峰值与 Steal 趋势")}
-        headerExtra={hasSwap && hasTemp ? <ModePillSwitch value={thirdMode as "swap" | "temp"} options={[["swap", "Swap"], ["temp", "温度"]]} onChange={setThirdTab} /> : null}
-        yTicks={thirdMode === "swap" ? scales.swap.ticks.map((t) => ({ y: yLin(t, scales.swap.top), label: axisBytes(t) })) : thirdMode === "temp" ? scales.temp.ticks.map((t) => ({ y: yLin(t, scales.temp.top), label: `${Math.round(t)}°C` })) : scales.steal.ticks.map((t) => ({ y: yLin(t, scales.steal.top), label: `${Math.round(t)}%` }))}
-        tooltip={activeKey === "third" && activeRow ? (
-          thirdMode === "swap" ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used ?? 0) }, ...(activeRow.temp ? [{ color: C.hot, label: "核心温度", val: `${activeRow.temp.toFixed(1)}°C` }] : [])]
-            : thirdMode === "temp" ? [{ color: C.hot, label: "核心温度", val: activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—" }, ...(activeRow.swap_used ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used) }] : [])]
-            : [{ color: C.amber, label: "CPU 峰值", val: `${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%` }, ...(activeRow.cpu_steal !== undefined ? [{ color: C.hot, label: "Steal 超售", val: `${activeRow.cpu_steal.toFixed(2)}%` }] : [])]
-        ) : null}>
-        <defs><AreaGradient id={`grad-ext3-${uid}`} color={thirdStroke} topOpacity={0.24} baseY={baseY} /></defs>
-        {geos.third.primary.area && <path d={geos.third.primary.area} fill={`url(#grad-ext3-${uid})`} />}
-        {geos.third.primary.line && <path d={geos.third.primary.line} fill="none" stroke={thirdStroke} stroke-width={1.6} />}
-        {geos.third.secondary?.line && <path d={geos.third.secondary.line} fill="none" stroke={C.hot} stroke-width={1.35} stroke-dasharray="3 3" />}
-        {activeRow && syncX !== null && (thirdMode !== "temp" || (activeRow.temp ?? 0) > 0) && (
-          <FocusDot x={syncX} y={thirdMode === "swap" ? yLin(activeRow.swap_used ?? 0, scales.swap.top) : thirdMode === "temp" ? yLin(activeRow.temp ?? 0, scales.temp.top) : yLin(activeRow.cpu_max ?? activeRow.cpu, scales.steal.top)} fill={thirdStroke} r={3.2} />
-        )}
-      </SyncChartCard>
-    </Tracks>
+  return tracks({ gap: 4, className: "lg:grid-cols-3" },
+    <SyncChartCard {...panelProps("conn")} measureRef={measureRef} title="网络连接数 (TCP / UDP)"
+      readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · TCP ${activeRow.tcp ?? 0} · UDP ${activeRow.udp ?? 0}` : "TCP 蓝线 · UDP 紫线"}
+      yTicks={scales.conn.ticks.map((t) => ({ y: yLin(t, scales.conn.top), label: `${Math.round(t)}` }))}
+      tooltip={activeKey === "conn" && activeRow ? [{ color: C.tcp, label: "TCP 连接", val: `${activeRow.tcp ?? 0}` }, { color: C.udp, label: "UDP 连接", val: `${activeRow.udp ?? 0}` }] : null}>
+      <defs><AreaGradient id={`grad-tcp-${uid}`} color={C.tcp} topOpacity={0.22} baseY={baseY} /></defs>
+      {geos.tcp.area && <path d={geos.tcp.area} fill={`url(#grad-tcp-${uid})`} />}
+      {geos.tcp.line && <path d={geos.tcp.line} fill="none" stroke={C.tcp} stroke-width={1.6} />}
+      {geos.udp.line && <path d={geos.udp.line} fill="none" stroke={C.udp} stroke-width={1.45} />}
+      {activeRow && syncX !== null && (<>{activeRow.tcp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.tcp, scales.conn.top)} fill={C.tcp} r={3.2} />}{activeRow.udp !== undefined && <FocusDot x={syncX} y={yLin(activeRow.udp, scales.conn.top)} fill={C.udp} r={3.2} />}</>)}
+    </SyncChartCard>,
+    <SyncChartCard {...panelProps("procs")} title="活跃进程数 (Procs)"
+      readout={activeRow ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.procs ?? 0} 个进程` : "系统活跃进程与线程数趋势"}
+      yTicks={scales.procs.ticks.map((t) => ({ y: yLin(t, scales.procs.top), label: `${Math.round(t)}` }))}
+      tooltip={activeKey === "procs" && activeRow ? [{ color: C.procs, label: "活跃进程", val: `${activeRow.procs ?? 0}` }] : null}>
+      <defs><AreaGradient id={`grad-procs-${uid}`} color={C.procs} topOpacity={0.24} baseY={baseY} /></defs>
+      {geos.procs.area && <path d={geos.procs.area} fill={`url(#grad-procs-${uid})`} />}
+      {geos.procs.line && <path d={geos.procs.line} fill="none" stroke={C.procs} stroke-width={1.6} />}
+      {activeRow && syncX !== null && activeRow.procs !== undefined && <FocusDot x={syncX} y={yLin(activeRow.procs, scales.procs.top)} fill={C.procs} r={3.2} />}
+    </SyncChartCard>,
+    <SyncChartCard {...panelProps("third")}
+      title={thirdMode === "swap" ? `Swap 交换区使用${swapTotal > 0 ? ` · ${bytes(swapTotal)}` : ""}` : thirdMode === "temp" ? "核心温度趋势 (°C)" : "CPU 峰值与超售趋势"}
+      readout={activeRow
+        ? (thirdMode === "swap" ? `${TIME_SHORT.format(activeRow.ts)} · Swap ${bytes(activeRow.swap_used ?? 0)}${activeRow.temp ? ` · ${activeRow.temp.toFixed(1)}°C` : ""}`
+          : thirdMode === "temp" ? `${TIME_SHORT.format(activeRow.ts)} · ${activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—"}`
+          : `${TIME_SHORT.format(activeRow.ts)} · 峰 ${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%${activeRow.cpu_steal ? ` · Steal ${activeRow.cpu_steal.toFixed(1)}%` : ""}`)
+        : (thirdMode === "swap" ? "交换空间占用历史趋势" : thirdMode === "temp" ? "传感器核心温度变化" : "CPU 区间峰值与 Steal 趋势")}
+      headerExtra={hasSwap && hasTemp ? <ModePillSwitch value={thirdMode as "swap" | "temp"} options={[["swap", "Swap"], ["temp", "温度"]]} onChange={setThirdTab} /> : null}
+      yTicks={thirdMode === "swap" ? scales.swap.ticks.map((t) => ({ y: yLin(t, scales.swap.top), label: axisBytes(t) })) : thirdMode === "temp" ? scales.temp.ticks.map((t) => ({ y: yLin(t, scales.temp.top), label: `${Math.round(t)}°C` })) : scales.steal.ticks.map((t) => ({ y: yLin(t, scales.steal.top), label: `${Math.round(t)}%` }))}
+      tooltip={activeKey === "third" && activeRow ? (
+        thirdMode === "swap" ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used ?? 0) }, ...(activeRow.temp ? [{ color: C.hot, label: "核心温度", val: `${activeRow.temp.toFixed(1)}°C` }] : [])]
+          : thirdMode === "temp" ? [{ color: C.hot, label: "核心温度", val: activeRow.temp ? `${activeRow.temp.toFixed(1)}°C` : "—" }, ...(activeRow.swap_used ? [{ color: C.amber, label: "Swap 已用", val: bytes(activeRow.swap_used) }] : [])]
+          : [{ color: C.amber, label: "CPU 峰值", val: `${(activeRow.cpu_max ?? activeRow.cpu).toFixed(1)}%` }, ...(activeRow.cpu_steal !== undefined ? [{ color: C.hot, label: "Steal 超售", val: `${activeRow.cpu_steal.toFixed(2)}%` }] : [])]
+      ) : null}>
+      <defs><AreaGradient id={`grad-ext3-${uid}`} color={thirdStroke} topOpacity={0.24} baseY={baseY} /></defs>
+      {geos.third.primary.area && <path d={geos.third.primary.area} fill={`url(#grad-ext3-${uid})`} />}
+      {geos.third.primary.line && <path d={geos.third.primary.line} fill="none" stroke={thirdStroke} stroke-width={1.6} />}
+      {geos.third.secondary?.line && <path d={geos.third.secondary.line} fill="none" stroke={C.hot} stroke-width={1.35} stroke-dasharray="3 3" />}
+      {activeRow && syncX !== null && (thirdMode !== "temp" || (activeRow.temp ?? 0) > 0) && (
+        <FocusDot x={syncX} y={thirdMode === "swap" ? yLin(activeRow.swap_used ?? 0, scales.swap.top) : thirdMode === "temp" ? yLin(activeRow.temp ?? 0, scales.temp.top) : yLin(activeRow.cpu_max ?? activeRow.cpu, scales.steal.top)} fill={thirdStroke} r={3.2} />
+      )}
+    </SyncChartCard>,
   )
 }

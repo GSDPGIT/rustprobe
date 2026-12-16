@@ -4,7 +4,7 @@ import { Badge, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
-import { ConfirmDialog, copy, fieldBody, TextField, ActionForm, SettingsPanel } from "@/components/FieldKit"
+import { ConfirmDialog, copy, fieldBody, TextField, ActionForm, settingsPanel } from "@/components/FieldKit"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
@@ -26,22 +26,18 @@ export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: 
     await api(`/sessions/${id}`, { method: "DELETE" })
     savedNotice("已删除会话", reload)
   })
-  return (
-    <SettingsPanel title="登录会话"
-      description="每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。"
-    >
-      <SettingsList variant="plain">
-        {rows.map((sess) => (
-          <Flow split key={sess.id} gap={3} className="py-2.5 first:pt-0 last:pb-0">
-            <Flow shrinkable className="text-sm">
-              <span className="tnum">{new Date(sess.created_at * 1000).toLocaleString("zh-CN")}</span>
-              {sess.current && <Badge variant="secondary">当前设备</Badge>}
-            </Flow>
-            {!sess.current && <Button size="icon" variant="ghost" title="删除会话" aria-label="删除会话" disabled={Boolean(revokingId)} onClick={() => revoke(sess.id)}><Trash2 /></Button>}
+  return settingsPanel({ title: "登录会话", description: "每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。" },
+    <SettingsList variant="plain">
+      {rows.map((sess) => (
+        <Flow split key={sess.id} gap={3} className="py-2.5 first:pt-0 last:pb-0">
+          <Flow shrinkable className="text-sm">
+            <span className="tnum">{new Date(sess.created_at * 1000).toLocaleString("zh-CN")}</span>
+            {sess.current && <Badge variant="secondary">当前设备</Badge>}
           </Flow>
-        ))}
-      </SettingsList>
-    </SettingsPanel>
+          {!sess.current && <Button size="icon" variant="ghost" title="删除会话" aria-label="删除会话" disabled={Boolean(revokingId)} onClick={() => revoke(sess.id)}><Trash2 /></Button>}
+        </Flow>
+      ))}
+    </SettingsList>,
   )
 }
 
@@ -68,46 +64,45 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
       onChanged()
     })
   }
-  const [toRemove, setToRemove, deletion] = useConfirmDelete<PasskeyItem>(
-    (id) => api(`/auth/passkeys/${id}`, { method: "DELETE" }),
-    (key) => `已移除通行密钥「${key.name}」`,
-    () => { refresh(); onChanged() },
-  )
+  const [toRemove, setToRemove, deletion] = useConfirmDelete<PasskeyItem>({
+    remove: "/auth/passkeys",
+    message: (key) => `已移除通行密钥「${key.name}」`,
+    reload: () => { refresh(); onChanged() },
+  })
 
-  return (
-    <SettingsPanel title="Passkey 通行密钥（WebAuthn）"
-      adornment={<Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge>}
-      relaxed
-      description="使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。"
-    >
-      {keys.length > 0 && (
-        <SettingsList variant="bordered" className="bg-muted/20 px-3.5">
-          {keys.map((item) => (
-            <Flow split key={item.id} gap={3} className="py-2.5 text-sm">
-              <Stack space={0.5} className="min-w-0">
-                <Flow className="font-medium"><Fingerprint className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">{item.name}</span></Flow>
-                <div className="tnum text-xs text-muted-foreground">创建于 {new Date(item.created_at * 1000).toLocaleString("zh-CN")} · {item.last_used ? `最近使用 ${new Date(item.last_used * 1000).toLocaleString("zh-CN")}` : "尚未使用"}</div>
-              </Stack>
-              <Button size="icon" variant="ghost" title="删除此 Passkey" aria-label="删除此 Passkey" onClick={() => setToRemove(item)}><Trash2 className="text-destructive" /></Button>
-            </Flow>
-          ))}
-        </SettingsList>
-      )}
-      {passkeySupported() ? (
-        <ActionForm submit={bindDevice} className="flex flex-wrap items-end gap-2">
-          <TextField
-            label="密钥备注名称"
-            fieldClassName="min-w-48 flex-1"
-            maxLength={48}
-            value={label}
-            onValue={setLabel}
-            placeholder="例如 MacBook Touch ID"
-          />
-          <Button type="submit" size="sm" className="h-9" disabled={registering}><Plus className="size-4" />{registering ? "等待系统验证…" : "添加此设备的 Passkey"}</Button>
-        </ActionForm>
-      ) : <p className="text-xs text-muted-foreground">当前环境不支持 WebAuthn，请通过 HTTPS 域名或 localhost 访问后台以绑定 Passkey。</p>}
-      {toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" {...deletion} />}
-    </SettingsPanel>
+  return settingsPanel({
+    title: "Passkey 通行密钥（WebAuthn）",
+    adornment: <Badge variant={keys.length > 0 ? "secondary" : "outline"}>{keys.length > 0 ? `已绑定 ${keys.length} 把` : "未绑定"}</Badge>,
+    relaxed: true,
+    description: "使用系统内置的 Windows Hello、Touch ID、Face ID、iCloud 钥匙串或硬件安全密钥无密码防钓鱼登录。",
+  },
+    keys.length > 0 && (
+      <SettingsList variant="bordered" className="bg-muted/20 px-3.5">
+        {keys.map((item) => (
+          <Flow split key={item.id} gap={3} className="py-2.5 text-sm">
+            <Stack space={0.5} className="min-w-0">
+              <Flow className="font-medium"><Fingerprint className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">{item.name}</span></Flow>
+              <div className="tnum text-xs text-muted-foreground">创建于 {new Date(item.created_at * 1000).toLocaleString("zh-CN")} · {item.last_used ? `最近使用 ${new Date(item.last_used * 1000).toLocaleString("zh-CN")}` : "尚未使用"}</div>
+            </Stack>
+            <Button size="icon" variant="ghost" title="删除此 Passkey" aria-label="删除此 Passkey" onClick={() => setToRemove(item)}><Trash2 className="text-destructive" /></Button>
+          </Flow>
+        ))}
+      </SettingsList>
+    ),
+    passkeySupported() ? (
+      <ActionForm submit={bindDevice} className="flex flex-wrap items-end gap-2">
+        <TextField
+          label="密钥备注名称"
+          fieldClassName="min-w-48 flex-1"
+          maxLength={48}
+          value={label}
+          onValue={setLabel}
+          placeholder="例如 MacBook Touch ID"
+        />
+        <Button type="submit" size="sm" className="h-9" disabled={registering}><Plus className="size-4" />{registering ? "等待系统验证…" : "添加此设备的 Passkey"}</Button>
+      </ActionForm>
+    ) : <p className="text-xs text-muted-foreground">当前环境不支持 WebAuthn，请通过 HTTPS 域名或 localhost 访问后台以绑定 Passkey。</p>,
+    toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" {...deletion} />,
   )
 }
 
@@ -136,56 +131,55 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
     onChanged()
   })
 
-  return (
-    <SettingsPanel relaxed
-      title="两步验证（TOTP 2FA）"
-      adornment={<Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge>}
-      description="开启后，使用应急密码登录后台时需额外校验 6 位动态口令（兼容 Google / Microsoft Authenticator、1Password、iCloud 密码等）或一次性恢复码。"
-      actions={enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmTurnOff(true)}>关闭两步验证</Button>
-          : !enroll && <Button size="sm" disabled={busy} onClick={beginEnroll}><ShieldCheck className="size-4" /> 开启两步验证</Button>}
-    >
-      {!enabled && enroll && (
-        <Stack className="rounded-xl border bg-muted/25 p-4">
-          <Flow column align="start" gap={4} className="sm:flex-row">
-            <QrMatrix payload={enroll.otpauth_url} />
-            <Stack space={3} className="min-w-0 flex-1">
-              <Stack space={1}>
-                <div className="text-xs font-medium">1. 使用身份验证器 App 扫描左侧二维码，或手动输入密钥：</div>
-                <Flow wrap>
-                  <code className="tnum rounded-md border bg-background px-2.5 py-1 font-mono text-xs select-all">{enroll.secret}</code>
-                  <Button size="xs" variant="outline" type="button" onClick={() => copy(enroll.secret, "已复制 Base32 密钥")}><Copy className="size-3" /> 复制密钥</Button>
-                  <Button size="xs" variant="ghost" type="button" onClick={() => copy(enroll.otpauth_url, "已复制 otpauth:// 链接")}>复制 URI</Button>
-                </Flow>
-              </Stack>
-              <ActionForm submit={verifyEnroll} className="space-y-2.5 pt-1">
-                {fieldBody({ label: "2. 输入 App 显示的 6 位动态验证码完成绑定" },
-                  <Flow wrap>
-                    <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" className="tnum w-36 bg-background tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
-                    <Button type="submit" size="sm" disabled={busy || otp.length !== 6}>{busy ? "验证中…" : "验证并启用"}</Button>
-                    <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEnroll(null)}>取消</Button>
-                  </Flow>
-                )}
-              </ActionForm>
+  return settingsPanel({
+    relaxed: true,
+    title: "两步验证（TOTP 2FA）",
+    adornment: <Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge>,
+    description: "开启后，使用应急密码登录后台时需额外校验 6 位动态口令（兼容 Google / Microsoft Authenticator、1Password、iCloud 密码等）或一次性恢复码。",
+    actions: enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmTurnOff(true)}>关闭两步验证</Button>
+          : !enroll && <Button size="sm" disabled={busy} onClick={beginEnroll}><ShieldCheck className="size-4" /> 开启两步验证</Button>,
+  },
+    !enabled && enroll && (
+      <Stack className="rounded-xl border bg-muted/25 p-4">
+        <Flow column align="start" gap={4} className="sm:flex-row">
+          <QrMatrix payload={enroll.otpauth_url} />
+          <Stack space={3} className="min-w-0 flex-1">
+            <Stack space={1}>
+              <div className="text-xs font-medium">1. 使用身份验证器 App 扫描左侧二维码，或手动输入密钥：</div>
+              <Flow wrap>
+                <code className="tnum rounded-md border bg-background px-2.5 py-1 font-mono text-xs select-all">{enroll.secret}</code>
+                <Button size="xs" variant="outline" type="button" onClick={() => copy(enroll.secret, "已复制 Base32 密钥")}><Copy className="size-3" /> 复制密钥</Button>
+                <Button size="xs" variant="ghost" type="button" onClick={() => copy(enroll.otpauth_url, "已复制 otpauth:// 链接")}>复制 URI</Button>
+              </Flow>
             </Stack>
-          </Flow>
-        </Stack>
-      )}
-      {confirmTurnOff && <ConfirmDialog title="关闭两步验证（TOTP 2FA）？" description="关闭后使用应急密码登录不再要求输入 6 位动态验证码，原先生成的恢复码也一并失效。" confirmLabel="确认关闭" busy={busy} onClose={() => setConfirmTurnOff(false)} onConfirm={turnOffTotp} />}
-      {backupCodes && (
-        <Modal
-          onClose={() => setBackupCodes(null)} className="sm:max-w-md"
-          title={<><KeyRound className="size-4 text-primary" /> 请妥善保存一次性恢复码</>}
-          titleClass="flex items-center gap-2"
-          description="当手机丢失或无法获取动态验证码时，每个恢复码可使用一次登录后台。关闭此窗口后将不再明文显示！"
-          descriptionClass="leading-relaxed"
-        >
-          <Tiles className="rounded-xl border bg-muted/40 p-3.5">{backupCodes.map((code) => <code key={code} className="tnum rounded bg-background px-2.5 py-1.5 text-center font-mono text-xs font-medium select-all">{code}</code>)}</Tiles>
-          <DialogFooter className="flex-row justify-between border-t pt-4 sm:justify-between">
-            <Button type="button" variant="outline" onClick={() => copy(backupCodes.join("\n"), "已复制全部 8 个恢复码")}><Copy className="size-4" /> 一键复制全部</Button>
-            <Button type="button" onClick={() => setBackupCodes(null)}>我已安全保存</Button>
-          </DialogFooter>
-        </Modal>
-      )}
-    </SettingsPanel>
+            <ActionForm submit={verifyEnroll} className="space-y-2.5 pt-1">
+              {fieldBody({ label: "2. 输入 App 显示的 6 位动态验证码完成绑定" },
+                <Flow wrap>
+                  <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" className="tnum w-36 bg-background tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
+                  <Button type="submit" size="sm" disabled={busy || otp.length !== 6}>{busy ? "验证中…" : "验证并启用"}</Button>
+                  <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEnroll(null)}>取消</Button>
+                </Flow>
+              )}
+            </ActionForm>
+          </Stack>
+        </Flow>
+      </Stack>
+    ),
+    confirmTurnOff && <ConfirmDialog title="关闭两步验证（TOTP 2FA）？" description="关闭后使用应急密码登录不再要求输入 6 位动态验证码，原先生成的恢复码也一并失效。" confirmLabel="确认关闭" busy={busy} onClose={() => setConfirmTurnOff(false)} onConfirm={turnOffTotp} />,
+    backupCodes && (
+      <Modal
+        onClose={() => setBackupCodes(null)} className="sm:max-w-md"
+        title={<><KeyRound className="size-4 text-primary" /> 请妥善保存一次性恢复码</>}
+        titleClass="flex items-center gap-2"
+        description="当手机丢失或无法获取动态验证码时，每个恢复码可使用一次登录后台。关闭此窗口后将不再明文显示！"
+        descriptionClass="leading-relaxed"
+      >
+        <Tiles className="rounded-xl border bg-muted/40 p-3.5">{backupCodes.map((code) => <code key={code} className="tnum rounded bg-background px-2.5 py-1.5 text-center font-mono text-xs font-medium select-all">{code}</code>)}</Tiles>
+        <DialogFooter className="flex-row justify-between border-t pt-4 sm:justify-between">
+          <Button type="button" variant="outline" onClick={() => copy(backupCodes.join("\n"), "已复制全部 8 个恢复码")}><Copy className="size-4" /> 一键复制全部</Button>
+          <Button type="button" onClick={() => setBackupCodes(null)}>我已安全保存</Button>
+        </DialogFooter>
+      </Modal>
+    ),
   )
 }

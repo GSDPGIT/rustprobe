@@ -1,6 +1,6 @@
 import { useTimeRange } from "@/components/TimeRange"
 import { useSeries } from "@/lib/lifetime"
-import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles } from "@/components/Layout"
+import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useEffect, useMemo, useState } from "preact/hooks"
 import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
@@ -46,35 +46,33 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
   const latestText = target.stale ? "已过期" : pending ? "等待上报" : failed ? "失败/超时" : summary.latest !== null ? `${Math.round(summary.latest)} ms` : "正常"
   const failTone = summary.failRate <= 0 ? "text-online" : summary.failRate < 5 ? "text-warn" : "text-danger"
 
-  return (
-    <Stack space={3.5} className="surface p-4">
-      <Flow wrap split>
-        <Flow wrap>
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
-          {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
+  return stack({ space: 3.5, className: "surface p-4" },
+    <Flow wrap split>
+      <Flow wrap>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
+        {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
+      </Flow>
+      {checks.length > 1 && (
+        <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
+          {checks.map((pm) => (
+            <Action key={pm.id} onClick={() => setSelectedId(pm.id)}
+              className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</Action>
+          ))}
         </Flow>
-        {checks.length > 1 && (
-          <Flow inline wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
-            {checks.map((pm) => (
-              <Action key={pm.id} onClick={() => setSelectedId(pm.id)}
-                className={cn("rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors", pm.id === target.id ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{pm.name}</Action>
-            ))}
-          </Flow>
-        )}
-      </Flow>
-      <Tiles gap={2.5} className="tnum sm:grid-cols-4">
-        <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
-        <E2EKpiTile label="请求失败率" value={`${summary.failRate.toFixed(2)}%`} valueClass={failTone} />
-        <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
-        <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
-      </Tiles>
-      <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
-        <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
-        <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
-        {loading && <span className="text-brand">· 正在同步历史…</span>}
-      </Flow>
-      <E2EChart samples={samples} hours={hours} name={target.name} />
-    </Stack>
+      )}
+    </Flow>,
+    <Tiles gap={2.5} className="tnum sm:grid-cols-4">
+      <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
+      <E2EKpiTile label="请求失败率" value={`${summary.failRate.toFixed(2)}%`} valueClass={failTone} />
+      <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
+      <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
+    </Tiles>,
+    <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
+      <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
+      <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
+      {loading && <span className="text-brand">· 正在同步历史…</span>}
+    </Flow>,
+    <E2EChart samples={samples} hours={hours} name={target.name} />,
   )
 }
 

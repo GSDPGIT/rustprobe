@@ -1,4 +1,4 @@
-import { Flow, Columns, Stack, SettingsList, Tracks } from "@/components/ui/layout"
+import { Flow, Columns, Stack, SettingsList, Tracks, flow } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
@@ -148,26 +148,24 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
         <SettingsList variant="bordered" className="bg-background/80 px-3">
           {ddnsList.map((rule) => {
             const active = rule.enabled === true || rule.enabled === 1
-            return (
-              <Flow wrap split key={rule.id} className="py-2.5 text-xs">
-                <Stack space={0.5} className="min-w-0">
-                  <Flow wrap gap={1.5}>
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{DDNS_META[rule.provider]?.label ?? rule.provider}</Badge>
-                    <code className="font-mono font-medium">{rule.record_name}</code>
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{rule.ip_mode}</Badge>
-                    {!active && <StatusPill>已暂停</StatusPill>}
-                  </Flow>
-                  <div className="tnum text-[11px] text-muted-foreground">
-                    {rule.last_ip ? `最近同步 ${rule.last_ip}` : "尚未同步"}{rule.last_sync_at > 0 ? ` · ${new Date(rule.last_sync_at * 1000).toLocaleString("zh-CN")}` : ""}
-                    {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}
-                  </div>
-                </Stack>
-                <Flow gap={1}>
-                  <Button type="button" size="xs" variant="outline" disabled={syncingId === rule.id} onClick={() => syncRule(rule)}>{syncingId === rule.id ? "同步中…" : "立即同步"}</Button>
-                  <Button type="button" size="icon" variant="ghost" title="编辑 DDNS" onClick={() => setDraft({ id: rule.id, provider: rule.provider, zone_id: rule.zone_id, record_name: rule.record_name, token: "", ip_mode: rule.ip_mode, enabled: active })}><Pencil className="size-3.5" /></Button>
-                  <Button type="button" size="icon" variant="ghost" disabled={removingId === rule.id} title="删除 DDNS" onClick={() => removeRule(rule)}><Trash2 className="size-3.5 text-destructive" /></Button>
+            return flow({ wrap: true, split: true, key: rule.id, className: "py-2.5 text-xs" },
+              <Stack space={0.5} className="min-w-0">
+                <Flow wrap gap={1.5}>
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">{DDNS_META[rule.provider]?.label ?? rule.provider}</Badge>
+                  <code className="font-mono font-medium">{rule.record_name}</code>
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{rule.ip_mode}</Badge>
+                  {!active && <StatusPill>已暂停</StatusPill>}
                 </Flow>
-              </Flow>
+                <div className="tnum text-[11px] text-muted-foreground">
+                  {rule.last_ip ? `最近同步 ${rule.last_ip}` : "尚未同步"}{rule.last_sync_at > 0 ? ` · ${new Date(rule.last_sync_at * 1000).toLocaleString("zh-CN")}` : ""}
+                  {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}
+                </div>
+              </Stack>,
+              <Flow gap={1}>
+                <Button type="button" size="xs" variant="outline" disabled={syncingId === rule.id} onClick={() => syncRule(rule)}>{syncingId === rule.id ? "同步中…" : "立即同步"}</Button>
+                <Button type="button" size="icon" variant="ghost" title="编辑 DDNS" onClick={() => setDraft({ id: rule.id, provider: rule.provider, zone_id: rule.zone_id, record_name: rule.record_name, token: "", ip_mode: rule.ip_mode, enabled: active })}><Pencil className="size-3.5" /></Button>
+                <Button type="button" size="icon" variant="ghost" disabled={removingId === rule.id} title="删除 DDNS" onClick={() => removeRule(rule)}><Trash2 className="size-3.5 text-destructive" /></Button>
+              </Flow>,
             )
           })}
         </SettingsList>

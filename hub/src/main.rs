@@ -35,6 +35,16 @@ macro_rules! require {
 // Missing fields stay errors unless explicitly optional/defaulted. Keep
 // field-specific aliases together with the decoder they belong to.
 macro_rules! input_models {
+    // Lifetimes on borrowed payloads need an explicit serde borrow even
+    // when the field sits inside an Option or Cow.
+    (@borrowed $vis:vis $name:ident<$life:lifetime> $(+ $extra:ident)* {
+        $($field:ident: $kind:ty,)+
+    }) => {
+        #[derive(serde::Deserialize $(, $extra)*)]
+        $vis struct $name<$life> {
+            $(#[serde(borrow)] $field: $kind,)+
+        }
+    };
     // Query parameters are independently optional. Preserve missing values
     // until the endpoint applies its own defaults and retention limits.
     (@query $($vis:vis $name:ident { $($key:ident: $ty:ty,)+ })+) => {
@@ -89,7 +99,9 @@ macro_rules! storage_case {
 
 mod agent_ws; mod api; mod auth; mod backup_remote; mod cbor_wire; mod crypto; mod db;
 mod ddns; mod egress; mod frontend; mod gitops; mod mcp; mod netdiag; mod notify;
-mod path_probe; mod failure_log; mod relay; mod runtime; mod storage_header; mod tsdb; mod webpush; mod calendar_zone;
+mod path_probe; mod failure_log; mod relay; mod runtime; mod storage_header;
+mod storage_io;
+mod tsdb; mod webpush; mod calendar_zone;
 
 use std::{
     collections::HashMap,

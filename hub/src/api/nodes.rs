@@ -1,7 +1,7 @@
 //! Fleet node CRUD, batch mutations, token lifecycle, and agent self-registration.
 
 use crate::api::endpoint::*;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
     guard::{answer, bad, check_provisioning, fail, no_such_node, Admin, OperatorUser},
@@ -81,11 +81,10 @@ fn clean_billing(currency: Option<&mut String>, cycle: Option<&mut String>,
             .ok_or("付款周期要是整月，在 1 个月到 100 年之间")?;
     }
     valid(reset.is_none_or(|secs| secs < 86_400), "重置时刻要在 00:00:00 到 23:59:59 之间")?;
-    if let Some(tz) = zone {
+    zone.map_or(Ok(()), |tz| {
         trim(tz);
-        Zone::parse(tz).ok_or_else(|| zone_missing_or("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"))?;
-    }
-    Ok(())
+        Zone::parse(tz).map(|_| ()).ok_or_else(|| zone_missing_or("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"))
+    })
 }
 
 fn service_target(raw: &str) -> bool {
@@ -105,7 +104,7 @@ fn service_target(raw: &str) -> bool {
 
 fn clean_probes(list: Option<&mut String>, flags: Option<i64>) -> Validation {
     valid(flags.is_none_or(|v| (0..=15).contains(&v)), "扩展探测开关取值只能在 0 到 15 之间")?;
-    if let Some(text) = list {
+    list.map_or(Ok(()), |text| {
         valid(text.len() <= 1024 && !text.chars().any(char::is_control),
             "服务监控目标总长度最多 1024 字节，不能含控制字符")?;
         let mut normalized = Vec::new();
@@ -115,8 +114,8 @@ fn clean_probes(list: Option<&mut String>, flags: Option<i64>) -> Validation {
             normalized.push(target);
         }
         *text = normalized.join(",");
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_patch(patch: &mut NodePatch) -> Validation {
@@ -137,11 +136,10 @@ fn validate_patch(patch: &mut NodePatch) -> Validation {
         (&mut patch.ipv6_pin, true, "IPv6 要填一个 IPv6 地址，或者留空"),
     ] {
         if let Some(pin) = value {
-            trim(pin);
-            if !pin.is_empty() {
-                let addr = pin.parse::<IpAddr>().ok().filter(|a| a.is_ipv6() == ipv6).ok_or(message)?;
-                *pin = addr.to_string();
-            }
+            *pin = match pin.trim() {
+                "" => String::new(),
+                text => text.parse::<IpAddr>().ok().filter(|a| a.is_ipv6() == ipv6).ok_or(message)?.to_string(),
+            };
         }
     }
     clean_probes(patch.watch_targets.as_mut(), patch.probe_extra)
@@ -163,7 +161,7 @@ fn validate_create(node: &mut Node) -> Validation {
 pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
     let hub = app.db.get("timezone").map(|name| (name, None));
     let nodes = app.db.billing_zones().unwrap_or_default();
-    let mut known = std::collections::HashMap::new();
+    let mut known = HashMap::new();
     hub.into_iter().chain(nodes).filter(|(name, _)| {
         *known.entry(name.clone()).or_insert_with(|| Zone::parse(name).is_none())
     }).collect()
@@ -222,8 +220,7 @@ fn register(app: &App, remote: IpAddr, headers: &HeaderMap, name: &str) -> anyho
     let mut label = db::reported_text(name, MAX_NAME_CHARS);
     trim(&mut label);
     let key = agent_ws::bearer(headers).unwrap_or_default();
-    let token = random_token();
-    let registration = app.db.register_node(key, &Node::enrol(label), &token)?;
+    let (registration, token) = with_token(|token| app.db.register_node(key, &Node::enrol(label), token))?;
     let denied = |reason: &str| answer(
         StatusCode::FORBIDDEN,
         format!("{reason}; open a new window from the panel's node list"),
@@ -277,9 +274,8 @@ scenarios!(@group check {
 
 pub async fn open_register(Admin(app): Admin, headers: HeaderMap) -> ApiResult<Json<Value>> {
     provision(&app, &headers)?;
-    let key = random_token();
     let deadline = crate::unix_now() + REGISTER_TTL_SECS;
-    app.db.set_registration_window(&key, deadline).map_err(fail)?;
+    let (_, key) = with_token(|key| app.db.set_registration_window(key, deadline)).map_err(fail)?;
     let window = json!({ "register_key": key, "register_left": REGISTER_TTL_SECS });
     Ok(Json(window))
 }
@@ -404,8 +400,7 @@ input_models! { @local
         group: Option<String>,
         notify: Option<bool>,
     }
-    pub Edit {
-        #[serde(default)]
+    pub Edit + Default => (default) {
         patch: BatchPatch,
     }
     pub Order {
@@ -424,13 +419,13 @@ pub async fn update_nodes(Admin(app): Admin, body: super::BodyResult<Selection<E
 // and the nonempty check together, including false and zero as valid edits.
 macro_rules! batch_edits {
     ($($action:pat => $message:literal { $($field:ident: $kind:ty),+ $(,)? })+) => {
-        #[derive(Default, Deserialize)]
-        pub struct BatchFields {
-            action: String,
-            group: Option<String>,
-            #[serde(default)]
-            task_ids: Vec<i64>,
-            $($($field: Option<$kind>,)+)+
+        input_models! { @local
+            pub BatchFields + Default {
+                action: String,
+                group: Option<String>,
+                #[serde(default)] task_ids: Vec<i64>,
+                $($($field: Option<$kind>,)+)+
+            }
         }
 
         impl BatchFields {
@@ -490,15 +485,16 @@ async fn batch_reprobe_nodes(app: Shared, ids: Vec<i64>) -> ApiResult {
 
     let agent_notified = agent_ws::push_reprobe(&app, &present_ids);
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
-    let mut handles = Vec::with_capacity(present_ids.len());
-    for id in present_ids.iter().copied() {
-        let hub = app.clone();
+    // Spawn eagerly so the 30-second reply deadline never cancels the
+    // remaining probes, while preserving submission order for the count.
+    let handles: Vec<_> = present_ids.iter().map(|&id| {
+        let hub = Arc::clone(&app);
         let gate = Arc::clone(&sem);
-        handles.push(tokio::spawn(async move {
+        tokio::spawn(async move {
             let _permit = gate.acquire_owned().await.ok();
             agent_ws::refresh_node_rir_country(&hub, id).await.is_some()
-        }));
-    }
+        })
+    }).collect();
     let mut rir_updated = 0usize;
     let results = async {
         for handle in handles {
@@ -570,13 +566,21 @@ pub(super) fn node_change(result: anyhow::Result<bool>, success: impl FnOnce() -
     PatchReply::Single.changed(result, |_| success())
 }
 
-pub async fn reset_token((Admin(app), Path(id)): AdminPath) -> Response {
-    let token = random_token();
-    node_change(app.db.reset_token(id, &token), || {
-        app.agents_mut().remove(&id);
-        invalidate_snapshot(&app);
-        Json(json!({ "token": token })).into_response()
-    })
+// Generate once per attempt. Hand the cleartext to the response only
+// after the corresponding persistence operation has succeeded.
+fn with_token<T>(persist: impl FnOnce(&str) -> anyhow::Result<T>) -> anyhow::Result<(T, String)> {
+    let secret = random_token();
+    persist(&secret).map(|value| (value, secret))
+}
+
+pub async fn reset_token((Admin(app), Path(id)): AdminPath) -> ApiResult<Json<Value>> {
+    let (changed, token) = with_token(|secret| app.db.reset_token(id, secret)).map_err(fail)?;
+    if !changed {
+        return Err(super::guard::missing(Some(super::guard::MISSING_NODE)));
+    }
+    app.agents_mut().remove(&id);
+    invalidate_snapshot(&app);
+    Ok(Json(json!({ "token": token })))
 }
 
 pub async fn node_token((Admin(app), Path(id)): AdminPath) -> Response {

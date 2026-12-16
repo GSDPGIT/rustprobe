@@ -1,4 +1,4 @@
-import { Columns, Stack, SettingsSection } from "@/components/ui/layout"
+import { Columns, Stack, SettingsSection, settingsSection } from "@/components/ui/layout"
 import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
 import { Button, Input } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
@@ -54,41 +54,39 @@ type Options = ReturnType<typeof useDeployFlags>
 function DeployOptionList({ opts, batch = false, extra }: { opts: Options; batch?: boolean; extra?: ReactNode }) {
   const { interval, iface, pubkey } = opts
   const ifNote = iface.on ? (batch ? "每台机器都按这里的设置统计" : "覆盖这台机器原有的设置") : (batch ? "关闭时各台机器沿用原有设置，新机器按默认规则" : "关闭时沿用机器上原有的设置，转发流量的机器才需要指定")
-  return (
-    <SettingsSection>
-      <h3 className="text-sm font-medium">安装选项</h3>
-      {extra}
-      <OptionRow title="上报间隔" hint={batch ? "1–3600 秒，默认 1 秒。这一批机器都按这个间隔上报，机器多时可以调大" : <>1–3600 秒，默认 1 秒。不改动时沿用机器上原有的间隔{interval.current && <span className="tnum mt-0.5 block">当前：{interval.current} 秒</span>}</>}>
-        <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
-          <Input inputMode="numeric" value={interval.text} placeholder={String(interval.current ?? 1)} onChange={(e) => interval.set(e.target.value.replace(/\D/g, ""))} aria-label="上报间隔（秒）" className="tnum h-8 w-20 bg-background text-right" />秒
-        </span>
-      </OptionRow>
-      <DeploymentToggle state={iface}
-        title="指定统计的网卡"
-        hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
-      >
-        <Stack space={2.5}>
-          <Columns gap={3}>
-            {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
-              <TextField key={k} label={lbl} value={iface.value[k]} placeholder={ph}
-                onValue={value => iface.setValue({ ...iface.value, [k]: value })}
-                spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs"
-              />
-            ))}
-          </Columns>
-          <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
-        </Stack>
-      </DeploymentToggle>
-      <DeploymentToggle state={pubkey}
-        title="注入零信任运维公钥 (--admin-pubkey)"
-        hint={pubkey.on ? (pubkey.configured ? "已自动带入「设置」页配置的 Ed25519 公钥，装好即可使用进程巡检与服务重启" : "填入 64 位十六进制或 Base64URL 公钥") : "手动关闭会清除 Agent 上的运维公钥；未设置时沿用原有公钥"}
-      >
-        <Stack space={1.5}>
-          <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
-          {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
-        </Stack>
-      </DeploymentToggle>
-    </SettingsSection>
+  return settingsSection({},
+    <h3 className="text-sm font-medium">安装选项</h3>,
+    extra,
+    <OptionRow title="上报间隔" hint={batch ? "1–3600 秒，默认 1 秒。这一批机器都按这个间隔上报，机器多时可以调大" : <>1–3600 秒，默认 1 秒。不改动时沿用机器上原有的间隔{interval.current && <span className="tnum mt-0.5 block">当前：{interval.current} 秒</span>}</>}>
+      <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
+        <Input inputMode="numeric" value={interval.text} placeholder={String(interval.current ?? 1)} onChange={(e) => interval.set(e.target.value.replace(/\D/g, ""))} aria-label="上报间隔（秒）" className="tnum h-8 w-20 bg-background text-right" />秒
+      </span>
+    </OptionRow>,
+    <DeploymentToggle state={iface}
+      title="指定统计的网卡"
+      hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
+    >
+      <Stack space={2.5}>
+        <Columns gap={3}>
+          {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
+            <TextField key={k} label={lbl} value={iface.value[k]} placeholder={ph}
+              onValue={value => iface.setValue({ ...iface.value, [k]: value })}
+              spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs"
+            />
+          ))}
+        </Columns>
+        <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
+      </Stack>
+    </DeploymentToggle>,
+    <DeploymentToggle state={pubkey}
+      title="注入零信任运维公钥 (--admin-pubkey)"
+      hint={pubkey.on ? (pubkey.configured ? "已自动带入「设置」页配置的 Ed25519 公钥，装好即可使用进程巡检与服务重启" : "填入 64 位十六进制或 Base64URL 公钥") : "手动关闭会清除 Agent 上的运维公钥；未设置时沿用原有公钥"}
+    >
+      <Stack space={1.5}>
+        <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
+        {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
+      </Stack>
+    </DeploymentToggle>,
   )
 }
 
@@ -101,7 +99,7 @@ const DeploymentDialog = ({ cmd, onClose, children, ...header }: {
     descriptionClass="tnum"
   >
     <Stack space={5}>{children}</Stack>
-    <CloseFooter onClose={onClose}>
+    <CloseFooter variant="deployment" onClose={onClose}>
       <CopyCommand command={cmd} />
     </CloseFooter>
   </Modal>

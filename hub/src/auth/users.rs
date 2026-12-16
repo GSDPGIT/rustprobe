@@ -64,34 +64,34 @@ pub async fn delete_user(Admin(app): Admin, Path(id): Path<i64>) -> Response {
     crate::api::changed(app.db.delete_panel_user(id), None)
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn rbac_user_creation_and_scoped_login() {
-    use crate::auth::{fixture, session::{authed, session_user, GATE_LOCK}};
-    let body: PanelUserBody = serde_json::from_str(r#"{"username":"  Ops_Alice  "}"#).unwrap();
-    let user = body.validate().unwrap();
-    assert_eq!(user.username, "ops_alice");
-    assert_eq!(user.role, "viewer");
-    assert!(user.password.is_empty() && user.allowed_groups.is_empty());
-    assert!(user.into_patch(true).await.unwrap().password_hash.is_none());
-    let _guard = GATE_LOCK.lock().await;
-    let app = std::sync::Arc::new(crate::App::for_test(crate::db::Db::memory()));
-    let res = save_user(
-        Admin(app.clone()),
-        None,
-        Ok(Json(PanelUserBody {
-            username: "Ops_Alice".into(),
-            password: "operator-password-123".into(),
-            role: "operator".into(),
-            allowed_groups: "APAC, Homelab".into(),
-        })),
-    )
-    .await.into_response();
-    assert_eq!(res.status(), StatusCode::OK);
+scenarios!(@group task {
+    rbac_user_creation_and_scoped_login {
+        use crate::auth::{fixture, session::{authed, session_user, GATE_LOCK}};
+        let body: PanelUserBody = serde_json::from_str(r#"{"username":"  Ops_Alice  "}"#)?;
+        let user = body.validate().unwrap();
+        assert_eq!(user.username, "ops_alice");
+        assert_eq!(user.role, "viewer");
+        assert!(user.password.is_empty() && user.allowed_groups.is_empty());
+        assert!(user.into_patch(true).await.unwrap().password_hash.is_none());
+        let _guard = GATE_LOCK.lock().await;
+        let app = std::sync::Arc::new(crate::App::isolated());
+        let res = save_user(
+            Admin(app.clone()),
+            None,
+            Ok(Json(PanelUserBody {
+                username: "Ops_Alice".into(),
+                password: "operator-password-123".into(),
+                role: "operator".into(),
+                allowed_groups: "APAC, Homelab".into(),
+            })),
+        )
+        .await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
 
-    let ok = fixture::password(&app, Some("ops_alice"), "operator-password-123").await;
-    let h = fixture::session(&ok);
-    let meta = session_user(&app, &h).unwrap();
-    assert_eq!((meta.role.as_str(), meta.username.as_str(), meta.allowed_groups.as_str()), ("operator", "ops_alice", "APAC,Homelab"));
-    assert!(!authed(&app, &h));
-}
+        let ok = fixture::password(&app, Some("ops_alice"), "operator-password-123").await;
+        let h = fixture::session(&ok);
+        let meta = session_user(&app, &h).unwrap();
+        assert_eq!((meta.role.as_str(), meta.username.as_str(), meta.allowed_groups.as_str()), ("operator", "ops_alice", "APAC,Homelab"));
+        assert!(!authed(&app, &h));
+    }
+});

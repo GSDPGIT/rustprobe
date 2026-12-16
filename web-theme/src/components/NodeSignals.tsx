@@ -1,6 +1,6 @@
 import { IconSun, IconMoon, IconSystem } from "./Glyphs"
 import { type ThemePref } from "./shell/appearance"
-import { Inline, Action, Flow } from "@/components/Layout"
+import { Inline, Action, Flow, flow, inlineRow } from "@/components/Layout"
 import { useState } from "preact/hooks"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -53,14 +53,18 @@ export const ThemeSwitch = ({ value, onChange, desktop }: Preference) => (
 
 export function LangSwitcher() {
   const { lang, setLang } = useI18n()
-  return (
-    <Flow inline gap={0} role="group" aria-label="Language" className="h-8 rounded-lg border bg-muted/60 p-0.5 text-[11px]">
-      {LANGS.map(([code, short, title]) => (
-        <Action key={code} title={title} aria-pressed={lang === code} onClick={() => void setLang(code)} className={cn("inline-flex h-full items-center justify-center rounded-md px-2 font-semibold leading-none transition-all", lang === code ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
-          {short}
-        </Action>
-      ))}
-    </Flow>
+  return flow({
+    inline: true,
+    gap: 0,
+    role: "group",
+    "aria-label": "Language",
+    className: "h-8 rounded-lg border bg-muted/60 p-0.5 text-[11px]",
+  },
+    LANGS.map(([code, short, title]) => (
+      <Action key={code} title={title} aria-pressed={lang === code} onClick={() => void setLang(code)} className={cn("inline-flex h-full items-center justify-center rounded-md px-2 font-semibold leading-none transition-all", lang === code ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>
+        {short}
+      </Action>
+    )),
   )
 }
 
@@ -183,10 +187,12 @@ export function IpNativeBadge({ node, compact = false }: { node: Pick<Node, "cou
   const info = ipNativeStatus(node)
   if (!info) return null
   const st = NATIVE_STYLE[info.kind]
-  return (
-    <Inline title={info.detail} className={cn("rounded-full font-semibold ring-1 ring-inset", compact ? "px-1.5 py-px text-[10px]" : "px-2 py-0.5 text-[10.5px]", st.pill)}>
-      <span className={cn("size-1.5 shrink-0 rounded-full", st.dot)} />{compact ? info.shortLabel : info.label}
-    </Inline>
+  return inlineRow({
+    title: info.detail,
+    className: cn("rounded-full font-semibold ring-1 ring-inset", compact ? "px-1.5 py-px text-[10px]" : "px-2 py-0.5 text-[10.5px]", st.pill),
+  },
+    <span className={cn("size-1.5 shrink-0 rounded-full", st.dot)} />,
+    compact ? info.shortLabel : info.label,
   )
 }
 
@@ -203,23 +209,25 @@ export function RouteUnlockPills({ routes, unlocks, compact = false }: { routes?
   const rShow = rList.slice(0, compact ? 2 : 3)
   const uShow = uList.slice(0, compact ? 2 : 4)
   const extra = rList.length - rShow.length + (uList.length - uShow.length)
-  return (
-    <Flow wrap gap={1}>
-      {rShow.map((r, i) => (
-        <Inline key={`r-${r.carrier}-${i}`} title={`${carrierName(r.carrier)}回程: ${r.line} (${r.detail})${r.rtt_ms != null ? ` · ${r.rtt_ms}ms` : ""}`} numeric className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>
-          {compact ? r.line : `${carrierName(r.carrier)} ${r.line}`}
-        </Inline>
-      ))}
-      {uShow.map((u, i) => {
-        const org = u.status === "org"
-        return (
-          <Inline key={`u-${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${org ? "仅解锁自制剧" : "原生全量解锁"}`} gap={0.5} className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", org ? "bg-warn/12 text-warn ring-warn/28" : "bg-[oklch(0.66_0.16_165/0.12)] text-[oklch(0.44_0.14_165)] ring-[oklch(0.66_0.16_165/0.26)] dark:text-[oklch(0.80_0.14_165)]")}>
-            <span>{unlockShortLabel(u)}</span>{org && <span className="text-[9px] opacity-80">自制</span>}
-          </Inline>
-        )
-      })}
-      {extra > 0 && <span className="tnum text-[10px] text-muted-foreground">+{extra}</span>}
-    </Flow>
+  return flow({ wrap: true, gap: 1 },
+    rShow.map((r, i) => (
+      <Inline key={`r-${r.carrier}-${i}`} title={`${carrierName(r.carrier)}回程: ${r.line} (${r.detail})${r.rtt_ms != null ? ` · ${r.rtt_ms}ms` : ""}`} numeric className={cn("rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", routePillClass(r.line))}>
+        {compact ? r.line : `${carrierName(r.carrier)} ${r.line}`}
+      </Inline>
+    )),
+    uShow.map((u, i) => {
+      const org = u.status === "org"
+      return inlineRow({
+        key: `u-${u.service}-${i}`,
+        title: `${u.service}${u.region ? ` (${u.region})` : ""}: ${org ? "仅解锁自制剧" : "原生全量解锁"}`,
+        gap: 0.5,
+        className: cn("rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", org ? "bg-warn/12 text-warn ring-warn/28" : "bg-[oklch(0.66_0.16_165/0.12)] text-[oklch(0.44_0.14_165)] ring-[oklch(0.66_0.16_165/0.26)] dark:text-[oklch(0.80_0.14_165)]"),
+      },
+        <span>{unlockShortLabel(u)}</span>,
+        org && <span className="text-[9px] opacity-80">自制</span>,
+      )
+    }),
+    extra > 0 && <span className="tnum text-[10px] text-muted-foreground">+{extra}</span>,
   )
 }
 

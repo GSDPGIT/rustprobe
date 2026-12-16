@@ -51,13 +51,7 @@ pub struct UpgradeContext {
     pub tls_cfg: ClientTls,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct OpsExecParams {
-    payload_b64: String,
-    sig_b64: String,
-    #[serde(default)]
-    pubkey_b64: String,
-}
+pub(crate) use wire_codec::{OpsIdentity, SignedCommand as OpsExecParams};
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct OpsPayload {
@@ -169,12 +163,6 @@ fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(url).or_else(|_| B64_STD.decode(encoded)).ok()
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(crate) struct OpsIdentity {
-    node: String,
-    deployment: String,
-}
-
 fn audience(label: &[u8], value: &str) -> String {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     context.update(b"rustprobe/ops/v2/");
@@ -184,12 +172,10 @@ fn audience(label: &[u8], value: &str) -> String {
     URL_SAFE_NO_PAD.encode(context.finish().as_ref())
 }
 
-impl OpsIdentity {
-    pub fn new(token: &str, connection_url: &str, installation: &str) -> Self {
-        Self {
-            node: audience(b"node", &format!("{installation}:{token}")),
-            deployment: audience(b"deployment", connection_url),
-        }
+pub(crate) fn identity_for(token: &str, connection_url: &str, installation: &str) -> OpsIdentity {
+    OpsIdentity {
+        node: audience(b"node", &format!("{installation}:{token}")),
+        deployment: audience(b"deployment", connection_url),
     }
 }
 
@@ -1203,7 +1189,7 @@ scenarios! {
             let key = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
             let public_key = pair.public_key().as_ref().try_into().unwrap();
-            let identity = OpsIdentity::new("node-token", "wss://example.com/api/agent/ws", "install-fixture");
+            let identity = identity_for("node-token", "wss://example.com/api/agent/ws", "install-fixture");
             let verifier = || OpsVerifier::new(Some(public_key), identity.clone(), Some(dir.clone()), vec![]);
             let payload = OpsPayload {
                 v: 2,
@@ -1247,7 +1233,7 @@ scenarios! {
             assert_eq!(parsed_pub, pub_bytes);
 
             // 1. Unconfigured agent refuses by default (zero backdoor).
-            let identity = OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "install-fixture");
+            let identity = identity_for("test-token", "wss://example.com/api/agent/ws", "install-fixture");
             let unpinned = OpsVerifier::new(None, identity.clone(), None, vec![]);
             let now = 1_764_615_000i64;
             let payload = OpsPayload {
@@ -1273,7 +1259,7 @@ scenarios! {
             assert_eq!(verified, payload);
             let other = OpsVerifier::new(
                 Some(pub_bytes),
-                OpsIdentity::new("test-token", "wss://example.com/api/agent/ws", "other-install-fixture"),
+                identity_for("test-token", "wss://example.com/api/agent/ws", "other-install-fixture"),
                 None,
                 vec![],
             );

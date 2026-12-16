@@ -1,11 +1,11 @@
-import { SettingsSection, FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
+import { SettingsSection, FlexItem, Flow, Columns, Stack, flow, settingsSection } from "@/components/ui/layout"
 import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/FieldKit"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
-import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar } from "./fleetUi"
+import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar, infoCard } from "./fleetUi"
 
 const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "移动", INTL: "国际" }
 const DIAG_ZH: Record<string, string> = { ip_blocked: "出口阻断 / 疑似被墙", port_blocked: "服务端口阻断", true_down: "全网不可达 (宕机)" }
@@ -97,12 +97,10 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
       )}
       {showZfs && zfs!.map((pool) => {
         const pct = occupied(pool.alloc, pool.size)
-        return (
-          <InfoCard key={pool.name} className="space-y-1.5">
-            <Flow split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Flow>
-            <UsageBar percent={pct} warn={80} crit={90} />
-            <div className="tnum text-[11px] text-muted-foreground">{bytes(pool.alloc)} / {bytes(pool.size)} ({pct.toFixed(1)}%)</div>
-          </InfoCard>
+        return infoCard({ key: pool.name, className: "space-y-1.5" },
+          <Flow split><code className="font-mono font-medium">ZFS: {pool.name}</code><StatusPill tone={pool.health === "ONLINE" ? "ok" : "crit"}>{pool.health}</StatusPill></Flow>,
+          <UsageBar percent={pct} warn={80} crit={90} />,
+          <div className="tnum text-[11px] text-muted-foreground">{bytes(pool.alloc)} / {bytes(pool.size)} ({pct.toFixed(1)}%)</div>,
         )
       })}
     </MetricGrid>
@@ -177,15 +175,13 @@ export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[];
   const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "/", fs: "总磁盘", total: totalSize, used: totalUsed }] : []
   return sampleGrid(rows, HardDrive, "磁盘与挂载分区", disk => {
     const pct = occupied(disk.used, disk.total)
-    return (
-      <InfoCard key={`${disk.mount}-${disk.fs}`} className="py-2">
-        <Flow split>
-          <Flow shrinkable gap={1.5}><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Flow>
-          <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
-        </Flow>
-        <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>
-        <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>
-      </InfoCard>
+    return infoCard({ key: `${disk.mount}-${disk.fs}`, className: "py-2" },
+      <Flow split>
+        <Flow shrinkable gap={1.5}><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Flow>
+        <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
+      </Flow>,
+      <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>,
+      <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>,
     )
   }, { right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span> })
 }
@@ -195,19 +191,17 @@ export function SmartSection({ smart }: { smart?: SmartInfo[] }) {
     const meta = SMART_TONES[dev.health ?? ""] ?? { tone: "neutral" as PillTone, label: "未知" }
     const remain = dev.wear_pct !== undefined ? Math.max(0, 100 - dev.wear_pct) : null
     const barColor = dev.wear_pct !== undefined ? (dev.wear_pct >= 90 ? "bg-over" : dev.wear_pct >= 75 ? "bg-near" : "bg-emerald-500") : undefined
-    return (
-      <InfoCard key={dev.device} className="space-y-1.5 py-2.5">
-        <Flow split>
-          <FlexItem><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</FlexItem>
-          <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
-        </Flow>
-        <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-          {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
-          {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
-          {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
-        </Flow>
-        {remain !== null && <UsageBar percent={remain} barColor={barColor} />}
-      </InfoCard>
+    return infoCard({ key: dev.device, className: "space-y-1.5 py-2.5" },
+      <Flow split>
+        <FlexItem><code className="font-mono font-medium">{dev.device}</code>{dev.model && <span className="ml-1.5 truncate text-muted-foreground">{dev.model}</span>}</FlexItem>
+        <StatusPill tone={meta.tone} className="shrink-0">{meta.label}</StatusPill>
+      </Flow>,
+      <Flow wrap gap={0} className="tnum gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+        {dev.temp !== undefined && dev.temp > 0 && <span className={levelTextClass(dev.temp, 55, 65)}>温度 {dev.temp.toFixed(0)}°C</span>}
+        {dev.wear_pct !== undefined && <span className={levelTextClass(dev.wear_pct, 80, 92)}>已磨损 {dev.wear_pct}%（寿命 {remain}%）</span>}
+        {dev.power_hours !== undefined && <span>通电 {dev.power_hours.toLocaleString()} h</span>}
+      </Flow>,
+      remain !== null && <UsageBar percent={remain} barColor={barColor} />,
     )
   })
 }
@@ -221,14 +215,12 @@ export function ContainersSection({ containers, running, total }: { containers?:
         <div className="max-h-56 divide-y overflow-y-auto rounded-lg border bg-muted/20 px-3 [scrollbar-gutter:stable]">
           {rows.map((ctr) => {
             const tone: PillTone = ctr.state === "running" ? "ok" : ctr.state === "paused" ? "warn" : "crit"
-            return (
-              <Flow split key={ctr.name} className="py-2 text-xs">
-                <Stack space={0.5} className="min-w-0">
-                  <Flow gap={1.5}><StatusPill tone={tone}>{ctr.state}</StatusPill><code className="truncate font-mono font-medium">{ctr.name}</code></Flow>
-                  {(ctr.image || ctr.status) && <div className="truncate text-[11px] text-muted-foreground">{[ctr.image, ctr.status].filter(Boolean).join(" · ")}</div>}
-                </Stack>
-                <div className="tnum shrink-0 text-right text-[11px] text-muted-foreground">{ctr.cpu !== undefined && <div>CPU {ctr.cpu.toFixed(1)}%</div>}{ctr.mem !== undefined && ctr.mem > 0 && <div>{bytes(ctr.mem)}</div>}</div>
-              </Flow>
+            return flow({ split: true, key: ctr.name, className: "py-2 text-xs" },
+              <Stack space={0.5} className="min-w-0">
+                <Flow gap={1.5}><StatusPill tone={tone}>{ctr.state}</StatusPill><code className="truncate font-mono font-medium">{ctr.name}</code></Flow>
+                {(ctr.image || ctr.status) && <div className="truncate text-[11px] text-muted-foreground">{[ctr.image, ctr.status].filter(Boolean).join(" · ")}</div>}
+              </Stack>,
+              <div className="tnum shrink-0 text-right text-[11px] text-muted-foreground">{ctr.cpu !== undefined && <div>CPU {ctr.cpu.toFixed(1)}%</div>}{ctr.mem !== undefined && ctr.mem > 0 && <div>{bytes(ctr.mem)}</div>}</div>,
             )
           })}
         </div>
@@ -240,21 +232,19 @@ export function ContainersSection({ containers, running, total }: { containers?:
 export function NodeBadgeSection({ node, site }: { node: Node; site: string }) {
   const [scheme, setScheme] = useState<"dark" | "light">("dark")
   const svgUrl = `${site.replace(/\/$/, "")}/api/badge/node/${node.id}.svg?theme=${scheme}`
-  return (
-    <SettingsSection space={2.5} className="rounded-xl border bg-muted/20 p-3.5">
-      <Flow wrap split>
-        <span className="flex items-center gap-1.5 text-xs font-medium"><Share2 className="size-3.5 text-muted-foreground" /> 单节点公开状态 SVG 徽章</span>
-        {node.public && <Segments label="徽章配色" value={scheme} onPick={setScheme} options={[{ key: "dark", label: "暗色" }, { key: "light", label: "亮色" }]} />}
-      </Flow>
-      {node.public ? (
-        <Stack space={2.5}>
-          <div className="overflow-x-auto rounded-lg border bg-background/60 p-2.5"><img src={`/api/badge/node/${node.id}.svg?theme=${scheme}`} alt={`${node.name} 状态徽章`} className="h-5" /></div>
-          <Flow wrap align="stretch">
-            <Button size="xs" variant="outline" onClick={() => copy(`![${node.name}](${svgUrl})`, "已复制 Markdown 徽章代码")}><Copy className="size-3" /> 复制 Markdown</Button>
-            <Button size="xs" variant="ghost" onClick={() => copy(svgUrl, "已复制 SVG 徽章直链")}>复制 SVG 链接</Button>
-          </Flow>
-        </Stack>
-      ) : <p className="text-xs text-muted-foreground">当前为私有节点（外部访问返回 404）。将节点设为「公开显示」并开放公开页后，可在此一键复制实时 SVG 状态徽章嵌入 README 或监控页。</p>}
-    </SettingsSection>
+  return settingsSection({ space: 2.5, className: "rounded-xl border bg-muted/20 p-3.5" },
+    <Flow wrap split>
+      <span className="flex items-center gap-1.5 text-xs font-medium"><Share2 className="size-3.5 text-muted-foreground" /> 单节点公开状态 SVG 徽章</span>
+      {node.public && <Segments label="徽章配色" value={scheme} onPick={setScheme} options={[{ key: "dark", label: "暗色" }, { key: "light", label: "亮色" }]} />}
+    </Flow>,
+    node.public ? (
+      <Stack space={2.5}>
+        <div className="overflow-x-auto rounded-lg border bg-background/60 p-2.5"><img src={`/api/badge/node/${node.id}.svg?theme=${scheme}`} alt={`${node.name} 状态徽章`} className="h-5" /></div>
+        <Flow wrap align="stretch">
+          <Button size="xs" variant="outline" onClick={() => copy(`![${node.name}](${svgUrl})`, "已复制 Markdown 徽章代码")}><Copy className="size-3" /> 复制 Markdown</Button>
+          <Button size="xs" variant="ghost" onClick={() => copy(svgUrl, "已复制 SVG 徽章直链")}>复制 SVG 链接</Button>
+        </Flow>
+      </Stack>
+    ) : <p className="text-xs text-muted-foreground">当前为私有节点（外部访问返回 404）。将节点设为「公开显示」并开放公开页后，可在此一键复制实时 SVG 状态徽章嵌入 README 或监控页。</p>,
   )
 }

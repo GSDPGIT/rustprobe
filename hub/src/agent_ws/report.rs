@@ -6,6 +6,7 @@ use anyhow::{ensure, Result};
 use serde_json::Number;
 use crate::tsdb::MetricSample;
 pub(super) use wire_codec::telemetry::{MAX_CONTAINERS, MAX_DISKS, MAX_GPUS, MAX_SMART};
+pub(crate) use wire_codec::OpsIdentity;
 pub use wire_codec::telemetry::{RouteInfo, ServiceStatus, UnlockInfo};
 
 pub(super) const IFACE_MAX_BYTES: usize = 1024;
@@ -14,12 +15,6 @@ pub const MAX_SERVICES: usize = 32;
 pub(super) const MAX_UNLOCKS: usize = 16;
 pub(super) const MAX_PVE_GUESTS: usize = 64;
 pub(super) const MAX_ZFS_POOLS: usize = 16;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OpsIdentity {
-    pub(crate) node: String,
-    pub(crate) deployment: String,
-}
 
 // Mount records require every field; all other extensions accept sparse input.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]

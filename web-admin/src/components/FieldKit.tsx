@@ -1,7 +1,7 @@
 import { cn } from "@/lib/mergeClasses"
-import { FlexItem, Flow, Stack } from "@/components/ui/layout"
+import { FlexItem, Flow, Stack, flow } from "@/components/ui/layout"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
-import { Button, Card, Input, Label, Switch } from "@/components/ui"
+import { Button, Card, Input, Label, Switch, panelCard } from "@/components/ui"
 import { HintBubble } from "@/components/ui/HintBubble"
 import { DialogFooter, Modal, type Dismiss } from "@/components/ui/ModalFrame"
 import { useRef, useId, useState, type ComponentProps, type ReactNode } from "react"
@@ -75,12 +75,10 @@ function panelHeading({
   return actions === undefined ? intro : <Flow wrap split align="start" gap={3}>{intro}{actions}</Flow>
 }
 
-export const SettingsPanel = (props: SettingsProps) => (
-  <Card variant="panel">
-    {panelHeading(props)}
-    {props.children}
-  </Card>
-)
+export const SettingsPanel = (props: SettingsProps) => settingsPanel(props, props.children)
+
+export const settingsPanel = (props: SettingsProps, ...slots: ReactNode[]) =>
+  panelCard({ variant: "panel" }, panelHeading(props), ...slots)
 
 type Caption = { label: string; hint?: string; help?: ReactNode; helpWidth?: string }
 type FieldOptions = Caption & { action?: ReactNode; className?: string }
@@ -162,18 +160,16 @@ type SwitchValue = { checked: boolean; onChange: (on: boolean) => void; disabled
 
 export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Caption & SwitchValue & { extra?: ReactNode }) {
   const labelId = useId()
-  return (
-    <Flow align="start">
-      <Switch aria-labelledby={labelId} {...{ checked, disabled }} onCheckedChange={onChange} className="mt-0.5" />
-      <Stack space={1}>
-        <div className="text-sm leading-snug text-balance">
-          <span id={labelId}>{caption.label}</span>
-          {caption.help && <span className="ml-1.5 inline-flex align-middle">{helpFor(caption)}</span>}
-        </div>
-        {hintFor(caption)}
-        {extra}
-      </Stack>
-    </Flow>
+  return flow({ align: "start" },
+    <Switch aria-labelledby={labelId} {...{ checked, disabled }} onCheckedChange={onChange} className="mt-0.5" />,
+    <Stack space={1}>
+      <div className="text-sm leading-snug text-balance">
+        <span id={labelId}>{caption.label}</span>
+        {caption.help && <span className="ml-1.5 inline-flex align-middle">{helpFor(caption)}</span>}
+      </div>
+      {hintFor(caption)}
+      {extra}
+    </Stack>,
   )
 }
 
@@ -196,14 +192,12 @@ export function OptionRow(props: OptionProps) {
   const control = toggle
     ? <Switch checked={props.checked} disabled={props.disabled} onCheckedChange={props.onChange} />
     : props.children
-  return (
-    <Flow column align="stretch" gap={0} className="rounded-lg border bg-muted/30 text-sm">
-      <Wrap className={`flex flex-1 items-center justify-between gap-4 px-3 py-2.5 ${toggle ? "cursor-pointer" : ""}`}>
-        <span><span className="block font-medium">{title}</span>{hint && <span className="mt-0.5 block text-xs text-muted-foreground">{hint}</span>}</span>
-        {control}
-      </Wrap>
-      {below && <div className="border-t px-3 pt-3 pb-3.5">{below}</div>}
-    </Flow>
+  return flow({ column: true, align: "stretch", gap: 0, className: "rounded-lg border bg-muted/30 text-sm" },
+    <Wrap className={`flex flex-1 items-center justify-between gap-4 px-3 py-2.5 ${toggle ? "cursor-pointer" : ""}`}>
+      <span><span className="block font-medium">{title}</span>{hint && <span className="mt-0.5 block text-xs text-muted-foreground">{hint}</span>}</span>
+      {control}
+    </Wrap>,
+    below && <div className="border-t px-3 pt-3 pb-3.5">{below}</div>,
   )
 }
 

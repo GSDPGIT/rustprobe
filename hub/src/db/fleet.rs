@@ -4,7 +4,7 @@ use super::sql::*;
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveTime};
 
-use super::models::{counter_columns, map_node_row, Node, NodePatch, Traffic, TrafficPatch, Transfer};
+use super::models::{counter_columns, Node, NodePatch, Traffic, TrafficPatch, Transfer};
 use super::schema::{next_id, put_setting, setting, sha256_hex};
 use super::{reported_text, Registration, SessionMeta};
 use crate::calendar_zone::Zone;
@@ -299,7 +299,7 @@ impl Db {
     }
 
     fn inventory(&self, query: &'static str, args: impl rusqlite::Params) -> Result<Vec<Node>> {
-        read_rows(&self.conn(), query, args, |row| Ok(map_node_row(row, &self.keyring)))
+        read_rows(&self.conn(), query, args, |row| Ok(Node::decode(row, &self.keyring)))
     }
 
     pub(crate) fn nodes(&self) -> Result<Vec<Node>> {
@@ -352,7 +352,7 @@ impl Db {
     }
 
     pub(crate) fn node(&self, id: i64) -> Result<Option<Node>> {
-        read_optional(&self.conn(), Node::BY_ID, [id], |row| Ok(map_node_row(row, &self.keyring)))
+        read_optional(&self.conn(), Node::BY_ID, [id], |row| Ok(Node::decode(row, &self.keyring)))
     }
 
     pub(crate) fn create_node(&self, node: &Node, token: &str) -> Result<i64> {
@@ -802,8 +802,7 @@ scenarios! {
             // Unseen reboot after last_seen books counters since boot.
             db.record_report(id, t0.timestamp() + 120, [None; 3], None).unwrap();
             let rebooted = db
-                .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))
-                .unwrap();
+                .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))?;
             assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
         }
 

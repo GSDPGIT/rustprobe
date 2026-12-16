@@ -37,7 +37,7 @@ export function choiceButton(
   caption: ReactNode, mode?: "page" | "tab" | "pressed",
 ) {
   const current = mode === "page" ? (selected ? "page" : undefined) : mode === "tab" ? selected : undefined
-  return <button key={key} type="button" onClick={select} aria-current={current}
+  return <button key={key} type={mode === "page" ? undefined : "button"} onClick={select} aria-current={current}
     aria-pressed={mode === "pressed" ? selected : undefined}
     className={style.base + " " + (selected ? style.on : style.off)}>{caption}</button>
 }

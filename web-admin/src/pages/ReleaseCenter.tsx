@@ -1,4 +1,4 @@
-import { Flow, Stack } from "@/components/ui/layout"
+import { Flow, Stack, stack } from "@/components/ui/layout"
 import { Badge, Button, Card } from "@/components/ui"
 import { writeSettings } from "@/lib/siteOptions"
 import { useState } from "react"
@@ -63,62 +63,60 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
     reload()
   })
 
-  return (
-    <Stack>
-      {!versions.hub_latest && !versions.agent_latest && (
-        <Card className="p-5"><p className="text-sm text-muted-foreground">查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。</p></Card>
+  return stack({},
+    !versions.hub_latest && !versions.agent_latest && (
+      <Card className="p-5"><p className="text-sm text-muted-foreground">查不到最新版本：这台 hub 连不上 api.github.com。GitHub 代理不作用于这一项。</p></Card>
+    ),
+    <VersionPanel component="hub" release={hubStale ? versions.hub_latest : undefined}
+      summary={hubStale ? <>v{versions.hub}<span className="px-0.5">→</span><span className="ml-0.5 font-medium text-foreground">v{versions.hub_latest}</span></> : versions.hub_latest ? `已是最新 v${versions.hub}` : `当前 v${versions.hub}`}
+    />,
+    <VersionPanel component="agent"
+      summary={!versions.agent_latest ? "查不到版本" : behindNodes.length > 0 ? <>最新 v{versions.agent_latest} · <span className="font-medium text-foreground">{behindNodes.length} 台待升级</span></> : `全部已是最新 v${versions.agent_latest}`}
+    >
+      {versions.agent_latest && seen.length > 0 && (
+        <Stack space={1.5}>
+          <Flow wrap split className="tnum text-xs text-muted-foreground">
+            <span>升级进度：<strong className="font-medium text-foreground">{upToDate}/{seen.length}</strong> 台已最新 ({ratio}%){unjoined > 0 ? ` · ${unjoined} 台未接入` : ""}</span>
+            {behindNodes.length > 0 && <span>在线待升 {behindNodes.length - offBehind} 台{offBehind > 0 ? ` · 离线 ${offBehind} 台` : ""}</span>}
+          </Flow>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-emerald-500 transition-all duration-300" style={{ width: `${ratio}%` }} /></div>
+          {behindNodes.length > 0 && <p className="text-[11px] text-muted-foreground">升级至最新版 agent 后可解锁 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">reprobe</code> 立即重测与 Ed25519 签名远程自升级能力。</p>}
+        </Stack>
       )}
-      <VersionPanel component="hub" release={hubStale ? versions.hub_latest : undefined}
-        summary={hubStale ? <>v{versions.hub}<span className="px-0.5">→</span><span className="ml-0.5 font-medium text-foreground">v{versions.hub_latest}</span></> : versions.hub_latest ? `已是最新 v${versions.hub}` : `当前 v${versions.hub}`}
-      />
-      <VersionPanel component="agent"
-        summary={!versions.agent_latest ? "查不到版本" : behindNodes.length > 0 ? <>最新 v{versions.agent_latest} · <span className="font-medium text-foreground">{behindNodes.length} 台待升级</span></> : `全部已是最新 v${versions.agent_latest}`}
-      >
-        {versions.agent_latest && seen.length > 0 && (
-          <Stack space={1.5}>
-            <Flow wrap split className="tnum text-xs text-muted-foreground">
-              <span>升级进度：<strong className="font-medium text-foreground">{upToDate}/{seen.length}</strong> 台已最新 ({ratio}%){unjoined > 0 ? ` · ${unjoined} 台未接入` : ""}</span>
-              {behindNodes.length > 0 && <span>在线待升 {behindNodes.length - offBehind} 台{offBehind > 0 ? ` · 离线 ${offBehind} 台` : ""}</span>}
-            </Flow>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-emerald-500 transition-all duration-300" style={{ width: `${ratio}%` }} /></div>
-            {behindNodes.length > 0 && <p className="text-[11px] text-muted-foreground">升级至最新版 agent 后可解锁 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px]">reprobe</code> 立即重测与 Ed25519 签名远程自升级能力。</p>}
-          </Stack>
-        )}
-        {(behindNodes.length > 0 || !versions.agent_latest) && (
-          <>
-            {cmd ? (
-              <CommandPanel
-                platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" hint={HINTS[plat]} command={cmd}
-                actions={
-                  <Flow wrap align="stretch">
-                    <CopyCommand command={cmd} secondary />
-                    {versions.agent_latest && releaseNotes(versions.agent_latest)}
-                    <Button size="sm" variant="ghost" asChild><a href={`${REPO}#readme`} target="_blank" rel="noreferrer">查看升级文档</a></Button>
-                  </Flow>
-                }
-              />
-            ) : <p className="text-xs text-muted-foreground">{refusal}</p>}
-            {behindNodes.length > 0 && (
-              <Disclosure muted heading={<>
-                  <span className="flex items-center gap-1.5"><ChevronRight className="size-4 transition-transform group-open:rotate-90" />待升级的节点</span>
-                  {offBehind > 0 && <span className="tnum">其中 {offBehind} 台离线</span>}
-              </>}>
-                <Stack space={3} className="mt-3 max-h-60 overflow-auto">
-                  {bucketByVer(behindNodes).map(([ver, list]) => (
-                    <Stack key={ver} space={1.5}>
-                      <div className="tnum text-xs text-muted-foreground">v{ver} · {list.length} 台</div>
-                      <Flow wrap align="stretch" gap={1.5}>
-                        {list.map((n) => <Badge key={n.id} variant="secondary" className={`font-normal ${n.online ? "" : "opacity-50"}`} title={n.online ? undefined : "离线"}>{n.name}</Badge>)}
-                      </Flow>
-                    </Stack>
-                  ))}
-                </Stack>
-              </Disclosure>
-            )}
-          </>
-        )}
-      </VersionPanel>
-      <OptionRow title="更新提醒" hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查" checked={versions.notice} disabled={saving} onChange={setNotice} />
-    </Stack>
+      {(behindNodes.length > 0 || !versions.agent_latest) && (
+        <>
+          {cmd ? (
+            <CommandPanel
+              platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" hint={HINTS[plat]} command={cmd}
+              actions={
+                <Flow wrap align="stretch">
+                  <CopyCommand command={cmd} secondary />
+                  {versions.agent_latest && releaseNotes(versions.agent_latest)}
+                  <Button size="sm" variant="ghost" asChild><a href={`${REPO}#readme`} target="_blank" rel="noreferrer">查看升级文档</a></Button>
+                </Flow>
+              }
+            />
+          ) : <p className="text-xs text-muted-foreground">{refusal}</p>}
+          {behindNodes.length > 0 && (
+            <Disclosure muted heading={<>
+                <span className="flex items-center gap-1.5"><ChevronRight className="size-4 transition-transform group-open:rotate-90" />待升级的节点</span>
+                {offBehind > 0 && <span className="tnum">其中 {offBehind} 台离线</span>}
+            </>}>
+              <Stack space={3} className="mt-3 max-h-60 overflow-auto">
+                {bucketByVer(behindNodes).map(([ver, list]) => (
+                  <Stack key={ver} space={1.5}>
+                    <div className="tnum text-xs text-muted-foreground">v{ver} · {list.length} 台</div>
+                    <Flow wrap align="stretch" gap={1.5}>
+                      {list.map((n) => <Badge key={n.id} variant="secondary" className={`font-normal ${n.online ? "" : "opacity-50"}`} title={n.online ? undefined : "离线"}>{n.name}</Badge>)}
+                    </Flow>
+                  </Stack>
+                ))}
+              </Stack>
+            </Disclosure>
+          )}
+        </>
+      )}
+    </VersionPanel>,
+    <OptionRow title="更新提醒" hint="有新版本时在导航的「更新」旁显示小圆点。关闭只是不再显示圆点，这一页照常检查" checked={versions.notice} disabled={saving} onChange={setNotice} />,
   )
 }

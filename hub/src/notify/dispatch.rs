@@ -276,18 +276,19 @@ impl Delivery {
     }
 }
 
-#[test]
-fn notification_receipts_keep_retry_and_provider_semantics() {
-    let route = Delivery::Wecom { url: String::new() };
-    let receipt = |status| route.receipt(status, br#"{"errcode":42}"#).err().unwrap();
-    assert!(!receipt(StatusCode::OK).retryable);
-    assert!(!receipt(StatusCode::FORBIDDEN).retryable);
-    assert!(receipt(StatusCode::TOO_MANY_REQUESTS).retryable);
-    assert!(receipt(StatusCode::BAD_GATEWAY).retryable);
-    assert_eq!(event("service_ok").bucket, "service");
-    assert_eq!(event("service_ok").palette, GREEN);
-    assert_eq!(event("unlisted").name, "retry");
-}
+scenarios!(@group check {
+    notification_receipts_keep_retry_and_provider_semantics {
+        let route = Delivery::Wecom { url: String::new() };
+        let receipt = |status| route.receipt(status, br#"{"errcode":42}"#).err().unwrap();
+        assert!(!receipt(StatusCode::OK).retryable);
+        assert!(!receipt(StatusCode::FORBIDDEN).retryable);
+        assert!(receipt(StatusCode::TOO_MANY_REQUESTS).retryable);
+        assert!(receipt(StatusCode::BAD_GATEWAY).retryable);
+        assert_eq!(event("service_ok").bucket, "service");
+        assert_eq!(event("service_ok").palette, GREEN);
+        assert_eq!(event("unlisted").name, "retry");
+    }
+});
 
 fn check_receipt(body: &[u8], code: u16) -> Result<(), SendErr> {
     let Ok(data) = serde_json::from_slice::<Value>(body) else { return Ok(()) };

@@ -133,6 +133,16 @@ impl Pulse {
         self.ticks.get_or_init(|| tokio::sync::watch::channel(0).0)
     }
 
+    // Release an idle driver, then account for a subscriber that may
+    // already have observed the old claim. Never start a second clock.
+    fn active(&self, ticks: &tokio::sync::watch::Sender<u64>) -> bool {
+        if ticks.receiver_count() > 0 {
+            return true;
+        }
+        self.running.store(false, Ordering::Release);
+        ticks.receiver_count() > 0 && self.claim()
+    }
+
     fn claim(&self) -> bool {
         self.running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
@@ -153,17 +163,10 @@ async fn drive_clock(hub: Shared) {
     clock.tick().await;
     let pulse = &hub.views.pulse;
     let ticks = pulse.ticks();
-    let idle = || ticks.receiver_count() == 0;
-    loop {
-        clock.tick().await;
-        if idle() {
-            // A concurrent subscriber either claimed a new clock or saw ours.
-            pulse.running.store(false, Ordering::Release);
-            if idle() || !pulse.claim() {
-                return;
-            }
-        }
+    clock.tick().await;
+    while pulse.active(ticks) {
         ticks.send_modify(|seq| *seq = seq.wrapping_add(1));
+        clock.tick().await;
     }
 }
 
@@ -175,16 +178,14 @@ async fn exchange(
     if let Some(message) = frame {
         tokio::time::timeout(SEND_LIMIT, socket.send(message)).await.ok()?.ok()?;
     }
-    loop {
-        tokio::select! {
-            tick = rx.changed() => return tick.ok(),
-            message = socket.recv() => {
-                if let Message::Close(_) = message?.ok()? {
-                    return None;
-                }
-            }
-        }
+    // Drain data frames until a tick or a disconnect wins the race.
+    while let Some(message) = tokio::select! {
+        tick = rx.changed() => return tick.ok(),
+        incoming = socket.recv() => incoming,
+    } {
+        if matches!(message.ok()?, Message::Close(_)) { break; }
     }
+    None
 }
 
 impl Audience {
@@ -265,6 +266,14 @@ macro_rules! meter_projection {
         }
 
         impl Meters {
+            fn write<M: SerializeMap>(&self, out: &mut M) -> Result<(), M::Error> {
+                out.serialize_entry("mute_until", &self.mute_until)?;
+                $(out.serialize_entry(stringify!($counter), &self.$counter)?;)+
+                out.serialize_entry("month_used", &self.month_used)?;
+                $(out.serialize_entry(stringify!($total), &self.$total)?;)+
+                Ok(())
+            }
+
             fn from_view(view: &NodeView<'_>) -> Self {
                 Self {
                     mute_until: view.mute_until(),
@@ -287,16 +296,31 @@ struct DeltaNodeEntry {
     hashes: (u64, u64),
 }
 
-#[derive(Serialize)]
-struct Upsert<'a> {
-    #[serde(flatten)]
-    presence: Presence,
-    #[serde(flatten)]
-    meters: &'a Meters,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fast: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<&'a RawValue>,
+// Serialize directly from the cache. Only removals must be collected
+// for sorting; transmitting live nodes requires no extra per-frame Vec.
+struct Changes<'a> {
+    nodes: &'a [DeltaNodeEntry],
+    prior: &'a NodeHashes,
+}
+
+impl Serialize for Changes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.nodes.iter().filter_map(|entry| entry.change(self.prior)))
+    }
+}
+
+struct Upsert<'a>(&'a DeltaNodeEntry, bool);
+
+impl Serialize for Upsert<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entry = self.0;
+        let mut out = serializer.serialize_map(None)?;
+        entry.presence.write(&mut out)?;
+        entry.meters.write(&mut out)?;
+        if let Some(value) = &entry.fast { out.serialize_entry("fast", value)?; }
+        if self.1 { out.serialize_entry("node", &entry.node_raw)?; }
+        out.end()
+    }
 }
 
 impl DeltaNodeEntry {
@@ -319,12 +343,7 @@ impl DeltaNodeEntry {
     fn change(&self, previous: &NodeHashes) -> Option<Upsert<'_>> {
         let prior = previous.get(&self.presence.id);
         let full = prior.is_none_or(|p| p.0 != self.hashes.0);
-        (prior != Some(&self.hashes)).then(|| Upsert {
-            presence: self.presence,
-            meters: &self.meters,
-            fast: self.fast.as_deref(),
-            node: full.then_some(self.node_raw.as_ref()),
-        })
+        (prior != Some(&self.hashes)).then_some(Upsert(self, full))
     }
 }
 
@@ -361,7 +380,7 @@ enum StreamFrame<'a> {
     Delta {
         admin: bool,
         ts: i64,
-        upserts: Vec<Upsert<'a>>,
+        upserts: Changes<'a>,
         removed: Vec<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         incidents: Option<&'a RawValue>,
@@ -454,33 +473,29 @@ impl DeltaSlot<'_> {
 
     // Check the generation under the same write lock used to publish.
     fn publish(&self, app: &App, generation: u64, snapshot: &Arc<DeltaSnapshot>) -> bool {
-        let current = || app.views.generation() == generation;
-        let valid = snapshot.incidents_raw.is_some();
-        match self {
-            Self::Global(full) => {
-                let mut cache = write_snapshot(app);
-                if !current() {
-                    return false;
-                }
-                if valid {
-                    cache[usize::from(*full)].delta = Some(snapshot.clone());
-                }
+        // Both caches must recheck generation *after* acquiring the
+        // write lock. A failed rebuild is never a cacheable empty fleet.
+        fn update<T>(app: &App, generation: u64, snap: &Arc<DeltaSnapshot>, mut cache: T,
+                     slot: impl FnOnce(&mut T) -> &mut super::Frame) -> bool {
+            let current = app.views.generation() == generation;
+            if current && snap.incidents_raw.is_some() {
+                slot(&mut cache).delta = Some(Arc::clone(snap));
             }
+            current
+        }
+        match self {
+            Self::Global(full) => update(app, generation, snapshot, write_snapshot(app),
+                |slots| &mut slots[usize::from(*full)]),
             Self::Scoped { key, .. } => {
-                let mut cache = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
-                if !current() {
-                    return false;
-                }
-                if valid {
-                    let at = snapshot.at_ms;
-                    let slot = super::Frame::scoped_slot(&mut cache, key.clone(), |f| {
+                let cache = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
+                let at = snapshot.at_ms;
+                update(app, generation, snapshot, cache, |slots| {
+                    super::Frame::scoped_slot(slots, key.clone(), |f| {
                         f.fresh(at) || f.delta.as_ref().is_some_and(|d| d.fresh(at))
-                    });
-                    slot.delta = Some(snapshot.clone());
-                }
+                    })
+                })
             }
         }
-        true
     }
 
     fn get(self, app: &App) -> Arc<DeltaSnapshot> {
@@ -513,13 +528,16 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Byte
         return snap.initial(incidents);
     };
 
-    let mut upserts = Vec::new();
+    let same = Arc::ptr_eq(&previous, &snap.hashes);
     let mut removed = Vec::new();
-    if !Arc::ptr_eq(&previous, &snap.hashes) {
-        upserts.extend(snap.nodes.iter().filter_map(|entry| entry.change(&previous)));
+    if !same {
         removed.extend(previous.keys().filter(|id| !snap.hashes.contains_key(*id)).copied());
         removed.sort_unstable();
     }
+    let upserts = Changes {
+        nodes: if same { &[] } else { &snap.nodes },
+        prior: &previous,
+    };
 
     StreamFrame::Delta {
         admin: snap.admin,
@@ -566,62 +584,61 @@ impl StreamCursor {
     }
 }
 
-#[test]
-fn switching_audience_starts_a_fresh_filtered_snapshot() -> anyhow::Result<()> {
-    let app = App::for_test(db::Db::open(":memory:")?);
-    for group in ["north", "south"] {
-        let node = db::Node {
-            name: group.into(),
-            group: group.into(),
-            public: group == "north",
-            ..Default::default()
-        };
-        app.db.create_node(&node, group)?;
-    }
-    let frame = DeltaSlot::Global(false).get(&app);
-    let mut reader = DeltaState::default();
-    let first = diff_delta_snapshot(&frame, &mut reader);
-    assert!(frame.snapshot_json.get().is_some());
-    let tick = DeltaSlot::Global(false).rebuild(&app, Utc::now().timestamp_millis());
-    let changes = diff_delta_snapshot(&tick, &mut reader);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(changes.as_str())?["type"], "delta");
-    assert!(tick.snapshot_json.get().is_none());
-    assert_eq!(first.as_str(), diff_delta_snapshot(&frame, &mut DeltaState::default()).as_str());
+scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
+    switching_audience_starts_a_fresh_filtered_snapshot {
+        for group in ["north", "south"] {
+            let node = db::Node {
+                name: group.into(),
+                group: group.into(),
+                public: group == "north",
+                ..Default::default()
+            };
+            app.db.create_node(&node, group)?;
+        }
+        let frame = DeltaSlot::Global(false).get(&app);
+        let mut reader = DeltaState::default();
+        let first = diff_delta_snapshot(&frame, &mut reader);
+        assert!(frame.snapshot_json.get().is_some());
+        let tick = DeltaSlot::Global(false).rebuild(&app, Utc::now().timestamp_millis());
+        let changes = diff_delta_snapshot(&tick, &mut reader);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(changes.as_str())?["type"], "delta");
+        assert!(tick.snapshot_json.get().is_none());
+        assert_eq!(first.as_str(), diff_delta_snapshot(&frame, &mut DeltaState::default()).as_str());
 
-    let viewer = |group: &str| Audience::Scoped(SessionMeta {
-        expires_at: i64::MAX,
-        user_id: 1,
-        username: "reader".into(),
-        role: "viewer".into(),
-        allowed_groups: group.into(),
-    });
-    let mut cursor = StreamCursor::default();
-    let mut read = |audience, gzip| -> anyhow::Result<serde_json::Value> {
-        Ok(match cursor.next(&app, &audience, gzip).unwrap() {
-            Message::Text(text) if !gzip => serde_json::from_str(text.as_str())?,
-            Message::Binary(blob) if gzip => {
-                serde_json::from_reader(flate2::read::GzDecoder::new(blob.as_ref()))?
-            }
-            other => panic!("unexpected frame: {other:?}"),
-        })
-    };
-    let admin = read(Audience::Admin, false)?;
-    assert_eq!(admin["nodes"].as_array().unwrap().len(), 2);
-    assert_eq!(admin["admin"], true);
-    for (audience, group) in [
-        (viewer("north"), "north"),
-        (viewer("south"), "south"),
-        (Audience::Public, "north"),
-    ] {
-        let frame = read(audience.clone(), true)?;
-        assert_eq!(frame["type"], "snapshot");
-        assert_eq!(frame["admin"], false);
-        assert_eq!(frame["nodes"].as_array().unwrap().len(), 1);
-        assert_eq!(frame["nodes"][0]["name"], group);
-        assert_eq!(read(audience, false)?["type"], "delta");
+        let viewer = |group: &str| Audience::Scoped(SessionMeta {
+            expires_at: i64::MAX,
+            user_id: 1,
+            username: "reader".into(),
+            role: "viewer".into(),
+            allowed_groups: group.into(),
+        });
+        let mut cursor = StreamCursor::default();
+        let mut read = |audience, gzip| -> anyhow::Result<serde_json::Value> {
+            Ok(match cursor.next(&app, &audience, gzip).unwrap() {
+                Message::Text(text) if !gzip => serde_json::from_str(text.as_str())?,
+                Message::Binary(blob) if gzip => {
+                    serde_json::from_reader(flate2::read::GzDecoder::new(blob.as_ref()))?
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            })
+        };
+        let admin = read(Audience::Admin, false)?;
+        assert_eq!(admin["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(admin["admin"], true);
+        for (audience, group) in [
+            (viewer("north"), "north"),
+            (viewer("south"), "south"),
+            (Audience::Public, "north"),
+        ] {
+            let frame = read(audience.clone(), true)?;
+            assert_eq!(frame["type"], "snapshot");
+            assert_eq!(frame["admin"], false);
+            assert_eq!(frame["nodes"].as_array().unwrap().len(), 1);
+            assert_eq!(frame["nodes"][0]["name"], group);
+            assert_eq!(read(audience, false)?["type"], "delta");
+        }
     }
-    Ok(())
-}
+});
 
 async fn run_stream(app: Shared, mut socket: WebSocket, subscription: Subscription) {
     let Subscription { session, gzip, incremental, _slot } = subscription;

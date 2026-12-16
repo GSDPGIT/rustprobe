@@ -1,6 +1,6 @@
 import { observeSize } from "@/lib/lifetime"
 import { cn } from "@/lib/classNames"
-import { Action, Inline, FlexItem, Flow, Stack } from "@/components/Layout"
+import { Action, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
 import { useEffect, useId, useMemo, useState } from "preact/hooks"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
@@ -295,32 +295,30 @@ export function SyncChartCard({
   onPointerLeave: () => void; onDblClick?: () => void; children: ComponentChildren
 }) {
   const baseY = height - PLOT_PAD.b
-  return (
-    <Flow column align="stretch" gap={0} className="surface p-3.5">
-      <Flow split align="start" className="mb-2">
-        <FlexItem>
-          {chartTitle(title)}
-          <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
-        </FlexItem>
-        {headerExtra}
-      </Flow>
-      <PlotBox measure={measureRef}>
-        {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
-          <PlotTip detail={popover.resource} left={tipOnLeft(syncX, panelW)} ts={activeTs}>
-            <Stack space={0.5}>
-              {tooltip.map(({ label, color, val }) => tipLine(label, label, color, val))}
-            </Stack>
-          </PlotTip>
-        )}
-        <Plot width={panelW} height={height}
-          onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
-          onPointerCancel={onPointerLeave} onPointerLeave={onPointerLeave} onDblClick={onDblClick}>
-          <PlotAxes width={panelW} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yTicks} />
-          {children}
-          <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
-        </Plot>
-      </PlotBox>
-    </Flow>
+  return flow({ column: true, align: "stretch", gap: 0, className: "surface p-3.5" },
+    <Flow split align="start" className="mb-2">
+      <FlexItem>
+        {chartTitle(title)}
+        <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
+      </FlexItem>
+      {headerExtra}
+    </Flow>,
+    <PlotBox measure={measureRef}>
+      {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
+        <PlotTip detail={popover.resource} left={tipOnLeft(syncX, panelW)} ts={activeTs}>
+          <Stack space={0.5}>
+            {tooltip.map(({ label, color, val }) => tipLine(label, label, color, val))}
+          </Stack>
+        </PlotTip>
+      )}
+      <Plot width={panelW} height={height}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+        onPointerCancel={onPointerLeave} onPointerLeave={onPointerLeave} onDblClick={onDblClick}>
+        <PlotAxes width={panelW} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yTicks} />
+        {children}
+        <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
+      </Plot>
+    </PlotBox>,
   )
 }
 

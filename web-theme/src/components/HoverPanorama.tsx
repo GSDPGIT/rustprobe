@@ -1,6 +1,6 @@
 import { useTimeRange } from "@/components/TimeRange"
 import { useEscape, useSeries } from "@/lib/lifetime"
-import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
+import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren, inlineRow } from "@/components/Layout"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
@@ -162,10 +162,13 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
                         const isOk = u.status === "ok", isOrg = u.status === "org", cross = isCrossRegionUnlock(node, u), isNative = ipNativeStatus(node)?.kind === "native"
                         const tip = isOk ? (cross ? "跨区 / DNS 解锁" : isNative ? "原生全量解锁" : "全量解锁") : isOrg ? "仅自制剧解锁" : "未解锁"
                         const cls = isOk ? (cross ? "bg-brand/12 text-brand ring-brand/28" : "bg-online/12 text-online ring-online/28") : isOrg ? "bg-warn/12 text-warn ring-warn/28" : "bg-muted/70 text-muted-foreground line-through opacity-75 ring-border"
-                        return (
-                          <Inline key={`${u.service}-${i}`} title={`${u.service}${u.region ? ` (${u.region})` : ""}: ${tip}`} className={cn("rounded-md px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", cls)}>
-                            <span>{unlockShortLabel(u)}</span>{isOrg && <span className="text-[9px] opacity-85">自制</span>}
-                          </Inline>
+                        return inlineRow({
+                          key: `${u.service}-${i}`,
+                          title: `${u.service}${u.region ? ` (${u.region})` : ""}: ${tip}`,
+                          className: cn("rounded-md px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset", cls),
+                        },
+                          <span>{unlockShortLabel(u)}</span>,
+                          isOrg && <span className="text-[9px] opacity-85">自制</span>,
                         )
                       })}
                     </Flow>

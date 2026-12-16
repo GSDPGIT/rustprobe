@@ -195,7 +195,7 @@ pub async fn run_agent_loop(
                 eprintln!("signed operations unavailable: {err:#}");
                 ops::OpsIdentity::default()
             },
-            |id| ops::OpsIdentity::new(&cfg.hub.token, &cfg.hub.url, &id),
+            |id| ops::identity_for(&cfg.hub.token, &cfg.hub.url, &id),
         ),
         _ => ops::OpsIdentity::default(),
     };
@@ -685,17 +685,17 @@ impl Replies {
     }
 }
 
-#[test]
-fn initial_hello_keeps_flat_capacity_fields_in_both_formats() -> Result<()> {
-    let facts = Facts { hostname: "edge".into(), ..Facts::default() };
-    let capacities = collect::Capacities { mem_total: 13, swap_total: 2, disk_total: 55 };
-    let hello = facts.hello(capacities);
-    let json = serde_json::to_value(&hello)?;
-    assert_eq!(json["hostname"], "edge");
-    assert_eq!(json["mem_total"], 13);
-    assert_eq!(json["swap_total"], 2);
-    assert_eq!(json["disk_total"], 55);
-    assert!(json.get("capacities").is_none());
-    assert_eq!(cbor_wire::decode(&cbor_wire::encode(&json)?)?, json);
-    Ok(())
-}
+scenarios!(@group check {
+    initial_hello_keeps_flat_capacity_fields_in_both_formats {
+        let facts = Facts { hostname: "edge".into(), ..Facts::default() };
+        let capacities = collect::Capacities { mem_total: 13, swap_total: 2, disk_total: 55 };
+        let hello = facts.hello(capacities);
+        let json = serde_json::to_value(&hello)?;
+        assert_eq!(json["hostname"], "edge");
+        assert_eq!(json["mem_total"], 13);
+        assert_eq!(json["swap_total"], 2);
+        assert_eq!(json["disk_total"], 55);
+        assert!(json.get("capacities").is_none());
+        assert_eq!(cbor_wire::decode(&cbor_wire::encode(&json)?)?, json);
+    }
+});

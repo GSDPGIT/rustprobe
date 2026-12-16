@@ -1,6 +1,6 @@
 import { FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Modal } from "@/components/ui/ModalFrame"
-import { Badge, Button, Card, Input } from "@/components/ui"
+import { Badge, Button, Input, panelCard } from "@/components/ui"
 import { writeSettings } from "@/lib/siteOptions"
 import { savedNotice, showFailure, usePendingAction } from "@/lib/useDialogSave"
 import { useState } from "react"
@@ -84,38 +84,36 @@ export default function Themes() {
       <Columns gap={3} className="items-start">
         {items.map((it) => {
           const httpSrc = it.url && /^https?:\/\//i.test(it.url.trim())
-          return (
-            <Card key={it.short} className="gap-4 p-5 wrap-anywhere">
-              {it.preview && (
-                <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(it)}>
-                  <img src={`/api/themes/${it.short}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
-                </button>
-              )}
-              <Flow align="start" gap={3}>
-                <FlexItem grow>
-                  <Flow align="baseline">
-                    <h3 className="font-medium">{it.name}</h3>
-                    {it.selected && <Badge>当前</Badge>}
-                    {it.builtin && <Badge variant="secondary" className="font-normal">内置</Badge>}
-                  </Flow>
-                  <p className="mt-1 text-sm text-muted-foreground">{it.description}</p>
-                </FlexItem>
-                <Flow fixed gap={1}>
-                  <Button size="sm" variant={it.selected ? "secondary" : "default"} disabled={it.selected} onClick={() => void pickTheme(it.short)}>{it.selected ? "使用中" : "使用"}</Button>
-                  {configFields(it.config).length > 0 && <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => void loadSettings(it)}><SlidersHorizontal /></Button>}
-                  {!it.builtin && it.url.startsWith("https://github.com/") && (
-                    <Button size="icon" variant="ghost" title="从 GitHub 更新" aria-label="从 GitHub 更新" disabled={Boolean(job)} onClick={() => checkUpgrade(it)}>
-                      <RefreshCw className={job === `update:${it.short}` ? "animate-spin" : ""} />
-                    </Button>
-                  )}
-                  {!it.builtin && <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={Boolean(job)} onClick={() => setRemoving(it)}><Trash2 /></Button>}
+          return panelCard({ key: it.short, className: "gap-4 p-5 wrap-anywhere" },
+            it.preview && (
+              <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(it)}>
+                <img src={`/api/themes/${it.short}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
+              </button>
+            ),
+            <Flow align="start" gap={3}>
+              <FlexItem grow>
+                <Flow align="baseline">
+                  <h3 className="font-medium">{it.name}</h3>
+                  {it.selected && <Badge>当前</Badge>}
+                  {it.builtin && <Badge variant="secondary" className="font-normal">内置</Badge>}
                 </Flow>
+                <p className="mt-1 text-sm text-muted-foreground">{it.description}</p>
+              </FlexItem>
+              <Flow fixed gap={1}>
+                <Button size="sm" variant={it.selected ? "secondary" : "default"} disabled={it.selected} onClick={() => void pickTheme(it.short)}>{it.selected ? "使用中" : "使用"}</Button>
+                {configFields(it.config).length > 0 && <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => void loadSettings(it)}><SlidersHorizontal /></Button>}
+                {!it.builtin && it.url.startsWith("https://github.com/") && (
+                  <Button size="icon" variant="ghost" title="从 GitHub 更新" aria-label="从 GitHub 更新" disabled={Boolean(job)} onClick={() => checkUpgrade(it)}>
+                    <RefreshCw className={job === `update:${it.short}` ? "animate-spin" : ""} />
+                  </Button>
+                )}
+                {!it.builtin && <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={Boolean(job)} onClick={() => setRemoving(it)}><Trash2 /></Button>}
               </Flow>
-              <p className="tnum text-xs text-muted-foreground">
-                {it.author} · {it.version}
-                {httpSrc && <>{" · "}<a className="hover:underline" href={it.url.trim()} target="_blank" rel="noreferrer">源码</a></>}
-              </p>
-            </Card>
+            </Flow>,
+            <p className="tnum text-xs text-muted-foreground">
+              {it.author} · {it.version}
+              {httpSrc && <>{" · "}<a className="hover:underline" href={it.url.trim()} target="_blank" rel="noreferrer">源码</a></>}
+            </p>,
           )
         })}
       </Columns>

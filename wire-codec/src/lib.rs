@@ -11,6 +11,24 @@ pub mod telemetry;
 
 pub use decode::{decode, Receiver};
 
+// Unlike sparse metrics, an identity requires both fields on the wire.
+// Default only represents an unconfigured local agent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpsIdentity {
+    pub node: String,
+    pub deployment: String,
+}
+
+// The CLI, relay and agent all exchange this same opaque envelope.
+// Only older senders may omit the public key.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SignedCommand {
+    pub payload_b64: String,
+    pub sig_b64: String,
+    #[serde(default)]
+    pub pubkey_b64: String,
+}
+
 /// Standard RFC 8949 Self-Described CBOR Tag `55799` (`0xd9f7`) 3-byte prefix.
 pub const SELF_DESCRIBED_CBOR_PREFIX: [u8; 3] = [0xD9, 0xD9, 0xF7];
 

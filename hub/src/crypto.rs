@@ -8,7 +8,8 @@
 //!    created automatically with `0600` permissions on Unix);
 //! 3. Ephemeral 32 random bytes for `:memory:` databases.
 
-use std::fs::{self, OpenOptions};
+use crate::storage_io::{private_file, restrict_owner_file};
+use std::fs;
 use std::io::{ErrorKind, Write};
 
 use anyhow::{anyhow, Result};
@@ -110,29 +111,6 @@ pub(crate) fn equal_digest(left: &[u8; 32], right: &[u8; 32]) -> bool {
 
 pub(crate) fn sha256_bytes(input: impl AsRef<[u8]>) -> [u8; 32] {
     Sha256::digest(input).into()
-}
-
-// New keys, restores and upload chunks must be owner-only from creation.
-pub(crate) fn private_options() -> OpenOptions {
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts
-}
-
-pub(crate) fn private_file(path: impl AsRef<std::path::Path>) -> std::io::Result<fs::File> {
-    private_options().write(true).create_new(true).open(path)
-}
-
-// Apply the same owner-only policy to the key, database and WAL sidecars.
-pub(crate) fn restrict_owner_file(path: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 fn load_or_write_key_file(path: &str, ensure_new_key_safe: impl FnOnce() -> Result<()>) -> Result<[u8; 32]> {

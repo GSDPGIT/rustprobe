@@ -221,7 +221,7 @@ enum Audience {
 }
 
 // Keep the age on the wire but out of the change fingerprint.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy)]
 pub(super) struct Presence {
     pub id: i64,
     pub online: bool,
@@ -230,6 +230,13 @@ pub(super) struct Presence {
 }
 
 impl Presence {
+    pub(super) fn write<M: SerializeMap>(&self, out: &mut M) -> Result<(), M::Error> {
+        out.serialize_entry("id", &self.id)?;
+        out.serialize_entry("online", &self.online)?;
+        out.serialize_entry("last_seen", &self.last_seen)?;
+        out.serialize_entry("last_seen_ago", &self.last_seen_ago)
+    }
+
     fn at(node: &Node, live: Option<&Agent>, timestamp: i64) -> Self {
         let reported = live.and_then(Agent::reported_at);
         let seen = reported.unwrap_or(node.last_seen);
