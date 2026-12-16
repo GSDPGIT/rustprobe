@@ -22,7 +22,7 @@ macro_rules! validate {
         if $valid {
             Ok::<(), anyhow::Error>(())
         } else {
-            Err(anyhow::Error::new($crate::Shown(format!($($message)+))))
+            Err(anyhow::Error::msg($crate::Shown(format!($($message)+))))
         }
     };
 }

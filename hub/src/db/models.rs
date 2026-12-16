@@ -384,6 +384,7 @@ macro_rules! traffic_model {
                     "t.month_start" $(, ", t.", stringify!($day))+)
             };
         }
+        pub(super) use counter_columns;
     };
 }
 
@@ -392,8 +393,6 @@ traffic_model! {
     period: month_rx, month_tx;
     day: day_rx, day_tx
 }
-
-pub(super) use counter_columns;
 
 impl Traffic {
     // The list projection supplies a day-match flag after the counters.
