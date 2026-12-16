@@ -429,12 +429,9 @@ async fn inspect_verified_certificate(addr: SocketAddr, domain: &str) -> Result<
     tokio::time::timeout(Duration::from_secs(8), async {
         let stream = TcpStream::connect(addr).await?;
         let verified = tokio_rustls::TlsConnector::from(config.clone()).connect(server_name, stream).await?;
-        let leaf = verified
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .ok_or_else(|| anyhow!("TLS server did not present a certificate"))?;
+        let (_, session) = verified.get_ref();
+        let chain = session.peer_certificates().unwrap_or_default();
+        let leaf = chain.first().ok_or_else(|| anyhow!("TLS server did not present a certificate"))?;
         parse_x509_not_after(leaf.as_ref())
     })
     .await

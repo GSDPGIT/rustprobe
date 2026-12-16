@@ -77,7 +77,7 @@ pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     super::read_optional(conn, "SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0))
 }
 
-pub(super) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     let sql = "INSERT INTO setting (key, value) VALUES (?1, ?2)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value";
     apply_sql(conn, sql, [key, value])
@@ -213,14 +213,13 @@ pub(super) fn visit_encrypted_credentials(
         ("webpush_sub", &["p256dh", "auth"]),
         ("webpush_subscription", &["p256dh", "auth"]),
     ];
-    for (table, cols) in CRED_COLUMNS {
+    CRED_COLUMNS.into_iter().try_for_each(|(table, cols)| {
         let present = columns_of(conn, table)?;
-        for col in cols.iter().filter(|c| present.contains(**c)) {
-            let mut stmt = conn.prepare(&format!("SELECT {col} FROM {table} WHERE {col} GLOB 'enc:v1:*'"))?;
-            walk(&mut stmt, [], |row| on_entry(table, row.get_ref(0)?.as_str()?))?;
-        }
-    }
-    Ok(())
+        cols.iter().filter(|c| present.contains(**c)).try_for_each(|col| {
+            let sql = format!("SELECT {col} FROM {table} WHERE {col} GLOB 'enc:v1:*'");
+            walk(&mut conn.prepare(&sql)?, [], |row| on_entry(table, row.get_ref(0)?.as_str()?))
+        })
+    })
 }
 
 pub(super) fn check_encrypted_credentials(conn: &Connection, keyring: &Keyring) -> Result<()> {
@@ -500,11 +499,8 @@ impl Changes<'_> {
         let columns = match self.columns.entry(table) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let names: HashSet<_> = read_rows(self.conn, TABLE_COLUMNS, [table], |row| {
-                    let mut name: String = row.get(0)?;
-                    name.make_ascii_lowercase();
-                    Ok(name)
-                })?;
+                let query = "SELECT lower(name) FROM pragma_table_info(?1)";
+                let names: HashSet<String> = read_rows(self.conn, query, [table], |row| row.get(0))?;
                 if optional && names.is_empty() {
                     return Ok(());
                 }

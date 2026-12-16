@@ -37,26 +37,26 @@ impl Package {
         self.append(path, std::io::repeat(0).take(size), size, 0o644);
     }
 
-    fn append(&mut self, path: &str, data: impl std::io::Read, size: u64, mode: u32) {
+    fn header(kind: EntryType, size: u64, mode: u32) -> Header {
         let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
         header.set_mode(mode);
         header.set_size(size);
+        header
+    }
+
+    fn append(&mut self, path: &str, data: impl std::io::Read, size: u64, mode: u32) {
+        let mut header = Self::header(EntryType::Regular, size, mode);
         self.0.append_data(&mut header, path, data).expect("append test file");
     }
 
     pub(super) fn directory(&mut self, path: &str) {
-        let mut header = Header::new_gnu();
-        header.set_entry_type(EntryType::Directory);
-        header.set_mode(0o755);
-        header.set_size(0);
+        let mut header = Self::header(EntryType::Directory, 0, 0o755);
         self.0.append_data(&mut header, path, std::io::empty()).expect("append test directory");
     }
 
     pub(super) fn symlink(&mut self, path: &str, target: &str) {
-        let mut header = Header::new_gnu();
-        header.set_entry_type(EntryType::Symlink);
-        header.set_size(0);
-        header.set_mode(0o777);
+        let mut header = Self::header(EntryType::Symlink, 0, 0o777);
         self.0.append_link(&mut header, path, target).expect("append test symlink");
     }
 

@@ -767,16 +767,13 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             )?;
         }
 
-        if let Some(raw_theme) = cfg.theme_config {
-            let clean = sanitize_theme_config(raw_theme, true)?;
-            let key = format!("theme_config:{active_theme}");
-            let serialized = Value::Object(clean).to_string();
-            tx.execute(
-                "INSERT INTO setting (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                rusqlite::params![key, serialized],
-            )?;
+        match cfg.theme_config {
+            Some(raw) => {
+                let clean = Value::Object(sanitize_theme_config(raw, true)?);
+                crate::db::put_setting(tx, &format!("theme_config:{active_theme}"), &clean.to_string())
+            }
+            None => Ok(()),
         }
-        Ok(())
     })?;
     if !changed_nodes.is_empty() {
         crate::agent_ws::push_node_config(app, &changed_nodes);
@@ -810,19 +807,19 @@ fn upsert(
     insert: impl FnOnce() -> Result<i64>,
 ) -> Result<()> {
     match index.get(key) {
-        Some(&id) => { update(id)?; }
-        None => { index.insert(key.to_owned(), insert()?); }
+        Some(&id) => update(id).map(drop),
+        None => insert().map(|id| { index.insert(key.to_owned(), id); }),
     }
-    Ok(())
 }
 
+// Load existing records in ID order within each table, rejecting ambiguous names before
+// applying any changes. Never use a last-write-wins map for stored records.
 fn config_ids(tx: &rusqlite::Transaction<'_>, table: &str, key: &str) -> Result<HashMap<String, i64>> {
-    // Table and key are constants chosen by the importer.
     let mut query = tx.prepare(&format!("SELECT {key}, id FROM {table} ORDER BY id"))?;
-    let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+    let mut rows = query.query([])?;
     let mut ids = HashMap::new();
-    for entry in rows {
-        let (name, id) = entry?;
+    while let Some(row) = rows.next()? {
+        let (name, id) = (row.get::<_, String>(0)?, row.get(1)?);
         match ids.entry(name) {
             Entry::Vacant(slot) => { slot.insert(id); }
             Entry::Occupied(slot) => bail!("现有配置名称不唯一，无法安全匹配 {table}：{}", slot.key()),
@@ -846,12 +843,12 @@ input_models! {
 impl ExportQuery {
     fn render(self, db: &Db) -> Result<(&'static str, &'static str, String)> {
         let snapshot = build_export_config(db)?;
-        if self.format.eq_ignore_ascii_case("json") {
-            let body = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
-            Ok(("application/json; charset=utf-8", "rustprobe-gitops.json", body))
-        } else {
-            let body = to_yaml_string(&snapshot)?;
-            Ok(("text/yaml; charset=utf-8", "rustprobe-gitops.yaml", body))
+        match self.format.as_str() {
+            fmt if fmt.eq_ignore_ascii_case("json") => {
+                let body = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+                Ok(("application/json; charset=utf-8", "rustprobe-gitops.json", body))
+            }
+            _ => to_yaml_string(&snapshot).map(|body| ("text/yaml; charset=utf-8", "rustprobe-gitops.yaml", body)),
         }
     }
 }

@@ -139,9 +139,8 @@ macro_rules! projections {
 
 macro_rules! metered {
     ($fields:expr, $filter:literal) => {
-        concat!("SELECT ", $fields, ", ", self::counter_columns!(),
-            ", t.day_start = ?1, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
-             FROM node n LEFT JOIN traffic t ON t.node_id = n.id", $filter, " ORDER BY sort, id")
+        concat!("SELECT ", $fields, ", ", self::counter_columns!("t.day_start = ?1"),
+            " FROM node n LEFT JOIN traffic t ON t.node_id = n.id", $filter, " ORDER BY sort, id")
     };
 }
 
@@ -411,8 +410,13 @@ macro_rules! traffic_model {
             $(pub $total: i64,)+
         }
 
-        // The active queries append a day-match flag to the raw columns.
+        // Fleet reads append a day match, the writer needs the actual day.
+        // Keep both projections in lockstep with the billing schedule decoder.
         macro_rules! counter_columns {
+            ($day_key:literal) => {
+                concat!(counter_columns!(), ", ", $day_key,
+                        ", n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone")
+            };
             () => {
                 concat!($("t.", stringify!($total), ", ",)+
                         $("t.", stringify!($month), ", ",)+
@@ -422,6 +426,10 @@ macro_rules! traffic_model {
         pub(super) use counter_columns;
 
         impl Traffic {
+            pub(super) const WIDTH: usize = [
+                $(stringify!($total),)+ $(stringify!($month),)+ stringify!($start), $(stringify!($day),)+
+            ].len();
+
             pub(crate) fn live(&self, node: &Node) -> LiveMeters {
                 LiveMeters {
                     mute_until: node.mute_until,
@@ -810,13 +818,7 @@ pub(crate) fn deser_id_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
         _ => return Err(serde::de::Error::custom("expected array of node ids or CSV string")),
     };
     ids.retain(|&id| id > 0);
-    Ok(Some(sorted_selection(ids)))
-}
-
-pub(crate) fn sorted_selection<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    Ok(Some(crate::sorted_selection(ids)))
 }
 
 editor_input! {

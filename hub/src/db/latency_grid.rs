@@ -182,33 +182,29 @@ impl Db {
             let rows = hosts.query_and_then((include_private, scope), |host| -> Result<Value> {
                 let id: i64 = host.get(0)?;
                 let mut distributions = BTreeMap::<i64, Distribution>::new();
-                let mut boundary = start;
-                if hourly {
-                    let last = latest.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
-                    boundary = detail_start(start, rolled_until, last);
-                }
-                if boundary > start {
-                    walk(&mut hours_query, [id, start, boundary], |row| {
-                        let key = row.get(0)?;
-                        if catalog.jitter.contains_key(&key) {
-                            let count = |col: usize| row.get::<_, i64>(col).map(|v| v.max(0) as u64);
-                            distributions.entry(key).or_default().hour(
-                                count(1)?,
-                                count(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                            );
+                let boundary = match hourly {
+                    true => detail_start(start, rolled_until, latest.query_row([id], |row| row.get(0))?),
+                    false => start,
+                };
+                // Filter inactive tasks before decoding any latency or weight.
+                let mut add = |row: &Row<'_>, archived: bool| -> Result<()> {
+                    let task = row.get(0)?;
+                    if catalog.jitter.contains_key(&task) {
+                        let data = distributions.entry(task).or_default();
+                        match archived {
+                            false => data.sample(row.get(1)?),
+                            true => {
+                                let count = |col: usize| row.get::<_, i64>(col).map(|v| v.max(0) as u64);
+                                data.hour(count(1)?, count(2)?, row.get(3)?, row.get(4)?);
+                            }
                         }
-                        Ok(())
-                    })?;
-                }
-                walk(&mut detail_query, [id, boundary], |row| {
-                    let key = row.get(0)?;
-                    if catalog.jitter.contains_key(&key) {
-                        distributions.entry(key).or_default().sample(row.get(1)?);
                     }
                     Ok(())
-                })?;
+                };
+                if boundary > start {
+                    walk(&mut hours_query, [id, start, boundary], |row| add(row, true))?;
+                }
+                walk(&mut detail_query, [id, boundary], |row| add(row, false))?;
                 let mut index = serde_json::Map::new();
                 for (task, data) in distributions {
                     if let Some(stats) = data.finish(catalog.jitter[&task]) {

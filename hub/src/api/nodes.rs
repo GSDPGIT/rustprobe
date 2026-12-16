@@ -301,7 +301,7 @@ pub async fn update_node_as(
 }
 
 fn selection(ids: Vec<i64>) -> Option<Vec<i64>> {
-    (!ids.is_empty()).then(|| db::sorted_selection(ids))
+    (!ids.is_empty()).then(|| crate::sorted_selection(ids))
 }
 
 // Route shape, not selection length, determines the response contract.

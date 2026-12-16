@@ -141,8 +141,7 @@ impl Zone {
             let names = rows.filter_map(|line| line.split('\t').nth(2));
             list.extend(names.filter(|key| is_valid_iana_name(key)).map(String::from));
         }
-        list.sort_unstable();
-        list.dedup();
+        let mut list = crate::sorted_selection(list);
         if root.join("UTC").is_file() {
             list.insert(0, "UTC".to_owned());
         }

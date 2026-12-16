@@ -64,12 +64,6 @@ impl SweepClock {
     }
 }
 
-#[derive(Default)]
-struct Presence {
-    absent: Option<i64>,
-    returned: Option<i64>,
-}
-
 enum Reachability {
     Unchanged,
     Down(i64),
@@ -78,8 +72,10 @@ enum Reachability {
 
 // The steady clock measures grace and flap windows. Only persisted timestamps
 // and display durations use wall time, which can jump between sweeps.
-impl Presence {
-    fn observe(&mut self, sample: &Sample<'_>, steady: i64, grace: i64, armed: bool) -> Reachability {
+impl NodeWatch {
+    fn observe(&mut self, sample: &Sample<'_>, steady: i64, cycle: &Cycle<'_>) -> Reachability {
+        let grace = cycle.policy.notify_grace * 60;
+        self.present = true;
         let node = sample.node;
         if sample.online {
             if self.absent.take().is_some_and(|start| steady - start >= grace) {
@@ -93,7 +89,7 @@ impl Presence {
             let start = *self.absent.get_or_insert(steady);
             let flapping = self.returned.is_some_and(|back| start - back < FLAP_WINDOW_SECS);
             let delay = if flapping { FLAP_GRACE_SECS } else { grace };
-            if armed && node.notify && node.down_since == 0 && steady - start >= delay {
+            if cycle.armed && node.notify && node.down_since == 0 && steady - start >= delay {
                 return Reachability::Down(node.last_seen);
             }
         }
@@ -161,7 +157,8 @@ impl Health {
 #[derive(Default)]
 struct NodeWatch {
     present: bool,
-    presence: Presence,
+    absent: Option<i64>,
+    returned: Option<i64>,
     health: Option<Box<Health>>,
 }
 
@@ -317,10 +314,12 @@ pub fn expiry_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Op
 fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
     let allowed = group_filter(app);
     let nodes = app.db.watch_nodes()?;
-    let mut upcoming: Vec<_> = nodes.iter().filter(|n| allowed(&n.group)).filter_map(|n| {
-        let (end, left) = due_within(n, zone, utc, window)?;
-        Some((end, left, n.name.as_str(), n.group.as_str()))
-    }).collect();
+    let mut upcoming = Vec::new();
+    for node in nodes.iter().filter(|n| allowed(&n.group)) {
+        if let Some((end, left)) = due_within(node, zone, utc, window) {
+            upcoming.push((end, left, node.name.as_str(), node.group.as_str()));
+        }
+    }
     upcoming.sort_unstable();
     let rows = upcoming.into_iter().map(|(exp, left, name, group)| {
         let detail = match left {
@@ -485,8 +484,7 @@ fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
     let nodes = app.db.watch_nodes()?;
     let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
-    let grace = policy.notify_grace * 60;
-    let armed = has_any_channel(app);
+    let cycle = Cycle { app, now, policy, armed: has_any_channel(app) };
     let samples: Vec<_> = {
         let agents = app.agents();
         nodes.iter().map(|node| {
@@ -497,7 +495,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
                 true => Scope::Visible,
             };
             let report = agent
-                .filter(|_| armed && scope == Scope::Visible && node.notify)
+                .filter(|_| cycle.armed && scope == Scope::Visible && node.notify)
                 .and_then(|live| live.metrics.clone());
             Sample { node, scope, online: agent.is_some(), report }
         }).collect()
@@ -507,8 +505,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     for sample in &samples {
         let node = sample.node;
         let watch = st.nodes.entry(node.id).or_default();
-        watch.present = true;
-        let (since, down) = match watch.presence.observe(sample, steady, grace, armed) {
+        let (since, down) = match watch.observe(sample, steady, &cycle) {
             Reachability::Unchanged => continue,
             Reachability::Recovered => (0, false),
             Reachability::Down(seen) => (seen.min(now), true),
@@ -529,7 +526,6 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     });
     let mut notes = Vec::new();
     changes.append_to(&mut notes, ("offline", "🔴", "离线"), ("online", "恢复在线"));
-    let cycle = Cycle { app, armed, now, policy };
     notes.extend(cycle.traffic(st, &samples)?);
     cycle.health(st, &samples, &mut notes);
     Ok(notes)

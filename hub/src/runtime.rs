@@ -154,13 +154,11 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
         let (expiry, today) = node.expiry_dates(snapshot, &hub_zone)?;
         Some((node, expiry, roll_expiry(expiry, &node.billing_cycle, today)?))
     });
-    let renewed = due.map(|(node, expiry, next)| {
+    due.map(|(node, expiry, next)| {
         app.db.set_expiry(node.id, &next.to_string())?;
         info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
         Ok((node.name.as_str(), format!("{expiry} → {next}")))
-    }).collect::<Result<Vec<_>>>()?;
-    notify::renewed(app, renewed);
-    Ok(())
+    }).collect::<Result<Vec<_>>>().map(|renewed| notify::renewed(app, renewed))
 }
 
 pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {

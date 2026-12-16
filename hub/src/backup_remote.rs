@@ -245,17 +245,8 @@ async fn upload_telegram(app: &Shared, filename: &str, backup: &BackupFile) -> R
         .part("document", file);
     let url = format!("https://api.telegram.org/bot{token_clean}/sendDocument");
     // reqwest errors include request URLs; keep the bot token out of status logs.
-    let resp = tokio::time::timeout(
-        UPLOAD_TIMEOUT,
-        crate::egress::backup_client()?.post(&url).multipart(form).send(),
-    )
-    .await
-    .map_err(|_| anyhow!("Telegram 上传超时"))?
-    .map_err(|error| error.without_url())?;
-
-    if !resp.status().is_success() {
-        bail!("Telegram API 返回 HTTP {}", resp.status().as_u16());
-    }
+    let request = crate::egress::backup_client()?.post(&url).multipart(form);
+    let resp = upload(request, "Telegram", "Telegram API 返回").await?;
     // Refuse an application-level failure even when HTTP reports success.
     let mut resp = resp;
     let confirmed = async {
@@ -277,6 +268,12 @@ async fn upload_telegram(app: &Shared, filename: &str, backup: &BackupFile) -> R
         .map_err(|_| anyhow!("Telegram 等待文档上传确认超时"))?
 }
 
+async fn upload(request: reqwest::RequestBuilder, provider: &str, service: &str) -> Result<reqwest::Response> {
+    let response = crate::egress::send_private(request, UPLOAD_TIMEOUT, || format!("{provider} 上传超时")).await?;
+    crate::egress::require_success(response.status(), service)?;
+    Ok(response)
+}
+
 struct BackupFile {
     scratch: ScratchDir,
     len: u64,
@@ -285,18 +282,11 @@ struct BackupFile {
 
 impl BackupFile {
     async fn put(&self, destination: reqwest::RequestBuilder, provider: &str) -> Result<()> {
-        let upload = destination
+        let request = destination
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, self.len)
-            .body(self.body().await?)
-            .send();
-        let response = tokio::time::timeout(UPLOAD_TIMEOUT, upload)
-            .await
-            .map_err(|_| anyhow!("{provider} 上传超时"))?
-            .map_err(|error| error.without_url())?;
-        let status = response.status();
-        anyhow::ensure!(status.is_success(), "{provider} 服务返回 HTTP {}", status.as_u16());
-        Ok(())
+            .body(self.body().await?);
+        upload(request, provider, &format!("{provider} 服务返回")).await.map(drop)
     }
 
     async fn body(&self) -> Result<reqwest::Body> {

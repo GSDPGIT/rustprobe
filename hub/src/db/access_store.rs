@@ -37,7 +37,7 @@ impl<'a> SessionGrant<'a> {
         expected_name: &str,
         expected_hash: &str,
     ) -> Result<Option<SessionMeta>> {
-        db.write(TransactionBehavior::Immediate, |tx| {
+        db.immediate(|tx| {
             let inserted = apply_changed(tx,
                 "INSERT INTO session (token_hash, expires_at, user_id, username, role, allowed_groups, source)
                  SELECT ?1, ?2, id, username, role, allowed_groups, 'password'
@@ -272,7 +272,7 @@ impl Db {
     }
 
     pub(crate) fn delete_panel_user(&self, id: i64) -> Result<bool> {
-        self.write(TransactionBehavior::Deferred, |tx| {
+        self.edit(|tx| {
             apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
             apply_changed(tx, "DELETE FROM panel_user WHERE id = ?1", [id])
         })

@@ -270,17 +270,27 @@ macro_rules! define_report {
                 }
             )+
 
-            pub(super) fn carries(&self, key: &str) -> bool {
-                match key {
-                    "boot_id" => self.boot_id.as_ref().is_some_and(|v| !v.is_null() && *v != ""),
+            pub(super) fn carries(&self, field: &str) -> bool {
+                match field {
+                    "boot_id" => matches!(&self.boot_id, Some(id) if !id.is_null() && *id != ""),
                     $(stringify!($view) => self.$view.is_some(),)+
-                    _ => self.figure(key).is_some(),
+                    $(stringify!($field) => self.$field.is_some(),)+
+                    _ => false,
                 }
             }
 
-            pub(super) fn numeric_entries(&self) -> [(&'static str, &Option<Number>); [$(stringify!($field)),*].len()] {
-                [$((stringify!($field), &self.$field)),*]
+            // Fail on the first bad field without building a per-frame array
+            // of names and pointers to every counter.
+            pub(super) fn check_numbers(&self) -> Result<()> {
+                fn valid(n: &Number) -> bool {
+                    n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)
+                }
+                $(ensure!(self.$field.as_ref().is_none_or(valid), concat!("invalid report field ", stringify!($field)));)+
+                self.load.iter().flatten().all(valid).then_some(()).ok_or_else(|| anyhow::anyhow!("invalid load"))
             }
+
+            #[cfg(test)]
+            pub(super) const NUMERIC_KEYS: &'static [&'static str] = &[$(stringify!($field)),*];
 
             $(
                 pub(crate) fn $field(&self) -> Option<&Number> {
@@ -350,14 +360,6 @@ impl Report {
         (rx, tx)
     }
 
-    pub(super) fn check_numbers(&self) -> Result<()> {
-        let valid = |n: &Number| n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0);
-        for (key, value) in self.numeric_entries() {
-            ensure!(value.as_ref().is_none_or(valid), "invalid report field {key}");
-        }
-        ensure!(self.load.iter().flatten().all(valid), "invalid load");
-        Ok(())
-    }
 }
 
 // Advertise exactly the fields a connection remembers. A rejected report

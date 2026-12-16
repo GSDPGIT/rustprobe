@@ -112,18 +112,25 @@ impl Schedule {
     }
 }
 
-// Both the standalone ledger and joined fleet use the same counter layout.
-// One billing period calculation per consecutive schedule, not per node.
-fn meter(now: DateTime<Utc>, hub: &Zone, start: usize) -> impl FnMut(&Row<'_>) -> rusqlite::Result<Traffic> + '_ {
-    let mut last = None;
-    let mut period = String::new();
+// Borrow the zone for comparison: a fleet on one schedule needs only one
+// owned zone and one calendar calculation, regardless of the row count.
+fn meter(hub: &Zone, instant: DateTime<Utc>, start: usize) -> impl FnMut(&Row<'_>) -> rusqlite::Result<Traffic> + '_ {
+    let index = start + Traffic::WIDTH + 1;
+    let mut cached = None::<(Schedule, String)>;
     move |row| {
-        let schedule = Schedule::load(row, start + 8)?;
-        if last.as_ref() != Some(&schedule) {
-            period = schedule.period(now, hub);
-            last = Some(schedule);
-        }
-        Traffic::read(row, start, Some(&period))
+        let day = row.get(index)?;
+        let clock = row.get(index + 1)?;
+        let zone = row.get_ref(index + 2)?.as_str()?;
+        let matches = |(s, _): &(Schedule, String)| (s.day, s.clock, s.zone.as_str()) == (day, clock, zone);
+        let (_, period) = match cached.as_ref().filter(|last| matches(last)) {
+            Some(hit) => hit,
+            None => {
+                let schedule = Schedule { day, clock, zone: zone.to_owned() };
+                let current = schedule.period(instant, hub);
+                cached.insert((schedule, current))
+            }
+        };
+        Traffic::read(row, start, Some(period))
     }
 }
 
@@ -161,20 +168,21 @@ impl TrafficRowState {
 
 fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
     let mut statement = conn.prepare_cached(concat!(
-        "SELECT t.boot_id, t.last_rx, t.last_tx, ", counter_columns!(),
-        ", t.day_start, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone, n.last_seen,
+        "SELECT t.boot_id, t.last_rx, t.last_tx, ", counter_columns!("t.day_start"),
+        ", n.last_seen,
          (SELECT value FROM setting WHERE key = 'timezone')
          FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id = ?1"
     ))?;
-    let decode = |row: &rusqlite::Row<'_>| {
+    let decode = |row: &Row<'_>| {
+        const DAY: usize = 3 + Traffic::WIDTH;
         Ok(TrafficRowState {
             prev_boot: row.get(0)?,
             baseline: (row.get(1)?, row.get(2)?),
             counters: Traffic::read(row, 3, None)?,
-            day_start: row.get(10)?,
-            schedule: Schedule::load(row, 11)?,
-            last_seen: row.get(14)?,
-            hub_tz: row.get(15)?,
+            day_start: row.get(DAY)?,
+            schedule: Schedule::load(row, DAY + 1)?,
+            last_seen: row.get(DAY + 4)?,
+            hub_tz: row.get(DAY + 5)?,
         })
     };
     if let Some(state) = statement.query_row([node_id], decode).optional()? {
@@ -212,15 +220,17 @@ pub(crate) enum MuteResult {
 // compare-and-set condition and parameter types stay together.
 macro_rules! node_writes {
     ($($op:ident ($($arg:ident: $ty:ty),*) => $set:literal $(if $guard:literal)?;)+) => {
-        $(pub fn $op(&self, id: i64, $($arg: $ty),*) -> Result<()> {
+        $(pub fn $op(&self, id: i64, $($arg: $ty),*) -> Result<bool> {
             let sql = concat!("UPDATE node SET ", $set, " WHERE id = ?1", $(" AND ", $guard)?);
-            self.change_one(sql, (id, $($arg,)*)).map(drop)
+            self.change_one(sql, (id, $($arg,)*))
         })+
     };
 }
 
 impl Db {
     node_writes! {
+        set_node_rbl(rbl_hits: &str, checked_at: i64) => "rbl_hits = ?2, rbl_checked_at = ?3";
+        force_set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2, country_ip = ?3";
         set_expiry(date: &str) => "expires_at = ?2";
         set_down_since(ts: i64) => "down_since = ?2";
         set_ip_other(ip: &str) => "ip_other = ?2" if "ip_other <> ?2";
@@ -318,7 +328,7 @@ impl Db {
     fn metered(&self, sql: &str, filter: Option<(bool, String, String)>) -> Result<Vec<(Node, Traffic)>> {
         self.with_calendar(|conn, hub, now| {
             let today = hub.date(now).to_string();
-            let mut read = meter(now, hub, Node::WIDTH);
+            let mut read = meter(hub, now, Node::WIDTH);
             let decode = |row: &Row<'_>| Ok((Node::decode(row, &self.keyring)?, read(row).unwrap_or_default()));
             match filter {
                 Some((all, ids, groups)) => read_rows(conn, sql, (today, all, ids, groups), decode),
@@ -492,17 +502,10 @@ impl Db {
         Sequence::Nodes.store(tx, &kept)
     }
 
-    pub(crate) fn set_node_rbl(&self, id: i64, rbl_hits: &str, checked_at: i64) -> Result<bool> {
-        self.change_one(
-            "UPDATE node SET rbl_hits = ?2, rbl_checked_at = ?3 WHERE id = ?1",
-            (id, rbl_hits, checked_at),
-        )
-    }
-
     pub(crate) fn reorder(&self, list: Sequence, ids: &[i64]) -> Result<()> {
         let mut seen = HashSet::with_capacity(ids.len());
         require!(ids.iter().all(|id| seen.insert(id)), "排序里有重复的条目");
-        self.write(TransactionBehavior::Deferred, |tx| {
+        self.edit(|tx| {
             Sequence::check_len(ids, super::table_size(tx, list.table())? as usize)?;
             list.store(tx, ids)
         })
@@ -513,7 +516,7 @@ impl Db {
     }
 
     pub(crate) fn delete_nodes(&self, ids: &[i64]) -> Result<usize> {
-        self.write(TransactionBehavior::Deferred, |tx| {
+        self.edit(|tx| {
             let selection = serde_json::to_string(ids)?;
             let execute = |sql| apply_count(tx, sql, [&selection]);
             execute("DELETE FROM ping_record WHERE node_id IN (SELECT value FROM json_each(?1))")?;
@@ -567,11 +570,6 @@ impl Db {
         Ok(read_optional(&self.current(), sql, (id, source), |row| row.get(0))?.unwrap_or(false))
     }
 
-    pub(crate) fn force_set_ip_rir_country(&self, id: i64, cc: &str, source: &str) -> Result<bool> {
-        let sql = "UPDATE node SET ip_rir_country = ?2, country_ip = ?3 WHERE id = ?1";
-        self.change_one(sql, (id, cc, source))
-    }
-
     // Always obtain the zone before the writer lock, but anchor the period
     // only after buffered reports have been flushed.
     fn with_calendar<T>(&self, read: impl FnOnce(&Connection, &Zone, DateTime<Utc>) -> T) -> T {
@@ -591,13 +589,12 @@ impl Db {
 
     fn traffic_projection<T: Default>(&self, mut include: impl FnMut(&mut T, i64, Traffic)) -> T {
         const LIST: &str = concat!(
-            "SELECT t.node_id, ", counter_columns!(),
-            ", t.day_start = ?1, n.traffic_reset_day, n.traffic_reset_time, n.billing_timezone
-             FROM traffic t JOIN node n ON n.id = t.node_id"
+            "SELECT t.node_id, ", counter_columns!("t.day_start = ?1"),
+            " FROM traffic t JOIN node n ON n.id = t.node_id"
         );
         self.with_calendar(|conn, hub, now| {
             let today = hub.date(now).to_string();
-            let mut read = meter(now, hub, 1);
+            let mut read = meter(hub, now, 1);
             let mut query = conn.prepare_cached(LIST).ok()?;
             let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?))).ok()?;
             let mut result = T::default();

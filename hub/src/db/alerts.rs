@@ -41,7 +41,7 @@ impl Db {
         let trim = "DELETE FROM alert_log WHERE id < (
                         SELECT id FROM alert_log ORDER BY id DESC LIMIT 1 OFFSET ?1
                     )";
-        self.write(TransactionBehavior::Immediate, |tx| {
+        self.immediate(|tx| {
             let id = scalar(tx, insert, (
                 crate::unix_now(), entry.event, entry.node_name,
                 entry.channel_id, entry.channel_name, entry.channel_kind,

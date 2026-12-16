@@ -175,15 +175,16 @@ fn split_sub_and_root<'a>(fqdn: &'a str, explicit_root: &'a str) -> Result<(&'a 
 // All providers share the send deadline and URL redaction. The outer
 // per-record timeout continues to bound the body and multi-request work.
 async fn dispatch(request: RequestBuilder, label: &str) -> Result<ProviderResponse> {
-    tokio::time::timeout(DDNS_TIMEOUT, request.send())
-        .await
-        .map_err(|_| anyhow!("{label} timeout"))?
-        .map_err(|err| err.without_url().into())
+    crate::egress::send_private(request, DDNS_TIMEOUT, || format!("{label} timeout")).await
 }
 
 async fn provider_json(request: RequestBuilder, label: &str) -> Result<Value> {
     let response = dispatch(request, label).await?;
     response.json().await.map_err(|err| err.without_url().into())
+}
+
+fn confirmed(ok: bool, failure: &'static str) -> Result<()> {
+    ok.then_some(()).ok_or_else(|| anyhow!("{failure}"))
 }
 
 struct Update<'a> {
@@ -226,8 +227,7 @@ impl Update<'_> {
             "proxied": existing.and_then(|row| row["proxied"].as_bool()).unwrap_or(false),
         });
         let receipt = provider_json(write.bearer_auth(token).json(&payload), label).await?;
-        anyhow::ensure!(receipt["success"].as_bool() == Some(true), "{failure}");
-        Ok(())
+        confirmed(receipt["success"].as_bool() == Some(true), failure)
     }
 
     async fn dnspod(&self, http: &reqwest::Client) -> Result<()> {
@@ -257,8 +257,7 @@ impl Update<'_> {
         };
         form.push(("value", self.ip));
         let result = provider_json(post(action).form(&form), label).await?;
-        anyhow::ensure!(result.pointer("/status/code").and_then(Value::as_str) == Some("1"), "{failure}");
-        Ok(())
+        confirmed(result.pointer("/status/code").and_then(Value::as_str) == Some("1"), failure)
     }
 
     async fn aliyun(&self, http: &reqwest::Client) -> Result<()> {
@@ -333,8 +332,7 @@ impl Update<'_> {
             }))
         };
         let status = dispatch(request, "Webhook DDNS").await?.status();
-        anyhow::ensure!(status.is_success(), "Webhook DDNS 返回 HTTP {}", status.as_u16());
-        Ok(())
+        crate::egress::require_success(status, "Webhook DDNS 返回")
     }
 }
 

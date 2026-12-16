@@ -331,7 +331,7 @@ impl Db {
     // Claim transitions atomically, even for targets that have never reported.
     // A concurrent heartbeat cannot slip between a scan and a separate update.
     pub(crate) fn expire_checks(&self, now: i64) -> Result<Vec<PushCheckRow>> {
-        let mut expired: Vec<PushCheckRow> = self.write(TransactionBehavior::Deferred, |tx| {
+        let mut expired: Vec<PushCheckRow> = self.edit(|tx| {
             read_rows(tx, PushCheckRow::EXPIRE, [now], |row| PushCheckRow::decode(row, &self.keyring, false))
         })?;
         // SQLite does not order RETURNING rows.

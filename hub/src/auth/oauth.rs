@@ -24,14 +24,14 @@ input_models! { @query
         error: String,
         error_description: String,
     }
+    GithubToken {
+        access_token: String,
+        error_description: String,
+    }
 }
 
 // Provider documents are decoded only. Validation still belongs to each provider.
 input_models! {
-    GithubToken {
-        access_token: Option<String>,
-        error_description: Option<String>,
-    }
     GhProfile {
         login: String,
         id: i64,

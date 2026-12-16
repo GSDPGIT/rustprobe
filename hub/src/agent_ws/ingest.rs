@@ -217,16 +217,24 @@ impl Reading {
         })
     }
 
-    // Neither a late flush nor a delayed close may confirm a newer arrival.
-    fn confirm(&self, slot: Option<&mut Self>) {
-        if let Some(live) = slot.filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick) {
-            live.receipt = self.receipt;
-            live.next_reset = self.next_reset;
-        }
-    }
 }
 
+// A delayed close or flush may race a new sample or a failed COMMIT.
+// Check both fences while the ledger is locked, once per successful batch.
 impl App {
+    fn confirm_readings(&self, epoch: db::ReportEpoch, saved: impl IntoIterator<Item = (i64, Reading)>) {
+        let mut pending = db::lock(&self.fleet.pending);
+        if self.db.report_epoch() == epoch {
+            for (id, reading) in saved {
+                let same = |slot: &&mut Reading| slot.transfer.arrival.tick == reading.transfer.arrival.tick;
+                if let Some(slot) = pending.get_mut(&id).filter(same) {
+                    slot.receipt = reading.receipt;
+                    slot.next_reset = reading.next_reset;
+                }
+            }
+        }
+    }
+
     fn record_transfer(&self, node: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
         let ledger = &self.fleet.pending;
         let (epoch, plan) = {
@@ -252,10 +260,7 @@ impl App {
                     current.next_reset = previous.next_reset;
                     if restart {
                         // Keep a successful close even if the new baseline fails.
-                        let mut held = db::lock(ledger);
-                        if self.db.report_epoch() == epoch {
-                            previous.confirm(held.get_mut(&node));
-                        }
+                        self.confirm_readings(epoch, [(node, previous)]);
                     }
                     restart
                 }
@@ -290,12 +295,7 @@ impl App {
                 .is_ok()
         });
         if !todo.is_empty() {
-            let mut held = db::lock(ledger);
-            if self.db.report_epoch() == epoch {
-                for (id, reading) in todo {
-                    reading.confirm(held.get_mut(&id));
-                }
-            }
+            self.confirm_readings(epoch, todo);
         }
     }
 }
@@ -650,9 +650,9 @@ impl<'a> Inbound<'a> {
         let RpcEnvelope { method, params } = serde_json::from_str(raw)?;
         let params = params.map_or("null", RawValue::get);
         let method = method.as_ref();
+        let peer = state.session_id.map(|sid| (node_id, sid));
         // A path response is tied to the active session, not a minute.
         if matches!(method, "path_capability" | "path_result") {
-            let peer = state.session_id.map(|sid| (node_id, sid));
             if let Some(peer) = peer {
                 match method {
                     "path_capability" => crate::path_probe::advertise(app, peer, serde_json::from_str(params)?),
@@ -684,20 +684,16 @@ impl<'a> Inbound<'a> {
             }
             "ops_identity" => {
                 let ident: OpsIdentity = serde_json::from_str(params)?;
-                if url_id(&ident.node, 43) && url_id(&ident.deployment, 43) {
-                    let mut agents = app.agents_mut();
-                    if let Some(a) = agents
-                        .get_mut(&node_id)
-                        .filter(|a| Some(a.session) == state.session_id)
-                    {
-                        a.ops_identity = Some(ident);
+                if [ident.node.as_str(), &ident.deployment].into_iter().all(|key| url_id(key, 43)) {
+                    if let Some(active) = app.agents_mut().get_mut(&node_id).filter(|a| Some(a.session) == state.session_id) {
+                        active.ops_identity = Some(ident);
                     }
                 }
             }
             "ops_result" => {
                 let reply: OpsReply = serde_json::from_str(params)?;
-                if let Some(sid) = state.session_id.filter(|_| (1..=64).contains(&reply.req_id.len())) {
-                    let key = (node_id, sid, reply.req_id.clone());
+                if let Some((id, sid)) = peer.filter(|_| (1..=64).contains(&reply.req_id.len())) {
+                    let key = (id, sid, reply.req_id.clone());
                     let waiter = db::lock(&app.fleet.replies).remove(&key);
                     if let Some(target) = waiter {
                         let _ = target.send(reply);
@@ -736,18 +732,16 @@ impl<'a> Inbound<'a> {
             live.publish_report(rep);
             pending
         };
-        if write.is_none() && ssh_ip.is_none() {
-            return Ok(());
+        match (write, ssh_ip) {
+            (None, None) => Ok(()),
+            (heartbeat, source) => run_blocking(|| {
+                heartbeat.map(|data| app.db.record_report(node_id, data)).transpose().map(|_| {
+                    if let Some(ip) = source {
+                        self.notify_login(&ip);
+                    }
+                })
+            }),
         }
-        run_blocking(|| {
-            if let Some(heartbeat) = write {
-                app.db.record_report(node_id, heartbeat)?;
-            }
-            if let Some(ip) = ssh_ip {
-                notify_root_login(app, node_id, &ip, arrival.at.timestamp());
-            }
-            Ok(())
-        })
     }
 
     fn report(&self, state: &mut ConnState, raw: &str) -> Result<()> {
@@ -757,6 +751,19 @@ impl<'a> Inbound<'a> {
         state.sticky.remember(raw);
         debug!("node {}: a report within {REPORT_MIN_GAP:?} of the last was dropped", self.node_id);
         Ok(())
+    }
+
+    fn notify_login(&self, ip: &str) {
+        let Self { app, node_id, arrival } = *self;
+        let enabled = app.db.read_settings(crate::notify::AlertPolicy::notify_ssh);
+        if !enabled { return }
+        let Ok(Some((name, group))) = app.db.ssh_recipient(node_id, arrival.at.timestamp()) else { return };
+        if crate::notify::group_allowed(app, &group) {
+            crate::notify::emit(
+                app, "ssh", &name, &group, format!("SSH root 登录：{name}"),
+                format!("节点「{name}」观察到 root 账号成功通过 SSH 登录，来源 IP {ip}"),
+            );
+        }
     }
 
     // Persist and notify on the same blocking lane. A repeated event still
@@ -770,7 +777,7 @@ impl<'a> Inbound<'a> {
             let address = source.to_string();
             run_blocking(|| app.db.record_ssh_event(node_id, key, &address, now).map(|fresh| {
                 if fresh {
-                    notify_root_login(app, node_id, &address, now);
+                    self.notify_login(&address);
                 }
                 state.pending_ssh_ack = Some(key.to_owned());
             }))
@@ -801,15 +808,15 @@ impl<'a> Inbound<'a> {
                         state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
                     }
                 }
-                if let Some(ok) = chain {
-                    if let Some((name, group)) = app.db.apply_chain_alert(&source, ok, now)? {
+                let alert = chain.map_or(Ok(None), |ok| app.db.apply_chain_alert(&source, ok, now));
+                alert.map(|labels| {
+                    if let Some((name, group)) = labels {
                         crate::notify::emit(
                             app, "cert", &name, &group, format!("TLS 证书链不完整：{name}"),
                             format!("节点「{name}」的 HTTP 拨测任务 #{task_id} 未通过 TLS 证书链校验"),
                         );
                     }
-                }
-                Ok(())
+                })
             }),
         }
     }
@@ -845,18 +852,6 @@ fn visit_nodes<T>(map: &HashMap<i64, T>, only: Option<i64>, mut visit: impl FnMu
             }
         }
         None => map.iter().for_each(|(&id, item)| visit(id, item)),
-    }
-}
-
-fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
-    let enabled = app.db.read_settings(crate::notify::AlertPolicy::notify_ssh);
-    if !enabled { return }
-    let Ok(Some((name, group))) = app.db.ssh_recipient(node_id, now) else { return };
-    if crate::notify::group_allowed(app, &group) {
-        crate::notify::emit(
-            app, "ssh", &name, &group, format!("SSH root 登录：{name}"),
-            format!("节点「{name}」观察到 root 账号成功通过 SSH 登录，来源 IP {ip}"),
-        );
     }
 }
 
@@ -1208,7 +1203,7 @@ scenarios! {
             for req in ["uptime", "mem_total", "swap_total", "disk_total", "boot_id", "net_rx_total"] {
                 assert!(fields.contains(&req));
             }
-            let mut names = Report::default().numeric_entries().map(|(key, _)| key).to_vec();
+            let mut names = Report::NUMERIC_KEYS.to_vec();
             let mut covered = fields;
             covered.retain(|key| !matches!(*key,
                 "boot_id" | "load" | "disks" | "containers" | "gpus" | "smart" | "routes"

@@ -397,7 +397,7 @@ pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
     };
     // Capture at most four numeric readings. JSON construction and site
     // settings access never hold the registry lock.
-    let mut preview = [const { None }; 4];
+    let mut preview = [const { ("", false, None) }; 4];
     let mut online = 0;
     {
         let agents = app.agents();
@@ -406,11 +406,11 @@ pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
             online += usize::from(live.is_some());
             if let Some(slot) = preview.get_mut(index) {
                 let cpu = live.and_then(|a| a.metrics.as_ref()?.cpu()).cloned();
-                *slot = Some((name, live.is_some(), cpu));
+                *slot = (name.as_str(), live.is_some(), cpu);
             }
         }
     }
-    let sample: Vec<_> = preview.into_iter().flatten().map(|(name, online, cpu)| {
+    let sample: Vec<_> = preview.into_iter().take(nodes.len()).map(|(name, online, cpu)| {
         json!({"name": name, "online": online, "metrics": {"cpu": cpu}})
     }).collect();
     let site = app.db.get("site_name").filter(|s| !s.is_empty());
@@ -430,7 +430,7 @@ input_models! { @local
         sig_b64: String,
         pubkey_b64: String,
     }
-    pub BatchOpsItem + Clone {
+    pub BatchOpsItem {
         node_id: i64,
         payload_b64: String,
         sig_b64: String,
@@ -612,40 +612,37 @@ pub async fn exec_batch_ops(
     Admin(app): Admin,
     body: super::BodyResult<BatchOpsRequest>,
 ) -> ApiResult<Json<Value>> {
-    let req = reply::input(body, "批量远程运维请求格式不对")?;
-    let items: Vec<BatchOpsItem> = if !req.items.is_empty() {
-        req.items
-    } else {
-        req.node_ids
-            .into_iter()
-            .map(|node_id| BatchOpsItem {
-                node_id,
-                payload_b64: req.payload_b64.clone(),
-                sig_b64: req.sig_b64.clone(),
-                pubkey_b64: req.pubkey_b64.clone(),
-            })
-            .collect()
-    };
-    if items.is_empty() || items.len() > 64 {
+    use std::sync::Arc;
+    let BatchOpsRequest { items, node_ids, payload_b64, sig_b64, pubkey_b64 } =
+        reply::input(body, "批量远程运维请求格式不对")?;
+    let count = if items.is_empty() { node_ids.len() } else { items.len() };
+    if !(1..=64).contains(&count) {
         return Err(bad("批量运维单次请选择 1 到 64 个节点"));
     }
 
-    let mut handles = Vec::with_capacity(items.len());
-    for item in items {
+    // Share the immutable envelope, not the verification result. Each target
+    // still goes through the same checks and keeps its position in the reply.
+    let mut handles = Vec::with_capacity(count);
+    let mut submit = |id: i64, request: Arc<OpsRequest>| {
         let hub = app.clone();
         handles.push(tokio::spawn(async move {
-            let single = OpsRequest {
-                payload_b64: item.payload_b64,
-                sig_b64: item.sig_b64,
-                pubkey_b64: item.pubkey_b64,
-            };
-            let mut result = match verify_signed_ops(&hub, &single) {
-                Ok(verified) => json!(send_ops_and_wait(hub, item.node_id, verified).await),
+            let mut response = match verify_signed_ops(&hub, &request) {
+                Ok(verified) => json!(send_ops_and_wait(hub, id, verified).await),
                 Err((_, message)) => operation_error(message),
             };
-            result["node_id"] = item.node_id.into();
-            result
+            response["node_id"] = id.into();
+            response
         }));
+    };
+    if items.is_empty() {
+        let shared = Arc::new(OpsRequest { payload_b64, sig_b64, pubkey_b64 });
+        for id in node_ids {
+            submit(id, Arc::clone(&shared));
+        }
+    } else {
+        for BatchOpsItem { node_id, payload_b64, sig_b64, pubkey_b64 } in items {
+            submit(node_id, Arc::new(OpsRequest { payload_b64, sig_b64, pubkey_b64 }));
+        }
     }
 
     let mut results = Vec::with_capacity(handles.len());

@@ -429,11 +429,11 @@ impl<'a> SnapshotKey<'a> {
         true
     }
 
-    fn resolve<T>(
+    fn resolve<T: Default>(
         &self, app: &App, builders: &[Mutex<()>; 2],
         lookup: impl Fn(&super::Frame, i64) -> Option<T>,
-        build: impl Fn(i64) -> T,
-        store: impl Fn(i64, u64, &T) -> bool,
+        build: impl Fn(i64) -> Option<T>,
+        store: impl Fn(&mut super::Frame, &T),
     ) -> T {
         let cached = |at| self.read(app, |frame| lookup(frame, at)).flatten();
         if let Some(hit) = cached(Utc::now().timestamp_millis()) {
@@ -446,8 +446,12 @@ impl<'a> SnapshotKey<'a> {
             if let Some(hit) = cached(at) {
                 return (true, hit);
             }
-            let value = build(at);
-            (store(at, generation, &value), value)
+            // A failed build must neither evict a scope nor replace its last good frame.
+            let Some(value) = build(at) else {
+                return (app.views.generation() == generation, T::default());
+            };
+            let saved = self.publish(app, generation, at, |slot| store(slot, &value));
+            (saved, value)
         };
         // Retry once on invalidation, never publish a stale rebuild.
         match attempt() {
@@ -461,33 +465,36 @@ impl<'a> SnapshotKey<'a> {
             |frame, at| frame.ready(at, gzip).then(|| frame.clone()),
             |at| {
                 let prior = self.read(app, Clone::clone).unwrap_or_default();
-                prior.render(at, gzip, || self.encode(app))
+                Some(prior.render(at, gzip, || self.encode(app)))
             },
-            |at, generation, result| self.publish(app, generation, at, |slot| {
+            |slot, result| {
                 // JSON and WS have separate clocks. Adding gzip must refresh neither.
                 slot.at = result.at;
                 slot.json = result.json.clone();
                 slot.gzip = result.gzip.clone();
-            }),
+            },
         )
     }
 
-    fn rebuild(&self, app: &App, now: i64) -> Arc<DeltaSnapshot> {
+    fn rebuild(&self, app: &App, now: i64) -> anyhow::Result<Arc<DeltaSnapshot>> {
         let ts = crate::unix_now();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
-        let Ok(raw) = serde_json::value::to_raw_value(&incidents) else {
-            return Arc::default();
-        };
-        let batch = self.visit(app, |rows| {
-            rows.iter().map(|view| DeltaNodeEntry::from_view(&view))
-                .collect::<serde_json::Result<Vec<_>>>()
-        });
-        let Ok(Ok(nodes)) = batch else {
-            return Arc::default();
-        };
-        // Index the serialized rows; the source reports can already be released.
-        let index = nodes.iter().map(|entry| (entry.presence.id, entry.hashes)).collect();
-        Arc::new(DeltaSnapshot {
+        let raw = serde_json::value::to_raw_value(&incidents)?;
+        // Project each node once. The index only borrows data while it is
+        // hot, instead of walking the completed frame a second time.
+        let (nodes, index) = self.visit(app, |rows| -> serde_json::Result<_> {
+            let views = rows.iter();
+            let capacity = views.size_hint().0;
+            let mut nodes = Vec::with_capacity(capacity);
+            let mut index = HashMap::with_capacity(capacity);
+            for view in views {
+                let entry = DeltaNodeEntry::from_view(&view)?;
+                index.insert(entry.presence.id, entry.hashes);
+                nodes.push(entry);
+            }
+            Ok((nodes, index))
+        })??;
+        Ok(Arc::new(DeltaSnapshot {
             hashes: Arc::new(index),
             at_ms: now,
             ts,
@@ -496,19 +503,14 @@ impl<'a> SnapshotKey<'a> {
             incidents_raw: Some(raw),
             snapshot_json: OnceLock::new(),
             nodes,
-        })
+        }))
     }
 
     fn get(self, app: &App) -> Arc<DeltaSnapshot> {
         self.resolve(app, &app.views.delta_builders,
             |frame, at| frame.delta.as_ref().filter(|d| d.fresh(at)).cloned(),
-            |at| self.rebuild(app, at),
-            |at, generation, result| {
-                if result.incidents_raw.is_none() {
-                    return app.views.generation() == generation;
-                }
-                self.publish(app, generation, at, |slot| slot.delta = Some(Arc::clone(result)))
-            },
+            |at| self.rebuild(app, at).ok(),
+            |slot, result| slot.delta = Some(Arc::clone(result)),
         )
     }
 }
@@ -597,7 +599,7 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
         let mut reader = DeltaState::default();
         let first = diff_delta_snapshot(&frame, &mut reader);
         assert!(frame.snapshot_json.get().is_some());
-        let tick = SnapshotKey::Global(false).rebuild(&app, Utc::now().timestamp_millis());
+        let tick = SnapshotKey::Global(false).rebuild(&app, Utc::now().timestamp_millis())?;
         let changes = diff_delta_snapshot(&tick, &mut reader);
         assert_eq!(serde_json::from_str::<serde_json::Value>(changes.as_str())?["type"], "delta");
         assert!(tick.snapshot_json.get().is_none());

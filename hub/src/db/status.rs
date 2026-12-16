@@ -97,7 +97,7 @@ impl Db {
     }
 
     pub(crate) fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
-        self.write(TransactionBehavior::Immediate, |tx| Self::update_status_page_in(tx, id, input))
+        self.immediate(|tx| Self::update_status_page_in(tx, id, input))
     }
 
     fn ensure_domain_available(conn: &Connection, domain: &str, owner: Option<i64>) -> Result<()> {
@@ -129,7 +129,7 @@ impl Db {
     }
 
     pub(crate) fn delete_status_page(&self, id: i64) -> Result<bool> {
-        self.write(TransactionBehavior::Immediate, |tx| {
+        self.immediate(|tx| {
             let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
             Self::purge_status_subscriptions(tx, &slug)?;
             apply_changed(tx, "DELETE FROM status_page WHERE id = ?1", [id])
@@ -265,7 +265,7 @@ impl Db {
         let source_hash = digest.as_deref().unwrap_or_default();
         let p256dh_enc = self.keyring.seal(p256dh)?;
         let auth_enc = self.keyring.seal(auth)?;
-        self.write(TransactionBehavior::Immediate, |tx| {
+        self.immediate(|tx| {
             let now = crate::unix_now();
             let is_admin = scope == "admin";
             let owner_sess = session.filter(|_| is_admin).unwrap_or_default();
@@ -353,7 +353,7 @@ impl Db {
         if !cancel {
             return owned(&self.reader()).map(|id| id.is_some());
         }
-        self.write(TransactionBehavior::Immediate, |tx| {
+        self.immediate(|tx| {
             if let Some(id) = owned(tx)? {
                 apply_sql(tx, "DELETE FROM webpush_subscription WHERE id = ?1", [id])?;
             }

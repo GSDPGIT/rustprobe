@@ -384,7 +384,7 @@ impl Db {
         let save = |tx: &Transaction<'_>| Self::save_ping_task_in(tx, task);
         match task.id {
             ..=0 => self.create_record("ping_task", save),
-            _ => self.write(TransactionBehavior::Deferred, save),
+            _ => self.edit(save),
         }
     }
 
@@ -445,18 +445,18 @@ impl Db {
     }
 
     pub(crate) fn set_node_ping_tasks(&self, node: i64, selection: &TaskSelection) -> Result<bool> {
-        self.write(TransactionBehavior::Deferred, |tx| {
-            if !tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])? {
-                return Ok(false);
+        self.edit(|tx| {
+            let found = tx.prepare_cached("SELECT 1 FROM node WHERE id = ?1")?.exists([node])?;
+            if found {
+                Assignment::Node(node).reconcile(tx, &selection.base, &selection.tasks)?;
+                Self::verify_links(tx, &serde_json::to_string(&[node])?, "[]")?;
             }
-            Assignment::Node(node).reconcile(tx, &selection.base, &selection.tasks)?;
-            Self::verify_links(tx, &serde_json::to_string(&[node])?, "[]")?;
-            Ok(true)
+            Ok(found)
         })
     }
 
     pub(crate) fn batch_bind_ping_tasks(&self, node_ids: &[i64], task_ids: &[i64], bind: bool) -> Result<usize> {
-        self.write(TransactionBehavior::Deferred, |tx| {
+        self.edit(|tx| {
             let nodes = serde_json::to_string(node_ids)?;
             let tasks = serde_json::to_string(task_ids)?;
             let check = |sql, ids: &str, message: &str| -> Result<()> {
@@ -518,16 +518,13 @@ impl Db {
 
     pub(crate) fn record_ssh_event(&self, node_id: i64, id: &str, addr: &str, now: i64) -> Result<bool> {
         let conn = self.conn();
-        apply_sql(
-            &conn,
-            "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login' AND received_at < ?2",
-            params![node_id, now.saturating_sub(7 * 86_400)],
-        )?;
+        let expire = "DELETE FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login' AND received_at < ?2";
+        apply_sql(&conn, expire, [node_id, now.saturating_sub(7 * 86_400)])?;
         apply_changed(&conn,
             "INSERT OR IGNORE INTO agent_event (node_id, kind, event_key, detail, received_at)
              SELECT id, 'ssh_login', ?2, ?3, ?4 FROM node WHERE id = ?1 AND (probe_extra & 4) != 0
                AND (SELECT COUNT(*) FROM agent_event WHERE node_id = ?1 AND kind = 'ssh_login') < 4096",
-            params![node_id, id, addr, now],
+            (node_id, id, addr, now),
         )
     }
 

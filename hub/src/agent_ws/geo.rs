@@ -56,7 +56,7 @@ struct Lookup {
     endpoint: fn(&str) -> String,
     parse: fn(&str) -> Option<String>,
     label: &'static str,
-    store: fn(&Db, i64, &str, &str) -> anyhow::Result<()>,
+    store: fn(&Db, i64, &str, &str) -> anyhow::Result<bool>,
 }
 
 const GEO: Lookup = Lookup {

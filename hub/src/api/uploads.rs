@@ -216,11 +216,11 @@ fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
     }
     outcome?;
     info!("database restored from an uploaded backup");
-    hub.db.set("origin_cdn_only", "off")?;
-    hub.agents_mut().clear();
-    hub.fleet.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    invalidate_snapshot(&hub);
-    Ok(())
+    hub.db.set("origin_cdn_only", "off").inspect(|_| {
+        hub.agents_mut().clear();
+        crate::db::lock(&hub.fleet.pending).clear();
+        invalidate_snapshot(&hub);
+    })
 }
 
 pub async fn db_restore(request: Upload, body: Body) -> Response {

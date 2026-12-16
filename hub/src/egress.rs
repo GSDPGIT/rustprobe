@@ -29,6 +29,21 @@ pub(crate) fn percent_encode(raw: &str) -> String {
     out
 }
 
+/// Outgoing integrations may embed account data in their URLs. Keep the
+/// request timeout separate from the provider's body/confirmation deadline.
+pub(crate) async fn send_private(
+    request: reqwest::RequestBuilder, timeout: Duration, timeout_message: impl FnOnce() -> String,
+) -> anyhow::Result<reqwest::Response> {
+    tokio::time::timeout(timeout, request.send())
+        .await
+        .map_err(|_| anyhow::Error::msg(timeout_message()))?
+        .map_err(|error| error.without_url().into())
+}
+
+pub(crate) fn require_success(status: reqwest::StatusCode, context: &str) -> anyhow::Result<()> {
+    status.is_success().then_some(()).ok_or_else(|| anyhow::anyhow!("{context} HTTP {}", status.as_u16()))
+}
+
 /// Bound decoded bytes as they arrive, including chunked responses.
 /// HTTP status, redirects and timeouts remain endpoint policy.
 pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(

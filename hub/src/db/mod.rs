@@ -126,9 +126,10 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
+pub(crate) use schema::put_setting;
 pub(crate) use status::PushClaim;
 pub(crate) use fleet::{MuteResult, Sequence};
-pub(crate) use models::{LiveMeters, ReportWrite, defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, Span, StatusPageRow, TaskSelection, Transfer};
+pub(crate) use models::{LiveMeters, ReportWrite, defaults, editor_input, deser_string_or_csv, FleetTotals, GitOpsPushCheck, Span, StatusPageRow, TaskSelection, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,
@@ -229,11 +230,10 @@ pub(crate) fn acquire<G>(
     attempt: std::sync::TryLockResult<G>,
     wait: impl FnOnce() -> std::sync::LockResult<G>,
 ) -> G {
-    match attempt {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-        Err(TryLockError::WouldBlock) => db_blocking(|| wait().unwrap_or_else(|poison| poison.into_inner())),
-    }
+    attempt.unwrap_or_else(|reason| match reason {
+        TryLockError::Poisoned(poison) => poison.into_inner(),
+        TryLockError::WouldBlock => db_blocking(|| wait().unwrap_or_else(std::sync::PoisonError::into_inner)),
+    })
 }
 
 pub(crate) fn let_waiters_in() {
@@ -487,12 +487,11 @@ fn verified_lookup<T>(
 // A successful operation alone does not make its result durable. Only
 // hand the value to cache publishers after SQLite has accepted COMMIT.
 fn commit_value<T>(tx: Transaction<'_>, value: T) -> Result<T> {
-    tx.commit()?;
-    Ok(value)
+    tx.commit().map(|()| value).map_err(Into::into)
 }
 
 fn truncate_wal(conn: &Connection) {
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = scalar::<i64>(conn, "PRAGMA wal_checkpoint(TRUNCATE)", []);
 }
 
 fn schema_version(conn: &Connection) -> Result<i64> {
@@ -541,7 +540,7 @@ fn read_rows<T, Rows: FromIterator<T>>(
 ) -> Result<Rows> {
     let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(params, decode)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
 }
 
 // None is an intentional exclusion; a failed row must still abort the scan.
@@ -563,8 +562,7 @@ fn read_optional<T>(
     decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Option<T>> {
     use rusqlite::OptionalExtension;
-    let mut statement = conn.prepare_cached(sql)?;
-    Ok(statement.query_row(params, decode).optional()?)
+    conn.prepare_cached(sql)?.query_row(params, decode).optional().map_err(Into::into)
 }
 
 impl Db {
@@ -641,12 +639,14 @@ impl Db {
         })
     }
 
-    fn write<T>(
-        &self,
-        mode: TransactionBehavior,
-        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.commit_if(mode, |_| true, operation)
+    // Deferred editors perform a read before deciding whether to mutate.
+    // Commands that need to reserve a writer up front use immediate().
+    fn edit<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.commit_if(TransactionBehavior::Deferred, |_| true, apply)
+    }
+
+    fn immediate<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.commit_if(TransactionBehavior::Immediate, |_| true, apply)
     }
 
     // A logical rejection may follow partial SQL changes. Drop the transaction
@@ -692,12 +692,10 @@ impl Db {
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
         let Some(pool) = &self.pool else { return self.conn() };
         self.flush_if_idle();
-        if file_bytes(&pool.wal) > 4 << 20 {
-            if let Some(first) = self.checkpoint_readers(pool) {
-                return first;
-            }
+        match file_bytes(&pool.wal) {
+            bytes if bytes > 4 << 20 => self.checkpoint_readers(pool).unwrap_or_else(|| pool.checkout()),
+            _ => pool.checkout(),
         }
-        pool.checkout()
     }
 
     fn flush_if_idle(&self) {

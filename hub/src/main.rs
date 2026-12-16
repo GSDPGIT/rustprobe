@@ -126,6 +126,12 @@ pub(crate) use {runtime::router, scratch::TempDir};
 
 pub(crate) type Shared = Arc<App>;
 
+pub(crate) fn sorted_selection<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 // Unquoted configuration lists preserve order and duplicates. Callers
 // decide whether to validate, normalize case or deduplicate individual items.
 fn csv_items(raw: &str) -> impl Iterator<Item = &str> {
@@ -368,16 +374,15 @@ fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             let file = db_raw.as_deref().filter(|p| !p.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("--unseal-backup requires an explicit new --db path"))?;
             runtime::start(async move {
-                backup_remote::recover_offline(&archive, Path::new(file))?;
-                println!("Recovered database and key to {file} and {file}.key");
-                Ok(())
+                backup_remote::recover_offline(&archive, Path::new(file)).inspect(|_| {
+                    println!("Recovered database and key to {file} and {file}.key");
+                })
             })
         }
         ResetPassword => runtime::start(async move {
             ensure!(Path::new(file).is_file(), "no database at {file}");
-            let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
-            println!("Emergency password: {password}");
-            Ok(())
+            runtime::rotate_emergency_password(&Db::open(file)?)
+                .map(|password| println!("Emergency password: {password}"))
         }),
         Serve => {
             let themes = themes_dir.unwrap_or_else(|| {

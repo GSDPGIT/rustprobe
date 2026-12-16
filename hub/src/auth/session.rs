@@ -24,7 +24,7 @@ pub const COOKIE: &str = "rustprobe_session";
 pub(super) const FAILURE_COOKIE: &str = "rustprobe_login_error";
 const SESSION_TTL: i64 = 14 * 86_400;
 const FAIL_LIMIT: u32 = 5;
-const LOCKOUT_SECS: Duration = Duration::from_secs(900);
+const LOCKOUT_MS: u64 = 900_000;
 const MAX_IP_SLOTS: usize = 16_384;
 
 static ARGON2_GATE: Semaphore = Semaphore::const_new(1);
@@ -60,18 +60,16 @@ pub(crate) fn constant_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     same_hash & (lhs.len() == rhs.len())
 }
 
-pub(crate) struct Throttle {
+// The standard failure window is a policy, not mutable per-bucket state.
+// Burst gates still pass their own (shorter) window to increment.
+#[derive(Default)]
+pub(crate) struct Throttle<const WINDOW_MS: u64 = LOCKOUT_MS> {
     buckets: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    window: Duration,
 }
 
-impl Default for Throttle {
-    fn default() -> Self {
-        Self { buckets: Mutex::default(), window: LOCKOUT_SECS }
-    }
-}
+impl<const WINDOW_MS: u64> Throttle<WINDOW_MS> {
+    const WINDOW: Duration = Duration::from_millis(WINDOW_MS);
 
-impl Throttle {
     fn bucket_ip(mut ip: IpAddr) -> IpAddr {
         if let IpAddr::V6(addr) = &mut ip {
             *addr = (u128::from(*addr) & (!0u128 << 64)).into();
@@ -83,7 +81,7 @@ impl Throttle {
         let key = Self::bucket_ip(ip);
         let mut active = crate::db::lock(&self.buckets);
         if let Some(&(hits, at)) = active.get(&key) {
-            if at.elapsed() < self.window {
+            if at.elapsed() < Self::WINDOW {
                 return hits >= FAIL_LIMIT;
             }
             active.remove(&key);
@@ -92,7 +90,7 @@ impl Throttle {
     }
 
     pub(crate) fn allow_attempt(&self, ip: IpAddr) -> bool {
-        self.allow_burst(ip, FAIL_LIMIT, self.window)
+        self.allow_burst(ip, FAIL_LIMIT, Self::WINDOW)
     }
 
     pub(crate) fn allow_burst(&self, ip: IpAddr, max_hits: u32, window: Duration) -> bool {
@@ -100,7 +98,7 @@ impl Throttle {
     }
 
     pub(crate) fn record_failure(&self, ip: IpAddr) {
-        self.increment(ip, self.window, None);
+        self.increment(ip, Self::WINDOW, None);
     }
 
     fn increment(&self, address: IpAddr, window: Duration, limit: Option<u32>) -> bool {
@@ -498,7 +496,7 @@ scenarios! {
             assert!(!check_password("x", "invalid-hash"));
             assert_ne!(hash_password("dup").unwrap(), hash_password("dup").unwrap());
 
-            let t = Throttle { window: Duration::from_millis(40), ..Default::default() };
+            let t = Throttle::<40>::default();
             let ip: IpAddr = "203.0.113.7".parse().unwrap();
             for _ in 0..FAIL_LIMIT {
                 assert!(!t.locked(ip));
@@ -509,7 +507,7 @@ scenarios! {
             assert!(!t.locked(ip));
 
             // IPv6 /64 grouping
-            let v6_t = Throttle::default();
+            let v6_t = Throttle::<LOCKOUT_MS>::default();
             for i in 0..FAIL_LIMIT {
                 v6_t.record_failure(format!("2001:db8:1:2::{i:x}").parse().unwrap());
             }

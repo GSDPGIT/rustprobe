@@ -440,21 +440,15 @@ impl<'a> FleetRows<'a> {
         let full = audience == Audience::Admin;
         let sla = self.uptime.get(&node.id);
         let diag = self.diagnostics.as_ref().and_then(|map| map.get(&node.id)).copied();
-        let now = self.now;
-        let hub_zone = &self.zone;
-        let presence = Presence::at(sample, now.timestamp());
+        let timestamp = self.now.timestamp();
+        let presence = Presence::at(sample, timestamp);
         let net_diag = crate::netdiag::diagnose_node(
-            presence.online,
-            presence.last_seen,
-            node.down_since,
-            node.mute_until,
-            now.timestamp(),
-            diag,
+            sample.online, sample.seen, node.down_since, node.mute_until, timestamp, diag,
         );
         let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
         let expires_in = match audience {
             Audience::Compact => None,
-            _ => node.expiry_dates(now, hub_zone).map(|(end, today)| (end - today).num_days()),
+            _ => node.expiry_dates(self.now, &self.zone).map(|(end, today)| (end - today).num_days()),
         };
 
         NodeView {
@@ -601,7 +595,7 @@ pub(crate) fn invalidate_snapshot(app: &App) {
 
 pub(crate) fn scoped_cache_key(meta: &SessionMeta) -> String {
     let groups = meta.groups().map(str::to_ascii_lowercase);
-    db::sorted_selection(groups.collect()).join(",")
+    crate::sorted_selection(groups.collect()).join(",")
 }
 
 pub(crate) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
