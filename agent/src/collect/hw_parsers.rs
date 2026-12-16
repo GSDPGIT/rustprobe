@@ -19,10 +19,11 @@ pub(super) fn stat_fields<const SKIP: usize>(text: &str) -> impl Iterator<Item =
     })
 }
 
-pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
+pub(super) fn working_set((raw, stat): (&str, &str)) -> Option<(u64, u64)> {
+    let current = raw.trim().parse::<u64>().ok()?;
     let mut pages = None;
     let (mut inactive, mut active, mut slab, mut shared) = (0u64, 0u64, 0u64, 0u64);
-    for pair in stat_fields::<0>(text) {
+    for pair in stat_fields::<0>(stat) {
         match pair {
             ("file", bytes) => pages = bytes,
             ("inactive_file", Some(n)) => inactive = n,
@@ -32,19 +33,13 @@ pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
             _ => {}
         }
     }
-    pages.unwrap_or_else(|| inactive.saturating_add(active)).saturating_add(slab).saturating_sub(shared)
-}
-
-pub(super) fn working_set((raw, stat): (&str, &str)) -> Option<(u64, u64)> {
-    let current = raw.trim().parse::<u64>().ok()?;
-    let reclaim = parse_cgroup_mem_stat(stat);
+    let reclaim = pages.unwrap_or_else(|| inactive.saturating_add(active)).saturating_add(slab).saturating_sub(shared);
     Some((current.saturating_sub(reclaim), reclaim))
 }
 
 pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().map(|ns| ns / 1000).or_else(|| {
-        stat_fields::<0>(text.trim()).filter(|(name, _)| matches!(*name, "usage_usec" | "usage"))
-            .find_map(|(_, value)| value)
+        stat_fields::<0>(text.trim()).find_map(|(key, value)| value.filter(|_| matches!(key, "usage_usec" | "usage")))
     })
 }
 
@@ -500,10 +495,12 @@ scenarios! {
             // Cgroup v2 and v1 CPU/mem parsers.
             assert_eq!(parse_cgroup_cpu_usec("usage_usec 482500\nuser_usec 300000\n"), Some(482_500));
             assert_eq!(parse_cgroup_cpu_usec("9500000\n"), Some(9_500));
-            assert_eq!(parse_cgroup_mem_stat("file 4096\nslab_reclaimable 2048\nshmem 1024\n"), 5120);
-            assert_eq!(parse_cgroup_mem_stat("file 10\nfile bad\nactive_file 3\ninactive_file 4"), 7);
-            assert_eq!(parse_cgroup_mem_stat("active_file 2\nactive_file -1\nshmem 5"), 0);
-            assert_eq!(parse_cgroup_mem_stat("file 18446744073709551615\nslab_reclaimable 1"), u64::MAX);
+            let memory = |stat| working_set(("8192\n", stat));
+            assert_eq!(memory("file 4096\nslab_reclaimable 2048\nshmem 1024\n"), Some((3072, 5120)));
+            assert_eq!(memory("file 10\nfile bad\nactive_file 3\ninactive_file 4"), Some((8185, 7)));
+            assert_eq!(memory("active_file 2\nactive_file -1\nshmem 5"), Some((8192, 0)));
+            assert_eq!(memory("file 18446744073709551615\nslab_reclaimable 1"), Some((0, u64::MAX)));
+            assert_eq!(working_set(("bad", "file 10")), None);
         }
     }
 
