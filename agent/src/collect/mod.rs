@@ -44,8 +44,7 @@ pub use crate::sticky::Metrics;
 // An absent device list allocates nothing; published samples are immutable.
 pub(crate) type Samples<T> = Option<Arc<[T]>>;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-fn shared<T>(items: Vec<T>) -> Samples<T> {
+pub(crate) fn shared<T>(items: Vec<T>) -> Samples<T> {
     (!items.is_empty()).then(|| items.into())
 }
 
@@ -76,8 +75,7 @@ fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool
 #[derive(Clone, Default)]
 struct DiskInventory {
     totals_only: bool,
-    total: u64,
-    used: u64,
+    bytes: (u64, u64), // total and used, including mounts outside the visible prefix
     visible: Vec<DiskMount>,
 }
 
@@ -92,8 +90,9 @@ impl DiskInventory {
         (total, used): (u64, u64),
         filesystem: impl FnOnce() -> String,
     ) {
-        self.total = self.total.saturating_add(total);
-        self.used = self.used.saturating_add(used);
+        let (capacity, occupied) = &mut self.bytes;
+        *capacity = capacity.saturating_add(total);
+        *occupied = occupied.saturating_add(used);
         if !self.totals_only && total > Self::MIN_DISK_MOUNT_BYTES {
             let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
             if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
@@ -213,8 +212,7 @@ impl Metrics {
     fn set_storage(&mut self, Storage { memory, swap, disks }: Storage) {
         (self.mem_total, self.mem_used, self.mem_cached) = memory;
         (self.swap_total, self.swap_used) = swap;
-        self.disk_total = disks.total;
-        self.disk_used = disks.used;
+        (self.disk_total, self.disk_used) = disks.bytes;
         self.disks = disks.visible;
     }
 }
@@ -253,7 +251,7 @@ impl Collector {
         Capacities {
             mem_total: sample.memory.0,
             swap_total: sample.swap.0,
-            disk_total: sample.disks.total,
+            disk_total: sample.disks.bytes.0,
         }
     }
 
@@ -613,11 +611,11 @@ scenarios! {
                 assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
             }
             inventory.record("/", (size - 1, 1), || unreachable!());
-            let DiskInventory { total, used, visible: volumes, .. } = inventory;
+            let DiskInventory { bytes, visible: volumes, .. } = inventory;
             let mut brief = DiskInventory { totals_only: true, ..DiskInventory::default() };
             brief.record("/home", (size, 2), || unreachable!());
-            assert!(brief.visible.is_empty() && brief.total == size && brief.used == 2);
-            assert_eq!((total, used), (33 * size - 1, 97));
+            assert!(brief.visible.is_empty() && brief.bytes == (size, 2));
+            assert_eq!(bytes, (33 * size - 1, 97));
             let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
             assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());
         }

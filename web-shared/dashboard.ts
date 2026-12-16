@@ -30,14 +30,17 @@ export function dashboard(root: string, admin = false) {
   // Themes have a public URL contract. Admin assets use an immutable URL
   // and a compact ISO catalog instead of bundling hundreds of module paths.
   const path = digest ? `assets/flags-${digest.digest("hex").slice(0, 16)}/` : "assets/flags/"
+  const flagHeaders = Object.entries({
+    "Content-Type": "image/svg+xml",
+    "Cache-Control": "public, max-age=86400",
+  })
   const flags = {
     name: "rustprobe-flag-assets",
     configureServer(server: { middlewares: { use: (path: string, serve: Middleware) => void } }) {
       server.middlewares.use(base + path, (req, res, next) => {
         const file = files.get((req.url ?? "").split("?")[0].replace(/^\/+/, ""))
         if (!file) return next()
-        res.setHeader("Content-Type", "image/svg+xml")
-        res.setHeader("Cache-Control", "public, max-age=86400")
+        for (const [key, value] of flagHeaders) res.setHeader(key, value)
         res.end(file)
       })
     },

@@ -128,25 +128,26 @@ fn core_name(implementer: u32, part: Option<u32>) -> Option<&'static str> {
     Some(name)
 }
 
-fn parse_hex_field(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    let digits = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+fn parse_hex_field(value: &str) -> Option<u32> {
+    let raw = value.trim();
+    let digits = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
     u32::from_str_radix(digits, 16).ok()
 }
 
 pub(super) fn decode_arm_cpu(cpuinfo_text: &str) -> Option<String> {
-    let mut vendor = None;
+    // Every part belongs to the most recently declared implementer.
+    let mut implementer = None;
     let mut cores = Vec::new();
-    for (key, raw) in cpuinfo_text.lines().filter_map(|line| line.split_once(':')) {
-        match key.trim() {
-            "CPU implementer" => vendor = parse_hex_field(raw),
-            "CPU part" => {
-                let name = vendor.and_then(|code| core_name(code, parse_hex_field(raw)));
-                if let Some(label) = name.filter(|value| !cores.contains(value)) {
-                    cores.push(label);
-                }
+    let entries = cpuinfo_text.lines().filter_map(|line| line.split_once(':'));
+    for (field, raw) in entries {
+        let field = field.trim();
+        if field == "CPU implementer" {
+            implementer = parse_hex_field(raw);
+        } else if field == "CPU part" {
+            let part = implementer.and_then(|id| core_name(id, parse_hex_field(raw)));
+            if let Some(label) = part.filter(|name| !cores.contains(name)) {
+                cores.push(label);
             }
-            _ => {}
         }
     }
     (!cores.is_empty()).then(|| cores.join("/"))

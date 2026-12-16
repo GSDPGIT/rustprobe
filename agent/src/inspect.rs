@@ -4,8 +4,9 @@
 //! 3. Non-intrusive Streaming & AI region unlock checks (`unlocks`, opt-in every 12h)
 
 use crate::{
-    collect::{RouteInfo, ServiceStatus, UnlockInfo},
-    session::cadence,
+    homelab::{respawn_homelab, take_snapshot, SharedHomelab},
+    collect::{shared, Metrics, RouteInfo, Samples, ServiceStatus, UnlockInfo},
+    session::periodic,
     transport::*,
 };
 use std::{
@@ -40,100 +41,123 @@ const DEEP_PROBE_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 const TRACE_DEADLINE: Duration = Duration::from_secs(10);
 const UNLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub struct NodeConfig {
-    pub watch_targets: Vec<String>,
-    pub enable_route_check: bool,
-    pub enable_unlock_check: bool,
-    pub enable_ssh_audit: bool,
-    pub enable_homelab: bool,
+struct NodeConfig {
+    watch_targets: Vec<String>,
+    enable_route_check: bool,
+    enable_unlock_check: bool,
+    enable_ssh_audit: bool,
+    enable_homelab: bool,
 }
 
-#[derive(Default, Clone)]
-pub struct InspectorSnapshot {
-    pub services: Vec<ServiceStatus>,
-    pub routes: Vec<RouteInfo>,
-    pub unlocks: Vec<UnlockInfo>,
+// Each feed publishes an immutable batch. A tick copies only the Arc,
+// even for the first sticky report after a configuration change.
+#[derive(Default)]
+struct Snapshot {
+    services: Samples<ServiceStatus>,
+    routes: Samples<RouteInfo>,
+    unlocks: Samples<UnlockInfo>,
 }
 
-pub type SharedInspector = Arc<Mutex<InspectorSnapshot>>;
-
-pub fn new_shared_inspector() -> SharedInspector {
-    Arc::new(Mutex::new(InspectorSnapshot::default()))
+#[derive(Default)]
+pub(crate) struct Survey {
+    config: Option<NodeConfig>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    checks: tokio::task::JoinSet<()>,
+    devices: tokio::task::JoinSet<()>,
 }
 
-pub fn read_snapshot(shared: &SharedInspector) -> InspectorSnapshot {
-    shared.lock().map(|g| g.clone()).unwrap_or_default()
-}
-
-/// Spawns or replaces the background inspector tasks for the active `NodeConfig`.
-/// When `immediate` is true (e.g. on an admin `reprobe` RPC), route and unlock
-/// checks start immediately without the initial startup stagger delay.
-pub fn respawn_inspector(
-    handles: &mut tokio::task::JoinSet<()>,
-    cfg: &NodeConfig,
-    shared: &SharedInspector,
-    tls_cfg: &ClientTls,
-    immediate: bool,
-) {
-    *handles = tokio::task::JoinSet::new();
-
-    let targets: Vec<_> =
-        cfg.watch_targets.iter().filter_map(|raw| Watch::parse(raw)).take(MAX_WATCH_TARGETS).collect();
-
-    if let Ok(mut snapshot) = shared.lock() {
-        if targets.is_empty() {
-            snapshot.services.clear();
-        }
-        if !cfg.enable_route_check {
-            snapshot.routes.clear();
-        }
-        if !cfg.enable_unlock_check {
-            snapshot.unlocks.clear();
-        }
-    }
-
-    if !targets.is_empty() {
-        let sample = async move || check_all_services(&targets).await;
-        handles.spawn(refresh(shared.clone(), Feed::Services, sample, |s| &mut s.services));
-    }
-
-    let deep = |seconds| Feed::Deep(if immediate { Duration::ZERO } else { Duration::from_secs(seconds) });
-    if cfg.enable_route_check {
-        handles.spawn(refresh(shared.clone(), deep(12), probe_carrier_routes, |s| &mut s.routes));
-    }
-    if cfg.enable_unlock_check {
-        let tls = tls_cfg.clone();
-        let sample = async move || probe_unlocks(&tls).await;
-        handles.spawn(refresh(shared.clone(), deep(16), sample, |s| &mut s.unlocks));
-    }
-}
-
-enum Feed {
-    Services,
-    Deep(Duration),
-}
-
-// A deep poll retains the last good snapshot on empty reads. An empty service
-// list is itself a result. Never hold the shared lock across a poll.
-async fn refresh<T>(
-    state: SharedInspector,
-    feed: Feed,
-    read: impl AsyncFn() -> Vec<T>,
-    field: fn(&mut InspectorSnapshot) -> &mut Vec<T>,
-) {
-    let mut timer = match feed {
-        Feed::Services => cadence(Duration::ZERO, SERVICE_CHECK_INTERVAL),
-        Feed::Deep(delay) => cadence(delay, DEEP_PROBE_INTERVAL),
-    };
-    loop {
-        timer.tick().await;
-        let fresh = read().await;
-        if !fresh.is_empty() || matches!(feed, Feed::Services) {
-            if let Ok(mut snapshot) = state.lock() {
-                *field(&mut snapshot) = fresh;
+impl Survey {
+    // A repeated valid revision still needs its acknowledgement. Only
+    // changed settings replace workers; explicit reprobes keep device state.
+    pub(crate) fn configure(
+        &mut self, params: serde_json::Value, tls: &ClientTls, state: &SharedHomelab,
+    ) -> Option<String> {
+        let revision = params.get("revision").and_then(|r| r.as_str()).map(str::to_owned);
+        let next: NodeConfig = serde_json::from_value(params).ok()?;
+        if self.config.as_ref() != Some(&next) {
+            let switches = |cfg: &NodeConfig| (cfg.enable_ssh_audit, cfg.enable_homelab);
+            let (audit, devices) = switches(&next);
+            let changed = self.config.as_ref().map(switches) != Some((audit, devices));
+            self.config = Some(next);
+            self.schedule(tls, false);
+            if changed {
+                respawn_homelab(&mut self.devices, audit, devices, state);
             }
+        }
+        revision
+    }
+
+    pub(crate) fn reprobe(&mut self, tls: &ClientTls) {
+        if self.config.as_ref().is_some_and(|cfg| cfg.enable_route_check || cfg.enable_unlock_check) {
+            self.schedule(tls, true);
+        }
+    }
+
+    // Return the audit switch used for this frame's event delivery.
+    pub(crate) fn project(&self, frame: &mut Metrics, state: &SharedHomelab) -> bool {
+        let Some(cfg) = &self.config else { return false };
+        if let Ok(current) = self.snapshot.lock() {
+            frame.services = current.services.clone();
+            frame.routes = current.routes.clone();
+            frame.unlocks = current.unlocks.clone();
+        }
+        if cfg.enable_homelab || cfg.enable_ssh_audit {
+            let details = take_snapshot(state);
+            if cfg.enable_homelab {
+                frame.pve = details.pve;
+                frame.ups = details.ups;
+                frame.zfs = details.zfs;
+            }
+            if cfg.enable_ssh_audit {
+                frame.ssh_failed = details.ssh_failed;
+                frame.ssh_status = details.ssh_status;
+            }
+        }
+        cfg.enable_ssh_audit
+    }
+
+    fn schedule(&mut self, tls: &ClientTls, immediate: bool) {
+        let Some(cfg) = &self.config else { return };
+        self.checks = tokio::task::JoinSet::new();
+        let targets: Vec<_> = cfg.watch_targets.iter().filter_map(|s| watch_spec(s)).take(MAX_WATCH_TARGETS).collect();
+        if let Ok(mut data) = self.snapshot.lock() {
+            if targets.is_empty() { data.services = None; }
+            if !cfg.enable_route_check { data.routes = None; }
+            if !cfg.enable_unlock_check { data.unlocks = None; }
+        }
+        let delay = |seconds| if immediate { Duration::ZERO } else { Duration::from_secs(seconds) };
+        if !targets.is_empty() {
+            let state = self.snapshot.clone();
+            self.checks.spawn(periodic(Duration::ZERO, SERVICE_CHECK_INTERVAL, async move || {
+                let services = shared(check_all_services(&targets).await);
+                if let Ok(mut data) = state.lock() {
+                    data.services = services;
+                }
+            }));
+        }
+        // Empty deep polls keep the last successful observation.
+        if cfg.enable_route_check {
+            let state = self.snapshot.clone();
+            self.checks.spawn(periodic(delay(12), DEEP_PROBE_INTERVAL, async move || {
+                if let Some(routes) = shared(probe_carrier_routes().await) {
+                    if let Ok(mut data) = state.lock() {
+                        data.routes = Some(routes);
+                    }
+                }
+            }));
+        }
+        if cfg.enable_unlock_check {
+            let state = self.snapshot.clone();
+            let client = tls.clone();
+            self.checks.spawn(periodic(delay(16), DEEP_PROBE_INTERVAL, async move || {
+                if let Some(unlocks) = shared(probe_unlocks(&client).await) {
+                    if let Ok(mut data) = state.lock() {
+                        data.unlocks = Some(unlocks);
+                    }
+                }
+            }));
         }
     }
 }
@@ -147,30 +171,26 @@ pub(crate) fn is_safe_identifier(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
 }
 
-struct Watch {
-    target: String,
-    name: String,
-    kind: &'static str,
+// Compile the stable part of a service report once per configuration.
+fn watch_spec(input: &str) -> Option<ServiceStatus> {
+    let target = input.trim();
+    (1..=96).contains(&target.len()).then_some(())?;
+    let (prefix, name) = match target.split_once(':') {
+        Some((kind, name)) => (kind.trim(), name.trim()),
+        None if target.bytes().all(|b| b.is_ascii_digit()) => ("port", target),
+        None => ("proc", target),
+    };
+    let kind = ["port", "systemd", "win_svc"].iter().copied()
+        .find(|k| k.eq_ignore_ascii_case(prefix)).unwrap_or("proc");
+    Some(ServiceStatus {
+        kind: kind.into(),
+        name: name.into(),
+        target: target.into(),
+        ..ServiceStatus::default()
+    })
 }
 
-impl Watch {
-    fn parse(input: &str) -> Option<Self> {
-        let target = input.trim();
-        (1..=96).contains(&target.len()).then_some(())?;
-        let (kind, name) = match target.split_once(':') {
-            Some((kind, name)) => (kind.trim(), name.trim()),
-            None if target.bytes().all(|b| b.is_ascii_digit()) => ("port", target),
-            None => ("proc", target),
-        };
-        let kind = ["port", "systemd", "win_svc"]
-            .into_iter()
-            .find(|k| k.eq_ignore_ascii_case(kind))
-            .unwrap_or("proc");
-        Some(Self { target: target.to_owned(), name: name.to_owned(), kind })
-    }
-}
-
-async fn check_all_services(targets: &[Watch]) -> Vec<ServiceStatus> {
+async fn check_all_services(targets: &[ServiceStatus]) -> Vec<ServiceStatus> {
     #[cfg(target_os = "linux")]
     let mut ports = std::collections::HashSet::new();
     #[cfg(target_os = "linux")]
@@ -203,7 +223,7 @@ async fn check_all_services(targets: &[Watch]) -> Vec<ServiceStatus> {
     let mut results = Vec::with_capacity(targets.len());
     for item in targets.iter().filter(|t| !t.name.is_empty()) {
         let name = item.name.as_str();
-        let (ok, detail) = match item.kind {
+        let (ok, detail) = match item.kind.as_str() {
             "port" => match name.parse::<u16>().ok().filter(|&n| n > 0) {
                 Some(port) => {
                     #[cfg(target_os = "linux")]
@@ -238,13 +258,7 @@ async fn check_all_services(targets: &[Watch]) -> Vec<ServiceStatus> {
                 status(live, "running", "not found")
             }
         };
-        results.push(ServiceStatus {
-            detail,
-            kind: item.kind.into(),
-            name: item.name.clone(),
-            ok,
-            target: item.target.clone(),
-        });
+        results.push(ServiceStatus { detail, ok, ..item.clone() });
     }
     results
 }
@@ -1010,11 +1024,11 @@ traceroute to 113.108.81.189 (113.108.81.189), 18 hops max, 60 byte packets
                 ("other: App", "proc", "App"),
                 ("win_SVC: svc", "win_svc", "svc"),
             ] {
-                let task = Watch::parse(raw).unwrap();
-                assert_eq!((task.kind, task.name.as_str(), task.target.as_str()), (category, name, raw.trim()));
+                let task = watch_spec(raw).unwrap();
+                assert_eq!((task.kind.as_str(), task.name.as_str(), task.target.as_str()), (category, name, raw.trim()));
             }
-            assert!(Watch::parse(" ").is_none());
-            assert!(Watch::parse(&"a".repeat(97)).is_none());
+            assert!(watch_spec(" ").is_none());
+            assert!(watch_spec(&"a".repeat(97)).is_none());
 
             assert!(is_safe_identifier("nginx"));
             assert!(is_safe_identifier("docker-proxy"));

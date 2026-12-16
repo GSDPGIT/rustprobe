@@ -12,15 +12,14 @@ use super::refresh::Background;
 use super::{accumulate, skip_iface, CounterWindow, DiskInventory, Facts, Ifaces, Metrics, Readings, Storage};
 
 pub use mounts::{hidden_mounts, shadowed_mounts, unreadable_mounts};
-pub(super) use sysfs::{read_into, read_small_str, read_trim};
+pub(super) use sysfs::{cgroup_sample, read_into, read_small_str, read_trim};
 
 use mounts::scan_disks;
 use sysfs::{
-    apply_cgroup_memory, collect_host_addresses,
+    ResourceScope, collect_host_addresses,
     count_running_procs, detect_container, is_counted_elsewhere,
     is_counted_elsewhere_cached, is_physical_disk, is_stacked_iface, iter_diskstats, iter_net_dev,
-    locate_cgroup_dir, parse_cgroup_cpu_quota, parse_meminfo, parse_oom_kills,
-    parse_zfs_arc_shrinkable, read_cpu_counters, read_cpu_model_and_cores, read_loadavg,
+    parse_meminfo, parse_oom_kills, read_cpu_counters, read_cpu_model_and_cores, read_loadavg,
     read_os_pretty_name, read_socket_totals, read_uptime_secs, resolve_virtualization,
     TemperatureSources, READ_BUF_CAP, SYS_BLOCK,
     SYS_BTRFS, SYS_HWMON, SYS_NET, SYS_THERMAL,
@@ -46,7 +45,7 @@ fn selected_links<'a, 's>(
 }
 
 pub(super) struct Driver {
-    in_container: bool,
+    resources: ResourceScope,
     sensors: TemperatureSources,
     scratch: String,
     iface_skip_cache: LinkCache,
@@ -64,19 +63,17 @@ impl Driver {
             read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".to_string());
         let mounts_slice = read_into("/proc/self/mounts", &mut scratch).unwrap_or_default();
         let container_kind = detect_container(Path::new("/"), mounts_slice);
-        let in_container = container_kind.is_some();
+        let resources = if container_kind.is_some() { ResourceScope::Container } else { ResourceScope::Host };
         let virt_label = resolve_virtualization(container_kind, &kernel_release);
 
         let (cpu_model, raw_cores) = read_cpu_model_and_cores(&mut scratch);
-        let cpu_cores = in_container.then(locate_cgroup_dir).flatten()
-            .and_then(|dir| read_into(dir.join("cpu.max"), &mut scratch))
-            .map_or(raw_cores, |limit| parse_cgroup_cpu_quota(limit, raw_cores));
+        let cpu_cores = resources.cores(raw_cores, &mut scratch);
         let sensors = TemperatureSources::scan(Path::new(SYS_THERMAL), Path::new(SYS_HWMON));
         scratch.clear();
 
         let identity = Facts::host(os_label, kernel_release, virt_label, cpu_model, cpu_cores);
         let driver = Self {
-            in_container,
+            resources,
             sensors,
             scratch,
             iface_skip_cache: HashMap::new(),
@@ -94,21 +91,7 @@ impl Driver {
 
     pub(super) fn capacity_sample(&mut self, inventory: DiskInventory) -> Storage {
         let mem = read_into("/proc/meminfo", &mut self.scratch).map(parse_meminfo).unwrap_or_default();
-        let (total, used, cache) = if self.in_container {
-            let host = mem.usage(0);
-            locate_cgroup_dir().map_or(host, |dir| {
-                let mut max = [0; 64];
-                let mut cur = [0; 64];
-                let limit = read_small_str(dir.join("memory.max"), &mut max).unwrap_or_default();
-                let current = read_small_str(dir.join("memory.current"), &mut cur).unwrap_or_default();
-                let stat = read_into(dir.join("memory.stat"), &mut self.scratch).unwrap_or_default();
-                apply_cgroup_memory(host, limit, current, stat)
-            })
-        } else {
-            let arc = read_into("/proc/spl/kstat/zfs/arcstats", &mut self.scratch)
-                .map_or(0, parse_zfs_arc_shrinkable);
-            mem.usage(arc)
-        };
+        let (total, used, cache) = self.resources.memory(mem, &mut self.scratch);
         let disks = read_into("/proc/self/mounts", &mut self.scratch)
             .map(|mounts| scan_disks(mounts, Path::new(SYS_BTRFS), inventory))
             .unwrap_or_default();
@@ -168,12 +151,17 @@ scenarios! {
 
         use super::super::{round2, Addresses, Collector, DiskMount};
         use super::arm_cpus::decode_arm_cpu;
-        use super::mounts::{list_real_mountpoints, scan_disks_with, sum_mount_usage, VolumeStat};
+        use super::mounts::{collect_real_mounts, scan_disks_with, VolumeStat};
         use super::sysfs::{
-            count_socket_table, is_reportable_addr, parse_cpu_line, parse_sockstat, parse_transient_v6, MemSnapshot,
+            apply_cgroup_memory, count_socket_table, is_reportable_addr, parse_cgroup_cpu_quota,
+            parse_cpu_line, parse_sockstat, parse_transient_v6, parse_zfs_arc_shrinkable, MemSnapshot,
         };
 
         use crate::scratch::TempDir;
+
+        fn list_real_mountpoints(table: &str) -> Vec<String> {
+            collect_real_mounts(table).map(|(_, mp)| super::super::volumes::mount_path(mp).into_owned()).collect()
+        }
 
         fn meminfo(rows: &[(&str, u64)]) -> MemSnapshot {
             let text: String = rows.iter().map(|(field, kb)| format!("{field}: {kb} kB\n")).collect();
@@ -221,14 +209,22 @@ scenarios! {
             assert_eq!(snap.usage(arc), (32 * gib, 7 * gib + 512 * mib, 17 * gib));
 
             let host = (64u64 << 30, 16u64 << 30, 8u64 << 30);
-            assert_eq!(apply_cgroup_memory(host, "max\n", "1048576\n", ""), host);
-            assert_eq!(apply_cgroup_memory(host, "9223372036854771712\n", "1048576\n", ""), host);
+            let mut reads = 0;
+            for cap in ["max\n", "9223372036854771712\n"] {
+                let sample = || {
+                    reads += 1;
+                    ("1048576\n", "")
+                };
+                assert_eq!(apply_cgroup_memory(host, cap, sample), host);
+            }
+            assert_eq!(reads, 0);
             let mut stat = String::new();
             for (key, units) in [("anon", 460u64), ("file", 200), ("slab_reclaimable", 50), ("shmem", 10)] {
                 stat.push_str(&format!("{key} {}\n", units * mib));
             }
             let field = |n: u64| format!("{}\n", n * mib);
-            let limited = apply_cgroup_memory(host, &field(2048), &field(700), &stat);
+            let current = field(700);
+            let limited = apply_cgroup_memory(host, &field(2048), || (&current, &stat));
             assert_eq!(limited, (2048 * mib, 460 * mib, 240 * mib));
             for (quota, cores, expected) in [("max", 16, 16), ("200000", 16, 2), ("50000", 16, 1), ("250000", 16, 3), ("6400000", 8, 8)] {
                 let max = format!("{quota} 100000\n");
@@ -270,17 +266,18 @@ scenarios! {
                 (sample.mem_total, sample.mem_used, 64 << 20),
                 (sample.swap_total, sample.swap_used, 1 << 20),
             ], 1);
-            let (size, used) = sum_mount_usage(&["/".to_string()]);
+            let (size, used) = VolumeStat::read("/").expect("root statvfs").usage();
             verify("df", &["-B1", "--output=size,used", "/"], &[(size, used, 64 << 20)], 0);
 
             let virt_out = std::process::Command::new("systemd-detect-virt").output().unwrap();
             let virt_raw = String::from_utf8_lossy(&virt_out.stdout);
-            let expected = match virt_raw.trim() {
-                "microsoft" => "hyper-v",
-                "oracle" => "virtualbox",
-                "amazon" | "google" => "kvm",
-                other => other,
-            };
+            let systemd = virt_raw.trim();
+            let aliases = [
+                ("microsoft", "hyper-v"), ("oracle", "virtualbox"), ("amazon", "kvm"), ("google", "kvm"),
+            ];
+            let expected = aliases.iter()
+                .find_map(|&(source, label)| (source == systemd).then_some(label))
+                .unwrap_or(systemd);
             let mounts_raw = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
             let kernel_raw = read_trim("/proc/sys/kernel/osrelease").unwrap_or_default();
             assert_eq!(resolve_virtualization(detect_container(Path::new("/"), &mounts_raw), &kernel_raw), expected);
@@ -356,7 +353,7 @@ scenarios! {
             mount("tank/root", "/tank", "zfs rw", gib, [850, 50, 800, 10]);
             mount("tank/vms", "/tank/vms", "zfs rw", gib, [950, 150, 800, 11]);
             table.push_str("tank@snap /tank/.zfs/snapshot/snap zfs ro 0 0\n");
-            let DiskInventory { total: tot, used, visible: list, .. } =
+            let DiskInventory { bytes: (tot, used), visible: list, .. } =
                 scan_disks_with(&table, &dir.0, DiskInventory::default(), |mp| stats.get(mp).copied());
             assert_eq!(tot, 32 * mib + 1540 * gib);
             assert_eq!(used, 8 * mib + 410 * gib);

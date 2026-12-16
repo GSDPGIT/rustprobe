@@ -35,6 +35,12 @@ pub(super) fn parse_cgroup_mem_stat(text: &str) -> u64 {
     pages.unwrap_or_else(|| inactive.saturating_add(active)).saturating_add(slab).saturating_sub(shared)
 }
 
+pub(super) fn working_set((raw, stat): (&str, &str)) -> Option<(u64, u64)> {
+    let current = raw.trim().parse::<u64>().ok()?;
+    let reclaim = parse_cgroup_mem_stat(stat);
+    Some((current.saturating_sub(reclaim), reclaim))
+}
+
 pub(super) fn parse_cgroup_cpu_usec(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().map(|ns| ns / 1000).or_else(|| {
         stat_fields::<0>(text.trim()).filter(|(name, _)| matches!(*name, "usage_usec" | "usage"))
@@ -102,7 +108,7 @@ fn decode_chunked(mut rest: &[u8]) -> Vec<u8> {
     data
 }
 
-type Inventory = (u64, u64, Vec<RawContainer>);
+pub(super) type Inventory<Rows = Vec<RawContainer>> = (u64, u64, Rows);
 struct DockerInventory;
 
 impl<'de> serde::de::Visitor<'de> for DockerInventory {
@@ -178,11 +184,11 @@ pub(super) fn devices<T>(
 }
 
 // Connectors, NVML devices, and headless cards without metrics are not DRM samples.
-pub(super) fn scan_drm_gpus_in(sys_drm: &Path) -> Vec<GpuInfo> {
+pub(super) fn scan_drm_gpus_in(sys_drm: &Path, remaining: usize) -> Vec<GpuInfo> {
     devices(
         sys_drm,
         |s| numbered(s, "card"),
-        MAX_GPUS,
+        remaining.min(MAX_GPUS),
         |card, path| {
             let dev = path.join("device");
             let label = match read_trimmed(dev.join("vendor"))?.to_ascii_lowercase().as_str() {
@@ -520,7 +526,7 @@ scenarios! {
             let amd = ("AMD Radeon PRO W7900", 67.0, 8_589_934_592u64, 48_318_382_080u64, 58.5, 215.4);
             let nvidia = ("NVIDIA RTX 4090", 78.5, 16384 * 1024 * 1024, 24576 * 1024 * 1024, 64.0, 315.25);
             for (rows, (name, usage, used, total, temp, power)) in [
-                (scan_drm_gpus_in(&tmp.0), amd),
+                (scan_drm_gpus_in(&tmp.0, MAX_GPUS), amd),
                 (parse_nvidia_smi_csv(csv), nvidia),
             ] {
                 assert_eq!(rows.len(), 1, "{name}");

@@ -73,7 +73,7 @@ impl Driver {
     // A hello only needs an aggregate; avoid cloning cached mount rows.
     pub(super) fn capacity_sample(&self, mut disks: DiskInventory) -> Storage {
         let mut sample = memory_status();
-        disks.total = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.total));
+        disks.bytes.0 = self.drives.inspect(|d| d.as_ref().map_or(0, |drives| drives.bytes.0));
         sample.disks = disks;
         sample
     }

@@ -167,7 +167,9 @@ macro_rules! define_sticky_codec {
         }
 
         #[derive(Default)]
-        struct StickyCache {
+        pub struct StickyEncoder {
+            mask: u64,
+            sent: u64,
             $( $field: $store, )+
         }
 
@@ -188,7 +190,7 @@ macro_rules! define_sticky_codec {
             fn delta<'a>(&mut self, m: &'a Metrics) -> DeltaReport<'a> {
                 let mut s = StickyBit { mask: self.mask, sent: &mut self.sent };
                 DeltaReport {
-                    $( $field: field_value!($kind, s, 1u64 << $bit, &mut self.cache.$field, m.$field), )+
+                    $( $field: field_value!($kind, s, 1u64 << $bit, &mut self.$field, m.$field), )+
                     $( $( $extra: m.$extra, )? )+
                 }
             }
@@ -228,20 +230,13 @@ define_sticky_codec! {
     (28, gpus, collect::Samples<GpuInfo>, &'a [GpuInfo], shared),
     (29, smart, collect::Samples<SmartInfo>, &'a [SmartInfo], shared),
     (30, oom_kills, u64, u64, optional),
-    (31, routes, Vec<RouteInfo>, &'a [RouteInfo], slice),
-    (32, services, Vec<ServiceStatus>, &'a [ServiceStatus], slice),
-    (33, unlocks, Vec<UnlockInfo>, &'a [UnlockInfo], slice),
+    (31, routes, collect::Samples<RouteInfo>, &'a [RouteInfo], shared),
+    (32, services, collect::Samples<ServiceStatus>, &'a [ServiceStatus], shared),
+    (33, unlocks, collect::Samples<UnlockInfo>, &'a [UnlockInfo], shared),
     (34, pve, Option<PveInfo>, &'a PveInfo, reference),
     (35, ssh_failed, u64, u64, positive) with ssh_status: &'static str,
     (36, ups, Option<UpsInfo>, &'a UpsInfo, reference),
-    (37, zfs, Vec<ZfsPool>, &'a [ZfsPool], slice),
-}
-
-#[derive(Default)]
-pub struct StickyEncoder {
-    mask: u64,
-    sent: u64,
-    cache: StickyCache,
+    (37, zfs, collect::Samples<ZfsPool>, &'a [ZfsPool], shared),
 }
 
 impl StickyEncoder {
@@ -260,7 +255,7 @@ impl StickyEncoder {
 
     pub fn from_keys(keys: Vec<String>) -> Self {
         let mask = keys.iter().filter_map(|key| bit_for_key(key)).fold(0, std::ops::BitOr::bitor);
-        Self { mask, sent: 0, cache: StickyCache::default() }
+        Self { mask, ..Self::default() }
     }
 
     pub fn encode_report(&mut self, m: &Metrics, scratch: &mut Vec<u8>, use_cbor: bool) -> Result<Message> {
@@ -269,7 +264,7 @@ impl StickyEncoder {
             scratch.clear();
             cbor_wire::encode_into(value, scratch).ok()
         });
-        if encoded.is_some() {
+        if let Some(()) = encoded {
             return Ok(Message::Binary(scratch.clone().into()));
         }
         scratch.clear();

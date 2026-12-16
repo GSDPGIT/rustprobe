@@ -161,19 +161,18 @@
   }
 
   const servicesFor = id => SVC_PRESETS[id === 5 ? 2 : id]
-  const gpuSample = (id, now) => {
-    const slot = Math.floor(now / 2)
-    if (id === 1 || id === 13) {
-      const util = +(62 + 26 * prng(id, 201, slot)).toFixed(1)
-      return [{ name: "NVIDIA GeForce RTX 4090", util, mem_used: Math.round(18.4 * GB), mem_total: 24 * GB, temp: +(56 + util * 0.22).toFixed(1), power_w: +(265 + util * 1.1).toFixed(0) }]
-    } else if (id === 7) {
-      const u0 = +(45 + 35 * prng(id, 202, slot)).toFixed(1)
-      const u1 = +(38 + 30 * prng(id, 203, slot)).toFixed(1)
-      return [
-        { name: "NVIDIA Tesla T4 #0", util: u0, mem_used: Math.round(11.2 * GB), mem_total: 16 * GB, temp: +(52 + u0 * 0.2).toFixed(1), power_w: 58 },
-        { name: "NVIDIA Tesla T4 #1", util: u1, mem_used: Math.round(9.6 * GB), mem_total: 16 * GB, temp: +(49 + u1 * 0.2).toFixed(1), power_w: 52 },
-      ]
-    }
+  const gpuCards = [
+    { name: "NVIDIA GeForce RTX 4090", seed: 201, idle: 62, span: 26, used: 18.4, vram: 24, temp: 56, slope: 0.22 },
+    { name: "NVIDIA Tesla T4 #0", seed: 202, idle: 45, span: 35, used: 11.2, vram: 16, temp: 52, slope: 0.2, power: 58 },
+    { name: "NVIDIA Tesla T4 #1", seed: 203, idle: 38, span: 30, used: 9.6, vram: 16, temp: 49, slope: 0.2, power: 52 },
+  ]
+  const gpuSampler = id => {
+    const cards = id === 7 ? gpuCards.slice(1) : id === 1 || id === 13 ? [gpuCards[0]] : undefined
+    return now => cards?.map(({ name, seed, idle, span, used, vram, temp, slope, power }) => {
+      const util = +(idle + span * prng(id, seed, Math.floor(now / 2))).toFixed(1)
+      return { name, util, mem_used: Math.round(used * GB), mem_total: vram * GB,
+        temp: +(temp + util * slope).toFixed(1), power_w: power ?? +(265 + util * 1.1).toFixed(0) }
+    })
   }
 
   // Inventory is static in the preview. Only GPU readings depend on the clock.
@@ -249,6 +248,7 @@
           ]
         : [{ mount: "/", fs: "ext4", total: diskCap, used: diskUsed }])
 
+    const gpuSample = gpuSampler(entry.id)
     const devices = up ? inventory(entry.id) : null
     const quick = { oom_kills: devices?.oom_kills }
     const metrics = (now, fast, smp = synthSample(entry.id, now)) => ({
@@ -260,13 +260,12 @@
       procs: 90 + entry.id, swap_total: GB, swap_used: Math.round(GB * 0.12),
       tcp: 24 + entry.id * 2, temp: smp.temp, total_rx: totalRx, total_tx: totalRx / 2,
       udp: 6 + (entry.id % 9), uptime: 86400 * (12 + entry.id) + (now % 86400),
-      ...(fast ? quick : { gpus: gpuSample(entry.id, now), ...devices }),
+      ...(fast ? quick : { gpus: gpuSample(now), ...devices }),
     })
 
     const mute = now => maint ? now + 7200 : 0
-    const seen = now => state === "fresh"
-      ? { last_seen: 0, last_seen_ago: null }
-      : { last_seen: up ? now : now - DOWN_SEC, last_seen_ago: up ? 0 : DOWN_SEC }
+    const age = state === "fresh" ? null : up ? 0 : DOWN_SEC
+    const seen = now => ({ last_seen: age == null ? 0 : now - age, last_seen_ago: age })
     const traffic = {
       month_rx: monthRx, month_tx: monthRx / 2, month_used: monthRx * 1.5,
       day_rx: Math.round(monthRx / 20), day_tx: Math.round(monthRx / 40), total_rx: totalRx, total_tx: totalRx / 2,

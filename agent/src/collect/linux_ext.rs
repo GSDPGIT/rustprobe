@@ -10,11 +10,11 @@ use std::{
 
 use super::native_gpu::{Nvml, SMI_FIELDS};
 use super::hw_parsers::{
-    children, decode_http_json_body, devices, gpu_sample, parse_cgroup_cpu_usec, parse_cgroup_mem_stat, parse_containers_json,
+    children, decode_http_json_body, devices, gpu_sample, parse_cgroup_cpu_usec, parse_containers_json, working_set,
     parse_nvidia_proc_info, parse_nvidia_smi_csv, parse_smartctl_json, scan_drm_gpus_in,
-    scan_nvme_sysfs_in, MAX_GPUS, MAX_SMART_DISKS,
+    scan_nvme_sysfs_in, Inventory, MAX_GPUS, MAX_SMART_DISKS,
 };
-use super::linux::{read_into, read_small_str, read_trim};
+use super::linux::{cgroup_sample, read_into, read_small_str, read_trim};
 use super::refresh::{run_cmd_bounded, Background, Refresh};
 use super::{round2_f64, shared, ContainerInfo, GpuInfo, Samples, SmartInfo};
 
@@ -37,18 +37,14 @@ pub(super) struct ExtSnapshot {
     smart: Samples<SmartInfo>,
 }
 
-#[derive(Clone)]
-struct ContainerSample {
-    counts: (u64, u64),
-    rows: Samples<ContainerInfo>,
-}
+type ContainerSample = Inventory<Samples<ContainerInfo>>;
 
 impl ExtSnapshot {
     pub(super) fn project(self, frame: &mut super::Metrics) {
-        if let Some(sample) = self.containers {
-            frame.containers_running = Some(sample.counts.0);
-            frame.containers_total = Some(sample.counts.1);
-            frame.containers = sample.rows;
+        if let Some((running, total, rows)) = self.containers {
+            frame.containers_running = Some(running);
+            frame.containers_total = Some(total);
+            frame.containers = rows;
         }
         frame.gpus = self.gpus;
         frame.smart = self.smart;
@@ -56,22 +52,30 @@ impl ExtSnapshot {
 }
 
 pub(super) fn collect_in_background(host_cores: u32) -> Background<ExtSnapshot> {
-    let mut sampler = LinuxExtSampler {
+    let mut sampler = ContainerSampler {
         max_cpu_pct: f64::from(host_cores.max(1)) * 100.0,
-        buf: String::with_capacity(4096),
-        ..Default::default()
+        scratch: String::with_capacity(4096),
+        groups: HashMap::new(),
     };
-    Background::start("linux-hw", GPU_TTL, move |now| sampler.poll(now))
+    let mut containers = Refresh::default();
+    let mut disks = Refresh::default();
+    let mut snapshot = ExtSnapshot::default();
+    Background::start("linux-hw", GPU_TTL, move |now| {
+        if containers.due(now, CONTAINER_TTL) {
+            snapshot.containers = sampler.read(now);
+        }
+        let gpus = shared(collect_linux_gpus());
+        if disks.due(now, SMART_TTL) {
+            snapshot.smart = shared(collect_linux_smart());
+        }
+        ExtSnapshot { gpus, ..snapshot.clone() }
+    })
 }
 
-#[derive(Default)]
-struct LinuxExtSampler {
+struct ContainerSampler {
     max_cpu_pct: f64,
-    snapshot: ExtSnapshot,
-    containers: Refresh,
-    smart: Refresh,
+    scratch: String,
     groups: HashMap<String, Cgroup>,
-    buf: String,
 }
 
 struct Cgroup {
@@ -80,25 +84,13 @@ struct Cgroup {
     seen: Instant,
 }
 
-impl LinuxExtSampler {
-    fn poll(&mut self, now: Instant) -> ExtSnapshot {
-        if self.containers.due(now, CONTAINER_TTL) {
-            self.snapshot.containers = self.refresh_containers(now);
-        }
-        let gpus = shared(collect_linux_gpus());
-        if self.smart.due(now, SMART_TTL) {
-            self.snapshot.smart = shared(collect_linux_smart());
-        }
-        ExtSnapshot { gpus, ..self.snapshot.clone() }
-    }
-
-    fn refresh_containers(&mut self, now: Instant) -> Option<ContainerSample> {
-        let response = query_container_socket();
-        if response.is_none() {
+impl ContainerSampler {
+    fn read(&mut self, now: Instant) -> Option<ContainerSample> {
+        let response = query_container_socket().or_else(|| {
             self.groups.clear();
-        }
-        let listing = response.and_then(|buf| parse_containers_json(&decode_http_json_body(&buf)?));
-        let (running, total, raw_list) = listing?;
+            None
+        })?;
+        let (running, total, raw_list) = parse_containers_json(&decode_http_json_body(&response)?)?;
         let mut out = Vec::with_capacity(raw_list.len());
         for raw in raw_list {
             let (cpu, mem) = match raw.state.as_str() {
@@ -117,7 +109,7 @@ impl LinuxExtSampler {
 
         // One entry per active ID, bounded by the parsed container limit.
         self.groups.retain(|_, group| group.seen == now);
-        Some(ContainerSample { counts: (running, total), rows: shared(out) })
+        Some((running, total, shared(out)))
     }
 
     fn read_container_cgroup_metrics(&mut self, id: &str, now: Instant) -> (f64, u64) {
@@ -132,19 +124,14 @@ impl LinuxExtSampler {
         let Some(dir) = &group.dir else { return (0.0, 0) };
 
         let mut small = [0u8; 64];
-        // Memory: cgroup v2 `memory.current` minus reclaimable file cache, or v1 `memory.usage_in_bytes`.
-        let mut bytes = |key| read_small_str(dir.join(key), &mut small)
-            .map(|text| text.trim().parse::<u64>().unwrap_or(0));
-        let mem = match bytes("memory.current") {
-            Some(cur) => {
-                let reclaim = read_into(dir.join("memory.stat"), &mut self.buf).map_or(0, parse_cgroup_mem_stat);
-                cur.saturating_sub(reclaim)
-            }
-            None => bytes("memory.usage_in_bytes").unwrap_or(0),
+        let mem = match cgroup_sample(dir, &mut small, &mut self.scratch) {
+            Some(sample) => working_set(sample).map_or(0, |(used, _)| used),
+            None => read_small_str(dir.join("memory.usage_in_bytes"), &mut small)
+                .and_then(|n| n.trim().parse().ok()).unwrap_or(0),
         };
 
         // CPU%: delta `usage_usec` over wall-clock elapsed microseconds.
-        let usec_now = read_into(dir.join("cpu.stat"), &mut self.buf)
+        let usec_now = read_into(dir.join("cpu.stat"), &mut self.scratch)
             .or_else(|| read_small_str(dir.join("cpuacct.usage"), &mut small))
             .and_then(parse_cgroup_cpu_usec);
 
@@ -237,7 +224,7 @@ fn collect_linux_gpus() -> Vec<GpuInfo> {
     let mut gpus = collect_nvidia_gpus();
     if gpus.len() < MAX_GPUS {
         let room = MAX_GPUS - gpus.len();
-        gpus.extend(scan_drm_gpus_in(Path::new("/sys/class/drm")).into_iter().take(room));
+        gpus.extend(scan_drm_gpus_in(Path::new("/sys/class/drm"), room));
     }
     gpus
 }
@@ -246,7 +233,8 @@ fn collect_linux_gpus() -> Vec<GpuInfo> {
 
 fn collect_linux_smart() -> Vec<SmartInfo> {
     let mut baseline = scan_nvme_sysfs_in(Path::new("/sys/class/nvme"));
-    if let Some(bin) = find_smartctl() {
+    let tools = ["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/local/sbin/smartctl"];
+    if let Some(bin) = tools.into_iter().find(|path| Path::new(path).exists()) {
         for dev in candidate_smart_block_devices() {
             let full = baseline.len() >= MAX_SMART_DISKS;
             let slot = baseline.iter_mut().find(|entry| entry.device == dev);
@@ -270,11 +258,6 @@ fn collect_linux_smart() -> Vec<SmartInfo> {
     }
     baseline.sort_by(|a, b| a.device.cmp(&b.device));
     baseline
-}
-
-fn find_smartctl() -> Option<&'static str> {
-    ["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/local/sbin/smartctl"]
-        .into_iter().find(|path| Path::new(path).exists())
 }
 
 fn candidate_smart_block_devices() -> Vec<String> {

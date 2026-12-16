@@ -39,7 +39,7 @@ pub struct HomelabReport {
     pub ssh_failed: Option<u64>,
     pub ssh_status: Option<&'static str>,
     pub ups: Option<UpsInfo>,
-    pub zfs: Vec<ZfsPool>,
+    pub zfs: crate::collect::Samples<ZfsPool>,
 }
 
 pub type SharedHomelab = Arc<Mutex<HomelabState>>;
@@ -108,7 +108,7 @@ pub fn respawn_homelab(
         if !enable_homelab {
             report.pve = None;
             report.ups = None;
-            report.zfs.clear();
+            report.zfs = None;
         }
     }
 
@@ -130,7 +130,8 @@ pub fn respawn_homelab(
         let state = Arc::clone(shared);
         let mut sampler = host::Devices::new();
         handles.spawn(periodic(Duration::ZERO, SLOW_TICK, async move || {
-            let devices = sampler.sample().await;
+            let (pve, ups, pools) = sampler.sample().await;
+            let devices = (pve, ups, crate::collect::shared(pools));
             if let Ok(mut g) = state.lock() {
                 let report = &mut g.report;
                 (report.pve, report.ups, report.zfs) = devices;

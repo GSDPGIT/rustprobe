@@ -243,7 +243,7 @@ scenarios! {
                 containers_total: Some(3),
                 smart: Some([SmartInfo { device: "nvme0n1".into(), model: "SSD".into(), health: "ok".into(), temp: Some(38.0), wear_pct: Some(1), power_hours: Some(100) }].into()),
                 oom_kills: Some(0),
-                routes: vec![RouteInfo { carrier: "CT".into(), detail: "59.43.*".into(), line: "CN2".into(), rtt_ms: Some(34) }],
+                routes: Some([RouteInfo { carrier: "CT".into(), detail: "59.43.*".into(), line: "CN2".into(), rtt_ms: Some(34) }].into()),
                 pve: Some(PveInfo { lxc_running: 2, lxc_total: 3, qemu_running: 1, qemu_total: 1 }),
                 ssh_failed: Some(7),
                 ..Metrics::sample_frame((1.0, Some(0.3), Some(0.2)), [0.1, 0.2, 0.3], (100, 40, Some(20)))

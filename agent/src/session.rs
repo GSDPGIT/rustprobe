@@ -43,7 +43,8 @@ type Outbox = mpsc::Sender<Message>;
 struct Replies {
     tx: Outbox,
     cbor: bool,
-    policy: ProbePolicy,
+    private_targets: bool,
+    tls: ClientTls,
 }
 
 impl Replies {
@@ -59,11 +60,6 @@ impl Replies {
 pub(crate) struct ProbeRunnerCtx {
     replies: Arc<Replies>,
     pub(crate) reply_method: &'static str,
-}
-
-struct ProbePolicy {
-    private_targets: bool,
-    tls: ClientTls,
 }
 
 struct SessionServices<'a> {
@@ -347,19 +343,12 @@ async fn run_single_session(
     let (restart_tx, mut restart_rx) = mpsc::channel::<()>(1);
     let mut path_jobs = JoinSet::<()>::new();
     let mut ping_workers = HashMap::new();
-    let mut inspect_workers = JoinSet::new();
-    let inspect_state = inspect::new_shared_inspector();
-    let mut homelab_workers = JoinSet::new();
+    let mut survey = inspect::Survey::default();
     let mut next_ssh_push = Instant::now();
-    let mut active_node_cfg: Option<inspect::NodeConfig> = None;
     let mut sticky = StickyEncoder::default();
     let mut report_scratch = Vec::with_capacity(512);
     let mut runner = ProbeRunnerCtx::new(out_tx, use_cbor, hub.allow_private_ping, route.tls_cfg.clone());
     let tls_cfg = &route.tls_cfg;
-    let mut refresh = |config: &inspect::NodeConfig, force| {
-        inspect::respawn_inspector(&mut inspect_workers, config, &inspect_state, tls_cfg, force);
-    };
-    let switches = |config: &inspect::NodeConfig| (config.enable_ssh_audit, config.enable_homelab);
 
     if let Err(err) = svc.sample(Collector::collect).await {
         eprintln!("initial metrics baseline collection failed: {err}");
@@ -392,28 +381,11 @@ async fn run_single_session(
                         continue;
                     }
                 };
-                let snap = inspect::read_snapshot(&inspect_state);
-                metrics.services = snap.services;
-                metrics.routes = snap.routes;
-                metrics.unlocks = snap.unlocks;
-
-                if let Some(cfg) = active_node_cfg.as_ref().filter(|cfg| cfg.enable_homelab || cfg.enable_ssh_audit) {
-                    let hl = homelab::take_snapshot(svc.homelab_state);
-                    if cfg.enable_homelab {
-                        metrics.pve = hl.pve;
-                        metrics.ups = hl.ups;
-                        metrics.zfs = hl.zfs;
-                    }
-                    if cfg.enable_ssh_audit {
-                        metrics.ssh_failed = hl.ssh_failed;
-                        metrics.ssh_status = hl.ssh_status;
-                        if Instant::now() >= next_ssh_push {
-                            if let Some(ev) = homelab::pending_ssh_event(svc.homelab_state) {
-                                let frame = encode_rpc("ssh_event", ev, use_cbor)?;
-                                clock.send(&mut ws, frame).await?;
-                                next_ssh_push = Instant::now() + Duration::from_secs(15);
-                            }
-                        }
+                if survey.project(&mut metrics, svc.homelab_state) && Instant::now() >= next_ssh_push {
+                    if let Some(ev) = homelab::pending_ssh_event(svc.homelab_state) {
+                        let frame = encode_rpc("ssh_event", ev, use_cbor)?;
+                        clock.send(&mut ws, frame).await?;
+                        next_ssh_push = Instant::now() + Duration::from_secs(15);
                     }
                 }
                 let frame = sticky.encode_report(&metrics, &mut report_scratch, use_cbor)?;
@@ -461,20 +433,9 @@ async fn run_single_session(
                         sticky.negotiate(rpc.params);
                     }
                     "node_config" => {
-                        let rev = rpc.params.get("revision").and_then(serde_json::Value::as_str).map(str::to_string);
-                        if let Ok(cfg) = serde_json::from_value::<inspect::NodeConfig>(rpc.params) {
-                            if active_node_cfg.as_ref() != Some(&cfg) {
-                                refresh(&cfg, false);
-                                let next = switches(&cfg);
-                                if active_node_cfg.as_ref().map(switches) != Some(next) {
-                                    homelab::respawn_homelab(&mut homelab_workers, next.0, next.1, svc.homelab_state);
-                                }
-                                active_node_cfg = Some(cfg);
-                            }
-                            if let Some(revision) = rev {
-                                let ack = encode_rpc("node_config_ack", serde_json::json!({"revision": revision}), use_cbor)?;
-                                clock.send(&mut ws, ack).await?;
-                            }
+                        if let Some(revision) = survey.configure(rpc.params, tls_cfg, svc.homelab_state) {
+                            let ack = encode_rpc("node_config_ack", serde_json::json!({"revision": revision}), use_cbor)?;
+                            clock.send(&mut ws, ack).await?;
                         }
                     }
                     "ssh_event_ack" => {
@@ -504,13 +465,7 @@ async fn run_single_session(
                             }
                         }
                     }
-                    "reprobe" => {
-                        let enabled = active_node_cfg.as_ref()
-                            .filter(|c| c.enable_route_check || c.enable_unlock_check);
-                        if let Some(config) = enabled {
-                            refresh(config, true);
-                        }
-                    }
+                    "reprobe" => survey.reprobe(tls_cfg),
                     "ops_exec" => {
                         if let Ok(params) = serde_json::from_value::<ops::OpsExecParams>(rpc.params) {
                             if let Ok(permit) = Arc::clone(svc.ops_gate).try_acquire_owned() {
@@ -652,8 +607,7 @@ pub fn sync_ping_workers(
 
 impl ProbeRunnerCtx {
     pub(crate) fn new(tx: Outbox, cbor: bool, private_targets: bool, tls: ClientTls) -> Self {
-        let policy = ProbePolicy { private_targets, tls };
-        let replies = Arc::new(Replies { tx, cbor, policy });
+        let replies = Arc::new(Replies { tx, cbor, private_targets, tls });
         Self { replies, reply_method: "ping" }
     }
 
@@ -668,7 +622,7 @@ impl ProbeRunnerCtx {
 impl Replies {
     async fn run(self: Arc<Self>, job: Arc<PingTask>, method: &'static str) {
         let mut ticks = cadence(Duration::ZERO, job.period());
-        let mut schedule = job.schedule(self.policy.private_targets, &self.policy.tls);
+        let mut schedule = job.schedule(self.private_targets, &self.tls);
         let mut warning = Some(HANDSHAKE_DEADLINE.as_millis());
         while !self.tx.is_closed() {
             ticks.tick().await;

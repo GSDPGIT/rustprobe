@@ -122,7 +122,48 @@ impl MemSnapshot {
     }
 }
 
-pub(super) fn locate_cgroup_dir() -> Option<PathBuf> {
+pub(super) enum ResourceScope {
+    Host,
+    Container,
+}
+
+impl ResourceScope {
+    pub(super) fn cores(&self, physical: u32, buf: &mut String) -> u32 {
+        match self {
+            Self::Host => physical,
+            Self::Container => locate_cgroup_dir()
+                .and_then(|dir| read_into(dir.join("cpu.max"), buf))
+                .map_or(physical, |raw| parse_cgroup_cpu_quota(raw, physical)),
+        }
+    }
+
+    pub(super) fn memory(&self, mem: MemSnapshot, buf: &mut String) -> RamUsage {
+        if matches!(self, Self::Host) {
+            let arc = read_into("/proc/spl/kstat/zfs/arcstats", buf).map_or(0, parse_zfs_arc_shrinkable);
+            return mem.usage(arc);
+        }
+        // Re-resolve the group on each sample. An unlimited container should
+        // pay for neither the usage read nor the larger memory.stat read.
+        let host = mem.usage(0);
+        let Some(dir) = locate_cgroup_dir() else { return host };
+        let mut max = [0; 64];
+        let limit = read_small_str(dir.join("memory.max"), &mut max).unwrap_or_default();
+        let mut current = [0; 64];
+        apply_cgroup_memory(host, limit, || cgroup_sample(&dir, &mut current, buf).unwrap_or_default())
+    }
+}
+
+// Share v2 reads between the host and container inventory. Only a missing
+// "current" permits the inventory reader to fall back to cgroup v1.
+pub(in crate::collect) fn cgroup_sample<'a>(
+    dir: &Path, scratch: &'a mut [u8], buf: &'a mut String,
+) -> Option<(&'a str, &'a str)> {
+    let current = read_small_str(dir.join("memory.current"), scratch)?;
+    let stat = read_into(dir.join("memory.stat"), buf).unwrap_or_default();
+    Some((current, stat))
+}
+
+fn locate_cgroup_dir() -> Option<PathBuf> {
     let base = Path::new("/sys/fs/cgroup");
     if base.join("memory.max").exists() || base.join("cpu.max").exists() {
         return Some(base.to_path_buf());
@@ -138,21 +179,12 @@ pub(super) fn locate_cgroup_dir() -> Option<PathBuf> {
 
 type RamUsage = (u64, u64, u64);
 
-pub(super) fn apply_cgroup_memory(
-    host: RamUsage,
-    max_raw: &str,
-    cur_raw: &str,
-    stat_raw: &str,
+pub(super) fn apply_cgroup_memory<'a>(
+    host: RamUsage, max_raw: &str, sample: impl FnOnce() -> (&'a str, &'a str),
 ) -> RamUsage {
     let limit = max_raw.trim().parse::<u64>().ok().filter(|cap| (1..host.0).contains(cap));
     let Some(cap) = limit else { return host };
-    let (usage, cache) = match cur_raw.trim().parse::<u64>() {
-        Ok(current) => {
-            let reclaim = hw_parsers::parse_cgroup_mem_stat(stat_raw);
-            (current.saturating_sub(reclaim), reclaim)
-        }
-        Err(_) => (host.1, host.2),
-    };
+    let (usage, cache) = hw_parsers::working_set(sample()).unwrap_or((host.1, host.2));
     let used = usage.min(cap);
     (cap, used, cache.min(cap - used))
 }

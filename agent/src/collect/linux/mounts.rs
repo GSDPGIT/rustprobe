@@ -82,7 +82,7 @@ fn live_mounts(table: &str) -> (Vec<Mount<'_>>, Option<&str>) {
 }
 
 // Keep raw paths borrowed until a caller needs to display or stat one.
-fn collect_real_mounts(table: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(super) fn collect_real_mounts(table: &str) -> impl Iterator<Item = (&str, &str)> {
     let (mut entries, overlay) = live_mounts(table);
     if entries.is_empty() && overlay.is_some() {
         entries.push(("/", "/", "overlay"));
@@ -92,11 +92,6 @@ fn collect_real_mounts(table: &str) -> impl Iterator<Item = (&str, &str)> {
         let key = if kind == "zfs" { pool_of(device) } else { device };
         devices.insert(key).then_some((key, path))
     })
-}
-
-#[cfg(test)]
-pub(super) fn list_real_mountpoints(table: &str) -> Vec<String> {
-    collect_real_mounts(table).map(|(_, mp)| mount_path(mp).into_owned()).collect()
 }
 
 pub fn shadowed_mounts(table: &str) -> Vec<String> {
@@ -188,23 +183,10 @@ pub(super) fn scan_disks_with(
         volumes.record(pool.mount, (total, pool.used), || "zfs".into());
     }
 
-    if seen_devs.is_empty() && volumes.total == 0 {
-        if let Some(fs) = overlay {
-            if let Some(root) = stat_volume("/") {
-                volumes.record("/", root.usage(), || fs.to_owned());
-            }
+    if seen_devs.is_empty() && volumes.bytes.0 == 0 {
+        if let Some((fs, root)) = overlay.and_then(|fs| Some((fs, stat_volume("/")?))) {
+            volumes.record("/", root.usage(), || fs.to_owned());
         }
     }
-
     volumes
-}
-
-#[cfg(test)]
-pub(super) fn sum_mount_usage(mounts: &[String]) -> (u64, u64) {
-    mounts.iter().fold((0u64, 0u64), |(tot, used), mp| {
-        match VolumeStat::read(mp) {
-            Some(vol) => (tot.saturating_add(vol.total), used.saturating_add(vol.used)),
-            None => (tot, used),
-        }
-    })
 }

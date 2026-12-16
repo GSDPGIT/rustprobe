@@ -47,14 +47,12 @@ scenarios! {
         sparse_reports_keep_defaults_and_wire_order {
             let records: (RouteInfo, ServiceStatus, UnlockInfo) =
                 serde_json::from_str(r#"[{"line":"CN2"},{"ok":true},{"region":"HK"}]"#)?;
-            assert_eq!(
-                serde_json::to_string(&records)?,
-                concat!(
-                    r#"[{"carrier":"","detail":"","line":"CN2"},"#,
-                    r#"{"detail":"","kind":"","name":"","ok":true,"target":""},"#,
-                    r#"{"region":"HK","service":"","status":""}]"#
-                )
+            let expected = concat!(
+                r#"[{"carrier":"","detail":"","line":"CN2"},"#,
+                r#"{"detail":"","kind":"","name":"","ok":true,"target":""},"#,
+                r#"{"region":"HK","service":"","status":""}]"#
             );
+            assert_eq!(serde_json::to_string(&records)?, expected);
         }
     }
 }

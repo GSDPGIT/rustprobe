@@ -121,6 +121,15 @@ impl<'a> Decoder<'a> {
         Ok(output)
     }
 
+    fn byte_string(&mut self, ai: u8) -> Result<Value> {
+        let n = self.length(ai, "byte string")?;
+        let bytes = self.take(n)?;
+        Ok(match self.receiver {
+            Agent => Value::from(bytes),
+            Hub => Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        })
+    }
+
     fn text(&mut self, ai: u8, agent: &str, hub: &str, context: &str) -> Result<String> {
         let kind = match self.receiver {
             Agent => agent,
@@ -175,14 +184,7 @@ impl<'a> Decoder<'a> {
                 }
                 Ok(Value::from(!(arg as i64)))
             }
-            2 => {
-                let len = self.length(ai, "byte string")?;
-                let bytes = self.take(len)?;
-                Ok(match self.receiver {
-                    Agent => Value::Array(bytes.iter().copied().map(Value::from).collect()),
-                    Hub => Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
-                })
-            }
+            2 => self.byte_string(ai),
             3 if ai == 31 && self.receiver == Hub => self
                 .items(None, String::new(), |reader, out| {
                     let Value::String(chunk) = reader.value(depth + 1)? else {
@@ -252,10 +254,8 @@ scenarios! {
             assert_eq!(decode(&frame, Hub)?, serde_json::json!({"params": ["ab"]}));
             assert!(decode(&frame[..frame.len() - 1], Hub).is_err());
             for start in [0, 2, 3] {
-                assert_eq!(
-                    decode(&frame[start..], Agent).expect_err("indefinite item").to_string(),
-                    "indefinite-length CBOR items are not supported"
-                );
+                let error = decode(&frame[start..], Agent).expect_err("indefinite item");
+                assert_eq!(error.to_string(), "indefinite-length CBOR items are not supported", "offset {start}");
             }
             for receiver in [Agent, Hub] {
                 assert!(decode(&[0x5f, 0xff], receiver).is_err());
@@ -263,15 +263,13 @@ scenarios! {
         }
 
         truncated_argument_keeps_endpoint_diagnostics {
-            let frame = [0x19, 0x01];
-            assert_eq!(
-                decode(&frame, Agent).expect_err("truncated integer").to_string(),
-                "unexpected EOF reading 2 byte(s) at 1"
-            );
-            assert_eq!(
-                decode(&frame, Hub).expect_err("truncated integer").to_string(),
-                "unexpected EOF in CBOR frame (needed 2, left 1)"
-            );
+            for (endpoint, diagnostic) in [
+                (Agent, "unexpected EOF reading 2 byte(s) at 1"),
+                (Hub, "unexpected EOF in CBOR frame (needed 2, left 1)"),
+            ] {
+                let error = decode(&[0x19, 0x01], endpoint).expect_err("truncated integer");
+                assert_eq!(error.to_string(), diagnostic);
+            }
         }
     }
 }

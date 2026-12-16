@@ -36,86 +36,80 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+#[macro_use]
+#[path = "../../test-support/scenarios.rs"]
+mod scenarios;
 
-    use super::*;
-
-    fn ip(value: &str) -> IpAddr {
-        value.parse().expect("valid test IP address")
-    }
-
-    #[test]
-    fn excludes_non_global_ipv4_ranges_and_keeps_global_exceptions() {
-        for address in [
-            "192.0.0.4",
-            "192.0.0.170",
-            "192.0.2.1",
-            "192.88.99.1",
-            "198.18.0.1",
-            "198.51.100.1",
-            "203.0.113.1",
-        ] {
-            assert!(!is_public(ip(address)), "{address}");
-        }
-        for address in ["192.0.0.9", "192.0.0.10", "192.31.196.1", "192.52.193.1", "192.175.48.1"] {
-            assert!(is_public(ip(address)), "{address}");
+scenarios! {
+    shared {
+        fn classify<const N: usize>(expected: bool, inputs: [&str; N]) {
+            for text in inputs {
+                let addr = text.parse().unwrap_or_else(|_| panic!("invalid fixture: {text}"));
+                assert_eq!(is_public(addr), expected, "{text}");
+            }
         }
     }
-
-    #[test]
-    fn only_allocated_global_ipv6_and_global_special_exceptions_are_public() {
-        for address in [
-            "2001:0::1",
-            "2001:2::1",
-            "2001:10::1",
-            "2001:20::1",
-            "2001:30::1",
-            "2001:db8::1",
-            "2001:1000::1",
-            "2001:11ff::1",
-            "2001:4e00::1",
-            "2001:4fff::1",
-            "2610:200::1",
-            "2002::1",
-            "2d00::1",
-            "2e00::1",
-            "3000::1",
-            "3fff::1",
-            "3fff:1000::1",
-            "4000::1",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.1",
-            "::ffff:192.0.0.4",
-        ] {
-            assert!(!is_public(ip(address)), "{address}");
+    @unit {
+        excludes_non_global_ipv4_ranges_and_keeps_global_exceptions {
+            classify(false, [
+                "192.0.0.4",
+                "192.0.0.170",
+                "192.0.2.1",
+                "192.88.99.1",
+                "198.18.0.1",
+                "198.51.100.1",
+                "203.0.113.1",
+            ]);
+            classify(true, ["192.0.0.9", "192.0.0.10", "192.31.196.1", "192.52.193.1", "192.175.48.1"]);
         }
-        for address in [
-            "2001:1::1",
-            "2001:1::2",
-            "2001:1::3",
-            "2001:3::1",
-            "2001:4:112::1",
-            "2001:0bff::1",
-            "2001:17ff::1",
-            "2001:1fff::1",
-            "2001:3fff::1",
-            "2001:5fff::1",
-            "2001:9fff::1",
-            "2001:afff::1",
-            "2001:bfff::1",
-            "2001:4dff::1",
-            "2001:fff::1",
-            "2001:1200::1",
-            "2001:5000::1",
-            "2610:1ff::1",
-            "2401:b60:1c::5",
-            "2606:4700::1",
-            "2620:4f:8000::1",
-            "::ffff:1.1.1.1",
-        ] {
-            assert!(is_public(ip(address)), "{address}");
+        only_allocated_global_ipv6_and_global_special_exceptions_are_public {
+            classify(false, [
+                "2001:0::1",
+                "2001:2::1",
+                "2001:10::1",
+                "2001:20::1",
+                "2001:30::1",
+                "2001:db8::1",
+                "2001:1000::1",
+                "2001:11ff::1",
+                "2001:4e00::1",
+                "2001:4fff::1",
+                "2610:200::1",
+                "2002::1",
+                "2d00::1",
+                "2e00::1",
+                "3000::1",
+                "3fff::1",
+                "3fff:1000::1",
+                "4000::1",
+                "::ffff:127.0.0.1",
+                "::ffff:10.0.0.1",
+                "::ffff:192.0.0.4",
+            ]);
+            classify(true, [
+                "2001:1::1",
+                "2001:1::2",
+                "2001:1::3",
+                "2001:3::1",
+                "2001:4:112::1",
+                "2001:0bff::1",
+                "2001:17ff::1",
+                "2001:1fff::1",
+                "2001:3fff::1",
+                "2001:5fff::1",
+                "2001:9fff::1",
+                "2001:afff::1",
+                "2001:bfff::1",
+                "2001:4dff::1",
+                "2001:fff::1",
+                "2001:1200::1",
+                "2001:5000::1",
+                "2610:1ff::1",
+                "2401:b60:1c::5",
+                "2606:4700::1",
+                "2620:4f:8000::1",
+                "::ffff:1.1.1.1",
+            ]);
         }
     }
 }

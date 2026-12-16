@@ -9,6 +9,11 @@ macro_rules! scenarios {
             Ok(())
         }
     };
+    // Dependency-free crates use the ordinary infallible harness.
+    (@run unit $name:ident $body:block) => {
+        #[test]
+        fn $name() $body
+    };
     (@run check $name:ident $body:block) => {
         scenarios!(@case [test] [] $name $body);
     };
