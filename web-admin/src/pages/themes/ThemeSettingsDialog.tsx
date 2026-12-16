@@ -93,7 +93,7 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
         return [f.key, v]
       }))
       const diff = configOverrides(fields, baseline, cleaned)
-      await api(`/themes/${theme.short}/config`, { method: "PUT", body: JSON.stringify(diff) })
+      await api(`/themes/${encodeURIComponent(theme.short)}/config`, { method: "PUT", body: JSON.stringify(diff) })
     }, "主题设置已保存，公开页刷新后生效")
   })
 

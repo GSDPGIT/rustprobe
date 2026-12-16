@@ -589,7 +589,9 @@ pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult 
 
 pub async fn check_and_record_watch(app: &Shared, w: &DomainWatchRow) -> Result<DomainWatchRow> {
     let res = execute_domain_check(w).await;
-    app.db.save_domain_watch_result(w.id, &res)?;
+    if !app.db.save_domain_watch_result(w, &res)? {
+        return Ok(app.db.domain_watch(w.id)?.unwrap_or_else(|| w.clone()));
+    }
 
     let notify_enabled = w.alert_days > 0 && app.db.read_settings(crate::notify::AlertPolicy::notify_domain);
     if notify_enabled {

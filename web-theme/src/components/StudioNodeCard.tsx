@@ -152,6 +152,18 @@ export type Card = {
   onHoverLeave?: (nodeId: number, clientX: number, clientY: number, relatedTarget: EventTarget | null) => void
 }
 
+const fmtCardUptime = (s: number, en: boolean) => {
+  if (!en) return uptime(s)
+  if (!s || s < 1) return "—"
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), mn = Math.floor((s % 3600) / 60)
+  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${mn}m` : `${Math.max(1, mn)}m`
+}
+const fmtCardCycle = (b: string, en: boolean) => {
+  if (!en) return cycleShort(b)
+  const c = (b || "").toLowerCase()
+  return c === "once" ? "once" : c === "yearly" || c === "annual" ? "yr" : c === "quarterly" ? "qtr" : c === "semiannual" || c === "semiannually" || c === "halfyear" ? "6m" : c === "biennial" ? "2yr" : c === "triennial" ? "3yr" : "mo"
+}
+
 export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const { node, skin, showBilling, showCardRoutes = false, showCardUnlocks = false, showSla = true, slaStripBars = 30, targetCurrency, focusProbes, pushChecks, probeStripBars = 24, pushStripBars = 24, probePlaceholder, onOpen, onShare, onWarmDetail, onHoverEnter, onHoverLeave } = p
   const { lang, en, ja } = useI18n()
@@ -160,27 +172,15 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const base = baseOf(node), mUsed = monthUsage(node)
   const dimCls = down ? "opacity-35 blur-[2px]" : ""
 
-  const fmtUp = (s: number) => {
-    if (!en) return uptime(s)
-    if (!s || s < 1) return "—"
-    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), mn = Math.floor((s % 3600) / 60)
-    return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${mn}m` : `${Math.max(1, mn)}m`
-  }
-  const fmtCycle = (b: string) => {
-    if (!en) return cycleShort(b)
-    const c = (b || "").toLowerCase()
-    return c === "once" ? "once" : c === "yearly" || c === "annual" ? "yr" : c === "quarterly" ? "qtr" : c === "semiannually" || c === "halfyear" ? "6m" : "mo"
-  }
-
   const cpu = m ? m.cpu : null, mem = m ? percent(m.mem_used, m.mem_total) : null, disk = m ? percent(m.disk_used, m.disk_total) : null
   const tPct = node.traffic_limit > 0 ? percent(mUsed, node.traffic_limit) : null
   const remPct = node.traffic_limit > 0 && tPct !== null ? clampPct(100 - tPct) : cpu !== null ? clampPct(100 - cpu) : null
 
   const dLeft = expiresIn(node), remVal = showBilling ? remainingValue(node, targetCurrency, dLeft) : null
-  const priceTag = showBilling && node.price > 0 ? `${money(node.price, node.currency)}/${fmtCycle(node.billing_cycle)}` : null
-  const remTag = remVal !== null && remVal > 0 ? `${en ? "Rem" : "剩"} ${shortMoney(remVal, targetCurrency)}` : null
-  const expTag = dLeft === null ? "∞" : dLeft < 0 ? (en ? "Expired" : "已到期") : (en ? `${dLeft}d` : `${dLeft}天`)
-  const upTxt = node.online && m ? fmtUp(m.uptime) : maint ? (en ? "Maint" : "维护中") : down ? (en ? "Offline" : "离线") : (en ? "Pending" : "待接入")
+  const priceTag = showBilling && node.price > 0 ? `${money(node.price, node.currency)}/${fmtCardCycle(node.billing_cycle, en)}` : null
+  const remTag = remVal !== null && remVal > 0 ? `${en ? "Rem" : ja ? "残" : "剩"} ${shortMoney(remVal, targetCurrency)}` : null
+  const expTag = dLeft === null ? "∞" : dLeft < 0 ? (en ? "Expired" : ja ? "期限切れ" : "已到期") : (en ? `${dLeft}d` : ja ? `${dLeft}日` : `${dLeft}天`)
+  const upTxt = node.online && m ? fmtCardUptime(m.uptime, en) : maint ? (en ? "Maint" : ja ? "メンテ中" : "维护中") : down ? (en ? "Offline" : ja ? "オフライン" : "离线") : (en ? "Pending" : ja ? "待機中" : "待接入")
   const stHex = node.online ? skin.okHex : maint ? "#38bdf8" : skin.offHex
   const stRgb = node.online ? skin.okRgb : maint ? "56,189,248" : skin.offRgb
   const failLbl = en ? "Fail" : ja ? "失敗率" : "请求失败率"

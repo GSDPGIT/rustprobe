@@ -12,4 +12,4 @@ pub(crate) use dispatch::{
     clear_logs, deliver, digest_test, emit, fanout_incident, list_logs, push_transition, retry_log, send,
     signed_in, test, test_channel, Note, QUEUE,
 };
-pub(crate) use sweep::{expiry_digest, fleet_digest, group_allowed, renewed, watch};
+pub(crate) use sweep::{dispatch_expiry_digest, dispatch_fleet_digest, group_allowed, renewed, watch};

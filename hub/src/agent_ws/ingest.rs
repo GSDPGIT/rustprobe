@@ -24,6 +24,9 @@ use crate::{auth::node_ip, db::{self, Db}};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_FLUSH_MAX_AGE_SECS: i64 = 10;
+const PING_RETRY_CAP: usize = 64;
 const REPORT_MIN_GAP: Duration = Duration::from_millis(500);
 const HELLO_MIN_GAP: Duration = Duration::from_secs(30);
 const PROBE_WINDOW: Duration = Duration::from_secs(Db::MIN_PROBE_INTERVAL as u64);
@@ -31,6 +34,8 @@ const PROBE_CAP: u32 = 2 * Db::MAX_PROBES_PER_NODE as u32;
 const CONFIG_DIRTY_SIGNAL: &str = "node_config_changed";
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_PERSIST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
 // Rates use monotonic elapsed time. Wall-clock slot boundaries must be
 // identical for probe results, ledger entries and minute history.
@@ -247,6 +252,7 @@ impl App {
             (epoch, plan)
         };
         run_blocking(|| {
+            let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
             let mut current = Reading {
                 transfer: sample.save(sample.arrival),
                 booted_at,
@@ -256,17 +262,27 @@ impl App {
             let baseline = match plan {
                 Booking::Baseline => true,
                 Booking::Close { mut previous, restart } => {
-                    previous.persist(&self.db, node, epoch)?;
-                    current.next_reset = previous.next_reset;
-                    if restart {
-                        // Keep a successful close even if the new baseline fails.
-                        self.confirm_readings(epoch, [(node, previous)]);
+                    let stale = db::lock(ledger)
+                        .get(&node)
+                        .is_some_and(|slot| slot.transfer.arrival.tick > previous.transfer.arrival.tick);
+                    if !stale {
+                        previous.persist(&self.db, node, epoch)?;
+                        current.next_reset = previous.next_reset;
+                        if restart {
+                            // Keep a successful close even if the new baseline fails.
+                            self.confirm_readings(epoch, [(node, previous)]);
+                        }
                     }
                     restart
                 }
             };
             if baseline {
-                current.persist(&self.db, node, epoch)?;
+                let stale = db::lock(ledger)
+                    .get(&node)
+                    .is_some_and(|slot| slot.transfer.arrival.tick > current.transfer.arrival.tick);
+                if !stale {
+                    current.persist(&self.db, node, epoch)?;
+                }
             }
             let mut held = db::lock(ledger);
             if held.get(&node).is_none_or(|r| r.transfer.arrival.tick <= sample.arrival.tick) {
@@ -277,6 +293,7 @@ impl App {
     }
 
     pub(crate) fn flush_traffic(&self, only: Option<i64>) {
+        let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
         let ledger = &self.fleet.pending;
         let mut todo = Vec::new();
         let epoch = {
@@ -290,6 +307,12 @@ impl App {
             epoch
         };
         todo.retain_mut(|(id, reading)| {
+            let stale = db::lock(ledger)
+                .get(id)
+                .is_some_and(|slot| slot.transfer.arrival.tick > reading.transfer.arrival.tick);
+            if stale {
+                return false;
+            }
             reading.persist(&self.db, *id, epoch)
                 .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
                 .is_ok()
@@ -332,9 +355,11 @@ impl ConnState {
         }
     }
 
-    fn finish_minute(&mut self, app: &App, node: i64, minute: i64) {
-        let pending = self.buffered_pings.first().map(|(_, at, _)| Arrival::bucket(*at));
-        if pending.is_some_and(|bucket| bucket != minute) {
+    fn finish_minute(&mut self, app: &App, node: i64, now_ts: i64, minute: i64) {
+        let due = self.buffered_pings.first().is_some_and(|(_, at, _)| {
+            Arrival::bucket(*at) != minute || now_ts.saturating_sub(*at) >= PING_FLUSH_MAX_AGE_SECS
+        });
+        if due {
             if let Err(error) = run_blocking(|| self.flush_pings(app, node)) {
                 self.note_issue(node, format_args!("filing probe results failed: {error:#}"));
             }
@@ -355,12 +380,22 @@ impl ConnState {
             }
         }
         let inserted = app.db.insert_pings(node_id, batch);
-        batch.clear();
-        inserted.map(|changes| {
-            for change in changes {
-                crate::notify::push_transition(app, &change);
+        match inserted {
+            Ok(changes) => {
+                batch.clear();
+                for change in changes {
+                    crate::notify::push_transition(app, &change);
+                }
+                Ok(())
             }
-        })
+            Err(err) => {
+                if batch.len() > PING_RETRY_CAP {
+                    let drop_count = batch.len() - PING_RETRY_CAP;
+                    batch.drain(..drop_count);
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -523,18 +558,20 @@ impl Peer<'_> {
                     if frame == CONFIG_DIRTY_SIGNAL {
                         self.sync(&mut ws, false).await?;
                     } else if let Some(out) = self.app.path_probes.outbound(route, frame) {
-                        ws.send(Message::Text(out.into())).await?;
+                        Self::send_msg(&mut ws, Message::Text(out.into())).await?;
                     }
                 },
                 _ = hb.tick() => {
                     let idle = last_activity.elapsed();
                     ensure!(idle <= SILENCE_LIMIT, "silent for {}s", idle.as_secs());
+                    let now_ts = crate::unix_now();
+                    self.state.finish_minute(self.app, self.id, now_ts, Arrival::bucket(now_ts));
                     self.refresh_location();
                     self.sync(&mut ws, self.state.retry_tasks).await?;
                     if let Some(addr) = self.trusted_peer {
                         crate::ddns::observe_peer(self.app, self.id, addr);
                     }
-                    ws.send(Message::Ping(Vec::new().into())).await?;
+                    Self::send_msg(&mut ws, Message::Ping(Vec::new().into())).await?;
                 },
                 msg = ws.recv() => {
                     let frame = match msg.transpose()? {
@@ -592,9 +629,16 @@ impl Peer<'_> {
         }
     }
 
+    async fn send_msg(ws: &mut WebSocket, msg: Message) -> Result<()> {
+        tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(msg))
+            .await
+            .map_err(|_| anyhow::anyhow!("agent websocket send timed out"))??;
+        Ok(())
+    }
+
     async fn send(ws: &mut WebSocket, frame: Option<String>) -> Result<()> {
         match frame {
-            Some(payload) => ws.send(Message::Text(payload.into())).await.map_err(Into::into),
+            Some(payload) => Self::send_msg(ws, Message::Text(payload.into())).await,
             None => Ok(()),
         }
     }
@@ -662,7 +706,7 @@ impl<'a> Inbound<'a> {
             return Ok(None);
         }
 
-        state.finish_minute(app, node_id, arrival.minute());
+        state.finish_minute(app, node_id, arrival.at.timestamp(), arrival.minute());
         let parse_val = || serde_json::from_str::<Value>(params);
         match method {
             "hello" => return self.hello(state, conn_ip, params),

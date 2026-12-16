@@ -465,7 +465,17 @@ impl<'a> SnapshotKey<'a> {
             |frame, at| frame.ready(at, gzip).then(|| frame.clone()),
             |at| {
                 let prior = self.read(app, Clone::clone).unwrap_or_default();
-                Some(prior.render(at, gzip, || self.encode(app)))
+                Some(prior.render(at, gzip, || match self.encode(app) {
+                    Ok(json) => json,
+                    Err(err) => {
+                        tracing::warn!("building fleet snapshot failed: {err:#}");
+                        if !prior.json.is_empty() {
+                            prior.json.clone()
+                        } else {
+                            format!("{{\"admin\":{},\"nodes\":[]}}", self.admin()).into()
+                        }
+                    }
+                }))
             },
             |slot, result| {
                 // JSON and WS have separate clocks. Adding gzip must refresh neither.

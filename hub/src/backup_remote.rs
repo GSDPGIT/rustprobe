@@ -371,7 +371,7 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
     })
 }
 
-async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
+async fn run_remote_backup(app: &Shared, slot: Option<String>) -> Result<BackupReceipt> {
     let permit = BACKUP_GATE.try_acquire().map_err(|_| anyhow!("已有备份正在运行"))?;
     let app = app.clone();
     // The operation can outlive the HTTP request that started it. Keep its
@@ -386,7 +386,7 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
             ),
             Err(error) => (crate::unix_now(), format!("error: {error}"), None),
         };
-        if let Err(error) = app.db.record_backup_attempt(finished_at, &status, receipt.as_deref()) {
+        if let Err(error) = app.db.record_backup_attempt(finished_at, &status, receipt.as_deref(), slot.as_deref()) {
             tracing::warn!("recording backup result failed: {error}");
         }
         result
@@ -395,7 +395,7 @@ async fn run_remote_backup(app: &Shared) -> Result<BackupReceipt> {
 }
 
 pub async fn trigger_backup_remote(Admin(app): Admin) -> Response {
-    run_remote_backup(&app).await.map_or_else(
+    run_remote_backup(&app, None).await.map_or_else(
         |error| answer(StatusCode::BAD_GATEWAY, error.to_string()),
         |receipt| {
             let mut body = json!(receipt);
@@ -409,9 +409,7 @@ pub async fn schedule_backups(app: Shared) {
     crate::runtime::poll_while(Duration::from_secs(60), || async {
         let slot = due_slot(&app.db, Utc::now()).filter(|_| BACKUP_GATE.available_permits() > 0);
         if let Some(key) = slot {
-            if run_remote_backup(&app).await.is_ok() {
-                crate::runtime::attempt("recording scheduled backup completion", app.db.set("backup_last_slot", &key));
-            }
+            let _ = run_remote_backup(&app, Some(key)).await;
         }
         true
     }).await

@@ -411,7 +411,8 @@ impl Db {
                 self.commit_watermark(writer.transaction()?, hour_start(first))?;
             }
         }
-        Ok(scalar::<Option<i64>>(&writer, LAST_DETAIL, [i64::MIN])?.map(|last| (now - LATE).min(last) - 3_600))
+        Ok(scalar::<Option<i64>>(&writer, LAST_DETAIL, [i64::MIN])?
+            .map(|last| hour_start(last).min(now - LATE - 3_600)))
     }
 
     pub(crate) fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {

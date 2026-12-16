@@ -840,13 +840,18 @@ impl Db {
         finished_at: i64,
         status: &str,
         receipt: Option<&str>,
+        slot: Option<&str>,
     ) -> Result<()> {
         let time = finished_at.to_string();
-        let changes = [
-            ("backup_last_at", time.as_str()), ("backup_last_status", status),
-            ("backup_last_success_at", time.as_str()), ("backup_last_receipt", receipt.unwrap_or_default()),
-        ];
-        self.apply_settings(if receipt.is_some() { &changes } else { &changes[..2] }, None)
+        let mut changes = vec![("backup_last_at", time.as_str()), ("backup_last_status", status)];
+        if let Some(body) = receipt {
+            changes.push(("backup_last_success_at", time.as_str()));
+            changes.push(("backup_last_receipt", body));
+            if let Some(key) = slot {
+                changes.push(("backup_last_slot", key));
+            }
+        }
+        self.apply_settings(&changes, None)
     }
 
     fn rotate_sso_epoch(conn: &Connection, provider: &str) -> Result<()> {

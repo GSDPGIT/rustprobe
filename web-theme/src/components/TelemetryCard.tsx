@@ -4,7 +4,23 @@ import { useEffect, useState } from "preact/hooks"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard, type Card } from "@/components/StudioNodeCard"
 
-const observeSlot = slotObserver(84)
+const pendingSlotUpdates: (() => void)[] = []
+let slotFlushScheduled = false
+const flushSlotUpdates = () => {
+  slotFlushScheduled = false
+  const batch = pendingSlotUpdates.splice(0)
+  for (const apply of batch) apply()
+}
+const batchSlotUpdates = (apply: () => void) => {
+  pendingSlotUpdates.push(apply)
+  if (!slotFlushScheduled) {
+    slotFlushScheduled = true
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(flushSlotUpdates)
+    else queueMicrotask(flushSlotUpdates)
+  }
+}
+
+const observeSlot = slotObserver(84, batchSlotUpdates)
 
 export type Density = "compact" | "standard" | "comfortable"
 
@@ -64,6 +80,21 @@ export class TelemetryCard extends Component<Slot, Visibility> {
     }
   }
 
+  private enterFocus = () => {
+    if (!this.state.focused) this.setState({ focused: true })
+  }
+
+  private leaveFocus = (event: FocusEvent) => {
+    const target = event.currentTarget as HTMLElement | null
+    if (target && !target.contains(event.relatedTarget as Node | null) && this.state.focused) {
+      this.setState({ focused: false })
+    }
+  }
+
+  private openDormant = () => {
+    this.props.options.view.onOpen(this.props.node.id)
+  }
+
   render({ node, options }: Slot, { near, focused }: Visibility) {
     const { view, windowed } = options
     const mounted = !windowed || near || focused
@@ -72,13 +103,11 @@ export class TelemetryCard extends Component<Slot, Visibility> {
 
     // A focused card (including its share button) stays mounted off screen.
     return <div ref={windowed ? this.watch : undefined} className="flex min-w-0" data-node-slot={node.id}
-      onFocusIn={() => this.setState({ focused: true })}
-      onFocusOut={event => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) this.setState({ focused: false })
-      }}
+      onFocusIn={this.enterFocus}
+      onFocusOut={this.leaveFocus}
       role={mounted ? undefined : "button"} tabIndex={mounted ? -1 : 0}
-      onClick={mounted ? undefined : () => this.props.options.view.onOpen(node.id)}
-      style={mounted ? undefined : { minHeight }}>
+      onClick={mounted ? undefined : this.openDormant}
+      style={mounted ? { contain: "layout style" } : { minHeight, contain: "layout style" }}>
       {mounted ? <StudioNodeCard {...view} node={node}
         focusProbes={options.probes[node.id]} pushChecks={options.pushByNode.get(node.id)} /> : node.name}
     </div>

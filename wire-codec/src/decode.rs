@@ -187,9 +187,12 @@ impl<'a> Decoder<'a> {
             2 => self.byte_string(ai),
             3 if ai == 31 && self.receiver == Hub => self
                 .items(None, String::new(), |reader, out| {
-                    let Value::String(chunk) = reader.value(depth + 1)? else {
+                    let head = reader.byte()?;
+                    let (major, chunk_ai) = (head >> 5, head & 0x1f);
+                    if major != 3 || chunk_ai == 31 {
                         bail!("non-text chunk inside indefinite CBOR text");
-                    };
+                    }
+                    let chunk = reader.text(chunk_ai, "text string", "text", "text string")?;
                     out.push_str(&chunk);
                     Ok(())
                 })

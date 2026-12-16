@@ -29,7 +29,7 @@ impl Window {
     fn read(self, conn: &Connection, id: i64) -> Result<(Vec<Heartbeat>, PushStats)> {
         let (floor, since, limit, keep) = match self {
             Self::Card(now) => (i64::MIN, now.saturating_sub(3600), 3600, 60),
-            Self::History(start) => (start, start, 15_000, 15_000),
+            Self::History(start) => (start, start, 60_000, 15_000),
         };
         let query = "SELECT ts, ok, ping_ms, msg FROM push_sample
                      WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3";
@@ -184,11 +184,20 @@ impl Db {
         )
     }
 
-    pub(crate) fn save_domain_watch_result(&self, id: i64, res: &DomainWatchCheckResult) -> Result<bool> {
+    pub(crate) fn save_domain_watch_result(
+        &self,
+        watch: &DomainWatchRow,
+        res: &DomainWatchCheckResult,
+    ) -> Result<bool> {
         self.change_one(
             "UPDATE domain_watch SET domain_days = COALESCE(?2, domain_days), cert_days = ?3, chain_ok = ?4, \
-             dns_ok = ?5, resolved_ips = ?6, last_error = ?7, last_check_at = ?8 WHERE id = ?1",
-            params![id, res.domain_days, res.cert_days, i64::from(res.chain_ok), i64::from(res.dns_ok), res.resolved_ips, res.last_error, res.checked_at],
+             dns_ok = ?5, resolved_ips = ?6, last_error = ?7, last_check_at = ?8 \
+             WHERE id = ?1 AND domain = ?9 AND port = ?10 AND expect_dns = ?11",
+            params![
+                watch.id, res.domain_days, res.cert_days, i64::from(res.chain_ok), i64::from(res.dns_ok),
+                res.resolved_ips, res.last_error, res.checked_at,
+                watch.domain, i64::from(watch.port), watch.expect_dns,
+            ],
         )
     }
 

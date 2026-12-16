@@ -342,6 +342,7 @@ async fn run_single_session(
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let (restart_tx, mut restart_rx) = mpsc::channel::<()>(1);
     let mut path_jobs = JoinSet::<()>::new();
+    let mut ops_jobs = JoinSet::<()>::new();
     let mut ping_workers = HashMap::new();
     let mut survey = inspect::Survey::default();
     let mut next_ssh_push = Instant::now();
@@ -407,6 +408,7 @@ async fn run_single_session(
                 break Err(HubClock::expired());
             }
             Some(_) = path_jobs.join_next() => {}
+            Some(_) = ops_jobs.join_next() => {}
             Some(msg) = out_rx.recv() => {
                 clock.send(&mut ws, msg).await?;
             }
@@ -473,7 +475,7 @@ async fn run_single_session(
                                 let replies = runner.replies.clone();
                                 let upg = route.clone();
                                 let restart = restart_tx.clone();
-                                tokio::spawn(async move {
+                                ops_jobs.spawn(async move {
                                     let (reply, needs_restart) =
                                         ops::handle_ops_exec_with_upgrade(&verifier, params, Some(&upg)).await;
                                     drop(permit);

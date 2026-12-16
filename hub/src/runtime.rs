@@ -121,6 +121,9 @@ const TERMS: &[(u32, &str, &[&str])] = &[
 
 pub(crate) fn monthly_equivalent(price: f64, cycle: &str) -> f64 {
     let label = cycle.trim();
+    if let Some(months) = cycle_months(label) {
+        return price / f64::from(months);
+    }
     let matched = TERMS.iter().find(|(_, _, names)| names.iter().any(|s| label.eq_ignore_ascii_case(s)));
     matched.map_or(price, |t| price / f64::from(t.0))
 }
@@ -154,11 +157,17 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
         let (expiry, today) = node.expiry_dates(snapshot, &hub_zone)?;
         Some((node, expiry, roll_expiry(expiry, &node.billing_cycle, today)?))
     });
-    due.map(|(node, expiry, next)| {
-        app.db.set_expiry(node.id, &next.to_string())?;
-        info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
-        Ok((node.name.as_str(), format!("{expiry} → {next}")))
-    }).collect::<Result<Vec<_>>>().map(|renewed| notify::renewed(app, renewed))
+    let mut renewed = Vec::new();
+    for (node, expiry, next) in due {
+        let next_str = next.to_string();
+        let expected_expiry = node.expires_at.as_deref().unwrap_or("");
+        if app.db.set_expiry_if(node.id, &next_str, expected_expiry, &node.billing_cycle)? {
+            info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
+            renewed.push((node.name.as_str(), format!("{expiry} → {next}")));
+        }
+    }
+    notify::renewed(app, renewed);
+    Ok(())
 }
 
 pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
@@ -196,14 +205,8 @@ async fn housekeeping(app: Shared) {
     loop {
         attempt("rolling expiry dates", renew_online_nodes(&app));
         attempt("expiring sessions", app.db.expire_sessions());
-        for (job, digest) in [
-            ("expiry digest", notify::expiry_digest as fn(&App, DateTime<Utc>) -> Result<Option<notify::Note>>),
-            ("fleet digest", notify::fleet_digest),
-        ] {
-            if let Some(note) = attempt(job, digest(&app, Utc::now())).flatten() {
-                notify::send(&app, note);
-            }
-        }
+        attempt("expiry digest", notify::dispatch_expiry_digest(&app, Utc::now()));
+        attempt("fleet digest", notify::dispatch_fleet_digest(&app, Utc::now()));
         let current = crate::unix_now().div_euclid(3_600);
         if last_folded_hour.replace(current) != Some(current) {
             attempt("maintaining history", app.db_task(maintain_history).await);
@@ -756,6 +759,12 @@ scenarios! {
             let nepal = FixedOffset::east_opt(345 * 60).unwrap();
             let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
             assert_eq!(next_quarter_delay(dt).as_secs(), 30);
+
+            assert!((monthly_equivalent(600.0, "semiannual") - 100.0).abs() < 1e-6);
+            assert!((monthly_equivalent(2400.0, "biennial") - 100.0).abs() < 1e-6);
+            assert!((monthly_equivalent(3600.0, "triennial") - 100.0).abs() < 1e-6);
+            assert!((monthly_equivalent(6000.0, "60m") - 100.0).abs() < 1e-6);
+            assert!((monthly_equivalent(600.0, "semi-annual") - 100.0).abs() < 1e-6);
         }
 
         compression_cookie_and_exposure_guards {

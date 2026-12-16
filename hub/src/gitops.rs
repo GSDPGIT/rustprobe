@@ -564,7 +564,11 @@ pub fn parse_yaml_or_json(format_hint: &str, content: &str) -> Result<GitOpsConf
     if lines.is_empty() {
         return Ok(GitOpsConfig::default());
     }
-    let val = YamlCursor(&lines).block(0, 0)?;
+    let mut cursor = YamlCursor(&lines);
+    let val = cursor.block(0, 0)?;
+    if let Some(extra) = cursor.0.first() {
+        bail!("YAML 根级存在无法解析的剩余行（缩进或结构错误）: {}", extra.text);
+    }
     decode_config(val).map_err(|e| anyhow!("YAML 结构校验失败: {e}"))
 }
 
@@ -588,10 +592,18 @@ fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
     let names: HashMap<_, _> = fleet.iter().map(|node| (node.id, &node.name)).collect();
     let lookup = |id: i64| names.get(&id).copied().cloned();
     let linked = |ids: Vec<i64>| ids.into_iter().filter_map(lookup).collect();
-    let tasks = db.ping_tasks()?;
-    let ping_tasks = tasks.into_iter().map(|task| GitOpsPingTask::export(task, linked)).collect();
-    let domain_watches = db.domain_watches()?.into_iter().map(GitOpsDomainWatch::from).collect();
     let checks = db.push_checks(false)?;
+    let check_names: HashMap<i64, String> = checks.iter().map(|row| (row.id, row.name.clone())).collect();
+    let tasks = db.ping_tasks()?;
+    let ping_tasks = tasks.into_iter().map(|mut task| {
+        if let Some(id) = task.chain.trim().strip_prefix("push:").and_then(|s| s.trim().parse::<i64>().ok()) {
+            if let Some(check_name) = check_names.get(&id) {
+                task.chain = format!("push-name:{check_name}");
+            }
+        }
+        GitOpsPingTask::export(task, linked)
+    }).collect();
+    let domain_watches = db.domain_watches()?.into_iter().map(GitOpsDomainWatch::from).collect();
     let push_checks = checks.into_iter().map(|row| {
         let crate::db::PushCheckRow {
             name, group_name, interval_secs, grace_secs, notify, public, node_id, chain, alert_after, ..
@@ -676,6 +688,30 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             name_to_node_id.get(raw.trim()).copied().ok_or_else(|| anyhow!("未知节点：{raw}"))
         };
         let resolve_all = |list: &[String]| list.iter().map(|n| resolve_node(n)).collect::<Result<Vec<_>>>();
+        let mut existing_pms = config_ids(tx, "push_check", "name")?;
+        for pm in cfg.push_checks {
+            let name = import_name(&pm.name, "被动心跳监控")?;
+            let chain = import_chain(&pm.chain, "被动心跳监控", &name)?;
+            let node_id = (!pm.node_name.trim().is_empty())
+                .then(|| resolve_node(&pm.node_name))
+                .transpose()?;
+            let input = PushCheckInput {
+                name,
+                group_name: pm.group_name.trim().to_owned(),
+                interval_secs: pm.interval_secs,
+                grace_secs: pm.grace_secs,
+                notify: pm.notify,
+                public: pm.public,
+                node_id,
+                chain,
+                alert_after: pm.alert_after,
+            }.bounded();
+            upsert(&mut existing_pms, &input.name,
+                |id| Db::update_push_check_in(tx, id, &input),
+                || app.db.create_push_check_in(tx, &input).map(|(id, _)| id),
+            )?;
+        }
+
         let mut existing_tasks = config_ids(tx, "ping_task", "name")?;
         for pt in cfg.ping_tasks {
             let name = import_name(&pt.name, "探测任务")?;
@@ -686,7 +722,15 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             if !crate::api::valid_probe_target(&kind, pt.target.trim()) {
                 bail!("探测任务 {name} 目标地址不合法或指向非公网地址: {}", pt.target);
             }
-            let chain = import_chain(&pt.chain, "探测任务", &name)?;
+            let raw_chain = import_chain(&pt.chain, "探测任务", &name)?;
+            let chain = if let Some(target_name) = raw_chain.strip_prefix("push-name:") {
+                let target_name = target_name.trim();
+                let pm_id = existing_pms.get(target_name).copied()
+                    .ok_or_else(|| anyhow!("探测任务 {name} 引用了未知被动心跳监控：{target_name}"))?;
+                format!("push:{pm_id}")
+            } else {
+                raw_chain
+            };
             let node_ids = resolve_all(&pt.nodes)?;
             let existing_id = existing_tasks.get(&name).copied().unwrap_or(0);
             let assigned = Db::save_ping_task_in(
@@ -716,30 +760,6 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             upsert(&mut existing_watches, &input.name,
                 |id| Db::update_domain_watch_in(tx, id, &input),
                 || Db::create_domain_watch_in(tx, &input),
-            )?;
-        }
-
-        let mut existing_pms = config_ids(tx, "push_check", "name")?;
-        for pm in cfg.push_checks {
-            let name = import_name(&pm.name, "被动心跳监控")?;
-            let chain = import_chain(&pm.chain, "被动心跳监控", &name)?;
-            let node_id = (!pm.node_name.trim().is_empty())
-                .then(|| resolve_node(&pm.node_name))
-                .transpose()?;
-            let input = PushCheckInput {
-                name,
-                group_name: pm.group_name.trim().to_owned(),
-                interval_secs: pm.interval_secs,
-                grace_secs: pm.grace_secs,
-                notify: pm.notify,
-                public: pm.public,
-                node_id,
-                chain,
-                alert_after: pm.alert_after,
-            }.bounded();
-            upsert(&mut existing_pms, &input.name,
-                |id| Db::update_push_check_in(tx, id, &input),
-                || app.db.create_push_check_in(tx, &input).map(|(id, _)| id),
             )?;
         }
 
@@ -845,7 +865,7 @@ impl ExportQuery {
         let snapshot = build_export_config(db)?;
         match self.format.as_str() {
             fmt if fmt.eq_ignore_ascii_case("json") => {
-                let body = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+                let body = serde_json::to_string_pretty(&snapshot)?;
                 Ok(("application/json; charset=utf-8", "rustprobe-gitops.json", body))
             }
             _ => to_yaml_string(&snapshot).map(|body| ("text/yaml; charset=utf-8", "rustprobe-gitops.yaml", body)),
@@ -1085,6 +1105,60 @@ scenarios! {
                 "domain_watches": [{"name": "Main", "domain": "example.com", "expect_dns": "127.0.0.1"}]
             }))?;
             assert!(apply_gitops_config(&app, private_expect_dns).is_err());
+
+            assert!(parse_yaml_or_json("yaml", "version: 1\n- stray-root-item").is_err());
+        }
+
+        gitops_remaps_push_relay_ids_across_databases {
+            let (pm_id, _) = app.db.create_push_check(&PushCheckInput {
+                name: "relay-target".into(),
+                group_name: "prod".into(),
+                interval_secs: 60,
+                grace_secs: 15,
+                notify: true,
+                public: false,
+                node_id: None,
+                chain: String::new(),
+                alert_after: 1,
+            })?;
+            let node_id = app.db.create_node(&Node {
+                name: "relay-node".into(),
+                currency: "USD".into(),
+                billing_cycle: "monthly".into(),
+                traffic_mode: "both".into(),
+                traffic_reset_day: 1,
+                ..Node::default()
+            }, "tok-relay")?;
+            app.db.save_ping_task(&PingTask {
+                name: "relay-probe".into(),
+                target: "1.1.1.1:443".into(),
+                kind: "tcp".into(),
+                interval: 60,
+                nodes: vec![node_id],
+                chain: format!("push:{pm_id}"),
+                ..Default::default()
+            })?;
+            let exported = build_export_config(&app.db)?;
+            assert_eq!(exported.ping_tasks[0].chain, "push-name:relay-target");
+
+            let dest = config_fixture();
+            let _offset = dest.db.create_push_check(&PushCheckInput {
+                name: "other-check".into(),
+                group_name: "prod".into(),
+                interval_secs: 60,
+                grace_secs: 15,
+                notify: false,
+                public: false,
+                node_id: None,
+                chain: String::new(),
+                alert_after: 1,
+            })?;
+            apply_gitops_config(&dest, exported)?;
+            let dest_checks = dest.db.push_checks(false)?;
+            let target_id = dest_checks.iter().find(|c| c.name == "relay-target").expect("remapped check").id;
+            assert_ne!(target_id, pm_id);
+            let dest_tasks = dest.db.ping_tasks()?;
+            assert_eq!(dest_tasks[0].chain, format!("push:{target_id}"));
         }
     }
 }

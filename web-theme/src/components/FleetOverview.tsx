@@ -1,4 +1,5 @@
 import { Inline, drawing, spark, Flow, Columns, Stack } from "@/components/Layout"
+import { memo } from "@/lib/renderCache"
 import { useId, useMemo } from "preact/hooks"
 import { speedHistory, type Node } from "@/lib/fleetClient"
 import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/appearanceSchema"
@@ -75,7 +76,7 @@ function summarize(fleet: Node[]) {
     allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla }
 }
 
-export function FleetOverview({ nodes, group, layout = "s317", showBilling, targetCurrency }: {
+export const FleetOverview = memo(function FleetOverview({ nodes, group, layout = "s317", showBilling, targetCurrency }: {
   nodes: Node[]; group: string | null; layout?: LayoutId; showBilling: boolean; targetCurrency: TargetCurrency
 }) {
   const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
@@ -83,7 +84,10 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
     allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla } = useMemo(() => summarize(nodes), [nodes])
   const samples = speedHistory.get(group) ?? []
   const currentIo = samples.at(-1) ?? fallbackIo
-  const costSummary = showBilling ? fleetBilling(nodes, targetCurrency) : null
+  const costSummary = useMemo(
+    () => (showBilling ? fleetBilling(nodes, targetCurrency) : null),
+    [showBilling, nodes, targetCurrency, fxState.updatedAt],
+  )
   const hasCostTile = Boolean(costSummary && costSummary.paidCount > 0)
 
   const isEditorial = layout === "editorial", isTerminal = layout === "terminal" || skin?.arch === "terminal-hud"
@@ -91,13 +95,20 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
   const isCapsule = layout === "komari" || layout === "glass" || skin?.arch === "capsule-rings" || skin?.arch === "capsule-bars"
   const tileShell = cn("p-3.5", isEditorial ? "editorial-grid-cell bg-card" : cn("surface", isBlade && "rounded-[16px]", isCapsule && "rounded-2xl", isTerminal && "rounded-md font-mono"))
   const shell = { shellClass: tileShell, editorial: isEditorial }
-  const statusChips = lang === "zh-CN" ? fleetParts(nodes) : [online === nodes.length ? t("online") : `${nodes.length - online} ${t("offline")}`]
+  const statusChips = useMemo(
+    () => (lang === "zh-CN" ? fleetParts(nodes) : [online === nodes.length ? t("online") : `${nodes.length - online} ${t("offline")}`]),
+    [lang, nodes, online, t],
+  )
   const isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
 
-  const fxDate = fxState.updatedAt > 0 ? new Date(fxState.updatedAt).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" }) : ""
+  const fxLocale = isEn ? "en-US" : isJa ? "ja-JP" : "zh-CN"
+  const fxDate = fxState.updatedAt > 0 ? new Date(fxState.updatedAt).toLocaleDateString(fxLocale, { month: "2-digit", day: "2-digit" }) : ""
+  const fxTag = fxState.source === "live" && fxDate
+    ? (isEn ? `${fxDate} live FX` : isJa ? `${fxDate} リアルタイム` : `${fxDate} 实时汇率`)
+    : (isEn ? "ref FX" : isJa ? "参考レート" : "参考汇率")
   const fxHint = targetCurrency === "USD"
-    ? `1 CNY = $${convertCurrency(1, "CNY", "USD").toFixed(4)} · ${fxState.source === "live" && fxDate ? `${fxDate} 实时汇率` : "参考汇率"}`
-    : `1 USD = ${targetCurrency === "CNY" ? "¥" : `${targetCurrency} `}${convertCurrency(1, "USD", targetCurrency).toFixed(4)} · ${fxState.source === "live" && fxDate ? `${fxDate} 更新` : "内置参考汇率"}`
+    ? `1 CNY = $${convertCurrency(1, "CNY", "USD").toFixed(4)} · ${fxTag}`
+    : `1 USD = ${targetCurrency === "CNY" ? "¥" : `${targetCurrency} `}${convertCurrency(1, "USD", targetCurrency).toFixed(4)} · ${fxTag}`
 
   return (
     <section aria-label={isEn ? "Fleet Overview" : isJa ? "フリート概要" : "全局状态汇总"}
@@ -156,4 +167,4 @@ export function FleetOverview({ nodes, group, layout = "s317", showBilling, targ
       )}
     </section>
   )
-}
+})

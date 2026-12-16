@@ -25,7 +25,14 @@ export async function checked(path: string, init?: RequestInit, chunk = false) {
 
 export async function send(endpoint: string, options?: RequestInit): Promise<Response> {
   try {
-    return await fetch(endpoint, options)
+    const method = (options?.method ?? "GET").toUpperCase()
+    let init = options
+    if (method !== "GET" && method !== "HEAD") {
+      const headers = new Headers(options?.headers)
+      if (!headers.has("x-requested-with")) headers.set("x-requested-with", "RustProbe")
+      init = { ...options, headers }
+    }
+    return await fetch(endpoint, init)
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err
     throw new ApiError(0, "连不上 hub，检查网络后重试")

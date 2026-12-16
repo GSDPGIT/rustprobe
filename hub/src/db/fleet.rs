@@ -231,12 +231,17 @@ impl Db {
     node_writes! {
         set_node_rbl(rbl_hits: &str, checked_at: i64) => "rbl_hits = ?2, rbl_checked_at = ?3";
         force_set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2, country_ip = ?3";
-        set_expiry(date: &str) => "expires_at = ?2";
+        set_expiry_if(date: &str, expected_expiry: &str, expected_cycle: &str) => "expires_at = ?2" if "expires_at = ?3 AND billing_cycle = ?4";
         set_down_since(ts: i64) => "down_since = ?2";
         set_ip_other(ip: &str) => "ip_other = ?2" if "ip_other <> ?2";
         set_country(cc: &str, source: &str) => "country = ?2" if "country_ip = ?3";
         set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2" if "(country_ip = ?3 OR country_ip = '')";
         clear_ip_rir_country() => "ip_rir_country = ''";
+    }
+
+    #[cfg(test)]
+    pub fn set_expiry(&self, id: i64, date: &str) -> Result<bool> {
+        self.change_one("UPDATE node SET expires_at = ?2 WHERE id = ?1", (id, date))
     }
 
     /// Resolve the current group under the same writer lock as the mutation.
@@ -592,17 +597,21 @@ impl Db {
             "SELECT t.node_id, ", counter_columns!("t.day_start = ?1"),
             " FROM traffic t JOIN node n ON n.id = t.node_id"
         );
-        self.with_calendar(|conn, hub, now| {
+        self.with_calendar(|conn, hub, now| -> Result<T> {
             let today = hub.date(now).to_string();
             let mut read = meter(hub, now, 1);
-            let mut query = conn.prepare_cached(LIST).ok()?;
-            let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?))).ok()?;
+            let mut query = conn.prepare_cached(LIST)?;
+            let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?)))?;
             let mut result = T::default();
-            for (id, counters) in rows.flatten() {
+            for row in rows {
+                let (id, counters) = row?;
                 include(&mut result, id, counters);
             }
-            Some(result)
-        }).unwrap_or_default()
+            Ok(result)
+        }).unwrap_or_else(|err| {
+            warn!("traffic projection failed: {err:#}");
+            T::default()
+        })
     }
 
     pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<(Traffic, i64)> {

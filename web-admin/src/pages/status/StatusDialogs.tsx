@@ -9,6 +9,19 @@ import { EmptyBox, formatTs, type StatusTone } from "@/pages/shared/PagePrimitiv
 
 const GLOBAL_KEY = "__all__", SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/, RESERVED = new Set(["api", "admin"])
 
+function validLogoUrl(raw: string): boolean {
+  const s = raw.trim()
+  if (!s) return true
+  if (/[\s"'()\\<>\x00-\x1f\x7f]/.test(s)) return false
+  if (s.startsWith("/")) return !s.startsWith("//")
+  try {
+    const parsed = new URL(s)
+    return parsed.protocol === "https:" && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 export const SEVERITY_INFO: Record<IncidentSeverity, { label: string; tone: StatusTone }> = {
   info: { label: "常规通知", tone: "info" }, warning: { label: "部分降级", tone: "warn" },
   maintenance: { label: "计划维护", tone: "cyan" }, critical: { label: "严重中断", tone: "err" },
@@ -34,6 +47,7 @@ export function StatusPageModal({ initial, editing, nodes, onClose, onSaved }: R
     if (!SLUG_RE.test(cleanSlug)) return "路径标识 (slug) 需以小写字母或数字开头，仅含小写字母、数字和连字符"
     if (RESERVED.has(cleanSlug)) return "路径标识 (slug) 不能使用保留字 api 或 admin"
     if (!title.text) return "请填写状态页标题"
+    if (!validLogoUrl(logoUrl.text)) return "Logo URL 仅允许有效 https:// 地址或同源 / 相对路径"
     const payload = {
       slug: cleanSlug, title: title.text, subtitle: subtitle.text, logo_url: logoUrl.text,
       custom_domain: domain.text.toLowerCase().replace(/^https?:\/\//i, "").replace(/\/.*$/, ""),

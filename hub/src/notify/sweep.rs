@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+#[cfg(test)]
+use chrono::TimeZone;
 
 use super::{
     channels::{has_any_channel, AlertPolicy, FLAP_GRACE_SECS},
@@ -283,7 +285,7 @@ enum Digest {
 }
 
 impl Digest {
-    fn collect(self, hub: &App, utc: DateTime<Utc>) -> Result<Option<Note>> {
+    fn collect_with(self, hub: &App, utc: DateTime<Utc>, enqueue: Option<fn(&App, Note) -> bool>) -> Result<Option<Note>> {
         let (key, hour, weekly) = match self {
             Self::Expiry(0) => return Ok(None),
             Self::Expiry(_) => ("notify_expiry_sent", 9, false),
@@ -300,13 +302,46 @@ impl Digest {
             Self::Expiry(days) => upcoming_note(hub, utc, &zone, days)?,
             Self::Fleet { .. } => Some(build_fleet_digest(hub, utc)?),
         };
-        // Empty reminder lists count as completed runs, failed reads do not.
-        hub.db.set(key, &day)?;
-        Ok(summary)
+        match (summary, enqueue) {
+            (Some(note), Some(deliver)) => {
+                if deliver(hub, note) {
+                    hub.db.set(key, &day)?;
+                }
+                Ok(None)
+            }
+            (other, _) => {
+                // Empty reminder lists count as completed runs, failed reads do not.
+                hub.db.set(key, &day)?;
+                Ok(other)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn collect(self, hub: &App, utc: DateTime<Utc>) -> Result<Option<Note>> {
+        self.collect_with(hub, utc, None)
     }
 }
 
-pub fn expiry_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+pub(crate) fn dispatch_expiry_digest(hub: &App, timestamp: DateTime<Utc>) -> Result<()> {
+    let days = hub.db.read_settings(AlertPolicy::notify_expiry);
+    Digest::Expiry(days).collect_with(hub, timestamp, Some(super::send)).map(|_| ())
+}
+
+pub(crate) fn dispatch_fleet_digest(hub: &App, timestamp: DateTime<Utc>) -> Result<()> {
+    let schedule = hub.db.read_settings(|settings| {
+        let weekly = match settings.get("digest_schedule")?.as_str() {
+            "weekly" => true,
+            "daily" => false,
+            _ => return None,
+        };
+        Some(Digest::Fleet { weekly, hour: AlertPolicy::digest_hour(settings) as u32 })
+    });
+    schedule.map_or(Ok(()), |digest| digest.collect_with(hub, timestamp, Some(super::send)).map(|_| ()))
+}
+
+#[cfg(test)]
+pub fn expiry_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> Result<Option<Note>> {
     let days = hub.db.read_settings(AlertPolicy::notify_expiry);
     Digest::Expiry(days).collect(hub, timestamp.with_timezone(&Utc))
 }
@@ -383,7 +418,8 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
     Ok(Note::compose("digest", "📊 舰队运行与成本简报", message).at(utc.timestamp()))
 }
 
-pub fn fleet_digest(hub: &App, timestamp: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+#[cfg(test)]
+pub fn fleet_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> Result<Option<Note>> {
     let schedule = hub.db.read_settings(|settings| {
         let weekly = match settings.get("digest_schedule")?.as_str() {
             "weekly" => true,

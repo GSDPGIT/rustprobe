@@ -331,16 +331,16 @@ export function useNodes(enabled = true) {
     const sendWorker = (cmd: WorkerCmd) => withWorker(worker => worker.postMessage({ ...cmd, epoch: state.epoch }))
 
     const commitSnapshot = (merged: { nodes: Node[]; incidents?: Incident[] }) => {
-      const list = !merged.nodes.length && demo.isDemoShowcaseHost() ? demo.buildDemoPreviewNodes() : merged.nodes
-      state.latest = list
+      state.latest = merged.nodes
+      const viewList = !merged.nodes.length && demo.isDemoShowcaseHost() ? demo.buildDemoPreviewNodes() : merged.nodes
       if (state.hadGap) {
         speedHistory.clear()
         state.hadGap = false
       }
-      sample(list)
+      sample(viewList)
       const lastSyncedAt = Date.now()
       update(prev => ({
-        nodes: list, incidents: merged.incidents ?? prev.incidents,
+        nodes: viewList, incidents: merged.incidents ?? prev.incidents,
         lastSyncedAt, syncDegraded: false, error: null, closed: false,
       }))
     }
@@ -392,6 +392,8 @@ export function useNodes(enabled = true) {
     }
 
     const openMainSocket = () => {
+      state.ws?.dispose()
+      state.ws = undefined
       const read = frames.frameReader(cause => console.warn("live frame dropped:", cause))
       try {
         const stream = frames.watchStream(wsUrl, {
@@ -405,6 +407,7 @@ export function useNodes(enabled = true) {
             })
           },
           closed() {
+            if (state.ws !== stream) return
             state.ws = undefined
             state.liveStream = false
             markDegraded()
@@ -417,6 +420,7 @@ export function useNodes(enabled = true) {
       } catch {
         markDegraded()
         ensurePolling()
+        queueReconnect()
       }
     }
 

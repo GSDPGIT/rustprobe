@@ -3,6 +3,7 @@ import { readPref, savePref } from "../PublicDashboard"
 import { api, bucketBy } from "./fleetClient"
 import { applyWsFrame, type Node } from "./wsMerge"
 import { buildSlaSamples } from "./telemetryBars"
+import { sanitizeCustomCss } from "./appearanceSchema"
 
 it("survives denied access to the storage property, before getItem or setItem", () => {
   for (const key of ["localStorage", "sessionStorage"] as const) {
@@ -60,4 +61,20 @@ it("reports timeouts on the first poll instead of nesting retries inside polling
   } finally {
     vi.unstubAllGlobals()
   }
+})
+
+it("strips image-set, @namespace and brace-quoted @import in custom CSS", () => {
+  const dirty = [
+    '@namespace x url("http://evil.test");',
+    '@import "https://evil.test/{a}";',
+    'body { background-image: image-set("http://evil.test/a.png" 1x); }',
+    '.b { background: -webkit-image-set(url("http://evil.test/b.png") 1x); }',
+    '.ok { background: url("https://cdn.example.com/bg.webp"); }',
+  ].join("\n")
+  const clean = sanitizeCustomCss(dirty)
+  expect(clean).not.toContain("evil.test")
+  expect(clean).not.toContain("image-set")
+  expect(clean).not.toContain("@namespace")
+  expect(clean).not.toContain("@import")
+  expect(clean).toContain('url("https://cdn.example.com/bg.webp")')
 })

@@ -158,7 +158,7 @@ export const App = () => {
         void fetchPublicPushChecks().then(apply(setPushes))
       }, () => { stale = true })
     }).dispose
-  }, [slug, closed, stripBars, lang])
+  }, [slug, closed, stripBars])
 
   const [savedView, pickView] = usePreference<ViewMode | null>("view_mode", value =>
     value === "grid" || value === "compact" || value === "table" || value === "matrix" || value === "map" ? value : null,
@@ -169,9 +169,14 @@ export const App = () => {
   const warmExtra = useCallback(() => { warmViews(); warmMap() }, [warmViews, warmMap])
 
   const hoverOn = cfg ? hasAnyHoverSection(cfg) : false
+  const onlineIdsKey = useMemo(() => {
+    const list = nodes ?? []
+    if (!hoverOn || list.length > 40) return ""
+    return list.filter((n) => n.online).slice(0, 12).map((n) => n.id).join(",")
+  }, [nodes, hoverOn])
   const hover = useHoverController({
     enabled: hoverOn, ...hoverHistory(cfg),
-    onlineIdsKey: useMemo(() => (nodes ?? []).filter((n) => n.online).map((n) => n.id).join(","), [nodes]),
+    onlineIdsKey,
     suspended: Boolean(slug || nodeId !== null || shareNode !== undefined || drawerOpen || view !== "grid"),
   })
 
@@ -249,20 +254,30 @@ export const App = () => {
   const skin = resolveStudioSkin(activeLayout, isDark) ?? resolveStudioSkin("s317", isDark)!
   // Prime two full rows on three-column grids. Taller viewports keep
   // the larger initial window until the first intersection delivery.
-  const firstRows = skin.gridMode === "grid-3" && innerHeight <= 900 ? 6 : 8
-  const eager = new Set(visibleNodes.slice(0, firstRows).map(n => n.id))
+  const vh = typeof window !== "undefined" ? window.innerHeight : 900
+  const firstRows = skin.gridMode === "grid-3" && vh <= 900 ? 6 : 8
+  const cardView = useMemo(() => cfg ? ({
+    skin, showBilling: cfg.show_billing, targetCurrency: cfg.target_currency,
+    showCardRoutes: cfg.card_show_routes, showCardUnlocks: cfg.card_show_unlocks,
+    showSla: cfg.show_sla, slaStripBars: cfg.sla_strip_bars,
+    probeStripBars: cfg.probe_strip_bars, pushStripBars: cfg.push_strip_bars,
+    probePlaceholder: cfg, onOpen: openNode, onShare: openShare, onWarmDetail: warmDetail,
+    onHoverEnter: hoverOn ? hover.onCardEnter : undefined,
+    onHoverLeave: hoverOn ? hover.onCardLeave : undefined,
+  }) : null, [
+    skin, cfg, openNode, openShare, warmDetail, hoverOn, hover.onCardEnter, hover.onCardLeave,
+  ])
+  const cardOptions = useMemo(() => cardView ? ({
+    view: cardView, geometry: skin.id + density, windowed, probes, pushByNode,
+  }) : null, [cardView, skin.id, density, windowed, probes, pushByNode])
+  const eager = useMemo(
+    () => new Set(visibleNodes.slice(0, firstRows).map(n => n.id)),
+    [visibleNodes, firstRows],
+  )
+  const gridSpecMemo = useMemo(() => gridSpec(activeLayout), [activeLayout])
   const cardsOf = (list: Node[]) => {
-    const g = gridSpec(activeLayout)
-    const view = {
-      skin, showBilling: cfg!.show_billing, targetCurrency: cfg!.target_currency,
-      showCardRoutes: cfg!.card_show_routes, showCardUnlocks: cfg!.card_show_unlocks,
-      showSla: cfg!.show_sla, slaStripBars: cfg!.sla_strip_bars,
-      probeStripBars: cfg!.probe_strip_bars, pushStripBars: cfg!.push_strip_bars,
-      probePlaceholder: cfg!, onOpen: openNode, onShare: openShare, onWarmDetail: warmDetail,
-      onHoverEnter: hoverOn ? hover.onCardEnter : undefined,
-      onHoverLeave: hoverOn ? hover.onCardLeave : undefined,
-    }
-    const options = { view, geometry: skin.id + density, windowed, probes, pushByNode }
+    const g = gridSpecMemo
+    const options = cardOptions!
     return (
       <div data-density={density} className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
         {list.map(n => <TelemetryCard key={n.id} node={n} options={options} eager={eager.has(n.id)} />)}

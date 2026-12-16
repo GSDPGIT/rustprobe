@@ -261,6 +261,49 @@ function wallpaperToken(arg: string, token: string, plain: boolean) {
   return plain ? token : `url("${url}")`
 }
 
+function stripBlockedAtRules(css: string): string {
+  let out = "", i = 0
+  while (i < css.length) {
+    if (css[i] === '"' || css[i] === "'") {
+      const q = css[i++]
+      out += q
+      while (i < css.length) {
+        const ch = css[i++]
+        out += ch
+        if (ch === "\\" && i < css.length) out += css[i++]
+        else if (ch === q) break
+      }
+      continue
+    }
+    if (css[i] !== "@") {
+      out += css[i++]
+      continue
+    }
+    const start = i++
+    let j = i
+    while (j < css.length && /[ \t\r\n\f]/.test(css[j])) j++
+    const nameEnd = readCssIdent(css, j)
+    const ruleName = stripCssEscapes(css.slice(j, nameEnd)).toLowerCase()
+    if (ruleName !== "import" && ruleName !== "charset" && ruleName !== "namespace") {
+      out += "@"
+      continue
+    }
+    let quote = ""
+    let cursor = nameEnd
+    while (cursor < css.length) {
+      const ch = css[cursor++]
+      if (quote) {
+        if (ch === "\\" && cursor < css.length) cursor++
+        else if (ch === quote) quote = ""
+      } else if (ch === '"' || ch === "'") quote = ch
+      else if (ch === ";") break
+      else if (ch === "{" || ch === "}") { cursor--; break }
+    }
+    i = cursor > start ? cursor : start + 1
+  }
+  return out
+}
+
 function sanitizeCssTokens(css: string): string {
   let result = "", cursor = 0
   while (cursor < css.length) {
@@ -275,7 +318,7 @@ function sanitizeCssTokens(css: string): string {
     let next = cursor
     while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
 
-    if ((key === "url" || key === "expression") && css[next] === "(") {
+    if ((key === "url" || key === "expression" || key === "image-set" || key === "-webkit-image-set") && css[next] === "(") {
       const end = argumentEnd(css, next)
       const closed = css[end] === ")"
       cursor = closed ? end + 1 : end
@@ -283,6 +326,8 @@ function sanitizeCssTokens(css: string): string {
         result += closed
           ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
           : "none"
+      } else if (key === "image-set" || key === "-webkit-image-set") {
+        result += "none"
       }
     } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {
       cursor = next + 1
@@ -298,9 +343,9 @@ function sanitizeCssTokens(css: string): string {
 /**
  * Safely sanitizes admin-supplied custom CSS before injecting into `<style>`:
  * - Caps length to 16,384 chars.
- * - Converges (up to 64 passes) while stripping `<`, CSS comments, escaped/plain `@import` & `@charset`,
+ * - Converges (up to 64 passes) while stripping `<`, CSS comments, escaped/plain `@import`, `@charset` & `@namespace`,
  *   disallowed `url(...)` targets (only valid `https://` URLs with hostnames or single-slash `/` paths),
- *   and legacy XSS vectors (`expression(`, `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`).
+ *   `image-set(...)`/`-webkit-image-set(...)`, and legacy XSS vectors (`expression(`, `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`).
  */
 export function sanitizeCustomCss(raw: string): string {
   if (typeof raw !== "string") return ""
@@ -311,11 +356,7 @@ export function sanitizeCustomCss(raw: string): string {
       .replace(/</g, "")
       .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
 
-    next = next.replace(/@[^;{}]*(?:;|(?=[{}])|$)/gm, (match) => {
-      const decoded = stripCssEscapes(match)
-      return /^@\s*(?:import|charset)\b/i.test(decoded) ? "" : match
-    })
-
+    next = stripBlockedAtRules(next)
     next = sanitizeCssTokens(next)
 
     if (next === css) break

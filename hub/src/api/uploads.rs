@@ -1,9 +1,10 @@
 //! Chunked upload transport and database maintenance endpoints (stats, backup, restore, vacuum).
 
 use crate::api::endpoint::*;
-use std::{io::Write, pin::Pin, time::Instant};
+use std::{pin::Pin, time::Instant};
 
 use anyhow::Context;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use super::guard::{answer, bad, fail, Admin};
@@ -128,7 +129,7 @@ pub(super) async fn apply<T: Send + 'static>(
     }).await?
 }
 
-async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body) -> anyhow::Result<u64> {
+async fn write_stream_chunk(file: &mut tokio::fs::File, chunk: &Chunk, body: Body) -> anyhow::Result<u64> {
     let mut stream = body.into_data_stream();
     let mut written = 0_u64;
     while let Some(part) =
@@ -137,8 +138,9 @@ async fn write_stream_chunk(file: &mut std::fs::File, chunk: &Chunk, body: Body)
         let bytes = part.context(crate::Shown("上传中断了，请重新上传".to_owned()))?;
         written += bytes.len() as u64;
         require!(written <= chunk.total - chunk.offset, "这一片超出了声明的文件大小");
-        file.write_all(&bytes)?;
+        file.write_all(&bytes).await?;
     }
+    file.flush().await?;
     Ok(written)
 }
 
@@ -146,7 +148,7 @@ pub(super) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: B
     require!((1..=limit).contains(&chunk.total), "文件必须在 1 字节到 {} MiB 之间", limit / MIB);
     require!(chunk.offset <= chunk.total, "分片位置越过了文件末尾");
     let initial = chunk.offset == 0;
-    let mut file = crate::storage_io::private_options()
+    let std_file = crate::storage_io::private_options()
         .write(initial)
         .truncate(initial)
         .create(initial)
@@ -156,11 +158,16 @@ pub(super) async fn receive_chunk(path: &str, chunk: &Chunk, limit: u64, body: B
             std::io::ErrorKind::NotFound => anyhow::Error::msg(crate::Shown("这次上传已经不在了，请从头开始".into())),
             _ => err.into(),
         })?;
-    let current_len = file.metadata()?.len();
+    let current_len = std_file.metadata()?.len();
     require!(current_len == chunk.offset, "分片接不上：已经收到 {current_len} 字节，这一片却从 {} 开始", chunk.offset);
-    write_stream_chunk(&mut file, chunk, body).await
-        .inspect_err(|_| { let _ = file.set_len(current_len); })
-        .map(|added| current_len + added)
+    let mut file = tokio::fs::File::from_std(std_file);
+    match write_stream_chunk(&mut file, chunk, body).await {
+        Ok(added) => Ok(current_len + added),
+        Err(err) => {
+            let _ = file.set_len(current_len).await;
+            Err(err)
+        }
+    }
 }
 
 fn temp_beside_db(app: &App, tag: &str) -> String {
@@ -216,11 +223,10 @@ fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
     }
     outcome?;
     info!("database restored from an uploaded backup");
-    hub.db.set("origin_cdn_only", "off").inspect(|_| {
-        hub.agents_mut().clear();
-        crate::db::lock(&hub.fleet.pending).clear();
-        invalidate_snapshot(&hub);
-    })
+    hub.agents_mut().clear();
+    crate::db::lock(&hub.fleet.pending).clear();
+    invalidate_snapshot(&hub);
+    hub.db.set("origin_cdn_only", "off")
 }
 
 pub async fn db_restore(request: Upload, body: Body) -> Response {

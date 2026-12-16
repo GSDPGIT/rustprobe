@@ -60,17 +60,39 @@ function render(nodes, isLive) {
   }
 }
 
+let pollInFlight = false;
+let hasLiveHub = false;
+let pollTimer = null;
+
 async function poll() {
+  if (pollInFlight || document.visibilityState === "hidden") return;
+  pollInFlight = true;
   try {
     const res = await fetch("/api/nodes", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const list = Array.isArray(data.nodes) ? data.nodes : [];
-    render(list.length > 0 ? list : MOCK_NODES, list.length > 0);
+    hasLiveHub = true;
+    render(list.length > 0 ? list : (location.protocol === "file:" ? MOCK_NODES : []), true);
   } catch {
-    render(MOCK_NODES, false);
+    if (!hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+      render(MOCK_NODES, false);
+    } else {
+      const badge = document.getElementById("mode-badge");
+      if (badge) badge.textContent = "OFFLINE";
+    }
+  } finally {
+    pollInFlight = false;
   }
 }
 
-poll();
-setInterval(poll, 5000);
+function syncPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (document.visibilityState !== "hidden") {
+    poll();
+    pollTimer = setInterval(poll, 5000);
+  }
+}
+
+document.addEventListener("visibilitychange", syncPolling);
+syncPolling();

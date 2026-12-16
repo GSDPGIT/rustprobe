@@ -325,10 +325,14 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
     }
 }
 
-pub fn send(app: &App, note: Note) {
-    let queued = app.notes.try_send(note.at(crate::unix_now()));
-    if let Err(mpsc::error::TrySendError::Full(dropped)) = queued {
-        warn!("notification queue is full; dropped {:?}", dropped.title);
+pub fn send(app: &App, note: Note) -> bool {
+    match app.notes.try_send(note.at(crate::unix_now())) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(dropped)) => {
+            warn!("notification queue is full; dropped {:?}", dropped.title);
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 

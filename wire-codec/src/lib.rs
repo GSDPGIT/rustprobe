@@ -107,9 +107,15 @@ dictionary! {
 }
 
 /// Encodes `val` as Self-Described CBOR (`0xD9, 0xD9, 0xF7` + item) into `out`.
+/// On failure, `out` is truncated back to its length before the call.
 pub fn encode_into(val: &Value, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
     out.extend_from_slice(&SELF_DESCRIBED_CBOR_PREFIX);
-    encode_item(val, out, 0)
+    if let Err(err) = encode_item(val, out, 0) {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Encodes `val` as a newly allocated Self-Described CBOR byte vector.
@@ -215,6 +221,20 @@ scenarios! {
             assert_eq!(decode_f16(0x0001), 2f64.powi(-24));
             assert_eq!(decode_f16(0x7bff), 65504.0);
             assert!(decode_f16(0xffff).is_nan());
+        }
+
+        encode_into_truncates_on_depth_error_and_indef_text_rejects_bytes {
+            let mut nested = serde_json::json!(1);
+            for _ in 0..40 {
+                nested = serde_json::json!([nested]);
+            }
+            let mut out = vec![0xaa, 0xbb];
+            assert!(encode_into(&nested, &mut out).is_err());
+            assert_eq!(out, vec![0xaa, 0xbb]);
+
+            // Indefinite text string (0x7f) containing a byte-string chunk (0x41, 0x61) + break (0xff)
+            let malformed = [0x7f, 0x41, b'a', 0xff];
+            assert!(decode(&malformed, Receiver::Hub).is_err());
         }
     }
 }

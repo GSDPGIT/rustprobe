@@ -1,6 +1,7 @@
 import { matrixRow, Refresh } from "./MatrixCells"
 import { type ThemePref } from "./shell/appearance"
-import { lazyWidget, usePolling, useCallback, useEffect, useMemo, useState } from "@/lib/lifetime"
+import { lazyWidget, usePolling, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { isValidWallpaperUrl } from "@/lib/appearanceSchema"
 import { download, reportContext, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
 import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
 import { api, displayOrder, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
@@ -211,23 +212,33 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   const { nodes, incidents, active: activeIncidents, fleetSla, hero, online, groupedNodes } = report
   const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = report.matrix
 
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (exportTimerRef.current !== null) clearTimeout(exportTimerRef.current)
+  }, [])
+
   const triggerExport = (kind: "png" | "csv") => {
     if (!data || err) return
     if (kind === "png") exportSlaPng(data, report, `${hero.en} · ${t(hero.label)}`, hero.hex)
     else exportSlaCsv(data, report)
     setExportedKind(kind)
-    setTimeout(() => setExportedKind((k) => (k === kind ? "" : k)), 2200)
+    if (exportTimerRef.current !== null) clearTimeout(exportTimerRef.current)
+    exportTimerRef.current = setTimeout(() => {
+      exportTimerRef.current = null
+      setExportedKind((k) => (k === kind ? "" : k))
+    }, 2200)
   }
 
   const rssUrl = `/api/status-pages/${encodeURIComponent(slug)}/rss.xml`
+  const safeLogoUrl = isValidWallpaperUrl(data?.page.logo_url) ? data!.page.logo_url : ""
 
   return (
     <div className="min-h-svh pb-14">
       <header className="sticky top-0 z-30 border-b border-border/80 bg-background/85 backdrop-blur-md">
         <Flow wrap split gap={3} className="mx-auto max-w-[1120px] px-4 py-3 sm:px-6">
           <Flow shrinkable gap={3}>
-            {data?.page.logo_url && !logoFailed ? (
-              <img src={data.page.logo_url} alt={data.page.title} onError={() => setLogoFailed(true)} className="size-8 shrink-0 rounded-lg object-contain ring-1 ring-border/60" />
+            {safeLogoUrl && !logoFailed ? (
+              <img src={safeLogoUrl} alt={data?.page.title} onError={() => setLogoFailed(true)} className="size-8 shrink-0 rounded-lg object-contain ring-1 ring-border/60" />
             ) : (
               <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-brand to-online text-white shadow-xs">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" className="size-4"><path stroke-linecap="round" stroke-linejoin="round" d="M4 13.5h3l2.2-6.5 3.4 10 2.3-5.5H19" /></svg>

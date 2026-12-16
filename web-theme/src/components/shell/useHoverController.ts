@@ -88,8 +88,11 @@ export function useHoverController({
 
   useCurrent(live => {
     if (!enabled || !needsHistory || suspended || !onlineIdsKey) return
-    const ids = onlineIdsKey.split(",").map(Number).filter(Number.isFinite)
-    const timer = window.setTimeout(() => {
+    const ids = onlineIdsKey.split(",").map(Number).filter(Number.isFinite).slice(0, 12)
+    if (!ids.length) return
+    let idleHandle: number | null = null
+    const startWorkers = () => {
+      if (!live()) return
       let idx = 0
       const runWorker = async () => {
         while (live() && idx < ids.length) {
@@ -99,14 +102,26 @@ export function useHoverController({
           }
         }
       }
-      for (let w = 0; w < Math.min(3, ids.length); w++) void runWorker()
-    }, 180)
-    return () => window.clearTimeout(timer)
+      for (let w = 0; w < Math.min(2, ids.length); w++) void runWorker()
+    }
+    const timer = window.setTimeout(() => {
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback
+      if (typeof ric === "function") idleHandle = ric(startWorkers, { timeout: 1200 })
+      else startWorkers()
+    }, 240)
+    return () => {
+      window.clearTimeout(timer)
+      const cic = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+      if (idleHandle !== null && typeof cic === "function") cic(idleHandle)
+    }
   }, [enabled, needsHistory, series, onlineIdsKey, suspended])
 
   useEffect(() => {
     if (suspended || !enabled) close()
   }, [suspended, enabled, close])
+
+  const hoverLoadedRef = useRef(false)
+  hoverLoadedRef.current = Boolean(HoverComp)
 
   const scheduleOpen = useCallback(
     (node: Node, el: HTMLElement, y: number) => {
@@ -114,7 +129,7 @@ export function useHoverController({
       const c = ctx.current
       if (c.openState && c.openState.nodeId !== node.id) hide()
       c.pendingId = node.id
-      if (!HoverComp) warm()
+      if (!hoverLoadedRef.current) warm()
       if (needsHistory && !peekNodeHistory(node.id, 24, series, 480)) {
         void fetchNodeHistory(node.id, 24, series, 480).catch(() => {})
       }
@@ -137,7 +152,7 @@ export function useHoverController({
         setPreview(next)
       }, HOVER_OPEN_DELAY_MS)
     },
-    [clearTimers, needsHistory, series, HoverComp, warm, hide],
+    [clearTimers, needsHistory, series, warm, hide],
   )
 
   const onCardEnter = useCallback(
@@ -215,7 +230,7 @@ export function useHoverController({
     const passive = { passive: true }
     return disposeTogether(
       onWindow("touchstart", onTouch, passive),
-      onWindow("scroll", onScroll, passive),
+      onWindow("scroll", onScroll, { passive: true, capture: true }),
       onWindow("resize", onDrop, passive),
       onWindow("blur", onDrop),
       clearTimers,

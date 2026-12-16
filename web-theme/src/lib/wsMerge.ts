@@ -176,7 +176,10 @@ export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: N
       const node = nextList[i]
       if (node.online || !(node.last_seen > 0)) continue
       const age = Math.max(0, now - node.last_seen)
-      if (age !== node.last_seen_ago) nextList[i] = { ...node, last_seen_ago: age }
+      const prev = node.last_seen_ago
+      // Only clone offline nodes when displayed granularity changes (seconds <60s, else minutes).
+      const changed = prev == null || (age < 60 ? age !== prev : Math.floor(age / 60) !== Math.floor(prev / 60))
+      if (changed) nextList[i] = { ...node, last_seen_ago: age }
     }
   }
   return { nodes: nextList, incidents }

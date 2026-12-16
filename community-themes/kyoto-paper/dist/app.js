@@ -248,20 +248,38 @@
     }
   }
 
+  let pollInFlight = false;
+  let hasLiveHub = false;
+  let pollTimer = null;
+
   async function poll() {
+    if (pollInFlight || document.visibilityState === "hidden") return;
+    pollInFlight = true;
     try {
       const res = await fetch("/api/nodes", { cache: "no-store" });
       if (!res.ok) throw new Error("offline");
       const data = await res.json();
       const list = Array.isArray(data.nodes) ? data.nodes : [];
-      if (list.length > 0) {
-        render(list, true);
-        return;
+      hasLiveHub = true;
+      render(list.length > 0 ? list : (location.protocol === "file:" ? MOCK_NODES : []), true);
+      return;
+    } catch {
+      if (!hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+        render(MOCK_NODES, false);
       }
-    } catch {}
-    render(MOCK_NODES, false);
+    } finally {
+      pollInFlight = false;
+    }
   }
 
-  poll();
-  setInterval(poll, 8000);
+  function syncPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (document.visibilityState !== "hidden") {
+      poll();
+      pollTimer = setInterval(poll, 8000);
+    }
+  }
+
+  document.addEventListener("visibilitychange", syncPolling);
+  syncPolling();
 })();

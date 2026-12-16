@@ -558,17 +558,15 @@ impl SnapshotKey<'_> {
         Ok(render(FleetRows::load(app, &nodes, Utc::now(), audience, true)))
     }
 
-    pub(super) fn encode(&self, app: &App) -> Utf8Bytes {
+    pub(super) fn encode(&self, app: &App) -> anyhow::Result<Utf8Bytes> {
         #[derive(Serialize)]
         struct Envelope<T> {
             admin: bool,
             nodes: T,
         }
         let admin = self.admin();
-        self.visit(app, |nodes| serde_json::to_string(&Envelope { admin, nodes }))
-            .unwrap_or_else(|_| serde_json::to_string(&Envelope { admin, nodes: [(); 0] }))
-            .unwrap_or_default()
-            .into()
+        let json = self.visit(app, |nodes| serde_json::to_string(&Envelope { admin, nodes }))??;
+        Ok(json.into())
     }
 }
 

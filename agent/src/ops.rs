@@ -352,13 +352,14 @@ impl OpsVerifier {
         };
 
         if !params.pubkey_b64.trim().is_empty() {
-            if let Ok(caller_pub) = parse_admin_pubkey(&params.pubkey_b64) {
-                if caller_pub != pubkey {
-                    return Err(OpsResult::err(
-                        untrusted_req_id,
-                        "浏览器签名公钥与该节点锁定的 RUSTPROBE_ADMIN_PUBKEY 不匹配",
-                    ));
-                }
+            let caller_pub = parse_admin_pubkey(&params.pubkey_b64).map_err(|_| {
+                OpsResult::err(untrusted_req_id.clone(), "浏览器签名公钥格式无效")
+            })?;
+            if caller_pub != pubkey {
+                return Err(OpsResult::err(
+                    untrusted_req_id,
+                    "浏览器签名公钥与该节点锁定的 RUSTPROBE_ADMIN_PUBKEY 不匹配",
+                ));
             }
         }
 
@@ -809,9 +810,30 @@ fn install_binary_atomically(binary: &[u8]) -> Result<(), String> {
     state_io::publish(&staging, file, persist, || state_io::replace(&staging, &exe))
 }
 
+fn preflight_upgrade_writable() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前可执行文件: {e}"))?;
+    let parent = exe.parent().ok_or_else(|| "可执行文件缺少父目录".to_owned())?;
+    let fname = exe.file_name().and_then(|s| s.to_str()).ok_or_else(|| "可执行文件名无效".to_owned())?;
+    let probe = parent.join(format!(".{fname}.probe-{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    match state_io::writer(0o600).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => Err(format!(
+            "当前 Agent 运行在只读/降权目录（例如 systemd ProtectSystem=strict），无权自替换二进制；请改用官方安装脚本 install.sh / install.ps1 升级: {e}"
+        )),
+        Err(e) => Err(format!("无法校验升级目录写权限: {e}")),
+    }
+}
+
 async fn perform_signed_self_upgrade(ctx: &UpgradeContext, target: &str) -> Result<(String, bool), String> {
     let (route_arch, expected_asset) =
         current_agent_target().ok_or_else(|| "当前平台架构暂不支持远程自升级".to_owned())?;
+    preflight_upgrade_writable()?;
     let (binary, sig, manifest, manifest_sig) = fetch_hub_agent_release(ctx, route_arch).await?;
     let (new_ver_str, new_semver) =
         verify_signed_release(&RELEASE_SIGNING_KEY, &binary, &sig, &manifest, &manifest_sig, expected_asset)?;

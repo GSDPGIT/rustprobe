@@ -84,7 +84,7 @@ export default function Themes() {
           return panelCard({ key: it.short, className: "gap-4 p-5 wrap-anywhere" },
             it.preview && (
               <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(it)}>
-                <img src={`/api/themes/${it.short}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
+                <img src={`/api/themes/${encodeURIComponent(it.short)}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
               </button>
             ),
             <Flow align="start" gap={3}>
@@ -99,7 +99,7 @@ export default function Themes() {
               <Flow fixed gap={1}>
                 <Button size="sm" variant={it.selected ? "secondary" : "default"} disabled={it.selected} onClick={() => void pickTheme(it.short)}>{it.selected ? "使用中" : "使用"}</Button>
                 {configFields(it.config).length > 0 && <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => void loadSettings(it)}><SlidersHorizontal /></Button>}
-                {!it.builtin && it.url.startsWith("https://github.com/") && (
+                {!it.builtin && /^https:\/\/github\.com\//i.test(it.url.trim()) && (
                   <Button size="icon" variant="ghost" title="从 GitHub 更新" aria-label="从 GitHub 更新" disabled={Boolean(job)} onClick={() => checkUpgrade(it)}>
                     <RefreshCw className={job === `update:${it.short}` ? "animate-spin" : ""} />
                   </Button>
@@ -121,7 +121,7 @@ export default function Themes() {
           title={<>{zoomed.name} 预览图</>}
           description={<>{zoomed.author} · {zoomed.version}</>}
         >
-          <img src={`/api/themes/${zoomed.short}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
+          <img src={`/api/themes/${encodeURIComponent(zoomed.short)}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
         </Modal>
       )}
       {editing && <ThemeSettingsDialog theme={editing.theme} saved={editing.saved} onClose={() => setEditing(null)} />}
