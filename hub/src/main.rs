@@ -122,7 +122,7 @@ use crate::{agent_ws::Agent, db::Db};
 
 pub(crate) use relay::{agent_repo, hub_repo, proxied};
 #[cfg(test)]
-pub(crate) use runtime::router;
+pub(crate) use {runtime::router, scratch::TempDir};
 
 pub(crate) type Shared = Arc<App>;
 
@@ -280,17 +280,6 @@ impl App {
         (hub, inbox)
     }
 
-    #[cfg(test)]
-    fn isolated() -> Self {
-        Self::for_test(Db::memory())
-    }
-
-    #[cfg(test)]
-    fn for_test(db: Db) -> Self {
-        let web = WebRoot { site: String::new(), themes: "themes".into(), proxy_secret: None };
-        Self::assemble(db, web, 1).0
-    }
-
     fn public_page(&self) -> bool {
         self.db.enabled_by_default("public_page")
     }
@@ -307,17 +296,24 @@ impl App {
     }
 }
 
-// Only commands that require asynchronous services reach runtime startup.
-enum Startup {
-    Check,
-    Verify(PathBuf),
-    Run(RunMode),
+#[cfg(test)]
+impl App {
+    fn isolated() -> Self {
+        Self::for_test(Db::memory())
+    }
+
+    fn for_test(db: Db) -> Self {
+        let web = WebRoot { site: String::new(), themes: "themes".into(), proxy_secret: None };
+        Self::assemble(db, web, 1).0
+    }
 }
 
-enum RunMode {
-    Serve,
+enum Operation {
+    Check,
+    Verify(PathBuf),
     ResetPassword,
     UnsealBackup(PathBuf),
+    Serve,
 }
 
 struct WebRoot {
@@ -326,24 +322,18 @@ struct WebRoot {
     proxy_secret: Option<String>,
 }
 
-struct CliOpts {
-    listen: SocketAddr,
-    database: String,
-    web: WebRoot,
-}
-
-// Help and version finish before runtime initialization. Keep the operation
-// separate from the server options so the server never re-dispatches a mode.
-fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(Startup, CliOpts)>> {
+// Help, version and offline checks finish before runtime initialization.
+fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use Operation::*;
     let (mut listen_raw, mut db_raw, mut themes_dir) = (None, None, None);
-    let mut site = String::new();
+    let mut site = None;
     let mut operation = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().unwrap_or_default();
         match flag.as_str() {
             "--listen" => listen_raw = Some(value()),
             "--db" => db_raw = Some(value()),
-            "--site" => site = value(),
+            "--site" => site = Some(value()),
             "--themes" => themes_dir = Some(PathBuf::from(value())),
             "-h" | "--help" | "--version" => {
                 let version = env!("CARGO_PKG_VERSION");
@@ -351,18 +341,18 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(Startup, 
                     "--version" => println!("{version}"),
                     _ => println!("RustProbe hub {version}\n\nUsage: rustprobe-hub [--listen {DEFAULT_LISTEN}] [--db rustprobe.db] [--themes themes] [--site https://hub.example.com]\n       rustprobe-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       rustprobe-hub --db rustprobe.db --reset-password\n       rustprobe-hub --verify-backup ARCHIVE\n       rustprobe-hub --unseal-backup ARCHIVE --db NEW_DB"),
                 }
-                return Ok(None);
+                return Ok(());
             }
             mode => {
-                let archive = |text: String| {
-                    ensure!(!text.is_empty(), "{mode} requires an archive path");
-                    Ok::<_, anyhow::Error>(PathBuf::from(text))
+                let mut archive = || {
+                    args.next().filter(|raw| !raw.is_empty()).map(PathBuf::from)
+                        .ok_or_else(|| anyhow::anyhow!("{mode} requires an archive path"))
                 };
                 let next = match mode {
-                    "--healthcheck" => Startup::Check,
-                    "--reset-password" => Startup::Run(RunMode::ResetPassword),
-                    "--verify-backup" => Startup::Verify(archive(value())?),
-                    "--unseal-backup" => Startup::Run(RunMode::UnsealBackup(archive(value())?)),
+                    "--healthcheck" => Check,
+                    "--reset-password" => ResetPassword,
+                    "--verify-backup" => Verify(archive()?),
+                    "--unseal-backup" => UnsealBackup(archive()?),
                     _ => anyhow::bail!("unknown argument: {mode}"),
                 };
                 ensure!(operation.replace(next).is_none(), "choose one operational mode");
@@ -370,17 +360,35 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<(Startup, 
         }
     }
     let listen: SocketAddr = listen_raw.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?;
-    let mode = operation.unwrap_or(Startup::Run(RunMode::Serve));
-    if matches!(mode, Startup::Run(RunMode::UnsealBackup(_))) {
-        ensure!(db_raw.as_ref().is_some_and(|path| !path.is_empty()), "--unseal-backup requires an explicit new --db path");
+    let file = db_raw.as_deref().unwrap_or("rustprobe.db");
+    match operation.unwrap_or(Serve) {
+        Check => probe_local_health(listen),
+        Verify(file) => backup_remote::verify_offline(&file),
+        UnsealBackup(archive) => {
+            let file = db_raw.as_deref().filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--unseal-backup requires an explicit new --db path"))?;
+            runtime::start(async move {
+                backup_remote::recover_offline(&archive, Path::new(file))?;
+                println!("Recovered database and key to {file} and {file}.key");
+                Ok(())
+            })
+        }
+        ResetPassword => runtime::start(async move {
+            ensure!(Path::new(file).is_file(), "no database at {file}");
+            let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
+            println!("Emergency password: {password}");
+            Ok(())
+        }),
+        Serve => {
+            let themes = themes_dir.unwrap_or_else(|| {
+                Path::new(file).parent().unwrap_or_else(|| Path::new(".")).join("themes")
+            });
+            let mut site = site.unwrap_or_default();
+            site.truncate(site.trim_end_matches('/').len());
+            let web = WebRoot { site, themes, proxy_secret: None };
+            runtime::start(runtime::launch(listen, file, web))
+        }
     }
-    let database = db_raw.unwrap_or_else(|| "rustprobe.db".to_owned());
-    let themes = themes_dir.unwrap_or_else(|| {
-        Path::new(&database).parent().unwrap_or_else(|| Path::new(".")).join("themes")
-    });
-    site.truncate(site.trim_end_matches('/').len());
-    let web = WebRoot { site, themes, proxy_secret: None };
-    Ok(Some((mode, CliOpts { listen, database, web })))
 }
 
 fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
@@ -403,33 +411,5 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match parse_cli(std::env::args().skip(1))? {
-        None => Ok(()),
-        Some((Startup::Check, options)) => probe_local_health(options.listen),
-        Some((Startup::Verify(file), _)) => backup_remote::verify_offline(&file),
-        Some((Startup::Run(command), options)) => runtime::start(dispatch(command, options)),
-    }
+    run_cli(std::env::args().skip(1))
 }
-
-async fn dispatch(command: RunMode, options: CliOpts) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTPROBE_LOG")
-        .unwrap_or_else(|_| "rustprobe_hub=info,tower_http=warn".into());
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-    let file = &options.database;
-    match command {
-        RunMode::UnsealBackup(archive) => {
-            backup_remote::recover_offline(&archive, Path::new(file))?;
-            println!("Recovered database and key to {file} and {file}.key");
-        }
-        RunMode::ResetPassword => {
-            ensure!(Path::new(file).is_file(), "no database at {file}");
-            let password = runtime::rotate_emergency_password(&Db::open(file)?)?;
-            println!("Emergency password: {password}");
-        }
-        RunMode::Serve => return runtime::launch(options).await,
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) use scratch::TempDir;

@@ -1,60 +1,47 @@
 //! Build script: watches monorepo frontend artifacts and precompresses hashed
 //! release assets into `OUT_DIR/packed.rs` (Brotli q11 + Gzip level 9).
 
-use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::{env, fs};
-
-const WATCH_PATHS: [&str; 4] = [
-    "../web-admin/dist",
-    "../web-theme/dist",
-    "../web-theme/theme.json",
-    "../web-theme/preview.png",
-];
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
 
 const ASSET_TABLES: [(&str, &str); 2] = [
     ("ADMIN", "../web-admin/dist"),
     ("THEME", "../web-theme/dist"),
 ];
 
-fn main() {
-    for rel in WATCH_PATHS {
-        println!("cargo:rerun-if-changed={rel}");
+fn main() -> io::Result<()> {
+    for asset in ["../web-theme/theme.json", "../web-theme/preview.png"] {
+        println!("cargo:rerun-if-changed={asset}");
     }
     println!("cargo:rustc-check-cfg=cfg(packed_assets)");
-
-    let is_release = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
-    if is_release {
+    let pack = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
+    if pack {
         println!("cargo:rustc-cfg=packed_assets");
     }
-
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("missing OUT_DIR"));
-    let mut generated = String::new();
-
-    for (symbol, dist_dir) in ASSET_TABLES {
-        let mut rel_paths = Vec::new();
-        if is_release {
-            walk_assets(Path::new(dist_dir), "assets", &mut rel_paths);
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("missing OUT_DIR"));
+    let mut generated = Vec::new();
+    for (symbol, dist) in ASSET_TABLES {
+        println!("cargo:rerun-if-changed={dist}");
+        let root = Path::new(dist);
+        let table = out.join(symbol);
+        let _ = fs::remove_dir_all(&table);
+        writeln!(generated, "pub static {symbol}: &[(&str, Body)] = &[")?;
+        if pack {
+            let mut paths = Vec::new();
+            walk_assets(root, "assets", &mut paths);
+            paths.sort_unstable();
+            for rel in paths {
+                let source = root.join(&rel).canonicalize()?;
+                let body = compress_asset(&source, &table.join(&rel))?;
+                writeln!(generated, "    ({rel:?}, {body}),")?;
+            }
         }
-        rel_paths.sort();
-
-        let table_dir = out_dir.join(symbol);
-        let _ = fs::remove_dir_all(&table_dir);
-
-        let _ = writeln!(generated, "pub static {symbol}: &[(&str, Body)] = &[");
-        for rel in rel_paths {
-            let abs_src = Path::new(dist_dir)
-                .join(&rel)
-                .canonicalize()
-                .expect("canonicalize asset path");
-            let entry_expr = compress_asset(&abs_src, &table_dir.join(&rel));
-            let _ = writeln!(generated, "    ({rel:?}, {entry_expr}),");
-        }
-        let _ = writeln!(generated, "];");
+        writeln!(generated, "];")?;
     }
-
-    fs::write(out_dir.join("packed.rs"), generated).expect("write packed.rs");
+    fs::write(out.join("packed.rs"), generated)
 }
 
 fn walk_assets(root: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -73,41 +60,39 @@ fn walk_assets(root: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-fn verify_roundtrip(original: &[u8], gz_bytes: &[u8], br_bytes: &[u8], src: &Path) {
+fn verify_roundtrip(original: &[u8], gzip: &[u8], brotli: &[u8], src: &Path) -> io::Result<()> {
     let mut decoded = Vec::with_capacity(original.len());
-    flate2::read::GzDecoder::new(gz_bytes)
-        .read_to_end(&mut decoded)
-        .expect("verify gzip decode");
-    assert_eq!(decoded, original, "gzip mismatch for {}", src.display());
-
-    decoded.clear();
-    brotli::Decompressor::new(br_bytes, 4096)
-        .read_to_end(&mut decoded)
-        .expect("verify brotli decode");
-    assert_eq!(decoded, original, "brotli mismatch for {}", src.display());
+    let mut verify = |codec: &str, stream: &mut dyn Read| {
+        decoded.clear();
+        stream.read_to_end(&mut decoded)?;
+        assert_eq!(decoded, original, "{codec} mismatch for {}", src.display());
+        Ok::<_, io::Error>(())
+    };
+    verify("gzip", &mut flate2::read::GzDecoder::new(gzip))?;
+    verify("brotli", &mut brotli::Decompressor::new(brotli, 4096))
 }
 
-fn compress_asset(src: &Path, dest_base: &Path) -> String {
-    let raw = fs::read(src).expect("read frontend asset");
+fn compress_asset(src: &Path, dest_base: &Path) -> io::Result<String> {
+    let raw = fs::read(src)?;
 
     let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz_enc.write_all(&raw).expect("encode gzip");
-    let gz_bytes = gz_enc.finish().expect("finish gzip");
+    gz_enc.write_all(&raw)?;
+    let gz_bytes = gz_enc.finish()?;
     if gz_bytes.len() >= raw.len() {
-        return format!("Body::Plain(include_bytes!({src:?}))");
+        return Ok(format!("Body::Plain(include_bytes!({src:?}))"));
     }
 
     let mut br_enc = brotli::CompressorWriter::new(Vec::new(), 4096, 11, 22);
-    br_enc.write_all(&raw).expect("encode brotli");
+    br_enc.write_all(&raw)?;
     let br_bytes = br_enc.into_inner();
 
-    verify_roundtrip(&raw, &gz_bytes, &br_bytes, src);
+    verify_roundtrip(&raw, &gz_bytes, &br_bytes, src)?;
 
     let br_file = PathBuf::from(format!("{}.br", dest_base.display()));
     let gz_file = PathBuf::from(format!("{}.gz", dest_base.display()));
-    fs::create_dir_all(dest_base.parent().expect("asset parent dir")).expect("mkdir asset dir");
-    fs::write(&br_file, br_bytes).expect("write brotli file");
-    fs::write(&gz_file, gz_bytes).expect("write gzip file");
+    fs::create_dir_all(dest_base.parent().expect("asset parent dir"))?;
+    fs::write(&br_file, br_bytes)?;
+    fs::write(&gz_file, gz_bytes)?;
 
-    format!("Body::Packed {{ br: include_bytes!({br_file:?}), gzip: include_bytes!({gz_file:?}) }}")
+    Ok(format!("Body::Packed {{ br: include_bytes!({br_file:?}), gzip: include_bytes!({gz_file:?}) }}"))
 }

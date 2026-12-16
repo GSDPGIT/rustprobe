@@ -61,18 +61,15 @@ fn reset_clock(seconds: u32) -> NaiveTime {
 
 fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {
     let day = zone.date(at);
-    if at < zone.instant(day.and_time(reset_clock(reset_time))) {
-        day.pred_opt().unwrap_or(day)
-    } else {
-        day
-    }
+    let boundary = zone.instant(day.and_time(reset_clock(reset_time)));
+    if at >= boundary { return day }
+    day.pred_opt().unwrap_or(day)
 }
 
 // Always start from the first of the month. Advancing a clamped February
 // date directly would lose the requested reset day in March.
 fn month_anchor(first: NaiveDate, reset_day: u32) -> NaiveDate {
-    let day = reset_day.clamp(1, 31);
-    NaiveDate::from_ymd_opt(first.year(), first.month(), day)
+    first.with_day(reset_day.clamp(1, 31))
         .or_else(|| first.checked_add_months(Months::new(1))?.pred_opt())
         .unwrap_or(first)
 }
@@ -127,21 +124,6 @@ fn meter(now: DateTime<Utc>, hub: &Zone, start: usize) -> impl FnMut(&Row<'_>) -
             last = Some(schedule);
         }
         Traffic::read(row, start, Some(&period))
-    }
-}
-
-impl Traffic {
-    fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
-        let same_month = period == self.month_start;
-        for (incoming, outgoing, keep) in [
-            (&mut self.total_rx, &mut self.total_tx, true),
-            (&mut self.month_rx, &mut self.month_tx, same_month),
-            (&mut self.day_rx, &mut self.day_tx, same_day),
-        ] {
-            *incoming = if keep { incoming.saturating_add(rx) } else { rx };
-            *outgoing = if keep { outgoing.saturating_add(tx) } else { tx };
-        }
-        self.month_start = period;
     }
 }
 
@@ -259,18 +241,17 @@ impl Db {
             let selection = serde_json::to_string(ids)?;
             // A LEFT JOIN preserves missing IDs. Examine them in caller order
             // so an out-of-scope node and a missing node retain precedence.
-            let mut scope = tx.prepare_cached(
-                "SELECT n.group_name FROM json_each(?1) AS chosen
-                 LEFT JOIN node AS n ON n.id = chosen.value ORDER BY chosen.key"
-            )?;
-            let mut rows = scope.query([&selection])?;
-            while let Some(row) = rows.next()? {
-                let Some(group) = row.get::<_, Option<String>>(0)? else {
-                    return Ok(MuteResult::NotFound);
-                };
-                if !actor.allows_group(&group) {
-                    return Ok(MuteResult::OutsideScope);
-                }
+            let scope = "SELECT n.group_name FROM json_each(?1) AS chosen
+                         LEFT JOIN node AS n ON n.id = chosen.value ORDER BY chosen.key";
+            let denial = first_match(tx, scope, [&selection], |row| {
+                let group = row.get_ref(0)?.as_str_or_null()?;
+                Ok(match group {
+                    Some(name) => (!actor.allows_group(name)).then_some(MuteResult::OutsideScope),
+                    None => Some(MuteResult::NotFound),
+                })
+            })?;
+            if let Some(reason) = denial {
+                return Ok(reason);
             }
             let Some(until) = until else { return Ok(MuteResult::MissingTime) };
             if until < 0 {
@@ -278,7 +259,8 @@ impl Db {
             }
             let sql = "UPDATE node SET mute_until = ?2 WHERE id IN (SELECT value FROM json_each(?1))";
             let affected = apply_count(tx, sql, (&selection, until))?;
-            Ok(if super::covers_selection(ids, affected) { MuteResult::Updated } else { MuteResult::NotFound })
+            let complete = super::covers_selection(ids, affected);
+            Ok(if complete { MuteResult::Updated } else { MuteResult::NotFound })
         })
     }
 
@@ -306,7 +288,7 @@ impl Db {
         read_optional(&self.conn(), sql, [id], |row| match viewer {
             Some(meta) => Ok(meta.allows_group(row.get_ref(0)?.as_str()?)),
             None => row.get(1),
-        }).ok().flatten() == Some(true)
+        }).is_ok_and(|visible| visible == Some(true))
     }
 
     pub(crate) fn contains_node(&self, id: i64) -> Result<bool> {
@@ -370,8 +352,8 @@ impl Db {
 
     fn check_unique(conn: &Connection, digest: &str, owner: Option<i64>) -> Result<()> {
         const DUPLICATE: &str = "SELECT 1 FROM node WHERE token_hash = ?1 AND (?2 IS NULL OR id <> ?2)";
-        anyhow::ensure!(digest.is_empty() || !conn.prepare_cached(DUPLICATE)?.exists((digest, owner))?,
-            "duplicate node token");
+        let duplicate = !digest.is_empty() && conn.prepare_cached(DUPLICATE)?.exists((digest, owner))?;
+        anyhow::ensure!(!duplicate, "duplicate node token");
         Ok(())
     }
 
@@ -550,10 +532,10 @@ impl Db {
 
     pub(crate) fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
         let statement = "SELECT id, token_hash FROM node WHERE token_hash = ?1";
-        if token.is_empty() {
-            return Ok(None);
+        match token {
+            "" => Ok(None),
+            raw => verified_lookup(&self.conn(), statement, "token_hash", &sha256_hex(raw), |row| row.get(0)),
         }
-        verified_lookup(&self.conn(), statement, "token_hash", &sha256_hex(token), |row| row.get(0))
     }
 
     pub(crate) fn save_facts(
@@ -626,7 +608,7 @@ impl Db {
         }).unwrap_or_default()
     }
 
-    pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<Traffic> {
+    pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<(Traffic, i64)> {
         let at_utc = sample.arrival;
         let batch = self.reports.begin()?;
         let st = load_or_heal_traffic_state(&batch.writer, node_id)?;
@@ -656,8 +638,8 @@ impl Db {
             node_id, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
             totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
-        totals.next_reset = next_reset(sample_day, schedule.day, schedule.clock, &billing_zone);
-        Ok(totals)
+        let deadline = next_reset(sample_day, schedule.day, schedule.clock, &billing_zone);
+        Ok((totals, deadline))
     }
 
     pub(crate) fn set_traffic(&self, node_id: i64, patch: &TrafficPatch) -> Result<bool> {
@@ -794,22 +776,23 @@ scenarios! {
             let point = |epoch, counters, seconds| Transfer {
                 epoch, counters, arrival: t0 + chrono::Duration::seconds(seconds),
             };
-            let first = db.accumulate(id, point("bootA", (1_000, 500), 0), None).unwrap();
+            let (first, deadline) = db.accumulate(id, point("bootA", (1_000, 500), 0), None).unwrap();
+            assert!(deadline > t0.timestamp());
             assert_eq!((first.total_rx, first.total_tx), (0, 0));
 
-            let second = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
+            let (second, _) = db.accumulate(id, point("bootA", (1_400, 900), 60), None).unwrap();
             assert_eq!((second.total_rx, second.total_tx, second.month_rx), (400, 400, 400));
 
             let joined = db.fleet_usage(false)?;
             assert_eq!(joined[0].0.id, id);
             assert_eq!(&joined[0].1, &db.all_traffic()[&id]);
             // Counter rollback under same boot_id adds 0 rather than decreasing.
-            let rolled = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
+            let (rolled, _) = db.accumulate(id, point("bootA", (200, 100), 120), None).unwrap();
             assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
 
             // Unseen reboot after last_seen books counters since boot.
             db.record_report(id, crate::db::ReportWrite { seen: t0.timestamp() + 120, ..Default::default() }).unwrap();
-            let rebooted = db
+            let (rebooted, _) = db
                 .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))?;
             assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));
         }

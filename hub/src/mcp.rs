@@ -88,22 +88,15 @@ pub async fn handle((State(app), headers): SiteRequest, body: Bytes) -> Response
                 .and_then(|p| p.get_mut("arguments"))
                 .map(Value::take)
                 .unwrap_or_else(|| json!({}));
-            let result = tokio::task::spawn_blocking(move || (tool.run)(&app, &args))
-                .await
-                .unwrap_or_else(|_| Err("Hub query failed".into()));
-            match result {
-                Ok(value) => json!({
-                    "content": [{"type": "text", "text": value.to_string()}],
-                    "structuredContent": value,
-                    "isError": false,
-                }),
-                Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
-            }
+            tokio::task::spawn_blocking(move || tool.reply(&app, &args)).await
+                .unwrap_or_else(|_| tool_error("Hub query failed"))
         }
         _ => return rpc_error(id, -32601, "Method not found"),
     };
 
-    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    let mut reply = json!({"jsonrpc": "2.0", "id": id});
+    reply["result"] = result;
+    Json(reply).into_response()
 }
 
 impl Config {
@@ -122,13 +115,9 @@ impl Config {
         if !valid_protocol_header(headers) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .filter(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
-            .map(|_| ())
-            .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        let mime = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        let media = mime.and_then(|value| value.split(';').next()).unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/json").then_some(()).ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)
     }
 }
 
@@ -164,6 +153,24 @@ fn valid_origin(headers: &HeaderMap) -> bool {
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).into_response()
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
+impl Tool {
+    // Rendering the text can be as expensive as the query. Keep it on
+    // the blocking lane and move the structured response into the envelope.
+    fn reply(&self, app: &App, args: &Value) -> Value {
+        let value = match (self.run)(app, args) {
+            Ok(data) => data,
+            Err(error) => return tool_error(&error),
+        };
+        let mut reply = json!({"content": [{"type": "text", "text": value.to_string()}], "isError": false});
+        reply["structuredContent"] = value;
+        reply
+    }
 }
 
 struct Tool {
@@ -508,6 +515,11 @@ scenarios! {
 
         tools_call_supports_fleet_ping_unlock_and_bounded_alert_queries {
             let (app, _) = fleet();
+            // A sparse restored history must be trimmed by row count, not ID range.
+            app.db.execute_for_test("
+                WITH RECURSIVE seed(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seed WHERE n < 499)
+                INSERT INTO alert_log(id, created_at, event) SELECT 2*n, n, 'old' FROM seed;
+            ");
             for title in ["mcp-first", "mcp-second"] {
                 app.db
                     .insert_alert_log(&crate::db::AlertLogInput {
@@ -524,28 +536,24 @@ scenarios! {
                     })?;
             }
 
-            for (name, arguments) in [
-                ("list_nodes", json!({})),
-                ("get_ping_matrix", json!({})),
-                ("get_unlock_status", json!({})),
-                ("get_recent_alerts", json!({"limit": 1})),
+            assert!(app.db.alert_log(2)?.is_none());
+            assert!(app.db.alert_log(4)?.is_some());
+            assert_eq!(app.db.alert_logs(500)?.len(), 500);
+            for (name, path, expected) in [
+                ("list_nodes", "/0/id", json!(1)),
+                ("get_ping_matrix", "/nodes/0/node_id", json!(1)),
+                ("get_unlock_status", "/0/name", json!("fixture-node")),
             ] {
-                let body = call(app.clone(), 7, name, arguments).await;
-                assert_eq!(body["result"]["isError"], false, "{name}");
-                match name {
-                    "list_nodes" => assert_eq!(body["result"]["structuredContent"][0]["id"], 1),
-                    "get_ping_matrix" => {
-                        assert_eq!(body["result"]["structuredContent"]["nodes"][0]["node_id"], 1)
-                    }
-                    "get_unlock_status" => {
-                        assert_eq!(body["result"]["structuredContent"][0]["name"], "fixture-node")
-                    }
-                    "get_recent_alerts" => {
-                        assert_eq!(body["result"]["structuredContent"].as_array().unwrap().len(), 1)
-                    }
-                    _ => unreachable!(),
-                }
+                let body = call(app.clone(), 7, name, json!({})).await;
+                let reply = &body["result"];
+                assert_eq!(reply["isError"], false, "{name}");
+                assert_eq!(reply["structuredContent"].pointer(path), Some(&expected), "{name}");
+                assert_eq!(reply["content"][0]["text"], reply["structuredContent"].to_string(), "{name}");
             }
+            let recent = call(app, 7, "get_recent_alerts", json!({"limit": 1})).await;
+            assert_eq!(recent["result"]["isError"], false, "get_recent_alerts");
+            assert_eq!(recent["result"]["structuredContent"].as_array().unwrap().len(), 1);
+            assert_eq!(recent["result"]["structuredContent"][0]["title"], "mcp-second");
         }
 
         unknown_tool_returns_a_tool_error {

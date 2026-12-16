@@ -91,11 +91,11 @@ scenarios! {
                 "custom_unlisted_field": -999999
             });
 
-            let rpc = json!({
-                "jsonrpc": "2.0",
-                "method": "report",
-                "params": payload,
-            });
+            let rpc = crate::agent_ws::rpc("report", payload.clone());
+            assert_eq!(rpc["jsonrpc"], "2.0");
+            assert_eq!(rpc["method"], "report");
+            assert_eq!(rpc["params"], payload);
+            assert_eq!(rpc.as_object().unwrap().len(), 3);
             let json_bytes = serde_json::to_vec(&rpc).unwrap();
             let cbor_bytes = encode(&rpc);
             assert!(cbor_bytes.starts_with(&SELF_DESCRIBED_CBOR_PREFIX));

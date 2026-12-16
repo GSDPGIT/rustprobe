@@ -419,7 +419,6 @@ scenarios! {
                     cpu: 12.5 + (m % 7) as f64 * 0.25,
                     cpu_max: 45.0 + (m % 5) as f64 * 1.5,
                     mem_used: 2_147_483_648 + m * 4096,
-                    swap_used: 0,
                     disk_used: 10_737_418_240 + (m / 15) * 65_536,
                     net_rx: 125_000 + (m % 11) * 1024,
                     net_tx: 84_000 + (m % 9) * 512,
@@ -431,7 +430,7 @@ scenarios! {
                     disk_read: if m % 10 == 0 { 16_384 } else { 0 },
                     disk_write: 4096,
                     temp: 48.5,
-                    cpu_steal: 0.0,
+                    ..MetricSample::default()
                 });
             }
 
@@ -463,42 +462,34 @@ scenarios! {
 
             let edge = vec![
                 MetricSample {
-                    ts: 0,
-                    cpu: 0.0,
                     cpu_max: 100.0,
                     mem_used: i64::MAX,
                     swap_used: i64::MIN,
                     disk_used: 1,
-                    net_rx: 0,
                     net_tx: -1,
                     net_rx_max: 999_999_999_999,
-                    net_tx_max: 0,
                     tcp: 65535,
-                    udp: 0,
                     procs: 1,
-                    disk_read: 0,
                     disk_write: i64::MAX - 7,
                     temp: std::f64::consts::PI,
                     cpu_steal: f64::MIN_POSITIVE,
+                    ..MetricSample::default()
                 },
                 MetricSample {
                     ts: 86_400 * 400,
                     cpu: 99.9999999,
                     cpu_max: 0.0000001,
-                    mem_used: 0,
                     swap_used: 42,
                     disk_used: i64::MAX,
                     net_rx: 123456,
                     net_tx: 654321,
-                    net_rx_max: 0,
                     net_tx_max: 777,
                     tcp: 1,
                     udp: 2,
                     procs: 3,
                     disk_read: 999,
-                    disk_write: 0,
-                    temp: 0.0,
                     cpu_steal: 13.37,
+                    ..MetricSample::default()
                 },
             ];
             let blob = encode_chunk(&edge).unwrap();

@@ -87,12 +87,13 @@ impl Db {
         super::check_capacity(tx, "status_page", Self::MAX_STATUS_PAGES, |cap| format!("状态页最多创建 {cap} 个"))?;
         Self::ensure_domain_available(tx, &domain, None)?;
         let id = next_id(tx, "status_page")?;
-        tx.execute(
+        unique_write(
+            tx,
             "INSERT INTO status_page (id, slug, title, subtitle, logo_url, groups, node_ids, show_hardware, show_matrix, custom_domain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, crate::unix_now()],
-        )
-        .map_err(super::constraint("该状态页路径 slug 已被占用")).map(|_| id)
+            "该状态页路径 slug 已被占用",
+        ).map(|_| id)
     }
 
     pub(crate) fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
@@ -110,17 +111,17 @@ impl Db {
         let domain = input.custom_domain.trim().to_ascii_lowercase();
         let Some(prev_slug) = Self::page_slug(tx, id)? else { return Ok(false) };
         Self::ensure_domain_available(tx, &domain, Some(id))?;
-        let changed = tx
-            .execute(
-                "UPDATE status_page SET slug = ?2, title = ?3, subtitle = ?4, logo_url = ?5, groups = COALESCE(?6, groups), \
+        let changed = unique_write(
+            tx,
+            "UPDATE status_page SET slug = ?2, title = ?3, subtitle = ?4, logo_url = ?5, groups = COALESCE(?6, groups), \
                  node_ids = COALESCE(?7, node_ids), show_hardware = ?8, show_matrix = ?9, custom_domain = ?10 WHERE id = ?1",
-                params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups, node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain],
-            )
-            .map_err(super::constraint("该状态页路径 slug 已被占用"))?;
+            params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups, node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain],
+            "该状态页路径 slug 已被占用",
+        )?;
         if prev_slug != input.slug {
             Self::purge_status_subscriptions(tx, &prev_slug)?;
         }
-        Ok(changed > 0)
+        Ok(changed)
     }
 
     fn page_slug(conn: &Connection, id: i64) -> Result<Option<String>> {
@@ -194,11 +195,6 @@ impl Db {
         hex::encode(hmac::sign(&key, format!("{purpose}:{normalized}").as_bytes()).as_ref())
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_status_subscriber(&self, page_slug: &str, kind: &str, target: &str) -> Result<i64> {
-        self.insert_status_subscriber(page_slug, kind, target, "")
-    }
-
     pub(crate) fn create_status_subscriber_from_client(
         &self,
         page_slug: &str,
@@ -220,24 +216,15 @@ impl Db {
         let sealed = self.keyring.seal(target)?;
         let mask = mask_subscriber_target(target);
         self.with_tx(TransactionBehavior::Deferred, |tx| {
-            let duplicate = {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2"
-                )?;
-                let mut rows = stmt.query((page_slug, kind))?;
-                let mut found = None;
-                while let Some(row) = rows.next()? {
-                    if self.keyring.open(row.get_ref(1)?.as_str()?) == target {
-                        let id = row.get(0)?;
-                        if row.get_ref(2)?.as_str()? == source_hash {
-                            return Ok(id);
-                        }
-                        found = Some(id);
-                        break;
-                    }
-                }
-                found
-            };
+            let sql = "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2";
+            let found = first_match(&tx, sql, (page_slug, kind), |row| {
+                let plain = self.keyring.open(row.get_ref(1)?.as_str()?);
+                (plain == target).then(|| Ok((row.get(0)?, row.get_ref(2)?.as_str()? == source_hash))).transpose()
+            })?;
+            if let Some((id, true)) = found {
+                return Ok(id);
+            }
+            let duplicate = found.map(|(id, _)| id);
             if !source_hash.is_empty() {
                 subscription_limit(&tx, "SELECT COUNT(*) FROM status_subscriber WHERE source_hash = ?1",
                     source_hash, Self::MAX_STATUS_SUBSCRIBERS_PER_SOURCE, "该来源的状态页订阅数量已达上限")?;
@@ -379,13 +366,13 @@ impl Db {
 
 #[cfg(test)]
 storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
-    let sp_id = db
-        .create_status_page(&StatusPageInput {
-            slug: "vip".into(),
-            title: "VIP".into(),
-            ..Default::default()
-        })?;
-    db.create_status_subscriber("vip", "webhook", "https://hooks.example.com/a").unwrap();
+    let page = |slug: &str, title: &str| StatusPageInput {
+        slug: slug.into(),
+        title: title.into(),
+        ..StatusPageInput::default()
+    };
+    let sp_id = db.create_status_page(&page("vip", "VIP"))?;
+    db.insert_status_subscriber("vip", "webhook", "https://hooks.example.com/a", "").unwrap();
     let claim = |auth| PushClaim {
         scope: "status:vip", endpoint: "https://push.example.com/1", auth, session: None,
     };
@@ -394,10 +381,7 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
     assert!(db.push_subscription(claim("auth-secret"), false).unwrap());
     assert!(db.webpush_delivery_allowed(wp_id).unwrap());
 
-    db.update_status_page(
-        sp_id,
-        &StatusPageInput { slug: "vip2".into(), title: "VIP2".into(), ..Default::default() },
-    )?;
+    db.update_status_page(sp_id, &page("vip2", "VIP2"))?;
     assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
     assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
 });

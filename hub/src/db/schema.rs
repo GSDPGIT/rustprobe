@@ -129,6 +129,14 @@ fn schema_contains(conn: &Connection, table: &str, fragment: &str) -> Result<boo
     scalar(conn, sql, (table, format!("%{fragment}%")))
 }
 
+// DDL and the validation that follows it must commit together. These
+// callers also run on a restore candidate before a Db pool exists.
+fn schema_transaction<T>(conn: &Connection, apply: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let transaction = conn.unchecked_transaction()?;
+    let checked = apply(&transaction)?;
+    commit_value(transaction, checked)
+}
+
 /// Identify the pre-v26 heartbeat table by its schema, not a product name.
 /// Run before creating tables, or an empty replacement could hide existing rows.
 /// A missing/wrong key must roll back the rename as well as the ID watermark.
@@ -150,37 +158,37 @@ pub(super) fn prepare_credentials<T>(
         |row| row.get(0),
     )?;
     let Some(table) = parent else { return verify(conn) };
-    let tx = conn.unchecked_transaction()?;
-    let stem = &table["push_".len()..];
-    let foreign_key: Option<String> = read_optional(&tx,
-        "SELECT \"from\" FROM pragma_foreign_key_list('push_sample')
-         WHERE \"table\" = ?1 AND \"to\" = 'id'",
-        [&table], |row| row.get(0),
-    )?;
-    // Only interpolate validated identifiers; the input can be an uploaded backup.
-    anyhow::ensure!(table.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'), "invalid table name");
-    tx.execute_batch(&format!(
-        "DROP INDEX IF EXISTS idx_{table}_token;
-         ALTER TABLE {table} RENAME TO push_check;"
-    ))?;
-    if let Some(key) = foreign_key {
-        anyhow::ensure!(key == format!("{stem}_id"), "unexpected heartbeat reference");
-        tx.execute_batch(&format!("ALTER TABLE push_sample RENAME COLUMN {key} TO check_id"))?;
-    }
-    apply_sql(&tx,
-        "UPDATE setting SET key = 'push_check_id_issued' WHERE key = ?1",
-        [issued_key(&table)],
-    )?;
-    apply_sql(&tx,
-        "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
-         AND lower(trim(value)) = ?1",
-        [stem],
-    )?;
-    if columns_of(&tx, "incident")?.contains("status") {
-        apply_sql(&tx,"UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
-    }
-    let verified = verify(&tx)?;
-    tx.commit().map(|()| verified).map_err(Into::into)
+    schema_transaction(conn, |tx| {
+        let stem = &table["push_".len()..];
+        let foreign_key: Option<String> = read_optional(tx,
+            "SELECT \"from\" FROM pragma_foreign_key_list('push_sample')
+             WHERE \"table\" = ?1 AND \"to\" = 'id'",
+            [&table], |row| row.get(0),
+        )?;
+        // Only interpolate validated identifiers; the input can be an uploaded backup.
+        anyhow::ensure!(table.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'), "invalid table name");
+        tx.execute_batch(&format!(
+            "DROP INDEX IF EXISTS idx_{table}_token;
+             ALTER TABLE {table} RENAME TO push_check;"
+        ))?;
+        if let Some(key) = foreign_key {
+            anyhow::ensure!(key == format!("{stem}_id"), "unexpected heartbeat reference");
+            tx.execute_batch(&format!("ALTER TABLE push_sample RENAME COLUMN {key} TO check_id"))?;
+        }
+        apply_sql(tx,
+            "UPDATE setting SET key = 'push_check_id_issued' WHERE key = ?1",
+            [issued_key(&table)],
+        )?;
+        apply_sql(tx,
+            "UPDATE setting SET value = 'RustProbe' WHERE key = 'site_name'
+             AND lower(trim(value)) = ?1",
+            [stem],
+        )?;
+        if columns_of(tx, "incident")?.contains("status") {
+            apply_sql(tx,"UPDATE incident SET status = 'watching' WHERE status = ?1", [format!("{stem}ing")])?;
+        }
+        verify(tx)
+    })
 }
 
 /// Iterates over every sealed `enc:v1:*` value stored in settings or credential tables.
@@ -478,15 +486,21 @@ fn seal_settings(conn: &Connection, keyring: &Keyring, keys: &[&str]) -> Result<
 
 // A migration owns one schema snapshot per touched table. Update only
 // after successful DDL, including the v1 rename before v18 adds token_hash.
-#[derive(Default)]
-struct Changes(HashMap<&'static str, HashSet<String>>);
+struct Changes<'a> {
+    conn: &'a Connection,
+    columns: HashMap<&'static str, HashSet<String>>,
+}
 
-impl Changes {
-    fn append(&mut self, conn: &Connection, table: &'static str, fields: &[(&str, &str)], optional: bool) -> Result<()> {
-        let columns = match self.0.entry(table) {
+impl Changes<'_> {
+    fn add(&mut self, table: &'static str, fields: &[(&str, &str)]) -> Result<()> {
+        self.append(table, fields, false)
+    }
+
+    fn append(&mut self, table: &'static str, fields: &[(&str, &str)], optional: bool) -> Result<()> {
+        let columns = match self.columns.entry(table) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let names: HashSet<_> = read_rows(conn, TABLE_COLUMNS, [table], |row| {
+                let names: HashSet<_> = read_rows(self.conn, TABLE_COLUMNS, [table], |row| {
                     let mut name: String = row.get(0)?;
                     name.make_ascii_lowercase();
                     Ok(name)
@@ -499,34 +513,34 @@ impl Changes {
         };
         for &(name, spec) in fields {
             if !columns.contains(name) {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {spec}"), [])?;
+                self.conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {spec}"), [])?;
                 columns.insert(name.to_owned());
             }
         }
         Ok(())
     }
-}
 
-fn step_v1(conn: &Connection, changes: &mut Changes) -> Result<()> {
-    if let Some(node) = changes.0.get_mut("node") {
-        if node.contains("token_hash") && !node.contains("token") {
-            conn.execute("ALTER TABLE node RENAME COLUMN token_hash TO token", [])?;
-            node.remove("token_hash");
-            node.insert("token".to_owned());
+    fn upgrade_initial_layout(&mut self) -> Result<()> {
+        let legacy = self.columns.get_mut("node").filter(|cols| cols.contains("token_hash") && !cols.contains("token"));
+        if let Some(columns) = legacy {
+            self.conn.execute_batch("ALTER TABLE node RENAME COLUMN token_hash TO token")?;
+            columns.remove("token_hash");
+            columns.insert("token".to_owned());
             info!("renamed legacy node.token_hash column to node.token");
         }
+        let conn = self.conn;
+        if schema_contains(conn, "ping_record", "(node_id, task_id, ts)")? {
+            conn.execute_batch(concat!(
+                ping_records!("CREATE TABLE ping_record_rekeyed"),
+                "INSERT INTO ping_record_rekeyed (node_id, task_id, ts, latency)
+                    SELECT node_id, task_id, ts, latency FROM ping_record;
+                 DROP TABLE ping_record;
+                 ALTER TABLE ping_record_rekeyed RENAME TO ping_record;"
+            ))?;
+            info!("rekeyed ping_record for (node_id, ts, task_id) range scans");
+        }
+        Ok(())
     }
-    if schema_contains(conn, "ping_record", "(node_id, task_id, ts)")? {
-        conn.execute_batch(concat!(
-            ping_records!("CREATE TABLE ping_record_rekeyed"),
-            "INSERT INTO ping_record_rekeyed (node_id, task_id, ts, latency)
-                SELECT node_id, task_id, ts, latency FROM ping_record;
-             DROP TABLE ping_record;
-             ALTER TABLE ping_record_rekeyed RENAME TO ping_record;"
-        ))?;
-        info!("rekeyed ping_record for (node_id, ts, task_id) range scans");
-    }
-    Ok(())
 }
 
 fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
@@ -540,14 +554,13 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
     let mut store_node = conn.prepare_cached("UPDATE node SET token = ?2, token_hash = ?3 WHERE id = ?1")?;
     for (id, stored, hash) in triples("SELECT id, token, token_hash FROM node")? {
         let plain = keyring.open(&stored);
-        if plain.is_empty() {
-            continue;
-        }
-        let digest = sha256_hex(&plain);
-        let needs_seal = !stored.starts_with(ENC_PREFIX);
-        if needs_seal || hash != digest {
-            let token = if needs_seal { keyring.seal(&plain)? } else { stored };
-            store_node.execute(params![id, token, digest])?;
+        if !plain.is_empty() {
+            let digest = sha256_hex(&plain);
+            let needs_seal = !stored.starts_with(ENC_PREFIX);
+            if needs_seal || hash != digest {
+                let token = if needs_seal { keyring.seal(&plain)? } else { stored };
+                store_node.execute((id, token, digest))?;
+            }
         }
     }
     seal_settings(conn, keyring, &ENCRYPTED_SETTINGS)?;
@@ -566,51 +579,55 @@ fn step_v18(conn: &Connection, keyring: &Keyring) -> Result<()> {
 
 /// Applies every pending schema step atomically inside one transaction and stamps `SCHEMA_VERSION`.
 pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    schema_transaction(conn, |tx| {
+        apply_steps(tx, from_ver, keyring)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(Into::into)
+    })
+}
 
-    let mut changes = Changes::default();
+fn apply_steps(tx: &Connection, from_ver: i64, keyring: &Keyring) -> Result<()> {
+    let mut changes = Changes { conn: tx, columns: HashMap::new() };
 
     for version in (1..=SCHEMA_VERSION).filter(|&v| v > from_ver) {
-        let mut add = |table, fields: &[(&str, &str)]| changes.append(&tx, table, fields, false);
         match version {
             1 => {
-                add("traffic", &[("day_rx", ZERO), ("day_tx", ZERO), ("day_start", EMPTY)])?;
-                add("node", &[("ipv4", EMPTY), ("ipv6", EMPTY), ("last_seen", ZERO)])?;
-                step_v1(&tx, &mut changes)?;
+                changes.add("traffic", &[("day_rx", ZERO), ("day_tx", ZERO), ("day_start", EMPTY)])?;
+                changes.add("node", &[("ipv4", EMPTY), ("ipv6", EMPTY), ("last_seen", ZERO)])?;
+                changes.upgrade_initial_layout()?;
             }
-            2 if schema_contains(&tx, "metric", "load1")? => {
+            2 if schema_contains(tx, "metric", "load1")? => {
                 tx.execute("ALTER TABLE metric DROP COLUMN load1", [])?;
             }
-            3 => add("node", &[("country", EMPTY)])?,
-            4 => add("node", &[("notify", ZERO), ("down_since", ZERO)])?,
+            3 => changes.add("node", &[("country", EMPTY)])?,
+            4 => changes.add("node", &[("notify", ZERO), ("down_since", ZERO)])?,
             5 => {
-                add("node", &[
+                changes.add("node", &[
                     ("country_ip", EMPTY), ("country_pin", EMPTY),
                     ("ipv4_pin", EMPTY), ("ipv6_pin", EMPTY),
                 ])?;
                 tx.execute("UPDATE node SET country_ip = ip WHERE country != ''", [])?;
             }
-            6 => add("ping_task", &[("auto_join", ZERO)])?,
-            7 => add("node", &[("group_name", EMPTY)])?,
-            8 => add("node", &[("country_prev_ip", EMPTY), ("country_prev", EMPTY)])?,
-            9 => add("ping_task", &[("sort", ZERO)])?,
-            10 => add("metric", &[("net_rx_max", ZERO), ("net_tx_max", ZERO)])?,
+            6 => changes.add("ping_task", &[("auto_join", ZERO)])?,
+            7 => changes.add("node", &[("group_name", EMPTY)])?,
+            8 => changes.add("node", &[("country_prev_ip", EMPTY), ("country_prev", EMPTY)])?,
+            9 => changes.add("ping_task", &[("sort", ZERO)])?,
+            10 => changes.add("metric", &[("net_rx_max", ZERO), ("net_tx_max", ZERO)])?,
             11 => {
-                add("metric", &[("cpu_max", REAL_ZERO)])?;
+                changes.add("metric", &[("cpu_max", REAL_ZERO)])?;
                 tx.execute_batch(HOURLY)?;
             }
-            12 => add("node", &[("public_remark", EMPTY)])?,
-            13 => add("node", &[("ip_other", EMPTY)])?,
-            14 => add("node", &[("traffic_reset_time", ZERO), ("billing_timezone", EMPTY)])?,
-            15 => add("node", &[("traffic_base", "INTEGER NOT NULL DEFAULT 1024")])?,
+            12 => changes.add("node", &[("public_remark", EMPTY)])?,
+            13 => changes.add("node", &[("ip_other", EMPTY)])?,
+            14 => changes.add("node", &[("traffic_reset_time", ZERO), ("billing_timezone", EMPTY)])?,
+            15 => changes.add("node", &[("traffic_base", "INTEGER NOT NULL DEFAULT 1024")])?,
             16 => {
                 for table in ["metric", "metric_hour"] {
-                    add(table, &[
+                    changes.add(table, &[
                         ("disk_read", ZERO), ("disk_write", ZERO),
                         ("temp", REAL_ZERO), ("cpu_steal", REAL_ZERO),
                     ])?;
                 }
-                add("ping_task", &[
+                changes.add("ping_task", &[
                     ("kind", "TEXT NOT NULL DEFAULT 'tcp'"),
                     ("expect_code", ZERO), ("expect_keyword", EMPTY),
                     ("last_cert_days", "INTEGER"), ("last_status", "INTEGER"),
@@ -618,24 +635,24 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                 tx.execute_batch(probe_by_node!())?;
             }
             17 => {
-                add("node", &[("mute_until", ZERO)])?;
-                add("ping_task", &[("last_jitter", "INTEGER")])?;
+                changes.add("node", &[("mute_until", ZERO)])?;
+                changes.add("ping_task", &[("last_jitter", "INTEGER")])?;
                 tx.execute_batch(CHANNELS)?;
             }
             18 => {
-                add("node", &[("token_hash", EMPTY), ("watch_targets", EMPTY), ("probe_extra", ZERO)])?;
-                step_v18(&tx, keyring)?;
+                changes.add("node", &[("token_hash", EMPTY), ("watch_targets", EMPTY), ("probe_extra", ZERO)])?;
+                step_v18(tx, keyring)?;
             }
             19 => {
-                add("node", &[("rbl_hits", EMPTY), ("rbl_checked_at", ZERO)])?;
-                add("session", &[
+                changes.add("node", &[("rbl_hits", EMPTY), ("rbl_checked_at", ZERO)])?;
+                changes.add("session", &[
                     ("user_id", ZERO), ("username", EMPTY),
                     ("role", "TEXT NOT NULL DEFAULT 'admin'"), ("allowed_groups", EMPTY),
                 ])?;
-                add("status_page", &[("custom_domain", EMPTY)])?;
+                changes.add("status_page", &[("custom_domain", EMPTY)])?;
                 tx.execute_batch(INTEGRATIONS)?;
                 tx.execute_batch(SUBSCRIPTIONS)?;
-                seal_settings(&tx, keyring, &ENCRYPTED_SETTINGS)?;
+                seal_settings(tx, keyring, &ENCRYPTED_SETTINGS)?;
             }
             20 => {
                 tx.execute_batch(WEB_PUSH)?;
@@ -646,30 +663,30 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
                        AND NOT EXISTS (SELECT 1 FROM setting WHERE key = 'webpush_scope_migrated');
                      DELETE FROM webpush_sub WHERE scope = 'admin';",
                 )?;
-                put_setting(&tx, "webpush_scope_migrated", "1")?;
-                add("session", &[("source", EMPTY), ("source_id", EMPTY)])?;
+                put_setting(tx, "webpush_scope_migrated", "1")?;
+                changes.add("session", &[("source", EMPTY), ("source_id", EMPTY)])?;
                 tx.execute("DELETE FROM session WHERE source = ''", [])?;
-                if setting(&tx, "register_key_hash")?.is_none() && setting(&tx, "register_key")?.is_some() {
-                    put_setting(&tx, "register_key", "")?;
-                    put_setting(&tx, "register_until", "0")?;
+                if setting(tx, "register_key_hash")?.is_none() && setting(tx, "register_key")?.is_some() {
+                    put_setting(tx, "register_key", "")?;
+                    put_setting(tx, "register_until", "0")?;
                 }
             }
             21 => tx.execute_batch(EVENTS)?,
-            22 => seal_settings(&tx, keyring, &["github_client_secret"])?,
+            22 => seal_settings(tx, keyring, &["github_client_secret"])?,
             23 => {
                 let source = &[("source_hash", EMPTY)];
-                add("status_subscriber", source)?;
-                changes.append(&tx, "webpush_subscription", source, true)?;
+                changes.add("status_subscriber", source)?;
+                changes.append("webpush_subscription", source, true)?;
             }
             24 => {
-                changes.append(&tx, "ping_task", &[("card_pin", ZERO), ("chain", EMPTY)], true)?;
-                changes.append(&tx, "push_check", &[
+                changes.append("ping_task", &[("card_pin", ZERO), ("chain", EMPTY)], true)?;
+                changes.append("push_check", &[
                     ("public", ZERO), ("node_id", "INTEGER"), ("chain", EMPTY),
                     ("fail_streak", ZERO), ("alert_after", "INTEGER NOT NULL DEFAULT 3"),
                 ], true)?;
                 tx.execute_batch(SAMPLES)?;
             }
-            25 => changes.append(&tx, "node", &[("ip_rir_country", EMPTY)], true)?,
+            25 => changes.append("node", &[("ip_rir_country", EMPTY)], true)?,
             _ => {} // No column changes for v2 without load1, or for v26.
         }
     }
@@ -681,13 +698,12 @@ pub(super) fn migrate(conn: &Connection, from_ver: i64, keyring: &Keyring) -> Re
         ("status_subscriber", "source_hash", "idx_status_subscriber_source"),
         ("webpush_subscription", "source_hash", "idx_webpush_subscription_source"),
     ] {
-        if columns_of(&tx, table)?.contains(column) {
+        if columns_of(tx, table)?.contains(column) {
             tx.execute(&format!("CREATE INDEX IF NOT EXISTS {index} ON {table}({column})"), [])?;
         }
     }
 
-    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
-    tx.commit().map_err(Into::into)
+    Ok(())
 }
 
 scenarios! {

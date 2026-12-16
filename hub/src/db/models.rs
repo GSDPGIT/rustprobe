@@ -367,7 +367,7 @@ impl<E, Clock> Transfer<E, Clock> {
 // binding. Monthly counters may only carry over within the same period.
 // Day counters and reset times are never deserialized as manual inputs.
 macro_rules! traffic_model {
-    (total: $($total:ident),+; period $start:ident: $($month:ident),+; day: $($day:ident),+; cache: $reset:ident) => {
+    (total: $($total:ident),+; period $start:ident: $($month:ident),+; day: $($day:ident),+) => {
         input_models! { @query
             pub TrafficPatch {
                 $($total: i64,)+
@@ -398,8 +398,6 @@ macro_rules! traffic_model {
             $(pub $month: i64,)+
             pub $start: String,
             $(pub $day: i64,)+
-            #[serde(skip)]
-            pub $reset: i64,
         }
 
         // The delta contains only live counters. Preserve its day/month/total
@@ -457,11 +455,23 @@ macro_rules! traffic_model {
 traffic_model! {
     total: total_rx, total_tx;
     period month_start: month_rx, month_tx;
-    day: day_rx, day_tx;
-    cache: next_reset
+    day: day_rx, day_tx
 }
 
 impl Traffic {
+    pub(super) fn book(&mut self, (rx, tx): (i64, i64), period: String, same_day: bool) {
+        let same_month = period == self.month_start;
+        for (incoming, outgoing, keep) in [
+            (&mut self.total_rx, &mut self.total_tx, true),
+            (&mut self.month_rx, &mut self.month_tx, same_month),
+            (&mut self.day_rx, &mut self.day_tx, same_day),
+        ] {
+            *incoming = if keep { incoming.saturating_add(rx) } else { rx };
+            *outgoing = if keep { outgoing.saturating_add(tx) } else { tx };
+        }
+        self.month_start = period;
+    }
+
     /// Keep the billed amount and the corresponding alert label in sync.
     pub fn monthly_meter(&self, mode: &str) -> (i64, &'static str) {
         let (rx, tx) = (self.month_rx, self.month_tx);

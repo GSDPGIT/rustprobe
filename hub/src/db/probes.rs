@@ -1,8 +1,7 @@
 //! Latency/HTTP/ICMP probe tasks, node assignments, card sparklines, and blockage diagnosis.
 
 use super::sql::*;
-use super::{ProbeScope, TaskSelection};
-use serde::Serialize;
+use super::{ProbeScope, PushCheckRow, TaskSelection};
 
 use super::models::{CertificateCheck, PingTask, ProbeDiagSummary, Span};
 use super::schema::next_id;
@@ -26,6 +25,15 @@ pub(super) struct ProbeSample {
 }
 
 impl ProbeSample {
+    pub(super) const ARCHIVE: &str = "INSERT OR REPLACE INTO ping_hour
+        (node_id, task_id, ts, answered, lost, latency, lo, hi)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+
+    pub(super) fn store(self, writer: &mut rusqlite::Statement<'_>, node: i64, task: i64, hour: i64) -> Result<usize> {
+        let fields = (node, task, hour, self.answered, self.lost, self.median, self.lo, self.hi);
+        Ok(writer.execute(fields)?)
+    }
+
     pub(super) fn from_latency(latency: i64) -> Self {
         let hit = (latency >= 0).then_some(latency);
         Self { answered: i64::from(hit.is_some()), lost: i64::from(hit.is_none()), median: hit, lo: hit, hi: hit }
@@ -36,6 +44,25 @@ impl ProbeSample {
 pub(super) struct ProbeTally {
     weighted: Vec<(i64, i64)>,
     summary: ProbeSample,
+}
+
+// Resolve ordered, one-based ranks without expanding weights. An incomplete
+// window leaves missing ranks explicit, so only the grid falls back to max.
+pub(super) fn weighted_ranks<W: Copy + Into<i128>, const N: usize>(
+    samples: &mut [(i64, W)], targets: [i128; N],
+) -> [Option<i64>; N] {
+    samples.sort_unstable_by_key(|point| point.0);
+    let mut remaining = samples.iter();
+    let mut through = 0i128;
+    let mut selected = None;
+    targets.map(|target| {
+        while through < target || selected.is_none() {
+            let &(value, weight) = remaining.next()?;
+            through += weight.into();
+            selected = Some(value);
+        }
+        selected
+    })
 }
 
 impl ProbeTally {
@@ -50,26 +77,12 @@ impl ProbeTally {
         total.hi = total.hi.max(sample.hi);
     }
 
-    // Locate both middle ranks in a single pass without expanding hourly weights.
-    fn midpoint(&mut self, answered: i64) -> Option<i64> {
-        self.weighted.sort_unstable();
-        let mut lower = None;
-        let mut through = 0;
-        for &(value, weight) in &self.weighted {
-            through += weight;
-            if through >= (answered + 1) / 2 {
-                let left = *lower.get_or_insert(value);
-                if through > answered / 2 {
-                    return Some(((i128::from(left) + i128::from(value)) / 2) as i64);
-                }
-            }
-        }
-        None
-    }
-
     pub(super) fn finish(&mut self) -> ProbeSample {
         let mut sample = std::mem::take(&mut self.summary);
-        sample.median = self.midpoint(sample.answered);
+        let count = i128::from(sample.answered);
+        let ranks = [(count + 1) / 2, count / 2 + 1];
+        let [lo, hi] = weighted_ranks(&mut self.weighted, ranks);
+        sample.median = lo.zip(hi).map(|(a, b)| ((i128::from(a) + i128::from(b)) / 2) as i64);
         self.weighted.clear();
         sample
     }
@@ -552,66 +565,54 @@ impl Db {
 
     pub(crate) fn focus_probes(&self, audience: ProbeScope, limit: usize) -> Result<BTreeMap<String, FocusCard>> {
         let limit = limit.clamp(12, 60);
+        let scope = audience.roster()?;
         let pinned = "SELECT n.id, t.id, t.name, t.kind, t.chain, t.interval
                       FROM ping_node p JOIN node n ON n.id = p.node_id JOIN ping_task t ON t.id = p.task_id
                       WHERE t.card_pin <> 0 AND (?1 OR n.public <> 0)
+                        AND (?2 IS NULL OR n.id IN (SELECT value FROM json_each(?2)))
                       ORDER BY n.sort, n.id, t.sort, t.id";
         let samples = "SELECT ts, latency FROM ping_record
                        WHERE node_id = ?1 AND task_id = ?2 ORDER BY ts DESC LIMIT ?3";
         self.snapshot(|conn| {
             let mut series = conn.prepare_cached(samples)?;
             let mut previous = None;
-            // The first pin in fleet order wins. Scoped readers can include
-            // private nodes but only those that belong to their scope.
-            select_rows(conn, pinned, [audience.include_private()], |pin| {
+            // The first pin in fleet order wins within the same scope as the matrix.
+            select_rows(conn, pinned, scope, |pin| {
                 let node: i64 = pin.get(0)?;
-                let first = previous.replace(node) != Some(node);
-                let visible = audience.selection().is_none_or(|ids| ids.contains(&node));
-                (first && visible).then(|| {
+                (previous.replace(node) != Some(node)).then(|| {
                     FocusCard::read(pin, node, &mut series, limit).map(|card| (node.to_string(), card))
                 }).transpose()
             })
         })
     }
 
-    pub(crate) fn insert_pings(
-        &self,
-        node_id: i64,
-        results: &[(i64, i64, i64)],
-    ) -> Result<Vec<super::PushCheckRow>> {
+    pub(crate) fn insert_pings(&self, node: i64, results: &[(i64, i64, i64)]) -> Result<Vec<PushCheckRow>> {
+        // Encode just the lookup keys before acquiring the single writer.
+        // The position returned by json_each preserves repeats and edge order.
+        let keys = serde_json::to_string(&results.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        let assigned = "SELECT item.key, t.chain FROM json_each(?1) item
+                        JOIN ping_node n ON n.task_id = item.value AND n.node_id = ?2
+                        JOIN ping_task t ON t.id = n.task_id ORDER BY item.key";
         let mut batch = self.reports.begin()?;
-        let mut changes = Vec::new();
-        // Roll back this packet (including any pending transitions) on a
-        // partial write, without discarding other agents' buffered reports.
+        // Packet rollback must not discard pending writes from other agents.
         let packet = batch.writer.savepoint()?;
-        {
-            // The JSON array carries only IDs. Preserve source order (including
-            // repeats) for alert transitions; timestamps and values stay typed.
-            let task_ids: Vec<_> = results.iter().map(|r| r.0).collect();
-            let assigned = "SELECT item.key, t.chain FROM json_each(?1) item
-                            JOIN ping_node n ON n.task_id = item.value AND n.node_id = ?2
-                            JOIN ping_task t ON t.id = n.task_id ORDER BY item.key";
+        let changes: Vec<_> = {
             let mut insert = packet.prepare_cached(
                 "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            visit_rows(&packet, assigned, (serde_json::to_string(&task_ids)?, node_id), |row| {
+            select_rows(&packet, assigned, (keys, node), |row| {
                 let (task, ts, latency) = results[usize::try_from(row.get::<_, i64>(0)?)?];
                 let chain = row.get_ref(1)?.as_str()?.trim();
-                let relay = chain.strip_prefix("push:").and_then(|s| s.trim().parse().ok());
-                match relay {
-                    None => { insert.execute([node_id, task, ts, latency])?; }
-                    Some(id) => {
-                        if let Some(check) = self.push_check_in(&packet, id, false)? {
-                            let ok = latency >= 0;
-                            let msg = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
-                            let sample = super::Heartbeat::new(ts, ok, ok.then_some(latency), msg);
-                            changes.extend(sample.persist(&packet, check)?.transition());
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
+                let Some(id) = chain.strip_prefix("push:").and_then(|s| s.trim().parse().ok()) else {
+                    return insert.execute([node, task, ts, latency]).map(|_| None).map_err(Into::into);
+                };
+                let Some(check) = self.push_check_in(&packet, id, false)? else { return Ok(None) };
+                let ok = latency >= 0;
+                let msg = if ok { "AGENT_PROBE_OK" } else { "AGENT_PROBE_TIMEOUT" };
+                let sample = super::Heartbeat::new(ts, ok, ok.then_some(latency), msg);
+                Ok(sample.persist(&packet, check)?.transition())
+            })?
+        };
         packet.commit()?;
         if !changes.is_empty() {
             batch.commit()?;
@@ -625,14 +626,13 @@ impl Db {
             out.metrics = self.metrics(node, span)?;
         }
         if matches!(series, None | Some("ping")) {
-            let chart = self.snapshot(|tx| History::read(tx, node, span, &mut out))?;
-            chart.finish(&mut out);
+            self.snapshot(|tx| History::read(tx, node, span, &mut out))?.finish(&mut out);
         }
         Ok(out)
     }
 
-    // Keep the indexed time-range scan per node. Share its statement and
-    // snapshot across both the selected and the full-fleet iteration paths.
+    // One indexed query per node. Only the roster differs between the
+    // selected-node loss report and the fleet-wide diagnosis.
     fn probe_windows<T>(
         &self, nodes: Option<&[i64]>, at: i64, threshold: i64, sql: &str,
         project: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
@@ -642,17 +642,14 @@ impl Db {
         let since = at.saturating_sub(high);
         self.snapshot(|db| {
             let mut query = db.prepare_cached(sql)?;
-            let mut output = HashMap::new();
-            let mut scan = |node| -> Result<()> {
+            let mut scan = |node| -> Result<_> {
                 let found = query.query_row([node, since, at, low, high], &project).optional()?;
-                output.extend(found.map(|summary| (node, summary)));
-                Ok(())
+                Ok(found.map(|summary| (node, summary)))
             };
             match nodes {
-                Some(ids) => ids.iter().copied().try_for_each(scan)?,
-                None => visit_rows(db, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?))?,
+                Some(ids) => ids.iter().copied().filter_map(|id| scan(id).transpose()).collect(),
+                None => select_rows(db, "SELECT DISTINCT node_id FROM ping_node", [], |row| scan(row.get(0)?)),
             }
-            Ok(output)
         })
     }
 
@@ -661,12 +658,9 @@ impl Db {
     }
 
     pub(crate) fn recent_ping_loss_window(
-        &self,
-        node_ids: &[i64],
-        now: i64,
-        min_window_secs: i64,
+        &self, ids: &[i64], at: i64, min_window_secs: i64,
     ) -> Result<HashMap<i64, (String, f64)>> {
-        self.probe_windows(Some(node_ids), now, min_window_secs, WORST_LOSS, |winner| {
+        self.probe_windows(Some(ids), at, min_window_secs, WORST_LOSS, |winner| {
             Ok((winner.get(0)?, winner.get(1)?))
         })
     }
@@ -736,7 +730,11 @@ scenarios! {
                 let now = 1_770_000_000;
                 assert!(db.probe_diag_summary(now).unwrap().is_empty());
                 assert!(db.recent_ping_loss(&[src], now).unwrap().is_empty());
-                db.insert_pings(src, &[
+                let report = |results: &[(i64, i64, i64)]| {
+                    db.insert_pings(src, results).unwrap();
+                    db.commit_batch().expect("commit loss window");
+                };
+                report(&[
                     (quick, now - 181, -1),
                     (quick, now - 180, 1),
                     (quick, now, -1),
@@ -744,16 +742,14 @@ scenarios! {
                     (slow, now - 900, -1),
                     (slow, now - 100, -1),
                     (single, now - 1, -1),
-                ]).unwrap();
-                db.commit_batch();
+                ]);
                 let diag = db.probe_diag_summary(now).unwrap()[&src];
                 assert_eq!((diag.total, diag.dead, diag.icmp_ok), (2, 1, 1));
                 assert_eq!((diag.tcp_http_total, diag.tcp_http_dead), (1, 1));
                 let losses = db.recent_ping_loss(&[src, src, 999], now).unwrap();
                 assert_eq!(losses.len(), 1);
                 assert_eq!(losses[&src], ("task-1".into(), 100.0));
-                db.insert_pings(src, &[(slow, now, 1)]).unwrap();
-                db.commit_batch();
+                report(&[(slow, now, 1)]);
                 assert_eq!(db.recent_ping_loss(&[src], now).unwrap()[&src], ("task-2".into(), 100.0));
                 let short = db.recent_ping_loss_window(&[src], now, 60).unwrap();
                 assert_eq!(short[&src], ("task-0".into(), 100.0));
@@ -771,9 +767,12 @@ scenarios! {
             let cards = || db.focus_probes(ProbeScope::All, 12).map(|map| json!(map));
             assert!(db.focus_probes(ProbeScope::Public, 12)?.is_empty());
             assert!(db.focus_probes(ProbeScope::Selected(HashSet::new()), 12)?.is_empty());
+            let scoped = |id| db.focus_probes(ProbeScope::Selected(HashSet::from([id])), 12);
+            assert!(scoped(node + 1)?.is_empty());
+            assert_eq!(json!(scoped(node)?), cards()?);
             assert_eq!(cards()?[&key]["bars"], json!([]));
             db.insert_pings(node, &[(id, 120, 9), (id, 180, -1)])?;
-            db.commit_batch();
+            db.commit_batch()?;
             let expected = json!({
                 "bars": [{"ts": 120, "ms": 9, "ok": true}, {"ts": 180, "ms": null, "ok": false}],
                 "chain": "", "fail_rate": 50.0, "interval": 60, "kind": "tcp",
@@ -855,7 +854,8 @@ scenarios! {
             let prior = db.push_check(pm_id, false).unwrap().unwrap();
             assert_eq!((prior.last_push_at, prior.fail_streak), (now, 0));
 
-            let generation = db.rollback_gen();
+            let generation = db.report_epoch();
+            let mut receipt = Some(generation);
             let edges = db.insert_pings(src, &samples).unwrap();
             assert_eq!(edges.len(), 2);
             assert_eq!((edges[0].down_since, edges[0].fail_streak), (now + 180, 3));
@@ -863,8 +863,8 @@ scenarios! {
             assert_eq!((edges[1].down_since, edges[1].last_ping_ms), (0, Some(42)));
             assert_eq!(edges[1].last_push_at, now + 300);
             assert!(db.current().is_autocommit());
-            assert_eq!(db.rollback_gen(), generation);
-            assert!(!db.batch_lost());
+            assert_eq!(db.report_epoch(), generation);
+            assert!(!db.report_epoch().revoke_stale(&mut receipt));
 
             // No edge: preserve the normal one-second batching path.
             assert!(db.insert_pings(src, &[(tid, now + 420, 40)]).unwrap().is_empty());
@@ -877,13 +877,16 @@ scenarios! {
              CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
             );
-            let generation = db.rollback_gen();
+            let generation = db.report_epoch();
+            let mut receipt = Some(generation);
             let batch = db.reports.begin().unwrap();
             batch.writer.execute("INSERT INTO child VALUES (1)", []).unwrap();
             assert!(batch.commit().is_err());
-            assert!(db.batch_lost());
-            assert!(!db.batch_lost());
-            assert_eq!(db.rollback_gen(), generation + 1);
+            let mut other_node = receipt;
+            assert!(db.report_epoch().revoke_stale(&mut receipt));
+            assert!(db.report_epoch().revoke_stale(&mut other_node));
+            assert!(!db.report_epoch().revoke_stale(&mut receipt));
+            assert_eq!(db.report_epoch().0, generation.0 + 1);
             assert!(db.current().is_autocommit());
         }
     }

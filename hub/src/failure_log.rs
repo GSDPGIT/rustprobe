@@ -69,14 +69,14 @@ impl Recurring {
         completed.is_some()
     }
 
-    #[cfg(test)]
-    pub fn failures(&self) -> u64 {
-        lock(&self.state).as_ref().map_or(0, |s| s.count)
-    }
 }
 
 scenarios! {
     shared {
+        fn failures(tracker: &Recurring) -> u64 {
+            lock(&tracker.state).as_ref().map_or(0, |s| s.count)
+        }
+
         fn rewind(tracker: &Recurring, delta: Duration) {
             let mut guard = tracker.state.lock().unwrap();
             let streak = guard.as_mut().unwrap();
@@ -95,7 +95,7 @@ scenarios! {
             assert!(!tracker.failed(2, "repeat-2"));
             rewind(&tracker, REMINDER);
             assert!(tracker.failed(2, "hourly-reminder"));
-            assert_eq!(tracker.failures(), 5);
+            assert_eq!(failures(&tracker), 5);
         }
 
         clears_streak_only_after_settled_window {
@@ -106,7 +106,7 @@ scenarios! {
             rewind(&tracker, SETTLED);
             assert!(tracker.succeeded());
             assert!(!tracker.succeeded());
-            assert_eq!(tracker.failures(), 0);
+            assert_eq!(failures(&tracker), 0);
             assert!(tracker.failed(1, "fresh-run"));
         }
     }

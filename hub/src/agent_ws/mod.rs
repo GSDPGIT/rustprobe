@@ -2,6 +2,7 @@
 //! and hub-to-agent control frame dispatch.
 
 use crate::{db::{Node, Traffic}, App};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 mod geo;
@@ -10,10 +11,16 @@ mod report;
 
 pub(crate) use geo::{backfill_rir_countries, forget_locate, public, refresh_node_rir_country};
 pub(crate) use ingest::{
-    bearer, book_held, push_node_config, push_ping_tasks, push_reprobe,
+    bearer, push_node_config, push_ping_tasks, push_reprobe,
     send_ops_exec, upgrade_agent, Agent, Reading, SignedCommand,
 };
 pub(crate) use report::{ContainerInfo, OpsIdentity, OpsReply, Report, SmartInfo, MAX_SERVICES};
+
+pub(crate) fn rpc(method: &str, params: Value) -> Value {
+    let mut frame = json!({"jsonrpc": "2.0", "method": method});
+    frame["params"] = params;
+    frame
+}
 
 /// A point-in-time view, not a session handle. Consumers keep the immutable
 /// sample while the registry remains available for incoming reports.

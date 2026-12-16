@@ -2,10 +2,8 @@
 
 use super::sql::*;
 
-use serde::Serialize;
-
 use super::telemetry::rolled_watermark;
-use super::probes::{detail_start, LAST_SAMPLE};
+use super::probes::{detail_start, weighted_ranks, LAST_SAMPLE};
 use super::{Span, MAX_RETENTION_DAYS};
 
 #[derive(Default)]
@@ -71,22 +69,15 @@ impl Distribution {
     // have a positive count but no median: use the last available value
     // for any rank beyond the observed weight, as in the individual scans.
     fn quantiles(&mut self) -> Option<(f64, f64)> {
-        let count = self.success;
-        (count > 0 && !self.ranks.is_empty()).then_some(())?;
-        self.ranks.sort_unstable_by_key(|point| point.0);
-        let lower = count.div_ceil(2);
-        let upper = count / 2 + 1;
-        let tail = count.saturating_mul(95).div_ceil(100);
-        let (mut lo, mut hi, mut p95) = (0, 0, 0);
-        let mut seen = 0_u64;
-        for &(value, weight) in &self.ranks {
-            if seen < lower { lo = value; }
-            if seen < upper { hi = value; }
-            if seen < tail { p95 = value; }
-            seen = seen.saturating_add(weight);
-            if seen >= upper.max(tail) { break; }
-        }
-        Some((((lo + hi) as f64 * 50.0).round() / 100.0, p95 as f64))
+        let count = i128::from(self.success);
+        (count > 0).then_some(())?;
+        let ranks = [(count + 1) / 2, count / 2 + 1, (count * 95 + 99) / 100];
+        let estimates = weighted_ranks(&mut self.ranks, ranks);
+        let maximum = self.ranks.last()?.0;
+        let [lo, hi, tail] = estimates.map(|value| value.unwrap_or(maximum));
+        let sum = i128::from(lo) + i128::from(hi);
+        let median = (sum as f64 * 50.0).round() / 100.0;
+        Some((median, tail as f64))
     }
 
     fn finish(mut self, fallback: Option<i64>) -> Option<Statistics> {
@@ -157,14 +148,14 @@ pub(crate) enum ProbeScope {
 }
 
 impl ProbeScope {
-    pub(super) fn selection(&self) -> Option<&HashSet<i64>> {
-        match self {
-            Self::Selected(ids) => Some(ids),
-            _ => None,
-        }
+    // SQL parameters: include private nodes, optional restriction on node IDs.
+    pub(super) fn roster(&self) -> Result<(bool, Option<String>)> {
+        Ok(match self {
+            Self::Public => (false, None),
+            Self::All => (true, None),
+            Self::Selected(ids) => (true, Some(serde_json::to_string(ids)?)),
+        })
     }
-
-    pub(super) fn include_private(&self) -> bool { !matches!(self, Self::Public) }
 }
 
 const HOURLY: &str = ping_series!("task_id, answered, lost, latency, hi", ping_hour, " AND ts < ?3");
@@ -175,20 +166,20 @@ impl Db {
         let hours = duration.clamp(1, MAX_RETENTION_DAYS * 24);
         let start = at.saturating_sub(hours * 3600);
         let hourly = Span::needs_rollup(hours);
-        let scope = audience.selection().map(serde_json::to_string).transpose()?;
+        let (include_private, scope) = audience.roster()?;
         self.snapshot(|snapshot| {
             let rolled_until = rolled_watermark(snapshot)?.unwrap_or(i64::MIN);
             let roster = "SELECT id, name, country FROM node
                           WHERE (?1 OR public != 0)
                           AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
                           ORDER BY sort, id";
-            let catalog = Catalog::read(snapshot, matches!(audience, ProbeScope::All), scope.as_deref())?;
+            let catalog = Catalog::read(snapshot, include_private && scope.is_none(), scope.as_deref())?;
             let mut latest = snapshot.prepare_cached(LAST_SAMPLE)?;
             let mut hours_query = snapshot.prepare_cached(HOURLY)?;
             let mut detail_query = snapshot.prepare_cached(DETAIL)?;
-            let mut nodes = Vec::new();
             let mut cells = Vec::new();
-            visit_rows(snapshot, roster, (audience.include_private(), scope), |host| {
+            let mut hosts = snapshot.prepare_cached(roster)?;
+            let rows = hosts.query_and_then((include_private, scope), |host| -> Result<Value> {
                 let id: i64 = host.get(0)?;
                 let mut distributions = BTreeMap::<i64, Distribution>::new();
                 let mut boundary = start;
@@ -236,9 +227,9 @@ impl Db {
                     "country": host.get::<_, String>(2)?,
                 });
                 row["cells"] = Value::Object(index);
-                nodes.push(row);
-                Ok(())
+                Ok(row)
             })?;
+            let nodes = rows.collect::<Result<_>>()?;
             // Move both wire views; serializing through json! here would deep-copy every cell.
             let mut grid = json!({ "hours": hours });
             grid["nodes"] = Value::Array(nodes);

@@ -10,7 +10,7 @@ use super::models::{
 use super::schema::{next_id, sha256_hex};
 use super::reported_text;
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub(crate) struct Heartbeat {
     ts: i64,
     ok: bool,
@@ -31,30 +31,27 @@ impl Window {
             Self::Card(now) => (i64::MIN, now.saturating_sub(3600), 3600, 60),
             Self::History(start) => (start, start, 15_000, 15_000),
         };
-        let mut query = conn.prepare_cached(
-            "SELECT ts, ok, ping_ms, msg FROM push_sample
-             WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3",
-        )?;
-        let mut rows = query.query([id, floor, limit])?;
+        let query = "SELECT ts, ok, ping_ms, msg FROM push_sample
+                     WHERE check_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT ?3";
         let (mut points, mut timings) = (Vec::new(), Vec::new());
         let (mut count, mut failures) = (0, 0);
-        while let Some(row) = rows.next()? {
-            let ts = row.get(0)?;
-            if ts < since && points.len() == keep {
-                break;
-            }
-            let ok: bool = row.get(1)?;
-            let ping_ms: Option<i64> = row.get(2)?;
+        let mut cursor = conn.prepare_cached(query)?;
+        let mut rows = cursor.query([id, floor, limit])?;
+        // Always keep enough bars, but count only the samples inside the
+        // statistics window. Avoid decoding old messages outside the chart.
+        while let Some(sample) = rows.next()? {
+            let ts = sample.get(0)?;
+            let visible = points.len() < keep;
+            if !visible && ts < since { break }
+            let ok: bool = sample.get(1)?;
+            let ping_ms: Option<i64> = sample.get(2)?;
             if ts >= since {
+                failures += usize::from(!ok);
                 count += 1;
-                if !ok {
-                    failures += 1;
-                } else if let Some(ms) = ping_ms.filter(|&ms| ms >= 0) {
-                    timings.push(ms);
-                }
+                timings.extend(ping_ms.filter(|&ms| ok && ms >= 0));
             }
-            if points.len() < keep {
-                points.push(Heartbeat { ts, ok, ping_ms, msg: row.get(3)? });
+            if visible {
+                points.push(Heartbeat { ts, ok, ping_ms, msg: sample.get(3)? });
             }
         }
         points.reverse();
@@ -71,10 +68,9 @@ impl Heartbeat {
         let previous_down = row.down_since;
         let status = if self.ok { "ok" } else { "fail" };
         row.fail_streak = if self.ok { 0 } else { row.fail_streak.saturating_add(1) };
-        row.down_since = match previous_down {
-            _ if self.ok => 0,
-            active if active > 0 => active,
-            _ if row.fail_streak >= row.alert_after.max(1) => self.ts,
+        row.down_since = match (self.ok, previous_down) {
+            (false, active) if active > 0 => active,
+            (false, _) if row.fail_streak >= row.alert_after.max(1) => self.ts,
             _ => 0,
         };
         row.last_push_at = self.ts;
@@ -112,7 +108,7 @@ impl Heartbeat {
                 .filter_map(|point| point.ping_ms.filter(|&ms| ms >= 0))
                 .fold((0i64, 0i64), |(sum, n), ms| (sum.saturating_add(ms), n + 1));
             let mut point = json!(bucket.last());
-            point["ping_ms"] = json!(sum.checked_div(count));
+            point["ping_ms"] = sum.checked_div(count).into();
             point
         });
         Value::Array(points.collect())
@@ -258,10 +254,10 @@ impl Db {
         node_name: Option<&str>,
         title: Option<&str>,
     ) -> Result<Option<PushChange>> {
-        if token.is_empty() || token.len() > 128 {
-            return Ok(None);
-        }
-        let want = sha256_hex(token);
+        let want = match token.len() {
+            1..=128 => sha256_hex(token),
+            _ => return Ok(None),
+        };
         self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
             let decode = |row: &Row<'_>| PushCheckRow::decode(row, &self.keyring, false);
             let found = verified_lookup(tx, PushCheckRow::BY_HASH, "token_hash", &want, decode)?;
@@ -287,12 +283,10 @@ impl Db {
         allowed_groups: Option<&SessionMeta>,
     ) -> Result<Vec<Value>> {
         self.snapshot(|conn| {
-            let mut statement = conn.prepare_cached(PushCheckRow::PUBLIC)?;
-            let mut records = statement.query([full])?;
-            let mut cards = Vec::new();
-            while let Some(record) = records.next()? {
+            select_rows(conn, PushCheckRow::PUBLIC, [full], |record| {
                 let check = PushCheckRow::decode(record, &self.keyring, false)?;
-                if allowed_groups.is_none_or(|meta| meta.allows_group(&check.group_name)) {
+                let allowed = allowed_groups.is_none_or(|meta| meta.allows_group(&check.group_name));
+                allowed.then(|| {
                     let linked = record.get::<_, bool>("linked")?.then_some(check.node_id).flatten();
                     let mut card = check.card(now, linked);
                     let (recent, stats) = Window::Card(now).read(conn, check.id)?;
@@ -300,10 +294,9 @@ impl Db {
                     card["fail_rate_1h"] = json!(stats.fail_rate);
                     card["avg_ms_1h"] = json!(stats.avg_ms);
                     card["p99_ms_1h"] = json!(stats.p99_ms);
-                    cards.push(card);
-                }
-            }
-            Ok(cards)
+                    Ok(card)
+                }).transpose()
+            })
         })
     }
 
@@ -327,12 +320,11 @@ impl Db {
             let mut card = check.card(now, visible);
             card["public"] = json!(check.public);
             let (samples, stats) = Window::History(now.saturating_sub(hours * 3600)).read(conn, id)?;
-            Ok(Some(json!({
-                "check": card,
-                "hours": hours,
-                "stats": stats,
-                "samples": Heartbeat::chart(&samples),
-            })))
+            // Move the bounded chart into the response instead of serializing its JSON twice.
+            let mut history = json!({ "hours": hours, "stats": stats });
+            history["check"] = card;
+            history["samples"] = Heartbeat::chart(&samples);
+            Ok(Some(history))
         })
     }
 

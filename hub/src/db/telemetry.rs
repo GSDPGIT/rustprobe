@@ -52,11 +52,13 @@ fn hour_start(ts: i64) -> i64 {
 
 fn verify_metric_chunk(hour_ts: i64, expected_count: i64, blob: &[u8]) -> Result<Vec<MetricSample>> {
     let rows = decode_chunk(blob)?;
-    anyhow::ensure!(expected_count > 0 && rows.len() as i64 == expected_count, "invalid metric chunk row count");
-    let valid_order = rows.iter().all(|s| s.ts >= hour_ts && s.ts < hour_ts.saturating_add(3_600))
-        && rows.windows(2).all(|w| w[0].ts < w[1].ts);
-    anyhow::ensure!(valid_order, "invalid metric chunk timestamp range");
-    Ok(rows)
+    if expected_count <= 0 || rows.len() as i64 != expected_count {
+        anyhow::bail!("invalid metric chunk row count");
+    }
+    // With strict ordering the two endpoints bound every interior timestamp.
+    let within_hour = rows[0].ts >= hour_ts && rows[rows.len() - 1].ts < hour_ts.saturating_add(3_600);
+    let valid = within_hour && rows.windows(2).all(|pair| pair[0].ts < pair[1].ts);
+    valid.then_some(rows).ok_or_else(|| anyhow::anyhow!("invalid metric chunk timestamp range"))
 }
 
 // One ordered layout for writing minutes, reading samples, and producing both
@@ -168,10 +170,7 @@ fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
          WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600
            AND task_id IN (SELECT id FROM ping_task)",
     )?;
-    let mut save_probe = conn.prepare_cached(
-        "INSERT OR REPLACE INTO ping_hour (node_id, task_id, ts, answered, lost, latency, lo, hi)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
+    let mut save_probe = conn.prepare_cached(ProbeSample::ARCHIVE)?;
     let mut samples = Vec::new();
     // Keep the weighted median buffers bounded by the busiest single node.
     let mut available = Vec::new();
@@ -196,9 +195,7 @@ fn archive_hour(conn: &Connection, hour: i64) -> Result<usize> {
         for (task, mut group) in groups {
             let point = group.finish();
             available.push(group);
-            written += save_probe.execute(params![
-                node, task, hour, point.answered, point.lost, point.median, point.lo, point.hi
-            ])?;
+            written += point.store(&mut save_probe, node, task, hour)?;
         }
     }
     Ok(written)
@@ -216,69 +213,73 @@ fn matches_archive(conn: &Connection, id: i64, start: i64, samples: &[MetricSamp
     Ok(raw.next()?.is_none())
 }
 
-#[derive(Default)]
-struct ChunkBucket {
-    min_ts: i64, count: i64, sum_cpu: f64, max_cpu: f64, sum_mem: i128, sum_swap: i128,
-    sum_disk: i128, sum_rx: i128, sum_tx: i128, max_rx: i64, max_tx: i64, sum_tcp: i128,
-    sum_udp: i128, sum_procs: i128, sum_dread: i128, sum_dwrite: i128, sum_temp: f64,
-    temp_hits: i64, sum_steal: f64,
+// Integers use wide sums until the wire conversion. Declare each mean
+// once, with the same truncation/rounding rule as the corresponding SQL.
+macro_rules! chart_bucket {
+    (truncate: $($plain:ident),+; round: $($round:ident),+) => {
+        #[derive(Default)]
+        struct ChunkBucket {
+            min_ts: i64,
+            count: i64,
+            cpu: f64,
+            steal: f64,
+            temperature: f64,
+            measured: i64,
+            peak_cpu: f64,
+            peak_rx: i64,
+            peak_tx: i64,
+            $($plain: i128,)+
+            $($round: i128,)+
+        }
+
+        impl ChunkBucket {
+            fn from_first(sample: &MetricSample) -> Self {
+                Self {
+                    min_ts: sample.ts,
+                    peak_cpu: sample.cpu.max(sample.cpu_max),
+                    peak_rx: sample.net_rx.max(sample.net_rx_max),
+                    peak_tx: sample.net_tx.max(sample.net_tx_max),
+                    ..Self::default()
+                }
+            }
+
+            fn ingest(&mut self, sample: &MetricSample) {
+                self.min_ts = self.min_ts.min(sample.ts);
+                self.count += 1;
+                self.cpu += sample.cpu;
+                self.steal += sample.cpu_steal;
+                self.peak_cpu = self.peak_cpu.max(sample.cpu.max(sample.cpu_max));
+                self.peak_rx = self.peak_rx.max(sample.net_rx.max(sample.net_rx_max));
+                self.peak_tx = self.peak_tx.max(sample.net_tx.max(sample.net_tx_max));
+                if sample.temp != 0.0 {
+                    self.temperature += sample.temp;
+                    self.measured += 1;
+                }
+                $(self.$plain += i128::from(sample.$plain);)+
+                $(self.$round += i128::from(sample.$round);)+
+            }
+
+            fn into_json(self, step: i64) -> Value {
+                let count = self.count as f64;
+                MetricSample {
+                    ts: self.min_ts / step * step,
+                    cpu: self.cpu / count,
+                    cpu_max: self.peak_cpu,
+                    net_rx_max: self.peak_rx,
+                    net_tx_max: self.peak_tx,
+                    temp: self.temperature / self.measured.max(1) as f64,
+                    cpu_steal: self.steal / count,
+                    $($plain: (self.$plain as f64 / count) as i64,)+
+                    $($round: (self.$round as f64 / count).round() as i64,)+
+                }.chart_point(self.count)
+            }
+        }
+    };
 }
 
-impl ChunkBucket {
-    fn from_first(s: &MetricSample) -> Self {
-        Self {
-            min_ts: s.ts, max_cpu: s.cpu.max(s.cpu_max),
-            max_rx: s.net_rx.max(s.net_rx_max), max_tx: s.net_tx.max(s.net_tx_max),
-            ..Self::default()
-        }
-    }
-
-    fn ingest(&mut self, s: &MetricSample) {
-        self.min_ts = self.min_ts.min(s.ts);
-        self.count += 1;
-        self.sum_cpu += s.cpu;
-        self.max_cpu = self.max_cpu.max(s.cpu.max(s.cpu_max));
-        self.sum_mem += i128::from(s.mem_used);
-        self.sum_swap += i128::from(s.swap_used);
-        self.sum_disk += i128::from(s.disk_used);
-        self.sum_rx += i128::from(s.net_rx);
-        self.sum_tx += i128::from(s.net_tx);
-        self.max_rx = self.max_rx.max(s.net_rx.max(s.net_rx_max));
-        self.max_tx = self.max_tx.max(s.net_tx.max(s.net_tx_max));
-        self.sum_tcp += i128::from(s.tcp);
-        self.sum_udp += i128::from(s.udp);
-        self.sum_procs += i128::from(s.procs);
-        self.sum_dread += i128::from(s.disk_read);
-        self.sum_dwrite += i128::from(s.disk_write);
-        if s.temp != 0.0 { self.sum_temp += s.temp; self.temp_hits += 1; }
-        self.sum_steal += s.cpu_steal;
-    }
-
-    fn into_json(self, step: i64) -> Value {
-        let denom = self.count as f64;
-        let trunc = |v: i128| (v as f64 / denom) as i64;
-        let rounded = |v: i128| (v as f64 / denom).round() as i64;
-        let temp = self.sum_temp / self.temp_hits.max(1) as f64;
-        MetricSample {
-            ts: self.min_ts / step * step,
-            cpu: self.sum_cpu / denom,
-            cpu_max: self.max_cpu,
-            mem_used: trunc(self.sum_mem),
-            swap_used: trunc(self.sum_swap),
-            disk_used: trunc(self.sum_disk),
-            net_rx: trunc(self.sum_rx),
-            net_tx: trunc(self.sum_tx),
-            net_rx_max: self.max_rx,
-            net_tx_max: self.max_tx,
-            tcp: rounded(self.sum_tcp),
-            udp: rounded(self.sum_udp),
-            procs: rounded(self.sum_procs),
-            disk_read: trunc(self.sum_dread),
-            disk_write: trunc(self.sum_dwrite),
-            temp,
-            cpu_steal: self.sum_steal / denom,
-        }.chart_point(self.count)
-    }
+chart_bucket! {
+    truncate: mem_used, swap_used, disk_used, net_rx, net_tx, disk_read, disk_write;
+    round: tcp, udp, procs
 }
 
 /// Both cursors are sorted. Only the current time bucket needs an accumulator;
@@ -308,11 +309,11 @@ fn merge_intervals(mut pairs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     pairs.retain(|&(s, e)| e > s);
     pairs.sort_unstable_by_key(|&(s, _)| s);
     pairs.dedup_by(|next, previous| {
-        if next.0 > previous.1 {
-            return false;
+        let overlaps = next.0 <= previous.1;
+        if overlaps {
+            previous.1 = previous.1.max(next.1);
         }
-        previous.1 = previous.1.max(next.1);
-        true
+        overlaps
     });
     pairs
 }
@@ -325,14 +326,13 @@ fn restart_windows(conn: &Connection) -> Result<Vec<(i64, i64)>> {
 
 impl Db {
     pub(crate) fn metrics(&self, node_id: i64, span: Span) -> Result<Vec<Value>> {
-        self.snapshot(|conn| {
-            if span.hourly {
+        self.snapshot(|conn| match span.hourly {
+            false => Self::minute_series(conn, node_id, span),
+            true => {
                 let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
                 let args = [node_id, span.since, span.step, mark, super::DETAIL_SECONDS];
-                return read_rows(conn, HOURLY_CHART, args, map_chart_row);
+                read_rows(conn, HOURLY_CHART, args, map_chart_row)
             }
-
-            Self::minute_series(conn, node_id, span)
         })
     }
 
@@ -506,21 +506,15 @@ impl Db {
     fn compact_hour(tx: &Connection, node: i64, hour: i64) -> Result<Option<usize>> {
         let key = [node, hour];
         let sql = "SELECT samples, data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2";
-        let candidates = read_optional(tx, sql, key, |row| {
+        let archived = read_optional(tx, sql, key, |row| {
             Ok(verify_metric_chunk(hour, row.get(0)?, row.get_ref(1)?.as_blob()?))
-        })?;
+        })?.and_then(|result| {
+            result.inspect_err(|_| warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}")).ok()
+        });
         // A late replacement can leave the count unchanged. Only remove exact matches.
-        match candidates {
-            Some(Ok(samples)) if matches_archive(tx, node, hour, &samples)? => {
-                let delete = "DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600";
-                apply_count(tx, delete, key).map(Some)
-            }
-            Some(Err(_)) => {
-                warn!("retaining raw metrics for corrupt chunk: node={node} hour={hour}");
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
+        let Some(samples) = archived else { return Ok(None) };
+        let delete = "DELETE FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600";
+        matches_archive(tx, node, hour, &samples)?.then(|| apply_count(tx, delete, key)).transpose()
     }
 
     pub(crate) fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {

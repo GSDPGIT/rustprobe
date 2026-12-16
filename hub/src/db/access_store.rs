@@ -145,14 +145,14 @@ impl Db {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             super::check_capacity(&tx, "passkey", Self::MAX_PASSKEYS, |cap| format!("Passkey 最多绑定 {cap} 把"))?;
             let id = next_id(&tx, "passkey")?;
-            tx.execute(
+            unique_write(
+                &tx,
                 "INSERT INTO passkey (id, name, cred_id, alg, public_key, sign_count, created_at, last_used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
                 params![id, name, cred_id, alg, public_key, sign_count, crate::unix_now()],
-            )
-            .map_err(super::constraint("这把安全密钥已经绑定过了"))?;
-            self.commit_issued(tx, "passkey", id)?;
-            self.has_passkeys.store(true, Ordering::Relaxed);
-            Ok(id)
+                "这把安全密钥已经绑定过了",
+            )?;
+            self.commit_issued(tx, "passkey", id)
+                .inspect(|_| self.has_passkeys.store(true, Ordering::Relaxed))
         })
     }
 
@@ -161,9 +161,8 @@ impl Db {
             let removed = apply_changed(&tx, "DELETE FROM passkey WHERE id = ?1", [id])?;
             apply_sql(&tx, "DELETE FROM session WHERE source = 'passkey' AND source_id = ?1", [id.to_string()])?;
             let remaining = scalar(&tx, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
-            tx.commit()?;
-            self.has_passkeys.store(remaining, Ordering::Relaxed);
-            Ok(removed)
+            commit_value(tx, removed)
+                .inspect(|_| self.has_passkeys.store(remaining, Ordering::Relaxed))
         })
     }
 
@@ -230,12 +229,13 @@ impl Db {
             Self::MAX_PANEL_USERS,
             |cap| format!("子账号最多创建 {cap} 个"),
             |tx, id| {
-                tx.execute(
+                unique_write(
+                    tx,
                     "INSERT INTO panel_user (id, username, password_hash, role, allowed_groups, created_at, last_login_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
                     params![id, norm, password_hash, role, allowed_groups, crate::unix_now()],
-                )
-                .map_err(super::constraint("该用户名已存在")).map(drop)
+                    "该用户名已存在",
+                ).map(drop)
             },
         )
     }
@@ -245,29 +245,25 @@ impl Db {
         let rotating_pw = input.password_hash.is_some();
         let pw_hash = input.password_hash.as_deref().unwrap_or("");
         self.commit_if(TransactionBehavior::Deferred, |&changed| changed, |tx| {
-            let changed = tx
-                .execute(
-                    "UPDATE panel_user
+            let changed = unique_write(
+                tx,
+                "UPDATE panel_user
                      SET username = ?2,
                          password_hash = CASE WHEN ?3 THEN ?4 ELSE password_hash END,
                          role = ?5, allowed_groups = ?6
                      WHERE id = ?1",
-                    params![id, norm, rotating_pw, pw_hash, input.role, input.allowed_groups],
-                )
-                .map_err(super::constraint("该用户名已存在"))?;
-            if changed == 0 {
-                return Ok(false);
-            }
-            if rotating_pw {
-                apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id])?;
-            } else {
-                apply_sql(
+                params![id, norm, rotating_pw, pw_hash, input.role, input.allowed_groups],
+                "该用户名已存在",
+            )?;
+            match (changed, rotating_pw) {
+                (false, _) => Ok(false),
+                (true, true) => apply_sql(tx, "DELETE FROM session WHERE user_id = ?1", [id]).map(|()| true),
+                (true, false) => apply_sql(
                     tx,
                     "UPDATE session SET username = ?2, role = ?3, allowed_groups = ?4 WHERE user_id = ?1",
                     params![id, norm, input.role, input.allowed_groups],
-                )?;
+                ).map(|()| true),
             }
-            Ok(true)
         })
     }
 

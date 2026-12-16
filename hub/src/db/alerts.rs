@@ -32,33 +32,24 @@ impl Db {
     delete_by_id!(delete_notify_channel, notify_channel);
 
     pub fn insert_alert_log(&self, entry: &AlertLogInput<'_>) -> Result<i64> {
-        let conn = self.conn();
-        apply_sql(
-            &conn,
-            "INSERT INTO alert_log
-               (created_at, event, node_name, channel_id, channel_name, channel_kind,
-                title, message, status, http_code, error_msg)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                crate::unix_now(),
-                entry.event,
-                entry.node_name,
-                entry.channel_id,
-                entry.channel_name,
-                entry.channel_kind,
-                entry.title,
-                entry.message,
-                entry.status,
-                entry.http_code,
-                entry.error_msg,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        apply_sql(
-            &conn,
-            "DELETE FROM alert_log WHERE id NOT IN (SELECT id FROM alert_log ORDER BY id DESC LIMIT ?1)",
-            [Self::MAX_ALERT_LOGS],
-        ).map(|()| id)
+        let insert = "INSERT INTO alert_log
+                      (created_at, event, node_name, channel_id, channel_name, channel_kind,
+                       title, message, status, http_code, error_msg)
+                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id";
+        // Trim by rank, not by subtracting IDs: a restore can leave gaps.
+        // With fewer than MAX_ALERT_LOGS entries the subquery yields NULL.
+        let trim = "DELETE FROM alert_log WHERE id < (
+                        SELECT id FROM alert_log ORDER BY id DESC LIMIT 1 OFFSET ?1
+                    )";
+        self.write(TransactionBehavior::Immediate, |tx| {
+            let id = scalar(tx, insert, (
+                crate::unix_now(), entry.event, entry.node_name,
+                entry.channel_id, entry.channel_name, entry.channel_kind,
+                entry.title, entry.message, entry.status, entry.http_code, entry.error_msg,
+            ))?;
+            apply_sql(tx, trim, [Self::MAX_ALERT_LOGS - 1])?;
+            Ok(id)
+        })
     }
 
     pub fn alert_logs(&self, limit: usize) -> Result<Vec<AlertLogRow>> {

@@ -102,11 +102,16 @@ mod sql {
     pub(super) use anyhow::Result;
     pub(super) use chrono::Utc;
     pub(super) use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+    pub(super) use serde::Serialize;
     pub(super) use serde_json::{json, Value};
     pub(super) use std::collections::{BTreeMap, HashMap, HashSet};
     pub(super) use tracing::{info, warn};
 
-    pub(super) use super::{verified_lookup, apply_changed, apply_count, apply_sql, read_optional, read_rows, select_rows, scalar, visit_rows, walk, Db};
+    pub(super) use super::{
+        apply_changed, apply_count, apply_sql, commit_value, first_match,
+        read_optional, read_rows, scalar, select_rows, unique_write,
+        verified_lookup, visit_rows, walk, Db,
+    };
 }
 
 use std::{
@@ -167,11 +172,13 @@ pub(crate) fn error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
 // Report a domain-specific message only for constraint failures. All other
 // database errors retain their original type for internal diagnostics.
 fn constraint(message: &'static str) -> impl FnOnce(rusqlite::Error) -> anyhow::Error {
-    move |error| match error.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::ConstraintViolation) => {
-            anyhow::Error::from(error).context(crate::Shown(message.to_owned()))
+    move |error| {
+        let code = error.sqlite_error_code();
+        let cause = anyhow::Error::from(error);
+        match code {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => cause.context(crate::Shown(message.to_owned())),
+            _ => cause,
         }
-        _ => error.into(),
     }
 }
 
@@ -198,12 +205,11 @@ pub(crate) fn reported_text(raw: &str, max_chars: usize) -> String {
 
 /// Points SQLite temp scratch files at the database directory so `VACUUM` works inside read-only containers.
 pub(crate) fn temp_files_beside(database: &str) -> Result<()> {
-    let directory = std::path::Path::new(database).parent().filter(|path| !path.as_os_str().is_empty());
-    if let Some(path) = directory {
+    let parent = std::path::Path::new(database).parent().filter(|path| !path.as_os_str().is_empty());
+    parent.map_or(Ok(()), |path| {
         let escaped = path.to_string_lossy().replace('\'', "''");
-        Connection::open_in_memory()?.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped}'"))?;
-    }
-    Ok(())
+        Connection::open_in_memory()?.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped}'")).map_err(Into::into)
+    })
 }
 
 /// Acquires `mutex`, yielding the Tokio multi-threaded worker slot if contention forces blocking.
@@ -326,47 +332,52 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
 // pending readings. Only the holder of the journal reference can report it.
 struct ReportJournal {
     writer: Mutex<Connection>,
-    rollback: Rollback,
+    generation: AtomicU64,
     errors: Recurring,
 }
 
-// The generation guards delayed completions, while the latch is
-// consumed once by the ledger under its own lock.
-#[derive(Default)]
-struct Rollback {
-    unseen: AtomicBool,
-    generation: AtomicU64,
+// A receipt is local to one pending counter. An aborted batch invalidates
+// every receipt at once, without requiring a sweep of the fleet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReportEpoch(u64);
+
+impl ReportEpoch {
+    pub(crate) fn revoke_stale(self, receipt: &mut Option<Self>) -> bool {
+        receipt.take_if(|stamp| *stamp != self).is_some()
+    }
 }
 
 impl ReportJournal {
     fn attach(connection: Connection) -> Self {
         Self {
             writer: Mutex::new(connection),
-            rollback: Rollback::default(),
+            generation: AtomicU64::new(0),
             errors: Recurring::new("committing the reports' writes"),
         }
     }
 
+    fn flush(&self, writer: &Connection) -> Result<()> {
+        if writer.is_autocommit() { Ok(()) } else { self.commit(writer) }
+    }
+
     fn settled<'a>(&self, guard: MutexGuard<'a, Connection>) -> MutexGuard<'a, Connection> {
-        if !guard.is_autocommit() {
-            let _ = self.commit(&guard);
-        }
+        let _ = self.flush(&guard);
         guard
     }
 
     fn invalidate(&self) {
-        self.rollback.unseen.store(true, Ordering::SeqCst);
-        self.rollback.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn commit(&self, writer: &Connection) -> Result<()> {
-        writer.execute_batch("COMMIT").inspect_err(|err| {
-            self.errors.failed(err.sqlite_error_code(), err);
-            let _ = writer.execute_batch("ROLLBACK");
-            self.invalidate();
-        })?;
-        self.errors.succeeded();
-        Ok(())
+        writer.execute_batch("COMMIT")
+            .inspect(|_| { self.errors.succeeded(); })
+            .inspect_err(|err| {
+                self.errors.failed(err.sqlite_error_code(), err);
+                let _ = writer.execute_batch("ROLLBACK");
+                self.invalidate();
+            })
+            .map_err(Into::into)
     }
 
     fn begin(&self) -> Result<Batch<'_>> {
@@ -415,7 +426,11 @@ pub(crate) struct Db {
     reports: ReportJournal,
 }
 
-impl Drop for Db { fn drop(&mut self) { self.commit_batch(); } }
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _ = self.commit_batch();
+    }
+}
 
 // The API de-duplicates IDs. Internal callers may submit the same row
 // twice; only allocate a set if SQLite reports fewer rows than supplied.
@@ -427,6 +442,14 @@ fn covers_selection(ids: &[i64], affected: usize) -> bool {
 // Decide from this statement's row count, never a connection-wide counter.
 fn apply_count(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<usize> {
     Ok(conn.prepare_cached(sql)?.execute(values)?)
+}
+
+// Only uniqueness/constraint failures carry the editor's public message.
+// Keep the actual SQLite error (including its extended code) for callers.
+fn unique_write(
+    conn: &Connection, sql: &str, args: impl rusqlite::Params, conflict: &'static str,
+) -> Result<bool> {
+    conn.prepare_cached(sql)?.execute(args).map(|n| n != 0).map_err(constraint(conflict))
 }
 
 fn apply_changed(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<bool> {
@@ -461,12 +484,31 @@ fn verified_lookup<T>(
     }))
 }
 
+// A successful operation alone does not make its result durable. Only
+// hand the value to cache publishers after SQLite has accepted COMMIT.
+fn commit_value<T>(tx: Transaction<'_>, value: T) -> Result<T> {
+    tx.commit()?;
+    Ok(value)
+}
+
 fn truncate_wal(conn: &Connection) {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
 fn schema_version(conn: &Connection) -> Result<i64> {
     scalar(conn, "PRAGMA user_version", [])
+}
+
+// Stop on either the first decoded match or the first SQLite/decoder failure.
+fn first_match<T>(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    inspect: impl FnMut(&rusqlite::Row<'_>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut rows = statement.query_and_then(args, inspect)?;
+    rows.find_map(Result::transpose).transpose()
 }
 
 // Stream aggregates without collecting a Vec per query. A repeated scan
@@ -567,9 +609,7 @@ impl Db {
         values: impl IntoIterator<Item = (String, String)>,
         outcome: T,
     ) -> Result<T> {
-        tx.commit()?;
-        self.settings_mut().extend(values);
-        Ok(outcome)
+        commit_value(tx, outcome).inspect(|_| self.settings_mut().extend(values))
     }
 
     fn commit_issued(&self, tx: Transaction<'_>, table: &str, id: i64) -> Result<i64> {
@@ -621,7 +661,7 @@ impl Db {
         self.with_tx(mode, |tx| {
             let outcome = operation(&tx)?;
             if accepted(&outcome) {
-                tx.commit()?;
+                return commit_value(tx, outcome);
             }
             Ok(outcome)
         })
@@ -641,16 +681,12 @@ impl Db {
         self.pool.as_ref().map_or_else(|| self.conn(), |pool| lock(&pool.login))
     }
 
-    pub(crate) fn commit_batch(&self) {
-        drop(self.conn());
+    pub(crate) fn commit_batch(&self) -> Result<()> {
+        self.reports.flush(&self.current())
     }
 
-    pub(crate) fn batch_lost(&self) -> bool {
-        self.reports.rollback.unseen.swap(false, Ordering::SeqCst)
-    }
-
-    pub(crate) fn rollback_gen(&self) -> u64 {
-        self.reports.rollback.generation.load(Ordering::SeqCst)
+    pub(crate) fn report_epoch(&self) -> ReportEpoch {
+        ReportEpoch(self.reports.generation.load(Ordering::SeqCst))
     }
 
     pub(crate) fn reader(&self) -> MutexGuard<'_, Connection> {
@@ -692,10 +728,10 @@ impl Db {
     }
 
     pub(crate) fn reload_caches(&self, conn: &Connection) -> Result<()> {
-        let caches = load_caches(conn, &self.keyring)?;
-        *self.settings_mut() = caches.settings;
-        self.has_passkeys.store(caches.has_passkeys, Ordering::Relaxed);
-        Ok(())
+        load_caches(conn, &self.keyring).map(|cached| {
+            *self.settings_mut() = cached.settings;
+            self.has_passkeys.store(cached.has_passkeys, Ordering::Relaxed);
+        })
     }
 
     pub(crate) fn keyring(&self) -> &Keyring {

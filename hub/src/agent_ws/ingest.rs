@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     net::IpAddr,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, MutexGuard},
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::{Duration, Instant},
 };
 
@@ -16,6 +16,7 @@ pub(crate) use wire_codec::SignedCommand;
 use tokio::sync::{mpsc, mpsc::Sender};
 
 use super::{
+    rpc,
     geo::{pick_lookup_ip, public, schedule_locate},
     report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
@@ -172,54 +173,129 @@ impl Agent {
     }
 }
 
-type Ledger = HashMap<i64, Reading>;
-
 #[derive(Clone)]
 pub(crate) struct Reading {
     transfer: Transfer<String>,
     booted_at: Option<i64>,
-    booked: bool,
+    receipt: Option<db::ReportEpoch>,
     next_reset: i64,
 }
 
-// Keep the latest in-minute reading in place without cloning the boot ID.
-// Outside the lock, only a restart can require both a close and a new baseline.
+// The hot path just overwrites the open minute. Take a snapshot only
+// when the previous counters must be booked outside the ledger lock.
 enum Booking {
     Baseline,
     Close { previous: Reading, restart: bool },
 }
 
 impl Reading {
-    fn plan(last: Option<&mut Self>, sample: &Transfer<&str>, boot: Option<i64>) -> Option<Booking> {
-        let Some(last) = last else { return Some(Booking::Baseline) };
-        let prior = &mut last.transfer;
+    fn plan(&mut self, sample: &Transfer<&str>, boot: Option<i64>, epoch: db::ReportEpoch) -> Option<Booking> {
+        epoch.revoke_stale(&mut self.receipt);
+        let prior = &mut self.transfer;
         let restart = sample.epoch != prior.epoch
             || sample.counters.0 < prior.counters.0
             || sample.counters.1 < prior.counters.1;
         let boundary = restart || sample.arrival.minute() != prior.arrival.minute();
-        if boundary && last.booked {
+        if self.receipt.is_some() && boundary {
             return Some(Booking::Baseline);
         }
-        if boundary || (!last.booked && sample.arrival.at.timestamp() >= last.next_reset) {
-            return Some(Booking::Close { previous: last.clone(), restart });
+        let reset_due = self.receipt.is_none() && sample.arrival.at.timestamp() >= self.next_reset;
+        if boundary || reset_due {
+            return Some(Booking::Close { previous: self.clone(), restart });
         }
         prior.counters = sample.counters;
         prior.arrival = sample.arrival;
-        last.booted_at = boot;
-        last.booked = false;
+        self.booted_at = boot;
+        self.receipt = None;
         None
     }
 
-    fn book(&self, app: &App, node: i64) -> Result<i64> {
-        app.db.accumulate(node, self.transfer.ledger(), self.booted_at).map(|total| total.next_reset)
+    fn persist(&mut self, db: &Db, node: i64, epoch: db::ReportEpoch) -> Result<()> {
+        db.accumulate(node, self.transfer.ledger(), self.booted_at).map(|(_, deadline)| {
+            self.receipt = Some(epoch);
+            self.next_reset = deadline;
+        })
     }
 
-    // A delayed DB result must never mark a replacement sample as written.
-    fn confirm(&self, held: &mut Ledger, node: i64, reset: Option<i64>) {
-        let same = held.get_mut(&node).filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick);
-        if let Some(current) = same {
-            current.booked = true;
-            current.next_reset = reset.unwrap_or(current.next_reset);
+    // Neither a late flush nor a delayed close may confirm a newer arrival.
+    fn confirm(&self, slot: Option<&mut Self>) {
+        if let Some(live) = slot.filter(|r| r.transfer.arrival.tick == self.transfer.arrival.tick) {
+            live.receipt = self.receipt;
+            live.next_reset = self.next_reset;
+        }
+    }
+}
+
+impl App {
+    fn record_transfer(&self, node: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
+        let ledger = &self.fleet.pending;
+        let (epoch, plan) = {
+            let mut held = db::lock(ledger);
+            let epoch = self.db.report_epoch();
+            let action = held.get_mut(&node).map_or(Some(Booking::Baseline), |previous| {
+                previous.plan(sample, booted_at, epoch)
+            });
+            let Some(plan) = action else { return Ok(()) };
+            (epoch, plan)
+        };
+        run_blocking(|| {
+            let mut current = Reading {
+                transfer: sample.save(sample.arrival),
+                booted_at,
+                receipt: None,
+                next_reset: i64::MAX,
+            };
+            let baseline = match plan {
+                Booking::Baseline => true,
+                Booking::Close { mut previous, restart } => {
+                    previous.persist(&self.db, node, epoch)?;
+                    current.next_reset = previous.next_reset;
+                    if restart {
+                        // Keep a successful close even if the new baseline fails.
+                        let mut held = db::lock(ledger);
+                        if self.db.report_epoch() == epoch {
+                            previous.confirm(held.get_mut(&node));
+                        }
+                    }
+                    restart
+                }
+            };
+            if baseline {
+                current.persist(&self.db, node, epoch)?;
+            }
+            let mut held = db::lock(ledger);
+            if held.get(&node).is_none_or(|r| r.transfer.arrival.tick <= sample.arrival.tick) {
+                held.insert(node, current);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn flush_traffic(&self, only: Option<i64>) {
+        let ledger = &self.fleet.pending;
+        let mut todo = Vec::new();
+        let epoch = {
+            let held = db::lock(ledger);
+            let epoch = self.db.report_epoch();
+            visit_nodes(&held, only, |id, reading| {
+                if reading.receipt != Some(epoch) {
+                    todo.push((id, reading.clone()));
+                }
+            });
+            epoch
+        };
+        todo.retain_mut(|(id, reading)| {
+            reading.persist(&self.db, *id, epoch)
+                .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
+                .is_ok()
+        });
+        if !todo.is_empty() {
+            let mut held = db::lock(ledger);
+            if self.db.report_epoch() == epoch {
+                for (id, reading) in todo {
+                    reading.confirm(held.get_mut(&id));
+                }
+            }
         }
     }
 }
@@ -389,7 +465,7 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
         }
     }
     let Some(agent) = dropped else { return };
-    book_held(app, Some(node_id));
+    app.flush_traffic(Some(node_id));
     if let Some(seen) = agent.reported_at() {
         let capacities = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
         let last = db::ReportWrite { seen, capacities, minute: None };
@@ -490,13 +566,12 @@ impl Peer<'_> {
                 .and_then(|text| dispatch(&text))),
             _ => return,
         };
-        match outcome {
-            Ok(Some(addr)) => {
-                schedule_locate(self.app, id, &addr);
-                self.state.location = Some(addr);
-            }
-            Err(err) => self.state.note_issue(id, format_args!("unusable {kind}message: {err:#}")),
-            _ => {}
+        if let Some(addr) = outcome.unwrap_or_else(|err| {
+            self.state.note_issue(id, format_args!("unusable {kind}message: {err:#}"));
+            None
+        }) {
+            schedule_locate(self.app, id, &addr);
+            self.state.location = Some(addr);
         }
     }
 
@@ -636,14 +711,14 @@ impl<'a> Inbound<'a> {
 
     fn hello(&self, state: &mut ConnState, peer: &str, raw: &str) -> Result<Option<String>> {
         let Self { app, node_id, arrival } = *self;
-        if state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) {
-            state.deferred_hello = None;
-            let facts = serde_json::from_str(raw)?;
-            return run_blocking(|| persist_facts(app, node_id, peer, &facts));
+        if !state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) {
+            debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
+            state.deferred_hello = Some(serde_json::from_str(raw)?);
+            return Ok(None);
         }
-        debug!("node {node_id}: a hello within {HELLO_MIN_GAP:?} of the last was held");
-        state.deferred_hello = Some(serde_json::from_str(raw)?);
-        Ok(None)
+        state.deferred_hello = None;
+        let facts = serde_json::from_str(raw)?;
+        run_blocking(|| persist_facts(app, node_id, peer, &facts))
     }
 
     fn ingest(&self, mut rep: Report) -> Result<()> {
@@ -652,7 +727,7 @@ impl<'a> Inbound<'a> {
         let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
         let sample = rep.transfer_at(arrival);
         if let Some(reading) = &sample {
-            record_reading(app, node_id, reading, rep.boot_time(arrival.at.timestamp()))?;
+            app.record_transfer(node_id, reading, rep.boot_time(arrival.at.timestamp()))?;
         }
         let write = {
             let mut agents = app.agents_mut();
@@ -761,53 +836,6 @@ fn verify_contract(node_id: i64, rep: &Report) {
     }
 }
 
-fn lock_readings(app: &App) -> MutexGuard<'_, Ledger> {
-    let mut map = db::lock(&app.fleet.pending);
-    if app.db.batch_lost() {
-        map.values_mut().for_each(|reading| reading.booked = false);
-    }
-    map
-}
-
-// Check the rollback generation under the same lock as the confirmation.
-fn confirm_batch(app: &App, generation: u64, write: impl FnOnce(&mut Ledger)) {
-    let mut held = lock_readings(app);
-    if app.db.rollback_gen() == generation {
-        write(&mut held);
-    }
-}
-
-fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
-    let plan = Reading::plan(lock_readings(app).get_mut(&node_id), sample, booted_at);
-    let Some(plan) = plan else { return Ok(()) };
-    let generation = app.db.rollback_gen();
-    run_blocking(|| {
-        let mut current = Reading {
-            transfer: sample.save(sample.arrival),
-            booted_at,
-            booked: true,
-            next_reset: i64::MAX,
-        };
-        if let Booking::Close { previous, restart } = plan {
-            current.next_reset = previous.book(app, node_id)?;
-            current.booked = restart;
-            if restart {
-                // A successful close survives a failed second write.
-                confirm_batch(app, generation, |held| previous.confirm(held, node_id, Some(current.next_reset)));
-            }
-        }
-        if current.booked {
-            current.next_reset = current.book(app, node_id)?;
-        }
-        let mut held = lock_readings(app);
-        if held.get(&node_id).is_none_or(|r| r.transfer.arrival.tick <= sample.arrival.tick) {
-            current.booked &= app.db.rollback_gen() == generation;
-            held.insert(node_id, current);
-        }
-        Ok(())
-    })
-}
-
 // A targeted flush or task notification must not walk the fleet.
 fn visit_nodes<T>(map: &HashMap<i64, T>, only: Option<i64>, mut visit: impl FnMut(i64, &T)) {
     match only {
@@ -817,28 +845,6 @@ fn visit_nodes<T>(map: &HashMap<i64, T>, only: Option<i64>, mut visit: impl FnMu
             }
         }
         None => map.iter().for_each(|(&id, item)| visit(id, item)),
-    }
-}
-
-pub fn book_held(app: &App, target_node: Option<i64>) {
-    let mut todo = Vec::new();
-    visit_nodes(&lock_readings(app), target_node, |id, reading| {
-        if !reading.booked {
-            todo.push((id, reading.clone()));
-        }
-    });
-    let generation = app.db.rollback_gen();
-    todo.retain(|(id, reading)| {
-        reading.book(app, *id)
-            .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
-            .is_ok()
-    });
-    if !todo.is_empty() {
-        confirm_batch(app, generation, |held| {
-            for (id, reading) in todo {
-                reading.confirm(held, id, None);
-            }
-        });
     }
 }
 
@@ -856,12 +862,6 @@ fn notify_root_login(app: &App, node_id: i64, ip: &str, now: i64) {
 
 pub(crate) fn push_ping_tasks(app: &App, only: Option<i64>) {
     visit_nodes(&app.agents(), only, |_, agent| { let _ = agent.tx.try_send(()); });
-}
-
-fn rpc(method: &str, params: Value) -> Value {
-    let mut frame = json!({"jsonrpc": "2.0", "method": method});
-    frame["params"] = params;
-    frame
 }
 
 fn pending_node_config(app: &App, node_id: i64, acknowledged: &str) -> Result<Option<String>> {
@@ -994,7 +994,9 @@ scenarios! {
         }
 
         fn rx_total(app: &App, id: i64) -> i64 {
-            app.db.all_traffic()[&id].total_rx
+            let visible = app.db.all_traffic()[&id].total_rx;
+            assert_eq!(visible, app.db.stored_traffic(id).total_rx);
+            visible
         }
     }
 
@@ -1056,13 +1058,14 @@ scenarios! {
                 let frame = json!({"method": "report", "params": params});
                 feed(&app, node, &mut state, second, &frame.to_string())?;
             }
-            app.db.commit_batch();
+            app.db.commit_batch()?;
             let rows = app.db.metrics(node, Span::minutes(0, 60))?;
             let [row] = rows.as_slice() else { panic!("expected one complete minute") };
-            let agents = app.agents();
-            assert_eq!(agents[&node].interval(), Some(30));
-            assert_eq!(agents[&node].reported_at(), Some(arrival_sec(60).at.timestamp()));
-            drop(agents);
+            {
+                let live = &app.agents()[&node];
+                assert_eq!(live.interval(), Some(30));
+                assert_eq!(live.reported_at(), Some(arrival_sec(60).at.timestamp()));
+            }
             assert_eq!(row["cpu"], 21.0);
             assert_eq!(row["cpu_max"], 30.0);
             assert_eq!(row["mem_used"], 14);
@@ -1132,11 +1135,11 @@ scenarios! {
                     feed(&app, id, &mut connection, at, &mk_report("same-boot", rx, 20))?;
                 }
             }
-            book_held(&app, Some(first));
-            book_held(&app, Some(first));
+            app.flush_traffic(Some(first));
+            app.flush_traffic(Some(first));
             assert_eq!(rx_total(&app, first), 600);
             assert_eq!(rx_total(&app, second), 0);
-            book_held(&app, None);
+            app.flush_traffic(None);
             assert_eq!(rx_total(&app, second), 600);
             assert_eq!(rx_total(&app, first), 600);
         }
@@ -1149,17 +1152,16 @@ scenarios! {
                     &NodePatch { traffic_reset_time: Some(17), ..Default::default() },
                 )?;
             for sec in 0..200u64 {
-                let (ep, rx, tx) = if sec < 150 {
-                    ("a", 10_000 + sec as i64 * 1000, 5_000 + sec as i64 * 300)
-                } else {
-                    ("b", 100 + (sec - 150) as i64 * 700, 50 + (sec - 150) as i64 * 200)
+                let (ep, rx, tx) = match sec as i64 {
+                    t @ ..=149 => ("a", 10_000 + t * 1000, 5_000 + t * 300),
+                    t => ("b", 100 + (t - 150) * 700, 50 + (t - 150) * 200),
                 };
                 let arr = arrival_sec(sec);
                 let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
-                record_reading(&app, held, &sample, None)?;
+                app.record_transfer(held, &sample, None)?;
                 app.db.accumulate(immediate, sample.ledger(), None)?;
             }
-            book_held(&app, Some(held));
+            app.flush_traffic(Some(held));
             assert_eq!(app.db.stored_traffic(held), app.db.stored_traffic(immediate));
 
             // Rollback recovery
@@ -1180,16 +1182,16 @@ scenarios! {
         reports_validation_counters_and_contract_coverage {
             feed(&app, id, &mut st, 0, &mk_report("b1", 1_000, 500)).unwrap();
             let snap = app.agents()[&id].metrics_json();
-            for bad in [
-                json!({"load": null}),
-                json!({"load": [1, "x", 3]}),
-                json!({"cpu": -1}),
-                json!([]),
-            ] {
-                assert!(Report::parse(&bad.to_string())
-                    .and_then(|r| Inbound::new(&app, id, arrival_sec(15)).ingest(r))
-                    .is_err());
-                assert_eq!(app.agents()[&id].metrics_json(), snap);
+            let invalid = [
+                ("missing load values", r#"{"load":null}"#),
+                ("mixed load values", r#"{"load":[1,"x",3]}"#),
+                ("negative cpu", r#"{"cpu":-1}"#),
+                ("array instead of report", "[]"),
+            ];
+            for (label, raw) in invalid {
+                let outcome = Report::parse(raw).and_then(|rep| Inbound::new(&app, id, arrival_sec(15)).ingest(rep));
+                assert!(outcome.is_err(), "accepted {label}");
+                assert_eq!(app.agents()[&id].metrics_json(), snap, "published {label}");
             }
 
             // Counter saturation & ignoring missing epoch/counters
