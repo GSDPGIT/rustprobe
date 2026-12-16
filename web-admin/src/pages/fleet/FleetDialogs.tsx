@@ -305,7 +305,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           className: splitField,
           action: canRenew && <Button type="button" variant="outline" size="xs" className="-my-1" title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效" onClick={() => { setField("expires_at", addMonths(form.expires_at!, periodMo)); setBumpCount((n) => n + 1) }}>续期</Button>,
         },
-          adornedInput({ type: "date", ...input("expires_at") },
+          adornedInput(<Input type="date" {...input("expires_at")} />,
             bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>,
           )
         )}

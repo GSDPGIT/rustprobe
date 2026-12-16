@@ -24,11 +24,11 @@ function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
 export function useDragOrder<T extends { id: number }>(items: T[], endpoint: string, reload: () => void) {
   const [draftOrder, setDraftOrder] = useState<number[]>([])
   const [activeId, setActiveId] = useState<number | null>(null)
-  const pointer = useRef<{
+  const pointerRef = useRef<{
     id: number; x: number; y: number; originY: number
     tbody: HTMLTableSectionElement; before: number[]
   } | null>(null)
-  const saveChain = useRef<Promise<unknown>>(Promise.resolve())
+  const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
 
   const { order, ids } = useMemo(() => {
     const order = keepOrder(draftOrder, items)
@@ -40,7 +40,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   }
 
   function persistOrder(nextIds: number[]) {
-    if (pointer.current) pointer.current.before = nextIds
+    if (pointerRef.current) pointerRef.current.before = nextIds
     const write = async () => {
       try {
         await api(`/${endpoint}/order`, jsonInit("PUT", { ids: nextIds }))
@@ -53,8 +53,8 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
         reload()
       }
     }
-    const pending = saveChain.current.then(write)
-    saveChain.current = pending
+    const pending = saveChainRef.current.then(write)
+    saveChainRef.current = pending
     return pending
   }
 
@@ -68,13 +68,13 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   }
 
   useEffect(() => {
-    const p = pointer.current
+    const p = pointerRef.current
     if (!p || activeId === null) return
     const { tbody } = p
     const end = (commit: boolean) => {
-      if (pointer.current !== p) return
+      if (pointerRef.current !== p) return
       setActiveId(null)
-      pointer.current = null
+      pointerRef.current = null
       if (!commit) return preview(p.before, tbody)
       // Ignore nodes that arrived while the pointer was held.
       const original = new Set(p.before)
@@ -130,7 +130,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   })
 
   useEffect(() => {
-    const p = pointer.current
+    const p = pointerRef.current
     if (!p || activeId === null) return
     const html = document.documentElement
     html.dataset.dragging = ""
@@ -155,7 +155,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   function move(id: number, rank: number, body: HTMLTableSectionElement | null, announceRank = true) {
     const next = moveIdToRank(ids, id, rank)
     if (!next) return
-    pointer.current = null
+    pointerRef.current = null
     setActiveId(null)
     void arrange(next, body).then(ok => ok && orderSaved(announceRank ? next.indexOf(id) + 1 : undefined))
   }
@@ -168,7 +168,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       const tbody = ev.currentTarget.closest("tbody")
       if (!tbody) return
       tbody.setPointerCapture(ev.pointerId)
-      pointer.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, originY: ev.clientY, tbody, before: ids }
+      pointerRef.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, originY: ev.clientY, tbody, before: ids }
       setActiveId(id)
     },
     onKeyDown: (ev: ButtonKey<HTMLButtonElement>) => {

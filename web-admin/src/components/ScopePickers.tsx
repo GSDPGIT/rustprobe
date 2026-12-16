@@ -1,7 +1,7 @@
 import { flow, stack } from "@/components/ui/layout"
 import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
-import { Badge, Button } from "@/components/ui"
+import { Badge, Button, Input } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
 import { Search } from "lucide-react"
 import { adornedInput, itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
@@ -59,12 +59,11 @@ type SearchProps = {
 }
 
 export const SearchBox = ({ value, onChange, className, placeholder, label, compact, clear }: SearchProps) => adornedInput(
-  {
-    className: compact ? "h-7 pl-7 text-xs" : clear ? "h-9 pr-8 pl-8 text-sm" : "pl-8",
-    placeholder, value, "aria-label": label,
-    onChange: e => onChange(e.target.value),
-    onKeyDown: compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault(),
-  },
+  <Input className={compact ? "h-7 pl-7 text-xs" : clear ? "h-9 pr-8 pl-8 text-sm" : "pl-8"}
+    {...{ placeholder, value }} aria-label={label}
+    onChange={e => onChange(e.target.value)}
+    onKeyDown={compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault()}
+  />,
   value && clear && <button type="button" onClick={() => onChange("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索">{clear}</button>,
   <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />,
   className,

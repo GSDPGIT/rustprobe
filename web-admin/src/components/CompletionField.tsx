@@ -23,10 +23,10 @@ export const itemDivider = <div className="my-1 h-px bg-border" />
 const preventFocus = (event: { preventDefault: () => void }) => event.preventDefault()
 
 // Position decorations relative to the actual input, not the surrounding label.
-export function adornedInput(props: React.ComponentProps<typeof Input>, trailing?: React.ReactNode,
+export function adornedInput(control: React.ReactElement, trailing?: React.ReactNode,
   leading?: React.ReactNode, className?: string) {
   return <div className={className ? `relative ${className}` : "relative"}>
-    {leading}<Input {...props} />{trailing}
+    {leading}{control}{trailing}
   </div>
 }
 
@@ -45,7 +45,7 @@ export function PickerField({ shown, label, open, close, collapse = close, compa
   }
   const indicator = `size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`
   const anchor = adornedInput(
-    { ...input, ref: field, role: "combobox", "aria-expanded": shown, spellCheck: false },
+    <Input {...input} ref={field} role="combobox" aria-expanded={shown} spellCheck={false} />,
     <button type="button" tabIndex={-1} aria-label={`选择${label}`} onMouseDown={toggle}
       className={`absolute inset-y-0 right-0 flex ${compact ? "w-8" : "w-9"} items-center justify-center text-muted-foreground`}>
       <ChevronDown className={indicator} />
