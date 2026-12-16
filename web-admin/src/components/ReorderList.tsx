@@ -2,7 +2,7 @@ import { orderSaved, showFailure } from "@/lib/useDialogSave"
 import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
-import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/controlClient"
+import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/fleetClient"
 
 function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
   if (!tbody || matchMedia("(prefers-reduced-motion: reduce)").matches) return flushSync(mutate)

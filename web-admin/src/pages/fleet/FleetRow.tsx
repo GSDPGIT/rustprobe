@@ -7,11 +7,10 @@ import { Flow, Stack } from "@/components/ui/layout"
 import { cellProps, rowProps } from "@/components/ui/DataGrid"
 import { copy } from "@/components/QuickControls"
 import { DragHandle } from "@/components/ReorderList"
-import { CountryBadge } from "@/components/RegionFlag"
-import { nameText, QuickFlagPicker } from "@/components/ScopePickers"
+import { nodeHeading } from "@/components/ScopePickers"
 import { badgeProps } from "@/components/ui/StatusTag"
 import { HintBubble } from "@/components/ui/HintBubble"
-import { type Node, shortAddress, type Source, type UserRole } from "@/lib/controlClient"
+import { type Node, shortAddress, type Source, type UserRole } from "@/lib/fleetClient"
 import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/displayUnits"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
 
@@ -495,10 +494,10 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
       )}
       <td {...cells.name}>
         <div className="min-w-24">
-          <div className="font-medium text-balance break-keep">
-            {nameText(row.name)}{(row.country || isAdmin) && "\u2007"}
-            {isAdmin ? <QuickFlagPicker code={row.country} pinned={row.countryPinned} auto={row.countryAuto} onPick={(pin) => row.handlers.pinCountry(row.id, pin)} /> : row.country && <CountryBadge code={row.country} pinned={row.countryPinned} />}
-          </div>
+          {nodeHeading(row.name, row.country, row.countryPinned, isAdmin ? {
+            auto: row.countryAuto,
+            onPick: pin => row.handlers.pinCountry(row.id, pin),
+          } : undefined)}
           {(row.group || row.notifyOn) && (
             <Flow gap={1.5} className="mt-0.5 text-xs text-muted-foreground">
               {row.group && <span className="text-balance">{row.group}</span>}

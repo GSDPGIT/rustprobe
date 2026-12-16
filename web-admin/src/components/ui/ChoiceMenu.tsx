@@ -47,6 +47,16 @@ const scrollButton = (up: boolean) => {
   return <Control data-slot={slot} className={scrollStyle}><Icon className="size-4" /></Control>
 }
 
+// These decorations contain no instance state. Radix still supplies the
+// per-menu context when each instance is mounted.
+const scrollUp = scrollButton(true)
+const scrollDown = scrollButton(false)
+const selectionMark = (
+  <span data-slot="select-item-indicator" className="absolute right-2 flex size-3.5 items-center justify-center">
+    <RadixSelect.ItemIndicator><CheckIcon className="size-4" /></RadixSelect.ItemIndicator>
+  </span>
+)
+
 export const Choice = ({
   label, triggerClass = "w-full", placeholder, display, align, children, ...props
 }: ChoiceProps) => (
@@ -71,24 +81,20 @@ const SelectContent = ({ children, align = "center" }: Pick<ChoiceProps, "childr
       position="popper" align={align}
       className={cn(CONTENT_CLS, POPPER_SHIFT)}
     >
-      {scrollButton(true)}
+      {scrollUp}
       <RadixSelect.Viewport
         className="p-1 h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1"
       >
         {children}
       </RadixSelect.Viewport>
-      {scrollButton(false)}
+      {scrollDown}
     </RadixSelect.Content>
   </RadixSelect.Portal>
 )
 
 export const SelectItem = ({ className, children, ...rest }: ComponentProps<typeof RadixSelect.Item>) => (
   <RadixSelect.Item data-slot="select-item" className={cn(ITEM_CLS, className)} {...rest}>
-    <span data-slot="select-item-indicator" className="absolute right-2 flex size-3.5 items-center justify-center">
-      <RadixSelect.ItemIndicator>
-        <CheckIcon className="size-4" />
-      </RadixSelect.ItemIndicator>
-    </span>
+    {selectionMark}
     <RadixSelect.ItemText>{children}</RadixSelect.ItemText>
   </RadixSelect.Item>
 )

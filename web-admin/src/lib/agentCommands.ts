@@ -1,4 +1,4 @@
-import { provisioningSite } from "./controlClient.ts"
+import { provisioningSite } from "./fleetHelpers.ts"
 
 export type CommandPlatform = "unix" | "windows"
 
@@ -11,9 +11,11 @@ const releaseKey = [
 const shellQuote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`
 const psQuote = (word: string) => `'${word.replaceAll("'", "''")}'`
 
+const commandLine = (...parts: string[]) => parts.join(" ")
+
 function unixScript(site: string, args: string[]) {
   const url = shellQuote(`${site}/install.sh`)
-  return [
+  return commandLine(
     '(set -eu; stage=$(mktemp -d); trap \'rm -f "$stage/install.sh" "$stage/install.sig" "$stage/release.pem"; rmdir "$stage"\' EXIT;',
     'curl_bin=${RUSTPROBE_CURL:-$(command -v curl || true)}; case "$curl_bin" in /*) ;; *) echo "Set RUSTPROBE_CURL to an absolute curl path" >&2; exit 1 ;; esac;',
     'openssl_bin=${RUSTPROBE_OPENSSL:-$(command -v openssl || true)}; case "$openssl_bin" in /*) ;; *) echo "Set RUSTPROBE_OPENSSL to an absolute OpenSSL 3 path" >&2; exit 1 ;; esac;',
@@ -22,11 +24,11 @@ function unixScript(site: string, args: string[]) {
     `printf '%s\\n' ${releaseKey.map(shellQuote).join(" ")} > "$stage/release.pem";`,
     '"$openssl_bin" pkeyutl -verify -rawin -pubin -inkey "$stage/release.pem" -in "$stage/install.sh" -sigfile "$stage/install.sig";',
     `sh "$stage/install.sh" ${args.join(" ")} --openssl "$openssl_bin" --curl "$curl_bin")`,
-  ].join(" ")
+  )
 }
 
 function windowsScript(site: string, args: string[]) {
-  return [
+  return commandLine(
     "& { $ErrorActionPreference = 'Stop'; $stage = Join-Path $env:LOCALAPPDATA ([Guid]::NewGuid().ToString('N'));",
     "try { [void][IO.Directory]::CreateDirectory($stage); $script = Join-Path $stage 'install.ps1'; $sig = Join-Path $stage 'install.sig'; $pub = Join-Path $stage 'release.pem';",
     `Invoke-WebRequest -Uri ${psQuote(`${site}/install.ps1`)} -OutFile $script -UseBasicParsing -MaximumRedirection 0;`,
@@ -35,7 +37,7 @@ function windowsScript(site: string, args: string[]) {
     "& openssl.exe pkeyutl -verify -rawin -pubin -inkey $pub -in $script -sigfile $sig; if ($LASTEXITCODE -ne 0) { throw 'Invalid installer signature' };",
     `& ([scriptblock]::Create([IO.File]::ReadAllText($script))) ${args.join(" ")};`,
     "} finally { if (Test-Path -LiteralPath $stage) { Get-ChildItem -LiteralPath $stage -File | Remove-Item -Force; Remove-Item -LiteralPath $stage -Force } } }",
-  ].join(" ")
+  )
 }
 
 const SAFE_PUBKEY = /^[A-Za-z0-9+/=_-]{32,128}$/

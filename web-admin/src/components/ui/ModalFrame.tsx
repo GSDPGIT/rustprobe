@@ -1,3 +1,4 @@
+import { Button } from "./ActionButton"
 import { Flow } from "./layout"
 import type { ComponentProps, ReactNode } from "react"
 import { XIcon } from "lucide-react"
@@ -86,4 +87,13 @@ export const DialogFooter = ({ className, ...props }: ComponentProps<"div">) => 
     className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
     {...props}
   />
+)
+
+type CloseActions = React.PropsWithChildren<Dismiss & { separated?: boolean }>
+
+export const CloseFooter = ({ onClose, locked, separated, children }: CloseActions) => (
+  <DialogFooter className={separated ? "border-t pt-3" : undefined}>
+    <Button type="button" variant="ghost" disabled={locked} onClick={onClose}>关闭</Button>
+    {children}
+  </DialogFooter>
 )

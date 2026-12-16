@@ -10,9 +10,9 @@ type CounterValues = Record<typeof COUNTER_FIELDS[number][0], string>
 
 function counterSnapshot(node: Node, base: number): CounterValues {
   const unit = gbOf(base)
-  return Object.fromEntries(
-    COUNTER_FIELDS.map(([k]) => [k, String(Number((node[k] / unit).toFixed(3)))])
-  ) as CounterValues
+  const readings = {} as CounterValues
+  for (const [key] of COUNTER_FIELDS) readings[key] = String(Number((node[key] / unit).toFixed(3)))
+  return readings
 }
 
 const targets = (node: Node) =>

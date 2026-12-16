@@ -1,3 +1,4 @@
+import { readUrl, readJson } from "./textInput.ts"
 import type { ConfigField, ConfigTitle } from "./types.ts"
 
 const ALLOWED_TYPES = new Set<string>(["string", "text", "number", "boolean", "select"])
@@ -73,10 +74,10 @@ export function configSections(form: Entry[]): Section[] {
   for (const item of form) {
     if (item.type === "title") {
       groups.push({ label: item.label, fields: [] })
-    } else {
-      if (groups.length === 0) groups.push({ label: "通用", fields: [] })
-      groups[groups.length - 1].fields.push(item)
+      continue
     }
+    if (!groups.length) groups.push({ label: "通用", fields: [] })
+    groups[groups.length - 1].fields.push(item)
   }
   return groups
 }
@@ -85,12 +86,14 @@ type Values = Record<string, unknown>
 const record = (value: unknown): value is Values =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value)
 
-export function configValues(fields: ConfigField[], saved: Values): Values {
-  const resolved: Record<string, unknown> = {}
-  for (const field of fields) {
-    resolved[field.key] = fits(field, saved[field.key]) ? saved[field.key] : field.default
-  }
+function projectFields(fields: readonly ConfigField[], source: Values, select: (f: ConfigField, raw: unknown) => unknown) {
+  const result: Values = {}
+  for (const f of fields) result[f.key] = select(f, source[f.key])
+  return result
+}
 
+export function configValues(fields: ConfigField[], saved: Values): Values {
+  const resolved = projectFields(fields, saved, (f, value) => fits(f, value) ? value : f.default)
   const layoutField = fields.find((f) => f.key === "layout")
   const paletteField = fields.find((f) => f.key === "palette")
   const legacyDeclared = fields.some((f) => f.key === "skin")
@@ -126,12 +129,8 @@ function isSafeWallpaperUrl(raw: string): boolean {
   if (!trimmed) return true
   if (trimmed.length > 1024 || UNSAFE_URL_CHARS.test(trimmed)) return false
   if (trimmed.startsWith("https://")) {
-    try {
-      const parsed = new URL(trimmed)
-      return parsed.protocol === "https:" && Boolean(parsed.hostname) && !parsed.username && !parsed.password
-    } catch {
-      return false
-    }
+    const url = readUrl(trimmed)
+    return url?.protocol === "https:" && Boolean(url.hostname) && !url.username && !url.password
   }
   return trimmed.startsWith("/") && !trimmed.startsWith("//")
 }
@@ -142,30 +141,23 @@ function isUnsafeCustomCss(css: string): boolean {
   return FORBIDDEN_CSS.some((token) => lowered.includes(token))
 }
 
-export function buildSanitizedThemePreset(
-  themeShort: string,
-  fields: readonly ConfigField[],
-  values: Record<string, unknown>,
-): Record<string, unknown> {
-  const themeConfig: Record<string, unknown> = {}
-  for (const field of fields) {
-    const val = values[field.key]
-    if (field.type === "boolean") {
-      themeConfig[field.key] = Boolean(val)
-    } else if (field.type === "number") {
-      const num = parseStrictNumber(val)
-      themeConfig[field.key] = fits(field, num) ? num : field.default
-    } else {
-      themeConfig[field.key] = typeof val === "string" ? val : String(field.default ?? "")
-    }
-  }
-  return {
-    schema: "rustprobe-theme-preset/v1",
-    theme: themeShort,
-    exported_at: new Date().toISOString(),
-    theme_config: themeConfig,
-  }
+function presetValue(field: ConfigField, raw: unknown) {
+  if (field.type === "boolean") return Boolean(raw)
+  if (field.type !== "number") return typeof raw === "string" ? raw : String(field.default ?? "")
+  const value = parseStrictNumber(raw)
+  return fits(field, value) ? value : field.default
 }
+
+export const buildSanitizedThemePreset = (
+  theme: string,
+  fields: readonly ConfigField[],
+  values: Values,
+): Values => ({
+  schema: "rustprobe-theme-preset/v1",
+  theme,
+  exported_at: new Date().toISOString(),
+  theme_config: projectFields(fields, values, presetValue),
+})
 
 type PresetImportResult =
   | { ok: true; values: Record<string, unknown>; appliedCount: number; ignoredKeys: string[]; fullReset: boolean }
@@ -179,12 +171,8 @@ export function parseThemePresetImport(
   if (rawText.length > 64 * 1024) {
     return { ok: false, error: "配置文件体积超过 64 KiB 上限" }
   }
-  let doc: unknown
-  try {
-    doc = JSON.parse(rawText)
-  } catch {
-    return { ok: false, error: "JSON 格式解析失败，请检查文件内容" }
-  }
+  const doc = readJson(rawText)
+  if (doc === undefined) return { ok: false, error: "JSON 格式解析失败，请检查文件内容" }
   if (!record(doc)) return { ok: false, error: "配置内容必须为 JSON 对象" }
   const nested = doc.theme_config
   const wrapped = record(nested)

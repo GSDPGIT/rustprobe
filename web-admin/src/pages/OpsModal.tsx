@@ -1,5 +1,5 @@
 import { FlexItem, Flow, Stack, SettingsList, Tracks } from "@/components/ui/layout"
-import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
 import { SelectItem } from "@/components/ui/ChoiceMenu"
 import { Badge, Button, Input } from "@/components/ui"
@@ -198,7 +198,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
           </Stack>
         )}
       </Stack>
-      <DialogFooter className="border-t pt-3"><Button type="button" variant="ghost" onClick={onClose}>关闭</Button></DialogFooter>
+      <CloseFooter separated onClose={onClose} />
     </Modal>
   )
 }
@@ -283,10 +283,9 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
         </SettingsList>
         <MultilineField label={`粘贴本地批量签名的 upgrade_agent JSON（${readyNodes.length} 台就绪）`} hint="支持 JSON 数组 [...] 或每行一条由 rustprobe-agent ops-sign ... upgrade_agent 生成的签名 JSON；系统会自动按节点标识精确匹配。" rows={5} placeholder='[{"payload_b64":"...","sig_b64":"...","pubkey_b64":"..."}]' value={batchText} onValue={setBatchText} />
       </Stack>
-      <DialogFooter className="border-t pt-3">
-        <Button type="button" variant="ghost" disabled={executing} onClick={onClose}>关闭</Button>
+      <CloseFooter separated onClose={onClose} locked={executing}>
         <Button type="button" disabled={executing || probing || !readyNodes.length || !batchText.trim()} onClick={executeBatch}><RefreshCw className={`size-3.5 ${executing ? "animate-spin" : ""}`} />{executing ? "灰度升级执行中…" : "开始并发灰度升级 (×2)"}</Button>
-      </DialogFooter>
+      </CloseFooter>
     </Modal>
   )
 }

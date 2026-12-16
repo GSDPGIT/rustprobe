@@ -1,3 +1,4 @@
+import { choiceButton } from "@/components/QuickControls"
 import { SearchBox } from "@/components/ScopePickers"
 import { FlexItem, Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
@@ -8,6 +9,12 @@ import { useEffect, useMemo, useState } from "react"
 import { copy } from "@/components/FieldKit"
 import type { UserRole } from "@/lib/controlClient"
 import { filterGuideSections, GITHUB_GUIDE_BASE, GUIDE_GROUPS, GUIDE_SECTIONS, type GuideAction, type GuideBlock, renderGuideCode } from "@/lib/guideData"
+
+const chapterStyle = {
+  base: "flex w-full items-center justify-between gap-2 rounded-md border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors",
+  on: "border-primary bg-primary/8 font-medium text-foreground",
+  off: "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+}
 
 const HOT_TERMS = ["国旗", "三网回程", "流媒体", "卡片监控", "traceroute", "push:", "DDNS", "SLA"]
 const CALLOUT_THEME = {
@@ -67,6 +74,22 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
 
   const openSec = (id: string) => { setActiveId(id); history.replaceState({}, "", `/admin/guide#${id}`); window.scrollTo({ top: 0, behavior: "smooth" }) }
   const runAction = (a: GuideAction) => a.path.startsWith("/admin/guide#") ? (setQuery(""), openSec(a.path.slice("/admin/guide#".length))) : go(a.path)
+
+  const chapterLink = (target: typeof prevSec, previous: boolean) => {
+    if (!target) return previous ? <div /> : null
+    const label = previous ? "上一章" : "下一章"
+    const align = previous ? "text-left" : "justify-end text-right"
+    const icon = "size-4 shrink-0 text-muted-foreground"
+    return <button type="button" onClick={() => openSec(target.id)}
+      className={`flex items-center gap-3 rounded-lg border bg-card px-4 py-3 transition-colors hover:bg-muted/50 ${align}`}>
+      {previous && <ArrowLeft className={icon} />}
+      <FlexItem>
+        <div className="text-[11px] text-muted-foreground">{label}</div>
+        <div className="truncate text-sm font-medium">{target.shortTitle}</div>
+      </FlexItem>
+      {!previous && <ArrowRight className={icon} />}
+    </button>
+  }
 
   const renderBlock = (b: GuideBlock, idx: number) => {
     if (b.type === "heading") return <Stack key={idx} space={1} className="pt-2"><h3 className="text-base font-semibold tracking-tight">{b.title}</h3>{b.subtitle && <p className="text-xs text-muted-foreground">{b.subtitle}</p>}</Stack>
@@ -143,15 +166,12 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
                 <Stack key={group} space={1}>
                   <div className="px-2 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{group}</div>
                   <Stack space={0.5}>
-                    {items.map((sec) => {
-                      const cur = sec.id === section.id
-                      return (
-                        <button key={sec.id} type="button" onClick={() => openSec(sec.id)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-md border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors ${cur ? "border-primary bg-primary/8 font-medium text-foreground" : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-                          <span className="truncate">{sec.shortTitle}</span>{cur && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
-                        </button>
-                      )
-                    })}
+                    {items.map(sec => choiceButton(chapterStyle, sec.id, sec.id === section.id, () => openSec(sec.id),
+                      <>
+                        <span className="truncate">{sec.shortTitle}</span>
+                        {sec.id === section.id && <ChevronRight className="size-3.5 shrink-0 text-primary" />}
+                      </>
+                    ))}
                   </Stack>
                 </Stack>
               ))}
@@ -177,18 +197,8 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
           </Card>
 
           <Columns gap={3}>
-            {prevSec ? (
-              <button type="button" onClick={() => openSec(prevSec.id)} className="flex items-center gap-3 rounded-lg border bg-card px-4 py-3 text-left transition-colors hover:bg-muted/50">
-                <ArrowLeft className="size-4 shrink-0 text-muted-foreground" />
-                <FlexItem><div className="text-[11px] text-muted-foreground">上一章</div><div className="truncate text-sm font-medium">{prevSec.shortTitle}</div></FlexItem>
-              </button>
-            ) : <div />}
-            {nextSec && (
-              <button type="button" onClick={() => openSec(nextSec.id)} className="flex items-center justify-end gap-3 rounded-lg border bg-card px-4 py-3 text-right transition-colors hover:bg-muted/50">
-                <FlexItem><div className="text-[11px] text-muted-foreground">下一章</div><div className="truncate text-sm font-medium">{nextSec.shortTitle}</div></FlexItem>
-                <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
-              </button>
-            )}
+            {chapterLink(prevSec, true)}
+            {chapterLink(nextSec, false)}
           </Columns>
         </Stack>
       </Flow>

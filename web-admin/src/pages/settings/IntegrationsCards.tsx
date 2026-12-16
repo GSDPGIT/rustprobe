@@ -1,11 +1,13 @@
-import { SettingsList, FlexItem, Flow, Stack } from "@/components/ui/layout"
-import { SettingsPanel, Badge, Button, Card } from "@/components/ui"
+import { buildScriptableWidget, scriptableEndpoint } from "@/lib/examples"
+import { readUrl } from "@/lib/textInput"
+import { SettingsList, Flow, Stack } from "@/components/ui/layout"
+import { Badge, Button } from "@/components/ui"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2 } from "lucide-react"
-import { LiteralField, foldSection, Command, ConfirmDialog, copy, TextField } from "@/components/FieldKit"
-import { api, buildScriptableWidget, scriptableEndpoint, type ApiKeyItem, listReader } from "@/lib/controlClient"
+import { LiteralField, foldSection, Command, ConfirmDialog, copy, TextField, ActionForm, SettingsPanel } from "@/components/FieldKit"
+import { api, type ApiKeyItem, listReader } from "@/lib/controlClient"
 import { normalizePubkeyHex } from "@/lib/ed25519"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
@@ -14,19 +16,20 @@ const SCOPE_OPTS = [["metrics", "Prometheus", "metrics"], ["read", "舰队 OpenA
 const readKeys = listReader<ApiKeyItem>("/api-keys", "keys")
 
 export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey: string; onChangePubkey: (v: string) => void; onSavePubkey: (hex: string) => Promise<boolean> }) {
-  const [saving, setSaving] = useState(false)
-  async function saveKey() {
-    let hex = ""
-    try { hex = normalizePubkeyHex(pubkey) } catch (err) { return void showFailure(err) }
-    setSaving(true)
-    try { onChangePubkey(hex); await onSavePubkey(hex) } finally { setSaving(false) }
-  }
+  const [saving, commit] = useDialogSave()
+  const saveKey = () => commit(async () => {
+    const hex = normalizePubkeyHex(pubkey)
+    onChangePubkey(hex)
+    await onSavePubkey(hex)
+  })
   return (
-    <Card variant="panel">
-      <FlexItem>
-        <Flow><ShieldCheck className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">零信任安全轻运维公钥 (ops_pubkey)</h3><Badge variant={pubkey.trim() ? "secondary" : "outline"}>{pubkey.trim() ? "已配置公钥" : "未配置"}</Badge></Flow>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">在管理员电脑的受保护目录运行 <code>rustprobe-agent ops-keygen ops-key.pem</code>，将输出的公钥填在下方。私钥文件由本机签名器使用。</p>
-      </FlexItem>
+    <SettingsPanel relaxed
+      title="零信任安全轻运维公钥 (ops_pubkey)"
+      icon={<ShieldCheck className="size-4 text-muted-foreground" />}
+      adornment={<Badge variant={pubkey.trim() ? "secondary" : "outline"}>{pubkey.trim() ? "已配置公钥" : "未配置"}</Badge>}
+      width="shrink"
+      description={<>在管理员电脑的受保护目录运行 <code>rustprobe-agent ops-keygen ops-key.pem</code>，将输出的公钥填在下方。私钥文件由本机签名器使用。</>}
+    >
       <LiteralField
         label="管理员 Ed25519 公钥"
         hint="64 位十六进制（或 43 位 Base64URL）。保存后，「节点 → 安装 Agent」对话框将自动附带 --admin-pubkey 参数。"
@@ -39,7 +42,7 @@ export function OpsPubkeyCard({ pubkey, onChangePubkey, onSavePubkey }: { pubkey
         <Button size="sm" disabled={saving} onClick={() => void saveKey()}>保存运维公钥</Button>
         {pubkey.trim() && <Button size="sm" variant="ghost" disabled={saving} onClick={() => { onChangePubkey(""); void onSavePubkey("") }}>清除公钥</Button>}
       </Flow>
-    </Card>
+    </SettingsPanel>
   )
 }
 
@@ -55,8 +58,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
     refresh,
   )
 
-  async function issueKey(ev: React.FormEvent) {
-    ev.preventDefault()
+  async function issueKey() {
     if (!label.trim()) return void showFailure("请填写密钥用途名称，例如 Grafana")
     const picked = (["metrics", "read", "widget"] as const).filter((k) => scopes[k]).join(",")
     if (!picked) return void showFailure("请至少勾选一项访问权限")
@@ -69,8 +71,9 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
   }
 
   const origin = site.replace(/\/$/, "")
-  let scheme = "https", host = "probe.example.com"
-  try { const u = new URL(origin); scheme = u.protocol === "http:" ? "http" : "https"; host = u.host || host } catch {}
+  const url = readUrl(origin)
+  const scheme = url?.protocol === "http:" ? "http" : "https"
+  const host = url?.host || "probe.example.com"
   const promYaml = issued ? `scrape_configs:\n  - job_name: "rustprobe"\n    metrics_path: "/api/metrics"\n    scheme: "${scheme}"\n    authorization:\n      credentials: "${issued.key}"\n    static_configs:\n      - targets: ["${host}"]` : ""
   const fleetCurl = issued ? `curl -fsSL -H "Authorization: Bearer ${issued.key}" ${origin}/api/v1/fleet` : ""
 
@@ -82,7 +85,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
       description={<>签发受限只读令牌 <code>rustprobe_...</code>，供 Prometheus / VictoriaMetrics 抓取 <code>/api/metrics</code> 或供 Homepage / 外部面板读取 <code>/api/v1/fleet</code>。</>}
     >
 
-      <form onSubmit={(ev) => void issueKey(ev)} className="flex flex-wrap items-end gap-3 rounded-xl border bg-muted/20 p-3.5">
+      <ActionForm submit={issueKey} className="flex flex-wrap items-end gap-3 rounded-xl border bg-muted/20 p-3.5">
         <TextField
           label="密钥备注名称"
           fieldClassName="min-w-44 flex-1"
@@ -101,7 +104,7 @@ export function ReadonlyApiKeysCard({ site, onKeyIssued }: { site: string; onKey
           ))}
         </Flow>
         <Button type="submit" size="sm" className="h-9" disabled={busy}><Plus className="size-4" /> {busy ? "签发中…" : "生成密钥"}</Button>
-      </form>
+      </ActionForm>
 
       {issued && (
         <Stack space={3} className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 text-xs">

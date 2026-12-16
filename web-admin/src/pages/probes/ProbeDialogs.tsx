@@ -4,8 +4,7 @@ import { tableView } from "@/components/ui/DataGrid"
 import { useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
 import { SegmentField, OptionRow, editorDialog, TextField } from "@/components/FieldKit"
-import { CountryBadge } from "@/components/RegionFlag"
-import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope } from "@/components/ScopePickers"
+import { nameText, NodePicker, ProbePicker, ScopeFields, useNodeScope, nodeHeading } from "@/components/ScopePickers"
 import { api, jsonInit, type Node, type PingKind, type PingTask } from "@/lib/controlClient"
 import { editProbe, HTTP_STATUS, INTERVAL_SECONDS, prepareProbe, regionChoices } from "@/lib/probeDraft"
 import { useAssignment } from "@/lib/useAssignment"
@@ -232,7 +231,7 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
           const assigned = byNode.get(node.id) ?? [], labelList = assigned.join("、")
           return byHost.row(node.id, {
             host: <>
-              <div className="font-medium text-balance break-keep">{nameText(node.name)}{node.country && "\u2007"}{node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}</div>
+              {nodeHeading(node.name, node.country, Boolean(node.country_pin))}
               {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
             </>,
             tasks: assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>,

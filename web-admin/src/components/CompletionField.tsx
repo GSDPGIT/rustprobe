@@ -5,10 +5,10 @@ import { Check, ChevronDown } from "lucide-react"
 import { zoneNames, zoneOffset } from "@/lib/displayUnits"
 
 type ListProps = React.PropsWithChildren<{ id?: string; label: string; compact?: boolean }>
-export const PickList = ({ id, label, compact, children }: ListProps) => (
-  <div role="listbox" id={id} aria-label={label} className={`${compact ? "max-h-56" : "max-h-60"} overflow-y-auto [scrollbar-gutter:stable]`}>
-    {children}
-  </div>
+export const PickList = ({ compact, label, ...list }: ListProps) => (
+  <div role="listbox" aria-label={label} {...list}
+    className={`${compact ? "max-h-56" : "max-h-60"} overflow-y-auto [scrollbar-gutter:stable]`}
+  />
 )
 
 type EntryProps = React.ComponentProps<"div"> & { selected: boolean; small?: boolean }

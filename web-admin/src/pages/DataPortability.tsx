@@ -1,10 +1,10 @@
 import { Flow, Columns, Stack, Tiles } from "@/components/ui/layout"
-import { Badge, Button, Card, SettingsPanel } from "@/components/ui"
+import { Badge, Button } from "@/components/ui"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
 import { toast } from "sonner"
-import { useFileChoice, SegmentField, foldSection, ConfirmDialog, copy, MultilineField, Segments, TextField } from "@/components/FieldKit"
+import { useFileChoice, SegmentField, foldSection, ConfirmDialog, copy, MultilineField, Segments, TextField, SettingsPanel, PasswordField } from "@/components/FieldKit"
 import { api, CHUNK, type DbInfo, exportGitops, type GitopsFormat, importGitops, triggerRemoteBackup, upload } from "@/lib/controlClient"
 import { bytes } from "@/lib/displayUnits"
 import { useSettings } from "@/lib/siteOptions"
@@ -106,11 +106,9 @@ function OffsiteBackupSection() {
         />
       ))}
     </Columns>
-    <TextField
+    <PasswordField
       label="异地灾备恢复口令（至少 16 个字符）"
       hint={`${secHint("backup_passphrase")}；异地备份需要此口令。请在独立密码管理器中保管，恢复时需要此口令`}
-      type="password"
-      autoComplete="new-password"
       placeholder={hasSec("backup_passphrase") ? "••••••••（已启用加密口令，留空不变）" : "输入高强度备份加密口令"}
       {...text("backup_passphrase")}
     />
@@ -227,16 +225,14 @@ export default function Data() {
 
   return (
     <Stack>
-      <Card variant="panel">
-        <Flow wrap split>
-          <h3 className="text-sm font-medium">数据库</h3>
-          {info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>}
-        </Flow>
+      <SettingsPanel title="数据库" summary={
+        info.tsdb_compact !== false && <Badge variant="secondary" className="tnum font-normal">Gorilla 60合1 时序压缩块：{chunks}</Badge>
+      }>
         <Tiles gap={4} className="sm:grid-cols-5">
           {metrics.map((c) => <div key={c.label} className={c.cls}><div className="text-xs text-muted-foreground">{c.label}</div><div className="tnum mt-0.5 text-sm">{c.val}</div></div>)}
         </Tiles>
         <p className="truncate text-xs text-muted-foreground" title={info.path}><code>{info.path}</code></p>
-      </Card>
+      </SettingsPanel>
       <SettingsPanel title="回收空间" relaxed
         description="清掉超出保留天数的历史，再重建数据库文件把空出来的页还给磁盘（SQLite 的 VACUUM）。重建期间需要约为数据库两倍的空闲磁盘，过程中面板和上报会短暂变慢。"
       >

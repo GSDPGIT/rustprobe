@@ -1,9 +1,10 @@
+import { readUrl } from "./textInput.ts"
 import { matrixReport } from "../../../web-shared/latency.ts"
 export { computeNodeHealth as computeAdminNodeHealth } from "../../../web-shared/latency.ts"
 import type * as Contract from "./types.ts"
 
-export const GIB = 1024 ** 3
 export const gbOf = (base: number): number => (base === 1000 ? 1000 : 1024) ** 3
+export const GIB = gbOf(1024)
 
 const HAN_PREFIX = /^\p{Script=Han}/u
 const GREATER_CHINA = new Set(["CN", "HK", "MO"])
@@ -73,9 +74,8 @@ export function moveIdToRank(ids: number[], id: number, targetRank: number): num
 }
 
 export function inGroup<T extends Pick<Contract.Node, "group">>(nodes: T[], filter: string): T[] {
-  if (filter === "all") return nodes
-  const target = filter === "none" ? "" : filter.slice(1)
-  return nodes.filter((node) => (node.group ?? "") === target)
+  const group = filter === "none" ? "" : filter.slice(1)
+  return filter === "all" ? nodes : nodes.filter(row => (row.group ?? "") === group)
 }
 
 export function isDomesticOrHkNode(node: Pick<Contract.Node, "country" | "country_pin">): boolean {
@@ -113,12 +113,11 @@ export function assignment(base: number[], roster?: { id: number }[]) {
   return { base, seen, chosen: new Set(base) }
 }
 
-export function matchingIds(rows: { id: number }[], members: Set<number>, present: boolean) {
-  const ids: number[] = []
-  for (const { id } of rows) {
-    if (members.has(id) === present) ids.push(id)
-  }
-  return ids
+export function matchingIds(rows: { id: number }[], members: ReadonlySet<number>, present: boolean) {
+  return rows.reduce<number[]>((result, { id }) => {
+    if (members.has(id) === present) result.push(id)
+    return result
+  }, [])
 }
 
 export function withArrivals(
@@ -129,8 +128,7 @@ export function withArrivals(
   const { seen, base, chosen } = state
   if (!seen) return state
   const fresh = matchingIds(rows, seen, false)
-  if (!fresh.length) return state
-  return {
+  return fresh.length === 0 ? state : {
     seen: changeSelection(seen, fresh, true),
     base: autoJoin ? base.concat(fresh) : base,
     chosen: autoJoin ? changeSelection(chosen, fresh, true) : chosen,
@@ -172,12 +170,8 @@ export function shortAddress(address: string): string {
 // Parse one candidate once: the UI needs both the canonical public
 // installation site and the independent local-tunnel exception.
 function classifySite(input: string) {
-  let url: URL
-  try {
-    url = new URL(input)
-  } catch {
-    return { local: false, publicSite: "" }
-  }
+  const url = readUrl(input)
+  if (!url) return { local: false, publicSite: "" }
   const { protocol, hostname: host, username, password, pathname, search, hash } = url
   const localhost = host === "localhost" || host.endsWith(".localhost")
   const local = (protocol === "https:" || protocol === "http:") &&
@@ -191,11 +185,12 @@ export const provisioningSite = (site: string) => classifySite(site).publicSite
 export const loopbackOrigin = (origin: string) => classifySite(origin).local
 
 export const provisionRefusal = (origin: string, site: string) => {
-  if (site && !provisioningSite(site)) return "hub 的 --site 不是 https 域名，改正后才能添加或安装节点。"
+  const configured = site ? provisioningSite(site) : ""
+  if (site && !configured) return "hub 的 --site 不是 https 域名，改正后才能添加或安装节点。"
   const { local, publicSite } = classifySite(origin)
-  if (publicSite || (local && site)) return ""
-  return local ? "从隧道或回环地址进面板时，要给 hub 加 --site 指定节点可达的 https 域名。"
-    : "请通过 HTTPS 域名访问面板后添加或安装节点。"
+  if (publicSite || (local && configured)) return ""
+  if (local) return "从隧道或回环地址进面板时，要给 hub 加 --site 指定节点可达的 https 域名。"
+  return "请通过 HTTPS 域名访问面板后添加或安装节点。"
 }
 
 // An entire rollout compares against the same target version.
@@ -295,11 +290,9 @@ export function summarizeLatencyHealth(
   const cellsByNode = new Map(matrix.nodes.map((row) => [row.node_id, row.cells]))
 
   const { overview } = matrixReport(nodes, cellsByNode, taskIds)
-  return {
-    ...overview,
-    lowestScore: overview.items
-      .filter((e) => e.health.score < 85)
-      .sort((a, b) => a.health.score - b.health.score)
-      .slice(0, 3),
-  }
+  const lowestScore = overview.items
+    .filter(item => item.health.score < 85)
+    .sort((a, b) => a.health.score - b.health.score)
+    .slice(0, 3)
+  return { ...overview, lowestScore }
 }

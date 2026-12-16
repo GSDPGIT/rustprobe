@@ -1,9 +1,8 @@
-import { showFailure } from "./useDialogSave.ts"
+import { showFailure, savedNotice } from "./useDialogSave.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useEffect, useState } from "react"
-import { toast } from "sonner"
 import { useResource, useLoadFailure } from "./useCollection.ts"
-import { api } from "./controlClient.ts"
+import { api } from "./http.ts"
 
 type SettingValue = string | boolean | number | string[]
 export type Settings = Record<string, SettingValue>
@@ -104,7 +103,7 @@ export function useSettings(quiet = false, enabled = true) {
     try {
       await writeSettings(patch)
       persisted = true
-      toast.success(notice)
+      savedNotice(notice)
       const latest = await loadSettings()
       const keys = [...Object.keys(patch), ...DERIVED_KEYS, ...Object.keys(latest).filter(k => k.endsWith("_set"))]
       const updated = Object.fromEntries(keys.map(k => [k, latest[k]]))
@@ -122,16 +121,13 @@ export function useSettings(quiet = false, enabled = true) {
     value: get(key, fallback),
     onValue: (value: string) => set(key, value),
   })
-  const secret = (key: string, placeholder = "", storedKey = `${key}_set`) => {
-    const stored = data?.[storedKey]
-    return {
-      ...text(key),
-      type: "password",
-      autoComplete: "off",
-      hint: stored ? "已设置，留空不变" : "未设置",
-      placeholder: stored ? "••••••••" : placeholder,
-    }
-  }
+  const secret = (key: string, placeholder = "", storedKey = `${key}_set`) => ({
+    ...text(key),
+    type: "password",
+    autoComplete: "off",
+    hint: data?.[storedKey] ? "已设置，留空不变" : "未设置",
+    placeholder: data?.[storedKey] ? "••••••••" : placeholder,
+  })
   const toggle = (key: string, defaultOn: boolean) => ({
     checked: defaultOn ? data?.[key] !== "off" : data?.[key] === "on",
     onChange: (on: boolean) => set(key, on ? "on" : "off"),
@@ -171,7 +167,7 @@ export function useFleetSettings(enabled: boolean) {
       const result = await api<Settings>("/register-window", { method })
       const window = registrationWindow(method === "POST" ? result : {})
       replace(current => ({ settings: current?.settings ?? {}, ...window }))
-      if (method === "DELETE") toast.success("注册窗口已关闭")
+      if (method === "DELETE") savedNotice("注册窗口已关闭")
     } catch (failure) { showFailure(failure) }
   }
   const registration = { key, left, sync: () => enabled && refresh(), open: () => change("POST"), close: () => change("DELETE") }

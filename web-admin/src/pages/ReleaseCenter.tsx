@@ -4,7 +4,7 @@ import { writeSettings } from "@/lib/siteOptions"
 import { useState } from "react"
 import { ChevronRight } from "lucide-react"
 import { useDialogSave } from "@/lib/useDialogSave"
-import { Disclosure, OptionRow } from "@/components/FieldKit"
+import { Disclosure, OptionRow, SettingsPanel } from "@/components/FieldKit"
 import { behind, type Node, outdatedAgents } from "@/lib/controlClient"
 import { type CommandPlatform, upgradeCommand } from "@/lib/agentCommands"
 import { CopyCommand, CommandPanel } from "@/pages/shared/PagePrimitives"
@@ -13,7 +13,6 @@ export type Versions = { hub: string; hub_latest: string; agent_latest: string; 
 
 const REPO = "https://github.com/GSDPGIT/rustprobe"
 const releaseHref = (v: string) => `${REPO}/releases/tag/v${v}`
-const PLATFORMS: { key: CommandPlatform; label: string }[] = [{ key: "unix", label: "Linux / macOS / BSD" }, { key: "windows", label: "Windows" }]
 const HINTS: Record<CommandPlatform, string> = {
   unix: "以 root 在每台机器上执行一次（支持 systemd / OpenRC / procd / launchd / rc.d）。",
   windows: "在管理员 PowerShell 执行一次。不含凭证，沿用已有设置。",
@@ -29,24 +28,20 @@ function bucketByVer(nodes: Node[]): [string, Node[]][] {
   return [...map.entries()].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
 }
 
+const releaseNotes = (version: string) =>
+  <Button size="sm" variant="ghost" asChild><a href={releaseHref(version)} target="_blank" rel="noreferrer">发布说明</a></Button>
+
 const VersionPanel = ({ component, summary, release, children }: React.PropsWithChildren<{
   component: "hub" | "agent"; summary: React.ReactNode; release?: string
 }>) => {
   const status = <span className="tnum text-xs text-muted-foreground">{summary}</span>
-  return (
-    <Card variant="panel">
-      <Flow wrap split>
-        <h3 className="text-sm font-medium">{component}</h3>
-        {component === "hub" ? (
-          <Flow gap={3}>
-            {status}
-            {release && <Button size="sm" variant="ghost" asChild><a href={releaseHref(release)} target="_blank" rel="noreferrer">发布说明</a></Button>}
-          </Flow>
-        ) : status}
-      </Flow>
-      {children}
-    </Card>
+  const summaryLine = component !== "hub" ? status : (
+    <Flow gap={3}>
+      {status}
+      {release && releaseNotes(release)}
+    </Flow>
   )
+  return <SettingsPanel title={component} summary={summaryLine}>{children}</SettingsPanel>
 }
 
 export function Update({ versions, reload, nodes, site, refusal }: { versions: Versions | null; reload: () => void; nodes: Node[]; site: string; refusal: string }) {
@@ -93,11 +88,11 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
           <>
             {cmd ? (
               <CommandPanel
-                platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" platformOptions={PLATFORMS} hint={HINTS[plat]} command={cmd}
+                platform={plat} onPlatformChange={setPlat} platformLabel="升级脚本平台" hint={HINTS[plat]} command={cmd}
                 actions={
                   <Flow wrap align="stretch">
                     <CopyCommand command={cmd} secondary />
-                    {versions.agent_latest && <Button size="sm" variant="ghost" asChild><a href={releaseHref(versions.agent_latest)} target="_blank" rel="noreferrer">发布说明</a></Button>}
+                    {versions.agent_latest && releaseNotes(versions.agent_latest)}
                     <Button size="sm" variant="ghost" asChild><a href={`${REPO}#readme`} target="_blank" rel="noreferrer">查看升级文档</a></Button>
                   </Flow>
                 }

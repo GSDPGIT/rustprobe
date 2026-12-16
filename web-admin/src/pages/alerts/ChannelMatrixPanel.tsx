@@ -1,9 +1,9 @@
-import { FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
-import { Badge, Button, Card, Input, Switch } from "@/components/ui"
+import { Flow, Columns, Stack } from "@/components/ui/layout"
+import { Badge, Button, Input, Switch } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Route, Send, Trash2 } from "lucide-react"
-import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField } from "@/components/FieldKit"
+import { LiteralField, CatalogField, ConfirmDialog, fieldBody, OptionRow, TEXTAREA, editorDialog, TextField, SettingsPanel } from "@/components/FieldKit"
 import { api, groupsOf, useStaticNodes, type NotifyChannel, type NotifyChannelKind, type NotifyChannelPayload, listReader } from "@/lib/controlClient"
 import { type RowEditor, useRowEditor, savedNotice, useTextField, useFormSave, usePendingAction } from "@/lib/useDialogSave"
 
@@ -164,17 +164,14 @@ export function MultiChannelMatrix() {
   }
 
   return (
-    <Card variant="panel">
-      <Flow wrap split align="start" gap={3}>
-        <FlexItem grow>
-          <Flow>
-            <Route className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">多通道分组告警路由</h3>
-            {channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>}
-          </Flow>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。</p>
-        </FlexItem>
-        <Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>
-      </Flow>
+    <SettingsPanel relaxed
+      title="多通道分组告警路由"
+      icon={<Route className="size-4 text-muted-foreground" />}
+      adornment={channels && channels.length > 0 && <Badge variant="secondary" className="tnum font-normal">{channels.filter((c) => c.enabled).length} / {channels.length} 启用</Badge>}
+      width="grow"
+      description="支持同时配置多个独立命名的 Telegram、Bark、飞书、钉钉、企微、Discord 或 Webhook 通道，并按「节点分组 × 事件类型」智能路由。"
+      actions={<Button size="sm" onClick={() => setDraft({ kind: "feishu", groups: "", events: "", enabled: true })}><Plus className="size-4" /> 添加通道</Button>}
+    >
 
       {channels && channels.length > 0 ? (
         <Columns gap={3}>
@@ -207,6 +204,6 @@ export function MultiChannelMatrix() {
       ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null}
       {draft && <ChannelEditorDialog {...draft} knownGroups={knownGroups} />}
       {toDelete && <ConfirmDialog title={`删除通知通道「${toDelete.name}」？`} description="删除后该通道将不再接收任何告警通知。" confirmLabel="确认删除" busy={busyId === toDelete.id} onClose={() => setToDelete(null)} onConfirm={confirmDelete} />}
-    </Card>
+    </SettingsPanel>
   )
 }

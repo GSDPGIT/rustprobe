@@ -38,10 +38,10 @@ export function useResource<T>(load: () => Promise<T>, enabled = true, settled?:
   return { data, error, refresh, replace, pending: enabled && resolved !== load }
 }
 
-export function useLoadFailure(error: Error | null, quiet: boolean) {
+export function useLoadFailure(error: Error | null, quiet: boolean, prefix?: string) {
   useEffect(() => {
-    if (error && !quiet) showFailure(error)
-  }, [error, quiet])
+    if (error && !quiet) showFailure(prefix ? prefix + error.message : error)
+  }, [error, quiet, prefix])
 }
 
 export function useCollection<T>(load: () => Promise<T[]>, quiet = false, options?: { enabled?: boolean; settled?: () => void }) {

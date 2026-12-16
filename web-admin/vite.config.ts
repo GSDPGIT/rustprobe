@@ -17,6 +17,8 @@ export default defineConfig({
           // Keep tiny shared glyphs from fragmenting every deferred panel.
           groups: [
             { name: "console", tags: ["$initial"], priority: 2 },
+            // Fleet commands share release verification, forms and dialog controls.
+            { name: "node-actions", test: /\/(AgentSetup|OpsModal|agentCommands)\.tsx?$/, priority: 1 },
             { name: "editor-ui", test: /\/(FieldKit|PagePrimitives)\.tsx$/, priority: 1 },
             { name: "panel-icons", test: /\/lucide-react\/dist\/esm\/icons\//, minShareCount: 2 },
           ],

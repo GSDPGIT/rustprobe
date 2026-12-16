@@ -1,17 +1,16 @@
 import { Columns, Stack, SettingsSection } from "@/components/ui/layout"
-import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
+import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
 import { Button, Input } from "@/components/ui"
 import { useResource } from "@/lib/useCollection"
 import { useTextField, useDialogSave, savedNotice } from "@/lib/useDialogSave"
 import { type ReactNode, useCallback, useState } from "react"
-import { ConfirmDialog, OptionRow, TextField } from "@/components/FieldKit"
+import { ConfirmDialog, OptionRow, TextField, DeploymentToggle } from "@/components/FieldKit"
 import { nameText } from "@/components/ScopePickers"
 import { api, compileIfaces, currentIface, type IfaceChoice, ifaceChoice, type Node } from "@/lib/controlClient"
 import { type CommandPlatform, installCommand, registerCommand } from "@/lib/agentCommands"
 import { type Registration, useSettings } from "@/lib/siteOptions"
 import { CopyCommand, CommandPanel } from "@/pages/shared/PagePrimitives"
 
-const OS_MODES: { key: CommandPlatform; label: string }[] = [{ key: "unix", label: "Linux / macOS / BSD" }, { key: "windows", label: "Windows (PowerShell)" }]
 const OS_NOTES: Record<CommandPlatform, string> = { unix: "以 root 执行，需 OpenSSL 3。FreeBSD 需手动提供自建 Agent。", windows: "在管理员 PowerShell 中执行，需 OpenSSL 3。" }
 const PUBKEY_RE = /^([0-9a-fA-F]{64}|[A-Za-z0-9+/_-]{43}={0,2})$/
 
@@ -64,31 +63,31 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: Options; batch
           <Input inputMode="numeric" value={interval.text} placeholder={String(interval.current ?? 1)} onChange={(e) => interval.set(e.target.value.replace(/\D/g, ""))} aria-label="上报间隔（秒）" className="tnum h-8 w-20 bg-background text-right" />秒
         </span>
       </OptionRow>
-      <OptionRow
+      <DeploymentToggle state={iface}
         title="指定统计的网卡"
         hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
-        below={iface.on && (
-          <Stack space={2.5}>
-            <Columns gap={3}>
-              {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
-                <TextField key={k} label={lbl} value={iface.value[k]} placeholder={ph}
-                  onValue={value => iface.setValue({ ...iface.value, [k]: value })}
-                  spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs"
-                />
-              ))}
-            </Columns>
-            <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
-          </Stack>
-        )} checked={iface.on} onChange={iface.setOn} />
-      <OptionRow
+      >
+        <Stack space={2.5}>
+          <Columns gap={3}>
+            {([["only", "只统计", "如 WAN 口 eth1 或 pppoe-wan"], ["skip", "不统计", "如 LAN 口 eth0"]] as const).map(([k, lbl, ph]) => (
+              <TextField key={k} label={lbl} value={iface.value[k]} placeholder={ph}
+                onValue={value => iface.setValue({ ...iface.value, [k]: value })}
+                spellCheck={false} aria-invalid={iface.error?.list === k} className="bg-background font-mono text-xs"
+              />
+            ))}
+          </Columns>
+          <p className={`text-xs leading-relaxed ${iface.error ? "text-destructive" : "text-muted-foreground"}`}>{iface.error ? `「${iface.error.name}」不是有效的网卡名：写完整的名字，多个用逗号分隔` : "写完整的网卡名，多个用逗号分隔。两项都留空即恢复默认规则。"}</p>
+        </Stack>
+      </DeploymentToggle>
+      <DeploymentToggle state={pubkey}
         title="注入零信任运维公钥 (--admin-pubkey)"
         hint={pubkey.on ? (pubkey.configured ? "已自动带入「设置」页配置的 Ed25519 公钥，装好即可使用进程巡检与服务重启" : "填入 64 位十六进制或 Base64URL 公钥") : "手动关闭会清除 Agent 上的运维公钥；未设置时沿用原有公钥"}
-        below={pubkey.on && (
-          <Stack space={1.5}>
-            <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
-            {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
-          </Stack>
-        )} checked={pubkey.on} onChange={pubkey.setOn} />
+      >
+        <Stack space={1.5}>
+          <Input value={pubkey.value} onChange={(e) => pubkey.setValue(e.target.value)} spellCheck={false} aria-invalid={!pubkey.valid} placeholder="64 位十六进制 Ed25519 公钥" className="bg-background font-mono text-xs" />
+          {!pubkey.valid && <p className="text-xs text-destructive">请填写有效的 32 字节 Ed25519 公钥（64 位十六进制或 43 位 Base64URL）</p>}
+        </Stack>
+      </DeploymentToggle>
     </SettingsSection>
   )
 }
@@ -102,15 +101,14 @@ const DeploymentDialog = ({ cmd, onClose, children, ...header }: {
     descriptionClass="tnum"
   >
     <Stack space={5}>{children}</Stack>
-    <DialogFooter>
-      <Button variant="ghost" onClick={onClose}>关闭</Button>
+    <CloseFooter onClose={onClose}>
       <CopyCommand command={cmd} />
-    </DialogFooter>
+    </CloseFooter>
   </Modal>
 )
 
 const InstallCommand = (props: Options["panel"] & { command: string }) => (
-  <CommandPanel title="安装命令" platformOptions={OS_MODES} commandClass="max-h-40 min-h-24" {...props} />
+  <CommandPanel title="安装命令" windows="Windows (PowerShell)" commandClass="max-h-40 min-h-24" {...props} />
 )
 
 export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Registration; onClose: () => void }) {

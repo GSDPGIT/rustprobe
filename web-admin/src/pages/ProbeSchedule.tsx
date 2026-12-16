@@ -7,8 +7,8 @@ import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
 import { DragHandle, useDragOrder } from "@/components/ReorderList"
 import { api, fetchLatencyMatrix, fetchPingTasks, summarizeLatencyHealth, type Node, type PingTask, type UserRole } from "@/lib/controlClient"
-import { useCollection, useResource } from "@/lib/useCollection"
-import { showFailure, useConfirmDelete } from "@/lib/useDialogSave"
+import { useCollection, useResource, useLoadFailure } from "@/lib/useCollection"
+import { useConfirmDelete } from "@/lib/useDialogSave"
 import { DomainWatchesFold } from "./probes/DomainWatchesPanel"
 import { CertDaysBadge, JitterBadge, PingByNode, PingForm, StatusBadge } from "./probes/ProbeDialogs"
 import { PushChecksFold } from "./probes/PushChecksPanel"
@@ -50,9 +50,7 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
     return loadTasks()
   }, [loadMatrix, loadTasks])
   useEffect(() => { void reload() }, [nodes.length, reload])
-  useEffect(() => {
-    if (matrixError) showFailure(`延迟排行加载失败：${matrixError.message}`)
-  }, [matrixError])
+  useLoadFailure(matrixError, false, "延迟排行加载失败：")
 
   const health = useMemo(() => summarizeLatencyHealth(nodes, matrix), [nodes, matrix])
   const drag = useDragOrder(tasks ?? [], "ping-tasks", reload)
@@ -63,9 +61,7 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
     () => void reload(),
   )
 
-  if (!isAdmin && !tasks) return null
-
-  return (
+  return !isAdmin && !tasks ? null : (
     <Stack>
       {isAdmin && (
         <Flow wrap split>

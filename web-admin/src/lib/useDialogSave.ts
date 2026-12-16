@@ -19,6 +19,9 @@ export function orderSaved(rank?: number) {
   toast.success("默认排序已更新" + position, { id: "order-saved", duration: 2000 })
 }
 
+// All editor hooks expose fixed, read-only tuples to keep inference
+// precise without widening busy flags, setters and submit callbacks.
+const pair = <A, B>(value: A, action: B) => [value, action] as const
 type Action = () => Promise<void>
 type SaveOptions = {
   onError?: () => void
@@ -41,14 +44,14 @@ export function usePendingAction<T>(idle: T) {
       setPending(idle)
     }
   }
-  return [pending, run] as const
+  return pair(pending, run)
 }
 
 // Validate before calling save; the dialog controls success messages and close order.
 export function useDialogSave() {
   const [busy, run] = usePendingAction(false)
   const save = (action: Action, options?: SaveOptions) => run(true, action, options)
-  return [busy, save] as const
+  return pair(busy, save)
 }
 
 // Derive editable keys from the draft. A free-text control must not
@@ -123,7 +126,7 @@ export function useFormSave(close: () => void, prepare: (commit: Commit) => stri
     if (typeof outcome === "string") return void showFailure(outcome)
     return outcome
   }
-  return [busy, submit] as const
+  return pair(busy, submit)
 }
 
 // The draft lives exactly as long as its dialog; cancellation must not
@@ -135,7 +138,7 @@ export type RowEditor<T> = {
 export function useRowEditor<T extends { id: number }>(onSaved: () => void) {
   const [initial, open] = useState<Partial<T> | null>(null)
   const dialog = initial && { initial, editing: typeof initial.id === "number", onSaved, onClose: () => open(null) }
-  return [dialog, open] as const
+  return pair(dialog, open)
 }
 
 // Keep the confirmation open on failure. Refresh only after the success toast and close.

@@ -4,15 +4,14 @@ import { Badge, Button } from "@/components/ui"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { ChoiceField, LiteralField, Segments, editorDialog } from "@/components/FieldKit"
-import { batchNodes, fetchPingTasks } from "@/lib/controlClient"
+import { batchNodes, fetchPingTasks, type BatchNodesRequest } from "@/lib/controlClient"
 import { billingOptions } from "@/lib/displayUnits"
 import { useSelection } from "@/lib/useAssignment"
 import { useFormSave, useTextField } from "@/lib/useDialogSave"
 
-export type BatchForm = {
-  ids: number[]
-  onClose: () => void
-  onDone: () => void
+export type BatchForm = Pick<BatchNodesRequest, "ids"> & {
+  onClose(): void
+  onDone(): void
 }
 
 export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {

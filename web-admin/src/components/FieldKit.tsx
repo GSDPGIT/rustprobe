@@ -1,3 +1,4 @@
+import { cn } from "@/lib/mergeClasses"
 import { FlexItem, Flow, Stack } from "@/components/ui/layout"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Button, Card, Input, Label, Switch } from "@/components/ui"
@@ -45,6 +46,41 @@ export function Help({ children, width = "max-w-64" }: { children: ReactNode; wi
     trigger={{ asChild: true, children: trigger }} content={{ collisionPadding: 16, className, children }}
   />
 }
+
+type SettingsProps = React.PropsWithChildren<{
+  title: ReactNode
+  description?: ReactNode
+  caption?: ReactNode
+  icon?: ReactNode
+  adornment?: ReactNode
+  tight?: boolean
+  relaxed?: boolean
+  numeric?: boolean
+  width?: "shrink" | "grow"
+  actions?: ReactNode
+  summary?: ReactNode
+}>
+
+function panelHeading({
+  title, description, relaxed, numeric, icon, adornment, tight, caption, width, actions, summary,
+}: SettingsProps) {
+  const heading = <h3 className="text-sm font-medium">{title}</h3>
+  if (summary !== undefined) return <Flow wrap split>{heading}{summary}</Flow>
+  const detail = cn("mt-1 text-xs text-muted-foreground", relaxed && "leading-relaxed", numeric && "tnum")
+  const label = icon || adornment != null
+    ? <Flow gap={tight ? 1.5 : 2}>{icon}{heading}{adornment}</Flow>
+    : heading
+  const classes = width === "grow" ? "min-w-0 flex-1" : width && "min-w-0"
+  const intro = <div className={classes}>{label}{caption ?? <p className={detail}>{description}</p>}</div>
+  return actions === undefined ? intro : <Flow wrap split align="start" gap={3}>{intro}{actions}</Flow>
+}
+
+export const SettingsPanel = (props: SettingsProps) => (
+  <Card variant="panel">
+    {panelHeading(props)}
+    {props.children}
+  </Card>
+)
 
 type Caption = { label: string; hint?: string; help?: ReactNode; helpWidth?: string }
 type FieldOptions = Caption & { action?: ReactNode; className?: string }
@@ -95,6 +131,10 @@ export const TextField = ({
   <Input {...input} onChange={event => onValue(event.target.value)} />,
 )
 
+type PasswordProps = Omit<TextFieldProps, "type" | "autoComplete"> & { token?: boolean }
+export const PasswordField = ({ token, ...input }: PasswordProps) =>
+  <TextField type="password" autoComplete={token ? "off" : "new-password"} {...input} />
+
 // Identifiers are literal values, not prose. Keep case styling separate from
 // normalization: controlled inputs must preserve the user's in-progress text.
 const literalStyles = {
@@ -137,6 +177,16 @@ export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Ca
   )
 }
 
+type DeploymentOption = {
+  title: string
+  hint: ReactNode
+  state: { on: boolean; setOn: (on: boolean) => void }
+  children: ReactNode
+}
+
+export const DeploymentToggle = ({ state, children, ...caption }: DeploymentOption) =>
+  <OptionRow {...caption} checked={state.on} onChange={state.setOn} below={state.on && children} />
+
 type OptionProps = { title: ReactNode; hint?: ReactNode; below?: ReactNode } & (SwitchValue | { children: ReactNode })
 
 export function OptionRow(props: OptionProps) {
@@ -156,6 +206,15 @@ export function OptionRow(props: OptionProps) {
     </Flow>
   )
 }
+
+// A native submit keeps Enter and constraint validation, but client
+// actions never navigate, including on a rejected or cancelled request.
+type ActionFormProps = React.PropsWithChildren<{ className: string; submit: () => void }>
+export const ActionForm = ({ submit, ...form }: ActionFormProps) =>
+  <form {...form} onSubmit={event => {
+    event.preventDefault()
+    submit()
+  }} />
 
 type Actions = Dismiss & {
   tools?: ReactNode

@@ -13,7 +13,7 @@ export function failure(response: Response): Promise<ApiError> {
   return responseError(response, message, `请求未通过（HTTP ${status}）`)
 }
 
-async function checked(path: string, init: RequestInit, chunk = false) {
+export async function checked(path: string, init?: RequestInit, chunk = false) {
   const response = await send(`/api${path}`, init)
   if (response.ok) return response
   if (chunk && response.status === 413) {

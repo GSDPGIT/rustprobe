@@ -1,3 +1,4 @@
+import { choiceButton } from "@/components/QuickControls"
 import { Flow } from "@/components/ui/layout"
 import { Modal } from "@/components/ui/ModalFrame"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
@@ -8,6 +9,12 @@ import { Download, Upload } from "lucide-react"
 import { EditorForm, useFileChoice, fieldBody, OptionRow, TEXT_BOX } from "@/components/FieldKit"
 import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
+
+const tabStyle = {
+  base: "flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors",
+  on: "bg-muted font-medium",
+  off: "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+}
 
 export type ThemeItem = {
   name: string; short: string; description: string; version: string; author: string; url: string
@@ -131,12 +138,11 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
         <Flow column align="stretch" gap={4} className="min-h-0 flex-1 sm:flex-row">
           {tabbed && (
             <nav className="-mx-1 flex shrink-0 gap-1 overflow-x-auto px-1 pb-1 sm:mx-0 sm:w-48 sm:flex-col sm:overflow-y-auto sm:px-0">
-              {sections.map((sec, idx) => (
-                <button key={idx} type="button" aria-current={idx === sectionIdx} onClick={() => setSectionIdx(idx)}
-                  className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-left text-sm transition-colors ${idx === sectionIdx ? "bg-muted font-medium" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"}`}>
+              {sections.map((sec, idx) => choiceButton(tabStyle, idx, idx === sectionIdx, () => setSectionIdx(idx),
+                <>
                   <span className="whitespace-nowrap sm:whitespace-normal">{sec.label}</span>
                   {sec.fields.some(dirty) && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-primary" title="有改动" />}
-                </button>
+                </>, "tab"
               ))}
             </nav>
           )}

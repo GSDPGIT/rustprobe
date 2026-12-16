@@ -6,7 +6,7 @@ import { memo, useId, useMemo, useState, type ReactNode } from "react"
 import { Search } from "lucide-react"
 import { itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
-import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/controlClient"
+import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/fleetClient"
 
 function useSearchText() {
   const [value, onChange] = useState("")
@@ -192,7 +192,7 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
 
 type FlagChoice = { code: string; pinned: boolean; auto?: string; onPick: (nextPin: string) => void }
 
-export function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
+function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
   const title = code
     ? `${regionName(code)}（${pinned ? "手动指定国旗" : "按 IP 自动识别"}）· 点击修改国旗`
     : "未识别地区 · 点击手动指定国旗"
@@ -258,3 +258,11 @@ export const nameText = (name: string) =>
     if (visualLen(chunk) > 8) return <span key={i} className="wrap-anywhere [word-break:normal]">{parts}</span>
     return chunk.includes("-") ? <span key={i} className="whitespace-nowrap">{chunk}</span> : parts
   })
+
+// Both tables reserve the same figure-space before the flag, including the
+// operator picker when the country is not known yet.
+export function nodeHeading(name: string, code: string, pinned: boolean, edit?: Pick<FlagChoice, "auto" | "onPick">) {
+  const flag = edit ? <QuickFlagPicker {...edit} code={code} pinned={pinned} />
+    : code && <CountryBadge code={code} pinned={pinned} />
+  return <div className="font-medium text-balance break-keep">{nameText(name)}{flag && "\u2007"}{flag}</div>
+}

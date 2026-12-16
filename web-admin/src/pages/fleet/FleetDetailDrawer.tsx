@@ -51,6 +51,14 @@ const MetricTile = ({ icon: Icon, label, compact, reading, children }: React.Pro
   </Stack>
 )
 
+const cpuDetails = ({ load, cpu_steal: steal, cpu_iowait: wait }: NonNullable<Node["metrics"]>) => (
+  <Flow wrap align="stretch" gap={0} className="tnum gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+    <span>负载 {load.map(n => n.toFixed(2)).join(" / ")}</span>
+    {steal !== undefined && <span className={levelTextClass(steal, 10, 25)}>超售 Steal {steal.toFixed(1)}%</span>}
+    {wait !== undefined && <span>IOWait {wait.toFixed(1)}%</span>}
+  </Flow>
+)
+
 export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes: Node[]; site: string; onOpenOps?: (node: Node) => void; onRefresh?: () => void; onClose: () => void }) {
   const node = p.nodes.find((n) => n.id === p.nodeId) ?? p.initialNode
   const { metrics: m, mute_until: until = 0 } = node
@@ -60,8 +68,10 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
   const [probing, probe] = useDialogSave()
   const memCap = m?.mem_total || node.mem_total || 0
   const swapCap = m?.swap_total || node.swap_total || 0
-  const memPct = m && memCap > 0 ? Math.min(100, (m.mem_used / memCap) * 100) : 0
-  const swapPct = m && swapCap > 0 ? Math.min(100, (m.swap_used / swapCap) * 100) : 0
+  const occupied = (bytes: number | undefined, capacity: number) =>
+    bytes !== undefined && capacity > 0 ? Math.min(100, (bytes / capacity) * 100) : 0
+  const memPct = occupied(m?.mem_used, memCap)
+  const swapPct = occupied(m?.swap_used, swapCap)
 
   const doReprobe = () => probe(async () => {
     const r = await reprobeNode(node.id)
@@ -103,13 +113,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
           }>
             {m && <UsageBar percent={m.cpu} warn={75} crit={90} />}
             <div className="truncate text-xs text-muted-foreground" title={node.cpu_name}>{node.cpu_name || "未知型号"}{node.cpu_cores > 0 && <span className="tnum"> · {node.cpu_cores} 核</span>}</div>
-            {m && (
-              <Flow wrap align="stretch" gap={0} className="tnum gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                <span>负载 {m.load.map((v) => v.toFixed(2)).join(" / ")}</span>
-                {m.cpu_steal !== undefined && <span className={levelTextClass(m.cpu_steal, 10, 25)}>超售 Steal {m.cpu_steal.toFixed(1)}%</span>}
-                {m.cpu_iowait !== undefined && <span>IOWait {m.cpu_iowait.toFixed(1)}%</span>}
-              </Flow>
-            )}
+            {m && cpuDetails(m)}
           </MetricTile>
 
           <MetricTile icon={MemoryStick} label="内存与交换分区" reading={

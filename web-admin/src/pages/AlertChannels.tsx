@@ -1,8 +1,9 @@
+import { choiceButton } from "@/components/QuickControls"
 import { Flow, Columns, Stack, Tracks } from "@/components/ui/layout"
-import { Badge, Button, Card, Input, Switch, SettingsPanel } from "@/components/ui"
+import { Badge, Button, Card, Input, Switch } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { CalendarClock, ChevronRight, FileText, Send } from "lucide-react"
-import { Disclosure, SegmentField, foldSection, fieldBody, MultilineField, OptionRow, Segments, TextField } from "@/components/FieldKit"
+import { Disclosure, SegmentField, foldSection, fieldBody, MultilineField, OptionRow, Segments, TextField, SettingsPanel } from "@/components/FieldKit"
 import { NodePicker } from "@/components/ScopePickers"
 import { api, batchNodes, groupsOf, useStaticNodes } from "@/lib/controlClient"
 import { savedNotice, showFailure, useDialogSave } from "@/lib/useDialogSave"
@@ -10,6 +11,12 @@ import { NOTIFY_BASE_RULES, NOTIFY_RESOURCE_RULES, normalizeNotifyPatch, notific
 import { AlertLogsPanel } from "./alerts/AlertLogsPanel"
 import { MultiChannelMatrix, splitCsvList } from "./alerts/ChannelMatrixPanel"
 import { WebPushFold } from "./alerts/WebPushPanel"
+
+const chipStyle = {
+  base: "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+  on: "border-primary/40 bg-primary/12 font-medium text-primary",
+  off: "border-border bg-muted/40 text-muted-foreground hover:text-foreground",
+}
 
 const VARS_HINT = "{{title}} {{message}} {{node}} {{event}} {{site}} {{time}}"
 const SAMPLE_VARS = { title: "🔴 香港 · 甲商家 离线", message: "最后上报 09-15 20:13 +08:00", node: "香港 · 甲商家", event: "offline", time: "09-15 20:16 +08:00" }
@@ -154,22 +161,20 @@ export default function Notify() {
         <>
           <MultiChannelMatrix />
           <WebPushFold />
-          <Card variant="panel">
-            <Flow wrap split align="start" gap={3}>
-              <div>
-                <Flow><CalendarClock className="size-4 text-muted-foreground" /><h3 className="text-sm font-medium">每日 / 每周舰队管家简报</h3></Flow>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。</p>
-              </div>
-              <Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
+          <SettingsPanel relaxed
+            title="每日 / 每周舰队管家简报"
+            icon={<CalendarClock className="size-4 text-muted-foreground" />}
+            description="按站点时区定时汇总全站节点在线率、本期总流量消耗、即将到期账单与月度成本折算，投递至订阅了「定期简报」事件的通知通道。"
+            actions={<Button size="sm" variant="secondary" disabled={digestTesting} onClick={sendDigestTest}>
                 <Send className="size-3.5" /> {digestTesting ? "生成发送中…" : "立即发送测试简报"}
-              </Button>
-            </Flow>
+              </Button>}
+          >
             <Tracks gap={4} align="end" className="sm:grid-cols-[auto_10rem_1fr]">
               <SegmentField label="简报推送频率" value={digestSched} onPick={(v) => set("digest_schedule", v)} options={[{ key: "off", label: "关闭" }, { key: "daily", label: "每日简报" }, { key: "weekly", label: "每周一简报" }]} />
               <TextField label="推送整点（0–23 时）" {...digestHour} />
               <div><Button size="sm" onClick={saveDigest}>保存简报配置</Button></div>
             </Tracks>
-          </Card>
+          </SettingsPanel>
 
           <NodeNotifyMatrix {...fleet} />
 
@@ -197,13 +202,14 @@ export default function Notify() {
                 <Input value={get("notify_groups")} onChange={(e) => set("notify_groups", e.target.value)} placeholder="留空 = 全部节点分组，如 主力线路,香港节点" />
                 {allGroups.length > 0 && (
                   <Flow wrap align="stretch" gap={1.5}>
-                    {allGroups.map((g) => {
-                      const on = pickedGroups.some((x) => x.toLowerCase() === g.toLowerCase())
-                      return (
-                        <button key={g} type="button" onClick={() => set("notify_groups", (on ? pickedGroups.filter((x) => x.toLowerCase() !== g.toLowerCase()) : [...pickedGroups, g]).join(","))} className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors ${on ? "border-primary/40 bg-primary/12 font-medium text-primary" : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"}`}>
-                          {on ? "✓ " : "+ "}{g}
-                        </button>
-                      )
+                    {allGroups.map(group => {
+                      const name = group.toLowerCase()
+                      const selected = pickedGroups.some(x => x.toLowerCase() === name)
+                      const toggle = () => {
+                        const next = selected ? pickedGroups.filter(x => x.toLowerCase() !== name) : [...pickedGroups, group]
+                        set("notify_groups", next.join(","))
+                      }
+                      return choiceButton(chipStyle, group, selected, toggle, (selected ? "✓ " : "+ ") + group)
                     })}
                     {get("notify_groups").trim() !== "" && <button type="button" onClick={() => set("notify_groups", "")} className="rounded-full px-2 py-0.5 text-[11px] text-muted-foreground underline hover:text-foreground">清空（全部分组）</button>}
                   </Flow>

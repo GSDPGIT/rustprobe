@@ -67,8 +67,7 @@ export function ServicesSection({ services }: { services?: ServiceStatus[] }) {
 
 export function SecurityPostureSection({ netDiag, rblHits, sshFailed, sshStatus }: { netDiag?: string; rblHits?: string[]; sshFailed?: number | null; sshStatus?: "file" | "journal" | "unavailable" }) {
   const showDiag = Boolean(netDiag && netDiag !== "ok"), showRbl = Boolean(rblHits?.length), showSsh = Boolean(sshStatus) || (typeof sshFailed === "number" && sshFailed > 0)
-  if (!showDiag && !showRbl && !showSsh) return null
-  return (
+  return !showDiag && !showRbl && !showSsh ? null : (
     <SettingsSection space={2}>
       <SectionHeader icon={<ShieldAlert className="size-3.5" />} title="网络安全态势与审计" />
       <InfoCard className="flex flex-wrap items-center gap-2">
@@ -82,8 +81,7 @@ export function SecurityPostureSection({ netDiag, rblHits, sshFailed, sshStatus 
 
 export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: ZfsPool[]; ups?: UpsInfo | null }) {
   const showPve = Boolean(pve && (pve.lxc_total > 0 || pve.qemu_total > 0)), showZfs = Boolean(zfs?.length)
-  if (!showPve && !showZfs && !ups) return null
-  return (
+  return !showPve && !showZfs && !ups ? null : (
     <MetricGrid icon={<MemoryStick className="size-3.5" />} gap={2.5} title="Homelab 宿主机遥测 (PVE / ZFS / UPS)">
       {showPve && pve && (
         <InfoCard className="space-y-1">
@@ -112,8 +110,7 @@ export function HomelabSection({ pve, zfs, ups }: { pve?: PveInfo | null; zfs?: 
 }
 
 export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInfo[]; unlocks?: UnlockInfo[] }) {
-  if (!routes?.length && !unlocks?.length) return null
-  return (
+  return !routes?.length && !unlocks?.length ? null : (
     <SettingsSection>
       {routes && routes.length > 0 && (
         <Stack space={2}>
@@ -217,8 +214,7 @@ export function SmartSection({ smart }: { smart?: SmartInfo[] }) {
 
 export function ContainersSection({ containers, running, total }: { containers?: ContainerInfo[]; running?: number; total?: number }) {
   const rows = containers ?? [], totalCnt = total ?? rows.length, runningCnt = running ?? rows.filter((c) => c.state === "running").length
-  if (!rows.length && !totalCnt) return null
-  return (
+  return !rows.length && !totalCnt ? null : (
     <SettingsSection space={2.5}>
       <SectionHeader icon={<Box className="size-3.5" />} title="Docker / Podman 容器" right={statusCount("运行中", runningCnt, totalCnt)} />
       {rows.length > 0 && (

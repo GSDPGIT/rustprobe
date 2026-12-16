@@ -1,3 +1,4 @@
+import { attempt } from "./textInput.ts"
 import { bytes, cachedIntl, duration, money } from "../../../web-shared/units.ts"
 export { bytes, FOREVER, money } from "../../../web-shared/units.ts"
 
@@ -5,13 +6,8 @@ export const rate = (bps: number): string => `${bytes(bps)}/s`
 export const uptime = (secs: number) => duration(secs, "admin")
 
 export function displayNames(type: "currency" | "region") {
-  let names: Intl.DisplayNames
-  try {
-    names = new Intl.DisplayNames(["zh-CN"], { type })
-  } catch {
-    return () => undefined
-  }
-  return cachedIntl((code) => names.of(code))
+  const names = attempt(() => new Intl.DisplayNames(["zh-CN"], { type }))
+  return names ? cachedIntl((code) => names.of(code)) : () => undefined
 }
 
 const pad = (v: number) => String(Math.floor(v)).padStart(2, "0")

@@ -1,3 +1,4 @@
+import { attempt } from "@/lib/textInput"
 import { FlexItem, Flow, Stack } from "@/components/ui/layout"
 import { TooltipProvider } from "@/components/ui/HintBubble"
 import { Badge, Button, Skeleton } from "@/components/ui"
@@ -6,7 +7,7 @@ import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore 
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
-import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/controlClient"
+import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/fleetClient"
 import { useResource } from "@/lib/useCollection"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
 
@@ -55,15 +56,12 @@ function useRouteState() {
 
 const storageKey = "theme"
 function initialTheme(): ThemeChoice {
-  try {
-    const value = localStorage.getItem(storageKey)
-    if (value === "light" || value === "dark") return value
-  } catch { /* System preference is also the storage fallback. */ }
-  return "system"
+  const theme = attempt(() => localStorage.getItem(storageKey))
+  return theme === "light" || theme === "dark" ? theme : "system"
 }
 
 function applyTheme(dark: boolean) {
-  const root = document.documentElement
+  const { documentElement: root } = document
   if (root.classList.contains("dark") === dark) return
   const style = document.createElement("style")
   style.textContent = "*,*::before,*::after{transition:none!important}"
@@ -80,10 +78,10 @@ function useThemeToggle() {
   useEffect(() => applyTheme(isDark), [isDark])
   const { next, title, icon: Icon } = themes[choice]
   function step() {
-    try {
+    attempt(() => {
       if (next === "system") localStorage.removeItem(storageKey)
       else localStorage.setItem(storageKey, next)
-    } catch { /* Private browsing may deny local persistence. */ }
+    })
     setChoice(next)
   }
   return { title, Icon, isDark, step }
@@ -108,7 +106,7 @@ function popAuthError(): string {
   const hit = document.cookie.split("; ").find((c) => c.startsWith(`${COOKIE_KEY}=`))
   if (!hit) return ""
   document.cookie = `${COOKIE_KEY}=; Path=/admin; Max-Age=0${location.protocol === "https:" ? "; Secure" : ""}`
-  try { return decodeURIComponent(hit.slice(COOKIE_KEY.length + 1)) } catch { return "" }
+  return attempt(() => decodeURIComponent(hit.slice(COOKIE_KEY.length + 1))) ?? ""
 }
 
 // Consume the redirect notice at boot even when the session is already live.

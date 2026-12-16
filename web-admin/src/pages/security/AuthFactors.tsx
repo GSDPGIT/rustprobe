@@ -1,10 +1,10 @@
 import { Flow, Stack, Tiles, SettingsList } from "@/components/ui/layout"
 import { DialogFooter, Modal } from "@/components/ui/ModalFrame"
-import { Badge, Button, Card, Input, SettingsPanel } from "@/components/ui"
+import { Badge, Button, Input } from "@/components/ui"
 import { useMemo, useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react"
-import { ConfirmDialog, copy, fieldBody, TextField } from "@/components/FieldKit"
+import { ConfirmDialog, copy, fieldBody, TextField, ActionForm, SettingsPanel } from "@/components/FieldKit"
 import { api, type PasskeyItem, listReader } from "@/lib/controlClient"
 import { savedNotice, showFailure, useConfirmDelete, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { encodeQr, qrSvgPath } from "@/lib/qr"
@@ -47,8 +47,7 @@ export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: 
 
 function QrMatrix({ payload }: { payload: string }) {
   const path = useMemo(() => { try { return qrSvgPath(encodeQr(payload), 2) } catch { return null } }, [payload])
-  if (!path) return null
-  return (
+  return !path ? null : (
     <Flow fixed inline align="stretch" gap={0} className="rounded-xl border bg-white p-2.5 shadow-xs">
       <svg viewBox={`0 0 ${path.size} ${path.size}`} className="size-40 text-black" shapeRendering="crispEdges" role="img" aria-label="两步验证扫码二维码">
         <rect width={path.size} height={path.size} fill="#ffffff" /><path d={path.d} fill="#000000" />
@@ -62,8 +61,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
   const [label, setLabel] = useState(defaultPasskeyName)
   const [registering, register] = useDialogSave()
 
-  function bindDevice(e: React.FormEvent) {
-    e.preventDefault()
+  function bindDevice() {
     return register(async () => {
       await registerDevicePasskey(label)
       savedNotice("Passkey 已绑定，下次可直接面容或指纹登录", refresh)
@@ -96,7 +94,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
         </SettingsList>
       )}
       {passkeySupported() ? (
-        <form onSubmit={bindDevice} className="flex flex-wrap items-end gap-2">
+        <ActionForm submit={bindDevice} className="flex flex-wrap items-end gap-2">
           <TextField
             label="密钥备注名称"
             fieldClassName="min-w-48 flex-1"
@@ -106,7 +104,7 @@ export function PasskeysCard({ onChanged }: { onChanged: () => void }) {
             placeholder="例如 MacBook Touch ID"
           />
           <Button type="submit" size="sm" className="h-9" disabled={registering}><Plus className="size-4" />{registering ? "等待系统验证…" : "添加此设备的 Passkey"}</Button>
-        </form>
+        </ActionForm>
       ) : <p className="text-xs text-muted-foreground">当前环境不支持 WebAuthn，请通过 HTTPS 域名或 localhost 访问后台以绑定 Passkey。</p>}
       {toRemove && <ConfirmDialog title={`移除 Passkey「${toRemove.name}」？`} description="移除后该通行密钥将无法用于登录后台，你仍可使用其它登录方式。" confirmLabel="移除密钥" {...deletion} />}
     </SettingsPanel>
@@ -122,8 +120,7 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
     setEnroll(await api<{ secret: string; otpauth_url: string }>("/auth/totp/setup", { method: "POST", body: "{}" }))
     setOtp("")
   })
-  function verifyEnroll(e: React.FormEvent) {
-    e.preventDefault()
+  function verifyEnroll() {
     if (!enroll) return
     const digits = otp.trim().replace(/\s+/g, "")
     if (!/^\d{6}$/.test(digits)) return void showFailure("请输入验证器 App 生成的 6 位数字验证码")
@@ -140,15 +137,13 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
   })
 
   return (
-    <Card variant="panel">
-      <Flow wrap split align="start" gap={3}>
-        <div>
-          <Flow><h3 className="text-sm font-medium">两步验证（TOTP 2FA）</h3><Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge></Flow>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">开启后，使用应急密码登录后台时需额外校验 6 位动态口令（兼容 Google / Microsoft Authenticator、1Password、iCloud 密码等）或一次性恢复码。</p>
-        </div>
-        {enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmTurnOff(true)}>关闭两步验证</Button>
+    <SettingsPanel relaxed
+      title="两步验证（TOTP 2FA）"
+      adornment={<Badge variant={enabled ? "default" : "outline"}>{enabled ? "已开启" : "未开启"}</Badge>}
+      description="开启后，使用应急密码登录后台时需额外校验 6 位动态口令（兼容 Google / Microsoft Authenticator、1Password、iCloud 密码等）或一次性恢复码。"
+      actions={enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmTurnOff(true)}>关闭两步验证</Button>
           : !enroll && <Button size="sm" disabled={busy} onClick={beginEnroll}><ShieldCheck className="size-4" /> 开启两步验证</Button>}
-      </Flow>
+    >
       {!enabled && enroll && (
         <Stack className="rounded-xl border bg-muted/25 p-4">
           <Flow column align="start" gap={4} className="sm:flex-row">
@@ -162,7 +157,7 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
                   <Button size="xs" variant="ghost" type="button" onClick={() => copy(enroll.otpauth_url, "已复制 otpauth:// 链接")}>复制 URI</Button>
                 </Flow>
               </Stack>
-              <form onSubmit={verifyEnroll} className="space-y-2.5 pt-1">
+              <ActionForm submit={verifyEnroll} className="space-y-2.5 pt-1">
                 {fieldBody({ label: "2. 输入 App 显示的 6 位动态验证码完成绑定" },
                   <Flow wrap>
                     <Input inputMode="numeric" autoComplete="one-time-code" maxLength={6} placeholder="123456" className="tnum w-36 bg-background tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
@@ -170,7 +165,7 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
                     <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEnroll(null)}>取消</Button>
                   </Flow>
                 )}
-              </form>
+              </ActionForm>
             </Stack>
           </Flow>
         </Stack>
@@ -191,6 +186,6 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
           </DialogFooter>
         </Modal>
       )}
-    </Card>
+    </SettingsPanel>
   )
 }

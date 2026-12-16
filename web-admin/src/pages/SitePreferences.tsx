@@ -14,7 +14,7 @@ export { Update } from "./ReleaseCenter"
 const ICON_CAP = 20 * 1024
 const dataUrlSize = (u: string) => Math.floor(((u.length - u.indexOf(",") - 1) * 3) / 4)
 
-function drawSquare(img: HTMLImageElement, px: number, bg: string | null, mime: string, quality?: number) {
+function drawSquare(img: HTMLImageElement, px: number, bg?: string) {
   const c = document.createElement("canvas")
   c.width = c.height = px
   const g = c.getContext("2d")!
@@ -23,21 +23,25 @@ function drawSquare(img: HTMLImageElement, px: number, bg: string | null, mime: 
   const h = img.naturalHeight || px
   const scale = px / Math.max(w, h)
   g.drawImage(img, (px - w * scale) / 2, (px - h * scale) / 2, w * scale, h * scale)
-  return c.toDataURL(mime, quality)
+  return c
 }
 
 async function buildIconPair(file: File) {
   const blobUrl = URL.createObjectURL(file)
   try {
-    const img = new Image()
-    img.src = blobUrl
+    const img = Object.assign(new Image(), { src: blobUrl })
     await img.decode().catch(() => { throw new Error("这张图片打不开，换一张 PNG、SVG 或 ICO 试试") })
     const favicon = file.type === "image/svg+xml" && file.size <= ICON_CAP
       ? await new Promise<string>((ok, fail) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => fail(new Error("读取图片失败，请重新选择")); r.readAsDataURL(file) })
-      : drawSquare(img, 64, null, "image/png")
-    let touch = drawSquare(img, 180, "#fff", "image/png")
-    for (let q = 0.9; dataUrlSize(touch) > ICON_CAP && q > 0.3; q -= 0.15) touch = drawSquare(img, 180, "#fff", "image/jpeg", q)
-    return { favicon, touch_icon: touch }
+      : drawSquare(img, 64).toDataURL()
+    // Reuse the same raster for JPEG quality retries instead of redrawing
+    // the potentially large original image on every step.
+    const touch = drawSquare(img, 180, "#fff")
+    let touch_icon = touch.toDataURL()
+    for (let q = 0.9; dataUrlSize(touch_icon) > ICON_CAP && q > 0.3; q -= 0.15) {
+      touch_icon = touch.toDataURL("image/jpeg", q)
+    }
+    return { favicon, touch_icon }
   } finally { URL.revokeObjectURL(blobUrl) }
 }
 
@@ -47,17 +51,19 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
   const siteIcon = useFileChoice("image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico")
   if (!s) return null
 
+  const zones = zonesOf(s)
   const hubOffset = Number(s.timezone_offset ?? 0)
   const browser = browserClock()
-  const matchedZone = hubZoneName(browser.zone, zonesOf(s))
+  const matchedZone = hubZoneName(browser.zone, zones)
   const siteBase = String(s.site_url || site || location.origin)
 
-  const applyIcons = (pair: { favicon: string; touch_icon: string }, okMsg: string) =>
-    save(pair, okMsg).then((ok) => {
-      const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-      if (ok && link) link.href = `/admin/favicon.svg?${Date.now()}`
-    })
+  async function applyIcons(pair: { favicon: string; touch_icon: string }, notice: string) {
+    if (!await save(pair, notice)) return
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    if (icon) icon.href = `/admin/favicon.svg?${Date.now()}`
+  }
 
+  const hasIcon = Boolean(s.favicon)
   const general = [
     {
       key: "site_name",
@@ -91,12 +97,14 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
     placeholder: "https://ghfast.top",
   }
 
-  const saveGeneral = () =>
-    void save({
+  const saveGeneral = async () => {
+    const saved = await save({
       site_name: str("site_name"), site_url: str("site_url").trim(), retention_days: String(s.retention_days || "30"),
       github_proxy: str("github_proxy"), timezone: str("timezone").trim(),
       origin_cdn_only: s.origin_cdn_only === "on" ? "on" : "off", public_page: s.public_page === "off" ? "off" : "on",
-    }).then((ok) => ok && onSaved())
+    })
+    if (saved) onSaved()
+  }
 
   return (
     <Stack>
@@ -105,16 +113,16 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
           {general.map(({ key, ...input }) => <TextField key={key} {...input} {...text(key)} />)}
           {fieldBody({ label: "站点图标", hint: "标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留" },
             <Flow>
-              {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
+              {!hasIcon && <span className="text-sm text-muted-foreground">默认</span>}
               <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
               <Button size="sm" variant="outline" onClick={siteIcon.open}><Upload /> 选择图标</Button>
-              {s.favicon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
+              {hasIcon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
               {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}
             </Flow>
           )}
           {fieldBody({ label: "时区", hint: `今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}` },
             <>
-              <ZoneInput zones={zonesOf(s)} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
+              <ZoneInput zones={zones} empty={`跟随系统（${str("timezone_system", "名称未知")}）`} value={str("timezone")} onChange={(v) => set("timezone", v)} />
               {unresolvedOf(s).includes(str("timezone")) && <p className="text-xs text-amber-600 dark:text-amber-400">{str("timezone")} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复</p>}
               {hubOffset !== browser.offset && (
                 <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">

@@ -1,3 +1,4 @@
+import { attempt } from "./textInput.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useRef, useSyncExternalStore } from "react"
 import { api, ApiError } from "./http.ts"
@@ -57,9 +58,10 @@ function connect() {
     }).finally(() => { loading = false })
   }
 
-  const startPolling = () => { poll ??= setInterval(pull, 5000) }
+  const reconnectMs = 5000
+  const startPolling = () => { poll ??= setInterval(pull, reconnectMs) }
   const stopPolling = () => {
-    clearInterval(poll)
+    if (poll !== undefined) clearInterval(poll)
     poll = undefined
   }
 
@@ -68,22 +70,19 @@ function connect() {
     watchdog = setTimeout(() => {
       publish({ error: "实时数据中断，正在重新连接" })
       stream?.refresh()
-    }, 10_000)
+    }, 2 * reconnectMs)
   }
 
   function fallback() {
     clearTimeout(watchdog)
     startPolling()
-    retry = setTimeout(dial, 5000)
+    retry = setTimeout(dial, reconnectMs)
   }
 
   function dial() {
-    let current: WebSocket
-    try {
-      current = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`)
-    } catch {
-      return startPolling()
-    }
+    const scheme = location.protocol === "https:" ? "wss" : "ws"
+    const current = attempt(() => new WebSocket(`${scheme}://${location.host}/api/ws`))
+    if (!current) return startPolling()
     arm()
     current.onmessage = event => {
       try {
@@ -137,10 +136,11 @@ export const useNodes = () => useFrame(() => snapshot)
 export const useNodesStatus = () => useFrame(() => status)
 export const useStaticNodes = () => {
   const stable = useRef<Projection | undefined>(undefined)
-  const { nodes } = useSyncExternalStore(subscribe, () => {
+  const select = () => {
     const current = staticSnapshot()
     if (stable.current?.sig !== current.sig) stable.current = current
     return stable.current
-  })
+  }
+  const { nodes } = useSyncExternalStore(subscribe, select)
   return { nodes, refresh: refreshNodes }
 }

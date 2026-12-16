@@ -3,7 +3,7 @@ import { Badge, Button } from "@/components/ui"
 import { useCallback, useState } from "react"
 import { Pencil, Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { SegmentField, LiteralField, CatalogField, foldSection, TextField } from "@/components/FieldKit"
+import { SegmentField, LiteralField, CatalogField, foldSection, PasswordField } from "@/components/FieldKit"
 import { checkNodeRbl, createDdnsRule, deleteDdnsRule, listDdnsRules, syncDdnsRule, updateDdnsRule, type DdnsIpMode, type DdnsProvider, type DdnsRule, type Node } from "@/lib/controlClient"
 import { showFailure, useDialogSave, usePendingAction } from "@/lib/useDialogSave"
 import { StatusPill } from "./fleetUi"
@@ -128,11 +128,9 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
               placeholder={meta.zonePh}
             />
           </Columns>
-          <TextField
+          <PasswordField token
             label={meta.tokenLbl}
             hint={draft.id ? "留空保持原加密凭证不变" : "加密存储于 Hub 数据库"}
-            type="password"
-            autoComplete="off"
             value={draft.token}
             onValue={(value) => patch("token", value)}
             placeholder={draft.id ? "••••••••" : meta.tokenPh}

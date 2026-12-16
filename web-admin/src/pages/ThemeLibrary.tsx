@@ -1,12 +1,12 @@
 import { FlexItem, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Modal } from "@/components/ui/ModalFrame"
-import { SettingsPanel, Badge, Button, Card, Input } from "@/components/ui"
+import { Badge, Button, Card, Input } from "@/components/ui"
 import { writeSettings } from "@/lib/siteOptions"
 import { savedNotice, showFailure, usePendingAction } from "@/lib/useDialogSave"
 import { useState } from "react"
 import { useCollection } from "@/lib/useCollection"
 import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
-import { useFileChoice, ConfirmDialog, Help } from "@/components/FieldKit"
+import { useFileChoice, ConfirmDialog, Help, ActionForm, SettingsPanel } from "@/components/FieldKit"
 import { api, configFields, upload } from "@/lib/controlClient"
 import { type ThemeItem, ThemeSettingsDialog } from "@/pages/themes/ThemeSettingsDialog"
 
@@ -61,9 +61,7 @@ export default function Themes() {
       try { await api(`/themes/${it.short}`, { method: "DELETE" }); savedNotice(`已删除 ${it.name}`, loadList) } finally { setRemoving(null) }
     })
 
-  if (!items) return null
-
-  return (
+  return !items ? null : (
     <Stack>
       <SettingsPanel title="安装主题"
         tight
@@ -75,12 +73,12 @@ export default function Themes() {
         </>}
         description="主题代码在访客浏览器中执行，请只安装可信来源。"
       >
-        <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); installFrom("github", () => api("/theme-install", { method: "POST", body: JSON.stringify({ url: repoUrl.trim() }) })) }}>
+        <ActionForm className="flex flex-wrap gap-2" submit={() => installFrom("github", () => api("/theme-install", { method: "POST", body: JSON.stringify({ url: repoUrl.trim() }) }))}>
           <Input value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} disabled={Boolean(job)} inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false} placeholder="主题 GitHub 仓库地址" aria-label="主题 GitHub 仓库地址" className="h-8 flex-1 basis-60" />
           <Button size="sm" type="submit" disabled={Boolean(job) || !repoUrl.trim()}><Download /> {job === "github" ? "安装中…" : "从 GitHub 安装"}</Button>
           <Button size="sm" type="button" variant="outline" disabled={Boolean(job)} onClick={archive.open}><Upload /> {job === "upload" ? "安装中…" : "上传主题包"}</Button>
           {archive.input(f => installFrom("upload", () => upload<{ theme: ThemeItem }>("/themes", f)))}
-        </form>
+        </ActionForm>
       </SettingsPanel>
 
       <Columns gap={3} className="items-start">

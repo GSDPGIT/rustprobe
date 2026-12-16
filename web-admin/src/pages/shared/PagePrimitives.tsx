@@ -41,14 +41,14 @@ export const CopyCommand = ({ command, secondary }: { command: string; secondary
   </Button>
 )
 
-export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", platformOptions, hint, command, placeholder, commandClass = "", actions }: {
+export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", windows = "Windows", hint, command, placeholder, commandClass = "", actions }: {
   title?: ReactNode; platform: CommandPlatform; onPlatformChange: (next: CommandPlatform) => void; platformLabel?: string
-  platformOptions: { key: CommandPlatform; label: string }[]; hint?: ReactNode; command: string; placeholder?: string; commandClass?: string; actions?: ReactNode
+  windows?: string; hint?: ReactNode; command: string; placeholder?: string; commandClass?: string; actions?: ReactNode
 }) => (
   <Stack space={2.5}>
     <Flow wrap split>
       {title ? <h3 className="text-sm font-medium">{title}</h3> : hint && <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p>}
-      <Segments label={platformLabel} options={platformOptions} value={platform} onPick={onPlatformChange} />
+      <Segments label={platformLabel} options={[{ key: "unix", label: "Linux / macOS / BSD" }, { key: "windows", label: windows }]} value={platform} onPick={onPlatformChange} />
     </Flow>
     {title && hint && <p className="text-xs text-muted-foreground">{hint}</p>}
     <Command className={`${commandClass} ${command ? "" : "text-muted-foreground"}`}>{command || placeholder}</Command>

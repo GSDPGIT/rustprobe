@@ -1,4 +1,5 @@
-import { api, failure, send } from "./http.ts"
+import { readJson } from "./textInput.ts"
+import { api, checked } from "./http.ts"
 import type * as Contract from "./types.ts"
 
 export const jsonInit = (method: string, body?: unknown): RequestInit => ({
@@ -8,11 +9,9 @@ export const jsonInit = (method: string, body?: unknown): RequestInit => ({
 
 function unwrapList<T>(raw: unknown, ...keys: string[]): T[] {
   if (Array.isArray(raw)) return raw as T[]
-  if (raw && typeof raw === "object") {
-    const rec = raw as Record<string, unknown>
-    for (const key of keys) if (Array.isArray(rec[key])) return rec[key] as T[]
-  }
-  return []
+  const record = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}
+  const key = keys.find(name => Array.isArray(record[name]))
+  return key === undefined ? [] : record[key] as T[]
 }
 
 export const listReader = <T>(path: string, ...keys: string[]) =>
@@ -55,9 +54,8 @@ export async function saveIncident({ id, node_ids }: Partial<Contract.IncidentIt
   else await incidents.update(id, payload)
 }
 
-export async function fetchFxRates(): Promise<Contract.FxRates | null> {
-  try {
-    const payload = await api<Record<string, unknown>>("/rates")
+export const fetchFxRates = () =>
+  api<Record<string, unknown>>("/rates").then((payload): Contract.FxRates | null => {
     const rawMap = payload?.rates
     if (!rawMap || typeof rawMap !== "object") return null
     const parsed: Record<string, number> = {}
@@ -71,10 +69,7 @@ export async function fetchFxRates(): Promise<Contract.FxRates | null> {
     const src = payload.source
     const source: Contract.FxRates["source"] = src === "live" || src === "cache" || src === "fallback" ? src : "live"
     return { base: "USD", rates: parsed, source }
-  } catch {
-    return null
-  }
-}
+  }).catch(() => null)
 
 export const listPathProbeNodes = (signal?: AbortSignal) =>
   api<{ nodes: Contract.PathProbeNode[] }>("/path-probes", { signal }).then((r) => r.nodes)
@@ -102,66 +97,20 @@ export const updateUser = async (id: number, body: Contract.PanelUserPayload): P
 }
 export const deleteUser = usersClient.remove
 
-const watchesClient = crudApi<Contract.DomainWatch, Contract.DomainWatchPayload>("/domain-watches", "watches", "domain_watches")
-export const listDomainWatches = watchesClient.list
-export const createDomainWatch = watchesClient.create
-export const updateDomainWatch = watchesClient.update
-export const deleteDomainWatch = watchesClient.remove
+export const {
+  list: listDomainWatches,
+  create: createDomainWatch,
+  update: updateDomainWatch,
+  remove: deleteDomainWatch,
+} = crudApi<Contract.DomainWatch, Contract.DomainWatchPayload>("/domain-watches", "watches", "domain_watches")
 export const checkDomainWatch = (id: number) => api<Contract.DomainWatch | { ok?: boolean }>(`/domain-watches/${id}/check`, jsonInit("POST"))
 
-const pushClient = crudApi<Contract.PushCheck, Contract.PushCheckPayload, Contract.PushCheckUpdatePayload>("/push-checks", "checks", "push_checks")
-export const listPushChecks = pushClient.list
-export const createPushCheck = pushClient.create
-export const updatePushCheck = pushClient.update
-export const deletePushCheck = pushClient.remove
-
-export function pushCheckCurl(site: string, check: Pick<Contract.PushCheck, "token" | "push_url" | "url">): string {
-  const origin = site.replace(/\/$/, "")
-  const raw =
-    check.push_url?.trim() ||
-    check.url?.trim() ||
-    `${origin}/api/push/${check.token?.trim() || "<TOKEN>"}`
-  const resolved = raw.startsWith("/") ? `${origin}${raw}` : raw
-  return `curl -fsS "${resolved.includes("?") ? resolved : `${resolved}?status=ok`}"`
-}
-
-const shSingleQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
-
-export function pushCheckE2EScript(origin: string, token: string, targetUrl = "https://www.google.com/generate_204"): string {
-  const base = origin.replace(/\/$/, "")
-  const raw = token.trim()
-  const endpoint = /^https?:\/\//.test(raw)
-    ? raw.split("?")[0]
-    : raw.startsWith("/")
-      ? `${base}${raw.split("?")[0]}`
-      : `${base}/api/push/${raw || "<TOKEN>"}`
-  const target = targetUrl.trim() || "https://www.google.com/generate_204"
-  return [
-    "#!/usr/bin/env bash",
-    "# RustProbe 家庭→中转→落地 HTTP/TLS/Reality 端到端探测脚本（建议每 60s 执行）",
-    `TARGET=${shSingleQuote(target)}`,
-    `PUSH_URL=${shSingleQuote(endpoint)}`,
-    '# 如需经本地代理 / Reality / Clash 出站，取消下行注释：',
-    '# PROXY="socks5h://127.0.0.1:10808"',
-    'CURL_ARGS=(-o /dev/null -sS --max-time 8 -w "%{http_code} %{time_total}")',
-    '[ -n "${PROXY:-}" ] && CURL_ARGS+=(-x "$PROXY")',
-    "",
-    'OUT=$(LC_ALL=C curl "${CURL_ARGS[@]}" "$TARGET" 2>/dev/null)',
-    "RC=$?",
-    'CODE=$(printf "%s" "$OUT" | awk \'{print $1}\')',
-    'MS=$(LC_ALL=C printf "%s" "$OUT" | awk \'{printf "%.0f", ($2 + 0) * 1000}\')',
-    "",
-    'if [ "$RC" -eq 0 ] && [ -n "$CODE" ] && [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]; then',
-    '  curl -fsS --max-time 6 "${PUSH_URL}?status=ok&ping=${MS}" >/dev/null',
-    "else",
-    '  MSG=$([ "$RC" -ne 0 ] && echo "curl_err_${RC}" || echo "http_${CODE:-0}")',
-    '  curl -fsS --max-time 6 "${PUSH_URL}?status=fail&ping=${MS:-0}&msg=${MSG}" >/dev/null',
-    "fi",
-    "",
-    "# 1) crontab 每 60s 调度: * * * * * /usr/local/bin/rustprobe-e2e-probe.sh >/dev/null 2>&1",
-    "# 2) 或使用 systemd timer (OnUnitActiveSec=60s) 定时触发上述脚本",
-  ].join("\n")
-}
+export const {
+  list: listPushChecks,
+  create: createPushCheck,
+  update: updatePushCheck,
+  remove: deletePushCheck,
+} = crudApi<Contract.PushCheck, Contract.PushCheckPayload, Contract.PushCheckUpdatePayload>("/push-checks", "checks", "push_checks")
 
 const ddnsClient = crudApi<Contract.DdnsRule, Contract.DdnsRulePayload, Partial<Contract.DdnsRulePayload>>("/ddns-rules", "rules", "ddns_rules")
 export const listDdnsRules = async (nodeId?: number) => {
@@ -177,19 +126,17 @@ export const syncDdnsRule = (id: number) =>
 export const checkNodeRbl = (id: number) =>
   api<{ ok?: boolean; rbl_hits?: string[]; hits?: string[]; checked_at?: number }>(`/nodes/${id}/rbl-check`, jsonInit("POST"))
 
-const subsClient = crudApi<Contract.StatusSubscriber, never>("/admin/status-subscribers", "subscribers", "status_subscribers")
-export const listStatusSubscribers = subsClient.list
-export const deleteStatusSubscriber = subsClient.remove
+export const {
+  list: listStatusSubscribers,
+  remove: deleteStatusSubscriber,
+} = crudApi<Contract.StatusSubscriber, never>("/admin/status-subscribers", "subscribers", "status_subscribers")
 
 export async function exportGitops(format: Contract.GitopsFormat): Promise<string> {
-  const res = await send(`/api/admin/gitops/export?format=${encodeURIComponent(format)}`)
-  if (!res.ok) throw await failure(res)
+  const res = await checked(`/admin/gitops/export?format=${encodeURIComponent(format)}`)
   const raw = await res.text()
   if (format === "yaml" && raw.trimStart().startsWith("{")) {
-    try {
-      const obj = JSON.parse(raw) as { content?: string }
-      if (typeof obj.content === "string") return obj.content
-    } catch {}
+    const obj = readJson(raw)
+    if (obj && typeof obj === "object" && "content" in obj && typeof obj.content === "string") return obj.content
   }
   return raw
 }
@@ -206,58 +153,5 @@ export const subscribeWebPush = (body: { scope?: string; endpoint: string; keys:
   api<{ ok?: boolean }>("/webpush/subscribe", jsonInit("POST", { scope: "admin", ...body }))
 
 export const testWebPush = () => api<{ ok?: boolean; sent?: number }>("/webpush/test", jsonInit("POST"))
-
-export const scriptableEndpoint = (site: string) => `${site.replace(/\/$/, "")}/api/v1/scriptable.js`
-
-export function buildScriptableWidget(site: string, apiKey = "rustprobe_YOUR_WIDGET_KEY", siteTitle = "RustProbe"): string {
-  const origin = site.replace(/\/$/, "")
-  const token = apiKey.trim() || "rustprobe_YOUR_WIDGET_KEY"
-  const title = siteTitle.trim() || "RustProbe"
-  return [
-    "// RustProbe iOS Scriptable 桌面小组件",
-    `const HUB_URL = ${JSON.stringify(origin)};`,
-    `const API_KEY = ${JSON.stringify(token)};`,
-    `const SITE_TITLE = ${JSON.stringify(title)};`,
-    "",
-    "const req = new Request(`${HUB_URL}/api/v1/widget`);",
-    "req.headers = { Authorization: `Bearer ${API_KEY}` };",
-    "req.timeoutInterval = 8;",
-    "const data = await req.loadJSON();",
-    "const nodes = Array.isArray(data.nodes) ? data.nodes : [];",
-    "const online = typeof data.summary?.online === 'number' ? data.summary.online : nodes.filter((n) => n.online).length;",
-    "const total = typeof data.summary?.total === 'number' ? data.summary.total : nodes.length;",
-    "",
-    "const w = new ListWidget();",
-    "w.backgroundColor = new Color('#0f172a');",
-    "w.setPadding(12, 14, 12, 14);",
-    "",
-    "const head = w.addText(`${data.site_name || SITE_TITLE} · ${online}/${total} 在线`);",
-    "head.font = Font.boldSystemFont(13);",
-    "head.textColor = new Color('#f8fafc');",
-    "w.addSpacer(6);",
-    "",
-    "for (const n of nodes.slice(0, 4)) {",
-    "  const row = w.addStack();",
-    "  row.layoutHorizontally();",
-    "  const dot = row.addText(n.online ? '● ' : '○ ');",
-    "  dot.font = Font.systemFont(11);",
-    "  dot.textColor = new Color(n.online ? '#10b981' : '#ef4444');",
-    "  const name = row.addText(n.name);",
-    "  name.font = Font.mediumSystemFont(11);",
-    "  name.textColor = new Color('#e2e8f0');",
-    "  name.lineLimit = 1;",
-    "  row.addSpacer();",
-    "  const cpu = n.metrics && typeof n.metrics.cpu === 'number' ? `${Math.round(n.metrics.cpu)}%` : '--';",
-    "  const stat = row.addText(cpu);",
-    "  stat.font = Font.monospacedSystemFont(11, 'regular');",
-    "  stat.textColor = new Color('#94a3b8');",
-    "  w.addSpacer(3);",
-    "}",
-    "",
-    "if (config.runsInWidget) Script.setWidget(w);",
-    "else await w.presentMedium();",
-    "Script.complete();",
-  ].join("\n")
-}
 
 export const triggerRemoteBackup = () => api<Contract.RemoteBackupResult>("/db/backup-remote", jsonInit("POST"))

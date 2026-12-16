@@ -1,11 +1,18 @@
+import { choiceButton } from "@/components/QuickControls"
 import { FlexItem, Flow } from "@/components/ui/layout"
 import { Skeleton } from "@/components/ui"
 import { lazy, memo, Suspense, useEffect, useRef } from "react"
 import { ArrowUpCircle, Bell, BookOpen, Database, Globe, Palette, Radio, Server, Settings, Shield } from "lucide-react"
-import { api, behind, useNodes, useStaticNodes, type UserRole } from "@/lib/controlClient"
+import { api, behind, useNodes, useStaticNodes, type UserRole } from "@/lib/fleetClient"
 import { FleetPage } from "@/pages/fleet/FleetPage"
 import { useResource } from "@/lib/useCollection"
 import type { Versions } from "@/pages/ReleaseCenter"
+
+const routeStyle = {
+  base: "flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors",
+  on: "bg-secondary font-medium",
+  off: "text-muted-foreground hover:bg-muted hover:text-foreground",
+}
 
 const fetchVersions = () => api<Versions>("/version")
 const loadSettings = () => import("@/pages/SitePreferences")
@@ -88,14 +95,12 @@ export function Admin(props: FrameProps) {
   return (
     <Flow column align="stretch" gap={6} className="md:flex-row">
       <nav ref={navEl} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
-        {routes.map(([to, label, Icon]) => {
-          const on = route === to
-          return (
-            <button key={to} onClick={() => go(to)} aria-current={on ? "page" : undefined} className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${on ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}>
-              <Icon className="size-4" />{label}{to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}
-            </button>
-          )
-        })}
+        {routes.map(([to, label, Icon]) => choiceButton(routeStyle, to, route === to, () => go(to),
+          <>
+            <Icon className="size-4" />{label}
+            {to === "/admin/update" && versions?.notice && <UpdateIndicator info={versions} />}
+          </>, "page"
+        ))}
       </nav>
       <FlexItem grow>
         <Suspense fallback={<Skeleton className="h-64" />}>{content}</Suspense>

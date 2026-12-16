@@ -2,7 +2,7 @@ import { SettingsList, Flow, Columns, Stack } from "@/components/ui/layout"
 import { Badge, Button, Input } from "@/components/ui"
 import { useCollection } from "@/lib/useCollection"
 import { Pencil, Plus, Trash2, Users } from "lucide-react"
-import { SegmentField, LiteralField, foldSection, ConfirmDialog, fieldBody, editorDialog, TextField } from "@/components/FieldKit"
+import { SegmentField, LiteralField, foldSection, ConfirmDialog, fieldBody, editorDialog, PasswordField } from "@/components/FieldKit"
 import { createUser, deleteUser, groupsOf, listUsers, normalizeGroupsCsv, updateUser, useStaticNodes, type PanelUser, type UserRole } from "@/lib/controlClient"
 import { type RowEditor, useDraft, useFormSave, useRowEditor, useConfirmDelete } from "@/lib/useDialogSave"
 
@@ -53,11 +53,9 @@ function UserEditorDialog({ initial, editing, knownGroups, onClose, onSaved }: R
           {...field("username")}
           placeholder="例如：ops-asia"
         />
-        <TextField
+        <PasswordField
           label={editing ? "重置密码（可选）" : "初始密码"}
           hint={editing ? "留空保持原密码不变；修改时至少 10 位" : "至少 10 位"}
-          type="password"
-          autoComplete="new-password"
           {...field("password")}
           placeholder={editing ? "••••••••••" : "至少 10 位密码"}
         />

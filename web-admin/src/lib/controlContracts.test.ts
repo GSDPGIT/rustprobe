@@ -137,16 +137,20 @@ eq(client.inGroup(groupRows, "none").length, 2)
 deq(client.inGroup(groupRows, "=none"), [{ group: "none" }])
 eq(client.inGroup(groupRows, "=东京").length, 2)
 
+const field = (key: string, type: string, value: unknown, meta: Record<string, unknown> = {}) =>
+  ({ key, type, default: value, ...meta })
+const choice = (key: string, value: string, ...values: string[]) =>
+  field(key, "select", value, { options: values.map(value => ({ value })) })
 const rawEntries = [
-  { type: "title", label: "外观" }, { key: "notice", type: "text", default: "" },
-  { key: "layout", type: "select", default: "grid", options: [{ value: "grid" }, { value: "table" }] },
-  { key: "refresh", type: "number", default: 5, min: 1, max: 60 }, { key: "dark", type: "boolean", default: false },
-  { key: "notice", type: "string", default: "duplicate" }, { key: "odd", type: "color", default: "#000" },
-  { key: "bare", type: "select", default: "a" }, { key: "blank", type: "select", default: "", options: [{ value: "" }, { value: "a" }] },
-  { key: "wrong", type: "boolean", default: "yes" }, { key: "range", type: "number", default: 0, min: 1 },
-  { key: "i18n", type: "string", default: "", label: { zh: "公告", en: "Notice" } },
-  { key: "hinted", type: "boolean", default: true, help: 1 },
-  { key: "labelled", type: "select", default: "a", options: [{ value: "a", label: { zh: "甲" } }] },
+  { type: "title", label: "外观" }, field("notice", "text", ""),
+  choice("layout", "grid", "grid", "table"),
+  field("refresh", "number", 5, { min: 1, max: 60 }), field("dark", "boolean", false),
+  field("notice", "string", "duplicate"), field("odd", "color", "#000"),
+  field("bare", "select", "a"), choice("blank", "", "", "a"),
+  field("wrong", "boolean", "yes"), field("range", "number", 0, { min: 1 }),
+  field("i18n", "string", "", { label: { zh: "公告", en: "Notice" } }),
+  field("hinted", "boolean", true, { help: 1 }),
+  field("labelled", "select", "a", { options: [{ value: "a", label: { zh: "甲" } }] }),
   "not a field", { type: "title" }, { type: "title", label: "空" }, { type: "title", label: "末尾" },
 ]
 deq(client.configForm(rawEntries).map((f) => (f.type === "title" ? `# ${f.label}` : f.key)), ["# 外观", "notice", "layout", "refresh", "dark"])
@@ -160,7 +164,7 @@ eq(client.fits(parsedFields[2], 61), false)
 deq(client.configOverrides(parsedFields, prevCfg, { ...mergedVals, refresh: 5, dark: true }), { legacy: 1, dark: true })
 deq(client.configOverrides(parsedFields, {}, Object.fromEntries(parsedFields.map((f) => [f.key, f.default]))), {})
 deq(
-  client.configSections(client.configForm([{ key: "a", type: "string", default: "" }, { type: "title", label: "空" }, { type: "title", label: "外观" }, { key: "b", type: "boolean", default: true }]))
+  client.configSections(client.configForm([field("a", "string", ""), { type: "title", label: "空" }, { type: "title", label: "外观" }, field("b", "boolean", true)]))
     .map((s) => [s.label, s.fields.map((f) => f.key)]),
   [["通用", ["a"]], ["外观", ["b"]]],
 )
@@ -371,14 +375,14 @@ for (const [k, l] of [["monthly", "月付"], ["yearly", "年付"], ["once", "买
 // Real web-theme/theme.json schema + legacy skin migration
 {
   const schema = [
-    { type: "title", label: "视觉与布局" }, { key: "show_summary", type: "boolean", default: true },
-    { key: "default_view", type: "select", default: "grid", options: [{ value: "grid" }, { value: "compact" }, { value: "table" }, { value: "matrix" }] },
-    { key: "show_billing", type: "boolean", default: true },
-    { key: "target_currency", type: "select", default: "CNY", options: [{ value: "CNY" }, { value: "USD" }, { value: "EUR" }, { value: "HKD" }, { value: "JPY" }, { value: "GBP" }] },
-    { key: "probe_strip_bars", type: "number", default: 24, min: 12, max: 60, step: 1 },
-    { type: "title", label: "外观与自定义" }, { key: "wallpaper_url", type: "string", default: "" },
-    { key: "probe_placeholder_title", type: "string", default: "OpenAI 响应" }, { key: "probe_placeholder_label", type: "string", default: "关闭" },
-    { key: "notice", type: "text", default: "" }, { key: "custom_css", type: "text", default: "" },
+    { type: "title", label: "视觉与布局" }, field("show_summary", "boolean", true),
+    choice("default_view", "grid", "grid", "compact", "table", "matrix"),
+    field("show_billing", "boolean", true),
+    choice("target_currency", "CNY", "CNY", "USD", "EUR", "HKD", "JPY", "GBP"),
+    field("probe_strip_bars", "number", 24, { min: 12, max: 60, step: 1 }),
+    { type: "title", label: "外观与自定义" }, field("wallpaper_url", "string", ""),
+    field("probe_placeholder_title", "string", "OpenAI 响应"), field("probe_placeholder_label", "string", "关闭"),
+    field("notice", "text", ""), field("custom_css", "text", ""),
   ]
   const secs = client.configSections(client.configForm(schema))
   deq(secs.map((s) => s.label), ["视觉与布局", "外观与自定义"])
@@ -590,11 +594,11 @@ await withFetch(async mock => {
   eq(hSum.lowestScore[0].node.id, 20); eq(hSum.topJitter[0].node.id, 20); eq(hSum.topLoss[0].node.id, 20)
 
   const pFields = client.configFields([
-    { key: "layout", type: "select", default: "s317", options: [{ value: "s317" }, { value: "s309" }] },
-    { key: "wallpaper_url", type: "string", default: "" },
-    { key: "wallpaper_blur", type: "number", default: 16, min: 0, max: 40 },
-    { key: "custom_css", type: "text", default: "" },
-    { key: "show_billing", type: "boolean", default: true },
+    choice("layout", "s317", "s317", "s309"),
+    field("wallpaper_url", "string", ""),
+    field("wallpaper_blur", "number", 16, { min: 0, max: 40 }),
+    field("custom_css", "text", ""),
+    field("show_billing", "boolean", true),
   ])
   const preset = client.buildSanitizedThemePreset("default", pFields, { layout: "s309", wallpaper_url: "https://cdn.example.com/bg.webp", wallpaper_blur: 12, custom_css: ".surface { border-radius: 14px; }", show_billing: false, api_token: "must-not-export" })
   const cfgObj = preset.theme_config as Record<string, unknown>

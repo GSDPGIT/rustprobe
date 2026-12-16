@@ -1,3 +1,4 @@
+import { ActionForm } from "@/components/FieldKit"
 import { Flow, Stack } from "@/components/ui/layout"
 import { Button, Card, Input, Label } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
@@ -47,14 +48,9 @@ export default function Login({ me, onDone, notice, clearNotice }: {
     } finally { setPending(null) }
   }
 
-  function submit(event: React.FormEvent) {
-    event.preventDefault()
-    void authenticate("password")
-  }
-
   const linkCls = "text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
 
-  const credentials = <form className="space-y-3" onSubmit={submit}>
+  const credentials = <ActionForm className="space-y-3" submit={() => authenticate("password")}>
     {subMode && (
       <Stack space={1.5} className="animate-in fade-in slide-in-from-top-1 duration-150">
         <Flow split gap={0}>
@@ -81,7 +77,7 @@ export default function Login({ me, onDone, notice, clearNotice }: {
     <Button type="submit" variant={pkOn ? "secondary" : "default"} className="w-full" disabled={!!pending || !pass || (subMode && !user.trim()) || (totpAsked && !totp.trim())}>
       {busy ? "验证中…" : showTotp ? "验证并登录" : "登录"}
     </Button>
-  </form>
+  </ActionForm>
 
   return (
     <Card className="w-full max-w-sm gap-5 p-6">
