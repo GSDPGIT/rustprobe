@@ -1,5 +1,5 @@
-import { Flow, Tiles } from "@/components/ui/layout"
-import { Card } from "@/components/ui"
+import { Flow, flow, Tiles } from "@/components/ui/layout"
+import { panelCard } from "@/components/ui"
 import { useMemo, type ReactNode } from "react"
 import { Activity, AlertTriangle, Share2, Wallet } from "lucide-react"
 
@@ -18,17 +18,12 @@ type SummaryProps = {
   truncate?: boolean
 }
 
-const SummaryCard = ({ label, action, title, value, detail, detailTitle, truncate }: SummaryProps) => (
-  <Card className="gap-1.5 px-4 py-3.5" title={title}>
-    <Flow split gap={0} className="text-xs text-muted-foreground">
-      <span>{label}</span>{action}
-    </Flow>
-    {value}
-    <div className={truncate ? "tnum truncate text-xs text-muted-foreground" : "tnum text-xs text-muted-foreground"} title={detailTitle}>
-      {detail}
-    </div>
-  </Card>
-)
+const SummaryCard = ({ label, action, title, value, detail, detailTitle, truncate }: SummaryProps) =>
+  panelCard({ className: "gap-1.5 px-4 py-3.5", title },
+    flow({ split: true, gap: 0, className: "text-xs text-muted-foreground" }, <span>{label}</span>, action),
+    value,
+    <div className={truncate ? "tnum truncate text-xs text-muted-foreground" : "tnum text-xs text-muted-foreground"} title={detailTitle}>{detail}</div>,
+  )
 
 type SummaryInput = {
   nodes: Node[]; site: string; fxRates: FxRates | null

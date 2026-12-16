@@ -1,4 +1,4 @@
-import { readUrl, readJson } from "./textInput.ts"
+import { inRange, readUrl, readJson } from "./textInput.ts"
 import type { ConfigField, ConfigTitle } from "./types.ts"
 
 const ALLOWED_TYPES = new Set<string>(["string", "text", "number", "boolean", "select"])
@@ -32,9 +32,7 @@ export function fits({ type, options, min, max }: ConfigField, value: unknown): 
   switch (type) {
     case "boolean": return typeof value === "boolean"
     case "select": return options?.some(item => item.value === value) ?? false
-    case "number":
-      return typeof value === "number" && Number.isFinite(value)
-        && (min === undefined || value >= min) && (max === undefined || value <= max)
+    case "number": return inRange(value, { min, max })
     default: return typeof value === "string"
   }
 }
@@ -58,13 +56,10 @@ function validEntry(item: unknown, seen: Set<string>): item is Entry {
 
 export function configForm(config: unknown): Entry[] {
   const seen = new Set<string>()
-  const entries: unknown[] = Array.isArray(config) ? config : []
-  const valid = entries.filter((item): item is Entry => validEntry(item, seen))
-  return valid.filter((item, idx) => {
-    if (item.type !== "title") return true
-    const following = valid[idx + 1]
-    return following !== undefined && following.type !== "title"
-  })
+  if (!Array.isArray(config)) return []
+  const valid = config.filter((item): item is Entry => validEntry(item, seen))
+  return valid.filter((item, idx) =>
+    item.type !== "title" || (idx + 1 < valid.length && valid[idx + 1].type !== "title"))
 }
 
 export const configFields = (config: unknown) => configForm(config).filter(item => item.type !== "title")
@@ -94,20 +89,15 @@ function projectFields(fields: readonly ConfigField[], source: Values, select: (
 
 export function configValues(fields: ConfigField[], saved: Values): Values {
   const resolved = projectFields(fields, saved, (f, value) => fits(f, value) ? value : f.default)
-  const layoutField = fields.find((f) => f.key === "layout")
-  const paletteField = fields.find((f) => f.key === "palette")
-  const legacyDeclared = fields.some((f) => f.key === "skin")
-  if (layoutField && paletteField && !legacyDeclared && !fits(layoutField, saved.layout) && typeof saved.skin === "string") {
-    const migrated = Object.hasOwn(LEGACY_SKIN_MAP, saved.skin)
-      ? LEGACY_SKIN_MAP[saved.skin]
-      : saved.skin && LEGACY_SKIN_MAP.rustprobe
-    if (migrated) {
-      if (fits(layoutField, migrated.layout)) resolved.layout = migrated.layout
-      if (!fits(paletteField, saved.palette) && fits(paletteField, migrated.palette)) {
-        resolved.palette = migrated.palette
-      }
-    }
-  }
+  const skin = saved.skin
+  if (typeof skin !== "string" || !skin || fields.some(f => f.key === "skin")) return resolved
+  const layout = fields.find(f => f.key === "layout")
+  const palette = fields.find(f => f.key === "palette")
+  if (!layout || !palette || fits(layout, saved.layout)) return resolved
+
+  const old = Object.hasOwn(LEGACY_SKIN_MAP, skin) ? LEGACY_SKIN_MAP[skin] : LEGACY_SKIN_MAP.rustprobe
+  if (fits(layout, old.layout)) resolved.layout = old.layout
+  if (!fits(palette, saved.palette) && fits(palette, old.palette)) resolved.palette = old.palette
   return resolved
 }
 

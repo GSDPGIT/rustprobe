@@ -22,6 +22,14 @@ export const itemDivider = <div className="my-1 h-px bg-border" />
 
 const preventFocus = (event: { preventDefault: () => void }) => event.preventDefault()
 
+// Position decorations relative to the actual input, not the surrounding label.
+export function adornedInput(props: React.ComponentProps<typeof Input>, trailing?: React.ReactNode,
+  leading?: React.ReactNode, className?: string) {
+  return <div className={className ? `relative ${className}` : "relative"}>
+    {leading}<Input {...props} />{trailing}
+  </div>
+}
+
 // Input and disclosure share an anchor: moving between them must not dismiss
 // the list or transfer focus to a menu item.
 export function PickerField({ shown, label, open, close, collapse = close, compact, leading, children, ...input }: React.ComponentProps<typeof Input> & {
@@ -35,14 +43,15 @@ export function PickerField({ shown, label, open, close, collapse = close, compa
     field.current?.focus()
     open()
   }
-  const anchor = <div className="relative">
-    {leading}
-    <Input {...input} ref={field} role="combobox" aria-expanded={shown} spellCheck={false} />
+  const indicator = `size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`
+  const anchor = adornedInput(
+    { ...input, ref: field, role: "combobox", "aria-expanded": shown, spellCheck: false },
     <button type="button" tabIndex={-1} aria-label={`选择${label}`} onMouseDown={toggle}
       className={`absolute inset-y-0 right-0 flex ${compact ? "w-8" : "w-9"} items-center justify-center text-muted-foreground`}>
-      <ChevronDown className={`size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`} />
-    </button>
-  </div>
+      <ChevronDown className={indicator} />
+    </button>,
+    leading,
+  )
   return <AnchorPanel anchor={anchor} open={shown} onOpenChange={next => next ? open() : close()}
     align={compact ? "end" : "start"} className={compact ? "w-56 p-1" : "w-(--radix-popover-trigger-width) p-1"}
     onOpenAutoFocus={preventFocus} onCloseAutoFocus={preventFocus} onMouseDown={preventFocus}

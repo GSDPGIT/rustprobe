@@ -1,4 +1,4 @@
-import { createContext, memo, useCallback, useContext, useRef, useState } from "react"
+import { createContext, memo, useCallback, useContext, useState } from "react"
 import { flushSync } from "react-dom"
 import { onWindow, slotObserver } from "../../../../web-shared/viewport"
 import { GripVertical, Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
@@ -82,18 +82,15 @@ export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThr
   return m.cpu >= (cpuWarn || 90) || usage(m.mem_used, m.mem_total) >= (memWarn || 90) || highestDiskUsage(m) >= (diskWarn || 90)
 }
 
-const statuses = {
-  offline: (n: Node) => !n.online,
-  muted: (n: Node, t: FleetThresholds) => (n.mute_until ?? 0) > t.nowSec,
-  load: isNodeHighLoad,
-  traffic: (n: Node, t: FleetThresholds) => Boolean(quotaToneClass(n, t.warnAt)),
-  expiring: (n: Node, t: FleetThresholds) => n.expires_in !== null && n.expires_in <= t.expiryDays,
-  private: (n: Node) => !n.public,
-}
-const labels = { offline: "离线", muted: "维护中", load: "高负载", traffic: "流量预警", expiring: "即将到期", private: "不公开" }
-export const ATTENTION_FILTERS = (Object.keys(statuses) as (keyof typeof statuses)[]).map(key => ({
-  key, label: labels[key], match: statuses[key],
-}))
+const bucket = <K extends string>(key: K, label: string, match: (n: Node, t: FleetThresholds) => boolean) =>
+  ({ key, label, match })
+const muted = bucket("muted", "维护中", (n, t) => (n.mute_until ?? 0) > t.nowSec)
+const traffic = bucket("traffic", "流量预警", (n, t) => Boolean(quotaToneClass(n, t.warnAt)))
+const expiring = bucket("expiring", "即将到期", (n, t) => n.expires_in !== null && n.expires_in <= t.expiryDays)
+export const ATTENTION_FILTERS = [
+  bucket("offline", "离线", n => !n.online), muted, bucket("load", "高负载", isNodeHighLoad),
+  traffic, expiring, bucket("private", "不公开", n => !n.public),
+]
 
 // Summary and unfiltered chips share the same pass, including the disk scan.
 export function summarizeFleet(nodes: Node[], t: FleetThresholds) {
@@ -102,14 +99,14 @@ export function summarizeFleet(nodes: Node[], t: FleetThresholds) {
     rxRate: 0, txRate: 0, monthRx: 0, monthTx: 0, alerts: 0, expiryDays: t.expiryDays,
   }
   for (const node of nodes) {
-    const muted = statuses.muted(node, t)
-    const load = statuses.load(node, t)
-    const over = statuses.traffic(node, t)
-    if (!muted && (!node.online || over || load)) stats.alerts++
-    if (statuses.offline(node)) stats.offline++
-    if (statuses.private(node)) stats.private++
-    if (statuses.expiring(node, t)) stats.expiring++
-    if (muted) stats.muted++
+    const quiet = muted.match(node, t)
+    const load = isNodeHighLoad(node, t)
+    const over = traffic.match(node, t)
+    if (!quiet && (!node.online || over || load)) stats.alerts++
+    if (!node.online) stats.offline++
+    if (!node.public) stats.private++
+    if (expiring.match(node, t)) stats.expiring++
+    if (quiet) stats.muted++
     if (load) stats.load++
     if (over) stats.traffic++
     const sample = liveMetrics(node)
@@ -229,11 +226,9 @@ const IpColumn = memo(({ items }: { items: Addresses }) => items.length ? (
 
 function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: number; max: number; name: string; onCommit: (id: number, targetRank: number) => void }) {
   const [draft, setDraft] = useState<string | null>(null)
-  const cancelled = useRef(false)
 
   const finish = (event: React.FocusEvent<HTMLInputElement>) => {
     setDraft(null)
-    if (cancelled.current) return
     const parsed = Number.parseInt(event.currentTarget.value.trim(), 10)
     const next = Math.min(max, parsed)
     if (Number.isFinite(parsed) && next >= 1 && next !== rank) onCommit(id, next)
@@ -243,12 +238,13 @@ function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: numbe
     <input
       type="text" inputMode="numeric" pattern="[0-9]*" value={draft ?? String(rank)}
       aria-label={`${name} 排序编号（1-${max}）`} title={`默认排序编号 ${rank}（点击输入 1-${max} 后回车或失焦即可调整）`}
-      onFocus={(e) => { cancelled.current = false; setDraft(String(rank)); e.currentTarget.select() }}
+      onFocus={(e) => { setDraft(String(rank)); e.currentTarget.select() }}
       onChange={(e) => setDraft(e.target.value.replace(/[^\d]/g, ""))}
       onKeyDown={(event) => {
         if (event.key !== "Enter" && event.key !== "Escape") return
         event.preventDefault()
-        cancelled.current = event.key === "Escape"
+        // Blur commits the DOM value synchronously, before a state update can render.
+        if (event.key === "Escape") event.currentTarget.value = String(rank)
         event.currentTarget.blur()
       }}
       onBlur={finish}

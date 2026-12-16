@@ -1,3 +1,4 @@
+import { wholeIn } from "./textInput.ts"
 import { api } from "./http.ts"
 import { useRef, useState } from "react"
 import { toast } from "sonner"
@@ -89,7 +90,7 @@ export function useTextField(label: string, initial?: string | null, maxLength?:
 export function useIntegerField(initial: number, min: number, max: number, message: string) {
   const [value, onValue] = useState(String(initial))
   const number = Number(value)
-  const error = Number.isInteger(number) && number >= min && number <= max ? "" : message
+  const error = wholeIn(number, { min, max }) ? "" : message
   return { number, error, input: { value, onValue, type: "number", className: "tnum", min, max } }
 }
 

@@ -1,6 +1,6 @@
 import { useCallback, useCollection, useConfirmDelete, useEffect, useLoadFailure, useMemo, useResource, useState } from "@/lib/editor"
 import { PathProbes } from "@/pages/PathProbes"
-import { Badge, Button, Card, Columns, Flow, Stack } from "@/components/ui"
+import { Badge, Button, iconAction, Card, Columns, Flow, Stack } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
 import { HeartPulse, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
@@ -145,8 +145,8 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
                     {t.auto_join && <Badge variant="outline" className="ml-1.5 font-normal">自动加入</Badge>}
                   </>,
                 }, isAdmin && <>
-                    <Button variant="ghost" size="icon" onClick={() => setEditing(t)} title="编辑监控" aria-label="编辑监控"><Pencil /></Button>
-                      <Button variant="ghost" size="icon" onClick={() => setRemoving(t)} title="删除监控" aria-label="删除监控"><Trash2 className="text-destructive" /></Button>
+                    {iconAction("编辑监控", () => setEditing(t), <Pencil />)}
+                      {iconAction("删除监控", () => setRemoving(t), <Trash2 className="text-destructive" />)}
                   </>, isAdmin ? drag.row(t.id) : undefined)
               })}
             </byTask.Table>

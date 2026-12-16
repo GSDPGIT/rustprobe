@@ -1,4 +1,4 @@
-import { cn } from "@/lib/mergeClasses"
+import { cn, focusOutline } from "@/lib/mergeClasses"
 import { FlexItem, Flow, Stack, flow } from "@/components/ui/layout"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Button, Card, Input, Label, Switch, panelCard } from "@/components/ui"
@@ -25,7 +25,7 @@ export function useFileChoice(accept: string) {
   return { open, input }
 }
 
-export const TEXT_BOX = "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30"
+export const TEXT_BOX = `w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground ${focusOutline} dark:bg-input/30`
 export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
 
 export const Command = ({ className = "", children }: { className?: string; children: ReactNode }) => (
@@ -34,17 +34,15 @@ export const Command = ({ className = "", children }: { className?: string; chil
 
 export function Help({ children, width = "max-w-64" }: { children: ReactNode; width?: string }) {
   const [shown, setShown] = useState(false)
-  const trigger = (
-    <button type="button" aria-label="说明" className="text-muted-foreground hover:text-foreground"
-      onPointerDown={event => event.preventDefault()}
-      onClick={event => { event.preventDefault(); setShown(true) }}>
-      <CircleQuestionMark className="size-3.5" />
-    </button>
-  )
   const className = `${width} space-y-1 text-left text-wrap break-keep wrap-anywhere`
-  return <HintBubble open={shown} onOpenChange={setShown}
-    trigger={{ asChild: true, children: trigger }} content={{ collisionPadding: 16, className, children }}
-  />
+  return <HintBubble open={shown} onOpenChange={setShown} trigger={{
+    type: "button",
+    "aria-label": "说明",
+    className: "text-muted-foreground hover:text-foreground",
+    onPointerDown: event => event.preventDefault(),
+    onClick: event => { event.preventDefault(); setShown(true) },
+    children: <CircleQuestionMark className="size-3.5" />,
+  }} content={{ collisionPadding: 16, className, children }} />
 }
 
 type SettingsProps = React.PropsWithChildren<{

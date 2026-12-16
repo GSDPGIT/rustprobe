@@ -1,3 +1,4 @@
+import { wholeIn } from "@/lib/textInput"
 import { showFailure, toast, useDialogSave, usePendingAction, useRef, useState, useResource, useLoadFailure, savedNotice } from "@/lib/editor"
 import { Badge, Button, Columns, Flow, Tiles, stack } from "@/components/ui"
 import { CloudUpload, Copy, Download, FileCode2, Play, Upload } from "lucide-react"
@@ -37,6 +38,7 @@ const destinationFields = Object.values(DEST_FIELDS).flat()
 const PLAIN_KEYS = destinationFields.filter(field => !field.secret).map(field => field.key)
 const SECRET_KEYS = destinationFields.filter(field => field.secret).map(field => field.key).concat("backup_passphrase")
 const TABLE_ROWS = [["metric", "历史明细"], ["metric_hour", "历史小时汇总"], ["ping_record", "延迟记录"], ["ping_hour", "延迟小时汇总"]] as const
+const backupHour = { min: 0, max: 23 }
 const SCHED_BADGE: Record<Sched, string> = { off: "手动 / 未启用", daily: "每日自动", weekly: "每周自动" }
 
 function OffsiteBackupSection() {
@@ -56,7 +58,7 @@ function OffsiteBackupSection() {
   const saveAll = async () => {
     const raw = get("backup_hour", "3").trim()
     const hr = raw === "" ? 3 : Number(raw)
-    if (!Number.isInteger(hr) || hr < 0 || hr > 23) { showFailure("自动备份整点时刻需填写 0–23 之间的整数"); return false }
+    if (!wholeIn(hr, backupHour)) { showFailure("自动备份整点时刻需填写 0–23 之间的整数"); return false }
     const patch: Record<string, string> = { backup_schedule: sched, backup_hour: String(hr), backup_target: dest }
     for (const k of PLAIN_KEYS) patch[k] = get(k).trim()
     for (const k of SECRET_KEYS) if (typeof s?.[k] === "string" && s[k] !== "") patch[k] = String(s[k])
@@ -80,8 +82,7 @@ function OffsiteBackupSection() {
       <TextField
         label="执行整点（0–23 时）"
         type="number"
-        min={0}
-        max={23}
+        {...backupHour}
         className="tnum"
         {...text("backup_hour", "3")}
         placeholder="3"
@@ -209,7 +210,7 @@ export default function Data() {
   }
 
   if (!info) return null
-  const committing = restoring && Boolean(pendingDb) && sentBytes + CHUNK >= (pendingDb?.size ?? 0)
+  const committing = restoring && pendingDb !== null && sentBytes + CHUNK >= pendingDb.size
   const chunks = (info.metric_chunks ?? info.rows?.metric_chunk ?? 0).toLocaleString()
   const metrics = [
     { label: "文件大小", val: bytes(info.size ?? 0) },
@@ -247,13 +248,11 @@ export default function Data() {
     <OffsiteBackupSection />,
     <GitopsSection />,
     confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={vacuuming ? "回收中…" : "开始回收"} busy={busy} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />,
-    pendingDb && (
-      <ConfirmDialog
-        title="用备份覆盖当前数据？"
-        description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
-        confirmLabel={!restoring ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
-        busy={busy} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
-      />
-    ),
+    pendingDb && <ConfirmDialog
+      title="用备份覆盖当前数据？"
+      description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
+      confirmLabel={!restoring ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
+      busy={busy} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}
+    />,
   )
 }

@@ -1,16 +1,16 @@
-import { Flow, stack } from "@/components/ui/layout"
+import { flow, stack } from "@/components/ui/layout"
 import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
-import { Badge, Button, Input } from "@/components/ui"
+import { Badge, Button } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
 import { Search } from "lucide-react"
-import { itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
+import { adornedInput, itemDivider, PickList, PickEntry, PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/fleetClient"
 
 function useSearchText() {
-  const [value, onChange] = useState("")
-  return { query: value, setQuery: onChange, needle: value.trim().toLowerCase() }
+  const [query, setQuery] = useState("")
+  return { query, setQuery, needle: query.trim().toLowerCase() }
 }
 
 export function useNodeScope(nodes: Node[], order = nodes) {
@@ -42,19 +42,15 @@ export function ScopeFields({ scope, className, beforeChange }: {
     beforeChange?.()
     change(value)
   }
-  const options: [string, string][] = groups.length
-    ? [["all", "全部分组"], ...groups.map((g): [string, string] => [`=${g}`, g]), ["none", "未分组"]]
-    : []
-  return (
-    <>
-      <SearchBox className={className} value={query} onChange={apply(setQuery)} label="搜索节点" placeholder="名称/地址/地区/分组" />
-      {options.length > 0 && (
-        <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>
-          {choices(options)}
-        </Choice>
-      )}
-    </>
-  )
+  const options = useMemo(() => {
+    if (!groups.length) return null
+    const entries = groups.map((g): [string, string] => [`=${g}`, g])
+    return choices([["all", "全部分组"], ...entries, ["none", "未分组"]])
+  }, [groups])
+  return <>
+    <SearchBox className={className} value={query} onChange={apply(setQuery)} label="搜索节点" placeholder="名称/地址/地区/分组" />
+    {options && <Choice label="按分组筛选" triggerClass="w-32" value={group} onValueChange={apply(setGroup)}>{options}</Choice>}
+  </>
 }
 
 type SearchProps = {
@@ -62,13 +58,16 @@ type SearchProps = {
   placeholder: string; label?: string; className?: string; compact?: boolean; clear?: ReactNode
 }
 
-export const SearchBox = ({ value, onChange, className, placeholder, label, compact, clear }: SearchProps) => (
-  <div className={className ? `relative ${className}` : "relative"}>
-    <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />
-    <Input className={compact ? "h-7 pl-7 text-xs" : clear ? "h-9 pr-8 pl-8 text-sm" : "pl-8"} {...{ placeholder, value }} aria-label={label}
-      onChange={e => onChange(e.target.value)} onKeyDown={compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault()} />
-    {value && clear && <button type="button" onClick={() => onChange("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索">{clear}</button>}
-  </div>
+export const SearchBox = ({ value, onChange, className, placeholder, label, compact, clear }: SearchProps) => adornedInput(
+  {
+    className: compact ? "h-7 pl-7 text-xs" : clear ? "h-9 pr-8 pl-8 text-sm" : "pl-8",
+    placeholder, value, "aria-label": label,
+    onChange: e => onChange(e.target.value),
+    onKeyDown: compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault(),
+  },
+  value && clear && <button type="button" onClick={() => onChange("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索">{clear}</button>,
+  <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />,
+  className,
 )
 
 type Selection<T> = {
@@ -94,24 +93,20 @@ function CheckBoxMatrix<T extends { id: number }>({ layout, rows, filtered, tool
       disabled={disabled || !filtered.length || selection === (on ? "all" : "none")}
       onClick={() => onPick(filtered, on)}>{label}</Button>
   )
-  return (
-    <div className="rounded-lg border">
-      <Flow wrap gap={1} className="border-b p-2">
-        {toolbar}
-        {select(true, "全选")}
-        {select(false, "全不选")}
-      </Flow>
-      <div ref={(el) => { if (el && !minH) setMinH(el.offsetHeight) }} style={{ minHeight: minH ? `min(${minH}px, 16rem, 40dvh)` : undefined }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${layout.columns}`}>
-        {filtered.map((it) => (
-          <label key={it.id} title={layout.caption(it)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
-            <input type="checkbox" checked={chosen.has(it.id)} disabled={disabled} onChange={(e) => onPick([it], e.target.checked)} className="shrink-0 accent-primary" />
-            {layout.render(it)}
-          </label>
-        ))}
-        {!filtered.length && <p className="col-span-full p-2 text-xs text-muted-foreground">{rows.length ? layout.unmatched : layout.missing}</p>}
-      </div>
+  const grid = filtered.map(row => (
+    <label key={row.id} title={layout.caption(row)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
+      <input type="checkbox" checked={chosen.has(row.id)} disabled={disabled} onChange={e => onPick([row], e.target.checked)} className="shrink-0 accent-primary" />
+      {layout.render(row)}
+    </label>
+  ))
+  const minHeight = minH ? `min(${minH}px, 16rem, 40dvh)` : undefined
+  const measure = (el: HTMLDivElement | null) => { if (el && !minH) setMinH(el.offsetHeight) }
+  return <div className="rounded-lg border">
+    {flow({ wrap: true, gap: 1, className: "border-b p-2" }, toolbar, select(true, "全选"), select(false, "全不选"))}
+    <div ref={minH ? undefined : measure} style={{ minHeight }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${layout.columns}`}>
+      {grid.length ? grid : <p className="col-span-full p-2 text-xs text-muted-foreground">{rows.length ? layout.unmatched : layout.missing}</p>}
     </div>
-  )
+  </div>
 }
 
 const nodeLayout: MatrixLayout<Node> = {
@@ -135,39 +130,38 @@ export const NodePicker = memo(function NodePicker({ nodes, ...selection }: Sele
 
 function IsoMenuList(p: { id?: string; ariaLabel: string; codes: string[]; selected: string; showAuto: boolean; autoOn: boolean; autoCode?: string; autoLabel: string; emptyHint: string; compact?: boolean; onSelect: (code: string) => void }) {
   const textSz = p.compact ? "text-xs" : "text-sm"
-  const rowCls = `relative flex cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-7 pl-2 ${textSz} hover:bg-accent`
-  return (
-    <PickList id={p.id} label={p.ariaLabel} compact={p.compact}>
-      {p.showAuto && (
-        <>
-          <PickEntry small selected={p.autoOn} onClick={() => p.onSelect("")} className={rowCls}>
-            {p.autoCode ? <CountryFlag code={p.autoCode} className="h-3 w-[18px] opacity-65" /> : <span className="w-[18px]" />}
-            <span className="truncate text-muted-foreground">{p.autoLabel}</span>
-          </PickEntry>
-          {itemDivider}
-        </>
-      )}
-      {p.codes.map((iso) => (
-        <PickEntry small key={iso} selected={p.selected === iso} onClick={() => p.onSelect(iso)} className={rowCls}>
-          <CountryFlag code={iso} className="h-3 w-[18px]" />
-          <span className="min-w-0 flex-1 truncate">{regionName(iso)}</span>
-          <span className={`tnum shrink-0 ${p.compact ? "text-[11px]" : "text-xs"} text-muted-foreground`}>{iso}</span>
-        </PickEntry>
-      ))}
-      {!p.codes.length && <p className="px-2 py-2 text-xs text-muted-foreground">{p.emptyHint}</p>}
-    </PickList>
+  const rowClass = `relative flex cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-7 pl-2 ${textSz} hover:bg-accent`
+  const option = (code: string, selected: boolean, icon: ReactNode, caption: ReactNode) => (
+    <PickEntry small key={code} selected={selected} onClick={() => p.onSelect(code)} className={rowClass}>
+      {icon}
+      {caption}
+      {code && <span className={`tnum shrink-0 ${p.compact ? "text-[11px]" : "text-xs"} text-muted-foreground`}>{code}</span>}
+    </PickEntry>
   )
+  return <PickList id={p.id} label={p.ariaLabel} compact={p.compact}>
+    {p.showAuto && option("", p.autoOn,
+      p.autoCode ? <CountryFlag code={p.autoCode} className="h-3 w-[18px] opacity-65" /> : <span className="w-[18px]" />,
+      <span className="truncate text-muted-foreground">{p.autoLabel}</span>,
+    )}
+    {p.showAuto && itemDivider}
+    {p.codes.map(iso => option(iso, p.selected === iso,
+      <CountryFlag code={iso} className="h-3 w-[18px]" />,
+      <span className="min-w-0 flex-1 truncate">{regionName(iso)}</span>,
+    ))}
+    {!p.codes.length && <p className="px-2 py-2 text-xs text-muted-foreground">{p.emptyHint}</p>}
+  </PickList>
 }
 
 export function CountryPicker({ value, auto, onChange }: { value: string; auto?: string; onChange: (value: string) => void }) {
   const boxId = useId()
   const [mode, setMode] = useState<"closed" | "all" | "search" | "paused">("closed")
   const close = () => setMode("closed")
-  const upper = value.trim().toUpperCase()
+  const trimmed = value.trim()
+  const upper = trimmed.toUpperCase()
   const flag = upper || (auto ?? "").trim().toUpperCase()
   // Closing with the arrow retains the typed matches for blur completion.
   const filtering = mode === "search" || mode === "paused"
-  const needle = filtering ? value.trim().toLowerCase() : ""
+  const needle = filtering ? trimmed.toLowerCase() : ""
   const hits = matchIso(needle)
   const pick = (v: string) => { onChange(v); close() }
 
@@ -183,7 +177,7 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
         setMode("search")
       }}
       onClick={() => setMode(filtering ? "search" : "all")}
-      onBlur={() => { if (value) onChange(/^[A-Za-z]{2}$/.test(value.trim()) ? upper : hits[0] ?? "") }}
+      onBlur={() => { if (value) onChange(/^[A-Za-z]{2}$/.test(trimmed) ? upper : hits[0] ?? "") }}
     >
       <IsoMenuList id={boxId} ariaLabel="国家/地区" codes={hits} selected={upper} showAuto={!needle} autoOn={upper === ""} autoCode={auto} autoLabel={`自动识别（${auto || "无"}）`} emptyHint="未找到匹配的地区，可直接输入两字母代码" onSelect={pick} />
     </PickerField>
@@ -200,17 +194,14 @@ function QuickFlagPicker({ code, pinned, auto, onPick }: FlagChoice) {
     ? <CountryBadge code={code} pinned={pinned} />
     : <span className="rounded border border-dashed border-muted-foreground/40 px-1 text-[10px] font-normal text-muted-foreground">设国旗</span>
 
-  return (
-    <ActionMenu onSelect={onPick} align="start" className="w-60 p-2" trigger={{
-      type: "button",
-      title,
-      "aria-label": "点击修改节点国旗",
-      className: "inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
-      children: badge,
-    }}>
-      {(pick) => <FlagSearch code={code} pinned={pinned} auto={auto} onPick={pick} />}
-    </ActionMenu>
-  )
+  const trigger = {
+    type: "button" as const, title, children: badge,
+    "aria-label": "点击修改节点国旗",
+    className: "inline-flex cursor-pointer items-center rounded px-1 py-0.5 align-middle transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:outline-none",
+  }
+  return <ActionMenu onSelect={onPick} align="start" className="w-60 p-2" trigger={trigger}>
+    {pick => <FlagSearch code={code} pinned={pinned} auto={auto} onPick={pick} />}
+  </ActionMenu>
 }
 
 function FlagSearch({ code, pinned, auto, onPick }: FlagChoice) {

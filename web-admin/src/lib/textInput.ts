@@ -9,3 +9,10 @@ export function attempt<T>(read: () => T) {
 
 export const readUrl = (raw: string) => attempt(() => new URL(raw))
 export const readJson = (raw: string) => attempt<unknown>(() => JSON.parse(raw))
+
+type Limits = { min?: number; max?: number }
+export const inRange = (value: unknown, { min, max }: Limits) =>
+  typeof value === "number" && Number.isFinite(value)
+  && (min === undefined || value >= min) && (max === undefined || value <= max)
+
+export const wholeIn = (n: number, limits: Limits) => Number.isInteger(n) && inRange(n, limits)

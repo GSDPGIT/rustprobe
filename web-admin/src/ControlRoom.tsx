@@ -1,18 +1,19 @@
+import { lazy, StrictMode, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { createRoot } from "react-dom/client"
 import { attempt } from "@/lib/textInput"
 import { FlexItem, Flow, Stack } from "@/components/ui/layout"
 import { TooltipProvider } from "@/components/ui/HintBubble"
-import { Badge, Button, Skeleton } from "@/components/ui"
+import { Badge, Button, iconAction, Skeleton } from "@/components/ui"
 import { onWindow } from "../../web-shared/viewport"
-import { lazy, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
 import { Toaster } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/fleetClient"
 import { useResource } from "@/lib/useCollection"
 import { clearSessionPrivateKey } from "@/lib/ed25519"
+import "./console.css"
 
 clearSessionPrivateKey()
-export type { Me }
 
 const SystemDisplay = () => (
   <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
@@ -31,7 +32,11 @@ const themes = {
 } as const
 const SYS_DARK_MQ = matchMedia("(prefers-color-scheme: dark)")
 
-const canonicalPath = (p: string) => (p === "/admin" || p === "/admin/" ? "/admin/nodes" : p.replace(/\/$/, "") || "/admin/nodes")
+const landing = "/admin/nodes"
+function canonicalPath(path: string) {
+  const page = path.replace(/\/$/, "")
+  return !page || page === "/admin" ? landing : page
+}
 
 const loadAccount = () => api<Me>("/me")
 const watchDark = (notify: () => void) => {
@@ -87,7 +92,15 @@ function useThemeToggle() {
   return { title, Icon, isDark, step }
 }
 
-const pageBody = "mx-auto max-w-7xl space-y-5 px-4 py-6"
+const adminBadge = <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
+const guidePath = "/admin/guide"
+const statusPanel = <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
+const signOut = async () => {
+  clearSessionPrivateKey()
+  await api("/auth/logout", { method: "POST" }).catch(() => {})
+  location.href = "/"
+}
+
 function ShellBody({ path, go, me, reloadMe, role }: { role: UserRole; path: string; go: (to: string) => void; me: Me; reloadMe: () => void }) {
   const { ready, admin: sessionAdmin, error: nodeError } = useNodesStatus()
   useEffect(() => { if (me.authed && role === "admin" && sessionAdmin === false) reloadMe() }, [sessionAdmin, me.authed, role, reloadMe])
@@ -95,7 +108,7 @@ function ShellBody({ path, go, me, reloadMe, role }: { role: UserRole; path: str
     ? <Admin path={path} go={go} role={role} site={me.site || location.origin}
         refusal={provisionRefusal(location.origin, me.site)} totpEnabled={Boolean(me.totp_enabled)} reloadMe={reloadMe} />
     : <Skeleton className="h-64" />
-  return <main className={pageBody}>
+  return <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
     {nodeError && <p className="text-sm text-destructive">{nodeError}</p>}
     {content}
   </main>
@@ -115,62 +128,66 @@ let loginNotice = popAuthError()
 const clearNotice = () => { loginNotice = "" }
 const Login = lazy(() => import("@/components/SignInPanel"))
 
-const AccountView = ({ muted, children }: React.PropsWithChildren<{ muted?: boolean }>) => (
-  <div className={`grid min-h-svh place-items-center p-6${muted ? " text-sm text-muted-foreground" : ""}`}>{children}</div>
+const accountFrame = "grid min-h-svh place-items-center p-6"
+const pendingAccount = (error: Error | null, retry: () => void) => (
+  <div className={accountFrame + " text-sm text-muted-foreground"}>
+    {error?.message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{error.message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}
+  </div>
 )
 
-const AccountPending = ({ message, retry }: { message?: string; retry: () => void }) => (
-  <AccountView muted>
-    {message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}
-  </AccountView>
-)
-
-export default function App() {
+function App() {
   const [path, go] = useRouteState()
   const { title, Icon, isDark, step } = useThemeToggle()
   const { data: me, error, refresh: reloadMe } = useResource(loadAccount)
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
-  const pending = <AccountPending message={error?.message} retry={reloadMe} />
-  if (!me) return pending
-
+  if (!me) return pendingAccount(error, reloadMe)
   const notices = <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
-  const signedIn = () => {
-    void reloadMe()
-    refreshNodes()
-    go("/admin/nodes")
+  if (!me.authed) {
+    const signedIn = () => {
+      void reloadMe()
+      refreshNodes()
+      go(landing)
+    }
+    return <>
+      <Suspense fallback={pendingAccount(error, reloadMe)}>
+        <div className={accountFrame}><Login me={me} notice={loginNotice} clearNotice={clearNotice} onDone={signedIn} /></div>
+      </Suspense>
+      {notices}
+    </>
   }
-  if (!me.authed) return <>
-    <Suspense fallback={pending}>
-      <AccountView><Login me={me} notice={loginNotice} clearNotice={clearNotice} onDone={signedIn} /></AccountView>
-    </Suspense>
-    {notices}
-  </>
 
-  const signOut = async () => { clearSessionPrivateKey(); await api("/auth/logout", { method: "POST" }).catch(() => {}); location.href = "/" }
   const role: UserRole = me.role ?? "admin"
-  const isSub = role !== "admin" || Boolean(me.username && me.username !== "admin")
+  const subAccount = me.username && me.username !== "admin" ? " · " + me.username : ""
   const scopeTitle = me.allowed_groups?.length ? `授权分组：${me.allowed_groups.join("、")}` : "授权范围：全部分组"
   const siteTitle = me.site_name && !/^rustprobe$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
 
-  return (
-    <TooltipProvider delayDuration={300}>
-      <div className="min-h-svh">
-        <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur-md">
-          <Flow gap={3} className="mx-auto max-w-7xl px-4 py-3">
-            <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
-            <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">后台</span>
-            {isSub && <Badge variant="outline" title={scopeTitle} className="font-normal">{ROLE_LABELS[role]}{me.username && me.username !== "admin" ? ` · ${me.username}` : ""}</Badge>}
-            <FlexItem grow />
-            <Button variant={path === "/admin/guide" ? "secondary" : "ghost"} size="sm" onClick={() => go("/admin/guide")} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
-            <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
-            <Button variant="ghost" size="icon" onClick={step} title={title} aria-label={title}><Icon /></Button>
-            <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></Button>
-          </Flow>
-        </header>
-        <ShellBody {...{ path, go, me, reloadMe, role }} />
-        {notices}
-      </div>
-    </TooltipProvider>
+  const header = (
+    <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur-md">
+      <Flow gap={3} className="mx-auto max-w-7xl px-4 py-3">
+        <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
+        {adminBadge}
+        {(role !== "admin" || subAccount) && <Badge variant="outline" title={scopeTitle} className="font-normal">{ROLE_LABELS[role]}{subAccount}</Badge>}
+        <FlexItem grow />
+        <Button variant={path === guidePath ? "secondary" : "ghost"} size="sm" onClick={() => go(guidePath)} title="打开内置中文操作指南"><BookOpen /> 使用指南</Button>
+        {statusPanel}
+        {iconAction(title, step, <Icon />)}
+        {iconAction("退出登录", signOut, <LogOut />)}
+      </Flow>
+    </header>
   )
+  return <TooltipProvider delayDuration={300}>
+    <div className="min-h-svh">
+      {header}
+      <ShellBody {...{ path, go, me, reloadMe, role }} />
+      {notices}
+    </div>
+  </TooltipProvider>
 }
+
+const root = createRoot(document.getElementById("root")!)
+root.render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)

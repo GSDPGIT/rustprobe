@@ -1,5 +1,5 @@
 export { Badge } from "./StatusTag"
-export { Button } from "./ActionButton"
+export { Button, iconAction } from "./ActionButton"
 export { Card, panelCard } from "./PanelCard"
 export { Input } from "./TextControl"
 export { Label } from "./FieldLabel"

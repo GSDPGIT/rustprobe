@@ -1,5 +1,5 @@
 import { savedNotice, useCallback, useDialogSave, useResource, useState, useTextField } from "@/lib/editor"
-import { Button, Columns, Input, SettingsSection, Stack, settingsSection } from "@/components/ui"
+import { Button, Columns, Input, SettingsSection, Stack, settingsSection, stack } from "@/components/ui"
 import { CloseFooter, Modal } from "@/components/ui/ModalFrame"
 import { type ReactNode } from "react"
 import { ConfirmDialog, OptionRow, TextField, DeploymentToggle } from "@/components/FieldKit"
@@ -88,20 +88,21 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: Options; batch
   )
 }
 
-const DeploymentDialog = ({ cmd, onClose, children, ...header }: {
+function deploymentDialog({ title, description, nestedDialog, onClose, cmd }: {
   title: ReactNode; description?: ReactNode; nestedDialog?: ReactNode
-  cmd: string; onClose: () => void; children: ReactNode
-}) => (
-  <Modal
-    onClose={onClose} {...header} preventAutoFocus className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl"
-    descriptionClass="tnum"
-  >
-    <Stack space={5}>{children}</Stack>
-    <CloseFooter variant="deployment" onClose={onClose}>
-      <CopyCommand command={cmd} />
-    </CloseFooter>
+  cmd: string; onClose: () => void
+}, ...content: ReactNode[]) {
+  return <Modal {...{ title, description, nestedDialog, onClose }} preventAutoFocus
+    className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl" descriptionClass="tnum">
+    {stack({ space: 5 }, ...content)}
+    <CloseFooter variant="deployment" onClose={onClose}><CopyCommand command={cmd} /></CloseFooter>
   </Modal>
-)
+}
+
+const optionAction = (title: ReactNode, hint: string, label: string, onClick: () => void, disabled?: boolean) =>
+  <OptionRow title={title} hint={hint}>
+    <Button variant="outline" size="sm" disabled={disabled} onClick={onClick}>{label}</Button>
+  </OptionRow>
 
 const InstallCommand = (props: Options["panel"] & { command: string }) => (
   <CommandPanel title="安装命令" windows="Windows (PowerShell)" commandClass="max-h-40 min-h-24" {...props} />
@@ -114,30 +115,27 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
   const cmd = open && opts.valid ? registerCommand(site, reg.key, ...opts.flags, nodeName.value) : ""
   const remainText = `${Math.floor(reg.left / 60)}:${String(reg.left % 60).padStart(2, "0")}`
 
-  return (
-    <DeploymentDialog title="批量添加" cmd={cmd} onClose={onClose}>
-      <p className="text-sm text-muted-foreground">开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。</p>
-      <DeployOptionList opts={opts} batch extra={
-        <TextField
-          hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数"
-          {...nodeName}
-          placeholder="例如：HK-CMI-01（留空按默认编号）"
-          className="bg-background"
-        />
-      } />
-      {open ? (
-        <SettingsSection space={2.5} divided>
-          <InstallCommand {...opts.panel} command={cmd} />
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
-            <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
-          </p>
-          <OptionRow title={<span className="tnum">窗口 {remainText} 后自动关闭</span>} hint="到点自动失效，装完了也可以现在就关">
-            <Button variant="outline" size="sm" onClick={reg.close}>立即关闭</Button>
-          </OptionRow>
-        </SettingsSection>
-      ) : <Button onClick={reg.open}>开启一小时窗口</Button>}
-    </DeploymentDialog>
+  return deploymentDialog({ title: "批量添加", cmd, onClose },
+    <p className="text-sm text-muted-foreground">开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。</p>,
+    <DeployOptionList opts={opts} batch extra={
+      <TextField
+        hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数"
+        {...nodeName}
+        placeholder="例如：HK-CMI-01（留空按默认编号）"
+        className="bg-background"
+      />
+    } />,
+    open ? (
+      <SettingsSection space={2.5} divided>
+        <InstallCommand {...opts.panel} command={cmd} />
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
+          <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
+        </p>
+        {optionAction(<span className="tnum">窗口 {remainText} 后自动关闭</span>,
+          "到点自动失效，装完了也可以现在就关", "立即关闭", reg.close)}
+      </SettingsSection>
+    ) : <Button onClick={reg.open}>开启一小时窗口</Button>,
   )
 }
 
@@ -161,14 +159,13 @@ export function InstallDialog({ node, site, onClose, onRotated }: { node: Node; 
     savedNotice("凭证已换发，需用新命令重装", onRotated)
   }, { onError: () => void refresh() })
 
-  return (
-    <DeploymentDialog title={nameText(node.name)} cmd={cmd} onClose={onClose}
-      description={node.agent_version && `当前 agent v${node.agent_version}`}
-      nestedDialog={askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />}
-    >
-      <DeployOptionList opts={opts} />
-      <section className="border-t pt-5"><InstallCommand {...opts.panel} command={cmd} placeholder={fallback} /></section>
-      <OptionRow title="换发凭证" hint="旧凭证立即作废，agent 掉线，需用新命令重装"><Button variant="outline" size="sm" disabled={busy} onClick={() => setAskRot(true)}>换发</Button></OptionRow>
-    </DeploymentDialog>
+  return deploymentDialog({
+    title: nameText(node.name), cmd, onClose,
+    description: node.agent_version && `当前 agent v${node.agent_version}`,
+    nestedDialog: askRot && <ConfirmDialog title={`给「${node.name}」换发凭证？`} description="旧凭证立即作废，agent 掉线，必须用新命令重装。仅在凭证可能泄露时使用。" confirmLabel="换发凭证" busy={busy} onClose={() => setAskRot(false)} onConfirm={rotate} />,
+  },
+    <DeployOptionList opts={opts} />,
+    <section className="border-t pt-5"><InstallCommand {...opts.panel} command={cmd} placeholder={fallback} /></section>,
+    optionAction("换发凭证", "旧凭证立即作废，agent 掉线，需用新命令重装", "换发", () => setAskRot(true), busy),
   )
 }

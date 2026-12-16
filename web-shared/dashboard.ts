@@ -8,7 +8,8 @@ import { join } from "node:path"
 type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void
 type Asset = { type: "asset"; fileName: string; source: Uint8Array }
 
-export function dashboard(root: string, admin = false) {
+export function dashboard(root: string, adminFlags?: readonly string[]) {
+  const admin = adminFlags !== undefined
   const base = admin ? "/admin/" : "/"
   const fallback = "http://127.0.0.1:28080"
   const hub = process.env.RUSTPROBE_HUB ?? fallback
@@ -53,11 +54,13 @@ export function dashboard(root: string, admin = false) {
     "/api": { target, ws: true, changeOrigin: !admin },
   }
   if (admin) proxy["/favicon.svg"] = target
+  // Keep the admin selector in display order without rebuilding it on every boot.
+  const catalog = adminFlags && [...new Set([...adminFlags.filter(c => codes.includes(c)), ...codes])].join(" ")
   const config = {
     base,
     resolve: { alias: { "@": join(root, "src") } },
     server: { proxy },
-    define: admin ? { __FLAG_CATALOG__: JSON.stringify({ path: base + path, codes }) } : {},
+    define: admin ? { __FLAG_CATALOG__: JSON.stringify({ path: base + path, catalog }) } : {},
   }
   return { config, flags }
 }

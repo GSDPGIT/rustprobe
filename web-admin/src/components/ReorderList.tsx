@@ -1,5 +1,5 @@
-import { orderSaved, showFailure } from "@/lib/useDialogSave"
-import { useEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
+import { orderSaved, showFailure, useEffect, useMemo, useRef, useState } from "@/lib/editor"
+import type { ComponentProps, KeyboardEvent as ButtonKey, PointerEvent as ButtonPointer } from "react"
 import { flushSync } from "react-dom"
 import { GripVertical } from "lucide-react"
 import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/fleetClient"
@@ -24,68 +24,64 @@ function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
 export function useDragOrder<T extends { id: number }>(items: T[], endpoint: string, reload: () => void) {
   const [draftOrder, setDraftOrder] = useState<number[]>([])
   const [activeId, setActiveId] = useState<number | null>(null)
-  const snapshotRef = useRef<number[]>([])
-  const tbodyRef = useRef<HTMLTableSectionElement | null>(null)
-  const ptrRef = useRef({ id: 0, x: 0, y: 0, originY: 0 })
+  const pointer = useRef<{
+    id: number; x: number; y: number; originY: number
+    tbody: HTMLTableSectionElement; before: number[]
+  } | null>(null)
   const saveChain = useRef<Promise<unknown>>(Promise.resolve())
 
-  const order = useMemo(() => keepOrder(draftOrder, items), [draftOrder, items])
-  const ids = useMemo(() => order.map(row => row.id), [order])
+  const { order, ids } = useMemo(() => {
+    const order = keepOrder(draftOrder, items)
+    return { order, ids: order.map(row => row.id) }
+  }, [draftOrder, items])
 
   if (activeId === null && draftOrder.length && order.every((row, i) => items[i] === row)) {
     setDraftOrder([])
   }
 
   function persistOrder(nextIds: number[]) {
-    snapshotRef.current = nextIds
-    const write = () => api(`/${endpoint}/order`, jsonInit("PUT", { ids: nextIds }))
-    const saved = saveChain.current.then(write).then(
-      () => true,
-      (err: Error) => {
+    if (pointer.current) pointer.current.before = nextIds
+    const write = async () => {
+      try {
+        await api(`/${endpoint}/order`, jsonInit("PUT", { ids: nextIds }))
+        return true
+      } catch (error) {
         setDraftOrder([])
-        showFailure(err)
+        showFailure(error)
         return false
-      },
-    ).finally(() => { reload() })
-    saveChain.current = saved
-    return saved
+      } finally {
+        reload()
+      }
+    }
+    const pending = saveChain.current.then(write)
+    saveChain.current = pending
+    return pending
   }
 
-  function preview(next: number[], body = tbodyRef.current) {
+  function preview(next: number[], body: HTMLTableSectionElement | null) {
     flipRows(body, () => setDraftOrder(next))
   }
 
-  function shiftRow(id: number, destIndex: number) {
-    const next = moveIdToRank(ids, id, destIndex + 1)
-    if (next) preview(next)
-    return next
-  }
-
-  function abortDrag() {
-    setActiveId(null)
-    if (snapshotRef.current.length) preview(snapshotRef.current)
-  }
-
-  function finishDrag(nextIds: number[]) {
-    setActiveId(null)
-    const before = snapshotRef.current
-    // Ignore arrivals during a drag without copying and stringifying both lists.
-    const original = new Set(before)
-    let cursor = 0
-    const changed = nextIds.some(id => original.has(id) && id !== before[cursor++])
-    if (!changed && cursor === before.length) return
-    void persistOrder(nextIds).then((ok) => ok && orderSaved())
-  }
-
-  function arrange(nextIds: number[], tbody: HTMLTableSectionElement | null) {
-    preview(nextIds, tbody)
-    return persistOrder(nextIds)
+  function arrange(next: number[], body: HTMLTableSectionElement | null) {
+    preview(next, body)
+    return persistOrder(next)
   }
 
   useEffect(() => {
-    const tbody = tbodyRef.current
-    if (activeId === null || !tbody) return
-    const p = ptrRef.current
+    const p = pointer.current
+    if (!p || activeId === null) return
+    const { tbody } = p
+    const end = (commit: boolean) => {
+      if (pointer.current !== p) return
+      setActiveId(null)
+      pointer.current = null
+      if (!commit) return preview(p.before, tbody)
+      // Ignore nodes that arrived while the pointer was held.
+      const original = new Set(p.before)
+      let cursor = 0
+      const moved = ids.some(id => original.has(id) && id !== p.before[cursor++])
+      if (moved || cursor !== p.before.length) void persistOrder(ids).then(ok => ok && orderSaved())
+    }
 
     const withinTable = () => {
       const { left, right, top, bottom } = tbody.parentElement!.getBoundingClientRect()
@@ -111,7 +107,8 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       const dstRow = rows[dst]
       const srcH = source.offsetHeight
       if (dst > src ? relY < dstRow.offsetTop + dstRow.offsetHeight - srcH : relY >= dstRow.offsetTop + srcH) return
-      shiftRow(activeId, dst)
+      const next = moveIdToRank(ids, activeId, dst + 1)
+      if (next) preview(next, tbody)
     }
 
     const onPtr = (ev: PointerEvent) => {
@@ -119,10 +116,9 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       p.x = ev.clientX
       p.y = ev.clientY
       if (ev.type === "pointermove" && ev.buttons) syncHit()
-      else if (ev.type === "pointerup" && withinTable()) finishDrag(ids)
-      else abortDrag()
+      else end(ev.type === "pointerup" && withinTable())
     }
-    const onEsc = (ev: KeyboardEvent) => ev.key === "Escape" && abortDrag()
+    const onEsc = (ev: KeyboardEvent) => ev.key === "Escape" && end(false)
     const events = new AbortController()
     const { signal } = events
     for (const kind of ["pointermove", "pointerup", "pointercancel"] as const) {
@@ -134,14 +130,15 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
   })
 
   useEffect(() => {
-    if (activeId === null) return
+    const p = pointer.current
+    if (!p || activeId === null) return
     const html = document.documentElement
     html.dataset.dragging = ""
     let prevTime = 0
     let rafId = 0
     const tick = (ts: number) => {
       const band = Math.min(120, innerHeight / 4)
-      const { y, originY } = ptrRef.current
+      const { y, originY } = p
       const depth = y > originY ? Math.max(0, y - innerHeight + band) : -Math.max(0, band - y)
       const speed = Math.max(-1, Math.min(1, depth / band)) * 900
       scrollBy(0, (speed * Math.min(32, prevTime && ts - prevTime)) / 1000)
@@ -155,37 +152,35 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     }
   }, [activeId])
 
-  function begin(target: HTMLButtonElement) {
-    snapshotRef.current = ids
-    tbodyRef.current = target.closest("tbody")
+  function move(id: number, rank: number, body: HTMLTableSectionElement | null, announceRank = true) {
+    const next = moveIdToRank(ids, id, rank)
+    if (!next) return
+    pointer.current = null
+    setActiveId(null)
+    void arrange(next, body).then(ok => ok && orderSaved(announceRank ? next.indexOf(id) + 1 : undefined))
   }
 
   const rowClass = `relative z-1 bg-card transition-opacity data-[dragging]:z-0 data-[dragging]:opacity-40${activeId === null ? "" : " hover:bg-card"}`
-  return {
-    order,
-    ids,
-    arrange,
-    activeId,
-    rowClass,
-    row: (id: number) => ({ "data-id": id, "data-dragging": activeId === id || undefined, className: rowClass }),
-    handle: (id: number) => ({
-      onPointerDown: (ev: ReactPointerEvent<HTMLButtonElement>) => {
-        if (activeId !== null || ev.button !== 0) return
-        begin(ev.currentTarget)
-        tbodyRef.current?.setPointerCapture(ev.pointerId)
-        ptrRef.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, originY: ev.clientY }
-        setActiveId(id)
-      },
-      onKeyDown: (ev: ReactKeyboardEvent<HTMLButtonElement>) => {
-        const step = ev.key === "ArrowUp" ? -1 : ev.key === "ArrowDown" ? 1 : 0
-        if (!step) return
-        ev.preventDefault()
-        begin(ev.currentTarget)
-        const moved = shiftRow(id, ids.indexOf(id) + step)
-        if (moved) finishDrag(moved)
-      },
-    }),
-  }
+  const handle = (id: number, blocked?: () => void) => ({
+    onPointerDown: (ev: ButtonPointer<HTMLButtonElement>) => {
+      if (activeId !== null || ev.button !== 0) return
+      if (blocked) return blocked()
+      const tbody = ev.currentTarget.closest("tbody")
+      if (!tbody) return
+      tbody.setPointerCapture(ev.pointerId)
+      pointer.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, originY: ev.clientY, tbody, before: ids }
+      setActiveId(id)
+    },
+    onKeyDown: (ev: ButtonKey<HTMLButtonElement>) => {
+      const step = ev.key === "ArrowUp" ? -1 : ev.key === "ArrowDown" ? 1 : 0
+      if (!step) return
+      ev.preventDefault()
+      if (blocked) return blocked()
+      move(id, ids.indexOf(id) + step + 1, ev.currentTarget.closest("tbody"), false)
+    },
+  })
+  const row = (id: number) => ({ "data-id": id, "data-dragging": activeId === id || undefined, className: rowClass })
+  return { order, ids, activeId, rowClass, row, handle, move, arrange }
 }
 
 // All row handles use the same icon and touch target, including on remount.

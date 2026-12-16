@@ -44,3 +44,7 @@ export function Button({ asChild, className, variant, size, ...rest }: ButtonPro
   const Tag = asChild ? Slot.Root : "button"
   return <Tag {...buttonProps({ className, variant, size })} {...rest} />
 }
+
+// Keep the tooltip and accessible name in sync for icon-only actions.
+export const iconAction = (title: string, onClick: () => void, icon: React.ReactNode) =>
+  <Button variant="ghost" size="icon" onClick={onClick} title={title} aria-label={title}>{icon}</Button>

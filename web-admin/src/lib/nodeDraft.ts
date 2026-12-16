@@ -1,3 +1,4 @@
+import { wholeIn } from "./textInput.ts"
 import { clockSeconds, clockTime, cycleMonths } from "./displayUnits.ts"
 import { changes, gbOf, trafficCorrection } from "./fleetHelpers.ts"
 import type { Node } from "./types.ts"
@@ -74,7 +75,7 @@ export function prepareNode(node: Node, form: NodeDraft): NodeSave {
   const name = form.name.trim()
   if (!name) return { tab: "basic", error: "请填写节点名称" }
   const day = Number(form.dayStr)
-  if (!Number.isInteger(day) || day < 1 || day > 31) {
+  if (!wholeIn(day, { min: 1, max: 31 })) {
     return { tab: "traffic", error: "每月重置日要填 1–31 之间的整数" }
   }
   const cycle = form.unitKind === "once" ? "once" : renewalMonths(form) + "m"

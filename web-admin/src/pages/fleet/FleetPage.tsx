@@ -1,9 +1,9 @@
 import {
-  orderSaved, savedNotice, showFailure, toast, useConfirmDelete,
+  savedNotice, showFailure, toast, useConfirmDelete,
   useCallback, useDialogSave, useEffect, useLayoutEffect, useMemo, useRef,
   useResource, useSelection, useState,
 } from "@/lib/editor"
-import { Flow, stack } from "@/components/ui/layout"
+import { Flow, flow, stack } from "@/components/ui/layout"
 import { DataGrid, TableHead } from "@/components/ui/DataGrid"
 import { Button, Card } from "@/components/ui"
 import { flushSync } from "react-dom"
@@ -14,7 +14,7 @@ import { Segments } from "@/components/QuickControls"
 import { useDragOrder } from "@/components/ReorderList"
 import { regionName } from "@/components/RegionFlag"
 import { ScopeFields, useNodeScope } from "@/components/ScopePickers"
-import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, moveIdToRank, type Node, type UserRole } from "@/lib/fleetClient"
+import { api, batchNodes, byName, selectionState, fetchFxRates, inNameOrder, jsonInit, keepOrder, type Node, type UserRole } from "@/lib/fleetClient"
 import type { CommandPlatform } from "@/lib/agentCommands"
 import { useFleetSettings } from "@/lib/siteOptions"
 import { ATTENTION_FILTERS, summarizeFleet, FleetRow, FleetPolicy, fleetAccess, fleetRows, createFleetWindow, fleetSymbols, type FleetRowAction, type FleetRowHandlers, type FleetThresholds } from "@/pages/fleet/FleetRow"
@@ -144,6 +144,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const filtering = query.trim() !== "" || group !== "all" || badgeKey !== "all"
   const headRef = useRef<HTMLTableRowElement>(null)
+  const tableBody = () => headRef.current?.closest("table")?.tBodies[0] ?? null
   const [colSnap, setColSnap] = useState<{ w: number; ratios: number[] } | null>(null)
   const snapshotColumns = () => {
     const row = headRef.current
@@ -162,11 +163,6 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const colW = (i: number) => (frozenCols?.ratios[i] ? { width: `${frozenCols.ratios[i] * 100}%` } : undefined)
   const removal = { site: refusal ? null : site, platform: unPlat, onPlatformChange: setUnPlat }
   const notifyLocked = () => toast("筛选时不能拖动排序", { id: "drag-locked", action: { label: "清除筛选", onClick: () => { scrollTo(0, 0); setQuery(""); setGroup("all"); setBadgeKey("all") } } })
-  const blockDrag = {
-    onPointerDown: (e: React.PointerEvent) => e.button === 0 && notifyLocked(),
-    onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); notifyLocked() } },
-  }
-
   const updateNode = async (id: number, change: { country_pin: string } | { mute_until: number }, notice: string) => {
     const put = () => api(`/nodes/${id}`, jsonInit("PUT", change))
     try {
@@ -177,22 +173,17 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     } catch (e) { showFailure(e) }
   }
 
-  const context = { drag, filtering, blockDrag, nodes, visIds, updateNode, pick }
+  const grip = (id: number) => drag.handle(id, filtering ? notifyLocked : undefined)
+  const context = { drag, grip, nodes, visIds, updateNode, pick }
   const ctxRef = useRef(context)
   useLayoutEffect(() => { ctxRef.current = context })
 
   const [handlers] = useState<FleetRowHandlers>(() => ({
-    dragHandle: (id) => ({
-      onPointerDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onPointerDown(e),
-      onKeyDown: (e) => (ctxRef.current.filtering ? ctxRef.current.blockDrag : ctxRef.current.drag.handle(id)).onKeyDown(e),
+    dragHandle: id => ({
+      onPointerDown: e => ctxRef.current.grip(id).onPointerDown(e),
+      onKeyDown: e => ctxRef.current.grip(id).onKeyDown(e),
     }),
-    changeRank: (id, rank) => {
-      const { ids } = ctxRef.current.drag
-      const next = moveIdToRank(ids, id, rank)
-      if (!next) return
-      const tbody = headRef.current?.closest("table")?.tBodies[0] ?? null
-      void ctxRef.current.drag.arrange(next, tbody).then((ok) => ok && orderSaved(Math.max(1, Math.min(ids.length, Math.round(rank)))))
-    },
+    changeRank: (id, rank) => ctxRef.current.drag.move(id, rank, tableBody()),
     triggerAction: (kind, id) => {
       const node = ctxRef.current.nodes.find(n => n.id === id)
       if (!node) return
@@ -223,17 +214,14 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
 
   const doAlphaSort = async () => {
     closePanel()
-    const tbody = headRef.current!.closest("table")!.tBodies[0]
+    const tbody = tableBody()
     const prev = drag.ids
     if (!(await drag.arrange(byName(drag.order).map((n) => n.id), tbody))) return
     toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, ctxRef.current.drag.order).map((n) => n.id), tbody) } })
   }
 
   const closeBatch = () => setBatchDlg(null)
-  const finishBatch = () => {
-    closeBatch()
-    refresh()
-  }
+  const finishBatch = () => { closeBatch(); refresh() }
   const batchForm = { ids: chosenIds, onClose: closeBatch, onDone: finishBatch }
   const batchButton = (Icon: typeof Eye, label: string, onClick: () => void, danger = false) => (
     <Button size="xs" variant={danger ? "destructive" : "outline"} disabled={batchRunning} onClick={onClick}>
@@ -276,6 +264,10 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   )), [visible, rankMap, slots, fullTable, rawPicked, activeId, appearance])
 
   const sortName = () => inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" })
+  const toggleFilter = (key: string) => {
+    snapshotColumns()
+    setBadgeKey(key === badgeKey ? "all" : key)
+  }
   const nameColumn = isAdmin && nodes.length > 1 ? (
     <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={sortName}>
@@ -302,23 +294,19 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   return stack({ className: chosenIds.length ? "pb-20" : undefined },
     refusal && <p className="text-sm text-muted-foreground">{refusal}</p>,
     <FleetSummaryBar nodes={nodes} site={site} fxRates={fx} stats={stats} />,
-    <Flow wrap className="justify-end">
+    flow({ wrap: true, className: "justify-end" },
       <Flow align="stretch" className={`mr-auto w-full sm:w-auto ${showChips ? "xl:mr-0" : ""}`}>
         <ScopeFields scope={scope} beforeChange={snapshotColumns} className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" />
-      </Flow>
-      {showChips && (
-        <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
-          {chipList.length > 0 && <Segments label="按状态筛选" value={badgeKey} onPick={(k) => { snapshotColumns(); setBadgeKey(badgeKey === k ? "all" : k) }} options={chipList} />}
-        </div>
-      )}
-      {isAdmin && (
-        <>
-          <Button variant="outline" disabled={!nodes.length} onClick={() => show({ kind: "groups" })}><Layers /> 分组</Button>
-          <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); show({ kind: "register" }) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
-          <Button disabled={Boolean(refusal)} onClick={() => show({ kind: "add" })}><Plus /> 添加节点</Button>
-        </>
-      )}
-    </Flow>,
+      </Flow>,
+      showChips && <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
+        {!!chipList.length && <Segments label="按状态筛选" value={badgeKey} onPick={toggleFilter} options={chipList} />}
+      </div>,
+      isAdmin && <>
+        <Button variant="outline" disabled={!nodes.length} onClick={() => show({ kind: "groups" })}><Layers /> 分组</Button>
+        <Button variant="outline" disabled={Boolean(refusal)} onClick={() => { regWin.sync(); show({ kind: "register" }) }} className="tnum"><Server /> 批量添加{regWin.left > 0 && ` · ${Math.ceil(regWin.left / 60)} 分`}</Button>
+        <Button disabled={Boolean(refusal)} onClick={() => show({ kind: "add" })}><Plus /> 添加节点</Button>
+      </>,
+    ),
     <Card variant="table">
       {fleetSymbols}
       <DataGrid className={frozenCols ? "table-fixed" : ""} style={frozenCols ? { minWidth: frozenCols.w } : undefined} headRef={headRef}

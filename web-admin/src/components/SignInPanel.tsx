@@ -3,7 +3,7 @@ import { Flow, Stack } from "@/components/ui/layout"
 import { Button, Input, Label, panelCard } from "@/components/ui"
 import { useEffect, useRef, useState } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
-import type { Me } from "@/ControlRoom"
+import type { Me } from "@/lib/fleetClient"
 import { ApiError, login } from "@/lib/controlClient"
 import { loginWithPasskey } from "@/lib/webauthn"
 

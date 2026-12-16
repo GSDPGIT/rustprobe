@@ -2,24 +2,23 @@ import { memo } from "react"
 import { displayNames } from "@/lib/displayUnits"
 import { badgeProps } from "@/components/ui/StatusTag"
 
-declare const __FLAG_CATALOG__: { path: string; codes: string[] }
-const { path, codes } = __FLAG_CATALOG__
+declare const __FLAG_CATALOG__: { path: string; catalog: string }
+const { path, catalog } = __FLAG_CATALOG__
+const codes = catalog ? catalog.split(" ") : []
 const flags = new Set(codes)
 
 const region = displayNames("region")
 const normalize = (code: string) => code.trim().toUpperCase()
-const preferred = "CN HK TW MO JP SG KR US DE GB NL FR CA AU RU".split(" ")
 export function regionName(code: string): string {
   const iso = normalize(code)
   return /^[A-Z]{2}$/.test(iso) ? region(iso) || iso : iso
 }
 
-const ordered = [...new Set([...preferred.filter(code => flags.has(code)), ...codes])]
 let index: { code: string; key: string; label: string }[] | undefined
 
 export function matchIso(needle: string) {
-  if (!needle) return ordered
-  index ??= ordered.map(code => ({ code, key: code.toLowerCase(), label: regionName(code).toLowerCase() }))
+  if (!needle) return codes
+  index ??= codes.map(code => ({ code, key: code.toLowerCase(), label: regionName(code).toLowerCase() }))
   return index.filter(row => row.key.includes(needle) || row.label.includes(needle)).map(row => row.code)
 }
 

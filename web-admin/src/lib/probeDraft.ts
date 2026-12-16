@@ -1,3 +1,4 @@
+import { wholeIn } from "./textInput.ts"
 import type { Node, PingKind, PingTask } from "./types.ts"
 import { isDomesticOrHkNode } from "./fleetHelpers.ts"
 
@@ -46,7 +47,7 @@ export function prepareProbe(
   draft: ReturnType<typeof editProbe>,
   selection: { base: number[]; ids: number[] },
 ) {
-  const { id, kind, auto_join, card_pin } = draft
+  const { id, kind, auto_join, card_pin, expect_keyword } = draft
   const name = draft.name.trim()
   const raw = draft.target.trim()
   const target = kind === "icmp" ? hostOnly(raw) : raw
@@ -56,26 +57,22 @@ export function prepareProbe(
     return { error: "HTTP / HTTPS 监控目标须以 https:// 或 http:// 开头" }
   }
   const interval = Number(draft.interval)
-  if (!Number.isInteger(interval) || interval < INTERVAL_SECONDS.min || interval > INTERVAL_SECONDS.max) {
+  if (!wholeIn(interval, INTERVAL_SECONDS)) {
     return { error: "探测间隔要填 5–3600 之间的整数秒" }
   }
   const code = http ? Number(draft.code.trim()) : 0
-  if (code !== 0 && (!Number.isInteger(code) || code < HTTP_STATUS.min || code > HTTP_STATUS.max)) {
+  if (code !== 0 && !wholeIn(code, HTTP_STATUS)) {
     return { error: "期望状态码请填 0（或留空）表示 2xx/3xx，或 100–599 之间的 HTTP 状态码" }
   }
-  return {
-    body: {
-      ...(id ? { id, base: selection.base } : {}),
-      name,
-      target,
-      interval,
-      kind,
-      expect_code: code,
-      expect_keyword: http ? draft.expect_keyword : "",
-      nodes: selection.ids,
-      auto_join,
-      card_pin,
-      chain: draft.chain.trim(),
-    },
+  const body = {
+    ...(id ? { id, base: selection.base } : {}),
+    name, target, interval, kind,
+    expect_code: code,
+    expect_keyword: http ? expect_keyword : "",
+    nodes: selection.ids,
+    auto_join,
+    card_pin,
+    chain: draft.chain.trim(),
   }
+  return { body }
 }

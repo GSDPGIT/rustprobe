@@ -7,7 +7,7 @@ import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import type { BatchForm } from "./BatchActions"
 import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, fieldBody, OptionRow, Segments, editorDialog, EditorForm, TextField } from "@/components/FieldKit"
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
-import { SuggestInput, ZoneInput } from "@/components/CompletionField"
+import { adornedInput, SuggestInput, ZoneInput } from "@/components/CompletionField"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
 import {
   COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
@@ -305,10 +305,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           className: splitField,
           action: canRenew && <Button type="button" variant="outline" size="xs" className="-my-1" title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效" onClick={() => { setField("expires_at", addMonths(form.expires_at!, periodMo)); setBumpCount((n) => n + 1) }}>续期</Button>,
         },
-          <div className="relative">
-            <Input type="date" {...input("expires_at")} />
-            {bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>}
-          </div>
+          adornedInput({ type: "date", ...input("expires_at") },
+            bumpCount > 0 && <span key={bumpCount} aria-hidden className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden">+1</span>,
+          )
         )}
       </Tiles>
     ),

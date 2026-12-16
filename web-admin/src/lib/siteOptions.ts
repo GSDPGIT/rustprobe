@@ -1,3 +1,4 @@
+import { wholeIn } from "./textInput.ts"
 import { showFailure, savedNotice } from "./useDialogSave.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
 import { useEffect, useState } from "react"
@@ -50,7 +51,7 @@ export function normalizeNotifyPatch<R extends ThresholdRule>(
   const values: Record<string, string> = {}
   for (const { key, min, max, fallback, label } of rules) {
     const n = Number(read(key, fallback).trim() || (min ? fallback : "0"))
-    if (!Number.isInteger(n) || n < min || n > max) {
+    if (!wholeIn(n, { min, max })) {
       return { ok: false, error: `「${label}」需填写 ${min}–${max} 之间的整数` }
     }
     values[key] = String(n)

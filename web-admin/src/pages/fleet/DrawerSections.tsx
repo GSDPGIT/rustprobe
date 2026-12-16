@@ -10,11 +10,12 @@ const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "�
 const DIAG_ZH: Record<string, string> = { ip_blocked: "出口阻断 / 疑似被墙", port_blocked: "服务端口阻断", true_down: "全网不可达 (宕机)" }
 const SMART_TONES: Record<string, { tone: PillTone; label: string }> = { crit: { tone: "crit", label: "危险" }, warn: { tone: "warn", label: "预警" }, ok: { tone: "ok", label: "健康" } }
 
+const metricLabel = (text: string) => <span className="text-muted-foreground">{text}</span>
+
 export const UptimeStrip = ({ node: { sla_30d: sla, uptime_bars: bars } }: { node: Node }) =>
   sla == null && !bars?.length ? null : (
     <Flow split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
-      <div className="text-xs">
-        <span className="text-muted-foreground">近 30 天可用率</span>
+      <div className="text-xs">{metricLabel("近 30 天可用率")}
         {sla != null && <span className={`tnum ml-2 font-semibold ${sla < 95 ? "text-over" : sla < 99 ? "text-near" : "text-foreground"}`}>{sla.toFixed(2)}%</span>}
       </div>
       {!!bars?.length && (
@@ -128,12 +129,11 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
           <SectionHeader icon={<Sparkles className="size-3.5" />} title="流媒体与 AI 解锁检测" />
           <Flow wrap align="stretch" gap={1.5}>
             {unlocks.map((e) => {
-              const tone: PillTone = e.status === "ok" ? "ok" : e.status === "org" ? "warn" : "neutral"
-              return (
-                <StatusPill key={e.service} tone={tone} className={`gap-1 px-2 py-0.5 text-xs ${tone === "neutral" ? "opacity-70" : ""}`}>
-                  <span>{e.service}</span><span className="tnum font-medium">{e.status === "ok" ? (e.region || "解锁") : e.status === "org" ? "自制" : "未解锁"}</span>
-                </StatusPill>
-              )
+              const ok = e.status === "ok", org = e.status === "org"
+              const detail = ok ? e.region || "解锁" : org ? "自制" : "未解锁"
+              return <StatusPill key={e.service} tone={ok ? "ok" : org ? "warn" : "neutral"} className={`gap-1 px-2 py-0.5 text-xs ${ok || org ? "" : "opacity-70"}`}>
+                <span>{e.service}</span><span className="tnum font-medium">{detail}</span>
+              </StatusPill>
             })}
           </Flow>
         </Stack>
@@ -145,7 +145,7 @@ export function RoutesAndUnlocksSection({ routes, unlocks }: { routes?: RouteInf
 const GpuMeter = ({ label, percent }: { label: string; percent: number }) => (
   <Stack space={1}>
     <Flow split align="stretch" gap={0} className="tnum text-[11px]">
-      <span className="text-muted-foreground">{label}</span>
+      {metricLabel(label)}
       <span className={`font-medium ${levelTextClass(percent, 85, 95)}`}>{percent.toFixed(1)}%</span>
     </Flow>
     <UsageBar percent={percent} warn={85} crit={95} />

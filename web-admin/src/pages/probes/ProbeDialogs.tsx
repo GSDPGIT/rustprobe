@@ -1,5 +1,5 @@
 import { useAssignment, useDraft, useFormSave, useMemo, useState } from "@/lib/editor"
-import { Badge, Button, Flow, SettingsSection, Stack } from "@/components/ui"
+import { Badge, iconAction, Flow, SettingsSection, Stack } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
 import { Pencil } from "lucide-react"
 import { SegmentField, OptionRow, editorDialog, TextField } from "@/components/FieldKit"
@@ -232,7 +232,7 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
               {node.group && <div className="text-xs text-balance text-muted-foreground">{node.group}</div>}
             </>,
             tasks: assigned.length ? <div className="truncate" title={labelList}><span className="tnum">{assigned.length} 个</span><span className="text-muted-foreground"> · {labelList}</span></div> : <span className="text-muted-foreground">未配置</span>,
-          }, isAdmin && <Button variant="ghost" size="icon" onClick={() => setActiveNode(node)} title="选择监控" aria-label="选择监控"><Pencil /></Button>)
+          }, isAdmin && iconAction("选择监控", () => setActiveNode(node), <Pencil />))
         })}
       </byHost.Table>
       {isAdmin && activeNode && <NodeProbesDialog node={activeNode} tasks={tasks} onClose={() => setActiveNode(null)} onSaved={reload} />}
