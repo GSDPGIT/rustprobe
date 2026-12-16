@@ -1,40 +1,21 @@
-import { Action, Flow } from "@/components/Layout"
-import { useState } from "preact/hooks"
+import { useTimeRange } from "@/components/TimeRange"
+import { Flow } from "@/components/Layout"
 import { fetchNodeHistory } from "@/lib/fleetClient"
 import { lazyWidget, useSeries } from "@/lib/lifetime"
-import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 
 const useChart = lazyWidget(() => import("@/components/TelemetryPlots"))
 
-const WINDOW_PRESETS = [
-  { hours: 1, zh: "1小时", en: "1h", ja: "1時間" },
-  { hours: 6, zh: "6小时", en: "6h", ja: "6時間" },
-  { hours: 24, zh: "1天", en: "1d", ja: "1日" },
-  { hours: 168, zh: "7天", en: "7d", ja: "7日" },
-] as const
-
 export function LazyLatencyPanel({ nodeId }: { nodeId: number }) {
   const { en: isEn, ja: isJa } = useI18n()
-  const [hours, setHours] = useState(24)
+  const { hours, picker: timeChoices } = useTimeRange()
   const [Widget] = useChart(true)
   const { data, loading, err } = useSeries(
     `${nodeId}@${hours}`, () => fetchNodeHistory(nodeId, hours, "ping", 480), true,
   )
   const picker = (
     <Flow inline align="stretch" gap={0} className="rounded-md bg-muted/70 p-0.5 text-[11px]" onClick={(ev) => ev.stopPropagation()}>
-      {WINDOW_PRESETS.map((opt) => (
-        <Action
-          key={opt.hours}
-          onClick={() => setHours(opt.hours)}
-          className={cn(
-            "rounded px-2 py-0.5 font-medium transition-colors",
-            hours === opt.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {isEn ? opt.en : isJa ? opt.ja : opt.zh}
-        </Action>
-      ))}
+      {timeChoices("inline", isEn ? "en" : isJa ? "ja" : undefined)}
     </Flow>
   )
 

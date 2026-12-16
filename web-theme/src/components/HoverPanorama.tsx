@@ -1,6 +1,6 @@
+import { useTimeRange } from "@/components/TimeRange"
 import { useEscape, useSeries } from "@/lib/lifetime"
 import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
-import { useState } from "preact/hooks"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
@@ -12,8 +12,6 @@ import {
   liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, expiresIn, FOREVER, isInMaintenance,
   money, monthlyCost, monthUsage, osName, pair, percent, rate, remainingValue, shortMoney, splitRemarks, trafficResetCountdown,
 } from "@/lib/readings"
-
-const WINDOWS = [{ hours: 1, label: "1小时" }, { hours: 6, label: "6小时" }, { hours: 24, label: "1天" }, { hours: 168, label: "7天" }] as const
 
 type SummaryProps = {
   label: string
@@ -87,7 +85,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
   onClose: () => void; onOpenDetail: (id: number) => void
 }) {
   const { needsHistory, series: historySeries } = hoverHistory(hoverConfig)
-  const [hours, setHours] = useState(24)
+  const { hours, picker: timeChoices } = useTimeRange()
   const key = `${node.id}:${hours}:${historySeries}`
   const { data: resolvedData, err: resolvedErr, loading } = useSeries(
     key, () => fetchNodeHistory(node.id, hours, historySeries, 480), needsHistory,
@@ -124,10 +122,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
           <Flow>
             {needsHistory && (
               <Flow inline align="stretch" gap={0} className="rounded-lg bg-muted/70 p-0.5 text-[11px]">
-                {WINDOWS.map((r) => (
-                  <Action key={r.hours} onClick={() => setHours(r.hours)}
-                    className={cn("rounded-md px-2 py-0.5 font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</Action>
-                ))}
+                {timeChoices("compact")}
               </Flow>
             )}
             <Action onClick={() => { onClose(); onOpenDetail(node.id) }} className="rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-2xs transition-opacity hover:opacity-90">完整详情 →</Action>

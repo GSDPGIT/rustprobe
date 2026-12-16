@@ -10,17 +10,15 @@ import type { Node } from "./wsMerge"
 
 const NOW = () => Math.floor(Date.now() / 1000)
 
-function isEnglishDemo(): boolean {
-  try {
-    const cur = getLang()
-    if (cur) return cur.toLowerCase().startsWith("en")
-    const q = new URLSearchParams(location.search).get("lang")
-    if (q) return q.toLowerCase().startsWith("en")
-    const saved = localStorage.getItem("rustprobe_lang")
-    if (saved) return saved.toLowerCase().startsWith("en")
-  } catch {}
-  return false
+// Previews and SSR may lack location or storage.
+function demoOption(read: () => boolean) {
+  try { return read() } catch { return false }
 }
+
+const isEnglishDemo = () => demoOption(() => {
+  const pref = getLang() || new URLSearchParams(location.search).get("lang") || localStorage.getItem("rustprobe_lang")
+  return !!pref?.toLowerCase().startsWith("en")
+})
 
 const EN_GROUPS: Record<string, string> = {
   "北美优化": "North America",
@@ -33,19 +31,15 @@ const ZH_GROUPS = Object.fromEntries(Object.entries(EN_GROUPS).map(([zh, en]) =>
 const makeBars = (base = 100, dipIdx = -1): number[] =>
   Array.from({ length: 30 }, (_, i) => (i === dipIdx ? 98.4 : base))
 
-type DemoSpec = Required<Pick<Node, "id" | "name" | "country" | "group" | "price" | "os">> & {
-  cpu: number
+type LoadProfile = Record<"cpu" | "memPct" | "diskPct" | "rxM" | "txM", number>
+type DemoSpec = LoadProfile & Required<Pick<Node, "id" | "name" | "country" | "group" | "price" | "os">> & {
   cores: number
   memG: number
-  memPct: number
   diskG: number
-  diskPct: number
-  rxM: number
-  txM: number
   monthG: number
   limitG: number
   cur: string
-  cycle: string
+  cycle: Node["billing_cycle"]
   days: number
   cpuName: string
   sla: number
@@ -252,6 +246,12 @@ export function localizeDemoNodes(nodes: Node[], isEn: boolean): Node[] {
   })
 }
 
+const demoHost = {
+  public: true, online: true, last_seen_ago: 1, net_diag: "ok",
+  kernel: "6.8.0-rustprobe", arch: "x86_64", virt: "kvm", agent_version: "0.1.0",
+  traffic_mode: "both", traffic_reset_day: 1,
+} as const
+
 export function buildDemoPreviewNodes(): Node[] {
   const en = isEnglishDemo()
   const now = NOW()
@@ -270,69 +270,56 @@ export function buildDemoPreviewNodes(): Node[] {
       month_tx: Math.round(monthBytes * 0.48),
     }
     const expDate = new Date(Date.now() + s.days * 86400_000).toISOString().slice(0, 10)
+    const { cpu } = s
+    const metrics: NonNullable<Node["metrics"]> = {
+      uptime: 86400 * (38 + s.id * 9),
+      cpu,
+      load: [Number((cpu / 40).toFixed(2)), Number((cpu / 44).toFixed(2)), Number((cpu / 50).toFixed(2))],
+      ...totals,
+      mem_used: Math.round(totals.mem_total * s.memPct),
+      mem_cached: Math.round(totals.mem_total * 0.14),
+      swap_used: 128 * miB,
+      disk_used: Math.round(totals.disk_total * s.diskPct),
+      net_rx: Math.round(s.rxM * miB),
+      net_tx: Math.round(s.txM * miB),
+      tcp: 140 + s.id * 29,
+      udp: 18 + s.id * 5,
+      procs: 96 + s.id * 7,
+      ...diagnostics(s, en),
+    }
     return {
+      ...demoHost,
       id: s.id,
       name: s.name,
       sort: s.id,
-      public: true,
-      online: true,
       country: s.country,
       ip_rir_country: s.country,
       group: en ? (EN_GROUPS[s.group] ?? s.group) : s.group,
       sla_30d: s.sla,
       uptime_bars: makeBars(100, s.dip),
-      net_diag: "ok",
       last_seen: now,
-      last_seen_ago: 1,
       os: s.os,
-      kernel: "6.8.0-rustprobe",
-      arch: "x86_64",
-      virt: "kvm",
       cpu_name: s.cpuName,
       cpu_cores: s.cores,
       ...totals,
-      agent_version: "0.1.0",
       price: s.price,
       currency: s.cur,
       billing_cycle: s.cycle,
       expires_at: expDate,
       expires_in: s.days,
       traffic_limit: s.limitG * giB,
-      traffic_mode: "both",
-      traffic_reset_day: 1,
       month_used: monthBytes,
       month_start: new Date().toISOString().slice(0, 7) + "-01",
       day_rx: Math.round(monthBytes * 0.04),
       day_tx: Math.round(monthBytes * 0.038),
-      metrics: {
-        uptime: 86400 * (38 + s.id * 9),
-        cpu: s.cpu,
-        load: [Number((s.cpu / 40).toFixed(2)), Number((s.cpu / 44).toFixed(2)), Number((s.cpu / 50).toFixed(2))],
-        ...totals,
-        mem_used: Math.round(totals.mem_total * s.memPct),
-        mem_cached: Math.round(totals.mem_total * 0.14),
-        swap_used: 128 * miB,
-        disk_used: Math.round(totals.disk_total * s.diskPct),
-        net_rx: Math.round(s.rxM * miB),
-        net_tx: Math.round(s.txM * miB),
-        tcp: 140 + s.id * 29,
-        udp: 18 + s.id * 5,
-        procs: 96 + s.id * 7,
-        ...diagnostics(s, en),
-      },
+      metrics,
     }
   })
 }
 
-export function isDemoShowcaseHost(): boolean {
-  try {
-    if (location.hostname === "demo.rustprobe.com") return true
-    const p = new URLSearchParams(location.search)
-    return p.get("demo") === "1"
-  } catch {
-    return false
-  }
-}
+export const isDemoShowcaseHost = () => demoOption(() =>
+  location.hostname === "demo.rustprobe.com" || new URLSearchParams(location.search).get("demo") === "1",
+)
 
 /** Deterministic pseudo-random helper [0, 1) so demo charts have authentic micro-jitter without Math.random flicker. */
 function hashNoise(seed: number): number {
@@ -467,34 +454,20 @@ export function buildDemoFocusProbes(limit = 24): FocusProbesMap {
   const en = isEnglishDemo()
   const now = NOW()
   const count = Math.min(60, Math.max(12, limit))
-  const out: FocusProbesMap = {}
-
+  const spec = { source: "ping", task_id: 5, kind: "http", chain: "", interval: 60, fail_rate: 0 } as const
+  const name = en ? "OpenAI API RTT" : "OpenAI 响应"
+  const probes: FocusProbesMap = {}
   for (const s of DEMO_SPECS) {
     if (s.country === "HK") continue
     const bars = Array.from({ length: count }, (_, i) => {
       const ts = now - (count - 1 - i) * 300
       const ms = realisticLatency(s.openaiMs, ts, s.id * 11 + 5, i, 0.1)
-      return {
-        ts,
-        ms,
-        ok: true,
-      }
+      return { ts, ms, ok: true }
     })
-    out[String(s.id)] = [
-      {
-        source: "ping",
-        task_id: 5,
-        name: en ? "OpenAI API RTT" : "OpenAI 响应",
-        kind: "http",
-        chain: "",
-        interval: 60,
-        latest_ms: bars[bars.length - 1]?.ms ?? s.openaiMs,
-        fail_rate: 0,
-        bars,
-      },
-    ]
+    const latest_ms = bars[bars.length - 1]?.ms ?? s.openaiMs
+    probes[s.id] = [{ ...spec, name, latest_ms, bars }]
   }
-  return out
+  return probes
 }
 
 /** 12-node x 7-probe latency matrix (3-carrier + Home Direct + Relay→Landing + OpenAI + Cloudflare HTTPS/SSL) */
@@ -564,40 +537,20 @@ export function buildDemoNodeHistory(nodeId: number, hours: number) {
     }
   })
 
-  const ct = spec.routes[0]?.rtt_ms ?? 80
-  const cu = spec.routes[1]?.rtt_ms ?? 85
-  const cm = spec.routes[2]?.rtt_ms ?? 90
-  const isHk = spec.country === "HK"
-  const hasRelay = spec.id === 1 || spec.id === 6 || spec.id === 12
-
-  const ping = metrics.flatMap((pt, i) => {
-    const rows = [
-      { task_id: 1, ts: pt.ts, latency: realisticLatency(ct, pt.ts, seed + 1, i, 0.18), loss: 0 },
-      { task_id: 2, ts: pt.ts, latency: realisticLatency(cu, pt.ts, seed + 2, i, 0.14), loss: 0 },
-      { task_id: 3, ts: pt.ts, latency: realisticLatency(cm, pt.ts, seed + 3, i, 0.16), loss: 0 },
-      { task_id: 4, ts: pt.ts, latency: realisticLatency(spec.homeMs, pt.ts, seed + 4, i, 0.12), loss: 0 },
-    ]
-    if (hasRelay) {
-      rows.push({ task_id: 7, ts: pt.ts, latency: realisticLatency(spec.relayMs, pt.ts, seed + 7, i, 0.08), loss: 0 })
-    }
-    if (!isHk) {
-      rows.push({ task_id: 5, ts: pt.ts, latency: realisticLatency(spec.openaiMs, pt.ts, seed + 5, i, 0.1), loss: 0 })
-    }
-    return rows
-  })
-
+  // One definition drives both the data series and the legend.
   const en = isEnglishDemo()
-  const probes: Record<string, string> = en
-    ? { "1": "Shanghai CT", "2": "Guangzhou CU", "3": "Shenzhen CM", "4": "Home Direct" }
-    : { "1": "上海电信", "2": "广州联通", "3": "深圳移动", "4": "家里宽带直连" }
-  const loss: Record<string, number> = { "1": 0, "2": 0, "3": 0, "4": 0 }
-  if (hasRelay) {
-    probes["7"] = en ? "Relay→Landing" : "中转→落地"
-    loss["7"] = 0
-  }
-  if (!isHk) {
-    probes["5"] = en ? "OpenAI API" : "OpenAI 响应"
-    loss["5"] = 0
-  }
+  const series: [id: number, ms: number, peak: number, label: string][] = [
+    [1, spec.routes[0]?.rtt_ms ?? 80, 0.18, en ? "Shanghai CT" : "上海电信"],
+    [2, spec.routes[1]?.rtt_ms ?? 85, 0.14, en ? "Guangzhou CU" : "广州联通"],
+    [3, spec.routes[2]?.rtt_ms ?? 90, 0.16, en ? "Shenzhen CM" : "深圳移动"],
+    [4, spec.homeMs, 0.12, en ? "Home Direct" : "家里宽带直连"],
+  ]
+  if ([1, 6, 12].includes(spec.id)) series.push([7, spec.relayMs, 0.08, en ? "Relay→Landing" : "中转→落地"])
+  if (spec.country !== "HK") series.push([5, spec.openaiMs, 0.1, en ? "OpenAI API" : "OpenAI 响应"])
+  const ping = metrics.flatMap(({ ts }, i) => series.map(([task_id, ms, peak]) => ({
+    task_id, ts, latency: realisticLatency(ms, ts, seed + task_id, i, peak), loss: 0,
+  })))
+  const probes = Object.fromEntries(series.map(([id, , , label]) => [id, label]))
+  const loss = Object.fromEntries(series.map(([id]) => [id, 0]))
   return { metrics, ping, step, probes, loss }
 }

@@ -1,5 +1,5 @@
 import { disposeTogether, onWindow } from "../../../../web-shared/viewport"
-import { useCallback, useEffect, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useRef, useState, useMemo } from "preact/hooks"
 import { lazyWidget, useCurrent } from "@/lib/lifetime"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import {
@@ -50,24 +50,27 @@ export function useHoverController({
     bridgeTimer: null as number | null,
   })
 
-  const cancelOpen = useCallback(() => {
-    const c = ctx.current
-    if (c.openTimer !== null) window.clearTimeout(c.openTimer)
-    c.openTimer = c.pendingId = null
-  }, [])
-
-  const cancelBridge = useCallback(() => {
-    const c = ctx.current
-    if (c.bridgeTimer !== null) window.clearTimeout(c.bridgeTimer)
-    c.bridgeTimer = c.deferred = null
-  }, [])
-
-  const clearTimers = useCallback(disposeTogether(cancelOpen, cancelBridge), [cancelOpen, cancelBridge])
-  const hide = useCallback(() => {
-    const c = ctx.current
-    c.openState = c.cardEl = null
-    setPreview(null)
-  }, [])
+  const { cancelOpen, cancelBridge, clearTimers, hide } = useMemo(() => {
+    const state = ctx.current
+    const cancel = (timer: "openTimer" | "bridgeTimer") => {
+      const token = state[timer]
+      if (token !== null) window.clearTimeout(token)
+      state[timer] = null
+    }
+    const cancelOpen = () => {
+      cancel("openTimer")
+      state.pendingId = null
+    }
+    const cancelBridge = () => {
+      cancel("bridgeTimer")
+      state.deferred = null
+    }
+    const hide = () => {
+      state.openState = state.cardEl = null
+      setPreview(null)
+    }
+    return { cancelOpen, cancelBridge, clearTimers: disposeTogether(cancelOpen, cancelBridge), hide }
+  }, [ctx, setPreview])
 
   const close = useCallback(
     (remember = false) => {

@@ -1,5 +1,6 @@
+import { useTimeRange } from "@/components/TimeRange"
 import { cellStyle, CYAN_PILL, matrixCells, quality, Refresh } from "./MatrixCells"
-import { usePolling } from "@/lib/lifetime"
+import { usePolling, observeSize } from "@/lib/lifetime"
 import { download, fitText, traceRounded } from "@/lib/canvasReport"
 import { matrixReport, readMatrixRow, type CellMap, type MatrixRows } from "../../../web-shared/latency.ts"
 export { computeNodeHealth, type NodeHealthSummary } from "../../../web-shared/latency.ts"
@@ -163,7 +164,7 @@ function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly
 }
 
 export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; onOpen: (id: number) => void; onWarmDetail: () => void }) {
-  const [hours, setHours] = useState(24)
+  const { hours, picker: timeChoices } = useTimeRange(WINDOWS)
   const [carrier, setCarrier] = useState<MatrixCarrierCategory>("all")
   const [[sortKey, sortDir], setSort] = useState<[MatrixSortKey, MatrixSortDir]>(["default", "asc"])
   const [overflow, setOverflow] = useState(false)
@@ -213,14 +214,8 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
     setMoreRight(extra - (el?.scrollLeft ?? 0) > 8)
   }, [ready])
 
-  useEffect(() => {
-    syncScroll()
-    const el = scrollerRef.current
-    if (!ready || !el || typeof ResizeObserver === "undefined") return
-    const ro = new ResizeObserver(syncScroll)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [ready, syncScroll, tasks.length, sorted.length])
+  useEffect(() => observeSize(ready ? scrollerRef.current : null, syncScroll),
+    [ready, syncScroll, tasks.length, sorted.length])
 
   const sortArrow = (on: boolean) => <span aria-hidden="true" className={cn("text-[10px] leading-none transition-opacity", on ? "font-bold text-brand opacity-100" : "text-muted-foreground/45 opacity-0 group-hover:opacity-100")}>{on ? (sortDir === "asc" ? "↑" : "↓") : "↕"}</span>
 
@@ -243,7 +238,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
             </Action>
           )}
           <Flow inline align="stretch" gap={0} role="group" aria-label="统计时间窗口" className="rounded-lg bg-muted p-0.5">
-            {WINDOWS.map((w) => <Action key={w.hours} aria-pressed={hours === w.hours} onClick={() => setHours(w.hours)} className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === w.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{w.label}</Action>)}
+            {timeChoices("full", undefined, true)}
           </Flow>
           <Refresh compact title="刷新矩阵" loading={loading} onClick={() => load()} />
         </Flow>

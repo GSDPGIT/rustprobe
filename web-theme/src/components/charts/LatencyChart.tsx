@@ -1,3 +1,4 @@
+import { useHoverKey } from "@/lib/lifetime"
 import { Action, Flow, Columns, Stack, Tiles, type ComponentChildren } from "@/components/Layout"
 import { useMemo, useState } from "preact/hooks"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
@@ -5,7 +6,7 @@ import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import {
-  AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption,
+  chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption,
   PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
 } from "./plotKit"
 
@@ -14,8 +15,10 @@ function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: numb
   const pad = Math.max((maxV - minV) * (quantum >= 10 ? 0.16 : 0.14), padMin)
   const domainMin = Math.max(0, Math.floor((minV - pad) / quantum) * quantum)
   const domainMax = Math.max(domainMin + (quantum >= 10 ? 10 : 4), Math.ceil((maxV + pad) / quantum) * quantum)
-  const step = Math.max(1, (domainMax - domainMin) / 4)
-  return { domainMin, domainMax, ticks: [0, 1, 2, 3, 4].map((i) => Math.round(domainMin + step * i)) }
+  const divisions = 4
+  const step = Math.max(1, (domainMax - domainMin) / divisions)
+  const ticks = Array.from({ length: divisions + 1 }, (_, i) => Math.round(domainMin + step * i))
+  return { domainMin, domainMax, ticks }
 }
 
 const FailCross = ({ x, y, half, strokeW }: { x: number; y: number; half: number; strokeW: number }) => (
@@ -57,7 +60,8 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(ping, hours, compact ? 640 : 760)
   const { zoomRange, setZoomRange } = view
   const [hiddenSet, setHidden] = useState(() => new Set<number>())
-  const [focusedId, setFocusedId] = useState<number | null>(null)
+  const hoverKey = useHoverKey()
+  const focusedId = hoverKey.key
 
   const seriesAll = useMemo(() => {
     const byTask = bucketBy(ping, point => point.task_id)
@@ -155,20 +159,24 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }), [visible, smooth, connectGaps, spotlight, plotW, yScale, minTs, spanTs])
 
   const chains = useMemo(() => {
-    const seen = new Set<string>()
-    return visible.filter(({ chain }) => {
-      if (!chain || seen.has(chain)) return false
-      seen.add(chain)
-      return true
-    })
+    const first = new Map<string, typeof visible[number]>()
+    for (const series of visible) if (series.chain && !first.has(series.chain)) first.set(series.chain, series)
+    return Array.from(first.values())
   }, [visible])
 
-  const toggleSeries = (id: number) => setHidden(previous => {
-    const next = new Set(previous)
-    if (!next.delete(id)) next.add(id)
-    return next
+  const legend = (id: number, active: boolean) => ({
+    "aria-pressed": active,
+    onPointerEnter: active ? hoverKey.enter(id) : undefined,
+    onPointerLeave: hoverKey.leave,
+    onClick: () => setHidden(previous => {
+      const next = new Set(previous)
+      return next.delete(id) ? next : next.add(id)
+    }),
   })
   const allHidden = !visible.length
+  const markers = activePoint && syncX !== null
+    ? visible.map(series => ({ series, sample: activePoint.values[series.id] }))
+    : []
 
   if (!seriesAll.length) {
     return <div className={cn(embedded ? "rounded-lg border border-border/60 bg-card/60 py-8" : "surface py-12", "text-center text-sm text-muted-foreground")}>当前时间窗口内暂无延迟探测数据</div>
@@ -178,7 +186,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
     <div className={cn(embedded ? "rounded-lg border border-border/70 bg-card/85 p-3" : "surface space-y-3 p-4")}>
       <Flow gap={2.5} wrap split align="start" className={cn(compact && "mb-2")}>
         <Stack space={1} className="min-w-0">
-          <h4 className="text-xs font-semibold text-foreground">多线路 TCP / HTTP 延迟与丢包监测</h4>
+          {chartTitle("多线路 TCP / HTTP 延迟与丢包监测")}
           {!compact && (
             <Flow wrap gap={0} className="tnum gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
               {timeCaption(timeline.length, minTs, maxTs, zoomRange, setZoomRange, "latency")}
@@ -224,8 +232,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
             const active = !hiddenSet.has(s.id), st = s.stats
             const lossTone = st.loss <= 0 ? "bg-online/12 text-online" : st.loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
             return (
-              <Action key={s.id} aria-pressed={active} onClick={() => toggleSeries(s.id)}
-                onPointerEnter={() => active && setFocusedId(s.id)} onPointerLeave={() => setFocusedId(null)}
+              <Action key={s.id} {...legend(s.id, active)}
                 style={{ borderColor: active ? `color-mix(in oklab, ${s.color} 38%, var(--border))` : undefined, backgroundColor: active ? `color-mix(in oklab, ${s.color} 5%, var(--card))` : undefined }}
                 className={cn("flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition-all", active ? "shadow-2xs hover:shadow-xs" : "border-border/60 bg-muted/35 opacity-45 hover:opacity-70", focusedId === s.id && active && "ring-1 ring-brand/40")}>
                 <Flow split>
@@ -258,10 +265,9 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         ) : (
           <>
             {activePoint && syncX !== null && !drag && (
-              <PlotTip detail="latency" left={flipLeft} ts={activePoint.ts}>
+              <PlotTip detail={popover.latency} left={flipLeft} ts={activePoint.ts}>
                 <Stack space={1}>
-                  {visible.map((s) => {
-                    const cell = activePoint.values[s.id]
+                  {markers.map(({ sample: cell, series: s }) => {
                     const tone = !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground"
                     return tipLine(s.id, s.name, s.color, <>
                       {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
@@ -291,10 +297,9 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                 )
               })}
               <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
-              {activePoint && syncX !== null && visible.map((s) => {
-                const ms = activePoint.values[s.id]?.ms
-                return ms != null ? <circle key={s.id} cx={syncX} cy={yOf(ms)} r={3.5} fill={s.color} stroke="var(--card)" stroke-width={1.5} /> : null
-              })}
+              {syncX !== null && markers.map(({ series: { id, color }, sample }) => sample?.ms == null ? null : (
+                <circle key={id} cx={syncX} cy={yOf(sample.ms)} r={3.5} fill={color} stroke="var(--card)" stroke-width={1.5} />
+              ))}
             </Plot>
           </>
         )}
@@ -305,8 +310,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id)
             return (
-              <Action key={s.id} aria-pressed={active} onClick={() => toggleSeries(s.id)}
-                onPointerEnter={() => active && setFocusedId(s.id)} onPointerLeave={() => setFocusedId(null)}
+              <Action key={s.id} {...legend(s.id, active)}
                 className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-all", active ? "bg-card text-foreground shadow-2xs hover:border-brand/50" : "border-border/60 bg-muted/40 text-muted-foreground opacity-65")}>
                 <span className="size-2.5 rounded-full transition-transform" style={{ backgroundColor: s.color, opacity: active ? 1 : 0.35, transform: focusedId === s.id ? "scale(1.25)" : undefined }} />
                 <span className="font-medium">{s.name}</span>
@@ -370,7 +374,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
       </Flow>
       <PlotBox measure={boxRef}>
         {activePoint && syncX !== null && !drag && (
-          <PlotTip detail="check" left={flipLeft} ts={activePoint.ts}>
+          <PlotTip detail={popover.check} left={flipLeft} ts={activePoint.ts}>
             <Flow split gap={3} className="tnum">
               <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
               <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>

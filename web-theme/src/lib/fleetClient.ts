@@ -1,6 +1,6 @@
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
-import { whileVisible } from "../../../web-shared/viewport.ts"
+import { disposeTogether, whileVisible } from "../../../web-shared/viewport.ts"
 import type { MatrixCell } from "../../../web-shared/latency.ts"
 export type { MatrixCell }
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
@@ -107,7 +107,7 @@ function buildApiError(res: Response) {
 }
 
 async function requestJson<T>(path: string, retries: number, write?: { body: unknown }): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
+  for (let remaining = retries; ; remaining--) {
     try {
       const options: RequestInit = { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
       if (write) {
@@ -125,7 +125,7 @@ async function requestJson<T>(path: string, retries: number, write?: { body: unk
     } catch (cause) {
       if (cause instanceof ApiError) throw cause
       const timedOut = cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")
-      if (!timedOut || attempt >= retries) throw new ApiError(0, "网络连接失败，稍后再试")
+      if (!timedOut || remaining <= 0) throw new ApiError(0, "网络连接失败，稍后再试")
     }
   }
 }
@@ -135,13 +135,9 @@ export const apiPost = <T>(path: string, body: unknown) => requestJson<T>(path, 
 
 function unwrapArray<T>(raw: unknown, ...keys: string[]): T[] {
   if (Array.isArray(raw)) return raw as T[]
-  if (raw && typeof raw === "object") {
-    const obj = raw as Record<string, unknown>
-    for (const k of keys) {
-      if (Array.isArray(obj[k])) return obj[k] as T[]
-    }
-  }
-  return []
+  const obj = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}
+  const key = keys.find(name => Array.isArray(obj[name]))
+  return key ? obj[key] as T[] : []
 }
 
 const HISTORY_TTL_MS = 90_000
@@ -171,10 +167,8 @@ export async function fetchNodeHistory(
 ): Promise<HistoryResponse> {
   const key = historyCacheKey(nodeId, hours, series, points)
   if (!force) {
-    const cached = historyStore.get(key)
-    if (cached && Date.now() - cached.at < HISTORY_TTL_MS) return cached.data
-    const inflight = historyPending.get(key)
-    if (inflight) return inflight
+    const cached = peekNodeHistory(nodeId, hours, series, points) ?? historyPending.get(key)
+    if (cached) return cached
   }
 
   const suffix = series === "all" ? "" : `&series=${series}`
@@ -191,9 +185,7 @@ export async function fetchNodeHistory(
       }
       return payload
     })
-    .finally(() => {
-      historyPending.delete(key)
-    })
+    .finally(() => historyPending.delete(key))
 
   historyPending.set(key, task)
   return task
@@ -255,11 +247,9 @@ export function sample(nodes: Node[]): void {
   const sums = new Map<string | null, Throughput>()
   const accumulate = (key: string | null, rx: number, tx: number) => {
     const current = sums.get(key)
-    if (!current) sums.set(key, { rx, tx })
-    else {
-      current.rx += rx
-      current.tx += tx
-    }
+    if (!current) return void sums.set(key, { rx, tx })
+    current.rx += rx
+    current.tx += tx
   }
   for (const { country, group, online, metrics } of nodes) {
     const cc = (country ?? "").trim().toUpperCase()
@@ -293,12 +283,11 @@ export function useNodes(enabled = true) {
   })
   const triggerReconnect = useRef<(() => void) | null>(null)
 
-  const retryNow = useCallback(() => {
-    triggerReconnect.current?.()
-  }, [])
+  const retryNow = useCallback(() => triggerReconnect.current?.(), [triggerReconnect])
 
-  useEffect(() => {
-    if (!enabled) return
+  useEffect(() => enabled ? connect() : undefined, [enabled])
+
+  function connect() {
 
     const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${frames.WS_QUERY}`
     const previewMock = Boolean((globalThis as { __RUSTPROBE_PREVIEW_HUB__?: boolean }).__RUSTPROBE_PREVIEW_HUB__)
@@ -334,11 +323,10 @@ export function useNodes(enabled = true) {
       state.pollTimer = null
     }
 
-    const sendWorker = (cmd: WorkerCmd) => {
-      try {
-        state.worker?.postMessage({ ...cmd, epoch: state.epoch })
-      } catch {}
+    const withWorker = (run: (worker: Worker) => void) => {
+      try { if (state.worker) run(state.worker) } catch { /* Already detached. */ }
     }
+    const sendWorker = (cmd: WorkerCmd) => withWorker(worker => worker.postMessage({ ...cmd, epoch: state.epoch }))
 
     const commitSnapshot = (merged: { nodes: Node[]; incidents?: Incident[] }) => {
       const list = !merged.nodes.length && demo.isDemoShowcaseHost() ? demo.buildDemoPreviewNodes() : merged.nodes
@@ -385,8 +373,13 @@ export function useNodes(enabled = true) {
       state.pollTimer ??= setInterval(pollSnapshot, 5000)
     }
 
-    const queueReconnect = () => {
+    const cancelRetry = () => {
       if (state.retryTimer) clearTimeout(state.retryTimer)
+      state.retryTimer = null
+    }
+
+    const queueReconnect = () => {
+      cancelRetry()
       const capMs = Math.min(30_000, 1000 * 2 ** Math.min(state.backoffStep, 5))
       state.backoffStep += 1
       const jitterMs = Math.round(capMs * (0.5 + Math.random() * 0.5))
@@ -431,10 +424,7 @@ export function useNodes(enabled = true) {
     }
 
     const openStream = () => {
-      if (state.retryTimer) {
-        clearTimeout(state.retryTimer)
-        state.retryTimer = null
-      }
+      cancelRetry()
       if (state.worker && state.workerOwnsWs) sendWorker({ cmd: "connect", url: wsUrl })
       else openMainSocket()
     }
@@ -446,8 +436,7 @@ export function useNodes(enabled = true) {
       state.ws?.dispose()
       state.ws = undefined
       stopPoll()
-      if (state.retryTimer) clearTimeout(state.retryTimer)
-      state.retryTimer = null
+      cancelRetry()
     }
 
     const begin = () => {
@@ -459,10 +448,9 @@ export function useNodes(enabled = true) {
     }
 
     const disposeWorker = () => {
-      const previous = state.worker
+      withWorker(worker => worker.terminate())
       state.worker = null
       state.workerOwnsWs = false
-      try { previous?.terminate() } catch {}
     }
 
     if (canUseModuleWorker()) {
@@ -509,12 +497,8 @@ export function useNodes(enabled = true) {
 
     const live = whileVisible(begin)
     triggerReconnect.current = live.refresh
-    return () => {
-      triggerReconnect.current = null
-      live.dispose()
-      disposeWorker()
-    }
-  }, [enabled])
+    return disposeTogether(() => { triggerReconnect.current = null }, live.dispose, disposeWorker)
+  }
 
   return { ...view, retryNow }
 }

@@ -1,6 +1,6 @@
+import { useHoverKey } from "@/lib/lifetime"
 import { type Node } from "@/lib/fleetClient"
 import { drawing, Inline, Flow, Stack, type ComponentChildren } from "@/components/Layout"
-import { useState } from "preact/hooks"
 import type { SlaStyle } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
 import { slaDayIndex } from "@/lib/telemetryBars"
@@ -78,7 +78,8 @@ export const nodeUptime = ({ uptime_bars, sla_30d, online }: Node) =>
   <UptimeBars bars={uptime_bars} sla={sla_30d} online={online} />
 
 export function UptimeBars({ bars, sla, online, spread = false, styleVariant, slots = DAYS }: UptimeBarsProps) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const hoverKey = useHoverKey()
+  const hoverIdx = hoverKey.key
   const mode: SlaStyle = styleVariant ?? (spread ? "probe_match" : "classic")
   const pal = summaryPalette(sla, online)
   const pctLbl = sla != null ? `${sla.toFixed(2)}%` : "—"
@@ -132,7 +133,7 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
     const x = i * step
     const bar = classic ? height : height * (empty ? 0.36 : val === 0 ? 1 : 0.56 + 0.44 * (clamp(val, 0, 100) / 100))
     const corner = classic ? count >= 45 ? 0.45 : 0.9 : count >= 45 ? 0.85 : 1.3
-    return <g key={i} onPointerEnter={() => setHoverIdx(i)}>
+    return <g key={i} onPointerEnter={hoverKey.enter(i)}>
       <rect x={x} y={0} width={step} height={height} fill="transparent" />
       {mode === "dots"
         ? <circle cx={x + step / 2} cy={height / 2} r={active ? radius * 1.2 : empty ? radius * 0.8 : radius} className={className} />
@@ -145,7 +146,7 @@ export function UptimeBars({ bars, sla, online, spread = false, styleVariant, sl
     ? cn("block h-[12px] shrink-0", spread ? "w-[126px]" : "w-[114px]")
     : probe ? "block h-[16px] w-full" : "block w-full"
   const hover = hoverIdx !== null && hoverIdx < count ? list[hoverIdx] : null
-  return <StripFrame {...{ cls, tip, hover, hoverIdx, head }} total={count} onLeave={() => setHoverIdx(null)}>
+  return <StripFrame {...{ cls, tip, hover, hoverIdx, head }} total={count} onLeave={hoverKey.leave}>
     {drawing(width, height, {
       className, role: "img", "aria-label": tip, "shape-rendering": "geometricPrecision",
       preserveAspectRatio: classic || probe ? "none" : undefined,

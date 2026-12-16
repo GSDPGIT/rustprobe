@@ -1,3 +1,4 @@
+import { observeSize } from "@/lib/lifetime"
 import { cn } from "@/lib/classNames"
 import { Action, Inline, FlexItem, Flow, Stack } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
@@ -57,19 +58,15 @@ export function useContainerWidth(fallback = 520) {
   const [width, setWidth] = useState(fallback)
   // Empty charts may mount a plotting surface long after their enclosing component.
   const measure = useMemo(() => {
-    let observer: ResizeObserver | undefined
+    let detach: (() => void) | undefined
     return (panel: HTMLDivElement | null) => {
-      observer?.disconnect()
-      if (!panel) return
-      const sync = () => {
+      detach?.()
+      detach = panel ? observeSize(panel, () => {
         const next = panel.clientWidth
         if (next > 40) setWidth(next)
-      }
-      sync()
-      observer = new ResizeObserver(sync)
-      observer.observe(panel)
+      }) : undefined
     }
-  }, [])
+  }, [setWidth])
   return [measure, width] as const
 }
 
@@ -90,10 +87,9 @@ const xy = (x: number, y: number) => `${x.toFixed(1)},${y.toFixed(1)}`
 function monotoneCurve(pts: XY[], smooth: boolean): string {
   const n = pts.length
   // The segment collector routes singletons to dots.
-  let path = "M" + xy(pts[0].x, pts[0].y)
+  const start = "M" + xy(pts[0].x, pts[0].y)
   if (!smooth || n === 2) {
-    for (let i = 1; i < n; i++) path += "L" + xy(pts[i].x, pts[i].y)
-    return path
+    return pts.reduce((line, p, i) => i ? line + "L" + xy(p.x, p.y) : line, start)
   }
 
   // Adjacent secants suffice to compute each tangent. Keep just the
@@ -126,14 +122,15 @@ function monotoneCurve(pts: XY[], smooth: boolean): string {
     slope = nextSlope
     span = nextSpan
   }
+  let curve = start
   for (let i = 0; i < n - 1; i++) {
     const a = pts[i], b = pts[i + 1]
     const step = (b.x - a.x) / 3
-    const start = xy(a.x + step, a.y + tang[i] * step)
+    const control = xy(a.x + step, a.y + tang[i] * step)
     const end = xy(b.x - step, b.y - tang[i + 1] * step)
-    path += `C${start} ${end} ${xy(b.x, b.y)}`
+    curve += `C${control} ${end} ${xy(b.x, b.y)}`
   }
-  return path
+  return curve
 }
 
 export interface SeriesGeometry { line: string; area: string; dots: XY[] }
@@ -178,24 +175,20 @@ export function buildCurveAndArea<T extends Timed>(
 export function buildBand<T extends Timed>(
   rows: T[], xOf: (ts: number) => number, rangeOf: (row: T) => [number, number] | null, bridgeGaps = false,
 ): string {
-  let path = ""
+  const bands: string[] = []
   segments(rows, bridgeGaps, row => {
     const range = rangeOf(row)
     if (!range || !Number.isFinite(range[0]) || !Number.isFinite(range[1])) return null
     return { x: xOf(row.ts).toFixed(1), lo: range[0], hi: range[1] }
   }, points => {
     if (points.length < 2) return
-    let command = "M"
-    for (const point of points) {
-      path += `${command}${point.x},${point.hi.toFixed(1)}`
-      command = "L"
-    }
-    for (let i = points.length - 1; i >= 0; i--) {
-      path += `L${points[i].x},${points[i].lo.toFixed(1)}`
-    }
-    path += "Z"
+    const first = points[0]
+    let loop = `M${first.x},${first.hi.toFixed(1)}`
+    for (let i = 1; i < points.length; i++) loop += `L${points[i].x},${points[i].hi.toFixed(1)}`
+    for (let i = points.length - 1; i >= 0; i--) loop += `L${points[i].x},${points[i].lo.toFixed(1)}`
+    bands.push(loop + "Z")
   })
-  return path
+  return bands.join("")
 }
 
 export function svgXOf(ev: PointerEvent, svgWidth: number): number {
@@ -208,9 +201,10 @@ export const linearY = (value: number, top: number, baseY: number, plotH: number
   baseY - Math.max(0, Math.min(1, value / Math.max(top, 1e-9))) * plotH
 
 export function logY(value: number, domain: [number, number], baseY: number, plotH: number): number {
-  const lo = Math.log10(domain[0]), hi = Math.log10(domain[1])
+  const lo = Math.log10(domain[0]), span = Math.max(Math.log10(domain[1]) - lo, 1e-6)
   const clamped = Math.max(domain[0], Math.min(domain[1], value))
-  return baseY - ((Math.log10(clamped) - lo) / Math.max(hi - lo, 1e-6)) * plotH
+  const fraction = (Math.log10(clamped) - lo) / span
+  return baseY - fraction * plotH
 }
 
 export const AreaGradient = ({ id, color, topOpacity = 0.24, baseY }: { id: string; color: string; topOpacity?: number; baseY: number }) => (
@@ -250,27 +244,25 @@ export const PlotOverlays = ({ dragRect, syncX, baseY }: { dragRect?: { x: numbe
   </>
 )
 
-type Detail = "resource" | "latency" | "check"
-const popover = {
-  resource: "top-1.5 px-2.5 py-1.5 shadow-md",
-  latency: "top-2 min-w-44 px-3 py-2 shadow-lg",
-  check: "top-2 max-w-64 px-3 py-2 shadow-lg",
+export const popover = {
+  resource: { inset: 8, clock: TIME_SHORT, space: "mb-1", box: "top-1.5 px-2.5 py-1.5 shadow-md" },
+  latency: { inset: 10, clock: TIME_FULL, space: "mb-1.5", box: "top-2 min-w-44 px-3 py-2 shadow-lg" },
+  check: { inset: 10, clock: TIME_FULL, space: "mb-1", box: "top-2 max-w-64 px-3 py-2 shadow-lg" },
 }
 
-export function PlotTip({ detail, left, ts, children }: {
-  detail: Detail; left: boolean; ts: number; children: ComponentChildren
-}) {
-  const inset = detail === "resource" ? 8 : 10
-  const position = left ? { left: `${PLOT_PAD.l + inset}px` } : { right: `${PLOT_PAD.r + inset}px` }
-  const clock = detail === "resource" ? TIME_SHORT : TIME_FULL
-  const space = detail === "latency" ? "mb-1.5" : "mb-1"
-  return (
-    <div style={position} className={`pointer-events-none absolute z-10 rounded-lg border bg-popover/95 text-[11px] backdrop-blur-xs ${popover[detail]}`}>
-      <div className={`tnum font-medium text-muted-foreground ${space}`}>{clock.format(ts)}</div>
-      {children}
-    </div>
-  )
-}
+type TipLayout = typeof popover[keyof typeof popover]
+export const PlotTip = ({ detail: { inset, box, clock, space }, left, ts, children: body }: {
+  detail: TipLayout; left: boolean; ts: number; children: ComponentChildren
+}) => (
+  <div style={left ? { left: `${PLOT_PAD.l + inset}px` } : { right: `${PLOT_PAD.r + inset}px` }}
+    className={cn("pointer-events-none absolute z-10 rounded-lg border bg-popover/95 text-[11px] backdrop-blur-xs", box)}>
+    <div className={cn("tnum font-medium text-muted-foreground", space)}>{clock.format(ts)}</div>
+    {body}
+  </div>
+)
+
+export const chartTitle = (title: string) => <h4 className="text-xs font-semibold text-foreground">{title}</h4>
+const tipOnLeft = (x: number | null, width: number) => x !== null && x > width * 0.56
 
 type PlotProps = JSX.IntrinsicElements["svg"] & { width: number; height: number; sizing?: string }
 export const Plot = ({ width, height, sizing, ...attrs }: PlotProps) => (
@@ -303,19 +295,18 @@ export function SyncChartCard({
   onPointerLeave: () => void; onDblClick?: () => void; children: ComponentChildren
 }) {
   const baseY = height - PLOT_PAD.b
-  const flipLeft = syncX !== null && syncX > panelW * 0.56
   return (
     <Flow column align="stretch" gap={0} className="surface p-3.5">
       <Flow split align="start" className="mb-2">
         <FlexItem>
-          <h4 className="text-xs font-semibold text-foreground">{title}</h4>
+          {chartTitle(title)}
           <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
         </FlexItem>
         {headerExtra}
       </Flow>
       <PlotBox measure={measureRef}>
         {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
-          <PlotTip detail="resource" left={flipLeft} ts={activeTs}>
+          <PlotTip detail={popover.resource} left={tipOnLeft(syncX, panelW)} ts={activeTs}>
             <Stack space={0.5}>
               {tooltip.map(({ label, color, val }) => tipLine(label, label, color, val))}
             </Stack>
@@ -387,8 +378,8 @@ export function useTimePlot<T extends { ts: number }>(
   const xTicks = useMemo(() => timeTicks(minTs, maxTs, ticks), [minTs, maxTs, ticks])
   const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
   const activePoint = useMemo(() => syncTs === null ? null : findNearest(rows, syncTs), [rows, syncTs])
-  const syncX = activePoint ? xOf(activePoint.ts) : null
-  const flipLeft = syncX !== null && syncX > width * 0.56
+  const syncX = activePoint == null ? null : xOf(activePoint.ts)
+  const flipLeft = tipOnLeft(syncX, width)
 
   const [activeKey, setActiveKey] = useState<string | null>(null)
   const [drag, setDrag] = useState<{ key: string | null; a: number; b: number } | null>(null)

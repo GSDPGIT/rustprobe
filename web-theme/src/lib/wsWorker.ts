@@ -17,15 +17,14 @@ let socket: ReturnType<typeof watchStream> | undefined
 let currentNodes: Node[] | null = null
 const read = frameReader()
 let streamCurrent = false
-let generation = 0
-let epoch = 0
+const session = { generation: 0, epoch: 0 }
 
 function post(msg: WorkerEvent) {
-  self.postMessage({ ...msg, epoch } satisfies WorkerMsg)
+  self.postMessage({ ...msg, epoch: session.epoch } satisfies WorkerMsg)
 }
 
 function closeSocket() {
-  generation++
+  session.generation++
   streamCurrent = false
   socket?.dispose()
   socket = undefined
@@ -37,22 +36,32 @@ function emitMerged(rawFrame: unknown, source: "stream" | "seed") {
   const merged = applyWsFrame(previous, rawFrame)
   currentNodes = merged.nodes
   if (source === "stream") streamCurrent = true
-  // Do not structured-clone every host for a sparse update. The main
-  // thread has the same ordered baseline for this stream epoch.
-  if (source === "stream" && previous?.length && previous.length === currentNodes.length
-      && isStreamFrame(rawFrame, true) && rawFrame.type === "delta") {
-    const updates: [number, Node][] = []
-    const size = previous.length
-    for (let i = 0; i < size && updates.length * 2 < size; i++) {
-      if (previous[i] !== currentNodes[i]) updates.push([i, currentNodes[i]])
-    }
-    if (updates.length * 2 < size) {
-      post({ type: "changes", updates, size, incidents: merged.incidents })
-      return true
-    }
-  }
-  post({ type: "frame", source, ...merged })
+  const delta = source === "stream" && previous?.length === currentNodes.length
+    && isStreamFrame(rawFrame, true) && rawFrame.type === "delta"
+  const updates = delta && previous ? sparse(previous, currentNodes) : null
+  post(updates
+    ? { type: "changes", size: currentNodes.length, updates, incidents: merged.incidents }
+    : { type: "frame", source, ...merged })
   return true
+}
+
+// Both ends share an ordered baseline. Stop allocating at the crossover.
+function sparse(before: Node[], after: Node[]) {
+  const updates: [number, Node][] = []
+  for (let i = 0; i < before.length; i++) {
+    if (before[i] !== after[i]) updates.push([i, after[i]])
+    if (updates.length * 2 >= before.length) return null
+  }
+  return before.length ? updates : null
+}
+
+// A decode may finish after the page changed transport or reconnected.
+function ingest(chunk: Parameters<typeof read>[0], fromSocket = false) {
+  const { generation } = session
+  return read(chunk, frame => {
+    if (session.generation !== generation || (fromSocket && !socket?.online())) return
+    if (emitMerged(frame, "stream") && fromSocket) socket?.arm()
+  })
 }
 
 self.onmessage = (e: MessageEvent<WorkerCmd & { epoch: number }>) => {
@@ -60,19 +69,12 @@ self.onmessage = (e: MessageEvent<WorkerCmd & { epoch: number }>) => {
   if (!msg || typeof msg !== "object") return
 
   if (msg.cmd === "disconnect") {
-    closeSocket()
-    epoch = msg.epoch
-    return
+    session.epoch = msg.epoch
+    return closeSocket()
   }
-  if (msg.epoch !== epoch) return
-
-  if (msg.cmd === "seed") emitMerged(msg.frame, "seed")
-  if (msg.cmd === "ingest") {
-    const session = generation
-    read(msg.data, frame => {
-      if (session === generation) emitMerged(frame, "stream")
-    })
-  }
+  if (msg.epoch !== session.epoch) return
+  if (msg.cmd === "seed") return void emitMerged(msg.frame, "seed")
+  if (msg.cmd === "ingest") return void ingest(msg.data)
   if (msg.cmd !== "connect") return
 
   closeSocket()
@@ -81,13 +83,10 @@ self.onmessage = (e: MessageEvent<WorkerCmd & { epoch: number }>) => {
     socket = undefined
     post({ type: "close", everOpened })
   }
-  const session = generation
   try {
     socket = watchStream(msg.url, {
       resetOnOpen: true,
-      data: chunk => read(chunk, frame => {
-        if (session === generation && socket?.online() && emitMerged(frame, "stream")) socket.arm()
-      }),
+      data: chunk => ingest(chunk, true),
       silent: () => post({ type: "silent" }),
       closed,
     })

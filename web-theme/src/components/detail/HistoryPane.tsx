@@ -1,3 +1,4 @@
+import { useTimeRange } from "@/components/TimeRange"
 import { useSeries } from "@/lib/lifetime"
 import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
@@ -81,7 +82,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
   nodeId: number; historyDays: number; memTotal: number; swapTotal: number; diskTotal: number; nodePushChecks: PublicPushCheck[]; initialTab?: DetailTab
 }) {
   const ranges = useMemo(() => windows(Math.max(historyDays, 1)), [historyDays])
-  const [hours, setHours] = useState(() => (ranges.some((r) => r.hours === 24) ? 24 : ranges[0].hours))
+  const { hours, picker: timeChoices } = useTimeRange(ranges)
   const [tab, setTab] = useState<DetailTab>(() => initialTab === "e2e" && nodePushChecks.length > 0 ? "e2e" : initialTab && initialTab !== "e2e" ? initialTab : "all")
   const [reloadTick, setReloadTick] = useState(0), [showExtended, setShowExtended] = useState(true)
   const [syncTs, setSyncTs] = useState<number | null>(null), [zoomRange, setZoomRange] = useState<[number, number] | null>(null), [connectGaps, setConnectGaps] = useState(false)
@@ -115,10 +116,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
         </Flow>
         <Flow wrap gap={1.5}>
           <Flow wrap align="stretch" gap={0} className="rounded-lg bg-muted p-0.5 text-xs">
-            {ranges.map((r) => (
-              <Action key={r.hours} onClick={() => setHours(r.hours)}
-                className={cn("rounded-md px-2 py-1 text-[11px] font-medium transition-colors", hours === r.hours ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{r.label}</Action>
-            ))}
+            {timeChoices("full")}
           </Flow>
           <Action layout="iconSm" onClick={refresh} title="刷新历史图表" className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconRefresh className={cn("size-3.5", loading && "animate-spin")} /></Action>
         </Flow>

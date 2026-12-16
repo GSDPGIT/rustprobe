@@ -1,5 +1,5 @@
+import { useHoverKey } from "@/lib/lifetime"
 import { Surface, Action, FlexItem, Flow } from "@/components/Layout"
-import { useState } from "preact/hooks"
 import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -54,7 +54,8 @@ export function LinkHealthStrip({
   checks: PublicPushCheck[]
   onOpenNode: (nodeId: number, tab?: "e2e") => void
 }) {
-  const [hoveredId, setHoveredId] = useState<number | null>(null)
+  const hoverKey = useHoverKey()
+  const hoveredId = hoverKey.key
   const { en: isEn, ja: isJa } = useI18n()
 
   const title = isEn ? "Key Links" : isJa ? "主要リンク" : "关键链路监控"
@@ -110,8 +111,8 @@ export function LinkHealthStrip({
               <FlexItem
                 key={m.id}
                 className="relative max-w-full flex-auto"
-                onPointerEnter={() => setHoveredId(m.id)}
-                onPointerLeave={() => setHoveredId((prev) => (prev === m.id ? null : prev))}
+                onPointerEnter={hoverKey.enter(m.id)}
+                onPointerLeave={hoverKey.leaveIf(m.id)}
               >
                 {clickable
                   ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(m.node_id!, "e2e")} className={pillClass}>{pillContent}</Action>

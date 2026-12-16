@@ -120,16 +120,20 @@ describe("chart math, gap detection & despike filter", () => {
   })
 })
 
+const usage = (tcp: number, udp: number, procs: number) => ({ tcp, udp, procs })
+const traffic = (total_rx: number, total_tx: number, month_rx: number, month_tx: number) =>
+  ({ total_rx, total_tx, month_rx, month_tx })
+
 function sampleHost(changes: Partial<Metrics>, fields: Partial<Node>) {
-  const readings: Metrics = {
-    uptime: 100, cpu: 12, load: [0.1, 0.2, 0.3],
-    mem_total: 1024, mem_used: 512, swap_total: 0, swap_used: 0,
-    disk_total: 2048, disk_used: 1024, net_rx: 500, net_tx: 200,
-    total_rx: 1000, total_tx: 2000, month_rx: 500, month_tx: 200,
-    tcp: 5, udp: 2, procs: 40,
+  const metrics: Metrics = {
+    ...usage(5, 2, 40),
+    ...traffic(1000, 2000, 500, 200),
+    load: [0.1, 0.2, 0.3], uptime: 100, cpu: 12,
+    mem_total: 1024, mem_used: 512, disk_total: 2048, disk_used: 1024,
+    net_rx: 500, net_tx: 200, swap_total: 0, swap_used: 0,
     ...changes,
   }
-  return { id: 1, online: true, cpu_cores: 2, mem_total: readings.mem_total, ...fields, metrics: readings } as Node
+  return { id: 1, online: true, cpu_cores: 2, mem_total: metrics.mem_total, ...fields, metrics } as Node
 }
 
 describe("api safety, fleet status & theme config validation", () => {
@@ -211,35 +215,38 @@ describe("api safety, fleet status & theme config validation", () => {
 })
 
 // Exercise both wire forms: explicitly empty removals and omitted removals.
-function fastFrame(ts: number, sample: Omit<NodeDelta, "id" | "online" | "last_seen">, removed?: number[]): WsFrame {
-  return {
-    type: "delta",
-    ts,
-    upserts: [{ id: 1, online: true, last_seen: ts, ...sample }],
-    ...(removed && { removed }),
-  }
-}
+type FastSample = Omit<NodeDelta, "id" | "online" | "last_seen">
+const fastFrame = (ts: number, sample: FastSample, removed?: number[]): WsFrame => ({
+  type: "delta",
+  ts,
+  upserts: [{ id: 1, online: true, last_seen: ts, ...sample }],
+  ...(removed && { removed }),
+})
 
 describe("v4.0 incremental WS delta lossless merge & status page helpers", () => {
+  const totals = {
+    ...traffic(5000, 6000, 1000, 2000),
+    mem_total: 8 * 1024 ** 3, swap_total: 1024 ** 3, disk_total: 80 * 1024 ** 3,
+  }
   const makeRichNode = (id: number, name: string): Node =>
     ({
       id, name, sort: id, public: true, online: true, country: "US", group: "北美核心",
       public_remark: "CN2 GIA | DMIT", mute_until: 0, sla_30d: 99.98,
       uptime_bars: Array.from({ length: 30 }, () => 100), last_seen: 1764615000, last_seen_ago: 0,
       os: "Debian GNU/Linux 13", kernel: "6.12.6-amd64", arch: "x86_64", virt: "kvm",
-      cpu_name: "AMD EPYC 9654", cpu_cores: 4, mem_total: 8 * 1024 ** 3, swap_total: 1024 ** 3,
-      disk_total: 80 * 1024 ** 3, agent_version: "4.0.0", price: 39.9, currency: "USD",
+      cpu_name: "AMD EPYC 9654", cpu_cores: 4, ...totals,
+      agent_version: "4.0.0", price: 39.9, currency: "USD",
       billing_cycle: "yearly", expires_at: "2027-06-01", expires_in: 180,
       traffic_limit: 1024 ** 4, traffic_mode: "sum", traffic_reset_day: 1,
-      total_rx: 5000, total_tx: 6000, month_rx: 1000, month_tx: 2000, month_used: 3000,
+      month_used: 3000,
       month_start: "2026-12-01", day_rx: 100, day_tx: 200,
       metrics: {
+        ...totals,
+        ...usage(24, 6, 105),
         uptime: 3600, cpu: 10.5, cpu_steal: 0.2, cpu_iowait: 0.4, load: [0.42, 0.38, 0.31],
-        mem_total: 8 * 1024 ** 3, mem_used: 2 * 1024 ** 3, mem_cached: 1024 ** 3,
-        swap_total: 1024 ** 3, swap_used: 0, disk_total: 80 * 1024 ** 3, disk_used: 20 * 1024 ** 3,
+        mem_used: 2 * 1024 ** 3, mem_cached: 1024 ** 3, swap_used: 0, disk_used: 20 * 1024 ** 3,
         disks: [{ mount: "/", fs: "ext4", total: 80 * 1024 ** 3, used: 20 * 1024 ** 3 }],
-        net_rx: 1024, net_tx: 2048, total_rx: 5000, total_tx: 6000, month_rx: 1000, month_tx: 2000,
-        tcp: 24, udp: 6, procs: 105, temp: 44.5, oom_kills: 0, containers_running: 2, containers_total: 2,
+        net_rx: 1024, net_tx: 2048, temp: 44.5, oom_kills: 0, containers_running: 2, containers_total: 2,
         containers: [{ name: "nginx", state: "running", cpu: 1.2, mem: 32 * 1024 ** 2 }],
         gpus: [{ name: "RTX 4090", util: 55, mem_used: 8 * 1024 ** 3, mem_total: 24 * 1024 ** 3, temp: 62 }],
         smart: [{ device: "nvme0n1", model: "Samsung 990 PRO", health: "ok", wear_pct: 2, power_hours: 3200 }],
@@ -272,11 +279,8 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
       mute_until: 0,
       day_rx: 150,
       day_tx: 260,
-      month_rx: 1050,
-      month_tx: 2060,
+      ...traffic(5050, 6060, 1050, 2060),
       month_used: 3110,
-      total_rx: 5050,
-      total_tx: 6060,
       fast: {
         uptime: 3602,
         cpu: 48.8,
@@ -285,9 +289,7 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
         net_tx: 49_152,
         disk_used: 21 * 1024 ** 3,
         swap_used: 128,
-        tcp: 39,
-        udp: 11,
-        procs: 112,
+        ...usage(39, 11, 112),
         temp: 51.2,
         oom_kills: 2,
       },
@@ -460,16 +462,13 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
     expect(hasNetSecurityTelemetry(blockedNode)).toBe(true)
 
     // Homelab host with PVE + degraded ZFS + on-battery UPS -> prioritizes degraded/battery & caps Homelab pills at 2
-    const homelabNode: Node = {
-      ...baseVps,
-      metrics: {
-        ...baseVps.metrics!,
-        ssh_failed: 920,
-        pve: { lxc_running: 6, lxc_total: 7, qemu_running: 2, qemu_total: 2 },
-        ups: { status: "OB DISCHRG", charge_pct: 74, runtime_secs: 1500, power_w: 110 },
-        zfs: [{ name: "tank", health: "DEGRADED", size: 4 * 1024 ** 4, alloc: 1024 ** 4 }],
-      },
-    }
+    const homelabNode = sampleHost({
+      ...baseVps.metrics!,
+      ssh_failed: 920,
+      pve: { lxc_running: 6, lxc_total: 7, qemu_running: 2, qemu_total: 2 },
+      ups: { status: "OB DISCHRG", charge_pct: 74, runtime_secs: 1500, power_w: 110 },
+      zfs: [{ name: "tank", health: "DEGRADED", size: 4 * 1024 ** 4, alloc: 1024 ** 4 }],
+    }, baseVps)
     const hlPills = collectEdgePills(homelabNode)
     expect(hlPills).toHaveLength(2)
     expect(hlPills.map((p) => p.label)).toEqual(["ZFS DEGRADED", "UPS 电池供电"])
@@ -480,10 +479,7 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
     const afterDelta = applyWsFrame([homelabNode], fastFrame(1764616000, {
       day_rx: 200,
       day_tx: 200,
-      month_rx: 600,
-      month_tx: 600,
-      total_rx: 1200,
-      total_tx: 1200,
+      ...traffic(1200, 1200, 600, 600),
       fast: {
         uptime: 1002,
         cpu: 19.5,
@@ -492,9 +488,7 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
         net_tx: 2048,
         disk_used: 8192,
         swap_used: 0,
-        tcp: 14,
-        udp: 3,
-        procs: 52,
+        ...usage(14, 3, 52),
       },
     }))
     expect(afterDelta.nodes[0].metrics?.pve?.lxc_running).toBe(6)

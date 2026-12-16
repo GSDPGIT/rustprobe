@@ -10,7 +10,9 @@ export type PveInfo = { lxc_running: number; lxc_total: number; qemu_running: nu
 export type UpsInfo = { status: string; charge_pct?: number; runtime_secs?: number; load_pct?: number; power_w?: number }
 export type ZfsPool = { name: string; health: string; size: number; alloc: number }
 
-type Traffic = { total_rx: number; total_tx: number; month_rx: number; month_tx: number }
+type Traffic = Record<"total_rx" | "total_tx" | "month_rx" | "month_tx", number>
+type Accounting = Traffic & { month_used?: number; day_rx: number; day_tx: number }
+type Machine = Record<"os" | "kernel" | "arch" | "virt" | "cpu_name" | "agent_version", string>
 type Capacity = { mem_total: number; swap_total: number; disk_total: number }
 type Load = [number, number, number]
 export type FastMetrics = {
@@ -27,17 +29,15 @@ export type Metrics = FastMetrics & Capacity & Traffic & {
   smart?: SmartInfo[]; unlocks?: UnlockInfo[]; ssh_failed?: number; pve?: PveInfo; ups?: UpsInfo; zfs?: ZfsPool[]
 }
 
-export type Node = Capacity & Traffic & {
+export type Node = Capacity & Accounting & Machine & {
   id: number; name: string; sort: number; public: boolean; online: boolean; country: string
   ip_rir_country?: string; group?: string; public_remark?: string; remark?: string; mute_until?: number
   sla_30d?: number | null; uptime_bars?: number[] | null; net_diag?: NetDiagState; rbl_hits?: string[]
   last_seen: number; last_seen_ago?: number | null; metrics: Metrics | null
-  os: string; kernel: string; arch: string; virt: string; cpu_name: string; cpu_cores: number
-  agent_version: string
+  cpu_cores: number
   price: number; currency: string; billing_cycle: string; expires_at: string | null; expires_in?: number | null
   traffic_limit: number; traffic_base?: number; traffic_mode: string; traffic_reset_day: number
-  month_used?: number
-  month_start: string; day_rx: number; day_tx: number
+  month_start: string
 }
 
 export type Incident = {
@@ -49,9 +49,8 @@ export type Incident = {
 }
 
 export type NodeDelta = Pick<Node,
-  "id" | "online" | "last_seen" | "last_seen_ago" | "mute_until" | "net_diag" | "rbl_hits" |
-  "day_rx" | "day_tx" | "month_used"
-> & Traffic & {
+  "id" | "online" | "last_seen" | "last_seen_ago" | "mute_until" | "net_diag" | "rbl_hits"
+> & Accounting & {
   fast?: FastMetrics | null; node?: Node
 }
 
@@ -82,16 +81,23 @@ const REQUIRED_METRIC_KEYS = [
 
 const isNonNegNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
 
-function sanitizeNode(node: Node): Node {
-  const { metrics } = node
-  if (!metrics) return node
-  const { load } = metrics
-  const valid = Array.isArray(load) && load.length === 3 && load.every(isNonNegNumber)
-    && REQUIRED_METRIC_KEYS.every(key => isNonNegNumber(metrics[key]))
-  return valid ? node : { ...node, metrics: null }
-}
+const validSample = (m: Metrics) =>
+  Array.isArray(m.load) && m.load.length === 3 && m.load.every(isNonNegNumber)
+  && REQUIRED_METRIC_KEYS.every(key => isNonNegNumber(m[key]))
+
+const sanitizeNode = (node: Node) =>
+  !node.metrics || validSample(node.metrics) ? node : { ...node, metrics: null }
 
 export const safeNodes = (nodes: Node[]): Node[] => nodes.map(sanitizeNode)
+
+function counters(base: Traffic, next: Traffic): Traffic {
+  return {
+    total_rx: next.total_rx ?? base.total_rx,
+    total_tx: next.total_tx ?? base.total_tx,
+    month_rx: next.month_rx ?? base.month_rx,
+    month_tx: next.month_tx ?? base.month_tx,
+  }
+}
 
 function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
   if (!patch.online || patch.fast === null) return null
@@ -99,8 +105,7 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
   const seed: Metrics = prev.metrics ?? {
     uptime: 0, cpu: 0, load: [0, 0, 0], mem_total: prev.mem_total, mem_used: 0,
     swap_total: prev.swap_total, swap_used: 0, disk_total: prev.disk_total, disk_used: 0,
-    net_rx: 0, net_tx: 0, total_rx: patch.total_rx ?? prev.total_rx, total_tx: patch.total_tx ?? prev.total_tx,
-    month_rx: patch.month_rx ?? prev.month_rx, month_tx: patch.month_tx ?? prev.month_tx, tcp: 0, udp: 0, procs: 0,
+    ...counters(prev, patch), net_rx: 0, net_tx: 0, tcp: 0, udp: 0, procs: 0,
   }
   const load = Array.isArray(patch.fast.load) && patch.fast.load.length === 3 ? patch.fast.load : seed.load
   return {
@@ -110,10 +115,7 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
     mem_total: seed.mem_total || prev.mem_total,
     swap_total: seed.swap_total ?? prev.swap_total,
     disk_total: seed.disk_total || prev.disk_total,
-    total_rx: patch.total_rx ?? seed.total_rx,
-    total_tx: patch.total_tx ?? seed.total_tx,
-    month_rx: patch.month_rx ?? seed.month_rx,
-    month_tx: patch.month_tx ?? seed.month_tx,
+    ...counters(seed, patch),
   }
 }
 
@@ -145,32 +147,25 @@ export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: N
     if (!positions) while (slot >= 0 && nextList[slot].id !== patch.id) slot--
     if (patch.node && typeof patch.node === "object") {
       const clean = sanitizeNode(patch.node)
-      if (slot >= 0) nextList[slot] = clean
-      else {
-        positions?.set(clean.id, nextList.length)
-        nextList.push(clean)
-      }
-      continue
+      if (slot < 0) positions?.set(clean.id, nextList.length)
+      nextList[slot < 0 ? nextList.length : slot] = clean
+    } else if (slot >= 0) {
+      const prior = nextList[slot]
+      nextList[slot] = sanitizeNode({
+        ...prior,
+        online: patch.online,
+        last_seen: patch.last_seen ?? prior.last_seen,
+        last_seen_ago: patch.last_seen_ago !== undefined ? patch.last_seen_ago : prior.last_seen_ago,
+        mute_until: patch.mute_until !== undefined ? patch.mute_until : prior.mute_until,
+        net_diag: patch.net_diag !== undefined ? patch.net_diag : prior.net_diag,
+        rbl_hits: patch.rbl_hits !== undefined ? patch.rbl_hits : prior.rbl_hits,
+        day_rx: patch.day_rx ?? prior.day_rx,
+        day_tx: patch.day_tx ?? prior.day_tx,
+        ...counters(prior, patch),
+        month_used: patch.month_used !== undefined ? patch.month_used : prior.month_used,
+        metrics: mergeFastMetrics(prior, patch),
+      })
     }
-    if (slot < 0) continue
-    const prior = nextList[slot]
-    nextList[slot] = sanitizeNode({
-      ...prior,
-      online: patch.online,
-      last_seen: patch.last_seen ?? prior.last_seen,
-      last_seen_ago: patch.last_seen_ago !== undefined ? patch.last_seen_ago : prior.last_seen_ago,
-      mute_until: patch.mute_until !== undefined ? patch.mute_until : prior.mute_until,
-      net_diag: patch.net_diag !== undefined ? patch.net_diag : prior.net_diag,
-      rbl_hits: patch.rbl_hits !== undefined ? patch.rbl_hits : prior.rbl_hits,
-      day_rx: patch.day_rx ?? prior.day_rx,
-      day_tx: patch.day_tx ?? prior.day_tx,
-      month_rx: patch.month_rx ?? prior.month_rx,
-      month_tx: patch.month_tx ?? prior.month_tx,
-      month_used: patch.month_used !== undefined ? patch.month_used : prior.month_used,
-      total_rx: patch.total_rx ?? prior.total_rx,
-      total_tx: patch.total_tx ?? prior.total_tx,
-      metrics: mergeFastMetrics(prior, patch),
-    })
   }
 
   // Even an empty delta advances hub time. Never compare a remote timestamp
@@ -214,9 +209,11 @@ export function watchStream(url: string, events: {
     deadline = setTimeout(events.silent, 10_000)
   }
   const online = () => transport.readyState === WebSocket.OPEN
-  const stop = () => {
+  const finish = (local: boolean) => {
     clearTimeout(deadline)
     transport.onopen = transport.onmessage = transport.onerror = transport.onclose = null
+    if (local) transport.close()
+    else events.closed(opened)
   }
   transport.onopen = () => {
     opened = true
@@ -224,10 +221,7 @@ export function watchStream(url: string, events: {
   }
   transport.onmessage = event => { if (online()) events.data(event.data) }
   transport.onerror = () => transport.close()
-  transport.onclose = () => {
-    stop()
-    events.closed(opened)
-  }
+  transport.onclose = () => finish(false)
   arm()
-  return { arm, online, dispose() { stop(); transport.close() } }
+  return { arm, online, dispose: () => finish(true) }
 }

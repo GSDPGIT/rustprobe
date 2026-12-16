@@ -1,8 +1,8 @@
-export type TelemetryBarSample = {
+type LatencyPoint = { ms: number | null; ok: boolean }
+export type TelemetryBarSample = Pick<LatencyPoint, "ok"> & {
   pct: number
-  ok: boolean
+  ms?: LatencyPoint["ms"]
   tip: string
-  ms?: number | null
   sla?: number
 }
 
@@ -15,7 +15,7 @@ export type LatencyGradientRgb = {
 // Primary bars show local variation. The second track mixes magnitude
 // with jitter. Both share the same sample window, language and alignment.
 export function normalizeLatencySamples(
-  raw: { ms: number | null; ok: boolean }[],
+  raw: LatencyPoint[],
   slots: number,
   lang = "zh-CN",
   mode: "absolute" | "local" = "absolute",
@@ -93,15 +93,11 @@ export function buildSlaSamples(
   const fullTip = isEn ? "Full uptime" : isJa ? "終日稼働" : "全天在线"
   const offTip = isEn ? "0.0% · Offline" : isJa ? "0.0% · オフライン" : "0.0% · 离线"
   const partialTip = isEn ? "Partial outage" : isJa ? "一部断絶" : "在线未满"
-  const out: TelemetryBarSample[] = []
-  for (let i = 0; i < slots; i++) {
+  return Array.from({ length: Math.ceil(slots) }, (_, i) => {
     const val = uptimeBars?.length ? uptimeBars[slaDayIndex(uptimeBars.length, slots, i)] : fallbackPct
     // `255` is the hub sentinel for days before a node had recorded uptime history.
-    const isNoData =
-      val == null || typeof val !== "number" || !Number.isFinite(val) || val < 0 || val === 255
-    if (isNoData) {
-      out.push({ pct: 18, ok: true, sla: -1, tip: noDataTip })
-      continue
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val === 255) {
+      return { pct: 18, ok: true, sla: -1, tip: noDataTip }
     }
     const v = Math.min(100, val)
     const isFull = v >= 99.9
@@ -111,9 +107,8 @@ export function buildSlaSamples(
       : v <= 0
         ? offTip
         : `${v.toFixed(1)}% · ${partialTip}`
-    out.push({ pct, ok: isFull, sla: v, tip })
-  }
-  return out
+    return { pct, ok: isFull, sla: v, tip }
+  })
 }
 
 export function slaBarStyle(

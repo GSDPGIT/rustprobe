@@ -1,4 +1,4 @@
-import { lazyWidget, poll } from "@/lib/lifetime"
+import { lazyWidget, poll, useSearchText, useShortcut, useOnMount } from "@/lib/lifetime"
 import { onWindow, whileVisible } from "../../web-shared/viewport"
 import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack } from "@/components/Layout"
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
@@ -29,27 +29,26 @@ const useStatus = lazyWidget(() => import("@/components/StatusPage"))
 export function readStatusSlug(pathname = location.pathname, doc: Pick<Document, "querySelector"> | undefined = globalThis.document): string | null {
   const hit = pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i)?.[1]
   if (hit) return hit
-  if (pathname === "/" || pathname === "") {
-    const meta = doc?.querySelector('meta[name="rustprobe-status-slug"]')?.getAttribute("content")?.trim()
-    if (meta && /^[a-z0-9-]+$/i.test(meta)) return meta
-  }
-  return null
+  const meta = (pathname === "/" || !pathname)
+    ? doc?.querySelector('meta[name="rustprobe-status-slug"]')?.getAttribute("content")?.trim()
+    : undefined
+  return meta && /^[a-z0-9-]+$/i.test(meta) ? meta : null
+}
+
+function currentRoute() {
+  const id = location.pathname.match(/^\/node\/(\d+)/)?.[1]
+  return { slug: readStatusSlug(), id: id ? Number(id) : null }
 }
 
 function useDashboardRoute() {
-  const [slug, setSlug] = useState(() => readStatusSlug())
-  const parse = () => { const m = location.pathname.match(/^\/node\/(\d+)/); return m ? Number(m[1]) : null }
-  const [id, setId] = useState<number | null>(parse)
-  useEffect(() => onWindow("popstate", () => {
-    setSlug(readStatusSlug())
-    setId(parse())
-  }), [])
+  const [{ slug, id }, navigate] = useState(currentRoute)
+  useOnMount(() => onWindow("popstate", () => navigate(currentRoute())))
   const nav = useCallback((next: number | null) => {
     const url = next === null ? "/" : `/node/${next}`
     if (location.pathname !== url) history.pushState({}, "", url)
-    setId(next)
+    navigate(route => route.id === next ? route : { ...route, id: next })
     scrollTo({ top: 0, behavior: "instant" as ScrollBehavior })
-  }, [])
+  }, [navigate])
   return [slug, id, nav] as const
 }
 
@@ -62,15 +61,18 @@ function gridSpec(layout: LayoutId) {
   return { cls: cols[skin.gridMode] ?? "grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3", hairline: skin.gridMode === "grid-hairline", border: skin.border }
 }
 
+const names = (items?: { name: string }[]) => items?.map(item => item.name).join(" ")
+
 function useQuickSearch(enabled: boolean) {
-  const input = useRef<HTMLInputElement>(null)
-  useEffect(() => enabled ? onWindow("keydown", e => {
-    const tag = (e.target as HTMLElement | null)?.tagName
-    if (e.key !== "/" || (tag && ["INPUT", "TEXTAREA", "SELECT"].includes(tag))) return
-    e.preventDefault()
-    input.current?.focus()
-  }) : undefined, [enabled])
-  return input
+  const field = useRef<HTMLInputElement>(null)
+  const focus = useCallback((event: KeyboardEvent) => {
+    const tag = (event.target as HTMLElement | null)?.tagName
+    if (tag && ["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return
+    event.preventDefault()
+    field.current?.focus()
+  }, [field])
+  useShortcut("/", focus, enabled)
+  return field
 }
 
 const pendingView = (message: string, error = "", retry?: () => void) => (
@@ -84,7 +86,7 @@ const pendingView = (message: string, error = "", retry?: () => void) => (
   </div>
 )
 
-export function App() {
+export const App = () => {
   const { lang, t } = useI18n()
   const demoMode = useMemo(() => isDemoShowcaseHost(), [])
   const [hideDemoPill, setHideDemoPill] = useState(false)
@@ -170,8 +172,7 @@ export function App() {
     suspended: Boolean(slug || nodeId !== null || shareNode !== undefined || drawerOpen || view !== "grid"),
   })
 
-  const [query, setQuery] = useState("")
-  const needle = query.trim().toLowerCase()
+  const { query, setQuery, term: needle } = useSearchText()
   const [grpMode, setGrpMode] = usePreference<"group" | "region">("rustprobe_group_mode", mode =>
     mode === "region" ? "region" : "group",
   )
@@ -219,8 +220,14 @@ export function App() {
       if (stFilter === "offline" && n.online) return false
       if (stFilter === "expiring") { const d = expiresIn(n); if (d === null || d > 7) return false }
       if (!needle) return true
-      const m = n.metrics
-      return [n.name, n.group ?? "", n.country, countryDisplayName(n.country, "zh-CN"), countryDisplayName(n.country, lang), n.os, n.virt, n.cpu_name, n.public_remark ?? "", n.remark ?? "", m?.gpus?.map((g) => g.name).join(" ") ?? "", m?.containers?.map((c) => c.name).join(" ") ?? "", m?.routes?.map((r) => `${r.carrier} ${r.line} ${r.detail}`).join(" ") ?? "", m?.unlocks?.filter((u) => u.status === "ok" || u.status === "org").map((u) => `${u.service} ${u.region}`).join(" ") ?? "", m?.services?.map((s) => s.name).join(" ") ?? ""].join(" ").toLowerCase().includes(needle)
+      const { metrics: m, country, name, group, os, virt, cpu_name, public_remark, remark } = n
+      return [
+        name, group, country, countryDisplayName(country, "zh-CN"), countryDisplayName(country, lang),
+        os, virt, cpu_name, public_remark, remark, names(m?.gpus), names(m?.containers),
+        m?.routes?.map(r => `${r.carrier} ${r.line} ${r.detail}`).join(" "),
+        m?.unlocks?.filter(u => u.status === "ok" || u.status === "org").map(u => `${u.service} ${u.region}`).join(" "),
+        names(m?.services),
+      ].join(" ").toLowerCase().includes(needle)
     })
     const direction = (sortBy === "expiry") === asc ? -1 : 1
     return sortFleet(hits, sortBy, direction, currency)

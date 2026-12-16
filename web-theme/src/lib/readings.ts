@@ -7,7 +7,7 @@ export { FOREVER, money, pair } from "../../../web-shared/units.ts"
 
 const DAY_MS = 86_400_000
 
-export const baseOf = (node: { traffic_base?: number }) => (node.traffic_base === 1000 ? 1000 : 1024)
+export const baseOf = ({ traffic_base }: Pick<Node, "traffic_base">) => traffic_base === 1000 ? 1000 : 1024
 export const bytes = (val: number, precision?: number, base = 1024) =>
   formatBytes(Number.isFinite(val) ? val : 0, precision, base)
 export const compactBytes = (val: number, base = 1024) =>
@@ -230,7 +230,7 @@ export function fleetBilling(nodes: Node[], target: TargetCurrency = "CNY") {
     if (left !== null && left <= 7) totals.expiringSoon++
     if (!(node.price > 0)) continue
     totals.paidCount++
-    const months = cycleMonths(node.billing_cycle)
+    const months = paidPeriod(node)
     totals.monthly += perMonth(node, target, months)
     totals.remaining += balance(node, target, months, left) ?? 0
   }
@@ -244,7 +244,6 @@ export const osName = (raw: string): string =>
 
 export function distroShort(raw: string): string {
   const clean = osName(raw)
-  if (!clean) return ""
   const match = clean.match(/^([A-Za-z]+(?:\s+Linux)?)\s*(\d+(?:\.\d+)?)?/i)
   if (!match) return clean.slice(0, 14)
   const name = match[1].replace(/\s+Linux$/i, "")
@@ -275,14 +274,12 @@ export function fleetParts(
   nowSec = Date.now() / 1000,
 ): string[] {
   if (!nodes.length) return ["暂无节点"]
-  let maint = 0
-  let off = 0
-  let pending = 0
-  for (const n of nodes) {
-    if (isInMaintenance(n, nowSec)) maint++
-    else if (!n.online) deployed(n) ? off++ : pending++
+  const counts = { "维护中": 0, "离线": 0, "未接入": 0 }
+  for (const node of nodes) {
+    if (isInMaintenance(node, nowSec)) counts["维护中"]++
+    else if (!node.online) counts[deployed(node) ? "离线" : "未接入"]++
   }
-  const tags = [maint ? `${maint} 维护中` : "", off ? `${off} 离线` : "", pending ? `${pending} 未接入` : ""].filter(Boolean)
+  const tags = Object.entries(counts).flatMap(([label, count]) => count ? [`${count} ${label}`] : [])
   return tags.length ? tags : ["全部在线"]
 }
 

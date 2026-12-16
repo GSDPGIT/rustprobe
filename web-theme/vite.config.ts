@@ -6,9 +6,16 @@ import { dashboard } from "../web-shared/dashboard.ts"
 
 const { config, flags } = dashboard(import.meta.dirname)
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   ...config,
-  plugins: [palette(false), preact({ reactAliasesEnabled: false }), tailwindcss(), flags],
+  plugins: [palette(false), command === "serve" && preact({ reactAliasesEnabled: false }), tailwindcss(), flags],
+  // Use Preact's native h calls in production; keep fast refresh during development.
+  esbuild: command === "build" ? {
+    jsx: "transform",
+    jsxFactory: "createVNode",
+    jsxFragment: "ViewFragment",
+    jsxInject: 'import { h as createVNode, Fragment as ViewFragment } from "preact"',
+  } : undefined,
   build: {
     target: "es2022",
     cssTarget: ["chrome114", "safari16.4", "firefox115"],
@@ -27,4 +34,4 @@ export default defineConfig({
     },
     chunkSizeWarningLimit: 500,
   },
-})
+}))

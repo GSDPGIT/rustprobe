@@ -1,5 +1,6 @@
+import { useOnMount } from "@/lib/lifetime"
 import { Inline, Tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
-import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks"
+import { useId, useMemo, useRef, useState } from "preact/hooks"
 import type { Node } from "@/lib/fleetClient"
 import { CountryFlag, compactSignals, linkRates, StatusBadge } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
@@ -325,7 +326,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
   sceneRef.current = { arcs, clusters, selectedCode }
 
   // OffscreenCanvas (with desynchronized / standard 2D fallback) high-refresh comet & radar pulse loop
-  useEffect(() => {
+  useOnMount(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = ctxRef.current ??= drawingContext(canvas)
@@ -384,7 +385,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
     }
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [])
+  })
 
   return (
     <Tracks gap={3.5} className="xl:grid-cols-[1fr_360px]">

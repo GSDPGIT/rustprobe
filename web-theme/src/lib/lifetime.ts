@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks"
 import { onWindow } from "../../../web-shared/viewport"
 
+export const useOnMount = (start: () => void | (() => void)) => useEffect(start, [])
+
+export function observeSize(box: Element | null, refresh: () => void) {
+  refresh()
+  if (!box || typeof ResizeObserver === "undefined") return
+  const observer = new ResizeObserver(refresh)
+  observer.observe(box)
+  return () => observer.disconnect()
+}
+
 // Cache the module, not component state. Each consumer can also warm it on intent.
 export function lazyWidget<T>(load: () => Promise<{ default: T }>) {
   let request: Promise<T> | undefined
@@ -8,7 +18,7 @@ export function lazyWidget<T>(load: () => Promise<{ default: T }>) {
     const [widget, setWidget] = useState<T | null>(null)
     const warm = useCallback(() => {
       void (request ??= load().then(module => module.default)).then(view => setWidget(() => view))
-    }, [])
+    }, [setWidget])
     useEffect(() => { if (visible) warm() }, [visible, warm])
     return [widget, warm] as const
   }
@@ -29,20 +39,35 @@ export function observable<T>(initial: T) {
   }
   function useSnapshot() {
     const [snapshot, update] = useState(current)
-    useEffect(() => {
-      const sync = () => update(() => value)
-      sync()
-      return subscribe(sync)
-    }, [])
+    useOnMount(() => {
+      const refresh = () => update(current)
+      refresh()
+      return subscribe(refresh)
+    })
     return snapshot
   }
   return { current, subscribe, publish, useSnapshot }
 }
 
-export function useEscape(close: () => void) {
-  useEffect(() => onWindow("keydown", e => {
-    if (e.key === "Escape") close()
-  }), [close])
+export function useShortcut(key: string, handle: (event: KeyboardEvent) => void, enabled = true) {
+  useEffect(() => enabled ? onWindow("keydown", event => {
+    if (event.key === key) handle(event)
+  }) : undefined, [enabled, key, handle])
+}
+
+export const useEscape = (close: () => void) => useShortcut("Escape", close)
+
+export function useSearchText() {
+  const [query, setQuery] = useState<string>("")
+  return { query, setQuery, term: query.trim().toLowerCase() }
+}
+
+export function useHoverKey() {
+  const [key, setKey] = useState<number | null>(null)
+  const enter = (id: number) => () => setKey(id)
+  const leave = () => setKey(null)
+  const leaveIf = (id: number) => () => setKey(value => value === id ? null : value)
+  return { key, enter, leave, leaveIf }
 }
 
 export function poll(period: number, read: (background: boolean) => void, invalidate: () => void) {

@@ -1,3 +1,4 @@
+import { useOnMount } from "@/lib/lifetime"
 import { useCallback, useEffect, useState } from "preact/hooks"
 import * as schema from "@/lib/appearanceSchema"
 
@@ -71,7 +72,7 @@ export function useThemePreference() {
   const [pref, choose] = useState(initialTheme)
   const [system, change] = useState(() => SYSTEM_DARK_MQ?.matches ?? false)
   const isDark = night(pref, system)
-  useEffect(() => followSystem(change), [])
+  useOnMount(() => followSystem(change))
   useEffect(() => setDark(isDark), [isDark])
 
   const updatePref = useCallback((next: ThemePref) => {

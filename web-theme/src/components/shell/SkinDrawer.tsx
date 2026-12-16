@@ -1,3 +1,4 @@
+import { useSearchText } from "@/lib/lifetime"
 import { Action } from "@/components/Layout"
 import { useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
@@ -73,15 +74,14 @@ export function SkinDrawerPanel(props: DrawerProps) {
   const { en, ja, t } = useI18n()
   const label = (zh: string, english: string, japanese: string) => en ? english : ja ? japanese : zh
   const [filter, setFilter] = useState<Group>("all")
-  const [query, setQuery] = useState("")
+  const { query, setQuery, term } = useSearchText()
   const panel = useRef<HTMLElement>(null)
   const current = resolveStudioSkin(activeLayout, isDark) ?? STUDIO_SKINS[0]
   const choices = useMemo(() => {
-    const term = query.trim().toLowerCase()
     return library.filter(item => includesSkin(item, filter) &&
       [item.id, item.name, item.shortName, item.nameEn, item.group, item.desc, item.descEn]
         .some(field => field.toLowerCase().includes(term)))
-  }, [filter, query])
+  }, [filter, term])
 
   useEffect(() => {
     const drawer = panel.current
