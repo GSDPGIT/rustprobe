@@ -108,13 +108,18 @@ macro_rules! metric_layout {
             })
         }
 
+        impl MetricSample {
+            fn chart_point(&self, minutes: i64) -> Value {
+                json!({
+                    "ts": self.ts,
+                    $((stringify!($field)): self.$field,)+
+                    "minutes": minutes,
+                })
+            }
+        }
+
         fn map_chart_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-            let point = decode_metric_sample_row(row)?;
-            Ok(json!({
-                "ts": point.ts,
-                $((stringify!($field)): point.$field,)+
-                "minutes": row.get::<_, i64>(17)?,
-            }))
+            Ok(decode_metric_sample_row(row)?.chart_point(row.get(17)?))
         }
     };
 }
@@ -253,17 +258,26 @@ impl ChunkBucket {
         let denom = self.count as f64;
         let trunc = |v: i128| (v as f64 / denom) as i64;
         let rounded = |v: i128| (v as f64 / denom).round() as i64;
-        let temp = if self.temp_hits > 0 { self.sum_temp / self.temp_hits as f64 } else { 0.0 };
-        json!({
-            "ts": (self.min_ts / step) * step, "cpu": self.sum_cpu / denom,
-            "mem_used": trunc(self.sum_mem), "disk_used": trunc(self.sum_disk),
-            "net_rx": trunc(self.sum_rx), "net_tx": trunc(self.sum_tx),
-            "net_rx_max": self.max_rx, "net_tx_max": self.max_tx, "cpu_max": self.max_cpu,
-            "minutes": self.count, "swap_used": trunc(self.sum_swap),
-            "tcp": rounded(self.sum_tcp), "udp": rounded(self.sum_udp), "procs": rounded(self.sum_procs),
-            "disk_read": trunc(self.sum_dread), "disk_write": trunc(self.sum_dwrite),
-            "temp": temp, "cpu_steal": self.sum_steal / denom,
-        })
+        let temp = self.sum_temp / self.temp_hits.max(1) as f64;
+        MetricSample {
+            ts: self.min_ts / step * step,
+            cpu: self.sum_cpu / denom,
+            cpu_max: self.max_cpu,
+            mem_used: trunc(self.sum_mem),
+            swap_used: trunc(self.sum_swap),
+            disk_used: trunc(self.sum_disk),
+            net_rx: trunc(self.sum_rx),
+            net_tx: trunc(self.sum_tx),
+            net_rx_max: self.max_rx,
+            net_tx_max: self.max_tx,
+            tcp: rounded(self.sum_tcp),
+            udp: rounded(self.sum_udp),
+            procs: rounded(self.sum_procs),
+            disk_read: trunc(self.sum_dread),
+            disk_write: trunc(self.sum_dwrite),
+            temp,
+            cpu_steal: self.sum_steal / denom,
+        }.chart_point(self.count)
     }
 }
 
@@ -512,13 +526,18 @@ impl Db {
     pub(crate) fn compact_chunks(&self, now: i64, hot_secs: i64) -> Result<usize> {
         let cutoff = hour_start(now - hot_secs.max(0));
         self.maintain_history(|node| {
-            self.archived_hours(node, cutoff)?.into_iter().take_while(|_| !halted()).map(|hour| {
-                let affected = self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
-                    Self::compact_hour(tx, node, hour)
-                })?.unwrap_or_default();
-                if affected > 0 { let_waiters_in(); }
-                Ok(affected)
-            }).sum()
+            let mut hours = self.archived_hours(node, cutoff)?.into_iter();
+            Self::drain(|| {
+                for hour in hours.by_ref().take_while(|_| !halted()) {
+                    let compacted = self.commit_if(TransactionBehavior::Deferred, Option::is_some, |tx| {
+                        Self::compact_hour(tx, node, hour)
+                    })?;
+                    if compacted.is_some_and(|n| n > 0) {
+                        return Ok(compacted);
+                    }
+                }
+                Ok(None)
+            })
         })
     }
 
@@ -550,92 +569,99 @@ impl Db {
     }
 
     pub(crate) fn sla_summary(&self, now: DateTime<Utc>, hub: &Zone) -> Result<HashMap<i64, NodeSla>> {
-        let today = hub.date(now);
-        let day_edges: [i64; 31] = std::array::from_fn(|day| {
-            let offset = chrono::Duration::days(day as i64 - 29);
-            let date = today.checked_add_signed(offset).unwrap_or(today);
-            hub.instant(date.and_time(NaiveTime::MIN)).timestamp()
+        let date = hub.date(now);
+        let edges: [i64; 31] = std::array::from_fn(|index| {
+            let offset = chrono::Duration::days(index as i64 - 29);
+            let midnight = date.checked_add_signed(offset).unwrap_or(date).and_time(NaiveTime::MIN);
+            hub.instant(midnight).timestamp()
         });
-        let window_start = day_edges[0];
-        let now_ts = now.timestamp();
-
         self.snapshot(|conn| {
             let mark = rolled_watermark(conn)?.unwrap_or(i64::MIN);
             let restarts = restart_windows(conn)?;
-            let expected = |start: i64, end: i64| {
-                if end <= start {
-                    return 0;
-                }
-                let exempt: i64 = restarts.iter()
-                    .map(|&(a, b)| (b.min(end) - a.max(start)).max(0))
-                    .sum();
-                ((end - start) / 60).max(1) - (exempt + 59) / 60
-            };
-            // Only the day of first activity can be partial for an individual
-            // node. Intersect the other days with restart windows once per fleet.
-            let days: [_; 30] = std::array::from_fn(|d| {
-                let start = day_edges[d];
-                let end = day_edges[d + 1].min(now_ts);
-                (start, end, expected(start, end))
-            });
-            let mut nodes = conn.prepare_cached("SELECT id, created_at, last_seen FROM node")?;
+            let clock = now.timestamp();
+            let days = Coverage::prepare(&edges, clock, &restarts);
             let mut coverage = conn.prepare_cached(
                 "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
                  UNION ALL
                  SELECT ts, 1 FROM metric WHERE node_id = ?1 AND ts >= MAX(?2, ?3) AND ts <= ?4",
             )?;
-            let fleet = nodes.query_map([], |node| {
-                let id: i64 = node.get(0)?;
-                let created: i64 = node.get(1)?;
-                let seen: i64 = node.get(2)?;
-                let mut reported = [0i64; 30];
-                let mut first = None;
-                let mut samples = coverage.query([id, window_start, mark, now_ts])?;
-                while let Some(row) = samples.next()? {
-                    let ts: i64 = row.get(0)?;
-                    let minutes: i64 = row.get(1)?;
-                    if first.is_none_or(|(start, _)| ts < start) {
-                        first = Some((ts, minutes));
-                    }
-                    // The query excludes timestamps before day_edges[0].
-                    let day = day_edges.partition_point(|&edge| edge <= ts) - 1;
-                    if let Some(value) = reported.get_mut(day) {
-                        *value += minutes.max(0);
-                    }
-                }
-                if first.is_none() && seen <= 0 {
-                    return Ok((id, (None, None)));
-                }
-                let active = match first {
-                    _ if created > 0 && created < window_start => window_start,
-                    Some((hour, minutes)) if hour < mark => {
-                        let end = if seen > hour { seen.min(hour + 3_600) } else { hour + 3_600 };
-                        (end - minutes.clamp(1, 60) * 60).max(hour)
-                    }
-                    Some((ts, _)) => ts,
-                    None => seen,
-                };
-                let active = if created > 0 { active.max(created) } else { active };
-                let mut observed = 0;
-                let mut possible = 0;
-                let bars = std::array::from_fn(|d| {
-                    let (start, end, full) = days[d];
-                    let due = if active <= start { full } else { expected(active, end) };
-                    // A report still counts as one available minute on an exempt day.
-                    let span = due.max(i64::from(reported[d] > 0));
-                    if span == 0 {
-                        return 255;
-                    }
-                    let ok = reported[d].min(span);
-                    observed += ok;
-                    possible += span;
-                    ((ok * 100 + span / 2) / span) as u8
-                });
-                let pct = (possible > 0).then(|| (observed as f64 * 10_000.0 / possible as f64).round() / 100.0);
-                Ok((id, (pct, pct.map(|_| bars))))
-            })?;
-            Ok(fleet.collect::<rusqlite::Result<_>>()?)
+            read_rows(conn, "SELECT id, created_at, last_seen FROM node", [], |node| {
+                let id = node.get(0)?;
+                let samples = coverage.query([id, edges[0], mark, clock])?;
+                days.summarize(samples, mark, node.get(1)?, node.get(2)?).map(|sla| (id, sla))
+            })
         })
+    }
+}
+
+// All nodes in one read transaction use the same civil-day boundaries,
+// restart exemptions and rollup watermark. Only the first day can be partial.
+struct Coverage<'a> {
+    edges: &'a [i64; 31],
+    days: [(i64, i64); 30],
+    restarts: &'a [(i64, i64)],
+}
+
+impl<'a> Coverage<'a> {
+    fn prepare(edges: &'a [i64; 31], now: i64, restarts: &'a [(i64, i64)]) -> Self {
+        let days = std::array::from_fn(|i| {
+            let end = edges[i + 1].min(now);
+            (end, Self::expected(restarts, edges[i], end))
+        });
+        Self { edges, days, restarts }
+    }
+
+    fn expected(restarts: &[(i64, i64)], start: i64, end: i64) -> i64 {
+        if start >= end { return 0 }
+        let exempt: i64 = restarts.iter().map(|&(a, b)| (b.min(end) - a.max(start)).max(0)).sum();
+        ((end - start) / 60).max(1) - (exempt + 59) / 60
+    }
+
+    fn summarize(&self, mut rows: rusqlite::Rows<'_>, mark: i64, created: i64, seen: i64) -> rusqlite::Result<NodeSla> {
+        let mut minutes = [0_i64; 30];
+        let mut earliest = None;
+        let mut day = 0;
+        while let Some(row) = rows.next()? {
+            let ts = row.get::<_, i64>(0)?;
+            let count = row.get::<_, i64>(1)?;
+            if earliest.is_none_or(|(start, _)| ts < start) {
+                earliest = Some((ts, count));
+            }
+            // Reuse the current day for consecutive samples without assuming SQL order.
+            if ts < self.edges[day] || day == minutes.len() || ts >= self.edges[day + 1] {
+                day = self.edges.partition_point(|&edge| edge <= ts) - 1;
+            }
+            if let Some(n) = minutes.get_mut(day) {
+                *n += count.max(0);
+            }
+        }
+        let first = match earliest {
+            None if seen <= 0 => return Ok((None, None)),
+            _ if created > 0 && created < self.edges[0] => self.edges[0],
+            Some((hour, count)) if hour < mark => {
+                let until = if seen > hour { seen.min(hour + 3600) } else { hour + 3600 };
+                (until - count.clamp(1, 60) * 60).max(hour)
+            }
+            Some((ts, _)) => ts,
+            None => seen,
+        };
+        let active = if created > 0 { first.max(created) } else { first };
+        let (mut observed, mut possible) = (0, 0);
+        let bars = std::array::from_fn(|i| {
+            let (end, full) = self.days[i];
+            let due = if active <= self.edges[i] { full } else { Self::expected(self.restarts, active, end) };
+            // One recorded minute still counts on a fully exempt day.
+            let span = due.max(i64::from(minutes[i] > 0));
+            if span == 0 {
+                return 255;
+            }
+            let ok = minutes[i].min(span);
+            observed += ok;
+            possible += span;
+            ((ok * 100 + span / 2) / span) as u8
+        });
+        let percent = (possible > 0).then(|| (observed as f64 * 10_000.0 / possible as f64).round() / 100.0);
+        Ok((percent, percent.map(|_| bars)))
     }
 }
 

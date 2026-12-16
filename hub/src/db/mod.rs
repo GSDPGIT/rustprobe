@@ -123,7 +123,7 @@ use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use status::PushClaim;
 pub(crate) use fleet::{MuteResult, Sequence};
-pub(crate) use models::{defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, Span, StatusPageRow, TaskSelection, Transfer};
+pub(crate) use models::{ReportWrite, defaults, editor_input, deser_string_or_csv, sorted_selection, FleetTotals, GitOpsPushCheck, IncidentBody, Span, StatusPageRow, TaskSelection, Transfer};
 pub use models::{
     AlertLogInput, DdnsRuleInput, DdnsRuleRow, DomainWatchCheckResult, DomainWatchInput,
     DomainWatchRow, IncidentInput, IncidentRow, Node, NodePatch, NodeSla, NotifyChannelInput,

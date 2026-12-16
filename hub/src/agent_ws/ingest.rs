@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::{ensure, Result};
 use chrono::DateTime;
-use serde_json::Number;
 pub(crate) use wire_codec::SignedCommand;
 use tokio::sync::{mpsc, mpsc::Sender};
 
@@ -20,7 +19,7 @@ use super::{
     geo::{pick_lookup_ip, public, schedule_locate},
     report::{MinuteRollup, OpsIdentity, OpsReply, Report, Sticky, STICKY_KEYS},
 };
-use crate::{auth::node_ip, db::{self, Db}, tsdb::MetricSample};
+use crate::{auth::node_ip, db::{self, Db}};
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
@@ -86,22 +85,14 @@ impl Transfer<&str> {
     }
 }
 
-struct Cadence {
+// The first accepted report opens both the session clock and the minute
+// window. A boundary closes only the rollup, not the rate or interval baselines.
+struct MinuteState {
     first: Instant,
     latest: Arrival,
     gaps: u32,
-}
-
-#[derive(Default)]
-struct MinuteState {
     anchor: Option<Transfer<String, Instant>>,
     rollup: MinuteRollup,
-    cadence: Option<Cadence>,
-}
-
-struct HistoryWrite {
-    capacity: [Option<i64>; 3],
-    row: Option<MetricSample>,
 }
 
 pub(crate) struct Agent {
@@ -111,7 +102,7 @@ pub(crate) struct Agent {
     pub(crate) path: Option<crate::path_probe::Participant>,
     pub(crate) ops_identity: Option<OpsIdentity>,
     pub(crate) metrics: Option<Arc<Report>>,
-    history: MinuteState,
+    history: Option<MinuteState>,
 }
 
 impl Agent {
@@ -124,18 +115,18 @@ impl Agent {
         let (tx, inbox) = mpsc::channel(slots);
         let live = Agent {
             session, tx, cmd_tx, path: None, ops_identity: None, metrics: None,
-            history: MinuteState::default(),
+            history: None,
         };
         app.agents_mut().insert(id, live);
         inbox
     }
 
     pub(crate) fn reported_at(&self) -> Option<i64> {
-        self.history.cadence.as_ref().map(|span| span.latest.at.timestamp()).filter(|ts| *ts > 0)
+        self.history.as_ref().map(|span| span.latest.at.timestamp()).filter(|ts| *ts > 0)
     }
 
     pub(crate) fn interval(&self) -> Option<u64> {
-        let clock = self.history.cadence.as_ref()?;
+        let clock = self.history.as_ref()?;
         (clock.gaps > 0).then(|| {
             let seconds = clock.latest.tick.duration_since(clock.first).as_secs_f64();
             (seconds / f64::from(clock.gaps)).round() as u64
@@ -150,27 +141,34 @@ impl Agent {
             None => self.metrics = Some(Arc::new(sample)),
         }
     }
-}
 
-impl MinuteState {
-    // Fold the boundary sample into the outgoing minute. Only first sightings
-    // and minute boundaries transfer owned work to the SQLite writer.
+    // The ledger and minute sampler share one decoded counter pair. The
+    // boundary reading belongs to the minute being sealed, not the next one.
     fn observe(
-        &mut self, node: i64, when: Arrival, report: &Report, transfer: Option<Transfer<&str>>,
-    ) -> Option<HistoryWrite> {
-        let first = self.cadence.is_none();
-        let span = self.cadence.get_or_insert_with(|| {
+        &mut self, node: i64, when: Arrival, report: &Report, sample: Option<Transfer<&str>>,
+    ) -> Option<db::ReportWrite> {
+        let first = self.history.is_none();
+        let window = self.history.get_or_insert_with(|| {
             verify_contract(node, report);
-            Cadence { first: when.tick, latest: when, gaps: 0 }
+            MinuteState {
+                first: when.tick,
+                latest: when,
+                gaps: 0,
+                anchor: None,
+                rollup: MinuteRollup::default(),
+            }
         });
-        span.gaps = span.gaps.saturating_add(u32::from(!first));
-        let emit = std::mem::replace(&mut span.latest, when).minute() != when.minute();
-        self.rollup.fold(report);
-        let rate = transfer.and_then(|point| point.rate(&mut self.anchor, emit));
-        let row = emit.then(|| std::mem::take(&mut self.rollup).finish(
-            when.minute() * 60, rate.unwrap_or_else(|| report.instantaneous_rates()),
-        ));
-        (first || emit).then(|| HistoryWrite { capacity: report.capacities(), row })
+        window.gaps = window.gaps.saturating_add(u32::from(!first));
+        let minute = when.minute();
+        let emit = std::mem::replace(&mut window.latest, when).minute() != minute;
+        window.rollup.fold(report);
+        let rates = sample.and_then(|point| point.rate(&mut window.anchor, emit));
+        (first || emit).then(|| {
+            let row = emit.then(|| std::mem::take(&mut window.rollup).finish(
+                minute * 60, rates.unwrap_or_else(|| report.instantaneous_rates()),
+            ));
+            report.heartbeat(when.at.timestamp(), row)
+        })
     }
 }
 
@@ -184,27 +182,32 @@ pub(crate) struct Reading {
     next_reset: i64,
 }
 
-// A sample can be held, start a fresh baseline, or close the prior
-// interval. Only a counter restart may require both writes.
+// Keep the latest in-minute reading in place without cloning the boot ID.
+// Outside the lock, only a restart can require both a close and a new baseline.
 enum Booking {
-    Hold,
     Baseline,
-    Close { restart: bool },
+    Close { previous: Reading, restart: bool },
 }
 
 impl Reading {
-    fn transition(&self, incoming: &Transfer<&str>) -> Booking {
-        let last = &self.transfer;
-        let restart = incoming.epoch != last.epoch
-            || incoming.counters.0 < last.counters.0
-            || incoming.counters.1 < last.counters.1;
-        let boundary = incoming.arrival.minute() != last.arrival.minute();
-        match self.booked {
-            true if restart || boundary => Booking::Baseline,
-            false if restart || boundary || incoming.arrival.at.timestamp() >= self.next_reset =>
-                Booking::Close { restart },
-            _ => Booking::Hold,
+    fn plan(last: Option<&mut Self>, sample: &Transfer<&str>, boot: Option<i64>) -> Option<Booking> {
+        let Some(last) = last else { return Some(Booking::Baseline) };
+        let prior = &mut last.transfer;
+        let restart = sample.epoch != prior.epoch
+            || sample.counters.0 < prior.counters.0
+            || sample.counters.1 < prior.counters.1;
+        let boundary = restart || sample.arrival.minute() != prior.arrival.minute();
+        if boundary && last.booked {
+            return Some(Booking::Baseline);
         }
+        if boundary || (!last.booked && sample.arrival.at.timestamp() >= last.next_reset) {
+            return Some(Booking::Close { previous: last.clone(), restart });
+        }
+        prior.counters = sample.counters;
+        prior.arrival = sample.arrival;
+        last.booted_at = boot;
+        last.booked = false;
+        None
     }
 
     fn book(&self, app: &App, node: i64) -> Result<i64> {
@@ -385,13 +388,12 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
             warn!("node {node_id}: filing its last probe results failed: {err:#}");
         }
     }
-    let last = dropped.and_then(|agent| {
-        book_held(app, Some(node_id));
-        Some((agent, agent.reported_at()?))
-    });
-    if let Some((agent, seen)) = last {
-        let capacity = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
-        if let Err(err) = app.db.record_report(node_id, seen, capacity, None) {
+    let Some(agent) = dropped else { return };
+    book_held(app, Some(node_id));
+    if let Some(seen) = agent.reported_at() {
+        let capacities = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
+        let last = db::ReportWrite { seen, capacities, minute: None };
+        if let Err(err) = app.db.record_report(node_id, last) {
             warn!("node {node_id}: recording when it was last seen failed: {err:#}");
         }
     }
@@ -634,8 +636,7 @@ impl<'a> Inbound<'a> {
 
     fn hello(&self, state: &mut ConnState, peer: &str, raw: &str) -> Result<Option<String>> {
         let Self { app, node_id, arrival } = *self;
-        let admitted = state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1);
-        if admitted {
+        if state.hello.admit(arrival.tick, HELLO_MIN_GAP, 1) {
             state.deferred_hello = None;
             let facts = serde_json::from_str(raw)?;
             return run_blocking(|| persist_facts(app, node_id, peer, &facts));
@@ -647,36 +648,31 @@ impl<'a> Inbound<'a> {
 
     fn ingest(&self, mut rep: Report) -> Result<()> {
         let Self { app, node_id, arrival } = *self;
-        let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
-        let now = arrival.at.timestamp();
-
         rep.check_numbers()?;
-        let transfer = rep.transfer_at(arrival);
-        if let Some(sample) = &transfer {
-            let uptime = rep.uptime().and_then(Number::as_i64).filter(|&seconds| seconds > 0);
-            record_reading(app, node_id, sample, uptime.map(|seconds| now - seconds))?;
+        let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
+        let sample = rep.transfer_at(arrival);
+        if let Some(reading) = &sample {
+            record_reading(app, node_id, reading, rep.boot_time(arrival.at.timestamp()))?;
         }
-
         let write = {
-            let mut fleet = app.agents_mut();
-            let Some(live) = fleet.get_mut(&node_id) else { return Ok(()) };
-            let pending = live.history.observe(node_id, arrival, &rep, transfer);
+            let mut agents = app.agents_mut();
+            let Some(live) = agents.get_mut(&node_id) else { return Ok(()) };
+            let pending = live.observe(node_id, arrival, &rep, sample);
             live.publish_report(rep);
             pending
         };
-
-        match (write, ssh_ip) {
-            (None, None) => Ok(()),
-            (work, event) => run_blocking(|| {
-                if let Some(HistoryWrite { row, capacity }) = work {
-                    app.db.record_report(node_id, now, capacity, row.as_ref())?;
-                }
-                if let Some(ip) = event {
-                    notify_root_login(app, node_id, &ip, now);
-                }
-                Ok(())
-            }),
+        if write.is_none() && ssh_ip.is_none() {
+            return Ok(());
         }
+        run_blocking(|| {
+            if let Some(heartbeat) = write {
+                app.db.record_report(node_id, heartbeat)?;
+            }
+            if let Some(ip) = ssh_ip {
+                notify_root_login(app, node_id, &ip, arrival.at.timestamp());
+            }
+            Ok(())
+        })
     }
 
     fn report(&self, state: &mut ConnState, raw: &str) -> Result<()> {
@@ -791,48 +787,34 @@ fn confirm_batch(app: &App, generation: u64, write: impl FnOnce(&mut Ledger)) {
 }
 
 fn record_reading(app: &App, node_id: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
-    let (pending, should_book_now, mut reset_ts) = {
+    let plan = Reading::plan(lock_readings(app).get_mut(&node_id), sample, booted_at);
+    let Some(plan) = plan else { return Ok(()) };
+    let generation = app.db.rollback_gen();
+    run_blocking(|| {
+        let mut current = Reading {
+            transfer: sample.save(sample.arrival),
+            booted_at,
+            booked: true,
+            next_reset: i64::MAX,
+        };
+        if let Booking::Close { previous, restart } = plan {
+            current.next_reset = previous.book(app, node_id)?;
+            current.booked = restart;
+            if restart {
+                // A successful close survives a failed second write.
+                confirm_batch(app, generation, |held| previous.confirm(held, node_id, Some(current.next_reset)));
+            }
+        }
+        if current.booked {
+            current.next_reset = current.book(app, node_id)?;
+        }
         let mut held = lock_readings(app);
-        match held.get_mut(&node_id) {
-            None => (None, true, i64::MAX),
-            Some(last) => match last.transition(sample) {
-                Booking::Hold => {
-                    last.transfer.counters = sample.counters;
-                    last.transfer.arrival = sample.arrival;
-                    last.booted_at = booted_at;
-                    last.booked = false;
-                    return Ok(());
-                }
-                Booking::Baseline => (None, true, last.next_reset),
-                Booking::Close { restart } => (Some(last.clone()), restart, last.next_reset),
-            },
+        if held.get(&node_id).is_none_or(|r| r.transfer.arrival.tick <= sample.arrival.tick) {
+            current.booked &= app.db.rollback_gen() == generation;
+            held.insert(node_id, current);
         }
-    };
-
-    let gen_snap = app.db.rollback_gen();
-    if let Some(prev) = pending {
-        reset_ts = run_blocking(|| prev.book(app, node_id))?;
-        if should_book_now {
-            // Preserve the first successful write even if the reboot sample fails.
-            confirm_batch(app, gen_snap, |held| prev.confirm(held, node_id, Some(reset_ts)));
-        }
-    }
-    let mut next = Reading {
-        transfer: sample.save(sample.arrival),
-        booted_at,
-        booked: false,
-        next_reset: reset_ts,
-    };
-    if should_book_now {
-        next.next_reset = run_blocking(|| next.book(app, node_id))?;
-    }
-
-    let mut held = lock_readings(app);
-    if held.get(&node_id).is_none_or(|cur| cur.transfer.arrival.tick <= sample.arrival.tick) {
-        next.booked = should_book_now && app.db.rollback_gen() == gen_snap;
-        held.insert(node_id, next);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // A targeted flush or task notification must not walk the fleet.
@@ -854,20 +836,18 @@ pub fn book_held(app: &App, target_node: Option<i64>) {
             todo.push((id, reading.clone()));
         }
     });
+    let generation = app.db.rollback_gen();
+    todo.retain(|(id, reading)| {
+        reading.book(app, *id)
+            .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
+            .is_ok()
+    });
     if !todo.is_empty() {
-        let generation = app.db.rollback_gen();
-        todo.retain(|(id, reading)| {
-            reading.book(app, *id)
-                .inspect_err(|err| warn!("node {id}: booking its last reading failed: {err:#}"))
-                .is_ok()
+        confirm_batch(app, generation, |held| {
+            for (id, reading) in todo {
+                reading.confirm(held, id, None);
+            }
         });
-        if !todo.is_empty() {
-            confirm_batch(app, generation, |held| {
-                for (id, reading) in todo {
-                    reading.confirm(held, id, None);
-                }
-            });
-        }
     }
 }
 
@@ -950,6 +930,7 @@ scenarios! {
     shared {
         use std::sync::LazyLock;
         use chrono::{Local, TimeZone, Duration as Offset};
+        use serde_json::Number;
 
         use crate::agent_ws::geo::{iso2_country, parse_ripestat_whois_country};
         use crate::agent_ws::report::{

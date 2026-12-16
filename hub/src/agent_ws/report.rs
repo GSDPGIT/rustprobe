@@ -333,7 +333,15 @@ impl Report {
         Some(crate::db::Transfer { epoch: self.boot_id_str()?, counters, arrival })
     }
 
-    pub(super) fn capacities(&self) -> [Option<i64>; 3] {
+    pub(super) fn boot_time(&self, seen: i64) -> Option<i64> {
+        self.uptime()?.as_i64().filter(|&seconds| seconds > 0).map(|seconds| seen - seconds)
+    }
+
+    pub(super) fn heartbeat(&self, seen: i64, minute: Option<MetricSample>) -> crate::db::ReportWrite {
+        crate::db::ReportWrite { seen, capacities: self.capacities(), minute }
+    }
+
+    pub(crate) fn capacities(&self) -> [Option<i64>; 3] {
         [self.mem_total(), self.swap_total(), self.disk_total()].map(|n| n.and_then(Number::as_i64))
     }
 

@@ -10,7 +10,7 @@ use std::{
 use super::{
     guard::{answer, is_foreign_origin, with_public_cors},
     views::{
-        gzip_bytes, live_gzip_for, live_snapshot, read_snapshot, scoped_cache_key, scoped_snapshot,
+        encode_snapshot, gzip_bytes, read_snapshot, scoped_cache_key,
         with_visible_nodes, write_snapshot, NodeView, Presence, SNAPSHOT_TTL_MS,
     },
 };
@@ -190,16 +190,15 @@ async fn exchange(
 
 impl Audience {
     fn snapshot(&self, app: &App, gzip: bool) -> Message {
-        match self {
-            Self::Scoped(meta) => {
-                let frame = scoped_snapshot(app, meta, gzip);
-                match frame.gzip {
-                    Some(bytes) if gzip => Message::Binary(bytes),
-                    _ => Message::Text(frame.json),
-                }
-            }
-            global if gzip => Message::Binary(live_gzip_for(app, matches!(global, Self::Admin))),
-            global => Message::Text(live_snapshot(app, matches!(global, Self::Admin))),
+        let slot = match self {
+            Self::Scoped(meta) => SnapshotKey::scoped(meta),
+            _ => SnapshotKey::Global(matches!(self, Self::Admin)),
+        };
+        let frame = slot.http(app, gzip);
+        match frame.gzip {
+            Some(bytes) if gzip => Message::Binary(bytes),
+            None if gzip && !matches!(self, Self::Scoped(_)) => Message::Binary(Bytes::new()),
+            _ => Message::Text(frame.json),
         }
     }
 }
@@ -266,14 +265,6 @@ macro_rules! meter_projection {
         }
 
         impl Meters {
-            fn write<M: SerializeMap>(&self, out: &mut M) -> Result<(), M::Error> {
-                out.serialize_entry("mute_until", &self.mute_until)?;
-                $(out.serialize_entry(stringify!($counter), &self.$counter)?;)+
-                out.serialize_entry("month_used", &self.month_used)?;
-                $(out.serialize_entry(stringify!($total), &self.$total)?;)+
-                Ok(())
-            }
-
             fn from_view(view: &NodeView<'_>) -> Self {
                 Self {
                     mute_until: view.mute_until(),
@@ -309,18 +300,16 @@ impl Serialize for Changes<'_> {
     }
 }
 
-struct Upsert<'a>(&'a DeltaNodeEntry, bool);
-
-impl Serialize for Upsert<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entry = self.0;
-        let mut out = serializer.serialize_map(None)?;
-        entry.presence.write(&mut out)?;
-        entry.meters.write(&mut out)?;
-        if let Some(value) = &entry.fast { out.serialize_entry("fast", value)?; }
-        if self.1 { out.serialize_entry("node", &entry.node_raw)?; }
-        out.end()
-    }
+#[derive(Serialize)]
+struct Upsert<'a> {
+    #[serde(flatten)]
+    presence: &'a Presence,
+    #[serde(flatten)]
+    meters: &'a Meters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a RawValue>,
 }
 
 impl DeltaNodeEntry {
@@ -343,7 +332,12 @@ impl DeltaNodeEntry {
     fn change(&self, previous: &NodeHashes) -> Option<Upsert<'_>> {
         let prior = previous.get(&self.presence.id);
         let full = prior.is_none_or(|p| p.0 != self.hashes.0);
-        (prior != Some(&self.hashes)).then_some(Upsert(self, full))
+        (prior != Some(&self.hashes)).then(|| Upsert {
+            presence: &self.presence,
+            meters: &self.meters,
+            fast: self.fast.as_deref(),
+            node: full.then_some(&self.node_raw),
+        })
     }
 }
 
@@ -410,26 +404,36 @@ impl DeltaSnapshot {
 
 // Ordinary audiences have two fixed slots. Group-scoped caches use their
 // own map and sharded build locks, never the public or administrator slot.
-enum DeltaSlot<'a> {
+pub(super) enum SnapshotKey<'a> {
     Global(bool),
     Scoped { key: String, meta: &'a SessionMeta },
 }
 
-impl DeltaSlot<'_> {
-    fn cached(&self, app: &App, now: i64) -> Option<Arc<DeltaSnapshot>> {
-        let fresh = |frame: &super::Frame| frame.delta.as_ref().filter(|d| d.fresh(now)).cloned();
+impl<'a> SnapshotKey<'a> {
+    pub(super) fn scoped(meta: &'a SessionMeta) -> Self {
+        Self::Scoped { key: scoped_cache_key(meta), meta }
+    }
+
+    fn audience(&self) -> (bool, Option<&SessionMeta>) {
         match self {
-            Self::Global(full) => fresh(&read_snapshot(app)[usize::from(*full)]),
+            Self::Global(admin) => (*admin, None),
+            Self::Scoped { meta, .. } => (false, Some(meta)),
+        }
+    }
+
+    fn read<T>(&self, app: &App, project: impl FnOnce(&super::Frame) -> T) -> Option<T> {
+        match self {
+            Self::Global(full) => Some(project(&read_snapshot(app)[usize::from(*full)])),
             Self::Scoped { key, .. } => {
-                let by_scope = app.views.scoped.read().unwrap_or_else(|e| e.into_inner());
-                by_scope.get(key).and_then(fresh)
+                let slots = app.views.scoped.read().unwrap_or_else(|e| e.into_inner());
+                slots.get(key).map(project)
             }
         }
     }
 
-    fn build_lock<'a>(&self, app: &'a App) -> &'a Mutex<()> {
+    fn build_lock<'b>(&self, app: &'b App, global: &'b [Mutex<()>; 2]) -> &'b Mutex<()> {
         match self {
-            Self::Global(full) => &app.views.delta_builders[usize::from(*full)],
+            Self::Global(full) => &global[usize::from(*full)],
             Self::Scoped { key, .. } => {
                 let shards = &app.views.scoped_builders;
                 let mut hash = Fnv64::default();
@@ -439,16 +443,76 @@ impl DeltaSlot<'_> {
         }
     }
 
+    // A scope's HTTP and stream builds share a shard, not a global map lock.
+    // Check the generation under the write guard, before allocating a new slot.
+    fn publish(&self, app: &App, generation: u64, at: i64, put: impl FnOnce(&mut super::Frame)) -> bool {
+        match self {
+            Self::Global(full) => {
+                let mut frames = write_snapshot(app);
+                if app.views.generation() != generation { return false }
+                put(&mut frames[usize::from(*full)]);
+            }
+            Self::Scoped { key, .. } => {
+                let mut frames = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
+                if app.views.generation() != generation { return false }
+                put(super::Frame::scoped_slot(&mut frames, key.clone(), |frame| {
+                    frame.fresh(at) || frame.delta.as_ref().is_some_and(|d| d.fresh(at))
+                }));
+            }
+        }
+        true
+    }
+
+    fn resolve<T>(
+        &self, app: &App, builders: &[Mutex<()>; 2],
+        lookup: impl Fn(&super::Frame, i64) -> Option<T>,
+        build: impl Fn(i64) -> T,
+        store: impl Fn(i64, u64, &T) -> bool,
+    ) -> T {
+        let cached = |at| self.read(app, |frame| lookup(frame, at)).flatten();
+        if let Some(hit) = cached(Utc::now().timestamp_millis()) {
+            return hit;
+        }
+        let _writer = db::lock(self.build_lock(app, builders));
+        let attempt = || {
+            let generation = app.views.generation();
+            let at = Utc::now().timestamp_millis();
+            if let Some(hit) = cached(at) {
+                return (true, hit);
+            }
+            let value = build(at);
+            (store(at, generation, &value), value)
+        };
+        // Retry once on invalidation, never publish a stale rebuild.
+        match attempt() {
+            (true, hit) => hit,
+            (false, _) => attempt().1,
+        }
+    }
+
+    pub(super) fn http(&self, app: &App, gzip: bool) -> super::Frame {
+        let (admin, scope) = self.audience();
+        self.resolve(app, &app.views.builders,
+            |frame, at| frame.ready(at, gzip).then(|| frame.clone()),
+            |at| {
+                let prior = self.read(app, Clone::clone).unwrap_or_default();
+                prior.render(at, gzip, || encode_snapshot(app, admin, scope))
+            },
+            |at, generation, result| self.publish(app, generation, at, |slot| {
+                // JSON and WS have separate clocks. Adding gzip must refresh neither.
+                slot.at = result.at;
+                slot.json = result.json.clone();
+                slot.gzip = result.gzip.clone();
+            }),
+        )
+    }
+
     fn rebuild(&self, app: &App, now: i64) -> Arc<DeltaSnapshot> {
-        let admin = matches!(self, Self::Global(true));
+        let (admin, scope) = self.audience();
         let ts = crate::unix_now();
         let incidents = app.db.public_incidents(None, ts).unwrap_or_default();
         let Ok(raw) = serde_json::value::to_raw_value(&incidents) else {
             return Arc::default();
-        };
-        let scope = match self {
-            Self::Global(_) => None,
-            Self::Scoped { meta, .. } => Some(*meta),
         };
         let batch = with_visible_nodes(app, admin, scope, |rows| {
             rows.iter().map(|view| DeltaNodeEntry::from_view(&view))
@@ -457,7 +521,7 @@ impl DeltaSlot<'_> {
         let Ok(Ok(nodes)) = batch else {
             return Arc::default();
         };
-        // Finish indexing outside the live state read lock.
+        // Index the serialized rows; the source reports can already be released.
         let index = nodes.iter().map(|entry| (entry.presence.id, entry.hashes)).collect();
         Arc::new(DeltaSnapshot {
             hashes: Arc::new(index),
@@ -471,51 +535,17 @@ impl DeltaSlot<'_> {
         })
     }
 
-    // Check the generation under the same write lock used to publish.
-    fn publish(&self, app: &App, generation: u64, snapshot: &Arc<DeltaSnapshot>) -> bool {
-        // Both caches must recheck generation *after* acquiring the
-        // write lock. A failed rebuild is never a cacheable empty fleet.
-        fn update<T>(app: &App, generation: u64, snap: &Arc<DeltaSnapshot>, mut cache: T,
-                     slot: impl FnOnce(&mut T) -> &mut super::Frame) -> bool {
-            let current = app.views.generation() == generation;
-            if current && snap.incidents_raw.is_some() {
-                slot(&mut cache).delta = Some(Arc::clone(snap));
-            }
-            current
-        }
-        match self {
-            Self::Global(full) => update(app, generation, snapshot, write_snapshot(app),
-                |slots| &mut slots[usize::from(*full)]),
-            Self::Scoped { key, .. } => {
-                let cache = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
-                let at = snapshot.at_ms;
-                update(app, generation, snapshot, cache, |slots| {
-                    super::Frame::scoped_slot(slots, key.clone(), |f| {
-                        f.fresh(at) || f.delta.as_ref().is_some_and(|d| d.fresh(at))
-                    })
-                })
-            }
-        }
-    }
-
     fn get(self, app: &App) -> Arc<DeltaSnapshot> {
-        if let Some(hit) = self.cached(app, Utc::now().timestamp_millis()) {
-            return hit;
-        }
-        let _guard = crate::db::lock(self.build_lock(app));
-        let build = || {
-            let generation = app.views.generation();
-            let at = Utc::now().timestamp_millis();
-            if let Some(hit) = self.cached(app, at) {
-                return (true, hit);
-            }
-            let built = self.rebuild(app, at);
-            (self.publish(app, generation, &built), built)
-        };
-        match build() {
-            (true, ready) => ready,
-            (false, _) => build().1,
-        }
+        self.resolve(app, &app.views.delta_builders,
+            |frame, at| frame.delta.as_ref().filter(|d| d.fresh(at)).cloned(),
+            |at| self.rebuild(app, at),
+            |at, generation, result| {
+                if result.incidents_raw.is_none() {
+                    return app.views.generation() == generation;
+                }
+                self.publish(app, generation, at, |slot| slot.delta = Some(Arc::clone(result)))
+            },
+        )
     }
 }
 
@@ -549,7 +579,7 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Byte
 }
 
 pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) -> Utf8Bytes {
-    let snap = DeltaSlot::Global(full).get(app);
+    let snap = SnapshotKey::Global(full).get(app);
     diff_delta_snapshot(&snap, state)
 }
 
@@ -572,7 +602,7 @@ impl StreamCursor {
         }
         let text = match audience {
             Audience::Scoped(meta) => {
-                let slot = DeltaSlot::Scoped { key: scoped_cache_key(meta), meta };
+                let slot = SnapshotKey::scoped(meta);
                 diff_delta_snapshot(&slot.get(app), &mut self.state)
             }
             _ => next_delta_frame(app, matches!(audience, Audience::Admin), &mut self.state),
@@ -595,11 +625,15 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
             };
             app.db.create_node(&node, group)?;
         }
-        let frame = DeltaSlot::Global(false).get(&app);
+        with_visible_nodes(&app, false, None, |rows| {
+            assert!(app.fleet.active.try_write().is_ok(), "projection held the admission lock");
+            assert_eq!(rows.iter().count(), 1);
+        })?;
+        let frame = SnapshotKey::Global(false).get(&app);
         let mut reader = DeltaState::default();
         let first = diff_delta_snapshot(&frame, &mut reader);
         assert!(frame.snapshot_json.get().is_some());
-        let tick = DeltaSlot::Global(false).rebuild(&app, Utc::now().timestamp_millis());
+        let tick = SnapshotKey::Global(false).rebuild(&app, Utc::now().timestamp_millis());
         let changes = diff_delta_snapshot(&tick, &mut reader);
         assert_eq!(serde_json::from_str::<serde_json::Value>(changes.as_str())?["type"], "delta");
         assert!(tick.snapshot_json.get().is_none());

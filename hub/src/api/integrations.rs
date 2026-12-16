@@ -12,7 +12,7 @@ use super::guard::{
 };
 use crate::db::deser_string_or_csv;
 use super::views::{cached_sla, export_fleet, with_visible_nodes};
-use crate::agent_ws;
+use crate::agent_ws::{self, Captured};
 use crate::auth::authed;
 use crate::db::{self, Traffic};
 
@@ -143,16 +143,11 @@ pub async fn badge_node(State(app): State<Shared>, (Path(tail), Query(query)): N
     };
     let now = Utc::now();
     let sla = cached_sla(&app, now, &app.db.hub_zone()).get(&id).and_then(|s| s.0);
+    let Captured { online, report, .. } = Captured::one(&app, &node);
     let cc = node.region();
     let fallback = match cc.is_empty() {
         true => node.name,
         false => format!("[{cc}] {}", node.name),
-    };
-    // Hold only a shared reading while formatting this badge.
-    let (online, report) = {
-        let registry = app.agents();
-        let entry = registry.get(&id);
-        (entry.is_some(), entry.and_then(|a| a.metrics.clone()))
     };
     let muted = node.mute_until > now.timestamp();
     let (color, title) = match (muted, online) {
@@ -281,14 +276,9 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
         let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}");
     }
 
-    // Snapshot the same report pointers as the alert sweep. Formatting the
-    // fleet response must not keep new metrics waiting on the agent lock.
-    let reports: Vec<_> = {
-        let agents = app.agents();
-        nodes.iter().map(|n| agents.get(&n.id).map(|a| a.metrics.clone())).collect()
-    };
     let zero = Traffic::default();
-    for (node, live) in nodes.iter().zip(reports) {
+    for sample in Captured::fleet(&app, &nodes) {
+        let node = sample.node;
         let labels = format!(
             "id=\"{}\",name=\"{}\",group=\"{}\",country=\"{}\"",
             node.id, escape_prom_label(&node.name), escape_prom_label(&node.group), escape_prom_label(node.region()),
@@ -296,19 +286,18 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
         let mut emit = |key: &str, value: &dyn std::fmt::Display| {
             let _ = writeln!(body, "rustprobe_node_{key}{{{labels}}} {value}");
         };
-        emit("online", &usize::from(live.is_some()));
+        emit("online", &usize::from(sample.online));
         let traffic = traffic_map.get(&node.id).unwrap_or(&zero);
         emit("traffic_month_used_bytes", &traffic.monthly_meter(&node.traffic_mode).0);
         emit("traffic_limit_bytes", &node.traffic_limit);
 
-        let report = live.flatten();
-        let integer = |field| report.as_ref()?.figure(field)?.as_i64();
-        emit("memory_total_bytes", &integer("mem_total").unwrap_or(node.mem_total));
-        emit("disk_total_bytes", &integer("disk_total").unwrap_or(node.disk_total));
+        let [memory, _, disk] = sample.capacities();
+        emit("memory_total_bytes", &memory);
+        emit("disk_total_bytes", &disk);
         if let Some((Some(pct), _)) = sla_map.get(&node.id) {
             emit("sla_30d_percent", &format_args!("{pct:.2}"));
         }
-        let Some(data) = &report else { continue };
+        let Some(data) = sample.report else { continue };
         for (field, key) in [("cpu", "cpu_percent"), ("temp", "temperature_celsius")] {
             if let Some(value) = data.figure(field).and_then(|n| n.as_f64()).filter(|v| v.is_finite()) {
                 emit(key, &value);
@@ -318,7 +307,7 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
             ("mem_used", "memory_used_bytes"), ("disk_used", "disk_used_bytes"),
             ("net_rx", "network_rx_bytes_per_sec"), ("net_tx", "network_tx_bytes_per_sec"),
         ] {
-            if let Some(value) = integer(field) {
+            if let Some(value) = data.figure(field).and_then(|n| n.as_i64()) {
                 emit(key, &value);
             }
         }
@@ -359,6 +348,10 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
         .into_response()
 }
 
+fn counts(total: usize, online: usize) -> Value {
+    json!({"total": total, "online": online, "offline": total.saturating_sub(online)})
+}
+
 pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "read") {
         return with_public_cors(answer(
@@ -383,12 +376,8 @@ pub async fn fleet_overview((State(app), headers): SiteRequest) -> Response {
     let generated_at = now.timestamp();
     let incidents = app.db.public_incidents(None, generated_at).unwrap_or_default();
     let fleet = export_fleet(&app, now, &nodes, true);
-    let summary = json!({
-        "total": nodes.len(),
-        "online": fleet.totals.online,
-        "offline": nodes.len() - fleet.totals.online,
-        "fleet_sla_30d": fleet.totals.rounded_sla(),
-    });
+    let mut summary = counts(fleet.totals.total, fleet.totals.online);
+    summary["fleet_sla_30d"] = json!(fleet.totals.rounded_sla());
     with_public_cors((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Overview {
@@ -409,36 +398,31 @@ pub async fn widget_overview((State(app), headers): SiteRequest) -> Response {
         Ok(list) => list,
         Err(err) => return fail(err),
     };
-    let agents = app.agents();
-    let online = nodes.iter().filter(|(id, _)| agents.contains_key(id)).count();
-    let sample: Vec<Value> = nodes
-        .iter()
-        .take(4)
-        .map(|(id, name)| {
+    // Capture at most four numeric readings. JSON construction and site
+    // settings access never hold the registry lock.
+    let mut preview = [const { None }; 4];
+    let mut online = 0;
+    {
+        let agents = app.agents();
+        for (index, (id, name)) in nodes.iter().enumerate() {
             let live = agents.get(id);
-            let cpu = live.and_then(|a| a.metrics.as_deref()?.figure("cpu"));
-            json!({ "name": name, "online": live.is_some(), "metrics": { "cpu": cpu } })
-        })
-        .collect();
-    drop(agents);
-    let site_name = app
-        .db
-        .get("site_name")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "RustProbe".to_owned());
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "site_name": site_name,
-            "summary": {
-                "total": nodes.len(),
-                "online": online,
-                "offline": nodes.len().saturating_sub(online),
-            },
-            "nodes": sample,
-        })),
-    )
-        .into_response()
+            online += usize::from(live.is_some());
+            if let Some(slot) = preview.get_mut(index) {
+                let cpu = live.and_then(|a| a.metrics.as_ref()?.cpu()).cloned();
+                *slot = Some((name, live.is_some(), cpu));
+            }
+        }
+    }
+    let sample: Vec<_> = preview.into_iter().flatten().map(|(name, online, cpu)| {
+        json!({"name": name, "online": online, "metrics": {"cpu": cpu}})
+    }).collect();
+    let site = app.db.get("site_name").filter(|s| !s.is_empty());
+    let data = json!({
+        "site_name": site.as_deref().unwrap_or("RustProbe"),
+        "summary": counts(nodes.len(), online),
+        "nodes": sample,
+    });
+    ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
 }
 
 // ---- Zero-Trust Ed25519 Signed Remote Ops ----

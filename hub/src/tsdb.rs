@@ -8,28 +8,6 @@ const CHUNK_MAGIC: &[u8; 5] = b"RPTS2";
 const CHECKSUM_LEN: usize = 16;
 const MAX_SAMPLES_PER_CHUNK: usize = 4096;
 
-/// One minute-resolution metric row packed into or unpacked from a `metric_chunk`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MetricSample {
-    pub ts: i64,
-    pub cpu: f64,
-    pub cpu_max: f64,
-    pub mem_used: i64,
-    pub swap_used: i64,
-    pub disk_used: i64,
-    pub net_rx: i64,
-    pub net_tx: i64,
-    pub net_rx_max: i64,
-    pub net_tx_max: i64,
-    pub tcp: i64,
-    pub udp: i64,
-    pub procs: i64,
-    pub disk_read: i64,
-    pub disk_write: i64,
-    pub temp: f64,
-    pub cpu_steal: f64,
-}
-
 pub fn zigzag_encode(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)) as u64
 }
@@ -282,26 +260,39 @@ fn encode_floats(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSam
 
 type Column<T> = fn(&mut MetricSample) -> &mut T;
 
-fn decode_floats(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<f64>) -> Result<()> {
-    let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
-    let mut value = r.read_bits(64)?;
-    *field(first) = f64::from_bits(value);
-    let mut active = None;
-    tail.iter_mut().try_for_each(|row| {
+// Every value stream starts with a literal followed by change bits.
+// Only a set bit consumes a payload: an XOR window or a signed delta.
+fn decode_column<T: Copy>(
+    r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<T>,
+    first: impl FnOnce(&mut BitReader<'_>) -> Result<T>,
+    mut changed: impl FnMut(&mut BitReader<'_>, T) -> Result<T>,
+) -> Result<()> {
+    let Some((head, tail)) = rows.split_first_mut() else { return Ok(()) };
+    let mut value = first(r)?;
+    *field(head) = value;
+    for row in tail {
         if r.read_bit()? {
-            if r.read_bit()? {
-                let lead = r.read_bits(5)? as u8;
-                let sig = r.read_bits(6)? as u8 + 1;
-                if lead + sig > 64 {
-                    bail!("corrupt Gorilla float lead={lead} sig={sig}");
-                }
-                active = Some(Window { leading: lead, trailing: 64 - lead - sig });
-            }
-            let window = active.ok_or_else(|| anyhow!("corrupt Gorilla float window reference before initialization"))?;
-            value ^= r.read_bits(window.width())? << window.trailing;
+            value = changed(r, value)?;
         }
-        *field(row) = f64::from_bits(value);
-        Ok(())
+        *field(row) = value;
+    }
+    Ok(())
+}
+
+fn decode_floats(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<f64>) -> Result<()> {
+    let mut active = None;
+    decode_column(r, rows, field, |bits| bits.read_bits(64).map(f64::from_bits), |bits, prior| {
+        if bits.read_bit()? {
+            let lead = bits.read_bits(5)? as u8;
+            let sig = bits.read_bits(6)? as u8 + 1;
+            if lead + sig > 64 {
+                bail!("corrupt Gorilla float lead={lead} sig={sig}");
+            }
+            active = Some(Window { leading: lead, trailing: 64 - lead - sig });
+        }
+        let window = active.ok_or_else(|| anyhow!("corrupt Gorilla float window reference before initialization"))?;
+        let xor = bits.read_bits(window.width())? << window.trailing;
+        Ok(f64::from_bits(prior.to_bits() ^ xor))
     })
 }
 
@@ -320,15 +311,8 @@ fn encode_ints(w: &mut BitWriter, samples: &[MetricSample], get: fn(&MetricSampl
 }
 
 fn decode_ints(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<i64>) -> Result<()> {
-    let Some((first, tail)) = rows.split_first_mut() else { return Ok(()) };
-    let mut value = r.read_zigzag()?;
-    *field(first) = value;
-    tail.iter_mut().try_for_each(|row| {
-        if r.read_bit()? {
-            value = value.wrapping_add(r.read_zigzag()?);
-        }
-        *field(row) = value;
-        Ok(())
+    decode_column(r, rows, field, |bits| bits.read_zigzag(), |bits, prior| {
+        Ok(prior.wrapping_add(bits.read_zigzag()?))
     })
 }
 
@@ -336,6 +320,15 @@ fn decode_ints(r: &mut BitReader<'_>, rows: &mut [MetricSample], field: Column<i
 // chunk never needs a second copy of all columns in temporary vectors.
 macro_rules! metric_columns {
     (floats: $($float:ident),+; ints: $($int:ident),+ $(,)?) => {
+        /// The codec declaration owns both the row shape and the on-disk column
+        /// order. Keep the timestamp stream separate from the two value streams.
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct MetricSample {
+            pub ts: i64,
+            $(pub $float: f64,)+
+            $(pub $int: i64,)+
+        }
+
         impl MetricSample {
             fn write_columns(writer: &mut BitWriter, samples: &[Self]) {
                 encode_timestamps(writer, samples);

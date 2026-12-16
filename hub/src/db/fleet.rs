@@ -431,12 +431,10 @@ impl Db {
 
     // A minute sample and its heartbeat share the writer. Release it
     // before returning control to the notification path.
-    pub(crate) fn record_report(
-        &self, id: i64, ts: i64, [memory, swap, disk]: [Option<i64>; 3],
-        minute: Option<&crate::tsdb::MetricSample>,
-    ) -> Result<()> {
+    pub(crate) fn record_report(&self, id: i64, update: super::ReportWrite) -> Result<()> {
+        let super::ReportWrite { seen: ts, capacities: [memory, swap, disk], minute } = update;
         let batch = self.reports.begin()?;
-        if let Some(sample) = minute {
+        if let Some(sample) = minute.as_ref() {
             batch.insert_metric(id, sample)?;
         }
         let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
@@ -792,7 +790,7 @@ scenarios! {
             assert_eq!((rolled.total_rx, rolled.total_tx), (400, 400));
 
             // Unseen reboot after last_seen books counters since boot.
-            db.record_report(id, t0.timestamp() + 120, [None; 3], None).unwrap();
+            db.record_report(id, crate::db::ReportWrite { seen: t0.timestamp() + 120, ..Default::default() }).unwrap();
             let rebooted = db
                 .accumulate(id, point("bootB", (300, 150), 240), Some(t0.timestamp() + 180))?;
             assert_eq!((rebooted.total_rx, rebooted.total_tx), (700, 550));

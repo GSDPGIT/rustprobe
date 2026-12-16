@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    agent_ws::{self, Agent, Report},
+    agent_ws::{self, Captured, Report},
     crypto::sha256_bytes,
     db::Node,
 };
@@ -246,28 +246,27 @@ fn tools() -> Vec<Value> {
         .collect()
 }
 
-fn project_fleet(app: &App, project: fn(&Node, Option<&Agent>) -> Value) -> Result<Value, String> {
+fn project_fleet(app: &App, project: fn(Captured<'_>) -> Value) -> Result<Value, String> {
     let nodes = app.db.nodes().map_err(|_| "Node query failed".to_owned())?;
-    let agents = app.agents();
-    let projected = nodes.iter().map(|node| project(node, agents.get(&node.id)));
-    Ok(Value::Array(projected.collect()))
+    Ok(Value::Array(Captured::fleet(app, &nodes).into_iter().map(project).collect()))
 }
 
-fn node_status(node: &Node, online: bool) -> Value {
-    json!({"id": node.id, "name": node.name, "region": node.region(), "online": online})
+fn node_status(sample: &Captured<'_>) -> Value {
+    let node = sample.node;
+    json!({"id": node.id, "name": node.name, "region": node.region(), "online": sample.online})
 }
 
-fn usage(report: Option<&Report>, used: &str, total: &str, fallback: i64) -> Value {
-    let size = report.and_then(|r| r.figure(total)).and_then(serde_json::Number::as_i64);
-    json!({"used": figure(report, used), "total": size.unwrap_or(fallback)})
+fn usage(report: Option<&Report>, used: &str, total: i64) -> Value {
+    json!({"used": figure(report, used), "total": total})
 }
 
-fn summary(node: &Node, agent: Option<&Agent>) -> Value {
-    let mut status = node_status(node, agent.is_some());
-    let report = agent.and_then(|live| live.metrics.as_deref());
+fn summary(sample: Captured<'_>) -> Value {
+    let mut status = node_status(&sample);
+    let [mem, _, disk] = sample.capacities();
+    let report = sample.report.as_deref();
     status["cpu"] = figure(report, "cpu");
-    status["mem"] = usage(report, "mem_used", "mem_total", node.mem_total);
-    status["disk"] = usage(report, "disk_used", "disk_total", node.disk_total);
+    status["mem"] = usage(report, "mem_used", mem);
+    status["disk"] = usage(report, "disk_used", disk);
     status["net"] =
         json!({"rx_bytes_per_sec": figure(report, "net_rx"), "tx_bytes_per_sec": figure(report, "net_tx")});
     status["uptime"] = figure(report, "uptime");
@@ -285,14 +284,14 @@ fn get_node_detail(app: &App, arguments: &Value) -> Result<Value, String> {
         .node(id)
         .map_err(|_| "Node query failed".to_owned())?
         .ok_or_else(|| format!("Node {id} not found"))?;
-    let agents = app.agents();
-    let agent = agents.get(&id);
-    let report = agent.and_then(|agent| agent.metrics.as_deref());
-    let mut output = node_status(&node, agent.is_some());
-    let mut memory = usage(report, "mem_used", "mem_total", node.mem_total);
+    let sample = Captured::one(app, &node);
+    let [mem, swap, disk] = sample.capacities();
+    let report = sample.report.as_deref();
+    let mut output = node_status(&sample);
+    let mut memory = usage(report, "mem_used", mem);
     memory["swap_used"] = figure(report, "swap_used");
-    memory["swap_total"] = json!(figure(report, "swap_total").as_i64().unwrap_or(node.swap_total));
-    let mut disk = usage(report, "disk_used", "disk_total", node.disk_total);
+    memory["swap_total"] = json!(swap);
+    let mut disk = usage(report, "disk_used", disk);
     disk["read_bytes_per_sec"] = figure(report, "disk_read");
     disk["write_bytes_per_sec"] = figure(report, "disk_write");
     output["hardware"] = json!({
@@ -333,9 +332,9 @@ fn billing(node: &Node) -> Value {
     })
 }
 
-fn unlocks(node: &Node, live: Option<&Agent>) -> Value {
-    let report = live.and_then(|agent| agent.metrics.as_deref());
-    let entries = report.and_then(Report::unlocks).unwrap_or_default();
+fn unlocks(sample: Captured<'_>) -> Value {
+    let node = sample.node;
+    let entries = sample.report.as_deref().and_then(Report::unlocks).unwrap_or_default();
     json!({
         "node_id": node.id,
         "name": &node.name,

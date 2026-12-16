@@ -317,6 +317,14 @@ impl Node {
     }
 }
 
+/// One persistence decision: refresh the node and optionally seal a minute.
+#[derive(Default)]
+pub(crate) struct ReportWrite {
+    pub seen: i64,
+    pub capacities: [Option<i64>; 3],
+    pub minute: Option<crate::tsdb::MetricSample>,
+}
+
 /// A counter pair always belongs to one epoch and one observation time.
 /// Readers borrow the epoch; only pending and rate samples own it.
 #[derive(Clone, Debug)]

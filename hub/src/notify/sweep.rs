@@ -931,7 +931,7 @@ scenarios! {
             let id = app.db.create_node(&seed, name).unwrap();
             let flags = NodePatch { notify: Some(notify), ..NodePatch::default() };
             app.db.update_node(id, &flags).unwrap();
-            app.db.record_report(id, seen, [None; 3], None).unwrap();
+            app.db.record_report(id, crate::db::ReportWrite { seen, ..Default::default() }).unwrap();
             id
         }
 
