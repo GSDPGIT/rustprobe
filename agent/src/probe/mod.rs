@@ -300,6 +300,29 @@ scenarios! {
     }
 
     @task {
+        windows_icmp_concurrency_cap_reserves_blocking_pool_slots {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for idx in 0..6 {
+                let active_c = Arc::clone(&active);
+                let peak_c = Arc::clone(&peak);
+                handles.push(tokio::spawn(icmp::run_bounded_icmp(move || {
+                    let now = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    Ok(idx)
+                })));
+            }
+            for (idx, handle) in handles.into_iter().enumerate() {
+                assert_eq!(handle.await?.unwrap(), idx as i32);
+            }
+            assert!(peak.load(Ordering::SeqCst) <= icmp::WINDOWS_ICMP_CONCURRENCY);
+            assert!(peak.load(Ordering::SeqCst) >= 1);
+        }
+
         ssrf_policy_and_http_https_probes_end_to_end {
             crate::cli::init_crypto();
 

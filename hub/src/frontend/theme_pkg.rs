@@ -46,6 +46,27 @@ pub(crate) struct Theme {
     preview: bool,
 }
 
+impl Theme {
+    pub(crate) fn extra_config_keys(&self) -> HashSet<String> {
+        if self.builtin {
+            return HashSet::new();
+        }
+        self.config
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("key").and_then(serde_json::Value::as_str))
+            .filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 64
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 pub fn valid_short(short: &str) -> bool {
     !short.is_empty()
         && short

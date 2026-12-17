@@ -5,7 +5,7 @@
 //! and parser tailored to `serde_json::Value` so `hub/Cargo.toml` stays lean.
 
 use crate::api::endpoint::*;
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Map;
@@ -113,23 +113,37 @@ fn has_unsafe_custom_css(s: &str) -> bool {
 // Consume owned values on both export and import. Unknown keys are ignored;
 // invalid known values are skipped only when reading existing configuration.
 pub(crate) fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
+    sanitize_theme_config_with_extra(raw, strict, &HashSet::new())
+}
+
+pub(crate) fn sanitize_theme_config_with_extra(
+    raw: Map<String, Value>,
+    strict: bool,
+    extra_keys: &HashSet<String>,
+) -> Result<Map<String, Value>> {
     let mut clean = Map::new();
     for (key, mut value) in raw {
-        if ALLOWED_THEME_KEYS.contains(&key.as_str()) {
+        let is_builtin = ALLOWED_THEME_KEYS.contains(&key.as_str());
+        let is_extra = !is_builtin && extra_keys.contains(key.as_str());
+        if is_builtin || is_extra {
             let invalid = match &mut value {
                 Value::Bool(_) => None,
                 Value::Number(n) => (!n.as_f64().is_some_and(f64::is_finite))
                     .then(|| format!("主题配置数值字段 {key} 非法")),
-                Value::String(text) => match key.as_str() {
-                    "wallpaper_url" => {
+                Value::String(text) => {
+                    let lower_key = key.to_ascii_lowercase();
+                    if key == "wallpaper_url" || (is_extra && (lower_key == "url" || lower_key.ends_with("_url"))) {
                         crate::api::trim(text);
-                        (!valid_theme_wallpaper_url(text)).then(|| "主题壁纸 URL 不合法，仅支持 https:// 或站内相对路径".into())
+                        (!valid_theme_wallpaper_url(text)).then(|| format!("主题链接字段 {key} 不合法，仅支持 https:// 或站内相对路径"))
+                    } else if key == "custom_css" || (is_extra && (lower_key == "css" || lower_key.ends_with("_css"))) {
+                        has_unsafe_custom_css(text).then(|| format!("自定义样式字段 {key} 超出 16 KiB 上限或包含禁用规则"))
+                    } else if key == "notice" || is_extra {
+                        (text.len() > 4096 || text.contains('\0')).then(|| format!("主题文本字段 {key} 超出 4 KiB 上限或包含非法字符"))
+                    } else {
+                        (text.len() > 256 || text.chars().any(char::is_control))
+                            .then(|| format!("主题配置字段 {key} 包含非法字符或超长"))
                     }
-                    "custom_css" => has_unsafe_custom_css(text).then(|| "自定义 CSS 超出 16 KiB 上限或包含禁用规则".into()),
-                    "notice" => (text.len() > 4096 || text.contains('\0')).then(|| "站点公告长度超出 4 KiB 上限".into()),
-                    _ => (text.len() > 256 || text.chars().any(char::is_control))
-                        .then(|| format!("主题配置字段 {key} 包含非法字符或超长")),
-                },
+                }
                 _ => Some(format!("主题配置字段 {key} 仅支持布尔、数值或字符串")),
             };
             match invalid {
@@ -1208,6 +1222,55 @@ scenarios! {
                 dup_app.db.create_push_check(&mk_check("dup-check", "", false))?;
             }
             assert!(build_export_config(&dup_app.db).is_err());
+        }
+
+        replaced_default_theme_keeps_declared_extension_keys_safely {
+            // Built-in default theme exposes no extra keys beyond ALLOWED_THEME_KEYS
+            let builtin = crate::frontend::installed_theme(&app, "default")?.expect("builtin default");
+            assert!(builtin.extra_config_keys().is_empty());
+
+            // Disk-replaced default theme manifest extracts only valid declared extension keys
+            let replaced: crate::frontend::Theme = serde_json::from_value(serde_json::json!({
+                "name": "Custom Default",
+                "short": "default",
+                "description": "",
+                "version": "1.0.0",
+                "author": "test",
+                "url": "",
+                "config": [
+                    { "type": "title", "label": "Extra" },
+                    { "key": "brand_badge", "type": "string" },
+                    { "key": "hero_url", "type": "string" },
+                    { "key": "accent_css", "type": "string" },
+                    { "key": "bad key!", "type": "string" }
+                ]
+            }))?;
+            let extra = replaced.extra_config_keys();
+            assert!(extra.contains("brand_badge") && extra.contains("hero_url") && extra.contains("accent_css"));
+            assert!(!extra.contains("bad key!"));
+
+            let raw: Map<String, Value> = serde_json::from_value(serde_json::json!({
+                "layout": "s317",
+                "brand_badge": "Custom Studio",
+                "hero_url": "https://cdn.example.com/hero.webp",
+                "accent_css": ".hero { color: #10b981; }",
+                "undeclared_key": "dropped"
+            }))?;
+            let clean = sanitize_theme_config_with_extra(raw, true, &extra)?;
+            assert_eq!(clean.get("brand_badge").and_then(Value::as_str), Some("Custom Studio"));
+            assert_eq!(clean.get("hero_url").and_then(Value::as_str), Some("https://cdn.example.com/hero.webp"));
+            assert!(!clean.contains_key("undeclared_key"));
+
+            // Declared URL / CSS extension keys still reject unsafe values
+            let bad_url: Map<String, Value> = serde_json::from_value(serde_json::json!({
+                "hero_url": "javascript:alert(1)"
+            }))?;
+            assert!(sanitize_theme_config_with_extra(bad_url, true, &extra).is_err());
+
+            let bad_css: Map<String, Value> = serde_json::from_value(serde_json::json!({
+                "accent_css": "@import url(https://evil.example/x.css);"
+            }))?;
+            assert!(sanitize_theme_config_with_extra(bad_css, true, &extra).is_err());
         }
     }
 }

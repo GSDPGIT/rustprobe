@@ -237,7 +237,12 @@ pub async fn save_theme_config(
         .filter(|_| frontend::selectable(&app, &short))
         .ok_or_else(|| bad("主题没有安装"))?;
     let clean = if short == "default" {
-        crate::gitops::sanitize_theme_config(values, true).map_err(|err| bad(&err.to_string()))?
+        let extra = frontend::installed_theme(&app, &short)
+            .map_err(fail)?
+            .map(|theme| theme.extra_config_keys())
+            .unwrap_or_default();
+        crate::gitops::sanitize_theme_config_with_extra(values, true, &extra)
+            .map_err(|err| bad(&err.to_string()))?
     } else {
         values
     };

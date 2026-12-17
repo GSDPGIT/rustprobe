@@ -20,6 +20,13 @@ const PING_SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1200);
 #[cfg(any(target_os = "linux", windows, test))]
 pub(super) const ICMP_ECHO_MAGIC: [u8; 8] = *b"RSTPROBE";
 
+#[cfg(any(windows, test))]
+pub(super) const WINDOWS_ICMP_CONCURRENCY: usize = 2;
+
+#[cfg(any(windows, test))]
+static WINDOWS_ICMP_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(WINDOWS_ICMP_CONCURRENCY);
+
 #[cfg(target_os = "linux")]
 static NEXT_ICMP_SEQ: AtomicU16 = AtomicU16::new(1);
 
@@ -179,11 +186,18 @@ async fn probe_single_ip(ip: IpAddr) -> i32 {
     cli_ping_fallback(ip).await
 }
 
+#[cfg(any(windows, test))]
+pub(super) async fn run_bounded_icmp<F>(work: F) -> Result<i32, ()>
+where
+    F: FnOnce() -> Result<i32, ()> + Send + 'static,
+{
+    let _slot = WINDOWS_ICMP_SLOTS.acquire().await.map_err(|_| ())?;
+    tokio::task::spawn_blocking(work).await.map_err(|_| ())?
+}
+
 #[cfg(windows)]
 async fn windows_native_echo(ip: IpAddr) -> Result<i32, ()> {
-    tokio::task::spawn_blocking(move || windows_native_echo_blocking(ip))
-        .await
-        .map_err(|_| ())?
+    run_bounded_icmp(move || windows_native_echo_blocking(ip)).await
 }
 
 #[cfg(windows)]
